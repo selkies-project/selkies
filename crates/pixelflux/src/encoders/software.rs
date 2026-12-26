@@ -310,7 +310,7 @@ impl Drop for H264EncoderWrapper {
     }
 }
 
-/// The threads x264 paces a frame for at a constant rate, however many slices it codes one in
+/// The slices x264 estimates and paces a frame for, however many it codes one in
 /// (`H264EncoderWrapper::new`).
 #[cfg(feature = "gpl")]
 const X264_RATE_THREADS: i32 = 4;
@@ -367,12 +367,18 @@ impl H264EncoderWrapper {
     /// 8. **`frame_num`**: x264 counts it in sixteen values for that buffer, and a loss covering
     ///    the frame where it wraps costs a key frame (`ReferenceWindow`), so the stream carries it
     ///    a byte wider (`WideFrameNum`): 4096 values, one such frame in 68 s at 60 fps.
-    /// 9. **More than four slices**: at a constant rate each slice may run over its plan by a share
-    ///    of the free buffer, which x264 divides by its threads, so in eight a page at rest was
-    ///    sharpened in one large frame and two empty ones in turn. The rate tolerance, a factor on
-    ///    that share, grows with the slices, and each may run over by what one of four may
-    ///    (`X264_RATE_THREADS`). Without it a page at rest at 5120x2880 and 20 Mbit/s in 4:4:4 stood
-    ///    1 dB lower after ten seconds than in four slices.
+    /// 9. **More than four slices** are held to the picture of four (`X264_RATE_THREADS`):
+    ///    - x264 estimates a frame's cost in as many parts as it has lookahead threads, none
+    ///      predicting from another, so those stay four. On eight a document scrolling at 5120x2880
+    ///      in 4:2:0 was coded a quantizer coarser in a third of its frames, 0.8 dB lower.
+    ///    - Each slice finds the motion in it anew, so a patched x264 (`patches/x264`) offers its
+    ///      macroblocks the one most of them took. Without that a 2560x1600 window dragged 96
+    ///      pixels a frame, which turned every frame, took 27 % more bytes at 0.4 dB less.
+    ///    - At a constant rate each slice may run over its plan by a share of the free buffer, which
+    ///      x264 divides by its threads, so in eight a page at rest was sharpened in one large
+    ///      frame and two empty ones in turn. The rate tolerance, a factor on that share, grows
+    ///      with the slices, and each may run over by what one of four may. Without it a page at
+    ///      rest at 5120x2880 and 20 Mbit/s in 4:4:4 stood 1 dB lower after ten seconds.
     ///
     /// The `x264_encoder_open` call is serialized under `X264_OPEN_CLOSE_LOCK` because it mutates
     /// libx264 global state.
@@ -584,6 +590,11 @@ impl H264EncoderWrapper {
 
             param.i_threads = threads;
             if threads > X264_RATE_THREADS {
+                param.i_lookahead_threads = X264_RATE_THREADS;
+                #[cfg(x264_slice_motion)]
+                {
+                    param.analyse.b_slice_motion = 1;
+                }
                 param.rc.f_rate_tolerance = threads as f32 / X264_RATE_THREADS as f32;
             }
             param.b_repeat_headers = 1;
@@ -4297,6 +4308,8 @@ mod qp_bound_sweep {
     use crate::CaptureSettings;
     use crate::encoders::Codec;
     use crate::encoders::oh264::Openh264Encoder;
+    #[cfg(feature = "gpl")]
+    use crate::geometry::{Physical, Rectangle};
     use openh264::decoder::Decoder;
     use openh264::formats::YUVSource;
 
@@ -4432,6 +4445,54 @@ mod qp_bound_sweep {
         assert_eq!(range(), X264_ME_RANGE);
     }
 
+    /// The 1920x1080 screen of `dragged_window`.
+    #[cfg(feature = "gpl")]
+    const DRAG_SCREEN: (usize, usize) = (1920, 1080);
+
+    /// Hand `code` each frame of a screen over which a 960x648 window of text is dragged fast,
+    /// its direction changing every frame, with the blocks that changed, and add up the bytes it
+    /// codes them in, all but the first.
+    #[cfg(feature = "gpl")]
+    fn dragged_window(mut code: impl FnMut(&[u8], &[Rectangle<i32, Physical>]) -> usize) -> usize {
+        use crate::fixtures::{Canvas, changed_blocks, paint_video};
+        let (w, h) = DRAG_SCREEN;
+        let (window_w, window_h) = (960usize, 648usize);
+        let window = Canvas::new(window_w, window_h);
+        let mut desktop = vec![0; w * h * 4];
+        paint_video(&mut desktop, w, (0, 0, w, h), 1);
+        let (mut left, mut top) = (480usize, 216usize);
+        let (mut frame, mut previous) = (desktop.clone(), vec![0; w * h * 4]);
+        let mut bytes = 0;
+        for (dx, dy) in [
+            (0isize, 0isize),
+            (92, 28),
+            (-60, -88),
+            (-96, 20),
+            (30, 92),
+            (94, -24),
+            (-26, -94),
+            (-92, 40),
+            (64, 82),
+            (88, -50),
+            (-90, -34),
+        ] {
+            left = left.checked_add_signed(dx).unwrap();
+            top = top.checked_add_signed(dy).unwrap();
+            frame.copy_from_slice(&desktop);
+            for (y, row) in window.bgra.chunks_exact(window_w * 4).enumerate() {
+                let at = ((top + y) * w + left) * 4;
+                frame[at..at + row.len()].copy_from_slice(row);
+            }
+            let changed = changed_blocks(&frame, &previous, w, h);
+            previous.copy_from_slice(&frame);
+            let coded = code(&frame, &changed);
+            if (dx, dy) != (0, 0) {
+                bytes += coded;
+            }
+        }
+        bytes
+    }
+
     /// A window dragged fast, its direction changing, is found where it went. No block's vector
     /// tells the next frame's, so the range has to span the change, and a narrower one codes
     /// the window as new pixels.
@@ -4439,13 +4500,8 @@ mod qp_bound_sweep {
     #[test]
     fn x264_finds_a_window_dragged_fast() {
         use super::{X264_ME_RANGE, set_x264_me_range};
-        use crate::fixtures::{Canvas, changed_blocks, paint_video};
         use crate::pipeline::X11Pipeline;
-        let (w, h) = (1920usize, 1080usize);
-        let (window_w, window_h) = (960usize, 648usize);
-        let window = Canvas::new(window_w, window_h);
-        let mut desktop = vec![0; w * h * 4];
-        paint_video(&mut desktop, w, (0, 0, w, h), 1);
+        let (w, h) = DRAG_SCREEN;
         let coded = |range: i32| -> usize {
             set_x264_me_range(range);
             let mut pipeline = X11Pipeline::new(CaptureSettings {
@@ -4460,46 +4516,95 @@ mod qp_bound_sweep {
                 video_crf: 25,
                 ..Default::default()
             });
-            let (mut left, mut top) = (480usize, 216usize);
-            let (mut frame, mut previous) = (desktop.clone(), vec![0; w * h * 4]);
-            let mut bytes = 0;
-            for (dx, dy) in [
-                (0isize, 0isize),
-                (92, 28),
-                (-60, -88),
-                (-96, 20),
-                (30, 92),
-                (94, -24),
-                (-26, -94),
-                (-92, 40),
-                (64, 82),
-                (88, -50),
-                (-90, -34),
-            ] {
-                left = left.checked_add_signed(dx).unwrap();
-                top = top.checked_add_signed(dy).unwrap();
-                frame.copy_from_slice(&desktop);
-                for (y, row) in window.bgra.chunks_exact(window_w * 4).enumerate() {
-                    let at = ((top + y) * w + left) * 4;
-                    frame[at..at + row.len()].copy_from_slice(row);
-                }
-                let changed = changed_blocks(&frame, &previous, w, h);
-                previous.copy_from_slice(&frame);
-                let stripes = pipeline.process_reported(&frame, w * 4, &changed);
-                if (dx, dy) != (0, 0) {
-                    bytes += stripes
-                        .iter()
-                        .map(|stripe| stripe.data.len())
-                        .sum::<usize>();
-                }
-            }
-            bytes
+            dragged_window(|frame, changed| {
+                pipeline
+                    .process_reported(frame, w * 4, changed)
+                    .iter()
+                    .map(|stripe| stripe.data.len())
+                    .sum()
+            })
         };
         let (narrow, wide) = (coded(32), coded(X264_ME_RANGE));
         assert!(
             wide * 5 < narrow * 4,
             "{wide} bytes, {narrow} over 32 pixels"
         );
+    }
+
+    /// The same window takes no more in eight slices than in four. A vector found in the first
+    /// row of a slice reaches the blocks to the left of it one a row, and more slices would each
+    /// code such a wedge of the window as new pixels.
+    #[cfg(x264_slice_motion)]
+    #[test]
+    fn x264_finds_a_window_dragged_fast_in_eight_slices_as_in_four() {
+        use crate::encoders::session::Planes;
+        let (w, h) = DRAG_SCREEN;
+        let coded = |threads: i32| -> usize {
+            let mut enc = H264EncoderWrapper::new(
+                w as i32, h as i32, 25, false, 60.0, threads, false, 0, 0, 0, 0,
+            )
+            .expect("x264 init");
+            let mut planes = Planes::new(w, h, false, 8);
+            let mut id = 0;
+            dragged_window(|frame, _| {
+                planes
+                    .convert(frame, w * 4, false, false, false, 1)
+                    .expect("convert");
+                let mut out = Vec::new();
+                enc.encode_with_headers(
+                    &planes.y,
+                    &planes.u,
+                    &planes.v,
+                    w as i32,
+                    (w / 2) as i32,
+                    (w / 2) as i32,
+                    id,
+                    id == 0,
+                    true,
+                    &mut out,
+                );
+                id += 1;
+                out.len()
+            })
+        };
+        let (four, eight) = (coded(4), coded(8));
+        assert!(
+            eight < four,
+            "{eight} bytes in eight slices and {four} in four"
+        );
+    }
+
+    /// A scroll at a constant quality takes the quantizers in eight slices that it takes in four:
+    /// x264 estimates a frame's cost in as many parts as it has lookahead threads, and more of
+    /// them read as a costlier picture.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_rates_a_scroll_in_eight_slices_as_in_four() {
+        let (u, v) = (vec![128u8; W * H / 4], vec![128u8; W * H / 4]);
+        let quantizers = |threads: i32| -> Vec<Option<u32>> {
+            let mut enc = H264EncoderWrapper::new(
+                W as i32, H as i32, 25, false, 60.0, threads, false, 0, 0, 0, 0,
+            )
+            .expect("x264 init");
+            (0..FRAMES)
+                .map(|i| {
+                    enc.encode_with_headers(
+                        &text_luma(i),
+                        &u,
+                        &v,
+                        W as i32,
+                        (W / 2) as i32,
+                        (W / 2) as i32,
+                        i as u16,
+                        i == 0,
+                        true,
+                        &mut Vec::new(),
+                    );
+                    enc.last_qp()
+                })
+                .collect()
+        };
+        assert_eq!(quantizers(8), quantizers(4));
     }
 
     /// x264 is opened at the capture's rate as the fraction it names, its SPS declares that

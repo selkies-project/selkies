@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DeMonkeyCoder <34129327+DeMonkeyCoder@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 06:23:03 +0000
+Subject: [PATCH] Offer each macroblock the motion of its slice
+
+A macroblock's 16x16 search starts from its neighbours' vectors, the last frame's, and the
+lookahead's. Where a window is dragged fast and turns, none of the last two is near its motion,
+and the hexagon grid finds it only by luck, some ten macroblocks into the first row of a slice.
+From there it reaches the macroblocks to its right, but those to its left only one a row, so a
+wedge under the top of each slice is coded as new pixels, and more slices have more of them.
+
+With analyse.b_slice_motion a slice keeps the vector most of its moving macroblocks took so far,
+by majority vote, and offers it to the search of the next ones. While no vector leads by four
+votes, up to four macroblocks a slice that match poorly try every vector within 100 pixels,
+0.2 ms each: about one a frame on a scroll at 5120x2880, and all four of each slice on a moving
+picture that covers the screen.
+
+It is off by default, and a stream then comes out bit for bit the same. At 5120x2880 and CRF 25
+a 2560x1600 window dragged 96 pixels a frame and turning every frame took 57 kB a frame in four
+slices, 73 in eight, and 39 in eight with it, 0.6 dB above the four.
+---
+ common/common.h   |  8 ++++++++
+ common/mvpred.c   |  9 +++++++++
+ encoder/analyse.c | 51 +++++++++++++++++++++++++++++++++++++++++++++--
+ encoder/encoder.c | 19 ++++++++++++++++++
+ x264.h            |  2 ++
+ 5 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/common/common.h b/common/common.h
+index 586a28c..df08121 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -480,6 +480,14 @@ struct x264_t
+         int     b_interlaced;
+         int     b_adaptive_mbaff; /* MBAFF+subme 0 requires non-adaptive MBAFF i.e. all field mbs */
+ 
++        /* The motion of the slice (analyse.b_slice_motion): the vector most of its moving
++         * macroblocks took so far, by majority vote, and the votes it leads by; the wide searches
++         * the slice ran for one, and the first macroblock the next of them may run for. */
++        uint32_t slice_mv;
++        int     i_slice_mv_votes;
++        int     i_slice_searches;
++        int     i_slice_search_xy;
++
+         /* Allowed qpel MV range to stay within the picture + emulated edge pixels */
+         int     mv_min[2];
+         int     mv_max[2];
+diff --git a/common/mvpred.c b/common/mvpred.c
+index ecd92c0..3b6aa30 100644
+--- a/common/mvpred.c
++++ b/common/mvpred.c
+@@ -559,6 +559,15 @@ void x264_mb_predict_mv_ref16x16( x264_t *h, int i_list, int i_ref, int16_t (*mv
+         }
+     }
+ 
++    /* the slice's motion: a vector found in the first row of a slice reaches the macroblocks to the
++     * left of it one a row, through the neighbour above right, so the edge of a moved window came
++     * out as new pixels for as many rows as it took macroblocks to find the vector */
++    if( h->param.analyse.b_slice_motion && !i_list && !i_ref && h->mb.slice_mv )
++    {
++        M32( mvc[i] ) = h->mb.slice_mv;
++        i++;
++    }
++
+     /* spatial predictors */
+     if( SLICE_MBAFF )
+     {
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index 96f0f35..b344368 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -1252,11 +1252,53 @@ static void intra_rd_refine( x264_t *h, x264_mb_analysis_t *a )
+ #define REF_COST(list, ref) \
+     (a->p_cost_ref[list][ref])
+ 
++/* Look for the motion of a slice that has none yet from a macroblock the search matched poorly:
++ * every vector up to SLICE_SEARCH_RANGE by the macroblock's middle 8x8 pixels, and the whole
++ * macroblock where those match best. The motion of a window dragged fast that turns is near neither
++ * the last frame's vectors nor the lookahead's, and the hexagon grid steps over the one place its
++ * text matches. */
++#define SLICE_SEARCH_RANGE 100
++#define SLICE_SEARCHES 4
++#define SLICE_SEARCH_GAP 16
++static NOINLINE void mb_search_slice_motion( x264_t *h, x264_me_t *m, int *p_halfpel_thresh )
++{
++    ALIGNED_ARRAY_16( pixel, fenc,[8*FENC_STRIDE] );
++    ALIGNED_ARRAY_16( int, costs,[4] );
++    const int stride = m->i_stride[0];
++    int x_min = X264_MAX( h->mb.mv_limit_fpel[0][0], -SLICE_SEARCH_RANGE );
++    int x_max = X264_MIN( h->mb.mv_limit_fpel[1][0], SLICE_SEARCH_RANGE );
++    int y_min = X264_MAX( h->mb.mv_limit_fpel[0][1], -SLICE_SEARCH_RANGE );
++    int y_max = X264_MIN( h->mb.mv_limit_fpel[1][1], SLICE_SEARCH_RANGE );
++    int bcost = COST_MAX, bmx = 0, bmy = 0;
++
++    h->mc.copy[PIXEL_8x8]( fenc, FENC_STRIDE, m->p_fenc[0] + 4 + 4*FENC_STRIDE, FENC_STRIDE, 8 );
++    for( int y = y_min; y <= y_max; y++ )
++    {
++        pixel *row = m->p_fref_w + 4 + (y + 4) * stride;
++        for( int x = x_min; x <= x_max - 3; x += 4 )
++        {
++            h->pixf.sad_x4[PIXEL_8x8]( fenc, row+x, row+x+1, row+x+2, row+x+3, stride, costs );
++            for( int i = 0; i < 4; i++ )
++                COPY3_IF_LT( bcost, costs[i], bmx, x+i, bmy, y );
++        }
++    }
++    bcost = h->pixf.sad[PIXEL_16x16]( m->p_fenc[0], FENC_STRIDE, m->p_fref_w + bmx + bmy*stride, stride );
++    if( bcost < m->cost/2 )
++    {
++        ALIGNED_ARRAY_8( int16_t, mvc,[1],[2] ) = { { bmx*4, bmy*4 } };
++        x264_me_search_ref( h, m, mvc, 1, p_halfpel_thresh );
++        h->mb.slice_mv = M32( m->mv );
++        h->mb.i_slice_mv_votes = SLICE_SEARCH_GAP;
++    }
++    h->mb.i_slice_searches++;
++    h->mb.i_slice_search_xy = h->mb.i_mb_xy + SLICE_SEARCH_GAP;
++}
++
+ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
+ {
+     x264_me_t m;
+     int i_mvc;
+-    ALIGNED_ARRAY_8( int16_t, mvc,[8],[2] );
++    ALIGNED_ARRAY_8( int16_t, mvc,[9],[2] );
+     int i_halfpel_thresh = INT_MAX;
+     int *p_halfpel_thresh = (a->b_early_terminate && h->mb.pic.i_fref[0]>1) ? &i_halfpel_thresh : NULL;
+ 
+@@ -1285,6 +1327,11 @@ static void mb_analyse_inter_p16x16( x264_t *h, x264_mb_analysis_t *a )
+         {
+             x264_mb_predict_mv_ref16x16( h, 0, i_ref, mvc, &i_mvc );
+             x264_me_search_ref( h, &m, mvc, i_mvc, p_halfpel_thresh );
++            /* four a pixel off or more, and no motion a few macroblocks agree on */
++            if( h->param.analyse.b_slice_motion && !i_ref && m.cost > (4*16*16 << (BIT_DEPTH-8))
++                && h->mb.i_slice_mv_votes < 4 && h->mb.i_slice_searches < SLICE_SEARCHES
++                && h->mb.i_mb_xy >= h->mb.i_slice_search_xy )
++                mb_search_slice_motion( h, &m, p_halfpel_thresh );
+         }
+ 
+         /* save mv for predicting neighbors */
+@@ -1894,7 +1941,7 @@ static void mb_analyse_inter_b16x16( x264_t *h, x264_mb_analysis_t *a )
+     pixel *src0, *src1;
+     intptr_t stride0 = 16, stride1 = 16;
+     int i_ref, i_mvc;
+-    ALIGNED_ARRAY_8( int16_t, mvc,[9],[2] );
++    ALIGNED_ARRAY_8( int16_t, mvc,[10],[2] );
+     int try_skip = a->b_try_skip;
+     int list1_skipped = 0;
+     int i_halfpel_thresh[2] = {INT_MAX, INT_MAX};
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 19cfa20..99096c3 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -2920,6 +2920,10 @@ static intptr_t slice_write( x264_t *h )
+     }
+     else
+         last_emu_check = h->out.bs.p;
++    h->mb.slice_mv = 0;
++    h->mb.i_slice_mv_votes = 0;
++    h->mb.i_slice_searches = 0;
++    h->mb.i_slice_search_xy = 0;
+     h->mb.i_last_qp = h->sh.i_qp;
+     h->mb.i_last_dqp = 0;
+     h->mb.field_decoding_flag = 0;
+@@ -3124,6 +3128,21 @@ cont:
+             continue;
+         }
+ 
++        /* the vote on the slice's motion (Boyer and Moore's) of the macroblocks that move */
++        if( h->param.analyse.b_slice_motion && !IS_INTRA( h->mb.i_type ) )
++        {
++            uint32_t mv = M32( h->mb.cache.mv[0][x264_scan8[0]] );
++            if( mv && mv == h->mb.slice_mv )
++                h->mb.i_slice_mv_votes++;
++            else if( mv && h->mb.i_slice_mv_votes )
++                h->mb.i_slice_mv_votes--;
++            else if( mv )
++            {
++                h->mb.slice_mv = mv;
++                h->mb.i_slice_mv_votes = 1;
++            }
++        }
++
+         /* accumulate mb stats */
+         h->stat.frame.i_mb_count[h->mb.i_type]++;
+ 
+diff --git a/x264.h b/x264.h
+index 811ce6e..e10213e 100644
+--- a/x264.h
++++ b/x264.h
+@@ -429,6 +429,8 @@ typedef struct x264_param_t
+ 
+         int          b_mb_info;            /* Use input mb_info data in x264_picture_t */
+         int          b_mb_info_update; /* Update the values in mb_info according to the results of encoding. */
++        int          b_slice_motion;   /* Offer the 16x16 search of each macroblock the motion most of
++                                        * its slice took so far, and look for one where it has none. */
+ 
+         /* the deadzone size that will be used in luma quantization */
+         int          i_luma_deadzone[2]; /* {inter, intra} */
+-- 
+2.47.3
+

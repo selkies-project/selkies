@@ -266,7 +266,7 @@ millisecond and finds the scrolls and moved windows the diamond codes as new pix
 predicting from an anchor alone at preset 10, since preset 11 leaves some blocks the picture changed since the anchor
 as they stood in it (`ANCHOR_PRESET`), x265 ultrafast with wavefront threads; each full-frame software session, and the conversion ahead of it, on the
 threads `encoders::session::encode_threads` names, one less than the cores up to eight, four for H.264's slices
-(eight for x264's of a picture past 4K in 4:2:0, `h264_most_threads`),
+(eight for x264's of a picture past 4K in 4:2:0, `h264_most_threads`, whose lookahead keeps four),
 or one alone where `cpu_encode_threading` is off, which also codes JPEG's stripes one after another;
 a Turbo frame keeps its hash beside the encode either way), NVENC at preset P3 with two-pass quarter-resolution rate control
 (`gpu_bench_tuning` measures the alternatives), and VA-API at the fastest quality level the driver takes, on the low-power entry point where the driver lists one, except H.264 on Skylake and Broxton, whose low-power encoder codes a picture as one slice whatever it is handed and reports nothing of it (told by the kernel's PCI id; the full entry point first, the low-power one in a single slice where the driver build carries no other); the VP8, VP9, and AV1 quantizer tables in `codec.rs`,
@@ -302,6 +302,9 @@ code, copy, filter, or cost them the same: a stream comes out bit for bit as wit
 filtered on the idle threads of the synchronous lookahead, their border expanded again only where an edge block
 changed. At 2560x1600 a 256x256 change took x264 2.0 ms of a frame where it took 4.1, and a frame that changed whole
 the same as before.
+In more than four slices each also offers its macroblocks the motion most of them took, and looks for one where it has
+none (`analyse.b_slice_motion`): the search alone finds a window dragged fast again some ten macroblocks into every
+slice, and codes a wedge of it as new pixels under each slice's top.
 An 8-bit 4:2:0 picture reaches x264 as NV12 laid out as its own frames (`Nv12Planes`, from
 `x264_param_input_layout`), which it encodes where it lies instead of copying it (`X264_CSP_IN_PLACE`) and reads through the
 next encode as the previous input, so the CPU path converts into two pictures in turn and the X11 capture keeps that

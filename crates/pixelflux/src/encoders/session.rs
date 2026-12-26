@@ -738,10 +738,10 @@ pub fn encode_threads(settings: &CaptureSettings) -> i32 {
 
 /// The most encode threads a full-frame H.264 software session spreads a `width` x `height`
 /// picture across. x264 codes a slice on each, and each one more costs bytes and CPU: four hold
-/// 60 fps on a desktop's cores up to 4K in 4:2:0, and eight take a quarter off the time of a
-/// larger picture for 1% more bytes. The line is 4:2:0 at 4096x2304, the largest picture of
-/// H.264's level 5.2, counted in samples, luma and chroma. OpenH264 takes four, more than which
-/// would buy nothing over its four slices.
+/// 60 fps on a desktop's cores up to 4K in 4:2:0. On a larger picture eight take 13 to 31% off
+/// x264's time on a server's 38 cores, and seven 4 to 12% on a laptop's eight, for 1% more bytes.
+/// The line is 4:2:0 at 4096x2304, the largest picture of H.264's level 5.2, counted in samples,
+/// luma and chroma. OpenH264 takes four, more than which would buy nothing over its four slices.
 fn h264_most_threads(fullcolor: bool, width: i32, height: i32) -> usize {
     const FOUR_THREAD_SAMPLES: i64 = 4096 * 2304 * 3 / 2;
     let luma = i64::from(width) * i64::from(height);
