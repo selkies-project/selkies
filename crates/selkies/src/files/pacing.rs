@@ -997,7 +997,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use super::super::window::{
-        SO_BUF_LOCK, SOCK_RCVBUF_LOCK, TCPI_RCV_WND, set_socket_option, socket_option, tcp_info,
+        SO_BUF_LOCK, SOCK_RCVBUF_LOCK, TCPI_RCV_WND, clamped, set_socket_option, socket_option,
+        tcp_info,
     };
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1454,6 +1455,49 @@ mod tests {
         socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK).expect("a socket") & SOCK_RCVBUF_LOCK != 0
     }
 
+    /// A sender faster than the allowance has the window at zero as the allowance moves, and as
+    /// its session leaves: what it still has to send arrives all the same. Only a kernel that
+    /// keeps a window closed whose clamp is set there (Linux 5.15 to 6.6) can hold it up; that
+    /// the clamp is left alone is read on every one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_that_stands_at_zero_opens_again_after_a_hold_and_a_release() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        /// The window the far end last advertised (`tcpi_snd_wnd`, Linux 5.4).
+        const TCPI_SND_WND: usize = 228;
+        for released in [false, true] {
+            let (fd, mut far, mut near) = connection();
+            let clamp = || socket_option(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP);
+            let mut window = Window::of(fd).expect("a TCP socket");
+            window.hold(100_000);
+            near.set_nonblocking(true).expect("a mode");
+            let (piece, mut sent) = (vec![0; 64 * 1024], 0);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while tcp_info(near.as_raw_fd(), [TCPI_SND_WND]) != Some([0]) {
+                assert!(Instant::now() < deadline, "the window stays open");
+                while let Ok(n) = near.write(&piece) {
+                    sent += n;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let before = clamp();
+            if released {
+                window.release();
+            } else {
+                window.hold(200_000);
+            }
+            let after = clamp();
+            far.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a timeout");
+            let mut into = vec![0; 64 * 1024];
+            while sent > 0 {
+                sent -= far.read(&mut into).expect("the window opens again");
+            }
+            assert!(released || after == before, "set on a closed window");
+        }
+    }
+
     /// A window held for a connection's next small upload stays only for the same session's,
     /// and only while its path is still known to be slow.
     #[cfg(target_os = "linux")]
@@ -1748,7 +1792,7 @@ mod tests {
         let first = window;
         assert_eq!(buffer(), 2 * window);
         assert_eq!(locked(), Some(SOCK_RCVBUF_LOCK));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(window));
+        assert!(clamped(fd, window));
         // A move under an eighth is not worth a call; a larger one is followed.
         gauge.follow(800_000.0);
         assert_eq!(buffer(), 2 * window);
@@ -1763,7 +1807,7 @@ mod tests {
             8 << 20
         ));
         gauge.follow(1_500_000.0);
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(window));
+        assert!(clamped(fd, window));
         // The most the kernel lets a process size a buffer to (`net.core.rmem_max`), read off
         // a socket of its own: a container's view of the sysctl may not hold it.
         let most = {
@@ -1781,7 +1825,7 @@ mod tests {
         let far = 4.0 * f64::from(most) / own;
         gauge.follow(far);
         assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(most));
+        assert!(clamped(fd, most));
         assert!(set_socket_option(
             fd,
             libc::IPPROTO_TCP,
@@ -1790,12 +1834,12 @@ mod tests {
         ));
         gauge.follow(2.0 * far);
         assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(most));
+        assert!(clamped(fd, most));
         // An allowance that fits again is held at its own window.
         gauge.follow(750_000.0);
         assert_eq!(locked(), Some(SOCK_RCVBUF_LOCK));
         assert_eq!(buffer(), 2 * first);
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(first));
+        assert!(clamped(fd, first));
         // An allowance past it again is held at the limit again.
         gauge.follow(2.0 * far);
         assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
@@ -1804,7 +1848,7 @@ mod tests {
         gauge.release_window();
         assert_eq!(locked(), Some(0));
         assert_eq!(buffer(), 2 * (was.1 / 2).min(most));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(was.0));
+        assert!(clamped(fd, was.0));
         gauge.follow(750_000.0);
         assert_eq!(locked(), Some(0), "released is released");
         // No socket, or one that is not TCP, leaves the gauge to its reads alone.
