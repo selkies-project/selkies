@@ -94,8 +94,10 @@ pub fn set_pixel_format() -> Vec<u8> {
 /// wait that leaves the picture whole, the network being anybody's: the picture is coded once more
 /// for the page, where what a coarse JPEG lost is lost and its artifacts are coded as detail, while
 /// the finest is off by a few steps of 255 at most and takes half the time of pixels compressed
-/// without loss, for a third more bytes.
-pub fn set_encodings(cursor: bool, alpha: bool) -> Vec<u8> {
+/// without loss, for a third more bytes. A server may carry the color of the finest too at a quarter
+/// of the resolution, so its picture at rest is asked for without `jpeg`, which leaves the encodings
+/// that lose nothing.
+pub fn set_encodings(cursor: bool, alpha: bool, jpeg: bool) -> Vec<u8> {
     let mut encodings = vec![
         encoding::COPY_RECT,
         encoding::TIGHT,
@@ -110,9 +112,11 @@ pub fn set_encodings(cursor: bool, alpha: bool) -> Vec<u8> {
         encoding::FENCE,
         encoding::CONTINUOUS_UPDATES,
         encoding::EXTENDED_CLIPBOARD,
-        encoding::FINEST_JPEG,
         encoding::LIGHT_COMPRESSION,
     ];
+    if jpeg {
+        encodings.push(encoding::FINEST_JPEG);
+    }
     if cursor && alpha {
         encodings.push(encoding::CURSOR_WITH_ALPHA);
     }
@@ -238,6 +242,8 @@ pub enum After {
 /// The server's messages, read into the framebuffer they describe.
 pub struct Reader {
     pub fb: Framebuffer,
+    /// The last update brought every pixel.
+    pub complete: bool,
     zrle: Zrle,
     tight: Tight,
     /// The server said that it has the extended clipboard.
@@ -249,10 +255,17 @@ impl Reader {
     pub fn new(fb: Framebuffer) -> Self {
         Self {
             fb,
+            complete: false,
             zrle: Zrle::default(),
             tight: Tight::default(),
             extended_clipboard: false,
         }
+    }
+
+    /// Whether the server sent a JPEG that carries the color at less than the resolution of its
+    /// pixels. Every other form of an update keeps that.
+    pub fn had_coarse_color(&self) -> bool {
+        self.tight.coarse_color
     }
 
     /// Read one message. An error leaves the stream at no known place, so the connection is over.
@@ -313,6 +326,7 @@ impl Reader {
     ) -> Result<bool, String> {
         let [_, high, low] = wire::array(from)?;
         let mut whole = false;
+        let mut area = 0;
         for _ in 0..u16::from_be_bytes([high, low]) {
             let rect = Rect::new(
                 wire::u16(from)?,
@@ -331,9 +345,13 @@ impl Reader {
                 encoding::EXTENDED_KEYS => tell(Event::TakesKeyNumbers),
                 encoding::CURSOR => tell(Event::Cursor(cursor(from, rect)?)),
                 encoding::CURSOR_WITH_ALPHA => tell(Event::Cursor(cursor_with_alpha(from, rect)?)),
-                _ => self.pixels(from, rect, encoding)?,
+                _ => {
+                    self.pixels(from, rect, encoding)?;
+                    area += u64::from(rect.area());
+                }
             }
         }
+        self.complete = area >= u64::from(self.fb.width()) * u64::from(self.fb.height());
         Ok(whole)
     }
 
@@ -723,12 +741,13 @@ mod tests {
     #[test]
     fn the_clients_messages_have_the_protocols_layout() {
         assert_eq!(set_pixel_format().len(), 20);
-        let encodings = set_encodings(true, true);
+        let encodings = set_encodings(true, true, true);
         assert_eq!(encodings[..4], [2, 0, 0, 17]);
         assert_eq!(encodings.len(), 4 + 17 * 4);
         assert_eq!(encodings[60 + 4..], [255, 255, 254, 198, 255, 255, 255, 17]);
-        assert_eq!(set_encodings(true, false).len(), 4 + 16 * 4);
-        assert_eq!(set_encodings(false, true).len(), 4 + 15 * 4);
+        assert_eq!(set_encodings(true, false, true).len(), 4 + 16 * 4);
+        assert_eq!(set_encodings(false, true, true).len(), 4 + 15 * 4);
+        assert_eq!(set_encodings(false, true, false).len(), 4 + 14 * 4);
         assert_eq!(continuous_updates(258, 3), [150, 1, 0, 0, 0, 0, 1, 2, 0, 3]);
         assert_eq!(
             update_request(false, 258, 3),

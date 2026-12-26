@@ -25,10 +25,11 @@ const PATIENCE: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Heard {
     PixelFormat,
-    /// Whether the pointer is the client's to draw.
+    /// Whether the pointer is the client's to draw, with its transparency, and a JPEG is taken.
     Encodings {
         cursor: bool,
         alpha: bool,
+        jpeg: bool,
     },
     Request {
         incremental: bool,
@@ -131,6 +132,7 @@ impl<S: Read + Write> Peer<S> {
                 Heard::Encodings {
                     cursor: has(-239),
                     alpha: has(-314),
+                    jpeg: has(-23),
                 }
             }
             [3] => {
@@ -252,6 +254,7 @@ fn a_servers_picture_streams_and_follows_its_changes_and_its_size() {
     let encodings = Heard::Encodings {
         cursor: true,
         alpha: true,
+        jpeg: true,
     };
     assert_eq!(peer.hear(), encodings);
     let request = |incremental, size| Heard::Request { incremental, size };
@@ -662,6 +665,7 @@ fn the_cursor_and_the_clipboard_pass_beside_the_picture() {
     let painted = Heard::Encodings {
         cursor: false,
         alpha: false,
+        jpeg: true,
     };
     peer.hear_until(|m| *m == painted);
     capture.stop_capture().unwrap();
@@ -682,12 +686,53 @@ fn qemu_is_not_asked_for_the_pointer_whose_colors_it_exchanges() {
             heard,
             Heard::Encodings {
                 cursor: true,
-                alpha
+                alpha,
+                jpeg: true
             },
             "{name}"
         );
         capture.stop_capture().unwrap();
     }
+}
+
+/// A picture that stands still is looked at, and no later update brings the color that a JPEG of a
+/// quarter of its resolution lost.
+#[test]
+fn a_picture_at_rest_comes_without_jpeg_from_a_server_whose_jpeg_blurs_the_color() {
+    let (listener, settings) = listen("tcp");
+    let capture = Arc::new(ScreenCapture::new());
+    let (starting, _frames) = start(&capture, settings);
+    let mut peer = Peer::accept(&listener, (64, 64));
+    starting.join().unwrap().unwrap();
+    let encodings = |jpeg| Heard::Encodings {
+        cursor: true,
+        alpha: true,
+        jpeg,
+    };
+    let picture = turbojpeg::Image {
+        pixels: &[128; 64 * 64 * 3][..],
+        width: 64,
+        pitch: 64 * 3,
+        height: 64,
+        format: turbojpeg::PixelFormat::RGB,
+    };
+    let jpeg = turbojpeg::compress(picture, 100, turbojpeg::Subsamp::Sub2x2).unwrap();
+    // Tight's word for a JPEG, and the length in groups of seven bits.
+    assert!((128..1 << 14).contains(&jpeg.len()));
+    let mut rectangle = vec![0x90, jpeg.len() as u8 | 0x80, (jpeg.len() >> 7) as u8];
+    rectangle.extend(jpeg.iter());
+    peer.update([0, 0, 64, 64], 7, &rectangle);
+    let (before, _) = peer.hear_until(|m| *m == encodings(false));
+    assert!(before.contains(&encodings(true)));
+    let every = Heard::Request {
+        incremental: false,
+        size: (64, 64),
+    };
+    assert_eq!(peer.hear(), every);
+    peer.paint((64, 64), [10, 20, 30]);
+    let (between, _) = peer.hear_until(|m| *m == encodings(true));
+    assert_eq!(between, []);
+    capture.stop_capture().unwrap();
 }
 
 /// The server's word that it has fences and continuous updates.

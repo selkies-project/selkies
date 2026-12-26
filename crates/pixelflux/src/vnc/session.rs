@@ -239,6 +239,13 @@ fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reade
                 controls.outbox.push(Outbound::Continuous);
             }
         }
+        // The first is the whole picture, which is to become exact before anybody touches it too.
+        if reader.had_coarse_color() && !peer.coarse_color.swap(true, Ordering::Relaxed) {
+            peer.busy.store(true, Ordering::Relaxed);
+        }
+        if reader.complete {
+            peer.jpeg_again().map(|told| controls.outbox.push(told));
+        }
         // Asked for ahead of the publication, which may wait for the encoder: the server gets
         // to work meanwhile.
         controls.outbox.push(Outbound::Update { whole });
@@ -252,6 +259,7 @@ fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reade
             let recent = changes[0] >= now - BUSY_WINDOW.as_nanos() as i64;
             if changes.len() == BUSY_CHANGES && recent {
                 peer.busy.store(true, Ordering::Relaxed);
+                peer.jpeg_again().map(|told| controls.outbox.push(told));
             }
         }
     }
