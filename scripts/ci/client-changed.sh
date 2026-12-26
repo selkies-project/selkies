@@ -26,6 +26,7 @@ crates="$(cargo tree --quiet --locked --target all -e all --prefix none -f '{p}'
 # shellcheck disable=SC2086  # a list of folders without spaces
 if git diff --quiet "${BASE}" HEAD -- ${crates} Cargo.toml Cargo.lock infra/client infra/windows infra/appimage \
     infra/packaging infra/bundle/toolchain.sh infra/bundle/Dockerfile scripts/ci/build-wasm.sh 'scripts/ci/*client*' \
+    scripts/ci/android-emulator.sh addons/base/fetch-verified \
     .github/workflows/client.yaml; then
     echo false
 else

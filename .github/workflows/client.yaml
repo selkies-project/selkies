@@ -129,20 +129,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Start an emulator
-        # Without an answer to any license: what the image's owner has not accepted ends the step
+        timeout-minutes: 15
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
-          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          tools="${ANDROID_HOME}/cmdline-tools/latest/bin"
-          image='system-images;android-34;default;x86_64'
-          scripts/ci/retry.sh 3 60 "${tools}/sdkmanager" --install emulator platform-tools "${image}" < /dev/null
-          echo no | "${tools}/avdmanager" create avd --name client --package "${image}" --device pixel_6
+          scripts/ci/android-emulator.sh
           echo "${ANDROID_HOME}/platform-tools" >> "${GITHUB_PATH}"
-          nohup "${ANDROID_HOME}/emulator/emulator" -avd client -no-window -no-audio -no-boot-anim -no-snapshot \
-            -gpu swiftshader_indirect > "${RUNNER_TEMP}/emulator.log" 2>&1 &
-          # shellcheck disable=SC2016  # the device's shell expands it
-          timeout 600 "${ANDROID_HOME}/platform-tools/adb" wait-for-device shell \
-            'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done' || { tail -n 40 "${RUNNER_TEMP}/emulator.log"; exit 1; }
       - name: Start the program on it
         run: scripts/ci/verify-client-android.sh out/*.apk android.png
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
