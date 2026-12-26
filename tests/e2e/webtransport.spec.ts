@@ -362,10 +362,11 @@ test.describe('webtransport', () => {
             await page.reload();
             res.check('a page loaded now takes it', await waitWsVideo(page, 30) !== null && await until(async () => (await transports()).startsWith('webtransport,webtransport')), await transports());
 
-            // By way of WebRTC, whose core the page loads itself anew for.
+            // By way of WebRTC, whose core the page loads itself anew for. The page it leaves shows a <video> too.
             await openVideoSettings(page, 'default');
+            const anew = page.waitForEvent('load', { timeout: 45_000 }).then(() => true, () => false);
             await select.selectOption('webrtc');
-            res.check('from it to WebRTC, the UDP port given up', await waitWrVideo(page, 45) !== null && await mode() === 'webrtc' && !await bound());
+            res.check('from it to WebRTC, the UDP port given up', await anew && await waitWrVideo(page, 45) !== null && await mode() === 'webrtc' && !await bound());
             await openVideoSettings(page, 'default');
             await select.selectOption('webtransport');
             res.check('and back', await until(async () => await mode() === 'webtransport' && (await transports()).startsWith('webtransport,webtransport'), 20_000) && await waitWsVideo(page, 30) !== null, await transports());
