@@ -2001,6 +2001,9 @@ pub struct UiState {
     /// What carries the session, where the host says so rather than the settings.
     #[serde(skip)]
     pub transport_in_use: Option<TransportUse>,
+    /// Whether what this server prints comes and opens unasked, where its user can be offered that.
+    #[serde(skip)]
+    pub prints_always: Option<bool>,
     /// How many displays of the session are open here, and how many it can have.
     #[serde(skip)]
     pub screens: Option<(usize, usize)>,
@@ -2159,6 +2162,7 @@ impl UiState {
             link: None,
             seamless_refusal: None,
             transport_in_use: None,
+            prints_always: None,
             screens: None,
             page_notices: Vec::new(),
             page_tools: Vec::new(),

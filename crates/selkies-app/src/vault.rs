@@ -14,7 +14,7 @@
 //! SHA-256 leaf certificate fingerprints are persisted in `tls_pins.json` through
 //! [`FilePinStore`], which implements [`selkies_client_core::TlsPinStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::place::WindowPlace;
+use crate::standing::{Server, address_of};
 
 /// Default directory leaf appended to `dirs::config_dir()` when no `--data-dir` is given.
 pub const DEFAULT_DATA_DIR_NAME: &str = "selkies-client";
@@ -144,6 +145,9 @@ pub struct ClientPreferences {
     /// The settings the user picked, by key, for the next session as well.
     #[serde(default)]
     pub picks: serde_json::Map<String, serde_json::Value>,
+    /// The servers whose printed documents the user lets in and open by themselves.
+    #[serde(default)]
+    pub takes_prints_of: BTreeSet<Server>,
 }
 
 const fn default_true() -> bool {
@@ -167,6 +171,7 @@ impl Default for ClientPreferences {
             sealskin_profiles: Vec::new(),
             window: None,
             picks: serde_json::Map::new(),
+            takes_prints_of: BTreeSet::new(),
         }
     }
 }
@@ -346,6 +351,33 @@ impl ClientVault {
         parse_grab_shortcut(&self.prefs.grab_shortcut)
     }
 
+    /// Whether the user lets in what `server` prints without being asked.
+    #[must_use]
+    pub fn takes_prints_of(&self, server: &Server) -> bool {
+        self.prefs.takes_prints_of.contains(server)
+    }
+
+    /// Keeps that the user lets in what `server` prints without being asked, and forgets what was said
+    /// of another that was at its address.
+    pub fn take_prints_of(&mut self, server: Server) -> VaultResult<()> {
+        let prints = &mut self.prefs.takes_prints_of;
+        prints.retain(|known| known.address != server.address);
+        prints.insert(server);
+        self.save_prefs()
+    }
+
+    /// Has the user asked again about what any server at `address` prints, as [`Server::address`]
+    /// says it.
+    pub fn ask_about_prints_of(&mut self, address: &str) -> VaultResult<()> {
+        let prints = &mut self.prefs.takes_prints_of;
+        let known = prints.len();
+        prints.retain(|known| known.address != address);
+        if prints.len() == known {
+            return Ok(());
+        }
+        self.save_prefs()
+    }
+
     /// Persists non-secret preferences to `prefs.json` atomically.
     pub fn save_prefs(&self) -> VaultResult<()> {
         let bytes = serde_json::to_vec_pretty(&self.prefs)?;
@@ -404,9 +436,14 @@ impl ClientVault {
         ids.find(|id| !taken(id)).unwrap_or_default()
     }
 
-    /// Forgets a host and what signs in to it.
+    /// Forgets a host, what signs in to it, and what the user let it do unasked.
     pub fn remove_host(&mut self, host_id: &str) -> VaultResult<()> {
-        self.prefs.saved_hosts.retain(|host| host.id != host_id);
+        let hosts = &mut self.prefs.saved_hosts;
+        let gone = hosts.extract_if(.., |host| host.id == host_id);
+        for address in gone.filter_map(|host| address_of(&host.url)) {
+            let prints = &mut self.prefs.takes_prints_of;
+            prints.retain(|known| known.address != address);
+        }
         self.secrets.host_auth.remove(host_id);
         // The login first: what fails in between leaves a host without one, and none without a host
         self.save_secrets()?;
@@ -889,6 +926,50 @@ mod tests {
         tampered[last] ^= 0xFF;
         fs::write(dir.0.join(SECRETS_FILE_NAME), &tampered).expect("write tampered");
         assert!(ClientVault::open(&dir.0).is_err());
+    }
+
+    #[test]
+    fn a_servers_word_to_print_goes_with_its_certificate_its_host_and_when_it_is_taken_back() {
+        let dir = std::env::temp_dir().join(format!("selkies-prints-{}", std::process::id()));
+        let server = |address: &str, certificate: Option<&str>| Server {
+            address: address.to_owned(),
+            certificate: certificate.map(str::to_owned),
+        };
+        let desk = "https://desk.example:443/team";
+        let (first, renewed) = (server(desk, Some("a")), server(desk, Some("b")));
+        let other = server("https://other.example:443", None);
+        let mut vault = ClientVault::open(&dir).expect("open vault");
+        vault.take_prints_of(first.clone()).expect("kept");
+        vault.take_prints_of(other.clone()).expect("kept");
+        assert!(vault.takes_prints_of(&first) && !vault.takes_prints_of(&renewed));
+        // One word for an address: the certificate it had before is no longer let in.
+        vault.take_prints_of(renewed.clone()).expect("kept");
+        let mut vault = ClientVault::open(&dir).expect("open vault");
+        assert!(!vault.takes_prints_of(&first) && vault.takes_prints_of(&renewed));
+
+        let host = |id: &str, url: &str| SavedHost {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            url: url.to_owned(),
+            transport: selkies_client_core::TransportKind::WebSockets,
+            tls_fingerprint: None,
+            last_connected_ms: None,
+        };
+        let desk = host("desk", "https://desk.example/team/");
+        vault.upsert_host(desk, None).expect("kept");
+        vault
+            .upsert_host(host("more", "https://more.example"), None)
+            .expect("kept");
+        vault.remove_host("more").expect("forgotten");
+        assert!(vault.takes_prints_of(&renewed));
+        vault.remove_host("desk").expect("forgotten");
+        assert!(!vault.takes_prints_of(&renewed) && vault.takes_prints_of(&other));
+        vault
+            .ask_about_prints_of(&other.address)
+            .expect("taken back");
+        let vault = ClientVault::open(&dir).expect("open vault");
+        assert!(vault.prefs.takes_prints_of.is_empty());
+        std::fs::remove_dir_all(&dir).expect("removed");
     }
 
     #[test]

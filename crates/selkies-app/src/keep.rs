@@ -33,6 +33,9 @@ const LOOKED_AT: u64 = 16 << 20;
 
 /// The folder downloads go in.
 pub fn downloads() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("selkies-app-test-downloads");
+    }
     dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(std::env::temp_dir)

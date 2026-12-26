@@ -778,8 +778,13 @@ impl SelkiesHttpClient {
     }
 }
 
-/// Normalizes `endpoint` into `(http(s) base_url, subfolder_prefix, "host:port")`.
-fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
+/// Normalizes `endpoint` into `(http(s) base_url, subfolder_prefix, "host:port")`, by the last of which
+/// a certificate is trusted.
+///
+/// # Errors
+///
+/// Where it is no address of a server.
+pub fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
     let mut url = Url::parse(endpoint.trim())
         .map_err(|e| ClientCoreError::InvalidUrl(format!("{endpoint:?}: {e}")))?;
     match url.scheme() {

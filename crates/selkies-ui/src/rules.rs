@@ -224,6 +224,7 @@ impl UiState {
                 | "clipboard_seamless"
                 | "clipboard_send"
                 | "clipboard_receive"
+                | "print_auto"
                 | "keyboard_shortcuts"
         ))
     }
@@ -385,6 +386,8 @@ impl UiState {
                 "trackpad_mode" | "trackpad_speed" | "touch_scroll" => {
                     device.browser || device.touch
                 }
+                // A page has its own card for what is printed.
+                "print_auto" => !device.browser && self.allows("printing_enabled"),
                 // The program does this on a desktop alone so far.
                 "media_keys" | "keyboard_shortcuts" => !self.is_phone(),
                 "audio_input" => self.renderable().microphone_toggle,

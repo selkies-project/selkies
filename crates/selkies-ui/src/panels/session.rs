@@ -224,6 +224,9 @@ pub(super) fn session(make: &Make<'_>) -> Vec<Node> {
     if primary && r.clipboard {
         out.extend(make.card("clipboard", "sections.clipboard.title", clipboard(make)));
     }
+    if primary {
+        out.extend(make.card("printing", "sections.printing.title", printing(make)));
+    }
     if primary && r.sharing {
         out.extend(make.card("sharing", "sections.sharing.title", sharing(make)));
     }
@@ -477,6 +480,25 @@ fn clipboard(make: &Make<'_>) -> Vec<Node> {
         out.push(Node::text("clipboard:text", clean(&held.text), Prose::Body));
     }
     out
+}
+
+/// Whether documents printed in the session come by themselves, and whether this server's do unasked.
+fn printing(make: &Make<'_>) -> Vec<Node> {
+    let auto = make.switch("print_auto", "sections.printing.automaticLabel", "");
+    let always = make.s.prints_always.map(|on| {
+        let command = UiCommand::SetSetting {
+            key: "print_always".to_owned(),
+            value: json!(!on),
+        };
+        Node::new(
+            "print:always",
+            make.words("client.printsAlways"),
+            What::Switch { on },
+        )
+        .acting(Act::Run(command))
+        .sharing(230.0)
+    });
+    auto.into_iter().chain(always).collect()
 }
 
 /// The links that let others in, and what each who came may do.

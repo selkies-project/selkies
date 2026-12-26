@@ -102,14 +102,18 @@ use crate::failure::{Unopened, shown};
 use crate::keep::{clear_downloads, downloads, keep};
 use crate::painter::Painter;
 use crate::place::WindowPlace;
+use crate::printing::{NotTaken, Printing};
 use crate::sent;
+use crate::standing::{self, Server};
 use crate::taken;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
     parse_grab_shortcut,
 };
+use prints::Said;
 
 mod paste;
+mod prints;
 
 /// How long the session's windows stay as they were while its connection is opened again.
 const SEAMLESS_WITHOUT_CONNECTION: Duration = Duration::from_secs(5);
@@ -410,6 +414,12 @@ enum SessionUpdate {
         /// How often the clipboard had changed as the user asked for them.
         since: u64,
     },
+    /// A printed document is here, with how many bytes, was somebody else's by then, or did not come.
+    PrintTaken(std::result::Result<Option<(PathBuf, u64)>, NotTaken>),
+    /// No program opened a document that is here.
+    NotOpened(PathBuf),
+    /// The server the user lets print unasked has shown that it is that one, or has not.
+    LetPrint(std::result::Result<Server, NotTaken>),
     /// Files went up into a folder, or did not.
     FilesSent {
         folder: String,
@@ -548,6 +558,10 @@ pub struct FrontController {
     held_keys: Mutex<paste::Held<Option<String>>>,
     /// The files last copied in the session, until the user asks for them.
     copied_files: Copies,
+    /// The session's printed documents, which wait for the user's word or are on their way here.
+    printing: Printing,
+    /// The last notice of each [`Said`], and how many it stands for.
+    said: BTreeMap<Said, (u64, u32)>,
     runtime: Arc<Runtime>,
     session: Option<ActiveSession>,
     /// What the session's queue had no room for.
@@ -627,7 +641,7 @@ fn caret_of(told: &str) -> Option<(String, [f32; 4])> {
 }
 
 /// What passes with the session, or is kept elsewhere, and so is not a setting to keep.
-const PASSING: [&str; 12] = [
+const PASSING: &[&str] = &[
     heard::DEMAND,
     "certificate",
     "keep_login",
@@ -636,6 +650,9 @@ const PASSING: [&str; 12] = [
     "gaming_mode",
     "grab_shortcut",
     "link",
+    "print_always",
+    "print_document",
+    "print_forget",
     "theme_dark",
     "viewer_grant_input",
     "viewer_grant_pad",
@@ -800,6 +817,8 @@ impl FrontController {
             focused: false,
             held_keys: Mutex::default(),
             copied_files,
+            printing: Printing::default(),
+            said: BTreeMap::new(),
             runtime,
             session: None,
             backlog: Mutex::default(),
@@ -1416,6 +1435,8 @@ impl FrontController {
         self.heard = heard::Heard::default();
         *self.held_keys.lock() = paste::Held::default();
         self.copied_files.begin();
+        let server = standing::address_of(&config.endpoint).unwrap_or_default();
+        self.printing.begin(&server);
         self.runtime.spawn(async move {
             run_background_session(
                 session_config,
@@ -1507,10 +1528,12 @@ impl FrontController {
             mode: now.mode.clone(),
         });
         let tools = self.tools();
+        let prints = self.may_print_always().then(|| self.prints_always());
         let state = &mut self.ui.state;
         let same = state.certificate == certificate
             && state.page_tools == tools
             && state.link == link
+            && state.prints_always == prints
             && state.seamless_refusal == refusal
             && state.screens == screens
             && state.transport_in_use == in_use;
@@ -1525,6 +1548,7 @@ impl FrontController {
             state.seamless_refusal = refusal;
             state.screens = screens;
             state.transport_in_use = in_use;
+            state.prints_always = prints;
             self.ui.rebuild();
             // What was drawn since the answer still has the question on it.
             self.ui.mark_dirty();
@@ -1584,6 +1608,7 @@ impl FrontController {
         *self.held_keys.lock() = paste::Held::default();
         self.copied_files.begin();
         self.drop_copied_notice();
+        self.end_prints();
         self.end_seamless();
         self.active_sealskin_session_id = None;
         self.latest_video = None;
@@ -1864,6 +1889,9 @@ impl FrontController {
                 }
             }
             UiCommand::DownloadFile { path } => {
+                if self.pick_print(&path) {
+                    return;
+                }
                 if let Some(session) = &self.session {
                     let _ = session.cmd_tx.try_send(SessionCommand::DownloadFile(path));
                 }
@@ -1876,7 +1904,8 @@ impl FrontController {
                 }
             }
             UiCommand::PageTool(id) => self.use_tool(&id),
-            UiCommand::UsePageNotice(_) | UiCommand::ClosePageNotice(_) => {}
+            UiCommand::UsePageNotice(id) => self.answer_print_notice(&id, "open"),
+            UiCommand::ClosePageNotice(id) => self.answer_print_notice(&id, "later"),
             UiCommand::Machine(what) => self.send_control(format!("vm,{what}")),
             UiCommand::CopyText(text) => self.pending_actions.push(WindowAction::CopyText(text)),
             UiCommand::Diagnostics(what) => self.hand_diagnostics(&what),
@@ -2134,8 +2163,21 @@ impl FrontController {
     where
         T: Future<Output = Option<SessionUpdate>> + Send + 'static,
     {
+        self.with_http_of(None, task)
+    }
+
+    /// The same, with `server` alone where one is given and not with whatever answers in its place.
+    fn with_http_of<T>(
+        &self,
+        server: Option<&Server>,
+        task: impl FnOnce(SelkiesHttpClient) -> T,
+    ) -> Option<AbortHandle>
+    where
+        T: Future<Output = Option<SessionUpdate>> + Send + 'static,
+    {
         let session = self.session.as_ref()?;
-        let http = SelkiesHttpClient::new(&session.config).ok()?;
+        let alone = server.map(|server| server.alone(&session.config));
+        let http = SelkiesHttpClient::new(alone.as_ref().unwrap_or(&session.config)).ok()?;
         let (tx, task) = (session.update_tx.clone(), task(http));
         let task = self.runtime.spawn(async move {
             if let Some(update) = task.await {
@@ -2239,17 +2281,10 @@ impl FrontController {
                 true
             }
             "print_document" => {
-                let name = word("name");
-                self.with_http(|http| async move {
-                    let mut route = url::Url::parse("http://localhost/api/print").ok()?;
-                    route.path_segments_mut().ok()?.push(&name);
-                    let taken = http.fetch(route.path()).await.map_err(|e| e.to_string());
-                    let kept = taken.and_then(|bytes| {
-                        keep(&downloads(), &name, &bytes).map_err(|e| e.to_string())
-                    });
-                    Some(SessionUpdate::FileDownloaded(kept))
-                });
-                false
+                if let Err(why) = self.printing.hear(message) {
+                    self.say_once(Said::PrintRefused, &why);
+                }
+                self.print_next()
             }
             "stream_stats" => {
                 self.hear_figures(message);
@@ -2288,7 +2323,7 @@ impl FrontController {
         match self.copied_files.offer(files) {
             Ok(Some((id, about))) => self.ask_copied(&about, "files.download", id, "open"),
             Ok(None) => {}
-            Err(why) => self.notice(ToastLevel::Warn, "client.failed", &why),
+            Err(why) => self.say_once(Said::CopyRefused, &why),
         }
         true
     }
@@ -2688,6 +2723,13 @@ impl FrontController {
             heard::DEMAND => self.grant_demand(),
             "keep_login" => self.keep_login(value.as_str().unwrap_or_default()),
             "copied_files" => self.answer_copied_files(&value),
+            "print_document" => self.answer_prints(&value),
+            "print_always" => self.set_prints_always(value == Value::Bool(true)),
+            "print_forget" => {
+                if let Some(address) = value.as_str() {
+                    self.ask_about_prints_of(address);
+                }
+            }
             "certificate" => match value.as_str() {
                 Some("trust") => self.trust_certificate(),
                 Some("cancel") => self.refuse_certificate(),
@@ -2977,6 +3019,7 @@ impl FrontController {
     /// Tells the clipboard what may cross, and the user what did not.
     pub fn poll_local_clipboard(&mut self) {
         self.tend_copied_files();
+        self.print_next();
         // The server says what it allows with its settings.
         if self.ui.state.settings.server_setting("encoder").is_none() {
             return;
@@ -3063,6 +3106,7 @@ impl FrontController {
             }
             SessionUpdate::ConnectionFailed(failure) => {
                 self.end_seamless();
+                self.end_prints();
                 self.drop_offers();
                 self.ui.state.say_lost(false);
                 let tried = self.session.take().map(|session| session.config);
@@ -3109,6 +3153,7 @@ impl FrontController {
                     }
                     ConnectionStatus::Disconnected => {
                         self.end_seamless();
+                        self.end_prints();
                         self.mode = FrontMode::Hub;
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                         self.pending_actions
@@ -3116,6 +3161,7 @@ impl FrontController {
                     }
                     ConnectionStatus::Failed => {
                         self.end_seamless();
+                        self.end_prints();
                         self.mode = FrontMode::Error("session closed unexpectedly".to_owned());
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                         self.pending_actions
@@ -3281,6 +3327,7 @@ impl FrontController {
                                 mtime: e.mtime,
                             })
                             .collect();
+                        self.list_prints();
                     }
                     Err(err) => {
                         self.ui.state.files.error = Some(err);
@@ -3334,6 +3381,18 @@ impl FrontController {
             }
             SessionUpdate::CopiedFilesTaken { id, taken, since } => {
                 self.take_in_copied_files(id, taken, since);
+                true
+            }
+            SessionUpdate::LetPrint(result) => {
+                self.let_print(result);
+                true
+            }
+            SessionUpdate::PrintTaken(result) => {
+                self.take_in_print(result);
+                true
+            }
+            SessionUpdate::NotOpened(path) => {
+                self.say_not_opened(&path);
                 true
             }
             SessionUpdate::AppsCatalogLoaded(result) => {
@@ -5191,6 +5250,179 @@ mod tests {
         assert_eq!(front.ui.state.toasts.last().expect("one").id, notice);
         front.execute_ui_command(stop);
         assert_eq!(front.copied_files.under_way(), None);
+    }
+
+    #[test]
+    fn a_printed_document_waits_for_the_users_word_on_its_server() {
+        let dir = TempDirGuard::new("prints");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<SessionCommand>(4);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(4, &front.painter);
+        // Nobody listens there, and what is told of a server comes from the test alone.
+        let mut config = ClientConfig::new("https://127.0.0.1:1/desk");
+        config.tls_fingerprint = Some(format!("sha256:{}", "a".repeat(64)));
+        let server = Server::of(&config).expect("known by its certificate");
+        front.session = Some(ActiveSession {
+            config,
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::default(),
+        });
+        let print = |front: &mut FrontController, name: &str| {
+            let told = json!({"type": "print_document", "name": name, "size_bytes": 1_500});
+            front.apply_session_update(SessionUpdate::ControlText(told.to_string()))
+        };
+        // What the question's notice says, and its number.
+        let asked = |front: &FrontController| {
+            let notices = &front.ui.state.page_notices;
+            assert!(notices.len() <= 1, "one notice of all");
+            let notice = notices.first()?;
+            assert_eq!((notice.action.as_str(), notice.closable), ("Open", true));
+            Some((notice.message.clone(), front.print_question()?.id))
+        };
+        let press = |front: &mut FrontController, button: &str| {
+            std::thread::sleep(Duration::from_millis(550));
+            let notice = front.ui.state.page_notices.first().expect("a notice");
+            let id = format!("notice:{}:{button}", notice.id);
+            front.ui.rebuild();
+            front.handle_ui_input(&UiInput::Use { id });
+        };
+        assert!(print(&mut front, "a.pdf"));
+        assert!(print(&mut front, "b.pdf"));
+        let (words, _) = asked(&front).expect("a question");
+        assert_eq!(words, "Printing: a.pdf, b.pdf (2, 3.0 KB)");
+        // They are among the files of the top folder as well, and not of another.
+        let listed = |front: &FrontController| {
+            let entries = front.ui.state.files.entries.iter();
+            entries.map(|file| file.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&front), ["a.pdf", "b.pdf"]);
+        let browsed = |path: &str| SessionUpdate::FilesBrowsed {
+            path: path.to_owned(),
+            result: Ok(BrowseResponse::default()),
+        };
+        front.apply_session_update(browsed("trip"));
+        assert!(listed(&front).is_empty());
+        front.apply_session_update(browsed(""));
+        assert_eq!(listed(&front).len(), 2);
+
+        press(&mut front, "close");
+        assert_eq!(asked(&front), None);
+        assert!(!print(&mut front, "c.pdf") || asked(&front).is_none());
+        assert_eq!(listed(&front).len(), 3, "they wait");
+        let one = front.ui.state.files.entries[1].path.clone();
+        front.execute_ui_command(UiCommand::DownloadFile { path: one });
+        assert_eq!(listed(&front), ["a.pdf", "c.pdf"], "it is on its way");
+        front.apply_session_update(SessionUpdate::PrintTaken(Ok(None)));
+
+        // Another session, with a server of which nothing is held.
+        front.printing.begin("https://another");
+        let set = |front: &mut FrontController, key: &str, value: Value| {
+            let key = key.to_owned();
+            front.execute_ui_command(UiCommand::SetSetting { key, value });
+        };
+        assert!(print(&mut front, "d.pdf"));
+        let (_, id) = asked(&front).expect("a question");
+        let always = |id: u64| json!({"id": id, "answer": "always"});
+        set(&mut front, "print_document", always(id));
+        assert!(
+            asked(&front).is_some(),
+            "it was there for no time to be read"
+        );
+        std::thread::sleep(Duration::from_millis(550));
+        assert!(front.may_print_always());
+        set(&mut front, "print_document", always(id));
+        assert_eq!(asked(&front), None);
+        assert!(!front.prints_always(), "it has not shown who it is yet");
+        front.apply_session_update(SessionUpdate::LetPrint(Err(NotTaken::AnotherServer)));
+        assert!(!front.prints_always());
+        front.apply_session_update(SessionUpdate::LetPrint(Ok(server.clone())));
+        assert!(front.prints_always());
+        let kept = ClientVault::open(&dir.0).expect("open vault");
+        assert!(kept.takes_prints_of(&server));
+        assert!(kept.prefs.picks.is_empty());
+
+        // What did not come is asked about again, and said in one notice however often, the word
+        // that failed above included.
+        let toasts = |front: &FrontController, words: &str| {
+            let toasts = front.ui.state.toasts.iter();
+            let said = toasts.filter(|toast| toast.message.contains(words));
+            said.map(|toast| toast.message.clone()).collect::<Vec<_>>()
+        };
+        for _ in 0..3 {
+            let failed = NotTaken::Failed("no room".to_owned());
+            front.apply_session_update(SessionUpdate::PrintTaken(Err(failed)));
+        }
+        assert_eq!(toasts(&front, "no room"), ["Failed: no room (4)"]);
+        let (words, _) = asked(&front).expect("asked again");
+        assert_eq!(words, "Printing: d.pdf (1.5 KB)");
+        for size in [10_u64 << 30, 11 << 30] {
+            let told = json!({"type": "print_document", "name": "all.pdf", "size_bytes": size});
+            front.apply_session_update(SessionUpdate::ControlText(told.to_string()));
+        }
+        assert_eq!(toasts(&front, "all.pdf").len(), 1);
+        let file = PathBuf::from("/home/me/a.pdf");
+        front.apply_session_update(SessionUpdate::NotOpened(file));
+        let said = "No program opened the printed document: a.pdf (/home/me)";
+        assert_eq!(toasts(&front, said).len(), 1);
+
+        // Another server answers at the same port by now, or the user takes the word back.
+        let trusted = |front: &mut FrontController, digit: &str| {
+            let config = &mut front.session.as_mut().expect("a session").config;
+            config.tls_fingerprint = Some(format!("sha256:{}", digit.repeat(64)));
+        };
+        trusted(&mut front, "b");
+        assert!(!front.prints_always());
+        trusted(&mut front, "a");
+        front.tell_interface();
+        assert_eq!(front.ui.state.prints_always, Some(true));
+        set(&mut front, "print_always", json!(false));
+        assert!(!front.prints_always());
+        front.apply_session_update(SessionUpdate::LetPrint(Ok(server.clone())));
+        set(&mut front, "print_forget", json!(server.address));
+        assert!(!front.prints_always());
+        front.tell_interface();
+        assert_eq!(front.ui.state.prints_always, Some(false));
+        front.apply_session_update(SessionUpdate::LetPrint(Ok(server)));
+        // Over plain HTTP the answer opens what it named, and is no word that stands.
+        let config = ClientConfig::new("http://127.0.0.1:1");
+        front.session.as_mut().expect("a session").config = config;
+        assert!(!front.prints_always() && !front.may_print_always());
+        front.tell_interface();
+        assert_eq!(front.ui.state.prints_always, None);
+        std::thread::sleep(Duration::from_millis(550));
+        let (_, id) = asked(&front).expect("it stands");
+        set(&mut front, "print_document", always(id));
+        assert_eq!(asked(&front), None);
+        assert_eq!(front.vault.prefs.takes_prints_of.len(), 1);
+        front.apply_session_update(SessionUpdate::PrintTaken(Ok(None)));
+
+        // Who wants none by themselves is told once, and finds them among the files.
+        set(&mut front, "print_auto", json!(false));
+        let settings = &mut front.ui.state.settings;
+        settings.set_client_override("print_auto", json!(false), true);
+        for name in ["e.pdf", "f.pdf"] {
+            print(&mut front, name);
+            assert_eq!(asked(&front), None);
+        }
+        assert_eq!(toasts(&front, "wait among the files").len(), 1);
+        assert_eq!(listed(&front), ["e.pdf", "f.pdf"]);
+        let off = json!({"printing_enabled": {"value": false}});
+        let off = parse_server_settings_map(off.as_object().expect("an object"));
+        front.ui.state.settings.apply_server_settings(off);
+        print(&mut front, "g.pdf");
+        assert!(listed(&front).is_empty());
+        front.disconnect();
+        assert_eq!(asked(&front), None);
     }
 
     fn encode_test_png(width: u32, height: u32, color_type: PngColorType, data: &[u8]) -> Vec<u8> {

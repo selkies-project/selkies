@@ -68,6 +68,7 @@ mod permission;
 pub mod picture;
 #[cfg(not(target_family = "wasm"))]
 pub mod place;
+pub mod printing;
 #[cfg(not(target_family = "wasm"))]
 pub mod seamless;
 pub mod sent;
@@ -77,12 +78,14 @@ mod soft_keys;
 mod sound_devices;
 #[cfg(target_os = "ios")]
 mod sound_session;
+pub mod standing;
 #[cfg(not(target_family = "wasm"))]
 pub mod surface;
 #[cfg(not(target_family = "wasm"))]
 pub mod system_type;
 pub mod taken;
 pub mod vault;
+mod viewer;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
 mod voice;
 #[cfg(target_os = "android")]
