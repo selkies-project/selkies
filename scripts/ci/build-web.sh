@@ -29,7 +29,8 @@ npm_install() {
 (cd web/selkies-dashboard && npm_install && SELKIES_INJECT=1 npm run build)
 
 # Build the opt-in pure-Rust WebAssembly UI module alongside the legacy dashboard.
-cargo build --release -p selkies-ui-wasm --target wasm32-unknown-unknown
+# For its size: a page loads it, and it draws as fast as built for speed.
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --release -p selkies-ui-wasm --target wasm32-unknown-unknown
 
 # .gitignore keeps dist out of git; it is generated here
 rm -rf dist/web
