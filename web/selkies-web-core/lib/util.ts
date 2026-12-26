@@ -17,6 +17,7 @@ import { H264_ANNEXB_SAMPLE, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS, TEN_B
 import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
 import { keepForReload, outlastsPage } from './page-storage.ts';
+import { queryViewOnly } from './page-url.ts';
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
 /** A FIFO queue over an array. */
@@ -545,10 +546,12 @@ export function displayIdForNumber(number: number): string {
 /**
  * The display this tab last selected on a clean URL, so a reload keeps the
  * monitor the user switched to without putting a display keyword in the URL.
- * A fragment naming a display still wins at load.
+ * A fragment naming a display still wins at load, and a link to view one says
+ * itself which, so what a controller's page selected in the tab is not for it.
  * @returns The stored selection, or null where there is none or storage is unavailable.
  */
 export function selectedDisplayId(): SelectedDisplayId | null {
+  if (queryViewOnly()) return null;
   try {
     const value = window.sessionStorage.getItem(`${getStorageAppName()}_selected_display`);
     return typeof value === 'string' && isDisplayId(value) ? value : null;

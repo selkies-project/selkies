@@ -196,6 +196,11 @@ for (const browser of ['working', 'refused', 'full'] as const) {
     await loadPage(browser);
     displays.push((await importUtil()).selectedDisplayId());
     check(`${browser} storage: a page that reloads onto another display finds it`, displays.join() === ',display2,primary,display3', displays);
+    await loadPage(browser);
+    Object.assign(globalThis.location, { search: '?view=1' });
+    const viewed = (await importUtil()).selectedDisplayId();
+    Object.assign(globalThis.location, { search: '' });
+    check(`${browser} storage: a link to view opened in that tab is not for that display`, viewed === null, viewed);
 }
 
 for (const browser of ['working', 'refused', 'full'] as const) {
