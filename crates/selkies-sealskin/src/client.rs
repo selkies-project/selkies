@@ -33,6 +33,7 @@ use hyper_util::rt::TokioExecutor;
 use selkies_client_core::tls::build_rustls_client_config;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -236,11 +237,11 @@ pub struct LaunchFileRequest {
     /// Application identifier to launch.
     #[serde(rename = "application_id", alias = "app_id")]
     pub app_id: String,
-    /// Uploaded or server-visible file path to open in the launched application.
-    pub file_path: String,
-    /// Optional chunked-upload identifier returned by [`SealSkinClient::upload_in_chunks`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub upload_id: Option<String>,
+    /// The file, as [`SealSkinClient::upload`] left it.
+    #[serde(flatten)]
+    pub file: Uploaded,
+    /// Whether the application opens the file, or only finds it among the session's.
+    pub open_file_on_launch: bool,
     /// Optional persistent home directory name.
     #[serde(
         rename = "home_name",
@@ -346,66 +347,16 @@ pub struct LaunchResult {
     pub status: String,
 }
 
-/// Request payload for `POST /api/sessions/{session_id}/send_file`.
+/// A file whose chunks the server holds, as [`SealSkinClient::upload`] sent them, until a session
+/// takes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendFileRequest {
-    /// Target file name inside the session.
+pub struct Uploaded {
+    /// The name the file is to have.
     pub filename: String,
-    /// Optional server-side path returned by chunked upload.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
-    /// Optional upload identifier returned by [`SealSkinClient::upload_in_chunks`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub upload_id: Option<String>,
-    /// Optional inline base64 file content for small files.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_base64: Option<String>,
-}
-
-/// Response payload from `POST /api/sessions/{session_id}/send_file`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendFileResponse {
-    /// Delivery status string (for example `"ok"`).
-    #[serde(default)]
-    pub status: String,
-    /// Optional destination path inside the session.
-    #[serde(default)]
-    pub path: Option<String>,
-    /// Optional status message.
-    #[serde(default)]
-    pub message: Option<String>,
-}
-
-/// Persistent home directory descriptor returned by `/api/homedirs`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HomeDir {
-    /// Unique home directory name.
-    pub name: String,
-    /// Optional disk usage in bytes.
-    #[serde(default)]
-    pub size_bytes: Option<u64>,
-    /// Optional creation or modification timestamp (accepts ISO strings or UNIX epoch numbers).
-    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
-    pub created_at: Option<String>,
-    /// Additional server metadata.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-/// Result returned after [`SealSkinClient::upload_in_chunks`] finishes all chunks.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UploadResult {
-    /// Server-assigned upload identifier.
+    /// The server's name for the upload.
     pub upload_id: String,
-    /// Original file name.
-    pub filename: String,
-    /// Optional server-side file path ready for `launch_file` or `send_file_to_session`.
-    #[serde(default)]
-    pub file_path: Option<String>,
-    /// Total bytes uploaded across all chunks.
-    pub bytes_uploaded: usize,
-    /// Total chunk count transmitted.
-    pub chunks_uploaded: usize,
+    /// How many chunks it came in.
+    pub total_chunks: u64,
 }
 
 #[derive(Deserialize)]
@@ -426,18 +377,14 @@ enum SessionsWire {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum HomeDirsWire {
-    List(Vec<HomeDir>),
-    Wrapped { homedirs: Vec<HomeDir> },
+struct HomeDirsWire {
+    home_dirs: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct UploadInitiateRequest<'a> {
     filename: &'a str,
-    total_size: usize,
-    total_chunks: usize,
-    chunk_size: usize,
+    total_size: u64,
 }
 
 #[derive(Deserialize)]
@@ -448,19 +395,13 @@ struct UploadInitiateResponse {
 #[derive(Serialize)]
 struct UploadChunkRequest<'a> {
     upload_id: &'a str,
-    chunk_index: usize,
-    total_chunks: usize,
+    chunk_index: u64,
     #[serde(rename = "chunk_data_b64")]
     data: String,
 }
 
-#[derive(Deserialize, Default)]
-struct UploadChunkResponse {
-    #[serde(default)]
-    file_path: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-}
+/// The bytes of a file that go in one request. The server takes up to 8 MiB.
+const CHUNK: u64 = 1024 * 1024;
 
 /// Authenticated async HTTP/HTTPS client for the SealSkin end-user API.
 #[derive(Clone)]
@@ -920,17 +861,15 @@ impl SealSkinClient {
         Ok(())
     }
 
-    /// Delivers a file reference or inline payload to a running session via
+    /// Puts an uploaded file among the files of a running session via
     /// `POST /api/sessions/{session_id}/send_file`.
-    pub async fn send_file_to_session(
-        &self,
-        session_id: &str,
-        req: &SendFileRequest,
-    ) -> Result<SendFileResponse> {
+    pub async fn send_file_to_session(&self, session_id: &str, file: &Uploaded) -> Result<()> {
         let segment = validate_path_segment("session_id", session_id)?;
         let route = format!("/api/sessions/{segment}/send_file");
-        self.request_json(Method::POST, &route, Some(req), &[])
-            .await
+        let _: serde_json::Value = self
+            .request_json_or_empty(Method::POST, &route, Some(file), &[])
+            .await?;
+        Ok(())
     }
 
     /// Fetches a session thumbnail/screenshot image via `GET /api/sessions/{session_id}/screenshot`.
@@ -944,26 +883,25 @@ impl SealSkinClient {
         decode_screenshot_payload(raw)
     }
 
-    /// Lists user persistent home directories via `GET /api/homedirs`.
-    pub async fn list_homedirs(&self) -> Result<Vec<HomeDir>> {
+    /// The names of the user's home directories, via `GET /api/homedirs`.
+    pub async fn list_homedirs(&self) -> Result<Vec<String>> {
         let wire: HomeDirsWire = self
             .request_json::<(), _>(Method::GET, "/api/homedirs", None, &[])
             .await?;
-        Ok(match wire {
-            HomeDirsWire::List(dirs) => dirs,
-            HomeDirsWire::Wrapped { homedirs } => homedirs,
-        })
+        Ok(wire.home_dirs)
     }
 
-    /// Creates a new persistent home directory via `POST /api/homedirs`.
-    pub async fn create_homedir(&self, name: &str) -> Result<HomeDir> {
-        let clean = validate_path_segment("homedir", name)?;
-        let payload = serde_json::json!({ "name": clean });
-        self.request_json(Method::POST, "/api/homedirs", Some(&payload), &[])
-            .await
+    /// Creates a home directory via `POST /api/homedirs`. Its name takes letters and digits of
+    /// ASCII, `_`, and `-`.
+    pub async fn create_homedir(&self, name: &str) -> Result<()> {
+        let payload = serde_json::json!({ "home_name": validate_path_segment("home", name)? });
+        let _: serde_json::Value = self
+            .request_json_or_empty(Method::POST, "/api/homedirs", Some(&payload), &[])
+            .await?;
+        Ok(())
     }
 
-    /// Deletes a persistent home directory via `DELETE /api/homedirs/{name}`.
+    /// Deletes a home directory, and what is in it, via `DELETE /api/homedirs/{name}`.
     pub async fn delete_homedir(&self, name: &str) -> Result<()> {
         let clean = validate_path_segment("homedir", name)?;
         let route = format!("/api/homedirs/{clean}");
@@ -973,72 +911,67 @@ impl SealSkinClient {
         Ok(())
     }
 
-    /// Uploads a file in bounded chunks via `POST /api/upload/initiate` followed by sequential
-    /// `POST /api/upload/chunk` requests.
-    pub async fn upload_in_chunks(
+    /// Uploads the `size` bytes of `file` in chunks, for a session to take
+    /// ([`Self::send_file_to_session`], [`LaunchFileRequest`]). `sent` hears how many are there after
+    /// each chunk. What came of an upload that fails is given up.
+    ///
+    /// # Errors
+    ///
+    /// Where the server refuses it, and where `file` ends before its `size`.
+    pub async fn upload(
         &self,
         filename: &str,
-        data: &[u8],
-        chunk_size: usize,
-    ) -> Result<UploadResult> {
-        let clean_name = validate_path_segment("filename", filename)?;
-        if chunk_size == 0 {
-            return Err(SealSkinError::Protocol(
-                "upload chunk_size must be greater than zero".to_owned(),
-            ));
-        }
-
-        let total_chunks = if data.is_empty() {
-            1
-        } else {
-            data.len().div_ceil(chunk_size)
+        size: u64,
+        mut file: impl AsyncRead + Unpin,
+        mut sent: impl FnMut(u64),
+    ) -> Result<Uploaded> {
+        let request = UploadInitiateRequest {
+            filename,
+            total_size: size,
         };
-        let init_req = UploadInitiateRequest {
-            filename: clean_name,
-            total_size: data.len(),
-            total_chunks,
-            chunk_size,
-        };
-        let init_resp: UploadInitiateResponse = self
-            .request_json(Method::POST, "/api/upload/initiate", Some(&init_req), &[])
+        let begun: UploadInitiateResponse = self
+            .request_json(Method::POST, "/api/upload/initiate", Some(&request), &[])
             .await?;
-
-        let mut last_path: Option<String> = None;
-        if data.is_empty() {
-            let chunk_req = UploadChunkRequest {
-                upload_id: &init_resp.upload_id,
-                chunk_index: 0,
-                total_chunks: 1,
-                data: String::new(),
-            };
-            let resp: UploadChunkResponse = self
-                .request_json(Method::POST, "/api/upload/chunk", Some(&chunk_req), &[])
-                .await?;
-            last_path = resp.file_path.or(resp.path);
-        } else {
-            for (index, chunk) in data.chunks(chunk_size).enumerate() {
-                let chunk_req = UploadChunkRequest {
-                    upload_id: &init_resp.upload_id,
-                    chunk_index: index,
-                    total_chunks,
+        let uploaded = Uploaded {
+            filename: filename.to_owned(),
+            upload_id: begun.upload_id,
+            total_chunks: size.div_ceil(CHUNK).max(1),
+        };
+        let chunks = async {
+            let mut left = size;
+            for chunk_index in 0..uploaded.total_chunks {
+                let mut chunk = vec![0; left.min(CHUNK) as usize];
+                file.read_exact(&mut chunk)
+                    .await
+                    .map_err(|err| SealSkinError::Protocol(format!("{filename}: {err}")))?;
+                left -= chunk.len() as u64;
+                let request = UploadChunkRequest {
+                    upload_id: &uploaded.upload_id,
+                    chunk_index,
                     data: BASE64.encode(chunk),
                 };
-                let resp: UploadChunkResponse = self
-                    .request_json(Method::POST, "/api/upload/chunk", Some(&chunk_req), &[])
+                let _: serde_json::Value = self
+                    .request_json_or_empty(Method::POST, "/api/upload/chunk", Some(&request), &[])
                     .await?;
-                if let Some(path) = resp.file_path.or(resp.path) {
-                    last_path = Some(path);
-                }
+                sent(size - left);
             }
+            Ok(())
+        };
+        if let Err(err) = chunks.await {
+            if let Ok(id) = validate_path_segment("upload_id", &uploaded.upload_id) {
+                let route = format!("/api/upload/{id}");
+                let _ = self
+                    .request_json_or_empty::<(), serde_json::Value>(
+                        Method::DELETE,
+                        &route,
+                        None,
+                        &[],
+                    )
+                    .await;
+            }
+            return Err(err);
         }
-
-        Ok(UploadResult {
-            upload_id: init_resp.upload_id,
-            filename: clean_name.to_owned(),
-            file_path: last_path,
-            bytes_uploaded: data.len(),
-            chunks_uploaded: total_chunks,
-        })
+        Ok(uploaded)
     }
 
     /// Performs an E2EE v2 handshake if no session is cached (or if `force_refresh` is `true`).
