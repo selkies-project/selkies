@@ -1,0 +1,809 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Encrypted local configuration, credential vault, and persistent TOFU TLS pin store.
+//!
+//! Non-secret UI preferences (active shell, theme, grab shortcut, activator coordinates, saved
+//! host metadata, and SealSkin server descriptors) live in `prefs.json` under the application
+//! data directory. Sensitive credentials (Selkies passwords/tokens and SealSkin Application Keys
+//! or Key-File metadata) are encrypted at rest in `vault.enc` using `aws-lc-rs` `AES-256-GCM`
+//! with a 32-byte key stored in `vault.key` (`0600` permissions on Unix). Trust-On-First-Use
+//! SHA-256 leaf certificate fingerprints are persisted in `tls_pins.json` through
+//! [`FilePinStore`], which implements [`selkies_client_core::TlsPinStore`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
+use aws_lc_rs::rand as lc_rand;
+use parking_lot::RwLock;
+use selkies_client_core::input::{GrabKey, GrabPreset, GrabShortcut};
+use selkies_client_core::{AuthConfig, TlsPinStore};
+use selkies_ui::contract::UiShellId;
+use selkies_ui::state::{ActivatorEdge, SavedHost, SealSkinAuthKind};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default directory leaf appended to `dirs::config_dir()` when no `--data-dir` is given.
+pub const DEFAULT_DATA_DIR_NAME: &str = "selkies-client";
+
+/// Default keyboard grab/ungrab and fullscreen-release shortcut label.
+pub const DEFAULT_GRAB_SHORTCUT: &str = "Ctrl+Alt+G";
+
+/// Magic prefix and version byte prepended to `vault.enc` payloads (`"SLKV\x01"`).
+const VAULT_HEADER: &[u8; 5] = b"SLKV\x01";
+
+/// Associated authenticated data bound to every `AES-256-GCM` vault record.
+const VAULT_AAD: &[u8] = b"selkies-client-vault-v1";
+
+/// AES-256 key length in bytes.
+const VAULT_KEY_LEN: usize = 32;
+
+/// Filename storing the 32-byte local AES-256 key.
+const KEY_FILE_NAME: &str = "vault.key";
+
+/// Filename storing the encrypted credential blob.
+const SECRETS_FILE_NAME: &str = "vault.enc";
+
+/// Filename storing non-secret preferences and bookmarks.
+const PREFS_FILE_NAME: &str = "prefs.json";
+
+/// Filename storing persisted TOFU SHA-256 TLS pins.
+const PINS_FILE_NAME: &str = "tls_pins.json";
+
+/// Errors returned by [`ClientVault`] and [`FilePinStore`] persistence operations.
+#[derive(Debug, Error)]
+pub enum VaultError {
+    /// Underlying filesystem error.
+    #[error("vault I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// JSON serialization or deserialization failed.
+    #[error("vault serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Cryptographic key generation, sealing, or opening failed.
+    #[error("vault crypto error: {0}")]
+    Crypto(String),
+}
+
+/// Convenience result alias for vault operations.
+pub type VaultResult<T> = std::result::Result<T, VaultError>;
+
+/// Persisted activator handle anchor stored in [`ClientPreferences`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivatorPosition {
+    /// Normalized horizontal anchor inside the safe viewport (`0.0..=1.0`).
+    pub x_frac: f32,
+    /// Normalized vertical anchor inside the safe viewport (`0.0..=1.0`).
+    pub y_frac: f32,
+    /// Snapped viewport edge (`"top"`, `"bottom"`, `"left"`, `"right"`, or `"free"`).
+    pub edge: String,
+}
+
+impl ActivatorPosition {
+    /// Converts the persisted edge string into an [`ActivatorEdge`].
+    #[must_use]
+    pub fn parsed_edge(&self) -> ActivatorEdge {
+        ActivatorEdge::parse(&self.edge)
+    }
+}
+
+/// Non-secret SealSkin server profile metadata stored in [`ClientPreferences`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealSkinProfileRecord {
+    /// Stable local profile identifier.
+    pub id: String,
+    /// Human-readable server display name.
+    pub name: String,
+    /// Base URL of the SealSkin server.
+    pub url: String,
+    /// Authentication mode used for this profile.
+    #[serde(default)]
+    pub auth_kind: SealSkinAuthKind,
+    /// Optional SHA-256 TLS leaf certificate pin (`"sha256:..."`).
+    #[serde(default)]
+    pub tls_fingerprint: Option<String>,
+}
+
+/// Non-secret UI preferences, bookmarks, and profile metadata stored in `prefs.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClientPreferences {
+    /// Selected pure-Rust UI shell.
+    #[serde(default)]
+    pub active_shell: UiShellId,
+    /// Whether dark theme is active.
+    #[serde(default = "default_true")]
+    pub theme_dark: bool,
+    /// User-configurable grab/ungrab + fullscreen-release shortcut specification.
+    #[serde(default = "default_grab_shortcut")]
+    pub grab_shortcut: String,
+    /// User-dragged activator position, if customized.
+    #[serde(default)]
+    pub activator_pos: Option<ActivatorPosition>,
+    /// Saved direct Selkies host bookmarks.
+    #[serde(default)]
+    pub saved_hosts: Vec<SavedHost>,
+    /// Saved SealSkin server profile descriptors.
+    #[serde(default)]
+    pub sealskin_profiles: Vec<SealSkinProfileRecord>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_grab_shortcut() -> String {
+    DEFAULT_GRAB_SHORTCUT.to_owned()
+}
+
+impl Default for ClientPreferences {
+    fn default() -> Self {
+        Self {
+            active_shell: UiShellId::default(),
+            theme_dark: true,
+            grab_shortcut: default_grab_shortcut(),
+            activator_pos: None,
+            saved_hosts: Vec::new(),
+            sealskin_profiles: Vec::new(),
+        }
+    }
+}
+
+/// Encrypted credentials for a single SealSkin profile stored inside `vault.enc`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealSkinSecret {
+    /// Application Key token (`ApplicationKey` mode).
+    #[serde(default)]
+    pub app_key: Option<String>,
+    /// Optional local path to a SealSkin Key-File E2EE v2 bundle.
+    #[serde(default)]
+    pub key_file_path: Option<String>,
+    /// Optional inline Key-File E2EE v2 JSON/PEM contents when imported into the vault.
+    #[serde(default)]
+    pub key_file_payload: Option<String>,
+}
+
+/// Secret credential map encrypted at rest in `vault.enc`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSecrets {
+    /// Credentials for direct Selkies hosts keyed by [`SavedHost::id`].
+    #[serde(default)]
+    pub host_auth: BTreeMap<String, AuthConfig>,
+    /// Credentials for SealSkin profiles keyed by [`SealSkinProfileRecord::id`].
+    #[serde(default)]
+    pub sealskin_secrets: BTreeMap<String, SealSkinSecret>,
+}
+
+/// Resolves the application data directory, honoring an explicit `--data-dir` override first and
+/// falling back to `dirs::config_dir()/selkies-client` or a temp directory in minimal environments.
+#[must_use]
+pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        return cfg.join(DEFAULT_DATA_DIR_NAME);
+    }
+    std::env::temp_dir().join(DEFAULT_DATA_DIR_NAME)
+}
+
+/// Parses a human-readable grab shortcut specification (such as `"Ctrl+Alt+G"`, `"Right Ctrl"`,
+/// `"Ctrl+Shift+Alt"`, `"Scroll Lock"`, or `"Ctrl+Shift+F10"`) into a [`GrabShortcut`].
+///
+/// Unrecognized or empty specifications fall back to [`GrabShortcut::default`] (`Ctrl+Alt+G`).
+#[must_use]
+pub fn parse_grab_shortcut(spec: &str) -> GrabShortcut {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return GrabShortcut::default();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "ctrl+alt+g" | "ctrl_alt_g" => return GrabShortcut::from_preset(GrabPreset::CtrlAltG),
+        "right ctrl" | "right_ctrl" | "rightctrl" | "rctrl" => {
+            return GrabShortcut::from_preset(GrabPreset::RightCtrl);
+        }
+        "ctrl+shift+alt" | "ctrl+alt+shift" | "ctrl_shift_alt" => {
+            return GrabShortcut::from_preset(GrabPreset::CtrlShiftAlt);
+        }
+        "scroll lock" | "scroll_lock" | "scrolllock" => {
+            return GrabShortcut::from_preset(GrabPreset::ScrollLock);
+        }
+        _ => {}
+    }
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut meta = false;
+    let mut key: Option<GrabKey> = None;
+
+    for raw_part in trimmed.split('+') {
+        let token = raw_part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" | "opt" => alt = true,
+            "shift" => shift = true,
+            "meta" | "super" | "cmd" | "command" | "win" => meta = true,
+            "right ctrl" | "rightctrl" | "rctrl" => key = Some(GrabKey::RightCtrl),
+            "left ctrl" | "leftctrl" | "lctrl" => key = Some(GrabKey::LeftCtrl),
+            "right alt" | "rightalt" | "altgr" => key = Some(GrabKey::RightAlt),
+            "left alt" | "leftalt" => key = Some(GrabKey::LeftAlt),
+            "scroll lock" | "scrolllock" => key = Some(GrabKey::ScrollLock),
+            "pause" | "break" => key = Some(GrabKey::Pause),
+            "esc" | "escape" => key = Some(GrabKey::Escape),
+            other => {
+                if let Some(num_str) = other.strip_prefix('f')
+                    && let Ok(n) = num_str.parse::<u8>()
+                    && (1..=12).contains(&n)
+                {
+                    key = Some(GrabKey::Function(n));
+                } else {
+                    let mut chars = other.chars();
+                    if let (Some(ch), None) = (chars.next(), chars.next()) {
+                        key = Some(GrabKey::Char(ch).normalized());
+                    }
+                }
+            }
+        }
+    }
+
+    match key {
+        Some(trigger) => GrabShortcut::Custom {
+            key: trigger,
+            ctrl,
+            alt,
+            shift,
+            meta,
+        },
+        None => GrabShortcut::default(),
+    }
+}
+
+/// Encrypted local configuration and credential vault rooted at one data directory.
+#[derive(Clone, Debug)]
+pub struct ClientVault {
+    data_dir: PathBuf,
+    key: [u8; VAULT_KEY_LEN],
+    /// Non-secret UI preferences and host/profile metadata.
+    pub prefs: ClientPreferences,
+    /// Decrypted secret credentials synchronized to `vault.enc`.
+    pub secrets: VaultSecrets,
+}
+
+impl ClientVault {
+    /// Opens an existing vault under `data_dir` or initializes a fresh vault and key file.
+    ///
+    /// Creates `data_dir` if absent, generates a random 32-byte `vault.key` (with `0600`
+    /// permissions on Unix) if missing, loads `prefs.json` if present, and decrypts `vault.enc`
+    /// if present.
+    pub fn open(data_dir: impl Into<PathBuf>) -> VaultResult<Self> {
+        let data_dir = data_dir.into();
+        fs::create_dir_all(&data_dir)?;
+        set_dir_permissions_private(&data_dir);
+
+        let key = load_or_create_key(&data_dir.join(KEY_FILE_NAME))?;
+
+        let prefs_path = data_dir.join(PREFS_FILE_NAME);
+        let prefs = if prefs_path.exists() {
+            let raw = fs::read_to_string(&prefs_path)?;
+            serde_json::from_str(&raw)?
+        } else {
+            ClientPreferences::default()
+        };
+
+        let secrets_path = data_dir.join(SECRETS_FILE_NAME);
+        let secrets = if secrets_path.exists() {
+            let ciphertext = fs::read(&secrets_path)?;
+            let plaintext = decrypt_blob(&key, &ciphertext)?;
+            serde_json::from_slice(&plaintext)?
+        } else {
+            VaultSecrets::default()
+        };
+
+        Ok(Self {
+            data_dir,
+            key,
+            prefs,
+            secrets,
+        })
+    }
+
+    /// Returns the vault's root data directory.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Parses the currently persisted [`ClientPreferences::grab_shortcut`] into a [`GrabShortcut`].
+    #[must_use]
+    pub fn grab_shortcut(&self) -> GrabShortcut {
+        parse_grab_shortcut(&self.prefs.grab_shortcut)
+    }
+
+    /// Persists non-secret preferences to `prefs.json` atomically.
+    pub fn save_prefs(&self) -> VaultResult<()> {
+        let bytes = serde_json::to_vec_pretty(&self.prefs)?;
+        atomic_write(&self.data_dir.join(PREFS_FILE_NAME), &bytes, false)?;
+        Ok(())
+    }
+
+    /// Encrypts [`Self::secrets`] with `AES-256-GCM` and writes `vault.enc` atomically (`0600` on
+    /// Unix).
+    pub fn save_secrets(&self) -> VaultResult<()> {
+        let plaintext = serde_json::to_vec(&self.secrets)?;
+        let ciphertext = encrypt_blob(&self.key, &plaintext)?;
+        atomic_write(&self.data_dir.join(SECRETS_FILE_NAME), &ciphertext, true)?;
+        Ok(())
+    }
+
+    /// Persists both `prefs.json` and `vault.enc`.
+    pub fn save_all(&self) -> VaultResult<()> {
+        self.save_prefs()?;
+        self.save_secrets()?;
+        Ok(())
+    }
+
+    /// Upserts a direct Selkies host bookmark and optional encrypted [`AuthConfig`].
+    pub fn upsert_host(&mut self, host: SavedHost, auth: Option<AuthConfig>) -> VaultResult<()> {
+        let id = host.id.clone();
+        if let Some(existing) = self.prefs.saved_hosts.iter_mut().find(|h| h.id == id) {
+            *existing = host;
+        } else {
+            self.prefs.saved_hosts.push(host);
+        }
+        if let Some(creds) = auth {
+            if creds == AuthConfig::None {
+                self.secrets.host_auth.remove(&id);
+            } else {
+                self.secrets.host_auth.insert(id, creds);
+            }
+        }
+        self.save_all()
+    }
+
+    /// Returns the stored [`AuthConfig`] for `host_id`, defaulting to [`AuthConfig::None`].
+    #[must_use]
+    pub fn host_auth(&self, host_id: &str) -> AuthConfig {
+        self.secrets
+            .host_auth
+            .get(host_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Upserts a SealSkin server profile and optional encrypted [`SealSkinSecret`].
+    pub fn upsert_sealskin_profile(
+        &mut self,
+        profile: SealSkinProfileRecord,
+        secret: Option<SealSkinSecret>,
+    ) -> VaultResult<()> {
+        let id = profile.id.clone();
+        if let Some(existing) = self.prefs.sealskin_profiles.iter_mut().find(|p| p.id == id) {
+            *existing = profile;
+        } else {
+            self.prefs.sealskin_profiles.push(profile);
+        }
+        if let Some(sec) = secret {
+            self.secrets.sealskin_secrets.insert(id, sec);
+        }
+        self.save_all()
+    }
+
+    /// Returns the stored [`SealSkinSecret`] for `profile_id`, if any.
+    #[must_use]
+    pub fn sealskin_secret(&self, profile_id: &str) -> Option<&SealSkinSecret> {
+        self.secrets.sealskin_secrets.get(profile_id)
+    }
+
+    /// Opens the companion [`FilePinStore`] inside this vault's data directory.
+    pub fn open_pin_store(&self) -> VaultResult<FilePinStore> {
+        FilePinStore::open(self.data_dir.join(PINS_FILE_NAME))
+    }
+}
+
+/// Disk-backed [`TlsPinStore`] persisting Trust-On-First-Use SHA-256 leaf certificate fingerprints
+/// to a JSON map (`host:port -> sha256:...`).
+#[derive(Debug)]
+pub struct FilePinStore {
+    path: PathBuf,
+    pins: RwLock<BTreeMap<String, String>>,
+}
+
+impl FilePinStore {
+    /// Opens or creates a [`FilePinStore`] at `path`, loading any previously persisted pins.
+    pub fn open(path: impl Into<PathBuf>) -> VaultResult<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let pins = if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            if raw.trim().is_empty() {
+                BTreeMap::new()
+            } else {
+                serde_json::from_str(&raw)?
+            }
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            path,
+            pins: RwLock::new(pins),
+        })
+    }
+
+    /// Returns the backing JSON file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns a cloned snapshot of all currently persisted `host:port -> sha256:...` pins.
+    #[must_use]
+    pub fn snapshot(&self) -> BTreeMap<String, String> {
+        self.pins.read().clone()
+    }
+
+    /// Removes the pinned fingerprint for `host_key` and flushes the updated map to disk.
+    pub fn remove_pin(&self, host_key: &str) -> VaultResult<bool> {
+        let removed = self.pins.write().remove(host_key).is_some();
+        if removed {
+            self.flush()?;
+        }
+        Ok(removed)
+    }
+
+    fn flush(&self) -> VaultResult<()> {
+        let bytes = {
+            let guard = self.pins.read();
+            serde_json::to_vec_pretty(&*guard)?
+        };
+        atomic_write(&self.path, &bytes, false)?;
+        Ok(())
+    }
+}
+
+impl TlsPinStore for FilePinStore {
+    fn get_pin(&self, host_key: &str) -> Option<String> {
+        self.pins.read().get(host_key).cloned()
+    }
+
+    fn set_pin(&self, host_key: &str, fingerprint: String) {
+        self.pins.write().insert(host_key.to_owned(), fingerprint);
+        if let Err(err) = self.flush() {
+            log::warn!(
+                target: "vault",
+                "failed to persist TLS pin for {host_key} to {}: {err}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Loads an existing 32-byte key from `path` or generates and persists a new random key.
+fn load_or_create_key(path: &Path) -> VaultResult<[u8; VAULT_KEY_LEN]> {
+    if path.exists() {
+        let bytes = fs::read(path)?;
+        if bytes.len() != VAULT_KEY_LEN {
+            return Err(VaultError::Crypto(format!(
+                "invalid vault key length in {}: expected {VAULT_KEY_LEN} bytes, got {}",
+                path.display(),
+                bytes.len()
+            )));
+        }
+        let mut key = [0u8; VAULT_KEY_LEN];
+        key.copy_from_slice(&bytes);
+        set_file_permissions_private(path);
+        return Ok(key);
+    }
+
+    let mut key = [0u8; VAULT_KEY_LEN];
+    lc_rand::fill(&mut key).map_err(|_| {
+        VaultError::Crypto("OS CSPRNG failed while generating vault key".to_owned())
+    })?;
+    atomic_write(path, &key, true)?;
+    Ok(key)
+}
+
+/// Encrypts `plaintext` with `AES-256-GCM` using a fresh CSPRNG 96-bit nonce.
+fn encrypt_blob(key_bytes: &[u8; VAULT_KEY_LEN], plaintext: &[u8]) -> VaultResult<Vec<u8>> {
+    let key = RandomizedNonceKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| VaultError::Crypto("failed to initialize AES-256-GCM key".to_owned()))?;
+    let mut in_out = plaintext.to_vec();
+    let nonce = key
+        .seal_in_place_append_tag(Aad::from(VAULT_AAD), &mut in_out)
+        .map_err(|_| VaultError::Crypto("AES-256-GCM encryption failed".to_owned()))?;
+
+    let mut out = Vec::with_capacity(VAULT_HEADER.len() + NONCE_LEN + in_out.len());
+    out.extend_from_slice(VAULT_HEADER);
+    out.extend_from_slice(nonce.as_ref());
+    out.extend_from_slice(&in_out);
+    Ok(out)
+}
+
+/// Decrypts and authenticates a `vault.enc` blob produced by [`encrypt_blob`].
+fn decrypt_blob(key_bytes: &[u8; VAULT_KEY_LEN], blob: &[u8]) -> VaultResult<Vec<u8>> {
+    let min_len = VAULT_HEADER.len() + NONCE_LEN + AES_256_GCM.tag_len();
+    if blob.len() < min_len {
+        return Err(VaultError::Crypto(
+            "encrypted vault payload is truncated".to_owned(),
+        ));
+    }
+    if &blob[..VAULT_HEADER.len()] != VAULT_HEADER {
+        return Err(VaultError::Crypto(
+            "unrecognized encrypted vault header".to_owned(),
+        ));
+    }
+    let nonce_start = VAULT_HEADER.len();
+    let nonce_end = nonce_start + NONCE_LEN;
+    let nonce = Nonce::try_assume_unique_for_key(&blob[nonce_start..nonce_end])
+        .map_err(|_| VaultError::Crypto("invalid AES-GCM nonce length".to_owned()))?;
+
+    let key = RandomizedNonceKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| VaultError::Crypto("failed to initialize AES-256-GCM key".to_owned()))?;
+    let mut in_out = blob[nonce_end..].to_vec();
+    let plaintext = key
+        .open_in_place(nonce, Aad::from(VAULT_AAD), &mut in_out)
+        .map_err(|_| {
+            VaultError::Crypto(
+                "AES-256-GCM authentication failed (wrong key or tampered vault)".to_owned(),
+            )
+        })?;
+    Ok(plaintext.to_vec())
+}
+
+/// Writes `bytes` to a sibling temp file, sets restrictive permissions when `private`, and
+/// atomically renames it into `dest`.
+fn atomic_write(dest: &Path, bytes: &[u8], private: bool) -> VaultResult<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
+    let tmp = dest.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    {
+        let mut file = create_file_with_mode(&tmp, private)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    if private {
+        set_file_permissions_private(&tmp);
+    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn create_file_with_mode(path: &Path, private: bool) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        if private {
+            opts.mode(0o600);
+        }
+        opts.open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = private;
+        fs::File::create(path)
+    }
+}
+
+fn set_file_permissions_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn set_dir_permissions_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use selkies_ui::contract::TransportKind;
+
+    use super::*;
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let n = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "selkies-app-vault-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn vault_encrypts_secrets_persists_prefs_and_sets_unix_key_permissions() {
+        let dir = TempDirGuard::new("roundtrip");
+        let mut vault = ClientVault::open(&dir.0).expect("open fresh vault");
+        assert_eq!(vault.prefs.grab_shortcut, DEFAULT_GRAB_SHORTCUT);
+        assert!(vault.prefs.theme_dark);
+
+        vault.prefs.active_shell = UiShellId::Aura;
+        vault.prefs.theme_dark = false;
+        vault.prefs.grab_shortcut = "Ctrl+Shift+F10".to_owned();
+        vault.prefs.activator_pos = Some(ActivatorPosition {
+            x_frac: 0.95,
+            y_frac: 0.25,
+            edge: "right".to_owned(),
+        });
+
+        let host = SavedHost {
+            id: "workstation".to_owned(),
+            name: "Workstation".to_owned(),
+            url: "https://10.0.0.5:3001".to_owned(),
+            transport: TransportKind::WebSockets,
+            tls_fingerprint: None,
+            last_connected_ms: Some(1_700_000_000_000),
+        };
+        vault
+            .upsert_host(
+                host.clone(),
+                Some(AuthConfig::Basic {
+                    username: "alice".to_owned(),
+                    password: "super-secret-password".to_owned(),
+                }),
+            )
+            .expect("upsert host");
+
+        vault
+            .upsert_sealskin_profile(
+                SealSkinProfileRecord {
+                    id: "home-ss".to_owned(),
+                    name: "Home SealSkin".to_owned(),
+                    url: "https://ss.example.com".to_owned(),
+                    auth_kind: SealSkinAuthKind::ApplicationKey,
+                    tls_fingerprint: None,
+                },
+                Some(SealSkinSecret {
+                    app_key: Some("sk-app-secret-key".to_owned()),
+                    key_file_path: None,
+                    key_file_payload: None,
+                }),
+            )
+            .expect("upsert sealskin");
+
+        // Verify secrets do NOT appear in plaintext in vault.enc or prefs.json.
+        let enc_bytes = fs::read(dir.0.join(SECRETS_FILE_NAME)).expect("read vault.enc");
+        assert!(enc_bytes.starts_with(VAULT_HEADER));
+        let enc_lossy = String::from_utf8_lossy(&enc_bytes);
+        assert!(!enc_lossy.contains("super-secret-password"));
+        assert!(!enc_lossy.contains("sk-app-secret-key"));
+
+        let prefs_text = fs::read_to_string(dir.0.join(PREFS_FILE_NAME)).expect("read prefs.json");
+        assert!(!prefs_text.contains("super-secret-password"));
+        assert!(!prefs_text.contains("sk-app-secret-key"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(dir.0.join(KEY_FILE_NAME))
+                .expect("stat vault.key")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reopen vault from disk and verify exact round trip.
+        let reopened = ClientVault::open(&dir.0).expect("reopen vault");
+        assert_eq!(reopened.prefs.active_shell, UiShellId::Aura);
+        assert!(!reopened.prefs.theme_dark);
+        assert_eq!(reopened.prefs.grab_shortcut, "Ctrl+Shift+F10");
+        assert_eq!(reopened.prefs.saved_hosts, vec![host]);
+        assert_eq!(
+            reopened.host_auth("workstation"),
+            AuthConfig::Basic {
+                username: "alice".to_owned(),
+                password: "super-secret-password".to_owned(),
+            }
+        );
+        assert_eq!(
+            reopened
+                .sealskin_secret("home-ss")
+                .and_then(|s| s.app_key.as_deref()),
+            Some("sk-app-secret-key")
+        );
+
+        // Tampering with ciphertext must fail authentication cleanly.
+        let mut tampered = enc_bytes;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        fs::write(dir.0.join(SECRETS_FILE_NAME), &tampered).expect("write tampered");
+        assert!(ClientVault::open(&dir.0).is_err());
+    }
+
+    #[test]
+    fn file_pin_store_persists_and_reloads_tofu_pins() {
+        let dir = TempDirGuard::new("pins");
+        let pin_path = dir.0.join(PINS_FILE_NAME);
+        let store = FilePinStore::open(&pin_path).expect("open pin store");
+        assert_eq!(store.get_pin("10.0.0.5:3001"), None);
+
+        let fp = format!("sha256:{}", "ab".repeat(32));
+        store.set_pin("10.0.0.5:3001", fp.clone());
+        assert_eq!(store.get_pin("10.0.0.5:3001").as_deref(), Some(fp.as_str()));
+
+        // Reload in a brand-new FilePinStore instance and verify persistence.
+        let reloaded = FilePinStore::open(&pin_path).expect("reload pin store");
+        assert_eq!(
+            reloaded.get_pin("10.0.0.5:3001").as_deref(),
+            Some(fp.as_str())
+        );
+        assert!(reloaded.remove_pin("10.0.0.5:3001").expect("remove pin"));
+        assert_eq!(reloaded.get_pin("10.0.0.5:3001"), None);
+    }
+
+    #[test]
+    fn parse_grab_shortcut_handles_presets_and_custom_chords() {
+        assert_eq!(
+            parse_grab_shortcut("Ctrl+Alt+G"),
+            GrabShortcut::from_preset(GrabPreset::CtrlAltG)
+        );
+        assert_eq!(
+            parse_grab_shortcut("Right Ctrl"),
+            GrabShortcut::from_preset(GrabPreset::RightCtrl)
+        );
+        assert_eq!(
+            parse_grab_shortcut("Ctrl+Shift+Alt"),
+            GrabShortcut::from_preset(GrabPreset::CtrlShiftAlt)
+        );
+        assert_eq!(
+            parse_grab_shortcut("Scroll Lock"),
+            GrabShortcut::from_preset(GrabPreset::ScrollLock)
+        );
+        assert_eq!(
+            parse_grab_shortcut("Ctrl+Shift+F10"),
+            GrabShortcut::Custom {
+                key: GrabKey::Function(10),
+                ctrl: true,
+                alt: false,
+                shift: true,
+                meta: false,
+            }
+        );
+        assert_eq!(parse_grab_shortcut(""), GrabShortcut::default());
+    }
+}

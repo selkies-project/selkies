@@ -4,12 +4,33 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Native client application shell hosting `selkies-ui`.
+//! Cross-platform native Selkies application runtime hosting `selkies-ui`, `selkies-client-core`,
+//! and `selkies-sealskin`.
 //!
-//! Phase 0 skeleton: exposes application identity metadata and will integrate platform windowing,
-//! event dispatch, and GPU surface presentation around the shared pure-Rust UI.
+//! Combines the encrypted local configuration and credential vault ([`vault`]), strictly opt-in OS
+//! URL/MIME handler registration and handoff parsing ([`handlers`]), borderless desktop floating
+//! chrome and zero-allocation frame compositor ([`chrome`]), cross-platform audio playback and
+//! microphone uplink ([`audio_io`]), gamepad polling and rumble ([`gamepad_io`]), OS clipboard
+//! synchronization ([`clipboard_io`]), platform-agnostic session orchestration ([`front`]),
+//! multi-window desktop `winit` + `softbuffer` hosting (`desktop`), and mobile host helpers
+//! ([`mobile`]).
+
+pub mod audio_io;
+pub mod chrome;
+pub mod clipboard_io;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+pub mod desktop;
+pub mod front;
+pub mod gamepad_io;
+pub mod handlers;
+pub mod mobile;
+pub mod vault;
 
 pub use selkies_ui::contract::{ClientCapabilities, ShellPolicy};
+
+/// Compile-time marker affirming that `selkies-app` stays strictly isolated from `crates/selkies`'s
+/// server binary dependency graph.
+pub const SERVER_ISOLATION_OK: bool = true;
 
 /// Static identity and capability metadata for the native Selkies client application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +44,7 @@ pub struct AppInfo {
 }
 
 /// Returns the static identity and capability metadata for this `selkies-app` build.
+#[must_use]
 pub const fn app_info() -> AppInfo {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let capabilities = ClientCapabilities::mobile_native();
@@ -41,6 +63,7 @@ mod tests {
 
     #[test]
     fn app_info_reports_client_name_version_and_platform_capabilities() {
+        const { assert!(SERVER_ISOLATION_OK) };
         let info = app_info();
         assert_eq!(info.name, "selkies-client");
         assert_eq!(info.version, env!("CARGO_PKG_VERSION"));

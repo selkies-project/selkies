@@ -1,0 +1,1463 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Multi-window borderless `winit` + `softbuffer` desktop application host.
+//!
+//! [`run_desktop_app`] opens a borderless, resizable primary window (`1280x800` default,
+//! `with_decorations(false)`) hosting [`FrontController`], [`ChromeState`], [`AudioEngine`], and
+//! [`GamepadEngine`], and spawns a second borderless OS window for `display2` whenever the user
+//! triggers `LaunchSecondDisplay`. All video decoding and network I/O run asynchronously on Tokio
+//! while the main thread composites letterboxed video, PNG still-screen overlays, `selkies-ui`,
+//! and hover-reveal top chrome directly into `softbuffer`'s `0x00RRGGBB` pixel buffer with zero
+//! per-frame allocations.
+
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use selkies_client_core::decode::{
+    AutoVideoDecoder, DecodedFrame, StillOverlayCompositor, VideoDecoder as _,
+};
+use selkies_client_core::input::{
+    GrabAction, GrabKey, GrabKeyEvent, KeyTransition, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_PRIMARY,
+    MOUSE_BUTTON_SECONDARY, ModifierMask, encoder,
+};
+use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, SECONDARY_DISPLAY_ID};
+use selkies_client_core::transport::NativeTransport;
+use selkies_client_core::ws::WsTransport;
+use selkies_client_core::{
+    ClientConfig, DisplayPosition, StillTileUpdate, TlsPolicy, TransportEvent,
+};
+use selkies_ui::contract::{ClientCapabilities, InputOwnership, UiShellId};
+use selkies_ui::draw::CpuSurface;
+use selkies_ui::input::{
+    DisplayMetrics, KeyCode as UiKeyCode, Modifiers as UiModifiers, MouseButton as UiMouseButton,
+    UiInput,
+};
+use selkies_ui::runtime::{CursorKind, HitResult};
+use thiserror::Error;
+use tokio::sync::mpsc;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton as WinitMouseButton,
+    MouseScrollDelta, Touch, TouchPhase, WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
+
+use crate::audio_io::{AudioEngine, enumerate_audio_devices};
+use crate::chrome::{
+    ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge, RgbaImageRef,
+    composite_frame,
+};
+use crate::front::{FrontController, FrontMode, SealSkinLaunchConfig, WindowAction};
+use crate::gamepad_io::GamepadEngine;
+use crate::vault::{ClientVault, resolve_data_dir};
+
+/// Default logical width of the primary desktop window.
+const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
+
+/// Default logical height of the primary desktop window.
+const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
+
+/// Polling cadence when a streaming session is live (~120 Hz cap for frame & gamepad drain).
+const STREAMING_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Clipboard poll cadence while streaming.
+const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(350);
+
+/// Errors returned by [`run_desktop_app`].
+#[derive(Debug, Error)]
+pub enum DesktopError {
+    /// Vault or controller initialization failed.
+    #[error("application initialization failed: {0}")]
+    Init(String),
+    /// Creating or running the OS `winit` event loop failed.
+    #[error("window event loop error: {0}")]
+    EventLoop(String),
+}
+
+/// Launch configuration for [`run_desktop_app`].
+#[derive(Clone, Debug, Default)]
+pub struct DesktopLaunchConfig {
+    /// Optional isolated configuration and vault directory (`--data-dir`).
+    pub data_dir: Option<PathBuf>,
+    /// Optional direct Selkies server configuration (`--connect` or `--open-url`).
+    pub direct_connect: Option<ClientConfig>,
+    /// Optional SealSkin launcher configuration (`--sealskin`).
+    pub sealskin: Option<SealSkinLaunchConfig>,
+    /// Optional UI shell override (`--shell`).
+    pub shell: Option<UiShellId>,
+    /// Start the primary window directly in borderless fullscreen (`--fullscreen`).
+    pub fullscreen: bool,
+    /// Optional grab shortcut override (`--grab-shortcut`).
+    pub grab_shortcut: Option<String>,
+}
+
+/// Primary window state wrapping `winit::Window`, `softbuffer::Surface`, and borderless chrome.
+struct PrimaryWindow {
+    window: Arc<Window>,
+    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    chrome: ChromeState,
+    ui_surface: Option<CpuSurface>,
+    chrome_rgba: Vec<u8>,
+    still_scratch: Vec<u8>,
+    pointer_logical: (f32, f32),
+    mouse_buttons: u32,
+    modifiers: ModifiersState,
+    cursor_grabbed: bool,
+}
+
+/// Secondary display (`display2`) window state with its own background WebSocket session.
+struct SecondaryWindow {
+    window: Arc<Window>,
+    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    chrome: ChromeState,
+    still_overlay: StillOverlayCompositor,
+    latest_video: Option<DecodedFrame>,
+    chrome_rgba: Vec<u8>,
+    still_scratch: Vec<u8>,
+    pointer_logical: (f32, f32),
+    mouse_buttons: u32,
+    cmd_tx: mpsc::Sender<String>,
+    video_rx: mpsc::Receiver<DecodedFrame>,
+    still_rx: mpsc::Receiver<StillTileUpdate>,
+}
+
+/// `winit` multi-window application handler driving [`FrontController`].
+struct DesktopApp {
+    launch: DesktopLaunchConfig,
+    front: FrontController,
+    audio: AudioEngine,
+    gamepad: GamepadEngine,
+    softbuffer_ctx: Option<softbuffer::Context<Arc<Window>>>,
+    primary: Option<PrimaryWindow>,
+    secondaries: HashMap<WindowId, SecondaryWindow>,
+    last_tick: Instant,
+    last_clipboard_poll: Instant,
+    prev_mode: FrontMode,
+}
+
+impl DesktopApp {
+    fn new(launch: DesktopLaunchConfig) -> Result<Self, DesktopError> {
+        let data_dir = resolve_data_dir(launch.data_dir.as_deref());
+        let vault = ClientVault::open(&data_dir)
+            .map_err(|e| DesktopError::Init(format!("failed to open vault: {e}")))?;
+
+        let metrics = DisplayMetrics {
+            width: DEFAULT_WINDOW_WIDTH as u32,
+            height: DEFAULT_WINDOW_HEIGHT as u32,
+            scale: 1.0,
+            insets: [0.0; 4],
+            touch: false,
+            dark_mode: vault.prefs.theme_dark,
+        };
+
+        let mut front = FrontController::new(vault, metrics, ClientCapabilities::desktop_native())
+            .map_err(DesktopError::Init)?;
+
+        if let Some(shell) = launch.shell {
+            front.set_active_shell(shell);
+        }
+        if let Some(spec) = &launch.grab_shortcut {
+            front.set_grab_shortcut_spec(spec);
+        }
+        front.ui.state.audio_devices = enumerate_audio_devices();
+
+        if let Some(ss) = launch.sealskin.clone() {
+            front.configure_sealskin(ss);
+        }
+        if let Some(direct) = launch.direct_connect.clone() {
+            front.connect_direct(direct);
+        }
+
+        let prev_mode = front.mode.clone();
+        Ok(Self {
+            launch,
+            front,
+            audio: AudioEngine::new(),
+            gamepad: GamepadEngine::new(),
+            softbuffer_ctx: None,
+            primary: None,
+            secondaries: HashMap::new(),
+            last_tick: Instant::now(),
+            last_clipboard_poll: Instant::now(),
+            prev_mode,
+        })
+    }
+
+    fn process_window_actions(&mut self, event_loop: &ActiveEventLoop) {
+        let actions = self.front.drain_window_actions();
+        for action in actions {
+            match action {
+                WindowAction::SetFullscreen(fs) => {
+                    if let Some(p) = self.primary.as_mut() {
+                        p.window.set_fullscreen(if fs {
+                            Some(Fullscreen::Borderless(None))
+                        } else {
+                            None
+                        });
+                        p.chrome.fullscreen = fs;
+                        self.front.grab.set_fullscreen(fs);
+                        p.window.request_redraw();
+                    }
+                }
+                WindowAction::SetGrab(grabbed) => {
+                    if let Some(p) = self.primary.as_mut() {
+                        apply_cursor_grab(&p.window, grabbed, &mut p.cursor_grabbed);
+                        p.chrome.grabbed = grabbed;
+                        p.window.request_redraw();
+                    }
+                }
+                WindowAction::UpdateWindowTitle(title) => {
+                    if let Some(p) = self.primary.as_mut() {
+                        p.window.set_title(&title);
+                        p.chrome.title = title;
+                        p.window.request_redraw();
+                    }
+                }
+                WindowAction::UpdateGrabShortcutLabel(label) => {
+                    if let Some(p) = self.primary.as_mut() {
+                        p.chrome.grab_shortcut_label = label;
+                        p.window.request_redraw();
+                    }
+                }
+                WindowAction::LaunchSecondDisplay { direction, config } => {
+                    self.spawn_secondary_window(event_loop, direction, config);
+                }
+                WindowAction::PushAudioPacket(pkt) => {
+                    self.audio.push_packet(pkt);
+                }
+                WindowAction::AudioPacingHint(hint) => {
+                    self.audio.on_pacing_hint(hint);
+                }
+                WindowAction::SetAudioPlayback(enabled) => {
+                    self.audio.set_playback_enabled(enabled);
+                }
+                WindowAction::SetMicCapture { enabled, mic_tx } => {
+                    self.audio.set_mic_enabled(enabled, mic_tx);
+                }
+                WindowAction::SelectAudioDevice { kind, device_id } => {
+                    if kind.eq_ignore_ascii_case("input") {
+                        self.audio.select_input_device(&device_id);
+                    } else {
+                        self.audio.select_output_device(&device_id);
+                    }
+                }
+                WindowAction::SetGamepadEnabled(enabled) => {
+                    for verb in self.gamepad.set_enabled(enabled) {
+                        self.front.send_control(verb);
+                    }
+                }
+                WindowAction::SetGamepadRumble(enabled) => {
+                    self.gamepad.set_rumble_enabled(enabled);
+                }
+                WindowAction::TriggerRumble(cmd) => {
+                    self.gamepad.apply_rumble(cmd);
+                }
+                WindowAction::RequestClose => {
+                    self.front.disconnect();
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn spawn_secondary_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        direction: DisplayPosition,
+        mut config: ClientConfig,
+    ) {
+        let Some(ctx) = self.softbuffer_ctx.as_ref() else {
+            return;
+        };
+        let attrs = Window::default_attributes()
+            .with_title("Selkies - Display 2")
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        let Ok(raw_win) = event_loop.create_window(attrs) else {
+            log::warn!(target: "desktop", "failed to create display2 window");
+            return;
+        };
+        let window = Arc::new(raw_win);
+        let Ok(surface) = softbuffer::Surface::new(ctx, Arc::clone(&window)) else {
+            log::warn!(target: "desktop", "failed to create softbuffer surface for display2");
+            return;
+        };
+
+        let scale = window.scale_factor() as f32;
+        let phys = window.inner_size();
+        let geom =
+            DisplayGeometry::from_physical(SECONDARY_DISPLAY_ID, phys.width, phys.height, scale);
+        let (ew, eh) = geom.aligned_stream_size();
+        self.front.topology.attach_secondary(geom, direction);
+
+        SECONDARY_DISPLAY_ID.clone_into(&mut config.display_id);
+        config.display_position = Some(direction);
+        config.initial_width = ew;
+        config.initial_height = eh;
+        config.display_scale = scale;
+        if matches!(config.tls_policy, TlsPolicy::SystemRoots) && config.tls_fingerprint.is_none() {
+            config.tls_policy = TlsPolicy::Tofu {
+                store: Arc::clone(&self.front.pin_store)
+                    as Arc<dyn selkies_client_core::TlsPinStore>,
+            };
+        }
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(128);
+        let (video_tx, video_rx) = mpsc::channel::<DecodedFrame>(4);
+        let (still_tx, still_rx) = mpsc::channel::<StillTileUpdate>(32);
+
+        self.front.runtime().spawn(async move {
+            let Ok(ws) = WsTransport::connect(config).await else {
+                return;
+            };
+            let ws = Arc::new(ws);
+            let rx_ws = Arc::clone(&ws);
+            let reader = tokio::spawn(async move {
+                let mut decoder = AutoVideoDecoder::new();
+                while let Some(ev) = rx_ws.recv_event().await {
+                    match ev {
+                        TransportEvent::VideoFrame(frame) => {
+                            let fid = frame.frame_id;
+                            let t0 = Instant::now();
+                            if let Ok(Some(decoded)) = decoder.decode_video(&frame) {
+                                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                let _ = rx_ws.send_frame_ack(fid, ms).await;
+                                let _ = video_tx.try_send(decoded);
+                            }
+                        }
+                        TransportEvent::JpegStripe(stripe) => {
+                            let fid = stripe.frame_id;
+                            let t0 = Instant::now();
+                            if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
+                                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                let _ = rx_ws.send_frame_ack(fid, ms).await;
+                                let _ = video_tx.try_send(decoded);
+                            }
+                        }
+                        TransportEvent::StillUpdate(still) => {
+                            let _ = still_tx.try_send(still);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            while let Some(verb) = cmd_rx.recv().await {
+                if verb == "__CLOSE__" {
+                    break;
+                }
+                let _ = ws.send_control(verb).await;
+            }
+            let _ = ws.close().await;
+            reader.abort();
+        });
+
+        let mut chrome = ChromeState::new(
+            "Selkies - Display 2",
+            self.front.grab.shortcut().display_label(),
+        );
+        chrome.pinned_visible = false;
+
+        let win_id = window.id();
+        window.request_redraw();
+        self.secondaries.insert(
+            win_id,
+            SecondaryWindow {
+                window,
+                surface,
+                chrome,
+                still_overlay: StillOverlayCompositor::new(),
+                latest_video: None,
+                chrome_rgba: Vec::new(),
+                still_scratch: Vec::new(),
+                pointer_logical: (0.0, 0.0),
+                mouse_buttons: 0,
+                cmd_tx,
+                video_rx,
+                still_rx,
+            },
+        );
+    }
+
+    fn render_primary(&mut self) {
+        let Some(primary) = self.primary.as_mut() else {
+            return;
+        };
+        let size = primary.window.inner_size();
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return;
+        };
+        let scale = primary.window.scale_factor() as f32;
+
+        if primary.surface.resize(nw, nh).is_err() {
+            return;
+        }
+
+        if self.front.ui.changed() || primary.ui_surface.is_none() {
+            primary.ui_surface = Some(self.front.ui.draw_cpu());
+        }
+
+        let (cw, ch) = primary
+            .chrome
+            .render_bar_rgba(size.width, scale, &mut primary.chrome_rgba);
+
+        let video_ref = self.front.latest_video.as_ref().map(|frame| RgbaImageRef {
+            pixels: &frame.pixels,
+            width: frame.width,
+            height: frame.height,
+        });
+        let ui_ref = primary.ui_surface.as_ref().map(|surf| RgbaImageRef {
+            pixels: &surf.pixels,
+            width: surf.width,
+            height: surf.height,
+        });
+        let chrome_ref = (cw > 0 && ch > 0).then_some(RgbaImageRef {
+            pixels: &primary.chrome_rgba,
+            width: cw,
+            height: ch,
+        });
+
+        let Ok(mut buffer) = primary.surface.buffer_mut() else {
+            return;
+        };
+        composite_frame(
+            video_ref,
+            Some(&self.front.still_overlay),
+            ui_ref,
+            chrome_ref,
+            size.width,
+            size.height,
+            &mut buffer,
+            &mut primary.still_scratch,
+        );
+        let _ = buffer.present();
+    }
+
+    fn render_secondary(&mut self, win_id: WindowId) {
+        let Some(sec) = self.secondaries.get_mut(&win_id) else {
+            return;
+        };
+        let size = sec.window.inner_size();
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return;
+        };
+        let scale = sec.window.scale_factor() as f32;
+        if sec.surface.resize(nw, nh).is_err() {
+            return;
+        }
+
+        let (cw, ch) = sec
+            .chrome
+            .render_bar_rgba(size.width, scale, &mut sec.chrome_rgba);
+        let video_ref = sec.latest_video.as_ref().map(|frame| RgbaImageRef {
+            pixels: &frame.pixels,
+            width: frame.width,
+            height: frame.height,
+        });
+        let chrome_ref = (cw > 0 && ch > 0).then_some(RgbaImageRef {
+            pixels: &sec.chrome_rgba,
+            width: cw,
+            height: ch,
+        });
+
+        let Ok(mut buffer) = sec.surface.buffer_mut() else {
+            return;
+        };
+        composite_frame(
+            video_ref,
+            Some(&sec.still_overlay),
+            None,
+            chrome_ref,
+            size.width,
+            size.height,
+            &mut buffer,
+            &mut sec.still_scratch,
+        );
+        let _ = buffer.present();
+    }
+
+    fn handle_primary_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.front.disconnect();
+                for (_, sec) in self.secondaries.drain() {
+                    let _ = sec.cmd_tx.try_send("__CLOSE__".to_owned());
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Resized(phys) => {
+                if let Some(p) = self.primary.as_mut() {
+                    let scale = p.window.scale_factor() as f32;
+                    let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
+                        .round()
+                        .max(1.0) as u32;
+                    let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
+                        .round()
+                        .max(1.0) as u32;
+                    p.chrome.maximized = p.window.is_maximized();
+                    p.chrome.fullscreen = p.window.fullscreen().is_some();
+                    self.front.grab.set_fullscreen(p.chrome.fullscreen);
+                    self.front.on_window_resized(lw, lh, scale);
+                    p.window.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(p) = self.primary.as_mut() {
+                    let phys = p.window.inner_size();
+                    let scale = scale_factor as f32;
+                    let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
+                        .round()
+                        .max(1.0) as u32;
+                    let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
+                        .round()
+                        .max(1.0) as u32;
+                    self.front.on_window_resized(lw, lh, scale);
+                    p.window.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                if let Some(p) = self.primary.as_mut() {
+                    p.modifiers = mods.state();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Some(kr) = self.front.grab.on_focus_lost() {
+                    self.front.send_control(kr);
+                }
+                if let Some(p) = self.primary.as_mut() {
+                    apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
+                    p.chrome.grabbed = false;
+                    p.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(p) = self.primary.as_mut()
+                    && p.chrome.on_pointer_leave()
+                {
+                    p.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (lx, ly, win_w, win_h, btn_mask, chrome_changed, hit) = {
+                    let Some(p) = self.primary.as_mut() else {
+                        return;
+                    };
+                    let scale = p.window.scale_factor() as f32;
+                    let lx = (position.x as f32) / scale.max(0.1);
+                    let ly = (position.y as f32) / scale.max(0.1);
+                    let phys = p.window.inner_size();
+                    let win_w = (phys.width as f32) / scale.max(0.1);
+                    let win_h = (phys.height as f32) / scale.max(0.1);
+                    p.pointer_logical = (lx, ly);
+                    let changed = p.chrome.on_pointer_move(lx, ly, win_w, win_h);
+                    let hit = p.chrome.hit_test(lx, ly, win_w, win_h);
+                    (lx, ly, win_w, win_h, p.mouse_buttons, changed, hit)
+                };
+
+                if let Some(p) = self.primary.as_ref() {
+                    match hit {
+                        ChromeHit::Resize(edge) => {
+                            p.window.set_cursor(resize_edge_to_cursor(edge));
+                        }
+                        ChromeHit::Button(_) => {
+                            p.window.set_cursor(CursorIcon::Pointer);
+                        }
+                        ChromeHit::DragTitleBar => {
+                            p.window.set_cursor(CursorIcon::Default);
+                        }
+                        ChromeHit::None => {
+                            let ui_cursor = cursor_kind_to_winit(self.front.ui.cursor_kind());
+                            p.window.set_cursor(ui_cursor);
+                        }
+                    }
+                }
+
+                if self.front.mode != FrontMode::Streaming
+                    || self.front.ui.hit_test(lx, ly) != HitResult::PassThrough
+                {
+                    self.front
+                        .handle_ui_input(&UiInput::PointerMove { x: lx, y: ly });
+                } else if hit == ChromeHit::None
+                    && let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
+                        PRIMARY_DISPLAY_ID,
+                        lx,
+                        ly,
+                        win_w,
+                        win_h,
+                    )
+                {
+                    self.front.send_control(encoder::mouse_absolute(
+                        pt.stream_x,
+                        pt.stream_y,
+                        btn_mask,
+                        0,
+                    ));
+                }
+
+                if (chrome_changed || self.front.ui.changed())
+                    && let Some(p) = self.primary.as_ref()
+                {
+                    p.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (lx, ly, win_w, win_h) = {
+                    let Some(p) = self.primary.as_ref() else {
+                        return;
+                    };
+                    let scale = p.window.scale_factor() as f32;
+                    let phys = p.window.inner_size();
+                    (
+                        p.pointer_logical.0,
+                        p.pointer_logical.1,
+                        (phys.width as f32) / scale.max(0.1),
+                        (phys.height as f32) / scale.max(0.1),
+                    )
+                };
+
+                // 1. Borderless chrome buttons, resize edges, title drag, and double-click maximize.
+                if button == WinitMouseButton::Left {
+                    match state {
+                        ElementState::Pressed => {
+                            let action =
+                                self.primary.as_mut().map_or(ChromeClickAction::None, |p| {
+                                    p.chrome.on_left_press(lx, ly, win_w, win_h, Instant::now())
+                                });
+                            if self.handle_chrome_action(event_loop, action) {
+                                return;
+                            }
+                        }
+                        ElementState::Released => {
+                            if let Some(p) = self.primary.as_mut() {
+                                p.chrome.on_left_release();
+                            }
+                        }
+                    }
+                }
+
+                // 2. Route to `selkies-ui` if Hub/OSD owns this hit or click.
+                let ui_hit = self.front.ui.hit_test(lx, ly);
+                if self.front.mode != FrontMode::Streaming || ui_hit != HitResult::PassThrough {
+                    if let Some(ui_btn) = winit_button_to_ui(button) {
+                        let ui_ev = match state {
+                            ElementState::Pressed => UiInput::PointerDown {
+                                x: lx,
+                                y: ly,
+                                button: ui_btn,
+                            },
+                            ElementState::Released => UiInput::PointerUp {
+                                x: lx,
+                                y: ly,
+                                button: ui_btn,
+                            },
+                        };
+                        self.front.handle_ui_input(&ui_ev);
+                        if let Some(p) = self.primary.as_ref() {
+                            p.window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+
+                // 3. Forward pointer button transitions to remote Selkies session.
+                let bit = winit_button_to_wire_bit(button);
+                let btn_mask = if let Some(p) = self.primary.as_mut() {
+                    if state == ElementState::Pressed {
+                        p.mouse_buttons |= bit;
+                    } else {
+                        p.mouse_buttons &= !bit;
+                    }
+                    p.mouse_buttons
+                } else {
+                    0
+                };
+                if let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
+                    PRIMARY_DISPLAY_ID,
+                    lx,
+                    ly,
+                    win_w,
+                    win_h,
+                ) {
+                    self.front.send_control(encoder::mouse_absolute(
+                        pt.stream_x,
+                        pt.stream_y,
+                        btn_mask,
+                        0,
+                    ));
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * 48.0, -y * 48.0),
+                    MouseScrollDelta::PixelDelta(pos) => (-(pos.x as f32), -(pos.y as f32)),
+                };
+                let (lx, ly) = self
+                    .primary
+                    .as_ref()
+                    .map_or((0.0, 0.0), |p| p.pointer_logical);
+                if self.front.mode != FrontMode::Streaming
+                    || self.front.ui.hit_test(lx, ly) != HitResult::PassThrough
+                {
+                    self.front.handle_ui_input(&UiInput::Scroll {
+                        x: lx,
+                        y: ly,
+                        dx,
+                        dy,
+                    });
+                    if let Some(p) = self.primary.as_ref() {
+                        p.window.request_redraw();
+                    }
+                } else {
+                    self.front.send_control(encoder::finger_scroll(dx, dy));
+                }
+            }
+            WindowEvent::Touch(Touch {
+                phase, location, ..
+            }) => {
+                let scale = self
+                    .primary
+                    .as_ref()
+                    .map_or(1.0, |p| p.window.scale_factor() as f32);
+                let lx = (location.x as f32) / scale.max(0.1);
+                let ly = (location.y as f32) / scale.max(0.1);
+                match phase {
+                    TouchPhase::Started => {
+                        self.front
+                            .handle_ui_input(&UiInput::TouchDown { x: lx, y: ly });
+                    }
+                    TouchPhase::Ended => {
+                        self.front
+                            .handle_ui_input(&UiInput::TouchTap { x: lx, y: ly });
+                    }
+                    TouchPhase::Moved | TouchPhase::Cancelled => {}
+                }
+                if let Some(p) = self.primary.as_ref() {
+                    p.window.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.handle_primary_key_event(&event);
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_primary();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_chrome_action(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        action: ChromeClickAction,
+    ) -> bool {
+        let Some(p) = self.primary.as_mut() else {
+            return false;
+        };
+        match action {
+            ChromeClickAction::None => false,
+            ChromeClickAction::StartResize(edge) => {
+                let _ = p.window.drag_resize_window(resize_edge_to_winit(edge));
+                true
+            }
+            ChromeClickAction::StartDrag => {
+                let _ = p.window.drag_window();
+                true
+            }
+            ChromeClickAction::ToggleMaximize => {
+                let next = !p.window.is_maximized();
+                p.window.set_maximized(next);
+                p.chrome.maximized = next;
+                p.window.request_redraw();
+                true
+            }
+            ChromeClickAction::Button(btn) => {
+                match btn {
+                    ChromeButton::Fullscreen => {
+                        let next = p.window.fullscreen().is_none();
+                        p.window.set_fullscreen(if next {
+                            Some(Fullscreen::Borderless(None))
+                        } else {
+                            None
+                        });
+                        p.chrome.fullscreen = next;
+                        self.front.grab.set_fullscreen(next);
+                        p.window.request_redraw();
+                    }
+                    ChromeButton::Minimize => {
+                        p.window.set_minimized(true);
+                    }
+                    ChromeButton::Maximize => {
+                        let next = !p.window.is_maximized();
+                        p.window.set_maximized(next);
+                        p.chrome.maximized = next;
+                        p.window.request_redraw();
+                    }
+                    ChromeButton::Close => {
+                        self.front.disconnect();
+                        event_loop.exit();
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn handle_primary_key_event(&mut self, event: &KeyEvent) {
+        let mods_state = self
+            .primary
+            .as_ref()
+            .map_or(ModifiersState::empty(), |p| p.modifiers);
+        let grab_mods = modifier_mask_from_winit(mods_state, event.physical_key, event.state);
+        let ui_mods = UiModifiers {
+            ctrl: grab_mods.ctrl,
+            shift: grab_mods.shift,
+            alt: grab_mods.alt,
+            meta: grab_mods.meta,
+        };
+
+        // 1. In Streaming mode, GrabController always runs first so the user's grab/fullscreen
+        // escape chord (default Ctrl+Alt+G) is guaranteed to work even during full keyboard grab.
+        if self.front.mode == FrontMode::Streaming
+            && !self.front.ui.wants_keyboard_capture()
+            && let Some((grab_key, keysym)) = map_winit_key_to_grab_and_keysym(event)
+        {
+            let transition = match event.state {
+                ElementState::Pressed => KeyTransition::Down,
+                ElementState::Released => KeyTransition::Up,
+            };
+            match self.front.grab.on_key_event(GrabKeyEvent {
+                key: grab_key,
+                keysym,
+                transition,
+                modifiers: grab_mods,
+            }) {
+                GrabAction::ConsumedToggleGrab {
+                    grabbed,
+                    exit_fullscreen,
+                    release_verbs,
+                } => {
+                    for verb in release_verbs {
+                        self.front.send_control(verb);
+                    }
+                    if let Some(p) = self.primary.as_mut() {
+                        apply_cursor_grab(&p.window, grabbed, &mut p.cursor_grabbed);
+                        p.chrome.grabbed = grabbed;
+                        if exit_fullscreen {
+                            p.window.set_fullscreen(None);
+                            p.chrome.fullscreen = false;
+                        }
+                        p.window.request_redraw();
+                    }
+                    return;
+                }
+                GrabAction::ForwardToRemote { wire_verb } => {
+                    self.front.send_control(wire_verb);
+                    return;
+                }
+                GrabAction::ConsumedSilent => {
+                    return;
+                }
+                GrabAction::PassToLocalOs => {
+                    // Fall through to local UI shortcuts (Ctrl+Shift+M, Ctrl+Shift+P, etc.).
+                }
+            }
+        }
+
+        // 2. Route pressed keys and committed text to `selkies-ui`.
+        if event.state == ElementState::Pressed {
+            if let Some(ui_key) = map_winit_key_to_ui(&event.logical_key) {
+                self.front.handle_ui_input(&UiInput::KeyPress {
+                    key: ui_key,
+                    mods: ui_mods,
+                });
+            } else if let Some(text) = &event.text
+                && !text.is_empty()
+                && !ui_mods.ctrl
+                && !ui_mods.alt
+                && !ui_mods.meta
+            {
+                self.front
+                    .handle_ui_input(&UiInput::TextInput(text.to_string()));
+            }
+            if let Some(p) = self.primary.as_ref() {
+                p.window.request_redraw();
+            }
+        }
+    }
+
+    fn handle_secondary_event(&mut self, win_id: WindowId, event: WindowEvent) {
+        let mut close_secondary = false;
+        if let Some(sec) = self.secondaries.get_mut(&win_id) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    close_secondary = true;
+                }
+                WindowEvent::Resized(phys) => {
+                    let scale = sec.window.scale_factor() as f32;
+                    let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
+                        .round()
+                        .max(1.0) as u32;
+                    let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
+                        .round()
+                        .max(1.0) as u32;
+                    self.front
+                        .topology
+                        .update_display_size(SECONDARY_DISPLAY_ID, lw, lh, scale);
+                    if let Some(geom) = self.front.topology.secondary() {
+                        let (ew, eh) = geom.aligned_stream_size();
+                        let _ = sec.cmd_tx.try_send(encoder::resize(ew, eh));
+                    }
+                    sec.window.request_redraw();
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let scale = sec.window.scale_factor() as f32;
+                    let lx = (position.x as f32) / scale.max(0.1);
+                    let ly = (position.y as f32) / scale.max(0.1);
+                    let phys = sec.window.inner_size();
+                    let win_w = (phys.width as f32) / scale.max(0.1);
+                    let win_h = (phys.height as f32) / scale.max(0.1);
+                    sec.pointer_logical = (lx, ly);
+                    if sec.chrome.on_pointer_move(lx, ly, win_w, win_h) {
+                        sec.window.request_redraw();
+                    }
+                    if sec.chrome.hit_test(lx, ly, win_w, win_h) == ChromeHit::None
+                        && let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
+                            SECONDARY_DISPLAY_ID,
+                            lx,
+                            ly,
+                            win_w,
+                            win_h,
+                        )
+                    {
+                        let _ = sec.cmd_tx.try_send(encoder::mouse_absolute(
+                            pt.stream_x,
+                            pt.stream_y,
+                            sec.mouse_buttons,
+                            0,
+                        ));
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let scale = sec.window.scale_factor() as f32;
+                    let phys = sec.window.inner_size();
+                    let win_w = (phys.width as f32) / scale.max(0.1);
+                    let win_h = (phys.height as f32) / scale.max(0.1);
+                    let (lx, ly) = sec.pointer_logical;
+
+                    if button == WinitMouseButton::Left && state == ElementState::Pressed {
+                        match sec
+                            .chrome
+                            .on_left_press(lx, ly, win_w, win_h, Instant::now())
+                        {
+                            ChromeClickAction::StartResize(edge) => {
+                                let _ = sec.window.drag_resize_window(resize_edge_to_winit(edge));
+                                return;
+                            }
+                            ChromeClickAction::StartDrag => {
+                                let _ = sec.window.drag_window();
+                                return;
+                            }
+                            ChromeClickAction::ToggleMaximize => {
+                                let next = !sec.window.is_maximized();
+                                sec.window.set_maximized(next);
+                                sec.chrome.maximized = next;
+                                return;
+                            }
+                            ChromeClickAction::Button(ChromeButton::Close) => {
+                                close_secondary = true;
+                            }
+                            ChromeClickAction::Button(ChromeButton::Minimize) => {
+                                sec.window.set_minimized(true);
+                                return;
+                            }
+                            ChromeClickAction::Button(ChromeButton::Maximize) => {
+                                let next = !sec.window.is_maximized();
+                                sec.window.set_maximized(next);
+                                sec.chrome.maximized = next;
+                                return;
+                            }
+                            ChromeClickAction::Button(ChromeButton::Fullscreen) => {
+                                let next = sec.window.fullscreen().is_none();
+                                sec.window.set_fullscreen(if next {
+                                    Some(Fullscreen::Borderless(None))
+                                } else {
+                                    None
+                                });
+                                sec.chrome.fullscreen = next;
+                                return;
+                            }
+                            ChromeClickAction::None => {}
+                        }
+                    } else if button == WinitMouseButton::Left && state == ElementState::Released {
+                        sec.chrome.on_left_release();
+                    }
+
+                    if !close_secondary {
+                        let bit = winit_button_to_wire_bit(button);
+                        if state == ElementState::Pressed {
+                            sec.mouse_buttons |= bit;
+                        } else {
+                            sec.mouse_buttons &= !bit;
+                        }
+                        if let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
+                            SECONDARY_DISPLAY_ID,
+                            lx,
+                            ly,
+                            win_w,
+                            win_h,
+                        ) {
+                            let _ = sec.cmd_tx.try_send(encoder::mouse_absolute(
+                                pt.stream_x,
+                                pt.stream_y,
+                                sec.mouse_buttons,
+                                0,
+                            ));
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    self.render_secondary(win_id);
+                }
+                _ => {}
+            }
+        }
+        if close_secondary && let Some(sec) = self.secondaries.remove(&win_id) {
+            let _ = sec.cmd_tx.try_send("__CLOSE__".to_owned());
+            self.front.topology.detach_secondary();
+        }
+    }
+}
+
+impl ApplicationHandler for DesktopApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.primary.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(self.front.stream_title())
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_inner_size(LogicalSize::new(
+                DEFAULT_WINDOW_WIDTH,
+                DEFAULT_WINDOW_HEIGHT,
+            ));
+
+        let Ok(raw_win) = event_loop.create_window(attrs) else {
+            log::error!(target: "desktop", "failed to create primary borderless window");
+            event_loop.exit();
+            return;
+        };
+        let window = Arc::new(raw_win);
+        let Ok(ctx) = softbuffer::Context::new(Arc::clone(&window)) else {
+            log::error!(target: "desktop", "failed to initialize softbuffer context");
+            event_loop.exit();
+            return;
+        };
+        let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&window)) else {
+            log::error!(target: "desktop", "failed to initialize softbuffer surface");
+            event_loop.exit();
+            return;
+        };
+
+        let mut chrome = ChromeState::new(
+            self.front.stream_title(),
+            self.front.grab.shortcut().display_label(),
+        );
+        chrome.pinned_visible = self.front.mode == FrontMode::Hub;
+
+        if self.launch.fullscreen {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            chrome.fullscreen = true;
+            self.front.grab.set_fullscreen(true);
+        }
+
+        let scale = window.scale_factor() as f32;
+        let phys = window.inner_size();
+        let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
+            .round()
+            .max(1.0) as u32;
+        let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
+            .round()
+            .max(1.0) as u32;
+        self.front.on_window_resized(lw, lh, scale);
+        window.request_redraw();
+
+        self.softbuffer_ctx = Some(ctx);
+        self.primary = Some(PrimaryWindow {
+            window,
+            surface,
+            chrome,
+            ui_surface: None,
+            chrome_rgba: Vec::new(),
+            still_scratch: Vec::new(),
+            pointer_logical: (0.0, 0.0),
+            mouse_buttons: 0,
+            modifiers: ModifiersState::empty(),
+            cursor_grabbed: false,
+        });
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let is_primary = self
+            .primary
+            .as_ref()
+            .is_some_and(|p| p.window.id() == window_id);
+        if is_primary {
+            self.handle_primary_event(event_loop, event);
+        } else if self.secondaries.contains_key(&window_id) {
+            self.handle_secondary_event(window_id, event);
+        }
+        self.process_window_actions(event_loop);
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.front.mode == FrontMode::Streaming
+            && self.front.grab.is_grabbed()
+            && self.front.ui.state.snapshot.input_ownership == InputOwnership::GamingLock
+        {
+            let btn_mask = self.primary.as_ref().map_or(0, |p| p.mouse_buttons);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "relative mouse motion deltas are clamped to i32 range"
+            )]
+            let rdx = dx.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "relative mouse motion deltas are clamped to i32 range"
+            )]
+            let rdy = dy.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            if rdx != 0 || rdy != 0 {
+                self.front
+                    .send_control(encoder::mouse_relative(rdx, rdy, btn_mask, 0));
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let dt_ms = u32::try_from(now.saturating_duration_since(self.last_tick).as_millis())
+            .unwrap_or(16)
+            .min(100);
+        self.last_tick = now;
+
+        let mut primary_dirty = self.front.poll_session_events();
+        if self.front.ui.tick(dt_ms, false) {
+            primary_dirty = true;
+        }
+
+        // Sync chrome auto-hide pinning and automatic keyboard grab on Hub <-> Streaming transition.
+        if self.front.mode != self.prev_mode {
+            let streaming = self.front.mode == FrontMode::Streaming;
+            if let Some(p) = self.primary.as_mut() {
+                p.chrome.pinned_visible = !streaming;
+                if streaming {
+                    // Enable keyboard capture by default when entering a live stream so typing
+                    // works immediately and Ctrl+Alt+G cleanly releases it.
+                    let shortcut = self.front.grab.shortcut();
+                    let fs = self.front.grab.is_fullscreen();
+                    self.front.grab =
+                        selkies_client_core::input::GrabController::new(shortcut, true);
+                    self.front.grab.set_fullscreen(fs);
+                    p.chrome.grabbed = true;
+                } else {
+                    self.audio.reset();
+                    p.chrome.grabbed = false;
+                }
+            }
+            self.prev_mode = self.front.mode.clone();
+            primary_dirty = true;
+        }
+
+        // Poll physical gamepads and OS clipboard while streaming.
+        if self.front.mode == FrontMode::Streaming {
+            let pad_out = self.gamepad.poll();
+            for verb in pad_out.wire_verbs {
+                self.front.send_control(verb);
+            }
+            if !pad_out.ui_snapshots.is_empty() {
+                self.front.ui.state.replace_gamepads(pad_out.ui_snapshots);
+            }
+            if now.saturating_duration_since(self.last_clipboard_poll) >= CLIPBOARD_POLL_INTERVAL {
+                self.last_clipboard_poll = now;
+                self.front.poll_local_clipboard();
+            }
+        }
+
+        self.process_window_actions(event_loop);
+
+        if primary_dirty && let Some(p) = self.primary.as_ref() {
+            p.window.request_redraw();
+        }
+
+        // Drain secondary window decoded frames and still updates.
+        for sec in self.secondaries.values_mut() {
+            let mut dirty = false;
+            while let Ok(frame) = sec.video_rx.try_recv() {
+                sec.latest_video = Some(frame);
+                dirty = true;
+            }
+            while let Ok(still) = sec.still_rx.try_recv() {
+                if sec.still_overlay.apply(&still).is_ok() {
+                    dirty = true;
+                }
+            }
+            if dirty {
+                sec.window.request_redraw();
+            }
+        }
+
+        // Zero-poll idle scheduling when in Hub; bounded poll cadence when streaming.
+        if self.front.has_active_session() || !self.secondaries.is_empty() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + STREAMING_POLL_INTERVAL));
+        } else if let Some(wake_ms) = self.front.ui.next_wake_ms() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                now + Duration::from_millis(u64::from(wake_ms)),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+/// Launches the native borderless multi-window desktop Selkies client.
+pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> {
+    let event_loop = EventLoop::new().map_err(|e| DesktopError::EventLoop(e.to_string()))?;
+    let mut app = DesktopApp::new(config)?;
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| DesktopError::EventLoop(e.to_string()))
+}
+
+fn apply_cursor_grab(window: &Window, grabbed: bool, current: &mut bool) {
+    if grabbed == *current {
+        return;
+    }
+    if grabbed {
+        if window.set_cursor_grab(CursorGrabMode::Confined).is_ok()
+            || window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+        {
+            *current = true;
+        }
+    } else {
+        let _ = window.set_cursor_grab(CursorGrabMode::None);
+        window.set_cursor_visible(true);
+        *current = false;
+    }
+}
+
+const fn resize_edge_to_winit(edge: ResizeEdge) -> ResizeDirection {
+    match edge {
+        ResizeEdge::North => ResizeDirection::North,
+        ResizeEdge::South => ResizeDirection::South,
+        ResizeEdge::East => ResizeDirection::East,
+        ResizeEdge::West => ResizeDirection::West,
+        ResizeEdge::NorthEast => ResizeDirection::NorthEast,
+        ResizeEdge::NorthWest => ResizeDirection::NorthWest,
+        ResizeEdge::SouthEast => ResizeDirection::SouthEast,
+        ResizeEdge::SouthWest => ResizeDirection::SouthWest,
+    }
+}
+
+const fn resize_edge_to_cursor(edge: ResizeEdge) -> CursorIcon {
+    match edge {
+        ResizeEdge::North => CursorIcon::NResize,
+        ResizeEdge::South => CursorIcon::SResize,
+        ResizeEdge::East => CursorIcon::EResize,
+        ResizeEdge::West => CursorIcon::WResize,
+        ResizeEdge::NorthEast => CursorIcon::NeResize,
+        ResizeEdge::NorthWest => CursorIcon::NwResize,
+        ResizeEdge::SouthEast => CursorIcon::SeResize,
+        ResizeEdge::SouthWest => CursorIcon::SwResize,
+    }
+}
+
+const fn cursor_kind_to_winit(kind: CursorKind) -> CursorIcon {
+    match kind {
+        CursorKind::Default => CursorIcon::Default,
+        CursorKind::Pointer => CursorIcon::Pointer,
+        CursorKind::Grab => CursorIcon::Grab,
+        CursorKind::Grabbing => CursorIcon::Grabbing,
+        CursorKind::EwResize => CursorIcon::EwResize,
+        CursorKind::NsResize => CursorIcon::NsResize,
+    }
+}
+
+const fn winit_button_to_ui(button: WinitMouseButton) -> Option<UiMouseButton> {
+    match button {
+        WinitMouseButton::Left => Some(UiMouseButton::Left),
+        WinitMouseButton::Right => Some(UiMouseButton::Right),
+        WinitMouseButton::Middle => Some(UiMouseButton::Middle),
+        _ => None,
+    }
+}
+
+const fn winit_button_to_wire_bit(button: WinitMouseButton) -> u32 {
+    match button {
+        WinitMouseButton::Left => MOUSE_BUTTON_PRIMARY,
+        WinitMouseButton::Middle => MOUSE_BUTTON_MIDDLE,
+        WinitMouseButton::Right => MOUSE_BUTTON_SECONDARY,
+        _ => 0,
+    }
+}
+
+fn modifier_mask_from_winit(
+    mods: ModifiersState,
+    physical: PhysicalKey,
+    state: ElementState,
+) -> ModifierMask {
+    let pressed = state == ElementState::Pressed;
+    let mut mask = ModifierMask {
+        ctrl: mods.control_key(),
+        alt: mods.alt_key(),
+        shift: mods.shift_key(),
+        meta: mods.super_key(),
+    };
+    if let PhysicalKey::Code(code) = physical {
+        match code {
+            WinitKeyCode::ControlLeft | WinitKeyCode::ControlRight => mask.ctrl = pressed,
+            WinitKeyCode::AltLeft | WinitKeyCode::AltRight => mask.alt = pressed,
+            WinitKeyCode::ShiftLeft | WinitKeyCode::ShiftRight => mask.shift = pressed,
+            WinitKeyCode::SuperLeft | WinitKeyCode::SuperRight => mask.meta = pressed,
+            _ => {}
+        }
+    }
+    mask
+}
+
+fn map_winit_key_to_ui(key: &Key) -> Option<UiKeyCode> {
+    match key {
+        Key::Named(named) => match named {
+            NamedKey::ArrowUp => Some(UiKeyCode::ArrowUp),
+            NamedKey::ArrowDown => Some(UiKeyCode::ArrowDown),
+            NamedKey::ArrowLeft => Some(UiKeyCode::ArrowLeft),
+            NamedKey::ArrowRight => Some(UiKeyCode::ArrowRight),
+            NamedKey::Enter => Some(UiKeyCode::Enter),
+            NamedKey::Escape => Some(UiKeyCode::Escape),
+            NamedKey::Tab => Some(UiKeyCode::Tab),
+            NamedKey::Space => Some(UiKeyCode::Space),
+            NamedKey::Backspace => Some(UiKeyCode::Backspace),
+            NamedKey::Delete => Some(UiKeyCode::Delete),
+            NamedKey::Home => Some(UiKeyCode::Home),
+            NamedKey::End => Some(UiKeyCode::End),
+            NamedKey::PageUp => Some(UiKeyCode::PageUp),
+            NamedKey::PageDown => Some(UiKeyCode::PageDown),
+            NamedKey::F1 => Some(UiKeyCode::F1),
+            NamedKey::F2 => Some(UiKeyCode::F2),
+            NamedKey::F3 => Some(UiKeyCode::F3),
+            NamedKey::F4 => Some(UiKeyCode::F4),
+            NamedKey::F5 => Some(UiKeyCode::F5),
+            NamedKey::F6 => Some(UiKeyCode::F6),
+            NamedKey::F7 => Some(UiKeyCode::F7),
+            NamedKey::F8 => Some(UiKeyCode::F8),
+            NamedKey::F9 => Some(UiKeyCode::F9),
+            NamedKey::F10 => Some(UiKeyCode::F10),
+            NamedKey::F11 => Some(UiKeyCode::F11),
+            NamedKey::F12 => Some(UiKeyCode::F12),
+            _ => None,
+        },
+        Key::Character(ch_str) => {
+            let mut chars = ch_str.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            match ch {
+                '/' => Some(UiKeyCode::Slash),
+                '`' => Some(UiKeyCode::Backquote),
+                ' ' => Some(UiKeyCode::Space),
+                other => Some(UiKeyCode::Char(other)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Maps a `winit::event::KeyEvent` to `(GrabKey, X11 keysym)` for [`GrabController`] and Selkies
+/// `kd`/`ku` input forwarding.
+fn map_winit_key_to_grab_and_keysym(event: &KeyEvent) -> Option<(GrabKey, u32)> {
+    if let PhysicalKey::Code(code) = event.physical_key {
+        match code {
+            WinitKeyCode::ControlLeft => return Some((GrabKey::LeftCtrl, 0xffe3)),
+            WinitKeyCode::ControlRight => return Some((GrabKey::RightCtrl, 0xffe4)),
+            WinitKeyCode::AltLeft => return Some((GrabKey::LeftAlt, 0xffe9)),
+            WinitKeyCode::AltRight => return Some((GrabKey::RightAlt, 0xffea)),
+            WinitKeyCode::ShiftLeft => return Some((GrabKey::LeftShift, 0xffe1)),
+            WinitKeyCode::ShiftRight => return Some((GrabKey::RightShift, 0xffe2)),
+            WinitKeyCode::SuperLeft => return Some((GrabKey::Keysym(0xffeb), 0xffeb)),
+            WinitKeyCode::SuperRight => return Some((GrabKey::Keysym(0xffec), 0xffec)),
+            WinitKeyCode::ScrollLock => return Some((GrabKey::ScrollLock, 0xff14)),
+            WinitKeyCode::Pause => return Some((GrabKey::Pause, 0xff13)),
+            WinitKeyCode::Escape => return Some((GrabKey::Escape, 0xff1b)),
+            WinitKeyCode::KeyG => return Some((GrabKey::KeyG, 0x0067)),
+            WinitKeyCode::F1 => return Some((GrabKey::Function(1), 0xffbe)),
+            WinitKeyCode::F2 => return Some((GrabKey::Function(2), 0xffbf)),
+            WinitKeyCode::F3 => return Some((GrabKey::Function(3), 0xffc0)),
+            WinitKeyCode::F4 => return Some((GrabKey::Function(4), 0xffc1)),
+            WinitKeyCode::F5 => return Some((GrabKey::Function(5), 0xffc2)),
+            WinitKeyCode::F6 => return Some((GrabKey::Function(6), 0xffc3)),
+            WinitKeyCode::F7 => return Some((GrabKey::Function(7), 0xffc4)),
+            WinitKeyCode::F8 => return Some((GrabKey::Function(8), 0xffc5)),
+            WinitKeyCode::F9 => return Some((GrabKey::Function(9), 0xffc6)),
+            WinitKeyCode::F10 => return Some((GrabKey::Function(10), 0xffc7)),
+            WinitKeyCode::F11 => return Some((GrabKey::Function(11), 0xffc8)),
+            WinitKeyCode::F12 => return Some((GrabKey::Function(12), 0xffc9)),
+            _ => {}
+        }
+    }
+
+    match &event.logical_key {
+        Key::Named(named) => {
+            let ks = match named {
+                NamedKey::Backspace => 0xff08,
+                NamedKey::Tab => 0xff09,
+                NamedKey::Enter => 0xff0d,
+                NamedKey::Escape => 0xff1b,
+                NamedKey::Space => 0x0020,
+                NamedKey::Home => 0xff50,
+                NamedKey::ArrowLeft => 0xff51,
+                NamedKey::ArrowUp => 0xff52,
+                NamedKey::ArrowRight => 0xff53,
+                NamedKey::ArrowDown => 0xff54,
+                NamedKey::PageUp => 0xff55,
+                NamedKey::PageDown => 0xff56,
+                NamedKey::End => 0xff57,
+                NamedKey::Insert => 0xff63,
+                NamedKey::Delete => 0xffff,
+                NamedKey::CapsLock => 0xffe5,
+                _ => return None,
+            };
+            Some((GrabKey::Keysym(ks), ks))
+        }
+        Key::Character(s) => {
+            let ch = s.chars().next()?;
+            let cp = u32::from(ch);
+            let ks = if cp <= 0x00ff { cp } else { 0x0100_0000 | cp };
+            Some((GrabKey::Char(ch).normalized(), ks))
+        }
+        _ => None,
+    }
+}
