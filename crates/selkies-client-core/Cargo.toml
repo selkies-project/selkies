@@ -4,7 +4,7 @@
 
 [package]
 name = "selkies-client-core"
-description = "Transport-agnostic native Selkies streaming client core covering signaling, WebRTC and WebSocket sessions, media, and input routing."
+description = "Transport-agnostic native Selkies streaming client core covering WebSockets, TOFU TLS, hardware/software decoding, Opus audio, input/grab/gamepad/clipboard, dual-monitor state, and HTTP APIs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,33 @@ workspace = true
 selkies-ui = { path = "../selkies-ui" }
 selkies-rtc = { path = "../selkies-rtc" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+thiserror = "2"
+log = { version = "0.4", features = ["std"] }
+url = "2"
+base64 = "0.23"
+flate2 = "1"
+parking_lot = "0.12"
+futures-util = "0.3"
+http = "1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "aws-lc-rs", "native-tokio"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["client", "getrandom", "aws_lc_rs", "rustls-bring-your-own-connector", "rustls-tls12"] }
+libloading = "0.9"
+openh264 = "0.9"
+yuv = { version = "0.8.9", features = ["fast_mode"] }
+zune-jpeg = "0.5"
+png = "0.18"
+opusic-sys = "0.7"
 
 [dev-dependencies]
-serde_json = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-websockets = { version = "0.13", default-features = false, features = ["client", "server", "getrandom", "aws_lc_rs", "rustls-bring-your-own-connector", "rustls-tls12"] }

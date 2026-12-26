@@ -4,36 +4,34 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Native Selkies streaming client core.
+//! Transport-agnostic native Selkies streaming client core.
 //!
-//! Phase 0 skeleton: owns the transport-agnostic session configuration and will house signaling,
-//! WebRTC and WebSocket transport drivers, media pipeline integration, and input routing over
-//! `selkies-rtc` and `selkies-ui`.
+//! Houses the [`transport::NativeTransport`] abstraction, the full Selkies WebSockets client
+//! ([`ws`]), shared Trust-On-First-Use SHA-256 TLS pinning ([`tls`]), cross-platform hardware and
+//! software video decoding + still-screen compositing ([`decode`]), Opus audio playback and
+//! microphone encoding ([`audio`]), input/grab/gamepad/clipboard state machines ([`input`]),
+//! dual-monitor topology ([`monitors`]), and authenticated Selkies REST APIs ([`http`]).
 
-use serde::{Deserialize, Serialize};
+pub mod audio;
+pub mod decode;
+pub mod http;
+pub mod input;
+pub mod monitors;
+pub mod tls;
+pub mod transport;
+pub mod types;
+pub mod ws;
 
 pub use selkies_ui::contract::TransportKind;
-
-/// Session configuration for connecting a native client to a Selkies server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientConfig {
-    /// Target server endpoint URL.
-    pub endpoint: String,
-    /// Transport protocol used for the session.
-    pub transport: TransportKind,
-}
-
-impl ClientConfig {
-    /// Creates a client configuration for `endpoint` using the default WebRTC transport.
-    pub fn new(endpoint: impl Into<String>) -> Self {
-        Self {
-            endpoint: endpoint.into(),
-            transport: TransportKind::WebRtc,
-        }
-    }
-}
+pub use transport::{NativeTransport, TransportCapabilities, connect_transport};
+pub use types::{
+    AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, EncodedJpegStripe,
+    EncodedVideoFrame, MemoryPinStore, PathPacingHint, Result, StillTileUpdate, TlsPinStore,
+    TlsPolicy, TransportEvent, VideoCodec,
+};
 
 /// Validates a client-supplied display identifier against the authoritative `selkies-rtc` rule.
+#[must_use]
 pub fn valid_display_id(id: &str) -> bool {
     selkies_rtc::signaling::valid_display_id(id)
 }
