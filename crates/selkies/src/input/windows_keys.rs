@@ -9,9 +9,9 @@
 //! The keyboard shim numbers keys with one byte. Here that byte is the key's virtual-key code,
 //! which names one key but for the keypad's: its Enter and, with Num Lock off, its arrows and
 //! editing keys share the virtual keys of the ones beside it, and only the extended-key flag tells
-//! them apart. Those get a number of their own from the codes Windows leaves unassigned, and
-//! [`physical`] says which key a number presses. Nothing here calls Windows, so the table is
-//! tested on every platform.
+//! them apart. Those get a number of their own from the codes Windows leaves unassigned, and so does
+//! AltGr ([`ALTGR`]); [`physical`] says which key a number presses. Nothing here calls Windows, so
+//! the table is tested on every platform.
 
 use std::collections::HashMap;
 
@@ -37,6 +37,11 @@ const TWINS: [(u32, u8, bool); 11] = [
 
 /// Where the numbers go on once the nine unassigned codes from [`TWINS_FROM`] are used.
 const TWINS_MORE_FROM: u8 = 0x88;
+
+/// The number of AltGr, which is the right Alt key under a layout that has it. Under any other that
+/// key is an Alt, as `Alt_R` always is, and a page holds AltGr for the character it sends beside it:
+/// no Alt is meant then.
+pub const ALTGR: u8 = 0x8f;
 
 /// Keysyms and the virtual key each names, the runs of digits and function keys apart.
 const NAMED: &[(u32, u8)] = &[
@@ -113,8 +118,9 @@ const MODIFIERS: &[(u32, u8)] = &[
     (0xffea, 0xa5), // Alt_R
     (0xffeb, 0x5b), // Super_L
     (0xffec, 0x5c), // Super_R
-    (0xfe03, 0xa5), // ISO_Level3_Shift
-    (0xff7e, 0xa5), // Mode_switch
+    // The right Alt key where the layout makes it AltGr.
+    (0xfe03, ALTGR), // ISO_Level3_Shift
+    (0xff7e, ALTGR), // Mode_switch
 ];
 
 /// Virtual keys whose own key carries the extended flag. `MapVirtualKeyEx` gives the scan code of
@@ -196,9 +202,10 @@ pub fn physical(code: u8) -> Physical {
             scan: 0,
         };
     }
+    let vk = if code == ALTGR { 0xa5 } else { code };
     Physical {
-        vk: code,
-        extended: EXTENDED.contains(&code),
+        vk,
+        extended: EXTENDED.contains(&vk),
         twin: false,
         scan: IME_SCANS
             .iter()
@@ -232,6 +239,16 @@ pub fn read_characters(
             });
             (characters != [0, 0]).then(|| (vk, characters.to_vec()))
         })
+}
+
+/// Whether a layout has AltGr: a key gives a character with Control and Alt, or is dead. `typed`
+/// answers for a key with these two as [`read_characters`]'s does. The key that stands for text no
+/// key types, `VK_PACKET`, answers a character of 0 under every layout.
+pub fn has_altgr(mut typed: impl FnMut(u8) -> (i32, u16)) -> bool {
+    (8u8..=255).any(|vk| {
+        let (count, character) = typed(vk);
+        count < 0 || (count > 0 && character != 0)
+    })
 }
 
 /// The key that has `keysym`, one that has it without Shift before one that needs it.
@@ -321,6 +338,31 @@ mod tests {
             (keypad.vk, keypad.extended, keypad.twin),
             (0x0d, true, true)
         );
+    }
+
+    #[test]
+    fn altgr_is_the_right_alt_key_and_told_from_it() {
+        let number = |keysym| named().find(|(k, _)| *k == keysym).expect("a named key").1;
+        let alt = number(0xffea);
+        for keysym in [0xfe03, 0xff7e] {
+            assert_ne!(number(keysym), alt, "{keysym:#x}");
+            assert_eq!(press(keysym), physical(alt), "{keysym:#x}");
+            assert!(modifiers().any(|code| code == number(keysym)));
+        }
+    }
+
+    #[test]
+    fn a_layout_has_altgr_where_a_key_answers_to_it() {
+        let has = |answer: (i32, u16)| {
+            has_altgr(|vk| match vk {
+                b'Q' => answer,
+                0xe7 => (1, 0),
+                _ => (0, 0),
+            })
+        };
+        assert!(has((1, u16::from(b'@'))));
+        assert!(has((-1, 0)), "a dead key");
+        assert!(!has((0, 0)));
     }
 
     #[test]
