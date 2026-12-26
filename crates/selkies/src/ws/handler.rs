@@ -795,6 +795,15 @@ impl Connection {
             }
             return Flow::Continue(());
         }
+        if let Some(id) = message
+            .strip_prefix("LOST_FRAME ")
+            .and_then(|id| id.trim().parse::<i64>().ok())
+        {
+            // A viewer's report moves no encoder, which it has no say over, but its own relay knows
+            // by it that the page lacks the frame (`WsService::page_goes_on`).
+            self.service
+                .note_page_lost(&self.client, &self.shown_display(), id);
+        }
         let admission = self.service.admit_input(message, &self.client);
         if admission != Admission::Allowed {
             admission.log_refusal("ws", &self.client.remote.to_string(), message);
@@ -1371,6 +1380,9 @@ impl Connection {
             let reg = service.reg.lock();
             (reg.video_paused.contains(&id), reg.is_beside(id))
         };
+        // The first on a socket is a page joining, and one after a STOP_VIDEO a page coming back:
+        // either starts its decoders on a key frame.
+        let mut again = false;
         if beside || self.client.is_viewer() {
             let at = now();
             let last = service
@@ -1394,6 +1406,7 @@ impl Connection {
                 return;
             }
             service.st.lock().last_start_video.insert(id, at);
+            again = !was_paused && last.is_finite();
         }
         if was_paused {
             service.reg.lock().video_paused.remove(&id);
@@ -1404,7 +1417,7 @@ impl Connection {
             .clone()
             .filter(|d| !beside && service.st.lock().displays.contains_key(d));
         let Some(display_id) = entry else {
-            self.start_shared_video().await;
+            self.start_shared_video(again).await;
             return;
         };
         if !service.reg.lock().owns(id, &display_id) {
@@ -1453,9 +1466,16 @@ impl Connection {
         }
     }
 
-    async fn start_shared_video(&mut self) {
+    /// A shared client's `START_VIDEO`. A page sends it `again` where it has heard no frame for
+    /// seconds, which a still screen sends none of (`WsService::page_goes_on`).
+    async fn start_shared_video(&mut self, again: bool) {
         let service = self.service.clone();
         let display_id = service.reg.lock().shown_to(self.client.id).to_string();
+        let running = service.reg.lock().running.contains(&display_id);
+        if again && running && service.page_goes_on(self.client.id, &display_id) {
+            debug!(target: "ws", "START_VIDEO from shared client ({}), which holds the stream as it is; no key frame.", self.client.remote);
+            return;
+        }
         if service.reg.lock().running.contains(&display_id) {
             debug!(target: "ws", "START_VIDEO from shared client ({}): sending reset + IDR.", self.client.remote);
         } else {

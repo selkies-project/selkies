@@ -75,8 +75,8 @@ use crate::ws::protocol::{
     still_message,
 };
 use crate::ws::relay::{
-    RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES, VIDEO_RELAY_BUDGET_SECONDS,
-    VideoRelay, cleanup_goes,
+    PageHolds, RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES,
+    VIDEO_RELAY_BUDGET_SECONDS, VIDEO_RELAY_LOST_RECOVERY_SECONDS, VideoRelay, cleanup_goes,
 };
 use crate::ws::state::{
     CaptureInstance, DisplayState, Registry, ServerState, json_f64, json_i64, sanitize,
@@ -430,6 +430,10 @@ impl WsService {
     /// back to back; so this asks only where the relay has not, and the relay waits for it.
     pub(crate) fn schedule_idr_for_page(&self, client: ClientId, display_id: &str) {
         self.deepen_references(display_id, false);
+        // Every page told to start its decoders over is given its key frame here.
+        if let Some(relay) = self.relay_of(client, display_id) {
+            relay.note_wants_key();
+        }
         let (relay, still) = {
             let reg = self.reg.lock();
             (
@@ -450,6 +454,51 @@ impl WsService {
         self.schedule_idr(display_id, KeyFrameCause::Page);
         if let Some(relay) = relay {
             relay.hold_sync();
+        }
+    }
+
+    /// The relay that sends `client` the frames of `display_id`, once a frame came since the page did.
+    fn relay_of(&self, client: ClientId, display_id: &str) -> Option<Arc<VideoRelay>> {
+        self.reg
+            .lock()
+            .relays
+            .get(display_id)?
+            .get(&client)
+            .cloned()
+    }
+
+    /// `client` let a frame of `display_id` go undecoded. The encoder is not told of a viewer's
+    /// (`input::authority`), and behind the last frame before the screen stood still nothing comes
+    /// that would show the page what it lacks: it is given a key frame where nothing it was sent
+    /// in `VIDEO_RELAY_LOST_RECOVERY_SECONDS` goes past the lost one.
+    pub(crate) fn note_page_lost(&self, client: &Arc<Client>, display_id: &str, frame_id: i64) {
+        let Some(relay) = self.relay_of(client.id, display_id) else {
+            return;
+        };
+        if !relay.note_page_lost((frame_id & 0xFFFF) as u16) || !client.is_viewer() {
+            return;
+        }
+        let (service, client) = (self.arc(), client.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(VIDEO_RELAY_LOST_RECOVERY_SECONDS)).await;
+            if !relay.stopped() && relay.page_lacks() {
+                service.request_keyframe(&client, Some(&relay.display_id));
+            }
+        });
+    }
+
+    /// Whether a page that asks for the running stream of `display_id` again goes without a key
+    /// frame, which would throw every page's refined picture away: it holds every frame it was
+    /// sent, on a still screen, or all but a run the encoder is told of here and codes past
+    /// (`VideoRelay::page_holds`).
+    pub(crate) fn page_goes_on(&self, client: ClientId, display_id: &str) -> bool {
+        match self.relay_of(client, display_id).map(|r| r.page_holds()) {
+            Some(PageHolds::All) => true,
+            Some(PageHolds::AllBut(first)) => {
+                self.schedule_invalidation(display_id, i64::from(first), true);
+                true
+            }
+            Some(PageHolds::Nothing) | None => false,
         }
     }
 
@@ -723,6 +772,9 @@ impl WsService {
     /// page's next request is taken.
     pub(crate) fn request_keyframe(&self, client: &Client, display_id: Option<&str>) {
         let target = display_id.unwrap_or(PRIMARY_DISPLAY);
+        if let Some(relay) = self.relay_of(client.id, target) {
+            relay.note_wants_key();
+        }
         if !self.repair_taken(client.id, target, "keyframe") {
             return;
         }

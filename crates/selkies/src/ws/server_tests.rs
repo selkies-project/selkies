@@ -931,6 +931,150 @@ async fn a_viewers_start_video_is_throttled_and_a_resume_deferred() {
     assert!(!viewer.has("PIPELINE_RESETTING primary").await);
 }
 
+/// A viewer that has its first key frame and the delta after it, beside an owner; its capture.
+async fn a_viewer_watching(rig: &Rig) -> (RigPage, RigPage, Arc<FakeCapture>) {
+    let owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say("START_VIDEO").await;
+    let capture = rig.primary_capture();
+    capture.deliver(1, 1, true);
+    settle().await;
+    capture.deliver(2, 1, false);
+    settle().await;
+    viewer.clear().await;
+    (owner, viewer, capture)
+}
+
+/// Says `START_VIDEO` past the throttle, and returns whether the page was told to start its
+/// decoders over and how many key frames and lost frames the encoder was told of.
+async fn asks_again(page: &mut RigPage, capture: &FakeCapture) -> (bool, usize, usize) {
+    let told = || (capture.count("idr"), capture.count("invalidate"));
+    let before = told();
+    page.clear().await;
+    advance(6.0);
+    page.say("START_VIDEO").await;
+    settle().await;
+    let after = told();
+    (
+        page.has("PIPELINE_RESETTING primary").await,
+        after.0 - before.0,
+        after.1 - before.1,
+    )
+}
+
+/// A page hears nothing from a still screen. Asking for its stream then, it holds every frame
+/// there is, and a key frame would throw away the picture every page had refined.
+#[tokio::test]
+async fn a_viewer_of_a_still_screen_that_asks_again_costs_no_key_frame() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    for _ in 0..3 {
+        assert_eq!(asks_again(&mut viewer, &capture).await, (false, 0, 0));
+    }
+    reset_clock();
+}
+
+/// A page that joins late has no picture, whatever the pages before it hold.
+#[tokio::test]
+async fn a_viewer_joining_a_still_screen_is_given_its_key_frame() {
+    let rig = Rig::new();
+    let (_owner, _viewer, capture) = a_viewer_watching(&rig).await;
+    let mut late = rig.viewer().await;
+    assert_eq!(asks_again(&mut late, &capture).await, (true, 1, 0));
+    assert_eq!(
+        asks_again(&mut late, &capture).await,
+        (true, 1, 0),
+        "and again while none came"
+    );
+    capture.deliver(3, 3, true);
+    settle().await;
+    assert_eq!(asks_again(&mut late, &capture).await, (false, 0, 0));
+    let mut early = rig.viewer().await;
+    capture.deliver(4, 4, true);
+    settle().await;
+    assert_eq!(
+        asks_again(&mut early, &capture).await,
+        (true, 1, 0),
+        "one whose first frames came before it asked was not ready for them"
+    );
+    reset_clock();
+}
+
+/// A page that lost the last frame before the screen stood still is given a key frame as it asks
+/// again, unless one that decodes without the lost frame came since.
+#[tokio::test]
+async fn a_viewer_that_lost_the_last_frame_is_given_a_key_frame() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    viewer.say("LOST_FRAME 2").await;
+    settle().await;
+    assert_eq!(asks_again(&mut viewer, &capture).await, (true, 1, 0));
+    capture.deliver(3, 3, true);
+    capture.deliver(4, 3, false);
+    settle().await;
+    viewer.say("LOST_FRAME 4").await;
+    capture.deliver(5, 4, false);
+    settle().await;
+    assert!(asks_again(&mut viewer, &capture).await.0, "5 needs 4");
+    capture.deliver(6, 6, true);
+    capture.deliver(7, 6, false);
+    settle().await;
+    viewer.say("LOST_FRAME 7").await;
+    capture.deliver(8, 6, false);
+    settle().await;
+    assert_eq!(
+        asks_again(&mut viewer, &capture).await,
+        (false, 0, 0),
+        "8 goes past 7"
+    );
+    reset_clock();
+}
+
+/// Nor does it wait to ask: nothing follows the last frame that would show the page what it lacks,
+/// so it is given the key frame a second on, one for all it lost, and none where a frame that goes
+/// past the lost one came by then.
+#[tokio::test(start_paused = true)]
+async fn a_viewers_lost_last_frame_is_made_good_unasked() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    let idrs = capture.count("idr");
+    viewer.say("LOST_FRAME 2").await;
+    viewer.say("LOST_FRAME 2").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(capture.count("idr"), idrs, "a frame may yet go past it");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(capture.count("idr"), idrs + 1);
+    capture.deliver(3, 3, true);
+    capture.deliver(4, 3, false);
+    settle().await;
+    advance(6.0);
+    viewer.say("LOST_FRAME 4").await;
+    capture.deliver(5, 3, false);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(capture.count("idr"), idrs + 1);
+    reset_clock();
+}
+
+/// A page back from the background starts its decoders over: a key frame at once, and another as it
+/// asks again while none came, though its relay sent it frames before it went.
+#[tokio::test]
+async fn a_viewer_back_from_the_background_is_given_its_key_frame() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    viewer.say("STOP_VIDEO").await;
+    assert_eq!(asks_again(&mut viewer, &capture).await, (true, 1, 0));
+    assert_eq!(asks_again(&mut viewer, &capture).await, (true, 1, 0));
+    capture.deliver(3, 3, true);
+    settle().await;
+    assert_eq!(asks_again(&mut viewer, &capture).await, (false, 0, 0));
+    viewer.say("REQUEST_KEYFRAME").await;
+    assert!(
+        asks_again(&mut viewer, &capture).await.0,
+        "nor does one whose decoder waits for a key frame go without"
+    );
+    reset_clock();
+}
+
 #[tokio::test]
 async fn lost_frames_and_key_frames_are_floored() {
     let rig = Rig::new();
