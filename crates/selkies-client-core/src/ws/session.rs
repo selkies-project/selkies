@@ -258,6 +258,19 @@ impl SignOfLife {
     }
 }
 
+/// A webcam frame with its header, which keeps the payload it was made from until it is out
+/// ([`NativeTransport::send_webcam_frame`]).
+struct Framed {
+    framed: Bytes,
+    _payload: Bytes,
+}
+
+impl AsRef<[u8]> for Framed {
+    fn as_ref(&self) -> &[u8] {
+        &self.framed
+    }
+}
+
 /// Tracks the latest received and acknowledged video/JPEG frame IDs for immediate receipt ACKs
 /// and fallback ack pacing.
 #[derive(Debug, Default)]
@@ -693,6 +706,10 @@ impl NativeTransport for WsTransport {
                 return Ok(());
             }
             let framed = encode_webcam_frame(codec_byte, flags, &payload);
+            let framed = Bytes::from_owner(Framed {
+                framed,
+                _payload: payload,
+            });
             self.outbound_tx
                 .send(OutboundCommand::Binary(framed))
                 .await

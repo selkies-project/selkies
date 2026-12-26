@@ -24,7 +24,8 @@ use selkies_rtc::rtp::transport::SinkError;
 use selkies_rtc::rtp::{
     CodecParameters, EncodedFrame, HeaderExtensionParameters, HeaderExtensionsMap, Kind, NoHooks,
     PacedTransport, PacketSink, ReceiveParameters, ReceivedFrame, RtcpPacket, RtpPacket,
-    RtpReceiver, RtpRouter, RtpSender, SendParameters, SenderTransport, TwccReceiver, clock,
+    RtpReceiver, RtpRouter, RtpSender, SendParameters, SenderHooks, SenderTransport, TwccReceiver,
+    clock,
 };
 use selkies_rtc::sctp::{
     DataChannel, DtlsDatagrams, Message as Said, SctpEvent, SctpTransport, Side,
@@ -241,6 +242,17 @@ async fn add_candidate(transport: &Transport, candidate: Option<&str>) {
     let _ = transport.add_remote_candidate(parsed).await;
 }
 
+/// Tells the session that the server needs a key frame of the camera, which it asks for over RTCP
+/// here and in a word of its own on the other transports.
+struct AsksCamera(mpsc::Sender<std::result::Result<Incoming, LinkError>>);
+
+impl SenderHooks for AsksCamera {
+    fn pli(&mut self) {
+        let asked = Message::text("WEBCAM_KEYFRAME".to_owned());
+        let _ = self.0.try_send(Ok(Incoming::Message(asked)));
+    }
+}
+
 /// One received stream.
 struct Receiving {
     track: Track,
@@ -412,7 +424,12 @@ impl Peer {
             let video = transceiver.kind == MediaKind::Video;
             if transceiver.direction == Direction::SendOnly {
                 let kind = if video { Kind::Video } else { Kind::Audio };
-                let mut sender = RtpSender::new(kind, Box::new(NoHooks));
+                let hooks: Box<dyn SenderHooks + Send> = if video {
+                    Box::new(AsksCamera(self.ends.inbox.clone()))
+                } else {
+                    Box::new(NoHooks)
+                };
+                let mut sender = RtpSender::new(kind, hooks);
                 sender.set_ssrcs(transceiver.ssrc, transceiver.rtx_ssrc, transceiver.fec_ssrc);
                 let started = sender.start(&SendParameters {
                     codecs,
@@ -877,7 +894,9 @@ impl Peer {
         }
         let now = clock::monotonic();
         let frame = EncodedFrame {
-            data: message.slice(WEBCAM_HEADER_LEN..),
+            // A copy, since the packets kept for a repair would hold on to the message, whose end
+            // says that the frame is out.
+            data: Bytes::copy_from_slice(&message[WEBCAM_HEADER_LEN..]),
             timestamp: (now * VIDEO_CLOCK) as u64 as u32,
             keyframe: message[2] & 1 != 0,
             codec: Some(codec),

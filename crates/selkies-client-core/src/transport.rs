@@ -73,6 +73,9 @@ pub trait NativeTransport: Send + Sync {
     fn send_mic_opus(&self, opus_packet: Bytes) -> BoxFuture<'_, Result<()>>;
 
     /// Sends one encoded webcam video frame upstream (`0x06` on WebSockets).
+    ///
+    /// `payload` is dropped once the connection has taken the frame, so an owner put behind it
+    /// (`Bytes::from_owner`) learns by its own drop how many frames still wait.
     fn send_webcam_frame(
         &self,
         codec_byte: u8,
