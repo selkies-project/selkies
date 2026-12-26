@@ -240,6 +240,8 @@ pub struct Reader {
     pub fb: Framebuffer,
     zrle: Zrle,
     tight: Tight,
+    /// The server said that it has the extended clipboard.
+    extended_clipboard: bool,
 }
 
 impl Reader {
@@ -249,6 +251,7 @@ impl Reader {
             fb,
             zrle: Zrle::default(),
             tight: Tight::default(),
+            extended_clipboard: false,
         }
     }
 
@@ -271,7 +274,8 @@ impl Reader {
             2 => Ok(After::Other),
             3 => {
                 let [_, _, _] = wire::array(from)?;
-                if let Some(told) = clipboard::read(from)? {
+                if let Some(told) = clipboard::read(from, self.extended_clipboard)? {
+                    self.extended_clipboard |= matches!(told, clipboard::Told::Word(_));
                     tell(Event::Clipboard(told));
                 }
                 Ok(After::Other)
@@ -499,6 +503,21 @@ mod tests {
         let told = clipboard::Told::Text("tab\u{e9}\n".into());
         assert_eq!(events, [Event::Clipboard(told)]);
         assert_eq!(reader.fb.pixels()[0], 9);
+    }
+
+    #[test]
+    fn a_server_that_said_it_has_the_extended_clipboard_means_latin_1_in_the_plain_one() {
+        let plain = [&[3, 0, 0, 0, 0, 0, 0, 2][..], "\u{fc}".as_bytes()].concat();
+        let caps = [&[3, 0, 0, 0][..], &(-4i32).to_be_bytes(), &[1, 0, 0, 0]].concat();
+        let mut reader = reader();
+        for (wire, text) in [
+            (plain.clone(), "\u{fc}"),
+            ([caps, plain].concat(), "\u{c3}\u{bc}"),
+        ] {
+            let (_, events) = read(&mut reader, &wire).unwrap();
+            let told = Event::Clipboard(clipboard::Told::Text(text.into()));
+            assert_eq!(events.last(), Some(&told));
+        }
     }
 
     #[test]
