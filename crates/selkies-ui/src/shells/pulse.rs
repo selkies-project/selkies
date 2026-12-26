@@ -903,7 +903,7 @@ fn draw_stacked_portrait_osd(canvas: &mut Canvas, ctx: &PulseCtx<'_>, safe: [f32
     };
     let show_pipes = !ctx.flags.is_secondary_display && has_any_pipeline_toggle(&ctx.flags);
     let cap_non_empty = !build_display_capture_items(ctx, true).is_empty();
-    let tools_non_empty = !build_quick_tools_items(ctx, true).is_empty();
+    let tools_non_empty = !build_quick_tools_items(ctx, true, true).is_empty();
     let mut rail_rows_h = btn_h; // Stats overlay row is always present.
     if cap_non_empty {
         rail_rows_h += 5.0 + btn_h;
@@ -1429,9 +1429,25 @@ fn left_wing_content_height(ctx: &PulseCtx<'_>, max_h: f32) -> f32 {
         }
     }
 
+    // Primary Workspace Cards (`Apps` & `Files`) right under `LIVE PIPELINES`.
+    let has_primary_ws = has_primary_workspace_cards(ctx.flags);
+    let mut drew_primary_ws = false;
+    if has_primary_ws {
+        let ws_h = if ctx.metrics.touch { 54.0 } else { 52.0 };
+        if y + ws_h <= limit + 0.5 {
+            last_end = y + ws_h;
+            y = last_end + card_gap;
+            drew_primary_ws = true;
+        }
+    }
+
     // Pre-calculate Quick Tools card height so it stays reachable.
-    let tools_items = build_quick_tools_items(ctx, false);
-    let tools_cols: usize = if ctx.metrics.touch { 3 } else { 4 };
+    let tools_items = build_quick_tools_items(ctx, false, !drew_primary_ws);
+    let tools_cols: usize = if ctx.metrics.touch || drew_primary_ws {
+        3
+    } else {
+        4
+    };
     let tools_rows = tools_items.len().div_ceil(tools_cols).max(1);
     let tools_body_h = (tools_rows as f32) * btn_h + ((tools_rows.saturating_sub(1)) as f32) * GAP;
     let tools_card_h = if tools_items.is_empty() {
@@ -1528,7 +1544,7 @@ fn compact_left_wing_content_height(ctx: &PulseCtx<'_>, max_h: f32) -> f32 {
         last_end = y + btn_h;
         y = last_end + GAP;
     }
-    if !build_quick_tools_items(ctx, true).is_empty() && y + btn_h <= limit + 0.5 {
+    if !build_quick_tools_items(ctx, true, true).is_empty() && y + btn_h <= limit + 0.5 {
         last_end = y + btn_h;
     }
 
@@ -2187,9 +2203,24 @@ fn draw_left_quick_wing(canvas: &mut Canvas, ctx: &PulseCtx<'_>, rect: [f32; 4])
         }
     }
 
+    // Card 3b: Primary Workspace Launchers (`Apps` & `Files`) right under `LIVE PIPELINES`.
+    let mut drew_primary_ws = false;
+    if has_primary_workspace_cards(ctx.flags) {
+        let ws_h = if ctx.metrics.touch { 54.0 } else { 52.0 };
+        if y + ws_h <= max_y + 0.5 {
+            draw_workspace_primary_cards(canvas, ctx, panel_bg, [x, y, w, ws_h]);
+            y += ws_h + card_gap;
+            drew_primary_ws = true;
+        }
+    }
+
     // Pre-calculate Quick Tools card height so it is always visible and reachable.
-    let tools_items = build_quick_tools_items(ctx, false);
-    let tools_cols: usize = if ctx.metrics.touch { 3 } else { 4 };
+    let tools_items = build_quick_tools_items(ctx, false, !drew_primary_ws);
+    let tools_cols: usize = if ctx.metrics.touch || drew_primary_ws {
+        3
+    } else {
+        4
+    };
     let tools_rows = tools_items.len().div_ceil(tools_cols).max(1);
     let tools_body_h = (tools_rows as f32) * btn_h + ((tools_rows.saturating_sub(1)) as f32) * GAP;
     let tools_card_h = card_pad * 2.0 + kicker_h + 5.0 + tools_body_h;
@@ -2349,7 +2380,7 @@ fn draw_compact_left_wing(canvas: &mut Canvas, ctx: &PulseCtx<'_>, rect: [f32; 4
 
     // Row 3: Quick Tools (up to 4 compact buttons fitting `>= 48px`).
     if y + btn_h <= max_y + 0.5 {
-        let mut tools = build_quick_tools_items(ctx, true);
+        let mut tools = build_quick_tools_items(ctx, true, true);
         if tools.len() > 4 {
             let last = tools.pop();
             tools.truncate(3);
@@ -2479,7 +2510,7 @@ fn draw_portrait_quick_rail(canvas: &mut Canvas, ctx: &PulseCtx<'_>, rect: [f32;
 
     // Row 4: Quick Tools (up to 4 touch-safe buttons, always keeping disconnect).
     if y + btn_h <= max_y + 0.5 {
-        let mut tools = build_quick_tools_items(ctx, true);
+        let mut tools = build_quick_tools_items(ctx, true, true);
         if tools.len() > 4 {
             let last = tools.pop();
             tools.truncate(3);
@@ -4747,6 +4778,176 @@ fn draw_section_card(canvas: &mut Canvas, theme: &PulseTheme, rect: [f32; 4]) {
     canvas.outline(rect, 10.0, 1.0, theme.card_border);
 }
 
+/// Returns `true` when the file manager is enabled with upload or download access.
+const fn files_accessible(r: RenderableFlags) -> bool {
+    r.files && (r.file_upload || r.file_download)
+}
+
+/// Returns `true` when either `Apps` or `Files` primary workspace card is permitted.
+const fn has_primary_workspace_cards(r: RenderableFlags) -> bool {
+    r.apps || files_accessible(r)
+}
+
+/// Renders prominent 2-column (or full-width single) primary workspace action cards for `Apps`
+/// (`apps:open`) and `Files` (`files:open`) directly under `LIVE PIPELINES` in PULSE's Left Quick
+/// Session Rail.
+fn draw_workspace_primary_cards(
+    canvas: &mut Canvas,
+    ctx: &PulseCtx<'_>,
+    parent_bg: Color,
+    rect: [f32; 4],
+) {
+    let show_apps = ctx.flags.apps;
+    let show_files = files_accessible(ctx.flags);
+    if (!show_apps && !show_files) || rect[2] < 48.0 || rect[3] < 36.0 {
+        return;
+    }
+
+    let mut cards: Vec<(&'static str, &'static str, &'static str, &'static str, bool)> =
+        Vec::with_capacity(2);
+    if show_apps {
+        cards.push(("apps:open", "Apps", "CATALOG", icons::ui::GRID, true));
+    }
+    if show_files {
+        cards.push(("files:open", "Files", "MANAGER", icons::ui::FOLDER, false));
+    }
+
+    let count = cards.len();
+    let gap = 7.0;
+    let card_w = ((rect[2] - gap * ((count.saturating_sub(1)) as f32)) / (count as f32))
+        .floor()
+        .max(1.0);
+    let theme = &ctx.theme;
+
+    for (idx, (id, title, subtitle, glyph, is_magenta)) in cards.into_iter().enumerate() {
+        let cx = rect[0] + (idx as f32) * (card_w + gap);
+        let cw = if idx + 1 == count {
+            (rect[0] + rect[2] - cx).max(card_w)
+        } else {
+            card_w
+        };
+        let crect = [cx, rect[1], cw, rect[3]];
+        let radius = 10.0;
+        let focused = ctx.focused_id == Some(id);
+        let hover = ctx.hover_t(id);
+
+        let accent = if is_magenta {
+            theme.magenta()
+        } else {
+            theme.cyan()
+        };
+        let accent_hi = if is_magenta {
+            theme.pink_hi
+        } else {
+            theme.cyan()
+        };
+        let secondary = theme.violet;
+
+        if ctx.is_gpu {
+            if focused {
+                canvas.focus_glow(crect, radius, 8.0, theme.cyan().with_alpha(155));
+            } else if hover > 0.04 {
+                let glow_a = safe_clamp((82.0 * hover).round(), 0.0, 255.0) as u8;
+                canvas.focus_glow(crect, radius, 6.0, accent.with_alpha(glow_a));
+            }
+        }
+
+        let base_opaque = theme.card_fill.blend_over(parent_bg);
+        let wash_a = if theme.dark {
+            safe_clamp((44.0 + 26.0 * hover).round(), 0.0, 255.0) as u8
+        } else {
+            safe_clamp((26.0 + 18.0 * hover).round(), 0.0, 255.0) as u8
+        };
+        let sec_a = if theme.dark {
+            safe_clamp((26.0 + 18.0 * hover).round(), 0.0, 255.0) as u8
+        } else {
+            safe_clamp((16.0 + 12.0 * hover).round(), 0.0, 255.0) as u8
+        };
+        canvas.rounded_rect(crect, radius, theme.card_fill);
+        let top_wash = accent.with_alpha(wash_a);
+        let bot_wash = secondary.with_alpha(sec_a);
+        canvas.grad_v(crect, radius, top_wash, bot_wash);
+        let fill_opaque = top_wash.lerp(bot_wash, 0.5).blend_over(base_opaque);
+
+        // Crisp 2px kinetic top accent bar.
+        if cw > 18.0 {
+            canvas.grad_h(
+                [cx + 8.0, rect[1] + 1.0, (cw - 16.0).max(0.0), 2.0],
+                1.0,
+                accent,
+                accent_hi,
+            );
+        }
+
+        let border = if focused {
+            theme.cyan()
+        } else {
+            let border_a = safe_clamp(
+                (if theme.dark { 158.0 } else { 140.0 } + 72.0 * hover).round(),
+                0.0,
+                255.0,
+            ) as u8;
+            accent.with_alpha(border_a)
+        };
+        canvas.outline(crect, radius, if focused { 1.75 } else { 1.25 }, border);
+
+        let fg = safe_ink(theme.palette.text_primary, fill_opaque, &theme.palette);
+        let sub_ink = safe_ink(accent_hi, fill_opaque, &theme.palette);
+
+        let badge_sz = safe_clamp(rect[3] - 20.0, 26.0, 32.0);
+        let badge_rect = [
+            cx + 9.0,
+            rect[1] + (rect[3] - badge_sz) * 0.5 + 1.0,
+            badge_sz,
+            badge_sz,
+        ];
+        let badge_fill = accent.with_alpha(if theme.dark { 46 } else { 28 });
+        let badge_opaque = badge_fill.blend_over(fill_opaque);
+        canvas.rounded_rect(badge_rect, 8.0, badge_fill);
+        canvas.outline(
+            badge_rect,
+            8.0,
+            1.0,
+            accent.with_alpha(if theme.dark { 130 } else { 105 }),
+        );
+        let icon_ink = safe_ink(accent_hi, badge_opaque, &theme.palette);
+        canvas.icon(badge_rect, 15.5, glyph, icon_ink);
+
+        let tx = badge_rect[0] + badge_sz + 8.0;
+        let tw = (cx + cw - tx - 8.0).max(12.0);
+        let top_y = rect[1] + (rect[3] - 28.0) * 0.5 + 1.0;
+        draw_fitted_face(
+            canvas,
+            [tx, top_y, tw, 15.0],
+            12.0,
+            Face::Bold,
+            fg,
+            TextAlign::Left,
+            title,
+        );
+        draw_fitted_face(
+            canvas,
+            [tx, top_y + 15.0, tw, 12.0],
+            9.0,
+            Face::MonoBold,
+            sub_ink,
+            TextAlign::Left,
+            subtitle,
+        );
+
+        canvas.tag_element(
+            id,
+            ElementRole::Button,
+            title,
+            crect,
+            focused,
+            true,
+            Some(fg),
+            Some(fill_opaque),
+        );
+    }
+}
+
 /// Returns `true` when at least one live stream pipeline toggle is enabled by server flags.
 const fn has_any_pipeline_toggle(r: &RenderableFlags) -> bool {
     r.video_toggle || r.audio_toggle || r.microphone_toggle || r.webcam_toggle || r.gamepad_toggle
@@ -5664,6 +5865,13 @@ fn draw_pill_button(
     let hover = ctx.hover_t(id);
     let base = theme.btn_fill.blend_over(parent_bg);
 
+    let featured_ws = !style.active && !style.danger && matches!(id, "apps:open" | "files:open");
+    let ws_accent = if id == "apps:open" {
+        theme.magenta()
+    } else {
+        theme.cyan()
+    };
+
     if ctx.is_gpu {
         if style.focused {
             canvas.focus_glow(rect, radius, 8.0, theme.cyan().with_alpha(150));
@@ -5677,6 +5885,9 @@ fn draw_pill_button(
             };
             let glow_a = safe_clamp((80.0 + 36.0 * hover).round(), 0.0, 255.0) as u8;
             canvas.focus_glow(rect, radius, 5.0, glow_col.with_alpha(glow_a));
+        } else if featured_ws && hover > 0.04 {
+            let glow_a = safe_clamp((82.0 * hover).round(), 0.0, 255.0) as u8;
+            canvas.focus_glow(rect, radius, 5.0, ws_accent.with_alpha(glow_a));
         } else if hover > 0.05 {
             let glow_a = safe_clamp((72.0 * hover).round(), 0.0, 255.0) as u8;
             canvas.focus_glow(rect, radius, 5.0, theme.cyan().with_alpha(glow_a));
@@ -5700,6 +5911,12 @@ fn draw_pill_button(
         let f = theme.palette.surface_3;
         canvas.rounded_rect(rect, radius, f);
         f.blend_over(parent_bg)
+    } else if featured_ws {
+        let l = ws_accent.with_alpha(if theme.dark { 46 } else { 28 });
+        let r = theme.violet.with_alpha(if theme.dark { 34 } else { 20 });
+        canvas.rounded_rect(rect, radius, theme.btn_fill);
+        canvas.grad_h(rect, radius, l, r);
+        l.lerp(r, 0.5).blend_over(base)
     } else {
         let f = if hover > 0.05 {
             ui_kit::lerp_color(theme.btn_fill, theme.palette.surface_3, hover * 0.45)
@@ -5720,6 +5937,8 @@ fn draw_pill_button(
         theme.emerald().with_alpha(170)
     } else if style.active {
         theme.magenta()
+    } else if featured_ws {
+        ws_accent.with_alpha(if theme.dark { 175 } else { 150 })
     } else if hover > 0.2 {
         theme.cyan().with_alpha(120)
     } else {
@@ -5728,7 +5947,7 @@ fn draw_pill_button(
     canvas.outline(
         rect,
         radius,
-        if style.focused || style.active {
+        if style.focused || style.active || featured_ws {
             1.5
         } else {
             1.0
@@ -5912,23 +6131,19 @@ fn build_display_capture_items(ctx: &PulseCtx<'_>, terse: bool) -> Vec<ActionIte
 }
 
 /// Builds the Quick Tools buttons strictly gated on `state.renderable()` and `capabilities`.
-fn build_quick_tools_items(ctx: &PulseCtx<'_>, terse: bool) -> Vec<ActionItem> {
+///
+/// When `include_workspace` is `false`, `Apps` and `Files` are omitted because they are already
+/// promoted as primary workspace action cards directly under `LIVE PIPELINES`.
+fn build_quick_tools_items(
+    ctx: &PulseCtx<'_>,
+    terse: bool,
+    include_workspace: bool,
+) -> Vec<ActionItem> {
     let r = ctx.flags;
     let caps = ctx.state.snapshot.capabilities;
     let mut items = Vec::with_capacity(8);
 
-    if r.files {
-        items.push(ActionItem {
-            id: "files:open".to_owned(),
-            label: "Files".to_owned(),
-            role: ElementRole::Button,
-            active: false,
-            danger: false,
-            emerald: false,
-            icon: if terse { None } else { Some(icons::ui::FOLDER) },
-        });
-    }
-    if r.apps {
+    if include_workspace && r.apps {
         items.push(ActionItem {
             id: "apps:open".to_owned(),
             label: "Apps".to_owned(),
@@ -5937,6 +6152,17 @@ fn build_quick_tools_items(ctx: &PulseCtx<'_>, terse: bool) -> Vec<ActionItem> {
             danger: false,
             emerald: false,
             icon: if terse { None } else { Some(icons::ui::GRID) },
+        });
+    }
+    if include_workspace && files_accessible(r) {
+        items.push(ActionItem {
+            id: "files:open".to_owned(),
+            label: "Files".to_owned(),
+            role: ElementRole::Button,
+            active: false,
+            danger: false,
+            emerald: false,
+            icon: if terse { None } else { Some(icons::ui::FOLDER) },
         });
     }
     if r.clipboard {
@@ -6466,9 +6692,51 @@ mod tests {
         assert!(tree.find_id("control:video.framerate").is_some());
         assert!(tree.find_id("control:video.crf").is_some());
         assert!(tree.find_id("control:audio.volume").is_some());
-        assert!(tree.find_id("files:open").is_some());
-        assert!(tree.find_id("apps:open").is_some());
+        let apps_el = tree
+            .find_id("apps:open")
+            .expect("promoted Apps primary workspace card");
+        let files_el = tree
+            .find_id("files:open")
+            .expect("promoted Files primary workspace card");
+        let pipe_el = tree
+            .find_id("stream:video")
+            .expect("live pipeline tile above primary workspace cards");
+        let clip_el = tree
+            .find_id("clipboard:copy_local")
+            .expect("clipboard quick tool below primary workspace cards");
+        assert!(
+            apps_el.rect[1] > pipe_el.rect[1] && apps_el.rect[1] < clip_el.rect[1],
+            "Apps primary card must sit between LIVE PIPELINES and QUICK TOOLS"
+        );
+        assert!(
+            files_el.rect[1] > pipe_el.rect[1] && files_el.rect[1] < clip_el.rect[1],
+            "Files primary card must sit between LIVE PIPELINES and QUICK TOOLS"
+        );
+        assert!(apps_el.rect[3] >= 50.0 && files_el.rect[3] >= 50.0);
         assert!(tree.find_id("display2:open_picker").is_some());
+
+        // Empty file_transfers hides files:open and lets apps:open span full width cleanly.
+        state.settings.set_server_setting(
+            "file_transfers",
+            ServerSettingState {
+                value: json!([]),
+                ..Default::default()
+            },
+        );
+        let mut no_xfer_canvas = Canvas::new_inspect(metrics);
+        draw(&mut no_xfer_canvas, &state, &metrics, Some("apps:open"));
+        let no_xfer_tree = no_xfer_canvas.into_inspect_tree();
+        assert!(no_xfer_tree.lints().is_empty());
+        assert!(no_xfer_tree.find_id("files:open").is_none());
+        let wide_apps = no_xfer_tree.find_id("apps:open").expect("full-width Apps");
+        assert!(wide_apps.rect[2] > apps_el.rect[2] * 1.5);
+        state.settings.set_server_setting(
+            "file_transfers",
+            ServerSettingState {
+                value: json!(["upload", "download"]),
+                ..Default::default()
+            },
+        );
 
         // Enabling a real MPRIS player surfaces real transport buttons cleanly.
         state.media_player = Some(MediaPlayerInfo {

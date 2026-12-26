@@ -1218,6 +1218,13 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
     );
 }
 
+/// Visual accent treatment for featured ceramic Quick Strip tiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuickAccent {
+    Rose,
+    Sky,
+}
+
 /// Quick action descriptor rendered in the horizontal ceramic Quick Strip.
 struct QuickTile<'a> {
     id: &'a str,
@@ -1227,13 +1234,19 @@ struct QuickTile<'a> {
     sub: String,
     active: bool,
     danger: bool,
+    accent: Option<QuickAccent>,
 }
 
-/// Draws the compact Quick Strip strictly from enabled Selkies capabilities and renderable flags.
-fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
+/// Returns `true` when the file manager is enabled with upload or download access.
+const fn files_accessible(r: RenderableFlags) -> bool {
+    r.files && (r.file_upload || r.file_download)
+}
+
+/// Builds the exact set of Quick Strip tiles that fit inside `rail_w`.
+fn build_quick_rail_tiles<'a>(ctx: &DrawCtx<'a>, rail_w: f32) -> Vec<QuickTile<'a>> {
     let r = ctx.renderable;
     let cond = conditional_ctx(ctx.state);
-    let compact = rect[2] < 500.0;
+    let compact = rail_w < 500.0;
     let active_tab = ctx.state.active_tab % 5;
 
     let stats_mode = ctx.state.stats_overlay.mode;
@@ -1251,7 +1264,34 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
         sub: stats_sub.to_owned(),
         active: stats_mode != StatsOverlayMode::Off,
         danger: false,
+        accent: None,
     }];
+
+    if r.apps {
+        tiles.push(QuickTile {
+            id: "apps:open",
+            role: ElementRole::Button,
+            icon: icon::GRID,
+            title: "Apps",
+            sub: "Catalog".to_owned(),
+            active: false,
+            danger: false,
+            accent: Some(QuickAccent::Rose),
+        });
+    }
+
+    if files_accessible(r) {
+        tiles.push(QuickTile {
+            id: "files:open",
+            role: ElementRole::Button,
+            icon: icon::FOLDER,
+            title: "Files",
+            sub: "Manager".to_owned(),
+            active: false,
+            danger: false,
+            accent: Some(QuickAccent::Sky),
+        });
+    }
 
     if r.fullscreen {
         let is_fs = ctx.state.snapshot.display_mode == DisplayMode::Fullscreen;
@@ -1275,6 +1315,7 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             },
             active: is_fs,
             danger: false,
+            accent: None,
         });
     }
 
@@ -1292,6 +1333,7 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             },
             active: gaming,
             danger: false,
+            accent: None,
         });
     }
 
@@ -1306,6 +1348,7 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             sub: "Extend".to_owned(),
             active: ctx.state.screen_placement.open,
             danger: false,
+            accent: None,
         });
     }
 
@@ -1323,6 +1366,7 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             sub: rec_sub,
             active: ctx.state.recording.active,
             danger: ctx.state.recording.active,
+            accent: None,
         });
     }
 
@@ -1340,6 +1384,7 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             },
             active: ctx.state.touch_gamepad_open,
             danger: false,
+            accent: None,
         });
     }
 
@@ -1361,15 +1406,44 @@ fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rec
             },
             active: is_seamless,
             danger: false,
+            accent: None,
         });
     }
 
     // Bound tile count so touch viewports keep >= 48px targets and desktop rows stay readable.
     let min_tile_w = if ctx.is_touch() { 70.0 } else { 90.0 };
-    let max_fit = (((rect[2] + GAP) / (min_tile_w + GAP)).floor() as usize).max(1);
+    let max_fit = (((rail_w + GAP) / (min_tile_w + GAP)).floor() as usize).max(1);
     if tiles.len() > max_fit {
         tiles.truncate(max_fit);
     }
+
+    let count = tiles.len();
+    if count == 0 {
+        return tiles;
+    }
+    let floor_w = if ctx.is_touch() {
+        MIN_TOUCH_PX.min(rail_w)
+    } else {
+        44.0_f32.min(rail_w)
+    };
+    let tile_w = ((rail_w - GAP * ((count - 1) as f32)) / (count as f32))
+        .max(floor_w)
+        .min(rail_w);
+    let mut visible = 0;
+    for idx in 0..count {
+        let rel_x = (idx as f32) * (tile_w + GAP);
+        if rel_x + tile_w > rail_w + 0.5 {
+            break;
+        }
+        visible += 1;
+    }
+    tiles.truncate(visible);
+    tiles
+}
+
+/// Draws the compact Quick Strip strictly from enabled Selkies capabilities and renderable flags.
+fn draw_quick_rail(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
+    let tiles = build_quick_rail_tiles(ctx, rect[2]);
     if tiles.is_empty() {
         return;
     }
@@ -1414,6 +1488,19 @@ fn draw_quick_tile(
         ctx.theme.crimson_soft.blend_over(ctx.theme.card_top)
     } else if tile.active {
         ctx.palette.accent_soft.blend_over(ctx.theme.card_top)
+    } else if let Some(accent) = tile.accent {
+        let tint = match accent {
+            QuickAccent::Rose => {
+                ctx.theme
+                    .accent_hi
+                    .with_alpha(if ctx.theme.dark { 34 } else { 22 })
+            }
+            QuickAccent::Sky => ctx
+                .theme
+                .sky
+                .with_alpha(if ctx.theme.dark { 34 } else { 22 }),
+        };
+        tint.blend_over(ctx.theme.card_top)
     } else {
         ctx.theme.card_top
     };
@@ -1431,6 +1518,17 @@ fn draw_quick_tile(
                 ctx.theme.accent_hi.with_alpha(72)
             };
             canvas.focus_glow(rect, radius, 6.0, glow_col);
+        } else if let Some(accent) = tile.accent {
+            if hover_t > 0.02 {
+                let col = match accent {
+                    QuickAccent::Rose => ctx.theme.accent_hi,
+                    QuickAccent::Sky => ctx.theme.sky,
+                };
+                let alpha = (hover_t * 84.0).round().clamp(0.0, 255.0) as u8;
+                if alpha > 0 {
+                    canvas.focus_glow(rect, radius, 6.0 + hover_t * 3.0, col.with_alpha(alpha));
+                }
+            }
         } else {
             ctx.emit_hover_glow(canvas, rect, radius, hover_t);
         }
@@ -1443,6 +1541,18 @@ fn draw_quick_tile(
         ctx.theme.crimson
     } else if tile.active {
         ctx.palette.accent
+    } else if let Some(accent) = tile.accent {
+        let base_col = match accent {
+            QuickAccent::Rose => ctx.theme.accent_hi,
+            QuickAccent::Sky => ctx.theme.sky,
+        };
+        let rest_a = if ctx.theme.dark { 132 } else { 118 };
+        let hov_a = if ctx.theme.dark { 220 } else { 196 };
+        ui_kit::lerp_color(
+            base_col.with_alpha(rest_a),
+            base_col.with_alpha(hov_a),
+            hover_t,
+        )
     } else if hover_t > 0.1 {
         ui_kit::lerp_color(ctx.palette.border_subtle, ctx.theme.amber, hover_t * 0.5)
     } else {
@@ -1462,6 +1572,12 @@ fn draw_quick_tile(
         wcag_accent_ink(ctx.theme.crimson, bg_solid, ctx.palette)
     } else if tile.active {
         wcag_accent_ink(ctx.theme.accent_hi, bg_solid, ctx.palette)
+    } else if let Some(accent) = tile.accent {
+        let pref = match accent {
+            QuickAccent::Rose => ctx.theme.accent_hi,
+            QuickAccent::Sky => ctx.theme.sky,
+        };
+        wcag_accent_ink(pref, bg_solid, ctx.palette)
     } else {
         fg
     };
@@ -1481,6 +1597,12 @@ fn draw_quick_tile(
         wcag_accent_ink(ctx.theme.crimson, bg_solid, ctx.palette)
     } else if tile.active {
         wcag_accent_ink(ctx.theme.amber, bg_solid, ctx.palette)
+    } else if let Some(accent) = tile.accent {
+        let pref = match accent {
+            QuickAccent::Rose => ctx.theme.amber,
+            QuickAccent::Sky => ctx.theme.sky,
+        };
+        wcag_accent_ink(pref, bg_solid, ctx.palette)
     } else {
         secondary_ink(bg_solid, ctx.palette)
     };
@@ -3479,21 +3601,26 @@ fn draw_mpris_media_card(
     }
 }
 
-/// Collects the enabled workspace tool actions for Tab 3 (`Tools`).
+/// Collects the enabled workspace tool actions for Tab 3 (`Tools`), suppressing `"apps:open"`
+/// and `"files:open"` when they are already promoted in the top Quick Strip for `sheet_inner_w`.
 fn collect_workspace_actions(
     ctx: &DrawCtx<'_>,
+    sheet_inner_w: f32,
 ) -> Vec<(&'static str, &'static str, &'static str, bool)> {
     let r = ctx.renderable;
     let caps = ctx.state.snapshot.capabilities;
+    let quick_tiles = build_quick_rail_tiles(ctx, sheet_inner_w);
+    let quick_has_apps = quick_tiles.iter().any(|t| t.id == "apps:open");
+    let quick_has_files = quick_tiles.iter().any(|t| t.id == "files:open");
     let mut actions: Vec<(&'static str, &'static str, &'static str, bool)> = Vec::new();
 
-    if r.files {
+    if files_accessible(r) && !quick_has_files {
         actions.push(("files:open", icon::FOLDER, "Files", false));
-        if r.file_upload {
-            actions.push(("files:upload", icon::CHEVRON_RIGHT, "Upload", false));
-        }
     }
-    if r.apps {
+    if r.files && r.file_upload {
+        actions.push(("files:upload", icon::CHEVRON_RIGHT, "Upload", false));
+    }
+    if r.apps && !quick_has_apps {
         actions.push(("apps:open", icon::GRID, "Apps", false));
     }
     if r.clipboard {
@@ -3525,11 +3652,16 @@ fn collect_workspace_actions(
 }
 
 /// Computes the tight natural height of the Workspace Tools card at width `card_w`.
-fn workspace_tools_card_height(ctx: &DrawCtx<'_>, card_w: f32, compact_h: bool) -> f32 {
+fn workspace_tools_card_height(
+    ctx: &DrawCtx<'_>,
+    card_w: f32,
+    sheet_inner_w: f32,
+    compact_h: bool,
+) -> f32 {
     let ctl_h = ctx.control_h();
     let pad = if compact_h { 7.0 } else { CARD_PAD };
     let iw = (card_w - pad * 2.0).max(MIN_TOUCH_PX);
-    let actions = collect_workspace_actions(ctx);
+    let actions = collect_workspace_actions(ctx, sheet_inner_w);
     let head_h = if compact_h { 0.0 } else { 18.0 };
     let clip_h = if ctx.renderable.clipboard
         && !compact_h
@@ -3598,7 +3730,7 @@ fn estimate_tab_tools_height(ctx: &DrawCtx<'_>, inner_w: f32, compact_h: bool) -
         let left_w = (inner_w - ROW_GAP) * 0.54;
         let left_h = appearance_card_height(ctx, compact_h)
             + ROW_GAP
-            + workspace_tools_card_height(ctx, left_w, compact_h);
+            + workspace_tools_card_height(ctx, left_w, inner_w, compact_h);
         let mut right_blocks: Vec<f32> = Vec::new();
         if ctx.renderable.gamepads {
             right_blocks.push(live_gamepad_card_height(ctx, compact_h));
@@ -3614,7 +3746,9 @@ fn estimate_tab_tools_height(ctx: &DrawCtx<'_>, inner_w: f32, compact_h: bool) -
         if ctx.renderable.gamepads {
             blocks.push(live_gamepad_card_height(ctx, compact_h));
         }
-        blocks.push(workspace_tools_card_height(ctx, inner_w, compact_h));
+        blocks.push(workspace_tools_card_height(
+            ctx, inner_w, inner_w, compact_h,
+        ));
         if !ctx.state.viewer_grants.is_empty() {
             blocks.push(viewer_grants_card_height(ctx));
         }
@@ -3629,6 +3763,7 @@ fn draw_tab_tools(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
     let has_right = ctx.renderable.gamepads || !ctx.state.viewer_grants.is_empty();
     let wide = rect[2] >= 620.0 && has_right;
     let compact_h = rect[3] < 240.0;
+    let sheet_inner_w = rect[2];
 
     if wide {
         let left_w = (rect[2] - ROW_GAP) * 0.54;
@@ -3655,6 +3790,7 @@ fn draw_tab_tools(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
                 ctx,
                 parent_bg,
                 [left_x, ly, left_w, (bottom - ly).max(0.0)],
+                sheet_inner_w,
                 compact_h,
             );
         }
@@ -3682,6 +3818,7 @@ fn draw_tab_tools(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
                 ctx,
                 parent_bg,
                 [right_x, ry, right_w, (bottom - ry).max(0.0)],
+                sheet_inner_w,
                 true,
             );
         } else if !ctx.state.viewer_grants.is_empty() && bottom - ry >= ctx.control_h() + 16.0 {
@@ -3725,6 +3862,7 @@ fn draw_tab_tools(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
                 ctx,
                 parent_bg,
                 [rect[0], y, rect[2], (bottom - y).max(0.0)],
+                sheet_inner_w,
                 compact_h,
             );
         }
@@ -4181,6 +4319,7 @@ fn draw_workspace_tools_card(
     ctx: &DrawCtx<'_>,
     parent_bg: Color,
     avail: [f32; 4],
+    sheet_inner_w: f32,
     compact_h: bool,
 ) {
     let ctl_h = ctx.control_h();
@@ -4190,12 +4329,12 @@ fn draw_workspace_tools_card(
     }
 
     let r = ctx.renderable;
-    let actions = collect_workspace_actions(ctx);
+    let actions = collect_workspace_actions(ctx, sheet_inner_w);
     if actions.is_empty() {
         return;
     }
 
-    let card_h = workspace_tools_card_height(ctx, avail[2], compact_h).min(avail[3]);
+    let card_h = workspace_tools_card_height(ctx, avail[2], sheet_inner_w, compact_h).min(avail[3]);
     let card_rect = [avail[0], avail[1], avail[2], card_h];
     let card_bg = draw_ceramic_card(canvas, ctx, parent_bg, card_rect, 16.0);
     let ix = card_rect[0] + pad;
@@ -5860,6 +5999,60 @@ mod tests {
             .expect("header title element");
         assert!(title.label.starts_with("Selkies"));
         assert!(!title.label.to_ascii_uppercase().contains("TACTILE"));
+
+        // Apps and Files are promoted into the top Quick Action Strip on Tab 0 (1 click away).
+        let apps_el = stream_tree
+            .find_id("apps:open")
+            .expect("Apps in top Quick Action Strip");
+        let files_el = stream_tree
+            .find_id("files:open")
+            .expect("Files in top Quick Action Strip");
+        assert_eq!(apps_el.region, Some(RegionKind::Chrome));
+        assert_eq!(files_el.region, Some(RegionKind::Chrome));
+        assert!(apps_el.label.contains("Catalog"));
+        assert!(files_el.label.contains("Manager"));
+
+        // Tab 3 (Tools) never duplicates apps:open or files:open when promoted in the Quick Strip.
+        ui.state.active_tab = 3;
+        let tools_tree = ui.inspect();
+        assert!(tools_tree.lints().is_empty());
+        assert_eq!(
+            tools_tree
+                .elements
+                .iter()
+                .filter(|e| e.id == "apps:open")
+                .count(),
+            1
+        );
+        assert_eq!(
+            tools_tree
+                .elements
+                .iter()
+                .filter(|e| e.id == "files:open")
+                .count(),
+            1
+        );
+
+        // Disabling both file upload and download hides files:open cleanly.
+        ui.state.settings.set_server_setting(
+            "file_transfers",
+            ServerSettingState {
+                value: json!([]),
+                ..Default::default()
+            },
+        );
+        let no_xfer_tree = ui.inspect();
+        assert!(no_xfer_tree.find_id("files:open").is_none());
+        assert!(no_xfer_tree.find_id("apps:open").is_some());
+        assert!(no_xfer_tree.lints().is_empty());
+        ui.state.settings.set_server_setting(
+            "file_transfers",
+            ServerSettingState {
+                value: json!(["upload", "download"]),
+                ..Default::default()
+            },
+        );
+        ui.state.active_tab = 0;
 
         // Direct encoder chips exist for allowed encoders (no blind +1 cycling).
         assert!(stream_tree.find_id("set:encoder:h264enc").is_some());

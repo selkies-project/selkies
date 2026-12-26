@@ -7,7 +7,8 @@
 //! VECTOR-01 shell: Precision Telemetry & Control HUD for Selkies.
 //!
 //! Renders an anodized-carbon and phosphor-telemetry instrument deck with 45-degree chamfered
-//! panels, procedural dot-grid side wings, GPU spring animations, and live oscilloscopes:
+//! floating square modules, procedural dot-grid faces, GPU spring animations, and live
+//! oscilloscopes:
 //! - **Idle (`!state.dashboard_open && open_t <= 0.01`)**: a subtle, low-glare draggable carbon
 //!   precision edge notch (`activator`) positioned via [`crate::state::ActivatorState`] so the
 //!   live remote desktop stays completely unobstructed. Top/Bottom edges mount a horizontal
@@ -15,10 +16,12 @@
 //!   hovering expands inward via GPU spring into a `162x26` px chamfered telemetry micro-readout
 //!   (`SELKIES | 60fps | 12ms`) with a gentle cyan glow, while preserving a touch-safe `>= 48x48`
 //!   target on touch viewports.
-//! - **Open on Desktop / Wide (`safe_w >= 900`)**: a GPU-animated perimeter instrument HUD whose
-//!   Top Ribbon, Left Knob Matrix Wing, Right Telemetry & Scopes Wing, center-bottom display-mode
-//!   bar, and Bottom Utility Dock slide smoothly in from the viewport edges while keeping the
-//!   center live desktop aperture completely transparent (`alpha == 0`) and interactive
+//! - **Open on Desktop / Wide (`safe_w >= 900`)**: GPU-animated floating chamfered square modules
+//!   inset cleanly from the viewport edges (`12px` margin) whose Top Instrument Bar (featuring
+//!   first-class `APPS`, `FILES`, `+DISP`, and live stream toggles), content-fitted Left Knob
+//!   Matrix module, content-fitted Right Telemetry & Scopes module, and compact center-bottom
+//!   display-mode pill slide smoothly in from the edges while leaving the open live desktop
+//!   between and beneath the modules completely transparent (`alpha == 0`) and interactive
 //!   (`HitResult::PassThrough`).
 //! - **Open on Narrow / Mobile (`safe_w < 900`)**: a single-column tabbed instrument deck
 //!   (`tab:0..4`) with `>= 48x48` px touch targets, real direct-selection controls, draggable
@@ -47,7 +50,19 @@ const GAP: f32 = 6.0;
 /// Compact gutter used inside dense instrument ribbons and wing toolbars.
 const TIGHT_GAP: f32 = 4.0;
 
-/// Safe-area width threshold separating the wide perimeter HUD from the narrow mobile deck.
+/// Outer screen margin in logical pixels around floating wide-viewport instrument modules.
+const OUTER_MARGIN: f32 = 12.0;
+
+/// Snug bottom inset below the last rendered control inside floating square modules.
+const MODULE_BOTTOM_PAD: f32 = 10.0;
+
+/// Vertical height consumed by a section kicker (`14px`) plus its bottom gap (`3px`).
+const KICKER_STEP: f32 = 17.0;
+
+/// Header height of the Left Floating Square Knob Module.
+const LEFT_HEADER_H: f32 = 30.0;
+
+/// Safe-area width threshold separating the wide floating modules HUD from the narrow mobile deck.
 const WIDE_BREAKPOINT: f32 = 900.0;
 
 /// Frame-budget reference ceiling in milliseconds for the 60 Hz waterfall history chart.
@@ -250,6 +265,18 @@ struct ToggleRowSpec<'a> {
     setting_key: &'a str,
     label: &'a str,
     on: bool,
+}
+
+/// Resolved vertical card heights for [`draw_telemetry_body`] shared with [`right_module_height`].
+#[derive(Clone, Copy, Debug, Default)]
+struct TelemetryLayout {
+    waterfall_h: f32,
+    scopes_h: f32,
+    audit_h: f32,
+    host_h: f32,
+    tiles_h: f32,
+    tile_h: f32,
+    total_h: f32,
 }
 
 /// Renders one complete VECTOR-01 frame onto `canvas` for `state`, `metrics`, and `focused_id`.
@@ -557,60 +584,86 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
     canvas.end_region();
 }
 
-/// Renders the GPU-animated perimeter instrument HUD on wide viewports (`safe_w >= 900`), leaving
-/// the center live desktop aperture completely transparent and pass-through interactive.
+/// Renders the GPU-animated floating square instrument modules on wide viewports
+/// (`safe_w >= 900`), sizing both side modules strictly to their active content so the open live
+/// desktop between and beneath them stays completely transparent and pass-through interactive.
 fn draw_wide_perimeter_hud(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
     let is_touch = ctx.metrics.touch;
-    let top_h = if is_touch { 56.0 } else { 36.0 };
-    let dock_h = if is_touch { 56.0 } else { 34.0 };
-    let body_y = safe[1] + top_h;
-    let body_h = (safe[3] - top_h - dock_h).max(0.0);
-    let base_dock_y = body_y + body_h;
+    let pad = OUTER_MARGIN;
+    let gap_v = 8.0;
+    let inner_x = safe[0] + pad;
+    let inner_y = safe[1] + pad;
+    let inner_w = (safe[2] - pad * 2.0).max(0.0);
+    let inner_h = (safe[3] - pad * 2.0).max(0.0);
+
+    let top_h = if is_touch { 56.0 } else { 38.0 };
+    let modules_y = inner_y + top_h + gap_v;
+    let avail_h = (inner_h - top_h - gap_v).max(0.0);
 
     let (left_w, right_w) = if safe[2] >= 1600.0 {
-        (344.0_f32, 384.0_f32)
+        (344.0_f32, 368.0_f32)
     } else if safe[2] >= 1200.0 {
-        (320.0_f32, 352.0_f32)
+        (328.0_f32, 348.0_f32)
     } else {
-        (320.0_f32, 336.0_f32)
+        (320.0_f32, 328.0_f32)
     };
 
     let slide_out = clamp_f32(1.0 - ctx.open_t, 0.0, 1.0);
 
-    // 1. Top Telemetry Ribbon sliding cleanly from top edge.
-    let top_rect = [safe[0], safe[1] - top_h * slide_out, safe[2], top_h];
+    // 1. Floating Top Instrument Bar sliding cleanly from top edge (`12px` outer margin).
+    let top_rect = [
+        inner_x,
+        inner_y - (top_h + pad + 8.0) * slide_out,
+        inner_w,
+        top_h,
+    ];
     draw_wide_top_ribbon(canvas, ctx, top_rect);
 
-    // 2. Left Docked Knob Matrix Wing (from left) + Right Docked Telemetry & Scopes Wing (from right).
-    // No InspectRegion is ever registered over the center aperture so pointer events pass directly
-    // through (`HitResult::PassThrough`) to the live remote desktop.
-    if body_h >= 120.0 {
-        let left_rect = [safe[0] - left_w * slide_out, body_y, left_w, body_h];
-        let right_rect = [
-            safe[0] + safe[2] - right_w + right_w * slide_out,
-            body_y,
-            right_w,
-            body_h,
-        ];
+    // 2. Content-fitted Left Square Knob Module + content-fitted Right Telemetry & Scopes Module.
+    // No InspectRegion is ever registered over the open desktop between or beneath the modules so
+    // pointer events pass directly through (`HitResult::PassThrough`) to the live remote desktop.
+    if avail_h >= 120.0 {
+        let left_h = left_module_height_for_tab(ctx, left_w, avail_h, true);
+        if left_h >= 64.0 {
+            let left_rect = [
+                inner_x - (left_w + pad + 12.0) * slide_out,
+                modules_y,
+                left_w,
+                left_h,
+            ];
+            draw_knob_matrix_wing(canvas, ctx, left_rect, true);
+        }
 
-        draw_knob_matrix_wing(canvas, ctx, left_rect, true);
-        draw_telemetry_scopes_wing(canvas, ctx, right_rect);
+        let right_h = right_module_height(ctx, right_w, avail_h);
+        if right_h >= 64.0 {
+            let right_rect = [
+                inner_x + inner_w - right_w + (right_w + pad + 12.0) * slide_out,
+                modules_y,
+                right_w,
+                right_h,
+            ];
+            draw_telemetry_scopes_wing(canvas, ctx, right_rect);
+        }
 
-        // 3. Compact center-bottom floating display-mode pill bar strictly clear of wings.
-        let center_x = safe[0] + left_w;
-        let center_w = (safe[2] - left_w - right_w).max(0.0);
-        if center_w >= 200.0 {
-            draw_center_aperture_bar(canvas, ctx, [center_x, body_y, center_w, body_h], slide_out);
+        // 3. Compact center-bottom floating display-mode pill strictly clear of both modules.
+        let center_x = inner_x + left_w;
+        let center_w = (inner_w - left_w - right_w).max(0.0);
+        if center_w >= 200.0
+            && (ctx.renderable.fullscreen || ctx.state.snapshot.capabilities.supports_seamless)
+        {
+            draw_center_aperture_bar(
+                canvas,
+                ctx,
+                [center_x, modules_y, center_w, avail_h],
+                slide_out,
+            );
         }
     }
-
-    // 4. Bottom Utility Dock sliding cleanly from bottom edge.
-    let dock_rect = [safe[0], base_dock_y + dock_h * slide_out, safe[2], dock_h];
-    draw_wide_bottom_dock(canvas, ctx, dock_rect);
 }
 
-/// Renders the full-width Top Telemetry Ribbon with Selkies branding, live pipeline status,
-/// capability-gated stream toggles, and utility controls.
+/// Renders the floating chamfered Top Instrument Bar with Selkies branding, live encoder/FPS
+/// readout, live stream toggles, first-class `APPS` / `FILES` / `+DISP` launchers, and HUD
+/// utility controls.
 fn draw_wide_top_ribbon(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) {
     let theme = &ctx.theme;
     let r = &ctx.renderable;
@@ -618,53 +671,105 @@ fn draw_wide_top_ribbon(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) 
     let btn_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
     let btn_y = rect[1] + (rect[3] - btn_h) * 0.5;
     let parent_bg = theme.opaque(theme.panel_header_bg);
+    let compact_bar = !is_touch && rect[2] < 1180.0;
 
     canvas.begin_region(RegionKind::Chrome, "Selkies Top Ribbon", rect);
-    canvas.fill_rect(rect, theme.panel_header_bg);
+    if canvas.is_gpu() {
+        let shadow_col = if theme.dark {
+            Color::rgba(0, 0, 0, 138)
+        } else {
+            Color::rgba(15, 23, 42, 42)
+        };
+        canvas.shadow(rect, 5.0, 12.0, 3.0, shadow_col);
+    }
+    ui_kit::chamfer_panel(
+        canvas,
+        rect,
+        5.0,
+        theme.panel_header_bg,
+        theme.border_strong,
+        None,
+    );
     canvas.hairline_h(
-        rect[0],
-        rect[1] + rect[3] - 1.0,
-        rect[2],
-        theme.border_hairline,
+        rect[0] + 6.0,
+        rect[1] + 1.0,
+        (rect[2] - 12.0).max(2.0),
+        theme.cyan.with_alpha(150),
     );
 
     let pad_x = 10.0;
     let cy = rect[1] + rect[3] * 0.5;
 
-    // Right utility actions: Stats HUD toggle, Command Palette, Recording (if permitted), Theme, Hide.
-    let mut right_btns: Vec<ButtonItem<'_>> = Vec::with_capacity(5);
-    let stats_on = ctx.state.stats_overlay.mode != StatsOverlayMode::Off;
-    right_btns.push(ButtonItem {
-        id: "stats_overlay:cycle".to_owned(),
-        label: match ctx.state.stats_overlay.mode {
-            StatsOverlayMode::Off => "HUD".to_owned(),
-            StatsOverlayMode::CompactStrip => "HUD:1".to_owned(),
-            StatsOverlayMode::FullPanel => "HUD:2".to_owned(),
-        },
-        icon: None,
-        role: ElementRole::Toggle,
-        active: stats_on,
-        tone: if stats_on {
-            ButtonTone::Cyan
-        } else {
-            ButtonTone::Neutral
-        },
-    });
-    right_btns.push(ButtonItem {
-        id: "modal:palette".to_owned(),
-        label: if is_touch {
-            "CMD".to_owned()
-        } else {
-            "CMD ^P".to_owned()
-        },
-        icon: None,
-        role: ElementRole::Button,
-        active: false,
-        tone: ButtonTone::Cyan,
-    });
+    // Right group: first-class Workspace launchers (`APPS`, `FILES`, `+DISP`) + utility controls.
+    let mut launcher_btns: Vec<(ButtonItem<'_>, f32)> = Vec::with_capacity(3);
+    if r.apps {
+        launcher_btns.push((
+            ButtonItem {
+                id: "apps:open".to_owned(),
+                label: "APPS".to_owned(),
+                icon: if is_touch || compact_bar {
+                    None
+                } else {
+                    Some(icons::ui::GRID)
+                },
+                role: ElementRole::Button,
+                active: false,
+                tone: ButtonTone::Cyan,
+            },
+            if is_touch {
+                52.0
+            } else if compact_bar {
+                50.0
+            } else {
+                68.0
+            },
+        ));
+    }
+    if r.files {
+        launcher_btns.push((
+            ButtonItem {
+                id: "files:open".to_owned(),
+                label: "FILES".to_owned(),
+                icon: if is_touch || compact_bar {
+                    None
+                } else {
+                    Some(icons::ui::FOLDER)
+                },
+                role: ElementRole::Button,
+                active: false,
+                tone: ButtonTone::Cyan,
+            },
+            if is_touch {
+                54.0
+            } else if compact_bar {
+                52.0
+            } else {
+                72.0
+            },
+        ));
+    }
+    if !r.is_secondary_display && r.second_screen {
+        launcher_btns.push((
+            ButtonItem {
+                id: "display2:open_picker".to_owned(),
+                label: if is_touch {
+                    "+DSP".to_owned()
+                } else {
+                    "+DISP".to_owned()
+                },
+                icon: None,
+                role: ElementRole::Button,
+                active: false,
+                tone: ButtonTone::Cyan,
+            },
+            if is_touch || compact_bar { 48.0 } else { 54.0 },
+        ));
+    }
+
+    let mut util_btns: Vec<(ButtonItem<'_>, f32)> = Vec::with_capacity(5);
     if r.recording {
         let rec_lbl = if ctx.state.recording.active {
-            if is_touch {
+            if is_touch || compact_bar {
                 "REC*".to_owned()
             } else {
                 format!("REC {}s", ctx.state.recording.elapsed_secs)
@@ -672,75 +777,192 @@ fn draw_wide_top_ribbon(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) 
         } else {
             "REC".to_owned()
         };
-        right_btns.push(ButtonItem {
-            id: "recording:toggle".to_owned(),
-            label: rec_lbl,
-            icon: if is_touch {
-                None
-            } else {
-                Some(icons::ui::RECORD)
+        util_btns.push((
+            ButtonItem {
+                id: "recording:toggle".to_owned(),
+                label: rec_lbl,
+                icon: if is_touch || compact_bar {
+                    None
+                } else {
+                    Some(icons::ui::RECORD)
+                },
+                role: ElementRole::Toggle,
+                active: ctx.state.recording.active,
+                tone: if ctx.state.recording.active {
+                    ButtonTone::Danger
+                } else {
+                    ButtonTone::Neutral
+                },
             },
+            if is_touch {
+                48.0
+            } else if compact_bar {
+                42.0
+            } else {
+                56.0
+            },
+        ));
+    }
+    let stats_on = ctx.state.stats_overlay.mode != StatsOverlayMode::Off;
+    util_btns.push((
+        ButtonItem {
+            id: "stats_overlay:cycle".to_owned(),
+            label: match ctx.state.stats_overlay.mode {
+                StatsOverlayMode::Off => "HUD".to_owned(),
+                StatsOverlayMode::CompactStrip => {
+                    if is_touch {
+                        "HUD1".to_owned()
+                    } else {
+                        "HUD:1".to_owned()
+                    }
+                }
+                StatsOverlayMode::FullPanel => {
+                    if is_touch {
+                        "HUD2".to_owned()
+                    } else {
+                        "HUD:2".to_owned()
+                    }
+                }
+            },
+            icon: None,
             role: ElementRole::Toggle,
-            active: ctx.state.recording.active,
-            tone: if ctx.state.recording.active {
-                ButtonTone::Danger
+            active: stats_on,
+            tone: if stats_on {
+                ButtonTone::Cyan
             } else {
                 ButtonTone::Neutral
             },
-        });
-    }
-    right_btns.push(ButtonItem {
-        id: "theme:toggle".to_owned(),
-        label: if ctx.state.theme_dark {
-            "DARK".to_owned()
-        } else {
-            "LITE".to_owned()
         },
-        icon: if is_touch {
-            None
-        } else if ctx.state.theme_dark {
-            Some(icons::ui::MOON)
+        if is_touch {
+            48.0
+        } else if compact_bar {
+            42.0
         } else {
-            Some(icons::ui::SUN)
+            48.0
         },
-        role: ElementRole::Button,
-        active: false,
-        tone: ButtonTone::Neutral,
-    });
-    right_btns.push(ButtonItem {
-        id: "close_dashboard".to_owned(),
-        label: if is_touch {
-            "HIDE".to_owned()
+    ));
+    util_btns.push((
+        ButtonItem {
+            id: "modal:palette".to_owned(),
+            label: if is_touch || compact_bar {
+                "CMD".to_owned()
+            } else {
+                "CMD ^P".to_owned()
+            },
+            icon: None,
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Cyan,
+        },
+        if is_touch {
+            48.0
+        } else if compact_bar {
+            44.0
         } else {
-            "HIDE ^M".to_owned()
+            58.0
         },
-        icon: None,
-        role: ElementRole::Button,
-        active: false,
-        tone: ButtonTone::Neutral,
-    });
+    ));
+    util_btns.push((
+        ButtonItem {
+            id: "theme:toggle".to_owned(),
+            label: if ctx.state.theme_dark {
+                "DARK".to_owned()
+            } else {
+                "LITE".to_owned()
+            },
+            icon: if is_touch || compact_bar {
+                None
+            } else if ctx.state.theme_dark {
+                Some(icons::ui::MOON)
+            } else {
+                Some(icons::ui::SUN)
+            },
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Neutral,
+        },
+        if is_touch {
+            48.0
+        } else if compact_bar {
+            44.0
+        } else {
+            56.0
+        },
+    ));
+    util_btns.push((
+        ButtonItem {
+            id: "close_dashboard".to_owned(),
+            label: if is_touch || compact_bar {
+                "HIDE".to_owned()
+            } else {
+                "HIDE ^M".to_owned()
+            },
+            icon: None,
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Neutral,
+        },
+        if is_touch {
+            48.0
+        } else if compact_bar {
+            46.0
+        } else {
+            62.0
+        },
+    ));
 
-    let right_btn_w = if is_touch {
-        50.0
-    } else if rect[2] >= 1120.0 {
-        64.0
-    } else {
-        54.0
+    let group_sum = |grp: &[(ButtonItem<'_>, f32)]| -> f32 {
+        grp.iter().map(|(_, w)| *w).sum::<f32>() + (grp.len().saturating_sub(1) as f32) * TIGHT_GAP
     };
-    let right_total_w = (right_btns.len() as f32) * right_btn_w
-        + (right_btns.len().saturating_sub(1) as f32) * TIGHT_GAP;
-    let right_start_x = rect[0] + rect[2] - pad_x - right_total_w;
+    let launchers_w = group_sum(&launcher_btns);
+    let utils_w = group_sum(&util_btns);
+    let divider_gap = if !launcher_btns.is_empty() && !util_btns.is_empty() {
+        if is_touch || compact_bar { 8.0 } else { 11.0 }
+    } else {
+        0.0
+    };
+    let right_total_w = launchers_w + divider_gap + utils_w;
+    let right_start_x = (rect[0] + rect[2] - pad_x - right_total_w).max(rect[0] + pad_x);
+    let btn_font = if is_touch { 10.0 } else { 9.5 };
 
-    for (idx, item) in right_btns.iter().enumerate() {
-        let bx = right_start_x + (idx as f32) * (right_btn_w + TIGHT_GAP);
+    let mut rx = right_start_x;
+    for (idx, (item, bw)) in launcher_btns.iter().enumerate() {
+        if idx > 0 {
+            rx += TIGHT_GAP;
+        }
         draw_instrument_button(
             canvas,
             ctx,
             parent_bg,
-            [bx, btn_y, right_btn_w, btn_h],
+            [rx, btn_y, *bw, btn_h],
             item,
-            if is_touch { 10.0 } else { 9.5 },
+            btn_font,
         );
+        rx += *bw;
+    }
+    if divider_gap > 0.0 {
+        let div_x = rx + divider_gap * 0.5;
+        canvas.hairline_v(
+            div_x,
+            rect[1] + 8.0,
+            (rect[3] - 16.0).max(4.0),
+            theme.border_strong,
+        );
+        rx += divider_gap;
+    }
+    for (idx, (item, bw)) in util_btns.iter().enumerate() {
+        if idx > 0 {
+            rx += TIGHT_GAP;
+        }
+        draw_instrument_button(
+            canvas,
+            ctx,
+            parent_bg,
+            [rx, btn_y, *bw, btn_h],
+            item,
+            btn_font,
+        );
+        rx += *bw;
     }
 
     // Center live stream toggles gated on `r.*_toggle` and `!r.is_secondary_display`.
@@ -764,14 +986,20 @@ fn draw_wide_top_ribbon(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) 
         }
     }
 
-    let stream_w = if is_touch { 48.0 } else { 42.0 };
+    let stream_w = if is_touch {
+        48.0
+    } else if compact_bar {
+        36.0
+    } else {
+        40.0
+    };
     let streams_total_w = if stream_items.is_empty() {
         0.0
     } else {
         (stream_items.len() as f32) * stream_w
             + (stream_items.len().saturating_sub(1) as f32) * TIGHT_GAP
     };
-    let left_brand_min = if rect[2] >= 1200.0 { 248.0 } else { 132.0 };
+    let left_brand_min = if rect[2] >= 1220.0 { 220.0 } else { 116.0 };
     let ideal_center_x = rect[0] + (rect[2] - streams_total_w) * 0.5;
     let min_center_x = rect[0] + pad_x + left_brand_min;
     let max_center_x = right_start_x - 10.0 - streams_total_w;
@@ -897,8 +1125,9 @@ fn draw_wide_top_ribbon(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) 
     canvas.end_region();
 }
 
-/// Renders the compact floating display-mode pill bar at the bottom of the transparent center
-/// aperture without covering the live center area.
+/// Renders the compact center-bottom floating display-mode pill (`WINDOWED | FULLSCREEN |
+/// [SEAMLESS] | DISC`) cleanly over the open live desktop when `r.fullscreen` or
+/// `capabilities.supports_seamless` is enabled.
 fn draw_center_aperture_bar(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -908,16 +1137,17 @@ fn draw_center_aperture_bar(
     let theme = &ctx.theme;
     let r = &ctx.renderable;
     let is_touch = ctx.metrics.touch;
-    let pad = 10.0;
+    let tight = aperture[2] < 320.0;
+    let pad = if tight { 6.0 } else { 10.0 };
 
     let btn_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
     let bar_pad = 4.0;
     let bar_h = btn_h + bar_pad * 2.0;
 
-    let mut items: Vec<ButtonItem<'_>> = Vec::with_capacity(3);
+    let mut items: Vec<ButtonItem<'_>> = Vec::with_capacity(4);
     items.push(ButtonItem {
         id: "mode:windowed".to_owned(),
-        label: if is_touch {
+        label: if is_touch || tight {
             "WIN".to_owned()
         } else {
             "WINDOWED".to_owned()
@@ -934,7 +1164,7 @@ fn draw_center_aperture_bar(
     if r.fullscreen {
         items.push(ButtonItem {
             id: "mode:fullscreen".to_owned(),
-            label: if is_touch {
+            label: if is_touch || tight {
                 "FULL".to_owned()
             } else {
                 "FULLSCREEN".to_owned()
@@ -952,7 +1182,7 @@ fn draw_center_aperture_bar(
     if ctx.state.snapshot.capabilities.supports_seamless {
         items.push(ButtonItem {
             id: "mode:seamless".to_owned(),
-            label: if is_touch {
+            label: if is_touch || tight {
                 "SEAM".to_owned()
             } else {
                 "SEAMLESS".to_owned()
@@ -967,32 +1197,46 @@ fn draw_center_aperture_bar(
             },
         });
     }
+    items.push(ButtonItem {
+        id: "disconnect".to_owned(),
+        label: "DISC".to_owned(),
+        icon: if is_touch || tight {
+            None
+        } else {
+            Some(icons::ui::POWER)
+        },
+        role: ElementRole::Button,
+        active: false,
+        tone: ButtonTone::Danger,
+    });
 
     let count = items.len();
-    if count == 0 {
-        return;
-    }
     let max_bar_w = (aperture[2] - pad * 2.0).max(0.0);
-    let ideal_btn_w = if is_touch { 82.0 } else { 88.0 };
+    let ideal_btn_w = if is_touch { 76.0 } else { 86.0 };
     let ideal_bar_w =
         (count as f32) * ideal_btn_w + (count.saturating_sub(1) as f32) * TIGHT_GAP + bar_pad * 2.0;
     let bar_w = ideal_bar_w.min(max_bar_w);
-    let min_needed = (count as f32) * if is_touch { TOUCH_MIN_PX } else { 48.0 }
+    let min_needed = (count as f32) * if is_touch { TOUCH_MIN_PX } else { 44.0 }
         + (count.saturating_sub(1) as f32) * TIGHT_GAP
         + bar_pad * 2.0;
-    if bar_w < min_needed || aperture[3] < bar_h + pad * 2.0 {
+    if bar_w < min_needed || aperture[3] < bar_h + pad {
         return;
     }
 
     let bar_x = aperture[0] + (aperture[2] - bar_w) * 0.5;
-    let base_bar_y = aperture[1] + aperture[3] - pad - bar_h;
-    let bar_y = base_bar_y + (bar_h + 24.0) * slide_out;
+    let base_bar_y = aperture[1] + aperture[3] - bar_h;
+    let bar_y = base_bar_y + (bar_h + OUTER_MARGIN + 16.0) * slide_out;
     let bar_rect = [bar_x, bar_y, bar_w, bar_h];
     let parent_bg = theme.opaque(theme.panel_header_bg);
 
     canvas.begin_region(RegionKind::Chrome, "Selkies Aperture Bar", bar_rect);
     if canvas.is_gpu() {
-        canvas.shadow(bar_rect, 4.0, 12.0, 4.0, Color::rgba(0, 0, 0, 140));
+        let shadow_col = if theme.dark {
+            Color::rgba(0, 0, 0, 145)
+        } else {
+            Color::rgba(15, 23, 42, 44)
+        };
+        canvas.shadow(bar_rect, 5.0, 12.0, 4.0, shadow_col);
     }
     ui_kit::chamfer_panel(
         canvas,
@@ -1001,6 +1245,12 @@ fn draw_center_aperture_bar(
         theme.panel_header_bg,
         theme.border_strong,
         None,
+    );
+    canvas.hairline_h(
+        bar_rect[0] + 6.0,
+        bar_rect[1] + 1.0,
+        (bar_rect[2] - 12.0).max(2.0),
+        theme.cyan.with_alpha(140),
     );
 
     let inner_w = bar_w - bar_pad * 2.0;
@@ -1013,200 +1263,13 @@ fn draw_center_aperture_bar(
             parent_bg,
             [bx, bar_y + bar_pad, btn_w, btn_h],
             item,
-            if is_touch { 10.5 } else { 9.5 },
-        );
-    }
-    canvas.end_region();
-}
-
-/// Renders the capability-gated full-width Bottom Utility Dock.
-fn draw_wide_bottom_dock(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) {
-    let theme = &ctx.theme;
-    let r = &ctx.renderable;
-    let caps = ctx.state.snapshot.capabilities;
-    let is_touch = ctx.metrics.touch;
-    let btn_h = if is_touch { TOUCH_MIN_PX } else { 24.0 };
-    let btn_y = rect[1] + (rect[3] - btn_h) * 0.5;
-    let parent_bg = theme.opaque(theme.panel_header_bg);
-
-    canvas.begin_region(RegionKind::Chrome, "Selkies Utility Dock", rect);
-    canvas.fill_rect(rect, theme.panel_header_bg);
-    canvas.hairline_h(rect[0], rect[1], rect[2], theme.border_hairline);
-
-    let mut items: Vec<ButtonItem<'_>> = Vec::with_capacity(9);
-    if r.files {
-        items.push(ButtonItem {
-            id: "files:open".to_owned(),
-            label: "FILES".to_owned(),
-            icon: if is_touch {
-                None
-            } else {
-                Some(icons::ui::FOLDER)
-            },
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Neutral,
-        });
-    }
-    if r.files && r.file_upload {
-        items.push(ButtonItem {
-            id: "files:upload".to_owned(),
-            label: "UPLOAD".to_owned(),
-            icon: None,
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Neutral,
-        });
-    }
-    if r.apps {
-        items.push(ButtonItem {
-            id: "apps:open".to_owned(),
-            label: "APPS".to_owned(),
-            icon: if is_touch {
-                None
-            } else {
-                Some(icons::ui::GRID)
-            },
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Neutral,
-        });
-    }
-    items.push(ButtonItem {
-        id: "modal:presets".to_owned(),
-        label: "PRESETS".to_owned(),
-        icon: if is_touch {
-            None
-        } else {
-            Some(icons::ui::SPARKLE)
-        },
-        role: ElementRole::Button,
-        active: false,
-        tone: ButtonTone::Neutral,
-    });
-    if !r.is_secondary_display && r.second_screen {
-        items.push(ButtonItem {
-            id: "display2:open_picker".to_owned(),
-            label: if is_touch {
-                "+DSP".to_owned()
-            } else {
-                "+DISPLAY".to_owned()
-            },
-            icon: None,
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Cyan,
-        });
-    }
-    if r.pelorus {
-        items.push(ButtonItem {
-            id: "modal:pelorus".to_owned(),
-            label: "PELORUS".to_owned(),
-            icon: None,
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Cyan,
-        });
-    }
-    if caps.supports_sealskin_hub {
-        items.push(ButtonItem {
-            id: "hub:open".to_owned(),
-            label: "HUB".to_owned(),
-            icon: if is_touch {
-                None
-            } else {
-                Some(icons::ui::LAYERS)
-            },
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Cyan,
-        });
-        items.push(ButtonItem {
-            id: "modal:pair".to_owned(),
-            label: "PAIR".to_owned(),
-            icon: if is_touch { None } else { Some(icons::ui::QR) },
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Neutral,
-        });
-    }
-    items.push(ButtonItem {
-        id: "disconnect".to_owned(),
-        label: "DISC".to_owned(),
-        icon: if is_touch {
-            None
-        } else {
-            Some(icons::ui::POWER)
-        },
-        role: ElementRole::Button,
-        active: false,
-        tone: ButtonTone::Danger,
-    });
-
-    let pad_x = 10.0;
-    let count = items.len();
-    if count == 0 {
-        canvas.end_region();
-        return;
-    }
-    let max_btns_w = (rect[2] - pad_x * 2.0).max(0.0);
-    let ideal_w = if is_touch { 80.0 } else { 88.0 };
-    let gap = if is_touch { TIGHT_GAP } else { GAP };
-    let total_gap = gap * (count.saturating_sub(1) as f32);
-    let btn_w = ((max_btns_w - total_gap) / (count as f32))
-        .floor()
-        .min(ideal_w);
-    if btn_w < 12.0 {
-        canvas.end_region();
-        return;
-    }
-
-    for (idx, item) in items.iter().enumerate() {
-        let bx = rect[0] + pad_x + (idx as f32) * (btn_w + gap);
-        draw_instrument_button(
-            canvas,
-            ctx,
-            parent_bg,
-            [bx, btn_y, btn_w, btn_h],
-            item,
             if is_touch { 10.0 } else { 9.5 },
         );
     }
-
-    // Right status readout using `app_title()` and live resolution.
-    let used_w = (count as f32) * btn_w + total_gap;
-    let hint_x = rect[0] + pad_x + used_w + 14.0;
-    let hint_w = (rect[0] + rect[2] - pad_x - hint_x).max(0.0);
-    if hint_w >= 130.0 {
-        let res = if !ctx.state.stream_info.resolution_label.is_empty() {
-            ctx.state.stream_info.resolution_label.clone()
-        } else {
-            format!(
-                "{}x{}",
-                ctx.state.snapshot.telemetry.width.max(1920),
-                ctx.state.snapshot.telemetry.height.max(1080),
-            )
-        };
-        let hint = format!(
-            "{} // {} {res}",
-            ctx.brand_upper(),
-            transport_tag(ctx.state.snapshot.transport),
-        );
-        draw_fitted_text_face(
-            canvas,
-            [hint_x, rect[1] + 2.0, hint_w, rect[3] - 4.0],
-            9.5,
-            Face::Mono,
-            theme.safe_ink(theme.text_muted, parent_bg),
-            TextAlign::Right,
-            &hint,
-        );
-    }
-
     canvas.end_region();
 }
 
-/// Renders the Left Docked Knob Matrix wing (shared with the narrow tabbed deck body).
+/// Renders the Left Floating Square Knob Module (shared with the narrow tabbed deck body).
 fn draw_knob_matrix_wing(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4], is_wide: bool) {
     let theme = &ctx.theme;
     let r = &ctx.renderable;
@@ -1214,33 +1277,62 @@ fn draw_knob_matrix_wing(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4],
     let parent_bg = theme.opaque(theme.panel_bg);
 
     canvas.begin_region(RegionKind::Content, "Selkies Knob Matrix", rect);
-    canvas.fill_rect(rect, theme.panel_bg);
-    canvas.dot_grid(rect, 16.0, theme.dot_grid);
-    if is_wide {
-        canvas.hairline_v(
-            rect[0] + rect[2] - 1.0,
-            rect[1],
-            rect[3],
-            theme.border_hairline,
-        );
+    let show_header = is_wide || rect[3] >= 360.0;
+    let cut = 5.0;
+    if is_wide && canvas.is_gpu() {
+        let shadow_col = if theme.dark {
+            Color::rgba(0, 0, 0, 145)
+        } else {
+            Color::rgba(15, 23, 42, 44)
+        };
+        canvas.shadow(rect, cut, 14.0, 4.0, shadow_col);
+    }
+    ui_kit::chamfer_panel(canvas, rect, cut, theme.panel_bg, theme.border_strong, None);
+    let grid_top = if show_header {
+        rect[1] + LEFT_HEADER_H
     } else {
-        canvas.chamfer_outline(rect, 6.0, 1.0, theme.border_hairline);
+        rect[1] + 2.0
+    };
+    let grid_h = (rect[1] + rect[3] - grid_top - 2.0).max(0.0);
+    if grid_h >= 12.0 && rect[2] > 4.0 {
+        canvas.dot_grid(
+            [rect[0] + 2.0, grid_top, rect[2] - 4.0, grid_h],
+            16.0,
+            theme.dot_grid,
+        );
     }
 
     let pad = 8.0;
+    let bottom_pad = if is_wide { MODULE_BOTTOM_PAD } else { pad };
     let x = rect[0] + pad;
     let w = (rect[2] - pad * 2.0).max(0.0);
-    let max_y = rect[1] + rect[3] - pad;
+    let max_y = rect[1] + rect[3] - bottom_pad;
     let mut y = rect[1];
 
     let active_tab = ctx.state.active_tab % TAB_TITLES.len();
 
-    // Header strip (`KNOB MATRIX` + active display pill).
-    let header_h = 30.0;
-    if is_wide || rect[3] >= 360.0 {
-        let head_rect = [rect[0], y, rect[2], header_h];
-        canvas.fill_rect(head_rect, theme.panel_header_bg);
-        canvas.hairline_h(rect[0], y + header_h - 1.0, rect[2], theme.border_hairline);
+    // Header strip (`KNOB MATRIX` + active transport and display pills).
+    if show_header {
+        let head_rect = [
+            rect[0] + 1.0,
+            y + 1.0,
+            (rect[2] - 2.0).max(0.0),
+            LEFT_HEADER_H - 1.0,
+        ];
+        canvas.chamfer_rect(head_rect, 4.0, theme.panel_header_bg);
+        canvas.hairline_h(
+            rect[0] + 6.0,
+            rect[1] + 1.0,
+            (rect[2] - 12.0).max(2.0),
+            theme.cyan.with_alpha(165),
+        );
+        canvas.hairline_h(
+            rect[0] + 1.0,
+            y + LEFT_HEADER_H - 1.0,
+            (rect[2] - 2.0).max(0.0),
+            theme.border_hairline,
+        );
+        canvas.chamfer_outline(rect, cut, 1.0, theme.border_strong);
 
         let disp_label = if r.is_secondary_display {
             "#display2"
@@ -1249,7 +1341,7 @@ fn draw_knob_matrix_wing(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4],
         };
         let disp_w = 66.0;
         let pill_h = 18.0;
-        let pill_y = y + (header_h - pill_h) * 0.5;
+        let pill_y = y + (LEFT_HEADER_H - pill_h) * 0.5;
         let disp_x = x + w - disp_w;
         ui_kit::badge_pill(
             canvas,
@@ -1277,20 +1369,20 @@ fn draw_knob_matrix_wing(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4],
         let title_max_w = (tp_x - x - 6.0).max(48.0);
         draw_fitted_text_face(
             canvas,
-            [x, y + 2.0, title_max_w, header_h - 4.0],
+            [x, y + 2.0, title_max_w, LEFT_HEADER_H - 4.0],
             10.5,
             Face::MonoBold,
             theme.text_primary,
             TextAlign::Left,
             "KNOB MATRIX",
         );
-        y += header_h + GAP;
+        y += LEFT_HEADER_H + GAP;
     } else {
         y += pad;
     }
 
     let tab_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
-    if y + tab_h > max_y || w < 48.0 {
+    if y + tab_h > max_y + 0.5 || w < 48.0 {
         canvas.end_region();
         return;
     }
@@ -1368,6 +1460,692 @@ fn draw_knob_matrix_wing(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4],
     canvas.end_region();
 }
 
+/// Computes the tight vertical height for the Left Floating Square Knob Module within `avail_h`
+/// so its bottom border ends snugly `10px` below the last rendered control of the active tab.
+fn left_module_height_for_tab(ctx: &DrawCtx<'_>, width: f32, avail_h: f32, is_wide: bool) -> f32 {
+    let is_touch = ctx.metrics.touch;
+    let pad = 8.0;
+    let tab_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
+    let chrome_top = LEFT_HEADER_H + GAP + tab_h + GAP;
+    let w = (width - pad * 2.0).max(0.0);
+    let avail_body = (avail_h - chrome_top - MODULE_BOTTOM_PAD).max(0.0);
+    if avail_body <= 0.0 || w < 48.0 {
+        return (chrome_top + MODULE_BOTTOM_PAD).min(avail_h);
+    }
+
+    let active_tab = ctx.state.active_tab % TAB_TITLES.len();
+    let body_h = match active_tab {
+        0 => video_tab_content_height(ctx, w, avail_body),
+        1 => display_tab_content_height(ctx, avail_body),
+        2 => audio_tab_content_height(ctx, avail_body, is_wide),
+        3 => tools_tab_content_height(ctx, w, avail_body, is_wide),
+        _ => stats_tab_content_height(ctx, avail_body),
+    };
+    (chrome_top + body_h.min(avail_body) + MODULE_BOTTOM_PAD).min(avail_h)
+}
+
+/// Computes the `(last_row_end, next_y_offset)` for a wrapped grid of `count` buttons.
+fn wrapped_grid_metrics(count: usize, w: f32, avail_h: f32, row_h: f32, min_w: f32) -> (f32, f32) {
+    if count == 0 || min_w <= 0.0 || row_h <= 0.0 || w < min_w || avail_h + 0.5 < row_h {
+        return (0.0, 0.0);
+    }
+    let denom = (min_w + TIGHT_GAP).max(1.0);
+    let raw_cols = ((w + TIGHT_GAP) / denom).floor().max(1.0) as usize;
+    let cols = clamp_usize(raw_cols, 1, count);
+    let total_rows = count.div_ceil(cols);
+    let mut y = 0.0_f32;
+    let mut last_end = 0.0_f32;
+    for _ in 0..total_rows {
+        if y + row_h > avail_h + 0.5 {
+            break;
+        }
+        last_end = y + row_h;
+        y = last_end + TIGHT_GAP;
+    }
+    if last_end > 0.0 {
+        (last_end, y + 2.0)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Computes the exact rendered body height of Tab 0 (`VIDEO`) within `avail_body`.
+fn video_tab_content_height(ctx: &DrawCtx<'_>, w: f32, avail_body: f32) -> f32 {
+    let r = &ctx.renderable;
+    let is_touch = ctx.metrics.touch;
+    let chip_h = if is_touch { TOUCH_MIN_PX } else { 23.0 };
+    let slider_h = if is_touch { TOUCH_MIN_PX } else { 38.0 };
+    let toggle_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
+    let row_gap = if is_touch { TIGHT_GAP } else { 3.0 };
+    let sec_gap = if is_touch { GAP } else { 5.0 };
+    let mut y = 0.0_f32;
+    let mut last_end = 0.0_f32;
+
+    if !ctx.state.presets.presets.is_empty() && y + chip_h <= avail_body + 0.5 {
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    if r.enable_dual_mode && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + sec_gap;
+    }
+
+    if !r.video_settings {
+        return last_end;
+    }
+
+    let current_enc = active_encoder_raw(ctx.state, &ctx.cond);
+    if y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + row_gap;
+    }
+
+    let allowed_encs = ctx.state.allowed_encoders();
+    if !allowed_encs.is_empty() && y + chip_h <= avail_body + 0.5 {
+        let min_chip_w = if is_touch { TOUCH_MIN_PX } else { 44.0 };
+        let (used_end, next_dy) = wrapped_grid_metrics(
+            allowed_encs.len(),
+            w,
+            (avail_body - y).max(0.0),
+            chip_h,
+            min_chip_w,
+        );
+        if used_end > 0.0 {
+            last_end = y + used_end;
+            y += next_dy;
+        }
+    }
+
+    let is_jpeg = current_enc.eq_ignore_ascii_case("jpeg");
+
+    if r.enable_rate_control
+        && !is_jpeg
+        && !ctx.state.allowed_rate_controls().is_empty()
+        && y + chip_h <= avail_body + 0.5
+    {
+        last_end = y + chip_h;
+        y = last_end + sec_gap;
+    }
+
+    let slider_visible = [
+        if is_jpeg {
+            ctx.state.is_setting_visible("jpeg_quality")
+        } else {
+            ctx.state.is_setting_visible("video_bitrate")
+        },
+        ctx.state.is_setting_visible("framerate"),
+        !is_jpeg && ctx.state.is_setting_visible("video_crf"),
+        if is_jpeg {
+            ctx.state.is_setting_visible("paint_over_jpeg_quality")
+        } else {
+            ctx.state.is_setting_visible("video_paintover_crf")
+        },
+    ];
+    for vis in slider_visible {
+        if vis && y + slider_h <= avail_body + 0.5 {
+            last_end = y + slider_h;
+            y = last_end + row_gap;
+        }
+    }
+
+    let toggle_checks = [
+        ("video_fullcolor", !is_jpeg),
+        ("video_10bit", !is_jpeg),
+        ("video_streaming_mode", true),
+        ("use_paint_over_quality", true),
+        ("video_lossless_still", !is_jpeg),
+        ("use_cpu", true),
+        ("cpu_encode_threading", true),
+    ];
+    for (key, codec_ok) in toggle_checks {
+        if !codec_ok || !ctx.state.is_setting_visible(key) {
+            continue;
+        }
+        if y + toggle_h > avail_body + 0.5 {
+            break;
+        }
+        last_end = y + toggle_h;
+        y = last_end + row_gap;
+    }
+
+    if r.screen_settings
+        && ctx.state.is_setting_visible("scaling_dpi")
+        && y + chip_h <= avail_body + 0.5
+    {
+        if y + 2.0 + chip_h <= avail_body + 0.5 {
+            y += 2.0;
+        }
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + row_gap;
+    }
+
+    if r.screen_settings
+        && ctx.state.is_setting_visible("use_css_scaling")
+        && y + toggle_h <= avail_body + 0.5
+    {
+        last_end = y + toggle_h;
+    }
+
+    last_end
+}
+
+/// Returns the visible Display & Input toggles for Tab 1 (`DISPLAY`).
+fn display_toggles_for(ctx: &DrawCtx<'_>) -> Vec<(&'static str, &'static str, &'static str)> {
+    let r = &ctx.renderable;
+    let is_touch = ctx.metrics.touch;
+    let mut toggles: Vec<(&'static str, &'static str, &'static str)> = Vec::with_capacity(8);
+    if ctx.state.is_setting_visible("use_css_scaling") {
+        toggles.push(("control:display.hidpi", "use_css_scaling", "HiDPI Scaling"));
+    }
+    if ctx.state.is_setting_visible("scaleLocallyManual") {
+        toggles.push((
+            "control:display.scale_locally",
+            "scaleLocallyManual",
+            "Scale Locally",
+        ));
+    }
+    if ctx.state.is_setting_visible("anti_aliasing") {
+        toggles.push((
+            "control:display.anti_aliasing",
+            "anti_aliasing",
+            "Anti-Aliasing",
+        ));
+    }
+    if ctx.state.is_setting_visible("force_aligned_resolution") {
+        toggles.push((
+            "control:display.force_aligned_resolution",
+            "force_aligned_resolution",
+            "Aligned Resolution",
+        ));
+    }
+    if r.gaming_mode && !is_touch {
+        toggles.push((
+            "control:input.gaming_mode",
+            "input.gaming_mode",
+            "Gaming Mode",
+        ));
+    }
+    if ctx.state.is_setting_visible("raw_pointer_motion") && !is_touch {
+        toggles.push((
+            "control:input.raw_pointer_motion",
+            "raw_pointer_motion",
+            "Raw Pointer Motion",
+        ));
+    }
+    if ctx.state.is_setting_visible("use_browser_cursors") {
+        toggles.push((
+            "control:input.browser_cursors",
+            "use_browser_cursors",
+            "Native Cursors",
+        ));
+    }
+    if r.trackpad {
+        toggles.push((
+            "control:input.trackpad_mode",
+            "input.trackpad_mode",
+            "Trackpad Mode",
+        ));
+    }
+    toggles
+}
+
+/// Computes the exact rendered body height of Tab 1 (`DISPLAY`) within `avail_body`.
+fn display_tab_content_height(ctx: &DrawCtx<'_>, avail_body: f32) -> f32 {
+    let r = &ctx.renderable;
+    let is_touch = ctx.metrics.touch;
+    let chip_h = if is_touch { TOUCH_MIN_PX } else { 28.0 };
+    let toggle_h = if is_touch { TOUCH_MIN_PX } else { 30.0 };
+    let mut y = 0.0_f32;
+    let mut last_end = 0.0_f32;
+
+    if !r.is_secondary_display && r.second_screen && y + chip_h <= avail_body + 0.5 {
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    if !r.screen_settings {
+        return last_end;
+    }
+
+    if ctx.state.is_setting_visible("scaling_dpi") && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + TIGHT_GAP;
+    }
+
+    if ctx.state.is_setting_visible("manual_resolution") && y + chip_h <= avail_body + 0.5 {
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    let toggles = display_toggles_for(ctx);
+    if !toggles.is_empty() {
+        if y + KICKER_STEP + toggle_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        for _ in toggles {
+            if y + toggle_h > avail_body + 0.5 {
+                break;
+            }
+            last_end = y + toggle_h;
+            y = last_end + TIGHT_GAP;
+        }
+    }
+
+    last_end
+}
+
+/// Returns whether any live stream toggle is permitted by `r`.
+const fn has_any_stream_toggle(r: &RenderableFlags) -> bool {
+    r.video_toggle || r.audio_toggle || r.microphone_toggle || r.webcam_toggle || r.gamepad_toggle
+}
+
+/// Computes the exact rendered body height of Tab 2 (`AUDIO`) within `avail_body`.
+fn audio_tab_content_height(ctx: &DrawCtx<'_>, avail_body: f32, is_wide: bool) -> f32 {
+    let r = &ctx.renderable;
+    let is_touch = ctx.metrics.touch;
+    let chip_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
+    let slider_h = if is_touch { TOUCH_MIN_PX } else { 42.0 };
+    let mut y = 0.0_f32;
+    let mut last_end = 0.0_f32;
+
+    if !is_wide
+        && !r.is_secondary_display
+        && has_any_stream_toggle(r)
+        && y + chip_h <= avail_body + 0.5
+    {
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    if r.audio_settings {
+        if y + KICKER_STEP + slider_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        if ctx.state.is_setting_visible("audio_bitrate") && y + slider_h <= avail_body + 0.5 {
+            last_end = y + slider_h;
+            y = last_end + TIGHT_GAP;
+        }
+        if y + slider_h <= avail_body + 0.5 {
+            last_end = y + slider_h;
+            y = last_end + GAP;
+        }
+        if y + chip_h <= avail_body + 0.5 {
+            last_end = y + chip_h;
+            y = last_end + TIGHT_GAP;
+        }
+        if y + chip_h <= avail_body + 0.5 {
+            last_end = y + chip_h;
+            y = last_end + GAP;
+        }
+    }
+
+    if r.media && ctx.state.media_player.is_some() {
+        let btn_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
+        let min_card_h = btn_h + 52.0;
+        let rem = (avail_body - y).max(0.0);
+        if rem >= min_card_h {
+            last_end = y + rem.min(btn_h + 74.0);
+        }
+    }
+
+    last_end
+}
+
+/// Builds the capability-gated `WORKSPACE` action strip rendered inside Tab 3 (`TOOLS`).
+fn build_workspace_items(ctx: &DrawCtx<'_>) -> Vec<ButtonItem<'static>> {
+    let r = &ctx.renderable;
+    let caps = ctx.state.snapshot.capabilities;
+    let is_touch = ctx.metrics.touch;
+    let mut items: Vec<ButtonItem<'static>> = Vec::with_capacity(6);
+    items.push(ButtonItem {
+        id: "modal:presets".to_owned(),
+        label: "PRESETS".to_owned(),
+        icon: if is_touch {
+            None
+        } else {
+            Some(icons::ui::SPARKLE)
+        },
+        role: ElementRole::Button,
+        active: false,
+        tone: ButtonTone::Neutral,
+    });
+    if r.files && r.file_upload {
+        items.push(ButtonItem {
+            id: "files:upload".to_owned(),
+            label: "UPLOAD".to_owned(),
+            icon: None,
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Neutral,
+        });
+    }
+    if r.pelorus {
+        items.push(ButtonItem {
+            id: "modal:pelorus".to_owned(),
+            label: "PELORUS".to_owned(),
+            icon: None,
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Cyan,
+        });
+    }
+    if caps.supports_sealskin_hub {
+        items.push(ButtonItem {
+            id: "hub:open".to_owned(),
+            label: "HUB".to_owned(),
+            icon: if is_touch {
+                None
+            } else {
+                Some(icons::ui::LAYERS)
+            },
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Cyan,
+        });
+        items.push(ButtonItem {
+            id: "modal:pair".to_owned(),
+            label: "PAIR".to_owned(),
+            icon: if is_touch { None } else { Some(icons::ui::QR) },
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Neutral,
+        });
+    }
+    items.push(ButtonItem {
+        id: "disconnect".to_owned(),
+        label: "DISC".to_owned(),
+        icon: if is_touch {
+            None
+        } else {
+            Some(icons::ui::POWER)
+        },
+        role: ElementRole::Button,
+        active: false,
+        tone: ButtonTone::Danger,
+    });
+    items
+}
+
+/// Returns whether any session share link is enabled.
+const fn has_any_share(r: &RenderableFlags) -> bool {
+    r.enable_shared || r.enable_player2 || r.enable_player3 || r.enable_player4
+}
+
+/// Computes the exact rendered body height of Tab 3 (`TOOLS`) within `avail_body`.
+fn tools_tab_content_height(ctx: &DrawCtx<'_>, w: f32, avail_body: f32, is_wide: bool) -> f32 {
+    let r = &ctx.renderable;
+    let is_touch = ctx.metrics.touch;
+    let chip_h = if is_touch { TOUCH_MIN_PX } else { 24.0 };
+    let mut y = 0.0_f32;
+    let mut last_end = 0.0_f32;
+
+    // 1. Compact WORKSPACE action strip.
+    let ws_items = build_workspace_items(ctx);
+    if !ws_items.is_empty() && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        let min_ws_w = if is_touch { TOUCH_MIN_PX } else { 56.0 };
+        let (used_end, next_dy) = wrapped_grid_metrics(
+            ws_items.len(),
+            w,
+            (avail_body - y).max(0.0),
+            chip_h,
+            min_ws_w,
+        );
+        if used_end > 0.0 {
+            last_end = y + used_end;
+            y += next_dy;
+        }
+    }
+
+    // 2. Surface Opacity.
+    if y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    // 3. Floating Stats HUD (narrow only).
+    if !is_wide && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    // 4. Theme / Style Switcher.
+    if ctx.state.shell_policy.can_switch() && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    // 5. Gamepad toggles + live visualizer.
+    if r.gamepads && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + TIGHT_GAP;
+
+        if !ctx.state.live_gamepads.is_empty() && y + 88.0 <= avail_body + 0.5 {
+            last_end = y + 88.0;
+            y = last_end + GAP;
+        }
+    }
+
+    // 6. Clipboard.
+    if r.clipboard && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    // 7. Share Links.
+    if r.sharing && has_any_share(r) && y + chip_h <= avail_body + 0.5 {
+        if y + KICKER_STEP + chip_h <= avail_body + 0.5 {
+            y += KICKER_STEP;
+        }
+        last_end = y + chip_h;
+        y = last_end + GAP;
+    }
+
+    // 8. Viewer Grants.
+    if !ctx.state.viewer_grants.is_empty() && y + chip_h + 19.0 <= avail_body + 0.5 {
+        y += 19.0;
+        for _ in ctx.state.viewer_grants.iter().take(2) {
+            if y + chip_h > avail_body + 0.5 {
+                break;
+            }
+            last_end = y + chip_h;
+            y = last_end + TIGHT_GAP;
+        }
+    }
+
+    last_end
+}
+
+/// Computes the exact rendered body height of Tab 4 (`STATS`) on wide desktop within `avail_body`.
+fn stats_tab_content_height(ctx: &DrawCtx<'_>, avail_body: f32) -> f32 {
+    let chip_h = if ctx.metrics.touch {
+        TOUCH_MIN_PX
+    } else {
+        26.0
+    };
+    let mut y = 0.0_f32;
+    let mut last_end = 0.0_f32;
+    let card_h = clamp_f32(avail_body - chip_h - GAP, 0.0, 184.0);
+    if card_h >= 96.0 && y + card_h <= avail_body + 0.5 {
+        last_end = y + card_h;
+        y = last_end + GAP;
+    }
+    if y + chip_h <= avail_body + 0.5 {
+        last_end = y + chip_h;
+    }
+    last_end
+}
+
+/// Computes the exact vertical card layout shared by [`right_module_height`] and
+/// [`draw_telemetry_body`].
+fn compute_telemetry_layout(ctx: &DrawCtx<'_>, body_w: f32, avail_body: f32) -> TelemetryLayout {
+    let mut layout = TelemetryLayout::default();
+    if body_w < 100.0 || avail_body < 64.0 {
+        return layout;
+    }
+
+    let card_gap = 6.0;
+    let mut y = 0.0_f32;
+    let mut last_end = 0.0_f32;
+    let sample_count = ctx.state.telemetry.samples().len();
+
+    // 1. Pipeline Latency Waterfall (full height only when samples exist; compact bar otherwise).
+    let wf_h = if sample_count == 0 {
+        82.0_f32.min(avail_body)
+    } else if sample_count < 6 {
+        112.0_f32.min(avail_body)
+    } else if avail_body >= 520.0 {
+        136.0
+    } else if avail_body >= 360.0 {
+        124.0
+    } else {
+        clamp_f32(avail_body * 0.34, 82.0, 118.0)
+    };
+    if wf_h >= 60.0 && y + wf_h <= avail_body + 0.5 {
+        layout.waterfall_h = wf_h;
+        last_end = y + wf_h;
+        y = last_end + card_gap;
+    }
+
+    // 2. Three Live Area Sparkline Scopes (`FPS`, `BITRATE`, `RTT LATENCY`).
+    let rem_scopes = (avail_body - y).max(0.0);
+    let scopes_h = if rem_scopes >= 400.0 {
+        172.0
+    } else if rem_scopes >= 240.0 {
+        152.0
+    } else if rem_scopes >= 84.0 {
+        rem_scopes.min(140.0)
+    } else {
+        0.0
+    };
+    if scopes_h >= 84.0 {
+        layout.scopes_h = scopes_h;
+        last_end = y + scopes_h;
+        y = last_end + card_gap;
+    }
+
+    // 3. Pipeline Audit (`ENCODER`, `CAPTURE`, `DECODER`, `GPU/HOST`).
+    let rem_audit = (avail_body - y).max(0.0);
+    let audit_h = if rem_audit >= 220.0 {
+        110.0
+    } else if rem_audit >= 100.0 {
+        100.0
+    } else if rem_audit >= 74.0 {
+        rem_audit
+    } else {
+        0.0
+    };
+    if audit_h >= 74.0 {
+        layout.audit_h = audit_h;
+        last_end = y + audit_h;
+        y = last_end + card_gap;
+    }
+
+    // 4. Host Resources (`CPU`, `GPU`, `MEM`).
+    let rem_host = (avail_body - y).max(0.0);
+    if rem_host >= 48.0 {
+        let host_h = if rem_host >= 140.0 { 52.0 } else { 48.0 };
+        layout.host_h = host_h;
+        last_end = y + host_h;
+        y = last_end + card_gap;
+    }
+
+    // 5. Dynamic WebSockets (12) / WebRTC (16) telemetry metric tiles.
+    let rem_tiles = (avail_body - y).max(0.0);
+    let tiles = ctx
+        .state
+        .telemetry
+        .tiles_for_transport(ctx.state.snapshot.transport);
+    if !tiles.is_empty() && body_w >= 80.0 && rem_tiles >= 30.0 {
+        let cols: usize = if body_w >= 340.0 {
+            4
+        } else if body_w >= 240.0 {
+            3
+        } else {
+            2
+        };
+        let tile_gap = 4.0;
+        let total_rows = tiles.len().div_ceil(cols).max(1);
+        let full_at_34 =
+            (total_rows as f32) * 34.0 + (total_rows.saturating_sub(1) as f32) * tile_gap;
+        let tile_h = if rem_tiles + 0.5 >= full_at_34 {
+            34.0
+        } else {
+            let ideal_all = ((rem_tiles - tile_gap * (total_rows.saturating_sub(1) as f32))
+                / (total_rows as f32))
+                .floor();
+            if ideal_all >= 30.0 {
+                ideal_all.min(34.0)
+            } else {
+                32.0
+            }
+        };
+        let fit_rows =
+            (((rem_tiles + tile_gap + 0.5) / (tile_h + tile_gap)).floor() as usize).min(total_rows);
+        if fit_rows >= 1 {
+            let tiles_h =
+                (fit_rows as f32) * tile_h + (fit_rows.saturating_sub(1) as f32) * tile_gap;
+            layout.tile_h = tile_h;
+            layout.tiles_h = tiles_h;
+            last_end = y + tiles_h;
+        }
+    }
+
+    layout.total_h = last_end;
+    layout
+}
+
+/// Computes the tight vertical height for the Right Floating Square Telemetry & Scopes Module
+/// within `avail_h` so its bottom border ends snugly `10px` below the last rendered card or tile.
+fn right_module_height(ctx: &DrawCtx<'_>, width: f32, avail_h: f32) -> f32 {
+    let is_touch = ctx.metrics.touch;
+    let pad = 8.0;
+    let header_h = if is_touch { 56.0 } else { 32.0 };
+    let hud_h = if is_touch { TOUCH_MIN_PX } else { 22.0 };
+    let body_w = (width - pad * 2.0).max(0.0);
+    let top_chrome = header_h + pad + hud_h + GAP;
+    let avail_body = (avail_h - top_chrome - MODULE_BOTTOM_PAD).max(0.0);
+    if avail_body <= 0.0 {
+        return (header_h + pad + hud_h + MODULE_BOTTOM_PAD).min(avail_h);
+    }
+    let layout = compute_telemetry_layout(ctx, body_w, avail_body);
+    if layout.total_h > 0.0 {
+        (top_chrome + layout.total_h + MODULE_BOTTOM_PAD).min(avail_h)
+    } else {
+        (header_h + pad + hud_h + MODULE_BOTTOM_PAD).min(avail_h)
+    }
+}
+
 /// Tab 0 (`VIDEO`): presets, dual-mode transport, encoder dropdown + direct encoder chips,
 /// rate control pills, draggable sliders, visibility-gated conditional knobs, and quick scaling.
 fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [f32; 4]) {
@@ -1388,7 +2166,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
     y = draw_presets_strip(canvas, ctx, parent_bg, [x, y, w, chip_h], max_y);
 
     // 2. Transport direct pills (`ONLY when r.enable_dual_mode`).
-    if r.enable_dual_mode && y + chip_h <= max_y {
+    if r.enable_dual_mode && y + chip_h <= max_y + 0.5 {
         y = draw_kicker_if_fits(canvas, theme, x, y, w, max_y, chip_h, "TRANSPORT", None);
         let ws_active = ctx.state.snapshot.transport == TransportKind::WebSockets;
         let tp_items = [
@@ -1440,7 +2218,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         .server_setting("encoder")
         .is_some_and(|s| s.locked);
 
-    if y + chip_h <= max_y {
+    if y + chip_h <= max_y + 0.5 {
         let tag = if enc_locked {
             Some(("LOCKED", theme.crimson))
         } else {
@@ -1461,7 +2239,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
 
     // Direct-select encoder pills (`set:encoder:*`) from `state.allowed_encoders()`.
     let allowed_encs = ctx.state.allowed_encoders();
-    if !allowed_encs.is_empty() && y + chip_h <= max_y {
+    if !allowed_encs.is_empty() && y + chip_h <= max_y + 0.5 {
         let enc_items: Vec<ButtonItem<'_>> = allowed_encs
             .iter()
             .map(|enc| {
@@ -1497,7 +2275,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
     let is_jpeg = current_enc.eq_ignore_ascii_case("jpeg");
 
     // 4. Rate Control direct pills (`set:rate_control_mode:cbr` / `crf`) when enabled and not JPEG.
-    if r.enable_rate_control && !is_jpeg && y + chip_h <= max_y {
+    if r.enable_rate_control && !is_jpeg && y + chip_h <= max_y + 0.5 {
         let allowed_rc = ctx.state.allowed_rate_controls();
         let cur_rc = ctx
             .state
@@ -1546,7 +2324,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
 
     // 5. Draggable range sliders (`ElementRole::Slider`).
     if is_jpeg {
-        if ctx.state.is_setting_visible("jpeg_quality") && y + slider_h <= max_y {
+        if ctx.state.is_setting_visible("jpeg_quality") && y + slider_h <= max_y + 0.5 {
             let q = resolved_u32(ctx, "jpeg_quality", 40);
             draw_slider_row(
                 canvas,
@@ -1562,7 +2340,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
             );
             y += slider_h + row_gap;
         }
-    } else if ctx.state.is_setting_visible("video_bitrate") && y + slider_h <= max_y {
+    } else if ctx.state.is_setting_visible("video_bitrate") && y + slider_h <= max_y + 0.5 {
         let kbps = resolved_u32(ctx, "video_bitrate", 8_000);
         let val_text = if kbps >= 1_000 {
             format!("{:.1} Mbps", kbps as f32 / 1000.0)
@@ -1584,7 +2362,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         y += slider_h + row_gap;
     }
 
-    if ctx.state.is_setting_visible("framerate") && y + slider_h <= max_y {
+    if ctx.state.is_setting_visible("framerate") && y + slider_h <= max_y + 0.5 {
         let fps = resolved_u32(ctx, "framerate", 60);
         draw_slider_row(
             canvas,
@@ -1601,7 +2379,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         y += slider_h + row_gap;
     }
 
-    if !is_jpeg && ctx.state.is_setting_visible("video_crf") && y + slider_h <= max_y {
+    if !is_jpeg && ctx.state.is_setting_visible("video_crf") && y + slider_h <= max_y + 0.5 {
         let crf = resolved_u32(ctx, "video_crf", 25);
         draw_slider_row(
             canvas,
@@ -1619,7 +2397,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
     }
 
     if is_jpeg {
-        if ctx.state.is_setting_visible("paint_over_jpeg_quality") && y + slider_h <= max_y {
+        if ctx.state.is_setting_visible("paint_over_jpeg_quality") && y + slider_h <= max_y + 0.5 {
             let pq = resolved_u32(ctx, "paint_over_jpeg_quality", 90);
             draw_slider_row(
                 canvas,
@@ -1635,7 +2413,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
             );
             y += slider_h + row_gap;
         }
-    } else if ctx.state.is_setting_visible("video_paintover_crf") && y + slider_h <= max_y {
+    } else if ctx.state.is_setting_visible("video_paintover_crf") && y + slider_h <= max_y + 0.5 {
         let pcrf = resolved_u32(ctx, "video_paintover_crf", 20);
         draw_slider_row(
             canvas,
@@ -1691,7 +2469,7 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         if !codec_ok || !ctx.state.is_setting_visible(key) {
             continue;
         }
-        if y + toggle_h > max_y {
+        if y + toggle_h > max_y + 0.5 {
             break;
         }
         let on = resolved_bool(ctx, key, false);
@@ -1710,9 +2488,12 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         y += toggle_h + row_gap;
     }
 
-    // 7. Quick Display Scaling knobs when visible and space permits (eliminating bottom void).
-    if r.screen_settings && ctx.state.is_setting_visible("scaling_dpi") && y + chip_h <= max_y {
-        y += 2.0;
+    // 7. Quick Display Scaling knobs when visible and space permits.
+    if r.screen_settings && ctx.state.is_setting_visible("scaling_dpi") && y + chip_h <= max_y + 0.5
+    {
+        if y + 2.0 + chip_h <= max_y + 0.5 {
+            y += 2.0;
+        }
         y = draw_kicker_if_fits(
             canvas,
             theme,
@@ -1738,7 +2519,9 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
         y += chip_h + row_gap;
     }
 
-    if r.screen_settings && ctx.state.is_setting_visible("use_css_scaling") && y + toggle_h <= max_y
+    if r.screen_settings
+        && ctx.state.is_setting_visible("use_css_scaling")
+        && y + toggle_h <= max_y + 0.5
     {
         let on = resolved_bool(ctx, "use_css_scaling", false);
         draw_toggle_row(
@@ -1753,119 +2536,6 @@ fn draw_video_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect
                 on,
             },
         );
-        y += toggle_h + sec_gap;
-    }
-
-    // 8. Live Encode Profile summary card on tall desktop viewports so lower wing stays dense.
-    let rem = max_y - y;
-    if !is_touch && rem >= 76.0 && w >= 180.0 {
-        draw_encode_profile_card(canvas, ctx, parent_bg, [x, y, w, rem.min(96.0)]);
-    }
-}
-
-/// Renders a compact live encode profile summary card inside the Left Wing when extra height is
-/// available on tall desktop displays.
-fn draw_encode_profile_card(
-    canvas: &mut Canvas,
-    ctx: &DrawCtx<'_>,
-    parent_bg: Color,
-    rect: [f32; 4],
-) {
-    let theme = &ctx.theme;
-    let card_opaque = theme.card_bg.blend_over(parent_bg);
-    ui_kit::chamfer_panel(
-        canvas,
-        rect,
-        3.0,
-        theme.card_bg,
-        theme.border_hairline,
-        Some(theme.cyan),
-    );
-
-    let pad = 7.0;
-    let x = rect[0] + pad + 2.0;
-    let w = (rect[2] - pad * 2.0 - 2.0).max(0.0);
-    let mut y = rect[1] + 5.0;
-    let max_y = rect[1] + rect[3] - 5.0;
-    if w < 100.0 || max_y - y < 40.0 {
-        return;
-    }
-
-    let enc = live_encoder_display(ctx.state, &ctx.cond);
-    let hw_tag = if ctx.state.stream_info.hardware_encode {
-        "HW"
-    } else {
-        "SW"
-    };
-    ui_kit::section_kicker(
-        canvas,
-        [x, y, w, 13.0],
-        "ENCODE PROFILE",
-        Some((hw_tag, theme.emerald)),
-        theme.text_secondary,
-    );
-    y += 16.0;
-
-    let chroma = if resolved_bool(ctx, "video_fullcolor", false) {
-        "4:4:4"
-    } else {
-        "4:2:0"
-    };
-    let depth = if resolved_bool(ctx, "video_10bit", false) {
-        "10-bit"
-    } else {
-        "8-bit"
-    };
-    let res = if !ctx.state.stream_info.resolution_label.is_empty() {
-        ctx.state.stream_info.resolution_label.clone()
-    } else {
-        format!(
-            "{}x{}",
-            ctx.state.snapshot.telemetry.width.max(1920),
-            ctx.state.snapshot.telemetry.height.max(1080)
-        )
-    };
-    let rows = [
-        ("CODEC", format!("{enc} // {chroma} {depth}")),
-        ("OUTPUT", format!("{res} @ {:.0}fps", live_fps(ctx.state))),
-        (
-            "TARGET",
-            format!(
-                "{:.1} Mbps // {:.1} ms RTT",
-                live_mbps(ctx.state),
-                live_rtt(ctx.state)
-            ),
-        ),
-    ];
-
-    let row_h = 16.0;
-    let gap = 3.0;
-    let well_opaque = theme.well_bg.blend_over(card_opaque);
-    for (key, val) in rows {
-        if y + row_h > max_y + 0.5 {
-            break;
-        }
-        canvas.fill_rect([x, y, w, row_h], theme.well_bg);
-        canvas.outline([x, y, w, row_h], 2.0, 1.0, theme.border_hairline);
-        draw_fitted_text_face(
-            canvas,
-            [x + 5.0, y + 1.0, 50.0, row_h - 2.0],
-            8.5,
-            Face::MonoBold,
-            theme.safe_ink(theme.text_muted, well_opaque),
-            TextAlign::Left,
-            key,
-        );
-        draw_fitted_text_face(
-            canvas,
-            [x + 58.0, y + 1.0, (w - 63.0).max(0.0), row_h - 2.0],
-            8.5,
-            Face::Mono,
-            theme.safe_ink(theme.text_primary, well_opaque),
-            TextAlign::Right,
-            &val,
-        );
-        y += row_h + gap;
     }
 }
 
@@ -1876,14 +2546,14 @@ fn draw_display_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, re
     let r = &ctx.renderable;
     let is_touch = ctx.metrics.touch;
     let chip_h = if is_touch { TOUCH_MIN_PX } else { 28.0 };
-    let toggle_h = if is_touch { TOUCH_MIN_PX } else { 32.0 };
+    let toggle_h = if is_touch { TOUCH_MIN_PX } else { 30.0 };
     let x = rect[0];
     let w = rect[2];
     let max_y = rect[1] + rect[3];
     let mut y = rect[1];
 
     // 1. Prominent `ADD DISPLAY (#display2)` CTA when permitted.
-    if !r.is_secondary_display && r.second_screen && y + chip_h <= max_y {
+    if !r.is_secondary_display && r.second_screen && y + chip_h <= max_y + 0.5 {
         let add_btn = ButtonItem {
             id: "display2:open_picker".to_owned(),
             label: "ADD DISPLAY (#display2)".to_owned(),
@@ -1912,7 +2582,7 @@ fn draw_display_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, re
     }
 
     // 2. Real Scaling DPI & Resolution dropdowns.
-    if ctx.state.is_setting_visible("scaling_dpi") && y + chip_h <= max_y {
+    if ctx.state.is_setting_visible("scaling_dpi") && y + chip_h <= max_y + 0.5 {
         y = draw_kicker_if_fits(
             canvas,
             theme,
@@ -1938,7 +2608,7 @@ fn draw_display_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, re
         y += chip_h + TIGHT_GAP;
     }
 
-    if ctx.state.is_setting_visible("manual_resolution") && y + chip_h <= max_y {
+    if ctx.state.is_setting_visible("manual_resolution") && y + chip_h <= max_y + 0.5 {
         let manual = resolved_bool(ctx, "manual_resolution", false);
         let res_label = if manual {
             let mw = resolved_u32(ctx, "manual_width", 1920);
@@ -1959,90 +2629,39 @@ fn draw_display_tab(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, re
     }
 
     // 3. Display & Input animated toggle rows gated on `is_setting_visible` and `r`.
-    y = draw_kicker_if_fits(
-        canvas,
-        theme,
-        x,
-        y,
-        w,
-        max_y,
-        toggle_h,
-        "DISPLAY & INPUT",
-        None,
-    );
-
-    let mut toggles: Vec<(&'static str, &'static str, &'static str)> = Vec::with_capacity(8);
-    if ctx.state.is_setting_visible("use_css_scaling") {
-        toggles.push(("control:display.hidpi", "use_css_scaling", "HiDPI Scaling"));
-    }
-    if ctx.state.is_setting_visible("scaleLocallyManual") {
-        toggles.push((
-            "control:display.scale_locally",
-            "scaleLocallyManual",
-            "Scale Locally",
-        ));
-    }
-    if ctx.state.is_setting_visible("anti_aliasing") {
-        toggles.push((
-            "control:display.anti_aliasing",
-            "anti_aliasing",
-            "Anti-Aliasing",
-        ));
-    }
-    if ctx.state.is_setting_visible("force_aligned_resolution") {
-        toggles.push((
-            "control:display.force_aligned_resolution",
-            "force_aligned_resolution",
-            "Aligned Resolution",
-        ));
-    }
-    if r.gaming_mode && !is_touch {
-        toggles.push((
-            "control:input.gaming_mode",
-            "input.gaming_mode",
-            "Gaming Mode",
-        ));
-    }
-    if ctx.state.is_setting_visible("raw_pointer_motion") && !is_touch {
-        toggles.push((
-            "control:input.raw_pointer_motion",
-            "raw_pointer_motion",
-            "Raw Pointer Motion",
-        ));
-    }
-    if ctx.state.is_setting_visible("use_browser_cursors") {
-        toggles.push((
-            "control:input.browser_cursors",
-            "use_browser_cursors",
-            "Native Cursors",
-        ));
-    }
-    if r.trackpad {
-        toggles.push((
-            "control:input.trackpad_mode",
-            "input.trackpad_mode",
-            "Trackpad Mode",
-        ));
-    }
-
-    for (id, key, label) in toggles {
-        if y + toggle_h > max_y {
-            break;
-        }
-        let on = resolved_bool(ctx, key, false);
-        draw_toggle_row(
+    let toggles = display_toggles_for(ctx);
+    if !toggles.is_empty() {
+        y = draw_kicker_if_fits(
             canvas,
-            ctx,
-            parent_bg,
-            [x, y, w, toggle_h],
-            &ToggleRowSpec {
-                id,
-                setting_key: key,
-                label,
-                on,
-            },
+            theme,
+            x,
+            y,
+            w,
+            max_y,
+            toggle_h,
+            "DISPLAY & INPUT",
+            None,
         );
-        y += toggle_h + TIGHT_GAP;
+
+        for (id, key, label) in toggles {
+            if y + toggle_h > max_y + 0.5 {
+                break;
+            }
+            let on = resolved_bool(ctx, key, false);
+            draw_toggle_row(
+                canvas,
+                ctx,
+                parent_bg,
+                [x, y, w, toggle_h],
+                &ToggleRowSpec {
+                    id,
+                    setting_key: key,
+                    label,
+                    on,
+                },
+            );
+            y += toggle_h + TIGHT_GAP;
+        }
     }
 }
 
@@ -2059,14 +2678,14 @@ fn draw_audio_tab(
     let r = &ctx.renderable;
     let is_touch = ctx.metrics.touch;
     let chip_h = if is_touch { TOUCH_MIN_PX } else { 26.0 };
-    let slider_h = if is_touch { TOUCH_MIN_PX } else { 44.0 };
+    let slider_h = if is_touch { TOUCH_MIN_PX } else { 42.0 };
     let x = rect[0];
     let w = rect[2];
     let max_y = rect[1] + rect[3];
     let mut y = rect[1];
 
     // On narrow viewports, surface the capability-gated live stream toggles right here.
-    if !is_wide && !r.is_secondary_display && y + chip_h <= max_y {
+    if !is_wide && !r.is_secondary_display && y + chip_h <= max_y + 0.5 {
         let mut streams: Vec<ButtonItem<'_>> = Vec::with_capacity(5);
         for (enabled, id, lbl, key, def_on) in [
             (r.video_toggle, "stream:video", "VID", "video_enabled", true),
@@ -2136,7 +2755,7 @@ fn draw_audio_tab(
         );
 
         // 1. Draggable Audio Bitrate slider.
-        if ctx.state.is_setting_visible("audio_bitrate") && y + slider_h <= max_y {
+        if ctx.state.is_setting_visible("audio_bitrate") && y + slider_h <= max_y + 0.5 {
             let bps = resolved_u32(ctx, "audio_bitrate", 128_000);
             let kbps = if bps >= 1_000 { bps / 1_000 } else { bps };
             draw_slider_row(
@@ -2155,7 +2774,7 @@ fn draw_audio_tab(
         }
 
         // 2. Draggable Audio Volume slider.
-        if y + slider_h <= max_y {
+        if y + slider_h <= max_y + 0.5 {
             let vol = resolved_u32(ctx, "audio_volume", 100).min(100);
             draw_slider_row(
                 canvas,
@@ -2173,7 +2792,7 @@ fn draw_audio_tab(
         }
 
         // 3. Real Audio Input & Output device dropdown selectors.
-        if y + chip_h <= max_y {
+        if y + chip_h <= max_y + 0.5 {
             let input_name = selected_audio_device_label(
                 &ctx.state.audio_devices.inputs,
                 &ctx.state.audio_devices.selected_input,
@@ -2189,7 +2808,7 @@ fn draw_audio_tab(
             y += chip_h + TIGHT_GAP;
         }
 
-        if y + chip_h <= max_y {
+        if y + chip_h <= max_y + 0.5 {
             let output_name = selected_audio_device_label(
                 &ctx.state.audio_devices.outputs,
                 &ctx.state.audio_devices.selected_output,
@@ -2357,8 +2976,9 @@ fn draw_mpris_card(
     );
 }
 
-/// Tab 3 (`TOOLS`): direct translucency, direct stats overlay (on narrow), policy-gated theme
-/// switcher, live gamepad toggles + visualizer, clipboard, sharing links, and viewer grants.
+/// Tab 3 (`TOOLS`): compact `WORKSPACE` action strip, direct translucency, direct stats overlay
+/// (on narrow), policy-gated theme switcher, live gamepad toggles + visualizer, clipboard,
+/// sharing links, and viewer grants.
 fn draw_tools_tab(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -2375,8 +2995,25 @@ fn draw_tools_tab(
     let max_y = rect[1] + rect[3];
     let mut y = rect[1];
 
-    // 1. Direct Translucency strip (`set:translucency:0..3`).
-    if y + chip_h <= max_y {
+    // 1. Compact `WORKSPACE` action strip (`PRESETS`, `UPLOAD`, `PELORUS`, native `HUB`/`PAIR`, `DISC`).
+    let ws_items = build_workspace_items(ctx);
+    if !ws_items.is_empty() && y + chip_h <= max_y + 0.5 {
+        y = draw_kicker_if_fits(canvas, theme, x, y, w, max_y, chip_h, "WORKSPACE", None);
+        let min_ws_w = if is_touch { TOUCH_MIN_PX } else { 56.0 };
+        y = draw_wrapped_button_grid(
+            canvas,
+            ctx,
+            parent_bg,
+            [x, y, w, (max_y - y).max(0.0)],
+            &ws_items,
+            chip_h,
+            min_ws_w,
+            if is_touch { 10.0 } else { 9.0 },
+        );
+    }
+
+    // 2. Direct Translucency strip (`set:translucency:0..3`).
+    if y + chip_h <= max_y + 0.5 {
         y = draw_kicker_if_fits(
             canvas,
             theme,
@@ -2415,9 +3052,9 @@ fn draw_tools_tab(
         y += chip_h + GAP;
     }
 
-    // 2. Direct Floating Stats Overlay selector (`set:stats_overlay:0..2`) on narrow viewports
-    // (on wide viewports it is always mounted inside the Right Telemetry Wing without duplication).
-    if !is_wide && y + chip_h <= max_y {
+    // 3. Direct Floating Stats Overlay selector (`set:stats_overlay:0..2`) on narrow viewports
+    // (on wide viewports it is always mounted inside the Right Telemetry Module without duplication).
+    if !is_wide && y + chip_h <= max_y + 0.5 {
         y = draw_kicker_if_fits(
             canvas,
             theme,
@@ -2432,14 +3069,14 @@ fn draw_tools_tab(
         y = draw_stats_overlay_selector(canvas, ctx, parent_bg, [x, y, w, chip_h]);
     }
 
-    // 3. Theme / Style Switcher (`shell:*`, ONLY when `state.shell_policy.can_switch()`).
-    if ctx.state.shell_policy.can_switch() && y + chip_h <= max_y {
+    // 4. Theme / Style Switcher (`shell:*`, ONLY when `state.shell_policy.can_switch()`).
+    if ctx.state.shell_policy.can_switch() && y + chip_h <= max_y + 0.5 {
         y = draw_kicker_if_fits(canvas, theme, x, y, w, max_y, chip_h, "THEME / STYLE", None);
         y = draw_shell_switcher_strip(canvas, ctx, parent_bg, [x, y, w, chip_h], max_y);
     }
 
-    // 4. Live Gamepad section (`r.gamepads`): toggles + `ui_kit::live_gamepad_visualizer`.
-    if r.gamepads && y + chip_h <= max_y {
+    // 5. Live Gamepad section (`r.gamepads`): toggles + `ui_kit::live_gamepad_visualizer`.
+    if r.gamepads && y + chip_h <= max_y + 0.5 {
         let pad_count = ctx.state.live_gamepads.len();
         let pad_tag = if pad_count == 0 {
             "IDLE".to_owned()
@@ -2510,7 +3147,7 @@ fn draw_tools_tab(
 
         if let Some(pad) = ctx.state.live_gamepads.first() {
             let vis_h = 88.0;
-            if y + vis_h <= max_y {
+            if y + vis_h <= max_y + 0.5 {
                 let vis_rect = [x, y, w, vis_h];
                 ui_kit::chamfer_panel(
                     canvas,
@@ -2545,8 +3182,8 @@ fn draw_tools_tab(
         }
     }
 
-    // 5. Real Clipboard section (`r.clipboard`).
-    if r.clipboard && y + chip_h <= max_y {
+    // 6. Real Clipboard section (`r.clipboard`).
+    if r.clipboard && y + chip_h <= max_y + 0.5 {
         let clip_tag = if ctx.state.clipboard.secret {
             "SECRET"
         } else if ctx.state.clipboard.text.is_empty() {
@@ -2592,8 +3229,8 @@ fn draw_tools_tab(
         y += chip_h + GAP;
     }
 
-    // 6. Real Sharing Links (`r.sharing`).
-    if r.sharing && y + chip_h <= max_y {
+    // 7. Real Sharing Links (`r.sharing`).
+    if r.sharing && y + chip_h <= max_y + 0.5 {
         let mut share_btns: Vec<ButtonItem<'_>> = Vec::with_capacity(4);
         if r.enable_shared {
             share_btns.push(ButtonItem {
@@ -2649,12 +3286,12 @@ fn draw_tools_tab(
         }
     }
 
-    // 7. Viewer Grants (`grant_input:*`, `grant_pad:*`).
+    // 8. Viewer Grants (`grant_input:*`, `grant_pad:*`).
     let _ = draw_viewer_grants_section(canvas, ctx, parent_bg, [x, y, w, chip_h], max_y);
 }
 
 /// Tab 4 (`STATS`): full scopes & waterfall on narrow viewports, or session pipeline summary
-/// beside the Right Telemetry Wing on wide viewports.
+/// beside the Right Telemetry Module on wide viewports.
 fn draw_stats_tab(
     canvas: &mut Canvas,
     ctx: &DrawCtx<'_>,
@@ -2671,19 +3308,19 @@ fn draw_stats_tab(
     let mut y = rect[1];
 
     if !is_wide {
-        if y + chip_h <= max_y {
+        if y + chip_h <= max_y + 0.5 {
             y = draw_stats_overlay_selector(canvas, ctx, parent_bg, [x, y, w, chip_h]);
         }
         draw_telemetry_body(canvas, ctx, parent_bg, [x, y, w, (max_y - y).max(0.0)]);
         return;
     }
 
-    // Wide desktop: Right Wing already renders live scopes & waterfall; surface live pipeline
+    // Wide desktop: Right Module already renders live scopes & waterfall; surface live pipeline
     // metadata summary and direct diagnostics export in Tab 4.
     let info = &ctx.state.stream_info;
     let latest = ctx.state.telemetry.latest().copied().unwrap_or_default();
-    let card_h = clamp_f32(max_y - y - chip_h - GAP, 96.0, 224.0);
-    if y + card_h <= max_y {
+    let card_h = clamp_f32(max_y - y - chip_h - GAP, 0.0, 184.0);
+    if card_h >= 96.0 && y + card_h <= max_y + 0.5 {
         let card_rect = [x, y, w, card_h];
         ui_kit::chamfer_panel(
             canvas,
@@ -2776,7 +3413,7 @@ fn draw_stats_tab(
         y += card_h + GAP;
     }
 
-    if y + chip_h <= max_y {
+    if y + chip_h <= max_y + 0.5 {
         let diag = ButtonItem {
             id: "control:telemetry.export_diagnostics".to_owned(),
             label: "EXPORT SESSION DIAGNOSTICS".to_owned(),
@@ -2800,27 +3437,55 @@ fn draw_stats_tab(
     }
 }
 
-/// Renders the Right Docked Telemetry & Scopes wing on wide viewports.
+/// Renders the Right Floating Square Telemetry & Scopes Module on wide viewports.
 fn draw_telemetry_scopes_wing(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) {
     let theme = &ctx.theme;
     let is_touch = ctx.metrics.touch;
     let parent_bg = theme.opaque(theme.panel_bg);
+    let cut = 5.0;
 
     canvas.begin_region(RegionKind::Content, "Selkies Telemetry & Scopes", rect);
-    canvas.fill_rect(rect, theme.panel_bg);
-    canvas.dot_grid(rect, 16.0, theme.dot_grid);
-    canvas.hairline_v(rect[0], rect[1], rect[3], theme.border_hairline);
+    if canvas.is_gpu() {
+        let shadow_col = if theme.dark {
+            Color::rgba(0, 0, 0, 145)
+        } else {
+            Color::rgba(15, 23, 42, 44)
+        };
+        canvas.shadow(rect, cut, 14.0, 4.0, shadow_col);
+    }
+    ui_kit::chamfer_panel(canvas, rect, cut, theme.panel_bg, theme.border_strong, None);
 
     let pad = 8.0;
     let header_h = if is_touch { 56.0 } else { 32.0 };
-    let head_rect = [rect[0], rect[1], rect[2], header_h];
-    canvas.fill_rect(head_rect, theme.panel_header_bg);
+    let grid_h = (rect[3] - header_h - 2.0).max(0.0);
+    if grid_h >= 12.0 && rect[2] > 4.0 {
+        canvas.dot_grid(
+            [rect[0] + 2.0, rect[1] + header_h, rect[2] - 4.0, grid_h],
+            16.0,
+            theme.dot_grid,
+        );
+    }
+
+    let head_rect = [
+        rect[0] + 1.0,
+        rect[1] + 1.0,
+        (rect[2] - 2.0).max(0.0),
+        header_h - 1.0,
+    ];
+    canvas.chamfer_rect(head_rect, 4.0, theme.panel_header_bg);
     canvas.hairline_h(
-        rect[0],
+        rect[0] + 6.0,
+        rect[1] + 1.0,
+        (rect[2] - 12.0).max(2.0),
+        theme.cyan.with_alpha(165),
+    );
+    canvas.hairline_h(
+        rect[0] + 1.0,
         rect[1] + header_h - 1.0,
-        rect[2],
+        (rect[2] - 2.0).max(0.0),
         theme.border_hairline,
     );
+    canvas.chamfer_outline(rect, cut, 1.0, theme.border_strong);
 
     let header_bg = theme.opaque(theme.panel_header_bg);
     let diag_h = if is_touch { TOUCH_MIN_PX } else { 22.0 };
@@ -2877,11 +3542,11 @@ fn draw_telemetry_scopes_wing(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32
     let mut body_y = rect[1] + header_h + pad;
     let body_x = rect[0] + pad;
     let body_w = (rect[2] - pad * 2.0).max(0.0);
-    let max_y = rect[1] + rect[3] - pad;
+    let max_y = rect[1] + rect[3] - MODULE_BOTTOM_PAD;
 
     // Direct Floating Stats HUD selector (`set:stats_overlay:0..2`).
     let hud_h = if is_touch { TOUCH_MIN_PX } else { 22.0 };
-    if body_y + hud_h <= max_y {
+    if body_y + hud_h <= max_y + 0.5 {
         body_y =
             draw_stats_overlay_selector(canvas, ctx, parent_bg, [body_x, body_y, body_w, hud_h]);
     }
@@ -2973,74 +3638,53 @@ fn draw_telemetry_body(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color,
         return;
     }
 
+    let layout = compute_telemetry_layout(ctx, rect[2], rect[3]);
     let mut y = rect[1];
-    let max_y = rect[1] + rect[3];
     let card_gap = 6.0;
-    let sample_count = ctx.state.telemetry.samples().len();
 
-    // 1. Pipeline Latency Waterfall Card (compact when empty or sparse so zero void is wasted).
-    let wf_h = if sample_count == 0 {
-        84.0_f32.min(rect[3])
-    } else if sample_count < 6 {
-        112.0_f32.min(rect[3])
-    } else if rect[3] >= 700.0 {
-        156.0
-    } else if rect[3] >= 520.0 {
-        140.0
-    } else if rect[3] >= 360.0 {
-        126.0
-    } else {
-        clamp_f32(rect[3] * 0.36, 86.0, 120.0)
-    };
-    if y + wf_h <= max_y + 0.5 {
-        draw_waterfall_card(canvas, ctx, parent_bg, [rect[0], y, rect[2], wf_h]);
-        y += wf_h + card_gap;
+    if layout.waterfall_h > 0.0 {
+        draw_waterfall_card(
+            canvas,
+            ctx,
+            parent_bg,
+            [rect[0], y, rect[2], layout.waterfall_h],
+        );
+        y += layout.waterfall_h + card_gap;
     }
 
-    // 2. Three Live Area Sparkline Scopes (`FPS`, `BITRATE`, `RTT LATENCY`).
-    let rem_after_wf = (max_y - y).max(0.0);
-    let scopes_h = if rem_after_wf >= 640.0 {
-        224.0
-    } else if rem_after_wf >= 440.0 {
-        186.0
-    } else if rem_after_wf >= 260.0 {
-        156.0
-    } else if rem_after_wf >= 140.0 {
-        rem_after_wf.min(144.0)
-    } else {
-        rem_after_wf
-    };
-    if scopes_h >= 84.0 {
-        draw_three_scopes_card(canvas, ctx, parent_bg, [rect[0], y, rect[2], scopes_h]);
-        y += scopes_h + card_gap;
+    if layout.scopes_h > 0.0 {
+        draw_three_scopes_card(
+            canvas,
+            ctx,
+            parent_bg,
+            [rect[0], y, rect[2], layout.scopes_h],
+        );
+        y += layout.scopes_h + card_gap;
     }
 
-    // 3. Real 4-stage Pipeline Audit populated from `state.stream_info`.
-    let rem = (max_y - y).max(0.0);
-    if rem >= 74.0 {
-        let audit_h = if rem >= 280.0 {
-            112.0
-        } else if rem >= 110.0 {
-            100.0
-        } else {
-            rem
-        };
-        draw_pipeline_audit_card(canvas, ctx, parent_bg, [rect[0], y, rect[2], audit_h]);
-        y += audit_h + card_gap;
+    if layout.audit_h > 0.0 {
+        draw_pipeline_audit_card(
+            canvas,
+            ctx,
+            parent_bg,
+            [rect[0], y, rect[2], layout.audit_h],
+        );
+        y += layout.audit_h + card_gap;
     }
 
-    // 4. Crisp live Host Resource Bars (`CPU`, `GPU`, `MEM`) right above the metric tiles.
-    let host_rem = (max_y - y).max(0.0);
-    if host_rem >= 48.0 {
-        let host_h = if host_rem >= 220.0 { 54.0 } else { 48.0 };
-        draw_host_resources_card(canvas, ctx, parent_bg, [rect[0], y, rect[2], host_h]);
-        y += host_h + card_gap;
+    if layout.host_h > 0.0 {
+        draw_host_resources_card(canvas, ctx, parent_bg, [rect[0], y, rect[2], layout.host_h]);
+        y += layout.host_h + card_gap;
     }
 
-    // 5. Dynamic WebSockets (12) / WebRTC (16) telemetry metric tiles.
-    let tiles_rem = (max_y - y).max(0.0);
-    if tiles_rem >= 34.0 {
-        draw_metric_tiles_grid(canvas, ctx, parent_bg, [rect[0], y, rect[2], tiles_rem]);
+    if layout.tiles_h > 0.0 {
+        draw_metric_tiles_grid(
+            canvas,
+            ctx,
+            parent_bg,
+            [rect[0], y, rect[2], layout.tiles_h],
+            layout.tile_h,
+        );
     }
 }
 
@@ -3691,17 +4335,18 @@ fn draw_metric_tiles_grid(
     ctx: &DrawCtx<'_>,
     parent_bg: Color,
     rect: [f32; 4],
+    tile_h: f32,
 ) {
     let theme = &ctx.theme;
     let tiles = ctx
         .state
         .telemetry
         .tiles_for_transport(ctx.state.snapshot.transport);
-    if tiles.is_empty() || rect[2] < 80.0 || rect[3] < 30.0 {
+    if tiles.is_empty() || rect[2] < 80.0 || rect[3] < 30.0 || tile_h < 24.0 {
         return;
     }
 
-    let cols: usize = if rect[2] >= 352.0 {
+    let cols: usize = if rect[2] >= 340.0 {
         4
     } else if rect[2] >= 240.0 {
         3
@@ -3713,9 +4358,6 @@ fn draw_metric_tiles_grid(
     if tile_w < 16.0 {
         return;
     }
-    let rows = tiles.len().div_ceil(cols).max(1);
-    let ideal_h = ((rect[3] - tile_gap * (rows.saturating_sub(1) as f32)) / (rows as f32)).floor();
-    let tile_h = clamp_f32(ideal_h, 30.0, 44.0);
     let well_opaque = theme.well_bg.blend_over(parent_bg);
     let max_y = rect[1] + rect[3];
 
@@ -3958,16 +4600,6 @@ fn draw_narrow_deck(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
             },
         });
     }
-    if r.files {
-        dock_items.push(ButtonItem {
-            id: "files:open".to_owned(),
-            label: "FILES".to_owned(),
-            icon: None,
-            role: ElementRole::Button,
-            active: false,
-            tone: ButtonTone::Neutral,
-        });
-    }
     if r.apps {
         dock_items.push(ButtonItem {
             id: "apps:open".to_owned(),
@@ -3975,7 +4607,17 @@ fn draw_narrow_deck(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
             icon: None,
             role: ElementRole::Button,
             active: false,
-            tone: ButtonTone::Neutral,
+            tone: ButtonTone::Cyan,
+        });
+    }
+    if r.files {
+        dock_items.push(ButtonItem {
+            id: "files:open".to_owned(),
+            label: "FILES".to_owned(),
+            icon: None,
+            role: ElementRole::Button,
+            active: false,
+            tone: ButtonTone::Cyan,
         });
     }
     if caps.supports_sealskin_hub {
@@ -4031,7 +4673,7 @@ fn draw_presets_strip(
     rect: [f32; 4],
     max_y: f32,
 ) -> f32 {
-    if ctx.state.presets.presets.is_empty() || rect[1] + rect[3] > max_y {
+    if ctx.state.presets.presets.is_empty() || rect[1] + rect[3] > max_y + 0.5 {
         return rect[1];
     }
     let min_item = if ctx.metrics.touch {
@@ -4099,7 +4741,7 @@ fn draw_shell_switcher_strip(
     rect: [f32; 4],
     max_y: f32,
 ) -> f32 {
-    if !ctx.state.shell_policy.can_switch() || rect[1] + rect[3] > max_y {
+    if !ctx.state.shell_policy.can_switch() || rect[1] + rect[3] > max_y + 0.5 {
         return rect[1];
     }
     let policy = ctx.state.shell_policy.normalized();
@@ -4151,7 +4793,7 @@ fn draw_viewer_grants_section(
     rect: [f32; 4],
     max_y: f32,
 ) -> f32 {
-    if ctx.state.viewer_grants.is_empty() || rect[1] + rect[3] + 18.0 > max_y {
+    if ctx.state.viewer_grants.is_empty() || rect[1] + rect[3] + 19.0 > max_y + 0.5 {
         return rect[1];
     }
     let theme = &ctx.theme;
@@ -4169,7 +4811,7 @@ fn draw_viewer_grants_section(
 
     let col_w = ((rect[2] - TIGHT_GAP) * 0.5).floor();
     for entry in ctx.state.viewer_grants.iter().take(2) {
-        if y + rect[3] > max_y {
+        if y + rect[3] > max_y + 0.5 {
             break;
         }
         let short_name = entry
@@ -4536,7 +5178,7 @@ fn draw_kicker_if_fits(
     right_tag: Option<(&str, Color)>,
 ) -> f32 {
     let kicker_h = 14.0;
-    if y + kicker_h + 3.0 + next_h <= max_y {
+    if y + kicker_h + 3.0 + next_h <= max_y + 0.5 {
         ui_kit::section_kicker(canvas, [x, y, w, kicker_h], title, right_tag, theme.cyan);
         y + kicker_h + 3.0
     } else {
@@ -4559,7 +5201,8 @@ fn draw_wrapped_button_grid(
     min_w: f32,
     font_size: f32,
 ) -> f32 {
-    if items.is_empty() || min_w <= 0.0 || row_h <= 0.0 || rect[2] < min_w || rect[3] < row_h {
+    if items.is_empty() || min_w <= 0.0 || row_h <= 0.0 || rect[2] < min_w || rect[3] + 0.5 < row_h
+    {
         return rect[1];
     }
     let denom = (min_w + TIGHT_GAP).max(1.0);
@@ -4569,7 +5212,7 @@ fn draw_wrapped_button_grid(
     let mut y = rect[1];
 
     for chunk in items.chunks(cols) {
-        if chunk.is_empty() || y + row_h > max_y {
+        if chunk.is_empty() || y + row_h > max_y + 0.5 {
             break;
         }
         let n = chunk.len();
@@ -5677,5 +6320,148 @@ mod tests {
         );
         assert!(vid_t.find_id("dropdown:open:scaling_dpi").is_some());
         assert!(vid_t.find_id("v01_host_resources").is_some());
+    }
+
+    #[test]
+    fn floating_modules_fit_content_feature_apps_files_and_leave_open_desktop_beneath() {
+        let mut state = populated_state();
+        state.dashboard_open = true;
+        let metrics = ViewportPreset::Desktop1080p.metrics();
+        let avail_h = 1080.0 - OUTER_MARGIN * 2.0 - 38.0 - 8.0;
+
+        // 1. Top Floating Bar has 12px outer margin, features APPS / FILES / +DISP right on the
+        //    top bar, and no full-width bottom dock region is mounted.
+        state.active_tab = 0;
+        let mut c0 = Canvas::new_inspect(metrics);
+        draw(&mut c0, &state, &metrics, None);
+        let t0 = c0.into_inspect_tree();
+        assert!(t0.lints().is_empty(), "1080p tab 0 lints: {:?}", t0.lints());
+        assert!(
+            !t0.regions.iter().any(|r| r.label == "Selkies Utility Dock"),
+            "full-width bottom utility dock must be removed"
+        );
+        let top_bar = t0
+            .regions
+            .iter()
+            .find(|r| r.label == "Selkies Top Ribbon")
+            .expect("top floating bar");
+        assert!(
+            (top_bar.rect[0] - OUTER_MARGIN).abs() < 0.5
+                && (top_bar.rect[1] - OUTER_MARGIN).abs() < 0.5
+                && (top_bar.rect[3] - 38.0).abs() < 0.5,
+            "top bar must float with 12px outer margin and 38px height, got {:?}",
+            top_bar.rect
+        );
+        for id in ["apps:open", "files:open", "display2:open_picker"] {
+            let el = t0.find_id(id).expect(id);
+            assert!(
+                el.rect[1] >= top_bar.rect[1]
+                    && el.rect[1] + el.rect[3] <= top_bar.rect[1] + top_bar.rect[3] + 0.5,
+                "{id} must sit right on the top floating bar, got {:?} vs {:?}",
+                el.rect,
+                top_bar.rect
+            );
+        }
+
+        // 2. Both Left and Right floating modules are strictly content-fitted (< avail_h) on
+        //    1080p across every tab, and tabs with fewer controls (Audio, Stats) shrink tightly.
+        let right_mod = t0
+            .regions
+            .iter()
+            .find(|r| r.label == "Selkies Telemetry & Scopes")
+            .expect("right telemetry module");
+        assert!(
+            right_mod.rect[3] < avail_h - 150.0,
+            "right module must fit content rather than stretching to full height, got {} vs {}",
+            right_mod.rect[3],
+            avail_h
+        );
+
+        state.active_tab = 2; // Audio without MPRIS
+        state.media_player = None;
+        let mut c_aud = Canvas::new_cpu(metrics);
+        draw(&mut c_aud, &state, &metrics, None);
+        let (aud_surface, aud_tree) = {
+            let (_, surf, tree) = c_aud.finish();
+            (surf.expect("cpu surface"), tree)
+        };
+        assert!(aud_tree.lints().is_empty());
+        let left_aud = aud_tree
+            .regions
+            .iter()
+            .find(|r| r.label == "Selkies Knob Matrix")
+            .expect("left audio module");
+        assert!(
+            left_aud.rect[3] < avail_h * 0.45,
+            "audio module must be tightly content-fitted, got {} vs {}",
+            left_aud.rect[3],
+            avail_h
+        );
+
+        // Open desktop both BETWEEN and BENEATH the floating modules is 100% transparent and
+        // pass-through interactive.
+        for (px, py, desc) in [
+            (960_u32, 540_u32, "center desktop aperture"),
+            (180_u32, 900_u32, "open desktop beneath left module"),
+            (1720_u32, 960_u32, "open desktop beneath right module"),
+        ] {
+            let p = aud_surface.pixel(px, py).expect(desc);
+            assert_eq!(p.a, 0, "{desc} must stay transparent, got {p:?}");
+        }
+        let mut ui = SelkiesUi::new(state.clone(), metrics);
+        let _ = ui.inspect();
+        assert_eq!(ui.hit_test(960.0, 540.0), HitResult::PassThrough);
+        assert_eq!(ui.hit_test(180.0, 900.0), HitResult::PassThrough);
+        assert_eq!(ui.hit_test(1720.0, 960.0), HitResult::PassThrough);
+
+        // 3. Tools tab mounts the compact WORKSPACE action strip so nothing from the old dock
+        //    is lost, and stays tightly content-fitted.
+        state.active_tab = 3;
+        let mut c_tools = Canvas::new_inspect(metrics);
+        draw(&mut c_tools, &state, &metrics, None);
+        let t_tools = c_tools.into_inspect_tree();
+        assert!(t_tools.lints().is_empty());
+        for id in [
+            "modal:presets",
+            "files:upload",
+            "clipboard:copy_local",
+            "hub:open",
+            "modal:pair",
+            "disconnect",
+        ] {
+            assert!(t_tools.find_id(id).is_some(), "Tools tab must mount {id}");
+        }
+        let left_tools = t_tools
+            .regions
+            .iter()
+            .find(|r| r.label == "Selkies Knob Matrix")
+            .expect("left tools module");
+        assert!(
+            left_tools.rect[3] < avail_h - 200.0,
+            "tools module must fit content, got {} vs {}",
+            left_tools.rect[3],
+            avail_h
+        );
+
+        // 4. Center-Bottom Mode Pill is omitted when neither fullscreen nor seamless is enabled.
+        state.snapshot.capabilities = ClientCapabilities::web();
+        state.settings.set_server_setting(
+            "ui_sidebar_show_fullscreen",
+            ServerSettingState {
+                value: json!(false),
+                ..Default::default()
+            },
+        );
+        let mut c_nomode = Canvas::new_inspect(metrics);
+        draw(&mut c_nomode, &state, &metrics, None);
+        let t_nomode = c_nomode.into_inspect_tree();
+        assert!(t_nomode.lints().is_empty());
+        assert!(
+            !t_nomode
+                .regions
+                .iter()
+                .any(|r| r.label == "Selkies Aperture Bar"),
+            "center-bottom mode pill must be omitted when fullscreen and seamless are unavailable"
+        );
     }
 }

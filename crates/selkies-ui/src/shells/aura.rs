@@ -681,7 +681,7 @@ fn plan_desktop_capsule(aura: &AuraCtx<'_>, cap_w: f32, max_h: f32) -> DesktopLa
     } else {
         66.0
     };
-    let dock_h = if touch { 52.0 } else { 50.0 };
+    let dock_h = if touch { 56.0 } else { 58.0 };
 
     let limit = (max_h - pad_y).max(0.0);
     let mut y = pad_y + hdr_h + 16.0;
@@ -3655,14 +3655,24 @@ fn draw_live_mpris_media_card(
     }
 }
 
-/// Builds the capability- and `RenderableFlags`-gated Workspace Dock tile list.
+/// Returns `true` when the file manager is enabled with upload or download access.
+const fn files_accessible(r: RenderableFlags) -> bool {
+    r.files && (r.file_upload || r.file_download)
+}
+
+/// Builds the capability- and `RenderableFlags`-gated Workspace Dock tile list, placing `Files`
+/// and `Apps` first as featured frosted-pearl primary workspace cards.
 fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec> {
     let mut items = Vec::new();
-    if aura.r.files {
+    if files_accessible(aura.r) {
         items.push(DockSpec {
             id: "files:open",
             label: aura.translator.tl("sections.files.title"),
+            subtitle: Some("Manage files"),
             glyph: icon::FOLDER,
+            featured: true,
+            accent_dark: Some(PEARL_AQUA),
+            accent_light: Some(Color::hex(0x0e7490)),
             danger: false,
         });
     }
@@ -3670,7 +3680,11 @@ fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec>
         items.push(DockSpec {
             id: "apps:open",
             label: aura.translator.tl("sections.apps.title"),
+            subtitle: Some("Install & run"),
             glyph: icon::GRID,
+            featured: true,
+            accent_dark: Some(PEARL_ROSE),
+            accent_light: Some(Color::hex(0xb42e77)),
             danger: false,
         });
     }
@@ -3678,7 +3692,11 @@ fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec>
         items.push(DockSpec {
             id: "clipboard:copy_local",
             label: "Clipboard".to_owned(),
+            subtitle: None,
             glyph: icon::CLIPBOARD,
+            featured: false,
+            accent_dark: None,
+            accent_light: None,
             danger: false,
         });
     }
@@ -3686,7 +3704,11 @@ fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec>
         items.push(DockSpec {
             id: "share:copy:shared",
             label: "Share".to_owned(),
+            subtitle: None,
             glyph: icon::SHARE,
+            featured: false,
+            accent_dark: None,
+            accent_light: None,
             danger: false,
         });
     }
@@ -3694,7 +3716,11 @@ fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec>
         items.push(DockSpec {
             id: "modal:pelorus",
             label: aura.translator.tl("pelorus.title"),
+            subtitle: None,
             glyph: icon::TERMINAL,
+            featured: false,
+            accent_dark: None,
+            accent_light: None,
             danger: false,
         });
     }
@@ -3702,13 +3728,21 @@ fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec>
         items.push(DockSpec {
             id: "hub:open",
             label: "Hub".to_owned(),
+            subtitle: None,
             glyph: icon::LAYERS,
+            featured: false,
+            accent_dark: None,
+            accent_light: None,
             danger: false,
         });
         items.push(DockSpec {
             id: "modal:pair",
             label: "Pair".to_owned(),
+            subtitle: None,
             glyph: icon::QR,
+            featured: false,
+            accent_dark: None,
+            accent_light: None,
             danger: false,
         });
     }
@@ -3719,13 +3753,70 @@ fn build_workspace_dock_items(aura: &AuraCtx<'_>, narrow: bool) -> Vec<DockSpec>
         } else {
             aura.translator.tl("hub.disconnect")
         },
+        subtitle: None,
         glyph: icon::POWER,
+        featured: false,
+        accent_dark: None,
+        accent_light: None,
         danger: true,
     });
     items
 }
 
-/// Draws the Workspace Dock row, keeping every tile `>= 48` px wide on touch surfaces.
+/// Computes weighted tile widths for the Workspace Dock so featured `Files` and `Apps` tiles
+/// expand into inviting primary cards while every sibling stays above `min_tile_w`.
+fn compute_dock_tile_widths(items: &[DockSpec], total_w: f32, gap: f32, touch: bool) -> Vec<f32> {
+    let count = items.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let avail = (total_w - gap * ((count - 1) as f32)).max(0.0);
+    let min_tile_w = if touch { TOUCH_HIT_PX } else { 58.0 };
+    let featured_count = items.iter().filter(|item| item.featured).count();
+    let std_count = count.saturating_sub(featured_count);
+
+    let boost = if featured_count > 0 && std_count > 0 {
+        let mut chosen = 1.0_f32;
+        for candidate in [1.65_f32, 1.45, 1.25] {
+            let total_weight = (featured_count as f32) * candidate + (std_count as f32);
+            let std_w = avail / total_weight;
+            if std_w >= min_tile_w {
+                chosen = candidate;
+                break;
+            }
+        }
+        chosen
+    } else {
+        1.0
+    };
+
+    let total_weight: f32 = items
+        .iter()
+        .map(|item| if item.featured { boost } else { 1.0 })
+        .sum();
+    let unit = if total_weight > 0.0 {
+        avail / total_weight
+    } else {
+        0.0
+    };
+    let mut widths = Vec::with_capacity(count);
+    let mut used = 0.0;
+    for (idx, item) in items.iter().enumerate() {
+        let w = if idx + 1 == count {
+            (avail - used).max(0.0)
+        } else {
+            let raw = unit * if item.featured { boost } else { 1.0 };
+            let floored = raw.floor();
+            used += floored;
+            floored
+        };
+        widths.push(w);
+    }
+    widths
+}
+
+/// Draws the Workspace Dock row, keeping every tile `>= 48` px wide on touch surfaces and
+/// elevating `Files` and `Apps` into wider frosted-pearl primary workspace cards.
 fn draw_workspace_dock_row(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -3748,13 +3839,12 @@ fn draw_workspace_dock_row(
         }
     }
 
-    let count = items.len();
-    let tile_w = ((rect[2] - gap * ((count - 1) as f32)) / (count as f32)).max(0.0);
-    if tile_w < 12.0 {
-        return;
-    }
-    for (idx, item) in items.iter().enumerate() {
-        let tx = rect[0] + (idx as f32) * (tile_w + gap);
+    let widths = compute_dock_tile_widths(&items, rect[2], gap, aura.metrics.touch);
+    let mut tx = rect[0];
+    for (item, tile_w) in items.iter().zip(widths) {
+        if tile_w < 12.0 {
+            continue;
+        }
         draw_dock_tile(
             canvas,
             aura,
@@ -3762,10 +3852,12 @@ fn draw_workspace_dock_row(
             [tx, rect[1], tile_w, rect[3]],
             item,
         );
+        tx += tile_w + gap;
     }
 }
 
-/// Draws a touch-safe compact Workspace Dock row for portrait phones (`~350` px wide).
+/// Draws a touch-safe compact Workspace Dock row for portrait phones (`~350` px wide), keeping
+/// `Files` and `Apps` prominently styled at the front of the dock.
 fn draw_compact_dock_row(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -3785,13 +3877,12 @@ fn draw_compact_dock_row(
         }
     }
 
-    let count = items.len();
-    let tile_w = ((rect[2] - TIGHT_GAP * ((count - 1) as f32)) / (count as f32)).max(0.0);
-    if tile_w < 12.0 {
-        return;
-    }
-    for (idx, item) in items.iter().enumerate() {
-        let tx = rect[0] + (idx as f32) * (tile_w + TIGHT_GAP);
+    let widths = compute_dock_tile_widths(&items, rect[2], TIGHT_GAP, true);
+    let mut tx = rect[0];
+    for (item, tile_w) in items.iter().zip(widths) {
+        if tile_w < 12.0 {
+            continue;
+        }
         draw_dock_tile(
             canvas,
             aura,
@@ -3799,10 +3890,13 @@ fn draw_compact_dock_row(
             [tx, rect[1], tile_w, rect[3]],
             item,
         );
+        tx += tile_w + TIGHT_GAP;
     }
 }
 
-/// Draws one icon-over-label Workspace Dock button tile with smooth GPU hover bloom.
+/// Draws one Workspace Dock tile, rendering featured `Files` and `Apps` entries as prominent
+/// frosted-pearl primary workspace cards with accent-tinted icons and clear subtitles when width
+/// allows.
 fn draw_dock_tile(
     canvas: &mut Canvas,
     aura: &AuraCtx<'_>,
@@ -3812,12 +3906,34 @@ fn draw_dock_tile(
 ) {
     let focused = aura.focused_id == Some(item.id);
     let hover_t = aura.hover_t(canvas, item.id);
+    let featured_accent = if item.featured {
+        if aura.theme.dark {
+            item.accent_dark.unwrap_or(PEARL_ROSE)
+        } else {
+            item.accent_light.unwrap_or(aura.theme.accent_ink)
+        }
+    } else {
+        PEARL_VIOLET
+    };
+
     let (base_top, base_bot, border_col) = if item.danger {
         let base = aura.theme.rose_danger.with_alpha(44);
         (
             base.blend_over(aura.theme.card_top),
             base.blend_over(aura.theme.card_bot),
             aura.theme.rose_danger.with_alpha(150),
+        )
+    } else if item.featured {
+        let top_tint = featured_accent.with_alpha(if aura.theme.dark { 38 } else { 24 });
+        let bot_tint = if aura.theme.dark {
+            PEARL_VIOLET.with_alpha(22)
+        } else {
+            Color::hex(0x6f5ce0).with_alpha(14)
+        };
+        (
+            top_tint.blend_over(aura.theme.card_top),
+            bot_tint.blend_over(aura.theme.card_bot),
+            featured_accent.with_alpha(if aura.theme.dark { 150 } else { 132 }),
         )
     } else {
         (aura.theme.card_top, aura.theme.card_bot, aura.theme.border)
@@ -3843,18 +3959,31 @@ fn draw_dock_tile(
         if focused {
             canvas.focus_glow(rect, 12.0, 8.0, aura.palette.focus_halo.with_alpha(150));
         } else if hover_t > 0.02 {
+            let glow_col = if item.featured {
+                featured_accent
+            } else {
+                PEARL_VIOLET
+            };
+            let glow_peak = if item.featured { 78 } else { 64 };
             canvas.focus_glow(
                 rect,
                 12.0,
                 6.0,
-                PEARL_VIOLET.with_alpha(scale_u8(64, hover_t)),
+                glow_col.with_alpha(scale_u8(glow_peak, hover_t)),
             );
         }
     }
     let border = if focused {
         aura.palette.focus_halo
+    } else if item.featured {
+        ui_kit::lerp_color(border_col, featured_accent.with_alpha(230), hover_t * 0.75)
     } else {
         ui_kit::lerp_color(border_col, aura.theme.active_border, hover_t * 0.7)
+    };
+    let spec_a = if item.featured {
+        (f32::from(aura.theme.specular_alpha) * 0.72).round() as u8
+    } else {
+        aura.theme.specular_alpha / 2
     };
     ui_kit::glass_panel(
         canvas,
@@ -3863,29 +3992,115 @@ fn draw_dock_tile(
         top_fill,
         bot_fill,
         border,
-        aura.theme.specular_alpha / 2,
+        spec_a,
         Color::TRANSPARENT,
     );
     if focused {
         canvas.outline(rect, 12.0, 2.0, border);
     }
 
-    let ico_h = (rect[3] * 0.44).clamp(16.0, 22.0);
-    let ico_rect = [rect[0], rect[1] + 5.0, rect[2], ico_h];
-    canvas.icon(ico_rect, 16.0, item.glyph, fg);
+    let icon_ink = if item.featured {
+        if featured_accent.contrast_ratio(bg_solid) >= 3.5 {
+            featured_accent
+        } else {
+            fg
+        }
+    } else {
+        fg
+    };
 
-    let lbl_sz = 10.5;
-    let lbl_y = rect[1] + rect[3] - 18.0;
-    let lbl_w = (rect[2] - 8.0).max(10.0);
-    let fit = canvas.fit_text_face(Face::Regular, lbl_sz, &item.label, lbl_w);
-    let _ = canvas.text_clipped_face(
-        [rect[0] + 4.0, lbl_y, lbl_w, 14.0],
-        lbl_sz,
-        Face::Regular,
-        fg,
-        TextAlign::Center,
-        &fit,
-    );
+    if item.featured && rect[2] >= 108.0 && rect[3] >= 48.0 {
+        // Horizontal frosted-pearl primary workspace card: icon medallion + bold title + subtitle.
+        let badge_sz = (rect[3] - 18.0).clamp(28.0, 34.0);
+        let badge_rect = [
+            rect[0] + 9.0,
+            rect[1] + (rect[3] - badge_sz) * 0.5,
+            badge_sz,
+            badge_sz,
+        ];
+        let badge_fill = featured_accent.with_alpha(if aura.theme.dark { 42 } else { 26 });
+        let badge_solid = badge_fill.blend_over(bg_solid);
+        canvas.rounded_rect(badge_rect, 9.0, badge_fill);
+        canvas.outline(
+            badge_rect,
+            9.0,
+            1.0,
+            featured_accent.with_alpha(if aura.theme.dark { 112 } else { 96 }),
+        );
+        let badge_icon_ink = if featured_accent.contrast_ratio(badge_solid) >= 3.5 {
+            featured_accent
+        } else {
+            best_ink(badge_solid, aura.palette)
+        };
+        canvas.icon(badge_rect, 16.5, item.glyph, badge_icon_ink);
+
+        let tx = badge_rect[0] + badge_sz + 8.0;
+        let tw = (rect[0] + rect[2] - tx - 8.0).max(12.0);
+        if let Some(sub) = item.subtitle {
+            let block_h = 28.0;
+            let top_y = rect[1] + (rect[3] - block_h) * 0.5;
+            let fit_title = canvas.fit_text_face(Face::Bold, 12.0, &item.label, tw);
+            let _ = canvas.text_clipped_face(
+                [tx, top_y, tw, 15.0],
+                12.0,
+                Face::Bold,
+                fg,
+                TextAlign::Left,
+                &fit_title,
+            );
+            let sub_ink = if aura.theme.text_muted.contrast_ratio(bg_solid) >= 4.5 {
+                aura.theme.text_muted
+            } else {
+                fg
+            };
+            let fit_sub = canvas.fit_text_face(Face::Regular, 9.5, sub, tw);
+            let _ = canvas.text_clipped_face(
+                [tx, top_y + 15.0, tw, 13.0],
+                9.5,
+                Face::Regular,
+                sub_ink,
+                TextAlign::Left,
+                &fit_sub,
+            );
+        } else {
+            let fit_title = canvas.fit_text_face(Face::Bold, 12.0, &item.label, tw);
+            let _ = canvas.text_clipped_face(
+                [tx, rect[1] + (rect[3] - 16.0) * 0.5, tw, 16.0],
+                12.0,
+                Face::Bold,
+                fg,
+                TextAlign::Left,
+                &fit_title,
+            );
+        }
+    } else {
+        let ico_h = (rect[3] * 0.44).clamp(16.0, 22.0);
+        let ico_rect = [rect[0], rect[1] + 5.0, rect[2], ico_h];
+        canvas.icon(
+            ico_rect,
+            if item.featured { 16.5 } else { 16.0 },
+            item.glyph,
+            icon_ink,
+        );
+
+        let lbl_sz = 10.5;
+        let lbl_y = rect[1] + rect[3] - 18.0;
+        let lbl_w = (rect[2] - 8.0).max(10.0);
+        let lbl_face = if item.featured {
+            Face::Bold
+        } else {
+            Face::Regular
+        };
+        let fit = canvas.fit_text_face(lbl_face, lbl_sz, &item.label, lbl_w);
+        let _ = canvas.text_clipped_face(
+            [rect[0] + 4.0, lbl_y, lbl_w, 14.0],
+            lbl_sz,
+            lbl_face,
+            fg,
+            TextAlign::Center,
+            &fit,
+        );
+    }
 
     canvas.tag_element(
         item.id,
@@ -5855,7 +6070,11 @@ struct ChipSpec<'a> {
 struct DockSpec {
     id: &'static str,
     label: String,
+    subtitle: Option<&'static str>,
     glyph: &'static str,
+    featured: bool,
+    accent_dark: Option<Color>,
+    accent_light: Option<Color>,
     danger: bool,
 }
 
@@ -6712,8 +6931,53 @@ mod tests {
         assert!(tree.find_id("display2:open_picker").is_some());
         assert!(tree.find_id("files:open").is_some());
         assert!(tree.find_id("apps:open").is_some());
+        let files_el = tree.find_id("files:open").expect("files dock tile");
+        let apps_el = tree.find_id("apps:open").expect("apps dock tile");
+        let clip_el = tree
+            .find_id("clipboard:copy_local")
+            .expect("clipboard dock tile");
+        assert!(
+            files_el.rect[0] < apps_el.rect[0] && apps_el.rect[0] < clip_el.rect[0],
+            "Files and Apps must sit first in the Workspace Dock"
+        );
+        assert!(
+            files_el.rect[2] > clip_el.rect[2] && apps_el.rect[2] > clip_el.rect[2],
+            "Files and Apps must expand wider than standard dock tiles on desktop"
+        );
         assert!(tree.find_id("clipboard:copy_local").is_some());
         assert!(tree.find_id("share:copy:shared").is_some());
+
+        // Mobile portrait keeps Files and Apps at the front of the dock with >= 48px touch targets.
+        ui.metrics = ViewportPreset::MobilePortrait.metrics();
+        ui.state.drawer_open = false;
+        let mobile_tree = ui.inspect();
+        let m_files = mobile_tree.find_id("files:open").expect("mobile files");
+        let m_apps = mobile_tree.find_id("apps:open").expect("mobile apps");
+        assert!(m_files.rect[0] < m_apps.rect[0]);
+        assert!(m_files.rect[2] >= TOUCH_HIT_PX && m_apps.rect[2] >= TOUCH_HIT_PX);
+        assert!(mobile_tree.lints().is_empty());
+
+        // Empty file_transfers hides files:open while keeping apps:open visible.
+        ui.metrics = ViewportPreset::Desktop1080p.metrics();
+        ui.state.drawer_open = true;
+        ui.state.settings.set_server_setting(
+            "file_transfers",
+            ServerSettingState {
+                value: json!([]),
+                ..Default::default()
+            },
+        );
+        let no_xfer_tree = ui.inspect();
+        assert!(no_xfer_tree.find_id("files:open").is_none());
+        assert!(no_xfer_tree.find_id("apps:open").is_some());
+        assert!(no_xfer_tree.lints().is_empty());
+        ui.state.settings.set_server_setting(
+            "file_transfers",
+            ServerSettingState {
+                value: json!(["upload", "download"]),
+                ..Default::default()
+            },
+        );
         // Recording hidden until server explicitly enables enable_recording.
         assert!(tree.find_id("recording:toggle").is_none());
 
