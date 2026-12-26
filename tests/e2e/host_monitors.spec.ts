@@ -116,7 +116,7 @@ async function gridBlock(host: Host): Promise<Checks> {
 /** The origin a page opens under that no browser takes for a secure one. */
 const PLAIN_HOST = 'plain.test';
 
-/** The display manager: its links are copied on a page of plain HTTP too. */
+/** The display manager: its links are copied on a page of plain HTTP too, and what was added or changed stays through its other changes. */
 async function managerBlock(host: Host): Promise<Checks> {
     const res = new Checks('host-monitors-manager');
     const { browser, context, page, url } = await open(host, {
@@ -140,6 +140,35 @@ async function managerBlock(host: Host): Promise<Checks> {
         const copied = await reader.evaluate(() => navigator.clipboard.readText());
         await page.bringToFront();
         res.check("a display's link is copied on a page served over plain HTTP", plain && failed === 0 && copied === `${page.url().replace(/[?#].*$/, '')}?display=2&view=1`, [plain, failed, copied]);
+
+        const sizes = page.locator('.display-manager-resolution-size');
+        await page.locator('.display-manager-add-row input').nth(0).fill('3840');
+        await page.locator('.display-manager-add-row input').nth(1).fill('2160');
+        await page.locator('.display-manager-add-row button').first().click();
+        const added = await sizes.allInnerTexts();
+        await page.locator('.display-manager-mode-buttons button').nth(1).click();
+        await sleep(1500);
+        const kept = await sizes.allInnerTexts();
+        res.check('a size added stays as the source of the sizes changes', added.length === 3 && kept.join() === added.join(), [added, kept]);
+
+        // The next list the page asks for is the one of now, and comes late.
+        const old = await page.evaluate(async () => (await fetch('api/displays')).text());
+        await page.route('**/api/displays', async (route) => { await sleep(2500); await route.fulfill({ contentType: 'application/json', body: old }); }, { times: 1 });
+        const count = page.locator('.display-manager-count');
+        const before = await count.innerText();
+        await page.locator('.display-manager-footer button').first().click();
+        await page.locator('.display-manager-count-control button').nth(1).click();
+        await sleep(1500);
+        const then = await count.innerText();
+        await sleep(2000);
+        const last = await count.innerText();
+        res.check('a list asked for before a change does not undo it', then === String(Number(before) + 1) && last === then, [before, then, last]);
+
+        for (const remove = page.locator('.display-manager-resolution-remove'); await remove.count();) await remove.first().click();
+        const change = page.waitForRequest((request) => request.method() === 'POST');
+        await page.locator('.display-manager-count-control button').first().click();
+        const body = (await change).postData();
+        res.check('and an empty list of sizes, which the driver refuses, goes with no other change', body === JSON.stringify({ count: Number(before) }), body);
     } finally {
         await browser.close();
         await host.stop();

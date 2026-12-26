@@ -273,15 +273,19 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
     ? state.displays.slice((currentDisplayPage - 1) * DISPLAYS_PER_PAGE, currentDisplayPage * DISPLAYS_PER_PAGE)
     : [];
 
+  // Counts the questions put to the server: an answer to one that a later one overtook is not shown.
+  const asked = React.useRef(0);
   const fetchState = React.useCallback(async () => {
+    const question = ++asked.current;
     try {
       const next = await requestDisplays();
+      if (question !== asked.current) return;
       setError(null);
       setState(next);
       setDraft(next.driver.resolutions);
       setDirty(false);
     } catch (loadError) {
-      setError(errorMessage(loadError));
+      if (question === asked.current) setError(errorMessage(loadError));
     } finally {
       setLoading(false);
     }
@@ -300,6 +304,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
   }, [open, reload]);
 
   const save = React.useCallback(async (payload: Record<string, unknown>, kind: "count" | "resolutions" | "edid") => {
+    asked.current++;
     setBusy(kind);
     setError(null);
     try {
@@ -328,13 +333,14 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
     { value: "manual", label: t("sections.screen.displayModeManual") },
   ];
 
+  /** A change with the sizes edited so far, which its answer would put back to the driver's; it takes no empty list. */
+  const withDraft = (change: Record<string, unknown>) => (dirty && draft.length > 0 ? { ...change, resolutions: draft } : change);
+
   const changeCount = (delta: number) => {
     if (!driver || !canEditDriver) return;
     const next = Math.min(driver.maxCount, Math.max(driver.minCount, driver.count + delta));
     if (next === driver.count) return;
-    const payload: Record<string, unknown> = { count: next };
-    if (dirty) payload.resolutions = draft;
-    void save(payload, "count");
+    void save(withDraft({ count: next }), "count");
   };
 
   // The button pressed goes with its row, so the keyboard goes to the next one's, or to the fields that add one.
@@ -492,7 +498,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                               variant={driver.edid.mode === option.value ? "default" : "outline"}
                               aria-pressed={driver.edid.mode === option.value}
                               disabled={!canEditDriver || driver.edid.mode === option.value}
-                              onClick={() => { void save({ edidMode: option.value }, "edid"); }}>
+                              onClick={() => { void save(withDraft({ edidMode: option.value }), "edid"); }}>
                               {option.label}
                             </Button>
                           ))}
