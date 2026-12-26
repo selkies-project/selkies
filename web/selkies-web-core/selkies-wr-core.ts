@@ -422,10 +422,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * How long a peer connection may stay `failed` or `disconnected` before a
 	 * new session replaces it: `failed` is final, and its short grace only lets
 	 * a signaling drop arriving with it take the reconnect instead;
-	 * `disconnected` heals by itself when the path comes back in time.
+	 * `disconnected` heals by itself when the path comes back in time. Where
+	 * the server answers a request meanwhile, the network is up: a path that
+	 * came back with it heals within a second, and one that does not is gone.
 	 */
 	const PC_FAILED_GRACE_MS = 400;
 	const PC_DISCONNECTED_GRACE_MS = 8000;
+	const PC_HEALING_GRACE_MS = 1000;
 	/**
 	 * Sessions that ended `failed` in a row while the signaling socket stayed
 	 * up, and whether one ever connected. A socket to this page's server that
@@ -1020,6 +1023,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let resumeWatchdogAttempts = 0;
 	const RESUME_WATCHDOG_MS = 3000;
 	const RESUME_WATCHDOG_MAX_ATTEMPTS = 3;
+	/**
+	 * The watchdog's step on a connection that healed from `disconnected`, which
+	 * gets one resend: what the server numbered while the path was cut can lie
+	 * so far ahead that this browser never takes the video again, however many
+	 * key frames follow, and only a new session brings the picture back. Video
+	 * packets it does take are a key frame on a slow path, which keeps the
+	 * usual steps.
+	 */
+	const HEALED_WATCHDOG_MS = 1500;
+	const ARRIVING_SAMPLE_MS = 300;
 
 	/** Cancels the resume watchdog. */
 	function clearResumeWatchdog(): void {
@@ -1039,17 +1052,62 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * no other: the resend's IDR is one. The element's playback clock is the
 	 * signal WebRTC has, so the check is whether it advanced past the mark taken
 	 * here with a picture to show: WebKit's player runs its clock with none.
+	 * @param healed Whether the connection just healed (HEALED_WATCHDOG_MS).
 	 */
-	function armResumeWatchdog(): void {
+	function armResumeWatchdog(healed = false): void {
 		if (resumeWatchdogTimer !== null) clearTimeout(resumeWatchdogTimer);
 		const mark = videoElement ? videoElement.currentTime : 0;
-		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark), RESUME_WATCHDOG_MS);
+		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark, healed), healed ? HEALED_WATCHDOG_MS : RESUME_WATCHDOG_MS);
+	}
+
+	/**
+	 * The video packets `pc` has taken so far, without the parity ones: those
+	 * are numbered apart, so they still count where no picture's packet does.
+	 */
+	async function videoPackets(pc: RTCPeerConnection): Promise<number> {
+		let packets = 0;
+		(await pc.getStats()).forEach((report: RTCInboundRtpStreamStats): void => {
+			if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
+			packets += (report.packetsReceived || 0) - (report.fecPacketsReceived || 0);
+		});
+		return packets;
+	}
+
+	/**
+	 * Replaces a healed connection that takes no video packet; one that does
+	 * goes on with the watchdog's usual steps.
+	 */
+	async function replaceUnlessArriving(): Promise<void> {
+		const pc = webrtc?.peerConnection;
+		if (!pc) return;
+		let arriving = false;
+		try {
+			const before = await videoPackets(pc);
+			await new Promise((resolve): void => { setTimeout(resolve, ARRIVING_SAMPLE_MS); });
+			arriving = await videoPackets(pc) > before;
+		} catch (_) {}
+		if (webrtc?.peerConnection !== pc || resumeWatchdogTimer !== null) return;
+		if (arriving) {
+			resumeWatchdogAttempts = 1;
+			armResumeWatchdog();
+		} else {
+			replaceFrozenSession();
+		}
+	}
+
+	/** Reconnects in place, unless a fatal verdict or a mode switch forbids it. */
+	function replaceFrozenSession(): void {
+		resumeWatchdogAttempts = 0;
+		if (!webrtc || fatalConnectionHalt) return;
+		if (typeof window !== 'undefined' && window.__selkiesModeSwitching) return;
+		console.warn('[webrtc] no video after connecting or resuming; reconnecting in place.');
+		webrtc.signaling.reconnect();
 	}
 
 	/**
 	 * Watchdog tick: resends START_VIDEO while the playback clock has not moved
-	 * past `mark`, up to RESUME_WATCHDOG_MAX_ATTEMPTS, then reconnects in place
-	 * unless a fatal verdict or a mode switch forbids it. A tab
+	 * past `mark`, up to RESUME_WATCHDOG_MAX_ATTEMPTS (once on a connection
+	 * that healed and takes no video), then replaces the session. A tab
 	 * hidden again stands the watchdog down, the visibility path owning that
 	 * state, and so does a stream the server declined, which no resend brings
 	 * back, a play button waiting on the user's gesture, or video the page has
@@ -1057,8 +1115,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * also replays the element, since one the browser paused while the tab was
 	 * away plays nothing however much RTP arrives.
 	 * @param mark Playback time when the watchdog was armed.
+	 * @param healed Whether it was armed on a connection that healed.
 	 */
-	function checkResumed(mark: number): void {
+	function checkResumed(mark: number, healed: boolean): void {
 		resumeWatchdogTimer = null;
 		if (document.hidden || !webrtc || videoDeclined || showStart || !isVideoPipelineActive) {
 			resumeWatchdogAttempts = 0;
@@ -1071,17 +1130,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		if (videoElement && videoElement.paused) videoElement.play().catch((): void => {});
 		resumeWatchdogAttempts++;
-		if (resumeWatchdogAttempts <= RESUME_WATCHDOG_MAX_ATTEMPTS) {
-			console.warn(`No video after connecting or resuming; resend attempt ${resumeWatchdogAttempts}/${RESUME_WATCHDOG_MAX_ATTEMPTS}.`);
+		const maxAttempts = healed ? 1 : RESUME_WATCHDOG_MAX_ATTEMPTS;
+		if (resumeWatchdogAttempts <= maxAttempts) {
+			console.warn(`No video after connecting or resuming; resend attempt ${resumeWatchdogAttempts}/${maxAttempts}.`);
 			try { webrtc.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
-			armResumeWatchdog();
+			armResumeWatchdog(healed);
 			return;
 		}
-		resumeWatchdogAttempts = 0;
-		if (fatalConnectionHalt) return;
-		if (typeof window !== 'undefined' && window.__selkiesModeSwitching) return;
-		console.warn('[webrtc] no video after connecting or resuming; reconnecting in place.');
-		webrtc.signaling.reconnect();
+		if (healed) void replaceUnlessArriving();
+		else replaceFrozenSession();
 	}
 
 	/**
@@ -3704,6 +3761,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * not speak.
 			 */
 			webrtc.onconnectionstatechange = (state: string): void => {
+				const healed = videoConnected === "disconnected" && state === "connected";
 				videoConnected = state;
 				if (videoConnected === "connected") {
 					status = state;
@@ -3728,7 +3786,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					}
 					void requestWakeLock();
 					void applyOutputDevice();
-					armResumeWatchdog();
+					armResumeWatchdog(healed);
 				} else if (state === "failed" || state === "disconnected") {
 					if (state === "failed") pagePings.closed();
 					if (input) input.stopRumble();
@@ -3744,7 +3802,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					}
 					if (!fatalConnectionHalt && pcRecoveryTimer === null) {
 						const graceMs = state === "failed" ? PC_FAILED_GRACE_MS : PC_DISCONNECTED_GRACE_MS;
-						pcRecoveryTimer = setTimeout((): void => {
+						const replaceSession = (): void => {
 							pcRecoveryTimer = null;
 							const st = webrtc!.peerConnection && webrtc!.peerConnection.connectionState;
 							if (st === "connected" || fatalConnectionHalt) return;
@@ -3752,7 +3810,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							if (signaling.state !== 'connected') return;
 							console.warn(`[webrtc] connection ${st}; reconnecting in place.`);
 							signaling.reconnect();
-						}, graceMs);
+						};
+						const timer = setTimeout(replaceSession, graceMs);
+						pcRecoveryTimer = timer;
+						if (state === "disconnected") {
+							void entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
+								if (tag === null || pcRecoveryTimer !== timer || window.__selkiesModeSwitching) return;
+								clearTimeout(timer);
+								pcRecoveryTimer = setTimeout(replaceSession, PC_HEALING_GRACE_MS);
+							});
+						}
 					}
 				}
 				updateStatusDisplay();
