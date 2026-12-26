@@ -385,6 +385,9 @@ pub trait Webcam: Send + Sync {
     /// as while the camera shows another page's.
     async fn push(&self, page: &str, message: Bytes) -> Option<bool>;
 
+    /// The connection of `page` ended: a camera that shows this page is free for the next.
+    fn page_left(&self, _page: &str) {}
+
     /// Attach `port` to every demand watch the settings turn on and re-route the answer.
     async fn demand_sync(&self, port: Arc<dyn DemandTransport>);
 

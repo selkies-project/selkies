@@ -71,8 +71,10 @@ pub struct WebcamState {
 }
 
 impl WebcamState {
-    /// Retire the peer's sink; the shared camera outlives peers.
-    pub fn close(self) {}
+    /// Retire the sink of `peer`; the shared camera outlives peers, and is free for the next.
+    pub fn close(self, peer: &str) {
+        shared_webcam().page_left(peer);
+    }
 }
 
 /// Route one frame of an uplink, on the peer's media task.
@@ -237,7 +239,7 @@ fn on_webcam(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
     if webcam.needs_ensure(Some(codec)) && webcam.camera().is_none() {
         return;
     }
-    if VirtualWebcam::keyframe_wanted(webcam.push(&frame.data, codec, false, 0, false)) {
+    if VirtualWebcam::keyframe_wanted(webcam.push(peer, &frame.data, codec, false, 0, false)) {
         let mut peers = engine.peers.lock();
         let Some(entry) = peers.get_mut(peer) else {
             return;

@@ -602,7 +602,7 @@ impl VirtualWebcam {
     }
 
     /// Whether the camera takes a picture `page` sends now: any page's until one sends, and then
-    /// that one's alone until it has sent nothing for [`HOLD`].
+    /// that one's alone until it has sent nothing for [`HOLD`] or has left ([`Self::page_left`]).
     pub fn takes(&self, page: &str) -> bool {
         self.takes_at(page, Instant::now())
     }
@@ -624,33 +624,50 @@ impl VirtualWebcam {
         true
     }
 
-    /// Whether the decoder can read this frame of the page the camera shows: not before a key
-    /// frame of that page, since what the decoder has until then is another's.
-    fn readable(&self, data: &[u8], codec: u32, keyframe: bool) -> bool {
-        let key = || Codec::from_id(codec).and_then(|codec| sniff_keyframe(codec, data));
-        lock(&self.shown).as_mut().is_none_or(|shown| {
-            shown.keyed = shown.keyed || keyframe || key() == Some(true);
-            shown.keyed
-        })
+    /// The connection of `page` ended: where the camera shows this page, it is free for the next.
+    pub fn page_left(&self, page: &str) {
+        lock(&self.shown).take_if(|shown| shown.page == page);
     }
 
-    /// Hands one encoded frame to the camera; returns its flags (the `KEYFRAME_WANTED` bit).
+    /// Whether the decoder can read this frame of `page`: not before a key frame of that page,
+    /// since what the decoder has until then is another's. `None` where the camera does not show
+    /// the page.
+    fn readable(&self, page: &str, data: &[u8], codec: u32, keyframe: bool) -> Option<bool> {
+        let key = || Codec::from_id(codec).and_then(|codec| sniff_keyframe(codec, data));
+        let mut shown = lock(&self.shown);
+        let shown = shown.as_mut().filter(|shown| shown.page == page)?;
+        shown.keyed = shown.keyed || keyframe || key() == Some(true);
+        Some(shown.keyed)
+    }
+
+    /// Hands one encoded frame of `page` to the camera; returns its flags (the `KEYFRAME_WANTED`
+    /// bit).
     ///
-    /// A camera that is not running yet (`ensure` pending) drops the frame silently. Whose frame
-    /// it is, the caller has settled with [`Self::takes`].
+    /// A camera that is not running yet (`ensure` pending) drops the frame silently, and so does
+    /// one that shows another page: a start waited for after [`Self::takes`] can outlast [`HOLD`].
     ///
     /// Args:
     ///     rotation: Clockwise degrees (0/90/180/270) that make the decoded frame upright.
     ///     flip: Horizontal mirror, applied after the rotation.
-    pub fn push(&self, data: &[u8], codec: u32, keyframe: bool, rotation: u32, flip: bool) -> u32 {
+    pub fn push(
+        &self,
+        page: &str,
+        data: &[u8],
+        codec: u32,
+        keyframe: bool,
+        rotation: u32,
+        flip: bool,
+    ) -> u32 {
         let Some(cam) = self.camera() else {
             return 0;
         };
         if let Some(last) = &mut *lock(&self.last_push) {
             *last = Instant::now();
         }
-        if !self.readable(data, codec, keyframe) {
-            return VirtualCamera::KEYFRAME_WANTED;
+        match self.readable(page, data, codec, keyframe) {
+            Some(true) => {}
+            Some(false) => return VirtualCamera::KEYFRAME_WANTED,
+            None => return 0,
         }
         match cam.push(data, codec, keyframe, rotation, flip) {
             Ok(flags) => flags,
@@ -863,7 +880,7 @@ mod tests {
     #[test]
     fn no_camera_drops_silently() {
         let cam = test_webcam(&test_socket_dir("drop"), "auto");
-        assert_eq!(cam.push(b"x", CODEC_H264, true, 180, false), 0);
+        assert_eq!(cam.push("page", b"x", CODEC_H264, true, 180, false), 0);
         assert!(cam.needs_ensure(Some(CODEC_H264)));
         assert_eq!(cam.consumers(Duration::ZERO), None);
     }
@@ -872,13 +889,14 @@ mod tests {
     async fn push_forwards_the_orientation() {
         let cam = test_webcam(&test_socket_dir("orient"), "auto");
         let camera = cam.ensure(Some(CODEC_H264)).await.expect("camera started");
-        cam.push(b"x", CODEC_H264, true, 180, false);
+        assert!(cam.takes("page"));
+        cam.push("page", b"x", CODEC_H264, true, 180, false);
         let stats = camera.stats();
         assert_eq!((stats.input_codec, stats.input_rotation), ("h264", 180));
-        cam.push(b"x", CODEC_VP8, false, 0, true);
+        cam.push("page", b"x", CODEC_VP8, false, 0, true);
         assert_eq!(camera.stats().input_codec, "vp8");
         assert_eq!(
-            cam.push(b"x", CODEC_H264, false, 45, false),
+            cam.push("page", b"x", CODEC_H264, false, 45, false),
             0,
             "a bad rotation is refused"
         );
@@ -896,7 +914,7 @@ mod tests {
         let decoded = || camera.stats().pushed;
         let send = |page: &str, keyframe, at| {
             cam.takes_at(page, at).then(|| {
-                VirtualWebcam::keyframe_wanted(cam.push(b"x", CODEC_H264, keyframe, 0, false))
+                VirtualWebcam::keyframe_wanted(cam.push(page, b"x", CODEC_H264, keyframe, 0, false))
             })
         };
         let start = Instant::now();
@@ -912,11 +930,20 @@ mod tests {
             Some(true),
             "it takes over with a key frame"
         );
+        // A frame of the first page that waited for a start of the camera meanwhile.
+        assert_eq!(cam.push("first", b"x", CODEC_H264, true, 0, false), 0);
+        assert_eq!(send("second", false, stopped), Some(true));
         assert_eq!(decoded(), 2);
         assert!(send("second", true, stopped).is_some());
         assert!(send("second", false, stopped).is_some());
         assert_eq!(send("first", true, stopped), None);
         assert_eq!(decoded(), 4);
+
+        cam.page_left("first");
+        assert_eq!(send("first", true, stopped), None, "still the second's");
+        cam.page_left("second");
+        assert!(send("first", true, stopped).is_some(), "free as it left");
+        assert_eq!(decoded(), 5);
         cam.stop().await;
     }
 
@@ -1067,7 +1094,7 @@ mod tests {
         let first = cam.ensure(Some(CODEC_H264)).await.expect("camera");
         for _ in 0..8 {
             tokio::time::sleep(idle / 4).await;
-            cam.push(b"x", CODEC_H264, true, 0, false);
+            cam.push("page", b"x", CODEC_H264, true, 0, false);
         }
         assert!(first.is_running(), "pictures keep it");
         let by = Instant::now() + Duration::from_secs(5);

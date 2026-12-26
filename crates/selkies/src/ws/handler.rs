@@ -445,6 +445,8 @@ pub(crate) type Flow = std::ops::ControlFlow<()>;
 /// One connection's state in the read loop.
 pub(crate) struct Connection {
     pub(crate) service: Arc<WsService>,
+    /// The client's id, by which the camera knows the page.
+    page: String,
     pub(crate) client: Arc<Client>,
     pub(crate) display_id: Option<String>,
     tab_id: Option<String>,
@@ -473,6 +475,7 @@ impl Connection {
     pub(crate) fn new(service: Arc<WsService>, client: Arc<Client>) -> Connection {
         Connection {
             service,
+            page: client.id.to_string(),
             client,
             display_id: None,
             tab_id: None,
@@ -726,8 +729,7 @@ impl Connection {
         if data.len() <= WEBCAM_HEADER_LEN {
             return;
         }
-        let page = self.client.id.to_string();
-        if self.service.deps.webcam.push(&page, data).await == Some(true) {
+        if self.service.deps.webcam.push(&self.page, data).await == Some(true) {
             self.client.reply(Frame::text("WEBCAM_KEYFRAME"));
         }
     }
@@ -1631,6 +1633,7 @@ impl Connection {
             let stale = now() - 3600.0;
             st.tab_used_at.retain(|_, at| *at >= stale);
         }
+        service.deps.webcam.page_left(&self.page);
         service.deps.webcam.demand_sync(service.clone()).await;
         let input = service.input();
         if let Some(input) = &input {
