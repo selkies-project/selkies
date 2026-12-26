@@ -310,6 +310,8 @@ enum Ask {
     /// The server's ask for the desktop or the application alone, answered once the engine
     /// has run it.
     DesktopMode(bool, mpsc::Sender<bool>),
+    /// Whether a client shows the windows apart, answered once the engine knows.
+    ShownApart(bool, mpsc::Sender<bool>),
 }
 
 /// How another thread reaches the manager's thread: what it asks goes on a channel and a byte
@@ -351,6 +353,13 @@ impl Remote {
     pub fn desktop_mode(&self, on: bool) -> bool {
         let (reply, answer) = mpsc::channel();
         self.ask(Ask::DesktopMode(on, reply), answer).unwrap_or(false)
+    }
+
+    /// Tell the engine whether a client shows each window as one of its own
+    /// ([`Event::ShownApart`]). False where the manager does not answer.
+    pub fn shown_apart(&self, on: bool) -> bool {
+        let (reply, answer) = mpsc::channel();
+        self.ask(Ask::ShownApart(on, reply), answer).unwrap_or(false)
     }
 }
 
@@ -941,8 +950,8 @@ impl Manager {
         self.shutdown();
     }
 
-    /// Answer everything waiting on the channel, a view with the engine's and a request or a
-    /// desktop mode by running it through the engine, and drain the bytes that woke the loop for them.
+    /// Answer everything waiting on the channel, a view with the engine's and the rest by
+    /// running it through the engine, and drain the bytes that woke the loop for them.
     fn answer_queries(&mut self) {
         let mut asked = Vec::new();
         if let Some((receiver, woken)) = self.queries.as_mut() {
@@ -966,6 +975,10 @@ impl Manager {
                 }
                 Ask::DesktopMode(on, reply) => {
                     self.dispatch(Event::DesktopMode(on));
+                    let _ = reply.send(true);
+                }
+                Ask::ShownApart(on, reply) => {
+                    self.dispatch(Event::ShownApart(on));
                     let _ = reply.send(true);
                 }
             }

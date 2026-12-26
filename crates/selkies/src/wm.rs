@@ -108,6 +108,16 @@ pub fn window_request(id: pixelflux::wm::WindowId, request: pixelflux::wm::Reque
     }
 }
 
+/// Tell the window manager whether a client shows each window as one of its own. False where no
+/// window manager runs. Blocks as [`desktop_view`] does.
+pub fn shown_apart(on: bool) -> bool {
+    match backend() {
+        Some((true, _)) => pixelflux::shown_apart(on),
+        Some((false, Some(remote))) => remote.shown_apart(on),
+        _ => false,
+    }
+}
+
 /// The session's mode: whether the shell runs, whether the menus or the server may switch it,
 /// and whether the session's application runs; `None` where no window manager runs.
 pub fn session_mode() -> Option<SessionMode> {

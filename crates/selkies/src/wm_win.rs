@@ -29,6 +29,11 @@ pub fn window_request(_id: pixelflux::wm::WindowId, _request: pixelflux::wm::Req
     false
 }
 
+/// No window manager of Selkies' own is there to be told.
+pub fn shown_apart(_on: bool) -> bool {
+    false
+}
+
 /// Nothing to start.
 pub fn start(_is_wayland: bool) {}
 

@@ -3684,6 +3684,7 @@ async fn the_machines_buttons_are_the_primary_pages_alone() {
 struct OneWindow {
     x: Mutex<Option<i32>>,
     asked: Mutex<Vec<(u32, pixelflux::wm::Request)>>,
+    apart: Mutex<Vec<bool>>,
 }
 
 impl crate::seamless::Desktop for OneWindow {
@@ -3712,6 +3713,10 @@ impl crate::seamless::Desktop for OneWindow {
     fn request(&self, id: u32, request: pixelflux::wm::Request) -> bool {
         self.asked.lock().unwrap().push((id, request));
         true
+    }
+
+    fn apart(&self, on: bool) {
+        self.apart.lock().unwrap().push(on);
     }
 }
 
@@ -3746,6 +3751,7 @@ async fn the_sessions_windows_go_to_the_controller_that_asks() {
     let desktop = Arc::new(OneWindow {
         x: Mutex::new(Some(0)),
         asked: Mutex::default(),
+        apart: Mutex::default(),
     });
     let feed = crate::seamless::Feed::new(desktop.clone());
     let host: Arc<dyn InputHost> = rec.clone();
@@ -3788,8 +3794,14 @@ async fn the_sessions_windows_go_to_the_controller_that_asks() {
             .is_err()
     );
 
+    handle(SEAMLESS, "primary").await.unwrap();
+    wait().await;
+    assert_eq!(told()[0]["kind"], "full", "asking again starts over");
+    assert_eq!(desktop.apart.lock().unwrap().last(), Some(&true));
+
     *desktop.x.lock().unwrap() = None;
     wait().await;
+    assert_eq!(desktop.apart.lock().unwrap().last(), Some(&false));
     assert_eq!(told()[0]["reason"], "no_window_manager");
 
     *desktop.x.lock().unwrap() = Some(0);

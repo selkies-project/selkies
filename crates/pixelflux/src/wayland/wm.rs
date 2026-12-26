@@ -1065,6 +1065,15 @@ pub fn desktop_mode(state: &mut AppState, on: bool) -> bool {
     true
 }
 
+/// Tell the policy whether a client shows the windows apart; false where none is installed.
+pub fn shown_apart(state: &mut AppState, on: bool) -> bool {
+    if !active(state) {
+        return false;
+    }
+    dispatch(state, Event::ShownApart(on));
+    true
+}
+
 /// The modifiers the seat's keyboard holds.
 fn modifiers(state: &AppState) -> Modifiers {
     let mods: Option<ModifiersState> = state.seat.get_keyboard().map(|k| k.modifier_state());

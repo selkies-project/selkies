@@ -484,6 +484,9 @@ pub enum Event {
     /// The server asked for the session as its desktop (`true`) or as its application alone;
     /// what each is, and whether the session allows the switch, is the policy's to decide.
     DesktopMode(bool),
+    /// A client shows each window of the session as one of its own (`true`), or no longer does,
+    /// so a window filling the screen because it is the session's only one has no reason to.
+    ShownApart(bool),
 }
 
 /// The xdg states a configure carries, which the compositor also publishes to taskbars.

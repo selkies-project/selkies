@@ -433,6 +433,8 @@ pub struct Engine {
     launcher: Box<dyn Launcher>,
     /// The session's mode as the launcher last reported it.
     session: SessionMode,
+    /// A client shows each window as one of its own ([`Event::ShownApart`]).
+    apart: bool,
     /// The file the desktop shell publishes its icons in ([`selkies_draw::desktop_icons`]).
     shell_icons_path: Option<std::path::PathBuf>,
     /// The shell's icons as last read, with the file's modification time.
@@ -537,6 +539,7 @@ impl Engine {
             look_generation: 0,
             renderer,
             session: launcher.session(),
+            apart: false,
             shell_icons_path: selkies_draw::desktop_icons::path(),
             shell_icons: (None, Vec::new()),
             launcher,
@@ -1468,9 +1471,38 @@ impl Engine {
     }
 
     /// Whether a window opens maximized for the session being the application alone: a
-    /// resizable top-level window, while the policy maximizes them.
+    /// resizable top-level window, while the policy maximizes them. Where a client shows each
+    /// window apart no screen is there to fill, so only a kiosk's windows still do.
     fn application_fills(&self, info: &WindowInfo) -> bool {
-        !self.session.desktop && self.session.maximize && fills_application(info)
+        !self.session.desktop && self.session.maximize && !self.apart && fills_application(info)
+    }
+
+    /// Take note that a client shows each window apart, or no longer does: the windows that were
+    /// maximized to fill the application's screen are laid out over one another at sizes of their
+    /// own, and fill it again once they are all behind one screen.
+    fn set_apart(&mut self, on: bool) {
+        if self.apart == on || self.session.keep_maximized {
+            return;
+        }
+        // Asked as it stands without a client that shows them apart.
+        self.apart = false;
+        let fill: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| w.shown() && w.maximized == on && self.application_fills(&w.info))
+            .map(|(&id, _)| id)
+            .collect();
+        self.apart = on;
+        if fill.is_empty() {
+            return;
+        }
+        if on {
+            self.cascade_for_desktop();
+        } else {
+            for id in fill {
+                self.set_maximized(id, true);
+            }
+        }
     }
 
     /// Whether the session keeps a window maximized: the application alone under a locked
@@ -5279,6 +5311,10 @@ impl WindowPolicy for Engine {
                 self.set_desktop(on, true);
                 Verdict::Pass
             }
+            Event::ShownApart(on) => {
+                self.set_apart(on);
+                Verdict::Pass
+            }
         };
         self.tell_bar_edge();
         if !self.out.iter().any(|c| matches!(c, Command::WakeAt(_))) {
@@ -5489,6 +5525,32 @@ mod tests {
             &mut out,
         );
         assert!(!engine.win(2).unwrap().maximized);
+    }
+
+    /// Shown apart by a client, the application's windows take a size of their own, as they open
+    /// too, and fill the screen again after; a kiosk's stay as they are.
+    #[test]
+    fn windows_shown_apart_do_not_fill_the_screen() {
+        let (mut engine, _) = session_engine(false);
+        let mut out = Vec::new();
+        open(&mut engine, 1, 400, 300);
+        open(&mut engine, 2, 400, 300);
+        engine.handle(Event::ShownApart(true), &mut out);
+        open(&mut engine, 3, 400, 300);
+        for id in 1..=3 {
+            assert!(!engine.win(id).unwrap().maximized);
+        }
+        assert_ne!(engine.win(1).unwrap().rect, engine.win(2).unwrap().rect);
+        engine.handle(Event::ShownApart(false), &mut out);
+        for id in 1..=3 {
+            assert!(engine.win(id).unwrap().maximized);
+        }
+
+        let (mut kiosk, _) = session_engine(false);
+        kiosk.session.keep_maximized = true;
+        open(&mut kiosk, 1, 400, 300);
+        kiosk.handle(Event::ShownApart(true), &mut out);
+        assert!(kiosk.win(1).unwrap().maximized);
     }
 
     /// The configures sent a window, oldest first.

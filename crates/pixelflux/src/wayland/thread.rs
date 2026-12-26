@@ -7094,6 +7094,9 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
             ThreadCommand::DesktopMode { on, reply } => {
                 let _ = reply.send(wayland::wm::desktop_mode(state, on));
             }
+            ThreadCommand::ShownApart { on, reply } => {
+                let _ = reply.send(wayland::wm::shown_apart(state, on));
+            }
             ThreadCommand::ListWindows { reply } => {
                 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
                 let mut list = Vec::new();

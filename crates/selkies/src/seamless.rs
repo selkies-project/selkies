@@ -68,6 +68,9 @@ pub trait Desktop: Send + Sync {
     fn view(&self) -> Option<DesktopView>;
     /// Blocking. Ask for something done to a window; false where it is not known.
     fn request(&self, id: WindowId, request: Request) -> bool;
+    /// Blocking. Tell whether any client shows the windows apart, so that none fills a screen
+    /// that is not there.
+    fn apart(&self, _on: bool) {}
 }
 
 /// The window manager this server runs.
@@ -80,6 +83,10 @@ impl Desktop for SessionDesktop {
 
     fn request(&self, id: WindowId, request: Request) -> bool {
         crate::wm::window_request(id, request)
+    }
+
+    fn apart(&self, on: bool) {
+        crate::wm::shown_apart(on);
     }
 }
 
@@ -386,9 +393,57 @@ fn message(old: Option<&Scene>, new: &Scene, frame_seq: u64) -> Option<Message> 
     })
 }
 
+/// How many subscriptions run and what the window manager was last told of it.
+#[derive(Default)]
+struct Apart {
+    count: usize,
+    told: bool,
+}
+
+/// One running subscription. While any is held the window manager lays the windows out to be
+/// shown apart.
+struct Held {
+    desktop: Arc<dyn Desktop>,
+    apart: Arc<Mutex<Apart>>,
+}
+
+impl Held {
+    fn new(desktop: Arc<dyn Desktop>, apart: Arc<Mutex<Apart>>) -> Held {
+        apart.lock().count += 1;
+        let held = Held { desktop, apart };
+        held.tell();
+        held
+    }
+
+    /// Tell the window manager what holds when it is reached, off the runtime's threads: a
+    /// subscription that ends as another starts tells it nothing.
+    fn tell(&self) {
+        let (desktop, apart) = (self.desktop.clone(), self.apart.clone());
+        let run = move || {
+            let mut apart = apart.lock();
+            let on = apart.count > 0;
+            if apart.told != on {
+                apart.told = on;
+                desktop.apart(on);
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(run);
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.apart.lock().count -= 1;
+        self.tell();
+    }
+}
+
 /// The subscribed connections and the window manager they are told of.
 pub struct Feed {
     desktop: Arc<dyn Desktop>,
+    apart: Arc<Mutex<Apart>>,
     subscribers: Mutex<HashMap<ConnId, tokio::task::JoinHandle<()>>>,
 }
 
@@ -396,6 +451,7 @@ impl Feed {
     pub fn new(desktop: Arc<dyn Desktop>) -> Feed {
         Feed {
             desktop,
+            apart: Arc::default(),
             subscribers: Mutex::new(HashMap::new()),
         }
     }
@@ -413,6 +469,7 @@ impl Feed {
     ) -> Result<(), String> {
         let action: WmAction = serde_json::from_str(json).map_err(|e| format!("wm: {e}"))?;
         let conn = conn.ok_or("wm: no connection to answer")?;
+        debug!(target: "wm", "connection {conn} asks: {action:?}");
         let (id, request) = match action {
             WmAction::SetMode(mode) => {
                 if mode == "seamless" {
@@ -434,6 +491,19 @@ impl Feed {
                     debug!(target: "wm", "a client asked for a window that is gone: {action:?}");
                     return Ok(());
                 };
+                // A maximized window takes no place of its own.
+                if let (id, Request::Geometry(_)) = request
+                    && view
+                        .windows
+                        .iter()
+                        .any(|w| w.info.id == id && w.states.maximized)
+                {
+                    let desktop = self.desktop.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        desktop.request(id, Request::Unmaximize)
+                    })
+                    .await;
+                }
                 request
             }
         };
@@ -464,6 +534,8 @@ impl Feed {
 
     /// Tell `conn` of the windows from here on, from the whole list, or why it cannot be.
     async fn subscribe(&self, conn: ConnId, display_id: &str, host: &Arc<dyn InputHost>) {
+        // Held before the last one goes, so asking again leaves the windows as they lie.
+        let held = Held::new(self.desktop.clone(), self.apart.clone());
         self.release(conn);
         let refused = if display_id != PRIMARY_DISPLAY {
             Some(SECONDARY_DISPLAY)
@@ -481,7 +553,7 @@ impl Feed {
             return;
         }
         info!(target: "wm", "connection {conn} shows the session's windows as its own");
-        let task = tokio::spawn(tell(self.desktop.clone(), conn, host.clone()));
+        let task = tokio::spawn(tell(held, conn, host.clone()));
         if let Some(replaced) = subscribers.insert(conn, task) {
             replaced.abort();
         }
@@ -529,7 +601,7 @@ fn send(host: &Arc<dyn InputHost>, conn: ConnId, message: &Message) {
 
 /// Tell `conn` of the windows until it is gone, no longer a controller, or the window manager
 /// has ended, which it is told.
-async fn tell(desktop: Arc<dyn Desktop>, conn: ConnId, host: Arc<dyn InputHost>) {
+async fn tell(held: Held, conn: ConnId, host: Arc<dyn InputHost>) {
     let mut ticks = tokio::time::interval(PERIOD);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut told: Option<Scene> = None;
@@ -539,7 +611,7 @@ async fn tell(desktop: Arc<dyn Desktop>, conn: ConnId, host: Arc<dyn InputHost>)
         if host.sender(Some(conn)).role != Some(Role::Controller) {
             return;
         }
-        let desktop = desktop.clone();
+        let desktop = held.desktop.clone();
         let view = tokio::task::spawn_blocking(move || desktop.view())
             .await
             .ok()
