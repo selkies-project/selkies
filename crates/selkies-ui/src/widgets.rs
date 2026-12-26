@@ -437,6 +437,20 @@ pub(crate) fn badge_pill_width(canvas: &Canvas, label: &str, height: f32) -> f32
     (text_w + pad_x * 2.0 + 4.0).ceil()
 }
 
+/// Computes the minimum logical button width needed for [`draw_button`] to display `label` (with
+/// an optional leading icon) without ellipsis truncation.
+fn button_min_width(canvas: &Canvas, label: &str, with_icon: bool, height: f32) -> f32 {
+    let font_size: f32 = if height >= 44.0 { 13.0 } else { 12.0 };
+    let text_w = canvas.measure_text_face(Face::Bold, font_size, label).0;
+    let icon_extra = if with_icon {
+        (font_size + 2.0).min(16.0) + 6.0
+    } else {
+        0.0
+    };
+    let min_floor = if with_icon { 76.0 } else { 48.0 };
+    (text_w + icon_extra + 26.0).ceil().max(min_floor)
+}
+
 /// Visual options for an elevated modal or overlay panel.
 struct PanelStyle {
     radius: f32,
@@ -2287,11 +2301,11 @@ fn modal_body_rect(kind: ModalKind, metrics: &DisplayMetrics) -> [f32; 4] {
 
 /// Computes `(cols, visible_rows, card_h)` for the Apps modal catalog grid.
 fn apps_grid_metrics(body_w: f32, grid_h: f32, touch: bool) -> (usize, usize, f32) {
-    let cols = if body_w >= 820.0 {
+    let cols = if body_w >= 900.0 {
         4
-    } else if body_w >= 600.0 {
+    } else if body_w >= 640.0 {
         3
-    } else if body_w >= 410.0 {
+    } else if body_w >= 460.0 {
         2
     } else {
         1
@@ -2314,9 +2328,21 @@ pub fn apps_max_scroll_offset(state: &UiState, metrics: &DisplayMetrics) -> usiz
     if filtered_len == 0 {
         return 0;
     }
-    let btn_h = if metrics.touch { 44.0 } else { 32.0 };
-    let gap = 8.0_f32;
-    let toolbar_rows = if body[2] < 540.0 { 2.0 } else { 1.0 };
+    let btn_h = if metrics.touch {
+        if metrics.is_phone_landscape() {
+            44.0
+        } else {
+            48.0
+        }
+    } else {
+        32.0
+    };
+    let gap = if metrics.is_phone_landscape() {
+        6.0_f32
+    } else {
+        8.0_f32
+    };
+    let toolbar_rows = if body[2] < 520.0 { 2.0 } else { 1.0 };
     let mut used = toolbar_rows * (btn_h + gap);
     if active_banner_job(&state.apps.jobs).is_some() {
         used += btn_h + gap;
@@ -2324,8 +2350,7 @@ pub fn apps_max_scroll_offset(state: &UiState, metrics: &DisplayMetrics) -> usiz
     if collect_app_categories(&state.apps.entries).len() > 1 {
         used += btn_h + gap;
     }
-    let footer_h = btn_h + gap;
-    let grid_h = (body[3] - used - footer_h).max(48.0);
+    let grid_h = (body[3] - used).max(48.0);
     let (cols, visible_rows, _) = apps_grid_metrics(body[2], grid_h, metrics.touch);
     let total_rows = filtered_len.div_ceil(cols);
     total_rows.saturating_sub(visible_rows)
@@ -2349,7 +2374,7 @@ fn files_list_metrics(
         } else {
             1
         };
-        let target_h = if touch { 88.0 } else { 82.0 };
+        let target_h = if touch { 84.0 } else { 82.0 };
         let card_h = if list_h < target_h {
             list_h.clamp(48.0, target_h)
         } else {
@@ -2358,7 +2383,7 @@ fn files_list_metrics(
         let rows = ((list_h + gap) / (card_h + gap)).floor().max(1.0) as usize;
         (cols, rows, card_h)
     } else {
-        let row_h = if touch { 44.0 } else { 36.0 };
+        let row_h = if touch { 46.0 } else { 36.0 };
         let rows = ((list_h + gap) / (row_h + gap)).floor().max(1.0) as usize;
         (1, rows, row_h)
     }
@@ -2371,15 +2396,22 @@ pub fn files_max_scroll_offset(state: &UiState, metrics: &DisplayMetrics) -> usi
     if filtered_len == 0 {
         return 0;
     }
-    let btn_h = if metrics.touch { 44.0 } else { 32.0 };
+    let btn_h = if metrics.touch {
+        if metrics.is_phone_landscape() {
+            44.0
+        } else {
+            46.0
+        }
+    } else {
+        32.0
+    };
     let gap = 6.0_f32;
-    let toolbar_rows = if body[2] < 600.0 { 2.0 } else { 1.0 };
+    let toolbar_rows = if body[2] < 520.0 { 4.0 } else { 2.0 };
     let mut used = toolbar_rows * (btn_h + gap) + (btn_h + gap);
     if state.files.new_folder_open {
         used += btn_h + gap;
     }
-    let footer_h = btn_h + gap;
-    let list_h = (body[3] - used - footer_h).max(44.0);
+    let list_h = (body[3] - used).max(44.0);
     let (cols, visible_rows, _) =
         files_list_metrics(body[2], list_h, state.files.grid_view, metrics.touch);
     let total_rows = filtered_len.div_ceil(cols);
@@ -2594,14 +2626,16 @@ fn draw_modal_state_card(
     let pad = 16.0_f32;
     let inner_w = (rect[2] - pad * 2.0).max(40.0);
     let has_action = action.is_some();
+    let show_medallion = rect[3] >= 136.0;
+    let medallion_h = if show_medallion { 36.0 } else { 0.0 };
     let content_h = if has_action {
-        28.0 + 22.0 + 18.0 + btn_h + 14.0
+        medallion_h + 22.0 + 22.0 + btn_h + 6.0
     } else {
-        28.0 + 22.0 + 18.0
+        medallion_h + 22.0 + 18.0
     };
     let mut cy = rect[1] + ((rect[3] - content_h) * 0.5).max(8.0);
 
-    if rect[3] >= 112.0 {
+    if show_medallion {
         let med_sz = 28.0_f32;
         let med_rect = [rect[0] + (rect[2] - med_sz) * 0.5, cy, med_sz, med_sz];
         let (ifg, ibg, iborder) = tinted_badge_colors(tint, surface_2, palette);
@@ -2659,79 +2693,6 @@ fn draw_modal_state_card(
     }
 }
 
-/// Draws a compact Prev / range / Next pagination footer inside `rect`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pagination footer takes prev/next ids, visible range counts, and palette"
-)]
-fn draw_pagination_footer(
-    canvas: &mut Canvas,
-    state: &UiState,
-    palette: &ShellPalette,
-    rect: [f32; 4],
-    prev_id: &str,
-    next_id: &str,
-    first_item: usize,
-    last_item: usize,
-    total_items: usize,
-    can_prev: bool,
-    can_next: bool,
-    focused_id: Option<&str>,
-    touch: bool,
-) {
-    let shell = state.active_shell;
-    let btn_w = (if touch { 84.0_f32 } else { 76.0_f32 }).min((rect[2] * 0.32).max(48.0));
-    if can_prev {
-        draw_button(
-            canvas,
-            palette,
-            shell,
-            state.theme_dark,
-            ModalButtonSpec {
-                id: prev_id,
-                role: ElementRole::Button,
-                label: "Prev",
-                icon: Some(icons::ui::CHEVRON_LEFT),
-                rect: [rect[0], rect[1], btn_w, rect[3]],
-                focused: focused_id == Some(prev_id),
-                active: state.hovered_id.as_deref() == Some(prev_id),
-                primary: false,
-            },
-        );
-    }
-    if can_next {
-        draw_button(
-            canvas,
-            palette,
-            shell,
-            state.theme_dark,
-            ModalButtonSpec {
-                id: next_id,
-                role: ElementRole::Button,
-                label: "Next",
-                icon: Some(icons::ui::CHEVRON_RIGHT),
-                rect: [rect[0] + rect[2] - btn_w, rect[1], btn_w, rect[3]],
-                focused: focused_id == Some(next_id),
-                active: state.hovered_id.as_deref() == Some(next_id),
-                primary: false,
-            },
-        );
-    }
-
-    let label = format!("Showing {first_item}-{last_item} of {total_items}");
-    let mid_x = rect[0] + btn_w + 8.0;
-    let mid_w = (rect[2] - btn_w * 2.0 - 16.0).max(40.0);
-    let fitted = fit_text_face(Face::Mono, &label, mid_w, 11.5);
-    let _ = canvas.text_clipped_face(
-        [mid_x, rect[1] + 2.0, mid_w, (rect[3] - 4.0).max(16.0)],
-        11.5,
-        Face::Mono,
-        palette.text_secondary,
-        TextAlign::Center,
-        &fitted,
-    );
-}
-
 /// Splits `text` into up to `max_lines` word-wrapped lines that fit within `max_width`.
 fn wrap_text_lines(
     canvas: &Canvas,
@@ -2787,12 +2748,21 @@ fn draw_files_body(
     let shell = state.active_shell;
     let flags = state.renderable();
     let touch = metrics.touch;
-    let btn_h: f32 = if touch { 44.0 } else { 32.0 };
+    let btn_h: f32 = if touch {
+        if metrics.is_phone_landscape() {
+            44.0
+        } else {
+            46.0
+        }
+    } else {
+        32.0
+    };
     let gap = 6.0_f32;
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
     let mut cursor_y = body[1];
 
-    // Row 1: Search box + View toggle + Hidden toggle + New Folder + Upload + Refresh.
+    // Responsive 2-row (wide/landscape) or stacked 2-column (narrow portrait) toolbar so every
+    // button label reads cleanly without ellipsis truncation across desktop and mobile.
     let view_label = if state.files.grid_view {
         "List"
     } else {
@@ -2803,23 +2773,46 @@ fn draw_files_body(
     } else {
         icons::ui::GRID
     };
+    let zip_cwd_id = format!("files:download_zip:{}", state.files.cwd);
+    let mut action_btns: Vec<(&str, &str, &str, bool, bool)> = vec![(
+        "files:mkdir_open",
+        "New Folder",
+        icons::ui::FOLDER,
+        state.files.new_folder_open,
+        false,
+    )];
+    if flags.file_upload {
+        action_btns.push((
+            "files:upload",
+            "Upload",
+            icons::ui::FOLDER,
+            state.hovered_id.as_deref() == Some("files:upload"),
+            true,
+        ));
+    }
+    if flags.file_download {
+        action_btns.push((
+            zip_cwd_id.as_str(),
+            "Download ZIP",
+            icons::ui::FOLDER,
+            state.hovered_id.as_deref() == Some(zip_cwd_id.as_str()),
+            false,
+        ));
+    }
+    action_btns.push((
+        "files:refresh",
+        "Refresh",
+        icons::ui::REPEAT,
+        state.hovered_id.as_deref() == Some("files:refresh"),
+        false,
+    ));
 
-    if body[2] >= 600.0 {
-        let refresh_w = if touch { 46.0 } else { 82.0 };
-        let upload_w = if flags.file_upload {
-            if touch { 88.0 } else { 92.0 }
-        } else {
-            0.0
-        };
-        let mkdir_w = if body[2] >= 740.0 { 104.0 } else { 86.0 };
-        let hidden_w = if touch { 82.0 } else { 78.0 };
-        let view_w = if touch { 76.0 } else { 72.0 };
-
-        let mut right_w = view_w + hidden_w + mkdir_w + refresh_w + gap * 4.0;
-        if flags.file_upload {
-            right_w += upload_w + gap;
-        }
-        let search_w = (body[2] - right_w).max(120.0);
+    if body[2] >= 520.0 {
+        // Row 1: Search bar + View toggle + Hidden toggle.
+        let view_w = button_min_width(canvas, "Grid", true, btn_h)
+            .max(button_min_width(canvas, "List", true, btn_h));
+        let hidden_w = button_min_width(canvas, "Hidden", true, btn_h);
+        let search_w = (body[2] - view_w - hidden_w - gap * 2.0).max(120.0);
         draw_search_input_box(
             canvas,
             state,
@@ -2834,7 +2827,7 @@ fn draw_files_body(
             touch,
         );
 
-        let mut bx = body[0] + search_w + gap;
+        let view_x = body[0] + search_w + gap;
         draw_button(
             canvas,
             palette,
@@ -2845,14 +2838,13 @@ fn draw_files_body(
                 role: ElementRole::Button,
                 label: view_label,
                 icon: Some(view_icon),
-                rect: [bx, cursor_y, view_w, btn_h],
+                rect: [view_x, cursor_y, view_w, btn_h],
                 focused: focused_id == Some("files:toggle_view"),
                 active: state.files.grid_view,
                 primary: false,
             },
         );
-        bx += view_w + gap;
-
+        let hidden_x = view_x + view_w + gap;
         draw_button(
             canvas,
             palette,
@@ -2863,79 +2855,50 @@ fn draw_files_body(
                 role: ElementRole::Toggle,
                 label: "Hidden",
                 icon: Some(icons::ui::EYE),
-                rect: [bx, cursor_y, hidden_w, btn_h],
+                rect: [
+                    hidden_x,
+                    cursor_y,
+                    (body[0] + body[2] - hidden_x).max(hidden_w),
+                    btn_h,
+                ],
                 focused: focused_id == Some("files:toggle_hidden"),
                 active: state.files.show_hidden,
                 primary: false,
             },
         );
-        bx += hidden_w + gap;
+        cursor_y += btn_h + gap;
 
-        draw_button(
-            canvas,
-            palette,
-            shell,
-            state.theme_dark,
-            ModalButtonSpec {
-                id: "files:mkdir_open",
-                role: ElementRole::Button,
-                label: if body[2] >= 740.0 {
-                    "New Folder"
-                } else {
-                    "Folder"
-                },
-                icon: Some(icons::ui::FOLDER),
-                rect: [bx, cursor_y, mkdir_w, btn_h],
-                focused: focused_id == Some("files:mkdir_open"),
-                active: state.files.new_folder_open,
-                primary: false,
-            },
-        );
-        bx += mkdir_w + gap;
-
-        if flags.file_upload {
+        // Row 2: New Folder + Upload + Download ZIP + Refresh evenly spaced with full labels.
+        let cnt = action_btns.len();
+        let bw = (body[2] - gap * ((cnt - 1) as f32)) / (cnt as f32);
+        for (idx, (id, lbl, icon, active, primary)) in action_btns.into_iter().enumerate() {
+            let bx = body[0] + (idx as f32) * (bw + gap);
+            let w = if idx + 1 == cnt {
+                (body[0] + body[2] - bx).max(bw)
+            } else {
+                bw
+            };
             draw_button(
                 canvas,
                 palette,
                 shell,
                 state.theme_dark,
                 ModalButtonSpec {
-                    id: "files:upload",
+                    id,
                     role: ElementRole::Button,
-                    label: "Upload",
-                    icon: Some(icons::ui::FOLDER),
-                    rect: [bx, cursor_y, upload_w, btn_h],
-                    focused: focused_id == Some("files:upload"),
-                    active: state.hovered_id.as_deref() == Some("files:upload"),
-                    primary: true,
+                    label: lbl,
+                    icon: Some(icon),
+                    rect: [bx, cursor_y, w, btn_h],
+                    focused: focused_id == Some(id),
+                    active,
+                    primary,
                 },
             );
-            bx += upload_w + gap;
-        }
-
-        draw_button(
-            canvas,
-            palette,
-            shell,
-            state.theme_dark,
-            ModalButtonSpec {
-                id: "files:refresh",
-                role: ElementRole::Button,
-                label: if touch { "" } else { "Refresh" },
-                icon: Some(icons::ui::REPEAT),
-                rect: [bx, cursor_y, (body[0] + body[2] - bx).max(44.0), btn_h],
-                focused: focused_id == Some("files:refresh"),
-                active: state.hovered_id.as_deref() == Some("files:refresh"),
-                primary: false,
-            },
-        );
-        if touch {
-            let rrect = [bx, cursor_y, (body[0] + body[2] - bx).max(44.0), btn_h];
-            canvas.icon(rrect, 15.0, icons::ui::REPEAT, palette.text_primary);
         }
         cursor_y += btn_h + gap;
     } else {
-        // Compact 2-row toolbar for narrow portrait phones so all touch targets stay >= 44px.
+        // Compact mobile portrait layout: full-width search bar followed by spacious 2-column
+        // rows so every button keeps >= 46px height and zero truncated text.
         draw_search_input_box(
             canvas,
             state,
@@ -2951,56 +2914,75 @@ fn draw_files_body(
         );
         cursor_y += btn_h + gap;
 
-        let mut row_btns: Vec<(&str, &str, &str, bool, bool)> = vec![
-            (
-                "files:toggle_view",
-                view_label,
-                view_icon,
-                state.files.grid_view,
-                false,
-            ),
-            (
-                "files:toggle_hidden",
-                "Hidden",
-                icons::ui::EYE,
-                state.files.show_hidden,
-                false,
-            ),
-            (
-                "files:mkdir_open",
-                "New",
-                icons::ui::FOLDER,
-                state.files.new_folder_open,
-                false,
-            ),
-        ];
-        if flags.file_upload {
-            row_btns.push(("files:upload", "Upload", icons::ui::FOLDER, false, true));
-        }
-        row_btns.push(("files:refresh", "Sync", icons::ui::REPEAT, false, false));
-
-        let cnt = row_btns.len();
-        let bw = (body[2] - gap * ((cnt - 1) as f32)) / (cnt as f32);
-        for (idx, (id, lbl, icon, active, primary)) in row_btns.into_iter().enumerate() {
-            let bx = body[0] + (idx as f32) * (bw + gap);
-            draw_button(
-                canvas,
-                palette,
-                shell,
-                state.theme_dark,
-                ModalButtonSpec {
-                    id,
-                    role: ElementRole::Button,
-                    label: lbl,
-                    icon: if bw >= 86.0 { Some(icon) } else { None },
-                    rect: [bx, cursor_y, bw, btn_h],
-                    focused: focused_id == Some(id),
-                    active,
-                    primary,
-                },
-            );
-        }
+        let half_w = (body[2] - gap) * 0.5;
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:toggle_view",
+                role: ElementRole::Button,
+                label: view_label,
+                icon: Some(view_icon),
+                rect: [body[0], cursor_y, half_w, btn_h],
+                focused: focused_id == Some("files:toggle_view"),
+                active: state.files.grid_view,
+                primary: false,
+            },
+        );
+        draw_button(
+            canvas,
+            palette,
+            shell,
+            state.theme_dark,
+            ModalButtonSpec {
+                id: "files:toggle_hidden",
+                role: ElementRole::Toggle,
+                label: "Hidden",
+                icon: Some(icons::ui::EYE),
+                rect: [
+                    body[0] + half_w + gap,
+                    cursor_y,
+                    body[2] - half_w - gap,
+                    btn_h,
+                ],
+                focused: focused_id == Some("files:toggle_hidden"),
+                active: state.files.show_hidden,
+                primary: false,
+            },
+        );
         cursor_y += btn_h + gap;
+
+        for row in action_btns.chunks(2) {
+            let cnt = row.len();
+            let bw = (body[2] - gap * ((cnt - 1) as f32)) / (cnt as f32);
+            for (idx, &(id, lbl, icon, active, primary)) in row.iter().enumerate() {
+                let bx = body[0] + (idx as f32) * (bw + gap);
+                let w = if idx + 1 == cnt {
+                    (body[0] + body[2] - bx).max(bw)
+                } else {
+                    bw
+                };
+                draw_button(
+                    canvas,
+                    palette,
+                    shell,
+                    state.theme_dark,
+                    ModalButtonSpec {
+                        id,
+                        role: ElementRole::Button,
+                        label: lbl,
+                        icon: Some(icon),
+                        rect: [bx, cursor_y, w, btn_h],
+                        focused: focused_id == Some(id),
+                        active,
+                        primary,
+                    },
+                );
+            }
+            cursor_y += btn_h + gap;
+        }
     }
 
     // Row 2: Breadcrumb navigation bar (`Up` + clickable `Home -> sub -> inner` pills).
@@ -3252,26 +3234,58 @@ fn draw_files_body(
         return;
     }
 
-    // Reserve pagination footer when entries exceed one page.
-    let footer_h = if touch { 44.0 } else { 32.0 };
-    let (test_cols, test_rows, _) =
-        files_list_metrics(body[2], rem_h, state.files.grid_view, touch);
-    let needs_paging =
-        visible.len() > test_cols.saturating_mul(test_rows) && rem_h >= footer_h + gap + 48.0;
-    let list_h = if needs_paging {
-        (rem_h - footer_h - gap).max(44.0)
+    // Smooth continuous pixel scrolling with rubber-band bounce and O(1) viewport culling.
+    let list_viewport = [body[0], cursor_y, body[2], rem_h];
+    let (cols, item_h) = if state.files.grid_view {
+        let cols = if body[2] >= 740.0 {
+            4
+        } else if body[2] >= 520.0 {
+            3
+        } else if body[2] >= 320.0 {
+            2
+        } else {
+            1
+        };
+        let target_h = if touch { 84.0 } else { 82.0 };
+        (cols, target_h)
     } else {
-        rem_h
+        let row_h = if touch {
+            if metrics.is_phone_landscape() {
+                44.0
+            } else {
+                46.0
+            }
+        } else {
+            36.0
+        };
+        (1, row_h)
     };
-    let (cols, visible_rows, item_h) =
-        files_list_metrics(body[2], list_h, state.files.grid_view, touch);
     let total_rows = visible.len().div_ceil(cols);
-    let max_offset = total_rows.saturating_sub(visible_rows);
-    let offset = state.files.scroll_offset.min(max_offset);
-    let start_idx = offset.saturating_mul(cols);
-    let page_cap = visible_rows.saturating_mul(cols);
-    let end_idx = (start_idx + page_cap).min(visible.len());
-    let slice = &visible[start_idx..end_idx];
+    let row_stride = item_h + gap;
+    let total_content_h = if total_rows == 0 {
+        0.0
+    } else {
+        (total_rows as f32) * item_h + ((total_rows - 1) as f32) * gap
+    };
+    canvas.register_scroll_area("files", list_viewport, total_content_h);
+
+    let scrollbar_gutter = if total_content_h > list_viewport[3] + 1.0 {
+        10.0
+    } else {
+        0.0
+    };
+    let content_w = (list_viewport[2] - scrollbar_gutter).max(60.0);
+    let scroll_y = state.files_scroll.visual_offset();
+    let cull_top = list_viewport[1] - 40.0;
+    let cull_bot = list_viewport[1] + list_viewport[3] + 40.0;
+    let first_row = (((cull_top - list_viewport[1] + scroll_y) / row_stride)
+        .floor()
+        .max(0.0) as usize)
+        .min(total_rows);
+    let last_row = (((cull_bot - list_viewport[1] + scroll_y) / row_stride)
+        .ceil()
+        .max(0.0) as usize)
+        .clamp(first_row, total_rows);
 
     let row_radius = if shell == UiShellId::Vector01 {
         4.0
@@ -3279,178 +3293,192 @@ fn draw_files_body(
         10.0
     };
 
+    canvas.push_clip(list_viewport);
     if state.files.grid_view {
-        let card_w = (body[2] - gap * ((cols - 1) as f32)) / (cols as f32);
+        let card_w = (content_w - gap * ((cols - 1) as f32)) / (cols as f32);
         let zip_w = if touch { 48.0 } else { 44.0 };
-        for (idx, entry) in slice.iter().enumerate() {
-            let col = idx % cols;
-            let row = idx / cols;
-            let x = body[0] + (col as f32) * (card_w + gap);
-            let y = cursor_y + (row as f32) * (item_h + gap);
-            let show_zip = entry.is_dir && flags.file_download && card_w >= 120.0;
-            let main_w = if show_zip {
-                (card_w - zip_w - 4.0).max(52.0)
-            } else {
-                card_w
-            };
-            let main_rect = [x, y, main_w, item_h];
-            let action_id = if entry.is_dir {
-                format!("files:cd:{}", entry.path)
-            } else {
-                format!("files:download:{}", entry.path)
-            };
-            let interactive = entry.is_dir || flags.file_download;
-            let is_focused = focused_id == Some(action_id.as_str());
-            let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
-            let bg = if is_focused || is_hovered {
-                palette.accent_soft.blend_over(surface_2)
-            } else {
-                surface_2
-            };
-            let ink = contrast_ink(bg, palette);
-            if is_focused {
-                canvas.focus_glow(
-                    main_rect,
-                    row_radius,
-                    8.0,
-                    palette.focus_halo.with_alpha(138),
-                );
+        for row in first_row..last_row {
+            let y = list_viewport[1] + (row as f32) * row_stride - scroll_y;
+            if y + item_h < cull_top || y > cull_bot {
+                continue;
             }
-            draw_elevated_panel(
-                canvas,
-                shell,
-                main_rect,
-                PanelStyle {
-                    radius: row_radius,
-                    fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.24 }),
-                    fill_bot: bg,
-                    border: if is_focused {
-                        palette.focus_halo
-                    } else {
-                        palette.border_subtle
-                    },
-                    border_width: if is_focused { 2.0 } else { 1.0 },
-                    specular_alpha: 20,
-                    shadow: Color::TRANSPARENT,
-                    accent_bar: if entry.is_dir {
-                        Some(palette.accent)
-                    } else {
-                        None
-                    },
-                },
-            );
-            if interactive {
-                canvas.tag_element(
-                    &action_id,
-                    ElementRole::Card,
-                    &entry.name,
-                    main_rect,
-                    is_focused,
-                    true,
-                    Some(ink),
-                    Some(bg),
-                );
-            }
-            let icon_sz = if item_h >= 72.0 { 26.0 } else { 20.0 };
-            let (ifg, ibg, iborder) = tinted_badge_colors(
-                if entry.is_dir {
-                    palette.accent
+            let row_start = row * cols;
+            let row_end = (row_start + cols).min(visible.len());
+            for (col, entry) in visible[row_start..row_end].iter().enumerate() {
+                let x = list_viewport[0] + (col as f32) * (card_w + gap);
+                let show_zip = entry.is_dir && flags.file_download && card_w >= 120.0;
+                let main_w = if show_zip {
+                    (card_w - zip_w - 4.0).max(52.0)
                 } else {
-                    palette.focus_halo
-                },
-                bg,
-                palette,
-            );
-            let icon_box = [x + 10.0, y + 8.0, icon_sz, icon_sz];
-            canvas.rounded_rect(icon_box, 6.0, ibg);
-            canvas.outline(icon_box, 6.0, 1.0, iborder);
-            canvas.icon(
-                icon_box,
-                14.0,
-                if entry.is_dir {
-                    icons::ui::FOLDER
-                } else {
-                    icons::ui::LIST
-                },
-                ifg,
-            );
-
-            let name_y = if item_h >= 72.0 { y + 38.0 } else { y + 6.0 };
-            let name_x = if item_h >= 72.0 {
-                x + 10.0
-            } else {
-                x + 14.0 + icon_sz
-            };
-            let name_w = (x + main_w - 8.0 - name_x).max(20.0);
-            let fitted_name = fit_text_face(Face::Bold, &entry.name, name_w, 12.0);
-            let _ = canvas.text_clipped_face(
-                [name_x, name_y, name_w, 17.0],
-                12.0,
-                Face::Bold,
-                ink,
-                TextAlign::Left,
-                &fitted_name,
-            );
-
-            let meta_y = name_y + 18.0;
-            if meta_y + 15.0 <= y + item_h - 4.0 {
-                let meta = if entry.is_dir {
-                    "Folder".to_owned()
-                } else {
-                    let sz = entry.size.map_or_else(String::new, format_bytes);
-                    if flags.file_download {
-                        if sz.is_empty() {
-                            "Download".to_owned()
-                        } else {
-                            format!("{sz} \u{00B7} DL")
-                        }
-                    } else {
-                        sz
-                    }
+                    card_w
                 };
-                let fitted_meta = fit_text_face(Face::Mono, &meta, name_w, 10.5);
-                let _ = canvas.text_clipped_face(
-                    [name_x, meta_y, name_w, 15.0],
-                    10.5,
-                    Face::Mono,
-                    palette.text_secondary,
-                    TextAlign::Left,
-                    &fitted_meta,
-                );
-            }
-
-            if show_zip {
-                let zip_id = format!("files:download_zip:{}", entry.path);
-                draw_button(
+                let main_rect = [x, y, main_w, item_h];
+                let action_id = if entry.is_dir {
+                    format!("files:cd:{}", entry.path)
+                } else {
+                    format!("files:download:{}", entry.path)
+                };
+                let interactive = entry.is_dir || flags.file_download;
+                let is_focused = focused_id == Some(action_id.as_str());
+                let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
+                let bg = if is_focused || is_hovered {
+                    palette.accent_soft.blend_over(surface_2)
+                } else {
+                    surface_2
+                };
+                let ink = contrast_ink(bg, palette);
+                if is_focused {
+                    canvas.focus_glow(
+                        main_rect,
+                        row_radius,
+                        8.0,
+                        palette.focus_halo.with_alpha(138),
+                    );
+                }
+                draw_elevated_panel(
                     canvas,
-                    palette,
                     shell,
-                    state.theme_dark,
-                    ModalButtonSpec {
-                        id: &zip_id,
-                        role: ElementRole::Button,
-                        label: "ZIP",
-                        icon: None,
-                        rect: [x + main_w + 4.0, y, zip_w, item_h],
-                        focused: focused_id == Some(zip_id.as_str()),
-                        active: state.hovered_id.as_deref() == Some(zip_id.as_str()),
-                        primary: false,
+                    main_rect,
+                    PanelStyle {
+                        radius: row_radius,
+                        fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.05 } else { 0.24 }),
+                        fill_bot: bg,
+                        border: if is_focused {
+                            palette.focus_halo
+                        } else {
+                            palette.border_subtle
+                        },
+                        border_width: if is_focused { 2.0 } else { 1.0 },
+                        specular_alpha: 20,
+                        shadow: Color::TRANSPARENT,
+                        accent_bar: if entry.is_dir {
+                            Some(palette.accent)
+                        } else {
+                            None
+                        },
                     },
                 );
+                if interactive {
+                    canvas.tag_element(
+                        &action_id,
+                        ElementRole::Card,
+                        &entry.name,
+                        main_rect,
+                        is_focused,
+                        true,
+                        Some(ink),
+                        Some(bg),
+                    );
+                }
+                let icon_sz = if item_h >= 72.0 { 26.0 } else { 20.0 };
+                let (ifg, ibg, iborder) = tinted_badge_colors(
+                    if entry.is_dir {
+                        palette.accent
+                    } else {
+                        palette.focus_halo
+                    },
+                    bg,
+                    palette,
+                );
+                let icon_box = [x + 10.0, y + 8.0, icon_sz, icon_sz];
+                canvas.rounded_rect(icon_box, 6.0, ibg);
+                canvas.outline(icon_box, 6.0, 1.0, iborder);
+                canvas.icon(
+                    icon_box,
+                    14.0,
+                    if entry.is_dir {
+                        icons::ui::FOLDER
+                    } else {
+                        icons::ui::LIST
+                    },
+                    ifg,
+                );
+
+                let name_y = if item_h >= 72.0 { y + 38.0 } else { y + 6.0 };
+                let name_x = if item_h >= 72.0 {
+                    x + 10.0
+                } else {
+                    x + 14.0 + icon_sz
+                };
+                let name_w = (x + main_w - 8.0 - name_x).max(20.0);
+                let fitted_name = fit_text_face(Face::Bold, &entry.name, name_w, 12.0);
+                let _ = canvas.text_clipped_face(
+                    [name_x, name_y, name_w, 17.0],
+                    12.0,
+                    Face::Bold,
+                    ink,
+                    TextAlign::Left,
+                    &fitted_name,
+                );
+
+                let meta_y = name_y + 18.0;
+                if meta_y + 15.0 <= y + item_h - 4.0 {
+                    let meta = if entry.is_dir {
+                        "Folder".to_owned()
+                    } else {
+                        let sz = entry.size.map_or_else(String::new, format_bytes);
+                        if flags.file_download {
+                            if sz.is_empty() {
+                                "Download".to_owned()
+                            } else {
+                                format!("{sz} \u{00B7} DL")
+                            }
+                        } else {
+                            sz
+                        }
+                    };
+                    let fitted_meta = fit_text_face(Face::Mono, &meta, name_w, 10.5);
+                    let _ = canvas.text_clipped_face(
+                        [name_x, meta_y, name_w, 15.0],
+                        10.5,
+                        Face::Mono,
+                        palette.text_secondary,
+                        TextAlign::Left,
+                        &fitted_meta,
+                    );
+                }
+
+                if show_zip {
+                    let zip_id = format!("files:download_zip:{}", entry.path);
+                    draw_button(
+                        canvas,
+                        palette,
+                        shell,
+                        state.theme_dark,
+                        ModalButtonSpec {
+                            id: &zip_id,
+                            role: ElementRole::Button,
+                            label: "ZIP",
+                            icon: None,
+                            rect: [x + main_w + 4.0, y, zip_w, item_h],
+                            focused: focused_id == Some(zip_id.as_str()),
+                            active: state.hovered_id.as_deref() == Some(zip_id.as_str()),
+                            primary: false,
+                        },
+                    );
+                }
             }
         }
     } else {
         // Details List view.
         let zip_w = if touch { 68.0 } else { 64.0 };
-        for (idx, entry) in slice.iter().enumerate() {
-            let y = cursor_y + (idx as f32) * (item_h + gap);
+        for (row, entry) in visible
+            .iter()
+            .enumerate()
+            .skip(first_row)
+            .take(last_row.saturating_sub(first_row))
+        {
+            let y = list_viewport[1] + (row as f32) * row_stride - scroll_y;
+            if y + item_h < cull_top || y > cull_bot {
+                continue;
+            }
             let show_zip = entry.is_dir && flags.file_download;
             let row_w = if show_zip {
-                (body[2] - zip_w - gap).max(80.0)
+                (content_w - zip_w - gap).max(80.0)
             } else {
-                body[2]
+                content_w
             };
-            let rect = [body[0], y, row_w, item_h];
+            let rect = [list_viewport[0], y, row_w, item_h];
             let action_id = if entry.is_dir {
                 format!("files:cd:{}", entry.path)
             } else {
@@ -3617,7 +3645,7 @@ fn draw_files_body(
                         role: ElementRole::Button,
                         label: "ZIP",
                         icon: None,
-                        rect: [body[0] + row_w + gap, y, zip_w, item_h],
+                        rect: [list_viewport[0] + row_w + gap, y, zip_w, item_h],
                         focused: focused_id == Some(zip_id.as_str()),
                         active: state.hovered_id.as_deref() == Some(zip_id.as_str()),
                         primary: false,
@@ -3626,23 +3654,17 @@ fn draw_files_body(
             }
         }
     }
+    canvas.pop_clip();
 
-    if needs_paging {
-        let footer_y = body[1] + body[3] - footer_h;
-        draw_pagination_footer(
+    if total_content_h > list_viewport[3] + 1.0 {
+        ui_kit::draw_scrollbar(
             canvas,
-            state,
-            palette,
-            [body[0], footer_y, body[2], footer_h],
-            "files:scroll_up",
-            "files:scroll_down",
-            start_idx + 1,
-            end_idx,
-            visible.len(),
-            offset > 0,
-            offset < max_offset,
-            focused_id,
-            touch,
+            list_viewport,
+            state.files_scroll.pos,
+            state.files_scroll.overscroll.offset,
+            total_content_h,
+            palette.accent.with_alpha(180),
+            palette.surface_3.with_alpha(96),
         );
     }
 }
@@ -4122,15 +4144,29 @@ fn draw_apps_body(
 
     let shell = state.active_shell;
     let touch = metrics.touch;
-    let btn_h: f32 = if touch { 44.0 } else { 32.0 };
-    let gap = 8.0_f32;
+    let btn_h: f32 = if touch {
+        if metrics.is_phone_landscape() {
+            44.0
+        } else {
+            48.0
+        }
+    } else {
+        32.0
+    };
+    let gap = if metrics.is_phone_landscape() {
+        6.0_f32
+    } else {
+        8.0_f32
+    };
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
     let mut cursor_y = body[1];
 
     // Toolbar Row: Live Search input + Installed filter pill + Refresh button.
-    if body[2] >= 540.0 {
-        let refresh_w = if touch { 96.0 } else { 90.0 };
-        let installed_w = if touch { 112.0 } else { 104.0 };
+    // Wraps cleanly into 2 spacious rows on narrow mobile portrait (< 520px) so no button
+    // label is cramped or ellipsized and every touch target stays >= 48px.
+    if body[2] >= 520.0 {
+        let refresh_w = button_min_width(canvas, "Refresh", true, btn_h);
+        let installed_w = button_min_width(canvas, "Installed", true, btn_h);
         let search_w = (body[2] - installed_w - refresh_w - gap * 2.0).max(120.0);
         draw_search_input_box(
             canvas,
@@ -4173,7 +4209,7 @@ fn draw_apps_body(
                 role: ElementRole::Button,
                 label: "Refresh",
                 icon: Some(icons::ui::REPEAT),
-                rect: [rx, cursor_y, refresh_w, btn_h],
+                rect: [rx, cursor_y, (body[0] + body[2] - rx).max(refresh_w), btn_h],
                 focused: focused_id == Some("apps:refresh"),
                 active: state.hovered_id.as_deref() == Some("apps:refresh"),
                 primary: false,
@@ -4223,7 +4259,12 @@ fn draw_apps_body(
                 role: ElementRole::Button,
                 label: "Refresh",
                 icon: Some(icons::ui::REPEAT),
-                rect: [body[0] + half_w + gap, cursor_y, half_w, btn_h],
+                rect: [
+                    body[0] + half_w + gap,
+                    cursor_y,
+                    body[2] - half_w - gap,
+                    btn_h,
+                ],
                 focused: focused_id == Some("apps:refresh"),
                 active: state.hovered_id.as_deref() == Some("apps:refresh"),
                 primary: false,
@@ -4466,206 +4507,216 @@ fn draw_apps_body(
         return;
     }
 
-    // Reserve pagination footer when filtered items exceed one viewport page.
-    let footer_h = if touch { 44.0 } else { 32.0 };
-    let (test_cols, test_rows, _) = apps_grid_metrics(body[2], rem_h, touch);
-    let needs_paging =
-        visible.len() > test_cols.saturating_mul(test_rows) && rem_h >= footer_h + gap + 56.0;
-    let grid_h = if needs_paging {
-        (rem_h - footer_h - gap).max(48.0)
-    } else {
-        rem_h
-    };
-    let (cols, visible_rows, card_h) = apps_grid_metrics(body[2], grid_h, touch);
+    // Smooth continuous pixel scrolling with rubber-band bounce and O(1) viewport culling.
+    let grid_viewport = [body[0], cursor_y, body[2], rem_h];
+    let (cols, _, card_h) = apps_grid_metrics(body[2], rem_h, touch);
     let total_rows = visible.len().div_ceil(cols);
-    let max_offset = total_rows.saturating_sub(visible_rows);
-    let offset = state.apps.scroll_offset.min(max_offset);
-    let start_idx = offset.saturating_mul(cols);
-    let page_cap = visible_rows.saturating_mul(cols);
-    let end_idx = (start_idx + page_cap).min(visible.len());
-    let slice = &visible[start_idx..end_idx];
+    let row_stride = card_h + gap;
+    let total_content_h = if total_rows == 0 {
+        0.0
+    } else {
+        (total_rows as f32) * card_h + ((total_rows - 1) as f32) * gap
+    };
+    canvas.register_scroll_area("apps", grid_viewport, total_content_h);
 
-    let card_w = (body[2] - gap * ((cols - 1) as f32)) / (cols as f32);
+    let scrollbar_gutter = if total_content_h > grid_viewport[3] + 1.0 {
+        10.0
+    } else {
+        0.0
+    };
+    let content_w = (grid_viewport[2] - scrollbar_gutter).max(60.0);
+    let card_w = (content_w - gap * ((cols - 1) as f32)) / (cols as f32);
     let card_r = if shell == UiShellId::Vector01 {
         5.0
     } else {
         12.0
     };
+    let scroll_y = state.apps_scroll.visual_offset();
+    let cull_top = grid_viewport[1] - 40.0;
+    let cull_bot = grid_viewport[1] + grid_viewport[3] + 40.0;
+    let first_row = (((cull_top - grid_viewport[1] + scroll_y) / row_stride)
+        .floor()
+        .max(0.0) as usize)
+        .min(total_rows);
+    let last_row = (((cull_bot - grid_viewport[1] + scroll_y) / row_stride)
+        .ceil()
+        .max(0.0) as usize)
+        .clamp(first_row, total_rows);
 
-    for (idx, app) in slice.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
-        let x = body[0] + (col as f32) * (card_w + gap);
-        let y = cursor_y + (row as f32) * (card_h + gap);
-        let rect = [x, y, card_w, card_h];
-        let action_id = format!("apps:select:{}", app.name);
-        let is_focused = focused_id == Some(action_id.as_str());
-        let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
-        let active_job = job_for_app(&state.apps.jobs, &app.name).filter(|j| j.is_active());
-
-        let bg = if is_focused || is_hovered {
-            palette.accent_soft.blend_over(surface_2)
-        } else {
-            surface_2
-        };
-        let ink = contrast_ink(bg, palette);
-        let accent_strip = if active_job.is_some() || app.running_job.is_some() {
-            palette.warning
-        } else if app.installed {
-            palette.success
-        } else {
-            palette.accent
-        };
-
-        if is_focused {
-            canvas.focus_glow(rect, card_r, 9.0, palette.focus_halo.with_alpha(145));
+    canvas.push_clip(grid_viewport);
+    for row in first_row..last_row {
+        let y = grid_viewport[1] + (row as f32) * row_stride - scroll_y;
+        if y + card_h < cull_top || y > cull_bot {
+            continue;
         }
-        draw_elevated_panel(
-            canvas,
-            shell,
-            rect,
-            PanelStyle {
-                radius: card_r,
-                fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.06 } else { 0.28 }),
-                fill_bot: bg,
-                border: if is_focused {
-                    palette.focus_halo
-                } else if app.installed {
-                    palette.success.with_alpha(120)
-                } else {
-                    palette.border_subtle
-                },
-                border_width: if is_focused { 2.0 } else { 1.0 },
-                specular_alpha: if is_focused { 42 } else { 22 },
-                shadow: Color::rgba(0, 0, 0, if state.theme_dark { 72 } else { 26 }),
-                accent_bar: Some(accent_strip),
-            },
-        );
+        let row_start = row * cols;
+        let row_end = (row_start + cols).min(visible.len());
+        for (col, app) in visible[row_start..row_end].iter().enumerate() {
+            let x = grid_viewport[0] + (col as f32) * (card_w + gap);
+            let rect = [x, y, card_w, card_h];
+            let action_id = format!("apps:select:{}", app.name);
+            let is_focused = focused_id == Some(action_id.as_str());
+            let is_hovered = state.hovered_id.as_deref() == Some(action_id.as_str());
+            let active_job = job_for_app(&state.apps.jobs, &app.name).filter(|j| j.is_active());
 
-        let title = if app.full_name.is_empty() {
-            app.name.as_str()
-        } else {
-            app.full_name.as_str()
-        };
-        canvas.tag_element(
-            &action_id,
-            ElementRole::Card,
-            title,
-            rect,
-            is_focused,
-            true,
-            Some(ink),
-            Some(bg),
-        );
-
-        let pad_x = 10.0_f32;
-        let icon_sz = if card_h >= 78.0 { 38.0 } else { 30.0 };
-        let icon_rect = [x + pad_x, y + 10.0, icon_sz, icon_sz];
-        draw_app_icon(canvas, icon_rect, app, palette, shell);
-
-        let tx = icon_rect[0] + icon_sz + 10.0;
-        let tw = (x + card_w - pad_x - tx).max(24.0);
-        let fitted_title = fit_text_face(Face::Bold, title, tw, 12.5);
-        let _ = canvas.text_clipped_face(
-            [tx, y + 9.0, tw, 18.0],
-            12.5,
-            Face::Bold,
-            ink,
-            TextAlign::Left,
-            &fitted_title,
-        );
-
-        // Category + Installed badge line.
-        let cat_y = y + 29.0;
-        let (status_lbl, status_tint) = if active_job.is_some() || app.running_job.is_some() {
-            ("RUNNING", palette.warning)
-        } else if app.installed {
-            ("INSTALLED", palette.success)
-        } else {
-            ("INSTALL", palette.accent)
-        };
-        let badge_h = 17.0_f32;
-        let badge_w = badge_pill_width(canvas, status_lbl, badge_h).min(tw * 0.62);
-        let cat_label = format_category_label(&app.category);
-        let cat_w = (tw - badge_w - 6.0).max(0.0);
-        if cat_w >= 34.0 {
-            let fitted_cat = fit_text_face(Face::Mono, &cat_label, cat_w, 10.0);
-            let _ = canvas.text_clipped_face(
-                [tx, cat_y, cat_w, badge_h],
-                10.0,
-                Face::Mono,
-                palette.text_muted,
-                TextAlign::Left,
-                &fitted_cat,
-            );
-        }
-        let (bfg, bbg, bborder) = tinted_badge_colors(status_tint, bg, palette);
-        ui_kit::badge_pill(
-            canvas,
-            [x + card_w - pad_x - badge_w, cat_y, badge_w, badge_h],
-            status_lbl,
-            bfg,
-            bbg,
-            bborder,
-        );
-
-        // Bottom 1-line description (or live job progress bar when running).
-        let desc_y = y + icon_sz + 16.0;
-        if desc_y + 15.0 <= y + card_h - 4.0 {
-            let full_w = (card_w - pad_x * 2.0).max(24.0);
-            if let Some(job) = active_job {
-                let bar_rect = [x + pad_x, desc_y + 5.0, full_w, 5.0];
-                canvas.rounded_rect(
-                    bar_rect,
-                    2.5,
-                    palette.surface_3.blend_over(palette.bg_canvas),
-                );
-                let frac = job.progress.map_or(0.45, |p| clamp_f32(p, 0.08, 1.0));
-                canvas.grad_h(
-                    [bar_rect[0], bar_rect[1], (full_w * frac).max(4.0), 5.0],
-                    2.5,
-                    palette.warning,
-                    palette.accent,
-                );
+            let bg = if is_focused || is_hovered {
+                palette.accent_soft.blend_over(surface_2)
             } else {
-                let desc = if app.description.trim().is_empty() {
-                    if app.installed {
-                        "Click to launch or manage"
+                surface_2
+            };
+            let ink = contrast_ink(bg, palette);
+            let accent_strip = if active_job.is_some() || app.running_job.is_some() {
+                palette.warning
+            } else if app.installed {
+                palette.success
+            } else {
+                palette.accent
+            };
+
+            if is_focused {
+                canvas.focus_glow(rect, card_r, 9.0, palette.focus_halo.with_alpha(145));
+            }
+            draw_elevated_panel(
+                canvas,
+                shell,
+                rect,
+                PanelStyle {
+                    radius: card_r,
+                    fill_top: bg.lerp(Color::WHITE, if state.theme_dark { 0.06 } else { 0.28 }),
+                    fill_bot: bg,
+                    border: if is_focused {
+                        palette.focus_halo
+                    } else if app.installed {
+                        palette.success.with_alpha(120)
                     } else {
-                        "Click to inspect and install"
-                    }
-                } else {
-                    app.description.as_str()
-                };
-                let fitted_desc = fit_text(desc, full_w, 11.0);
+                        palette.border_subtle
+                    },
+                    border_width: if is_focused { 2.0 } else { 1.0 },
+                    specular_alpha: if is_focused { 42 } else { 22 },
+                    shadow: Color::rgba(0, 0, 0, if state.theme_dark { 72 } else { 26 }),
+                    accent_bar: Some(accent_strip),
+                },
+            );
+
+            let title = if app.full_name.is_empty() {
+                app.name.as_str()
+            } else {
+                app.full_name.as_str()
+            };
+            canvas.tag_element(
+                &action_id,
+                ElementRole::Card,
+                title,
+                rect,
+                is_focused,
+                true,
+                Some(ink),
+                Some(bg),
+            );
+
+            let pad_x = 10.0_f32;
+            let icon_sz = if card_h >= 78.0 { 38.0 } else { 30.0 };
+            let icon_rect = [x + pad_x, y + 10.0, icon_sz, icon_sz];
+            draw_app_icon(canvas, icon_rect, app, palette, shell);
+
+            let tx = icon_rect[0] + icon_sz + 10.0;
+            let tw = (x + card_w - pad_x - tx).max(24.0);
+            let fitted_title = fit_text_face(Face::Bold, title, tw, 12.5);
+            let _ = canvas.text_clipped_face(
+                [tx, y + 9.0, tw, 18.0],
+                12.5,
+                Face::Bold,
+                ink,
+                TextAlign::Left,
+                &fitted_title,
+            );
+
+            // Category + Installed badge line.
+            let cat_y = y + 29.0;
+            let (status_lbl, status_tint) = if active_job.is_some() || app.running_job.is_some() {
+                ("RUNNING", palette.warning)
+            } else if app.installed {
+                ("INSTALLED", palette.success)
+            } else {
+                ("INSTALL", palette.accent)
+            };
+            let badge_h = 17.0_f32;
+            let badge_w = badge_pill_width(canvas, status_lbl, badge_h).min(tw * 0.62);
+            let cat_label = format_category_label(&app.category);
+            let cat_w = (tw - badge_w - 6.0).max(0.0);
+            if cat_w >= 34.0 {
+                let fitted_cat = fit_text_face(Face::Mono, &cat_label, cat_w, 10.0);
                 let _ = canvas.text_clipped_face(
-                    [x + pad_x, desc_y, full_w, 16.0],
-                    11.0,
-                    Face::Regular,
-                    palette.text_secondary,
+                    [tx, cat_y, cat_w, badge_h],
+                    10.0,
+                    Face::Mono,
+                    palette.text_muted,
                     TextAlign::Left,
-                    &fitted_desc,
+                    &fitted_cat,
                 );
+            }
+            let (bfg, bbg, bborder) = tinted_badge_colors(status_tint, bg, palette);
+            ui_kit::badge_pill(
+                canvas,
+                [x + card_w - pad_x - badge_w, cat_y, badge_w, badge_h],
+                status_lbl,
+                bfg,
+                bbg,
+                bborder,
+            );
+
+            // Bottom 1-line description (or live job progress bar when running).
+            let desc_y = y + icon_sz + 16.0;
+            if desc_y + 15.0 <= y + card_h - 4.0 {
+                let full_w = (card_w - pad_x * 2.0).max(24.0);
+                if let Some(job) = active_job {
+                    let bar_rect = [x + pad_x, desc_y + 5.0, full_w, 5.0];
+                    canvas.rounded_rect(
+                        bar_rect,
+                        2.5,
+                        palette.surface_3.blend_over(palette.bg_canvas),
+                    );
+                    let frac = job.progress.map_or(0.45, |p| clamp_f32(p, 0.08, 1.0));
+                    canvas.grad_h(
+                        [bar_rect[0], bar_rect[1], (full_w * frac).max(4.0), 5.0],
+                        2.5,
+                        palette.warning,
+                        palette.accent,
+                    );
+                } else {
+                    let desc = if app.description.trim().is_empty() {
+                        if app.installed {
+                            "Click to launch or manage"
+                        } else {
+                            "Click to inspect and install"
+                        }
+                    } else {
+                        app.description.as_str()
+                    };
+                    let fitted_desc = fit_text(desc, full_w, 11.0);
+                    let _ = canvas.text_clipped_face(
+                        [x + pad_x, desc_y, full_w, 16.0],
+                        11.0,
+                        Face::Regular,
+                        palette.text_secondary,
+                        TextAlign::Left,
+                        &fitted_desc,
+                    );
+                }
             }
         }
     }
+    canvas.pop_clip();
 
-    if needs_paging {
-        let footer_y = body[1] + body[3] - footer_h;
-        draw_pagination_footer(
+    if total_content_h > grid_viewport[3] + 1.0 {
+        ui_kit::draw_scrollbar(
             canvas,
-            state,
-            palette,
-            [body[0], footer_y, body[2], footer_h],
-            "apps:scroll_up",
-            "apps:scroll_down",
-            start_idx + 1,
-            end_idx,
-            visible.len(),
-            offset > 0,
-            offset < max_offset,
-            focused_id,
-            touch,
+            grid_viewport,
+            state.apps_scroll.pos,
+            state.apps_scroll.overscroll.offset,
+            total_content_h,
+            palette.accent.with_alpha(180),
+            palette.surface_3.with_alpha(96),
         );
     }
 }
@@ -4697,26 +4748,45 @@ pub fn draw_stats_overlay(
         StatsOverlayMode::Off => return,
         StatsOverlayMode::CompactStrip => {
             let strip_h: f32 = if metrics.touch { 44.0 } else { 34.0 };
-            let strip_w = clamp_f32(avail_w, 240.0_f32.min(avail_w), 480.0);
-            (strip_w, strip_h.min(safe[3]))
+            let strip_w = clamp_f32(avail_w, 240.0_f32.min(avail_w), 480.0).min(safe[2]);
+            (strip_w, strip_h.min(avail_h).min(safe[3]))
         }
         StatsOverlayMode::FullPanel => {
-            let panel_w = clamp_f32(avail_w, 260.0_f32.min(avail_w), 396.0);
-            let panel_h = clamp_f32(avail_h, 180.0_f32.min(avail_h), 276.0);
+            let max_panel_h = if metrics.is_phone_landscape() {
+                268.0
+            } else {
+                276.0
+            };
+            let panel_w = clamp_f32(avail_w, 260.0_f32.min(avail_w), 396.0).min(safe[2]);
+            let panel_h = clamp_f32(avail_h, 180.0_f32.min(avail_h), max_panel_h).min(safe[3]);
             (panel_w, panel_h)
         }
     };
 
-    let max_x = (safe[0] + safe[2] - w).max(safe[0]);
-    let max_y = (safe[1] + safe[3] - h).max(safe[1]);
+    let pad_x = (if metrics.is_mobile() {
+        8.0_f32
+    } else {
+        0.0_f32
+    })
+    .min((safe[2] - w).max(0.0) * 0.5);
+    let pad_y = (if metrics.is_mobile() {
+        8.0_f32
+    } else {
+        0.0_f32
+    })
+    .min((safe[3] - h).max(0.0) * 0.5);
+    let min_x = safe[0] + pad_x;
+    let max_x = (safe[0] + safe[2] - w - pad_x).max(min_x);
+    let min_y = safe[1] + pad_y;
+    let max_y = (safe[1] + safe[3] - h - pad_y).max(min_y);
     let x = clamp_f32(
         safe[0] + clamp_f32(state.stats_overlay.x_frac, 0.0, 1.0) * safe[2],
-        safe[0],
+        min_x,
         max_x,
     );
     let y = clamp_f32(
         safe[1] + clamp_f32(state.stats_overlay.y_frac, 0.0, 1.0) * safe[3],
-        safe[1],
+        min_y,
         max_y,
     );
     let rect = [x, y, w, h];
@@ -4906,91 +4976,98 @@ pub fn draw_stats_overlay(
         cy += chart_h + 8.0;
 
         // 5-stage pipeline latency waterfall bar.
-        let stages = state.telemetry.pipeline_waterfall();
-        let total_ms: f32 = stages.iter().map(|s| s.duration_ms.max(0.0)).sum();
-        let wf_tag = format!("{total_ms:.1} ms");
-        ui_kit::section_kicker(
-            canvas,
-            [inner_x, cy, inner_w, 15.0],
-            "PIPELINE WATERFALL",
-            Some((&wf_tag, palette.text_secondary)),
-            palette.text_muted,
-        );
-        cy += 17.0;
-        ui_kit::stacked_waterfall_bar(
-            canvas,
-            [inner_x, cy, inner_w, 10.0],
-            &[
-                (stages[0].duration_ms, palette.focus_halo),
-                (stages[1].duration_ms, palette.accent),
-                (stages[2].duration_ms, palette.warning),
-                (stages[3].duration_ms, palette.success),
-                (stages[4].duration_ms, palette.text_secondary),
-            ],
-            5.0,
-        );
-        cy += 16.0;
+        if cy + 31.0 <= y + h - 6.0 {
+            let stages = state.telemetry.pipeline_waterfall();
+            let total_ms: f32 = stages.iter().map(|s| s.duration_ms.max(0.0)).sum();
+            let wf_tag = format!("{total_ms:.1} ms");
+            ui_kit::section_kicker(
+                canvas,
+                [inner_x, cy, inner_w, 15.0],
+                "PIPELINE WATERFALL",
+                Some((&wf_tag, palette.text_secondary)),
+                palette.text_muted,
+            );
+            cy += 17.0;
+            ui_kit::stacked_waterfall_bar(
+                canvas,
+                [inner_x, cy, inner_w, 10.0],
+                &[
+                    (stages[0].duration_ms, palette.focus_halo),
+                    (stages[1].duration_ms, palette.accent),
+                    (stages[2].duration_ms, palette.warning),
+                    (stages[3].duration_ms, palette.success),
+                    (stages[4].duration_ms, palette.text_secondary),
+                ],
+                5.0,
+            );
+            cy += 16.0;
+        }
 
         // Real pipeline encoder/capture/decoder line.
-        let cap_label = if state.stream_info.capture.is_empty() {
-            "capture"
-        } else {
-            state.stream_info.capture.as_str()
-        };
-        let dec_label = if state.stream_info.decoder_name.is_empty() {
-            "decoder"
-        } else {
-            state.stream_info.decoder_name.as_str()
-        };
-        let pipe_str = format!(
-            "{cap_label} -> {enc_short} -> {dec_label}{}",
-            if state.stream_info.zero_copy {
-                " [0-COPY]"
+        if cy + 15.0 <= y + h - 6.0 {
+            let cap_label = if state.stream_info.capture.is_empty() {
+                "capture"
             } else {
-                ""
-            }
-        );
-        let fitted_pipe = fit_text_face(Face::Mono, &pipe_str, inner_w, 10.5);
-        let _ = canvas.text_clipped_face(
-            [inner_x, cy, inner_w, 15.0],
-            10.5,
-            Face::Mono,
-            palette.text_secondary,
-            TextAlign::Left,
-            &fitted_pipe,
-        );
-        cy += 18.0;
+                state.stream_info.capture.as_str()
+            };
+            let dec_label = if state.stream_info.decoder_name.is_empty() {
+                "decoder"
+            } else {
+                state.stream_info.decoder_name.as_str()
+            };
+            let pipe_str = format!(
+                "{cap_label} -> {enc_short} -> {dec_label}{}",
+                if state.stream_info.zero_copy {
+                    " [0-COPY]"
+                } else {
+                    ""
+                }
+            );
+            let fitted_pipe = fit_text_face(Face::Mono, &pipe_str, inner_w, 10.5);
+            let _ = canvas.text_clipped_face(
+                [inner_x, cy, inner_w, 15.0],
+                10.5,
+                Face::Mono,
+                palette.text_secondary,
+                TextAlign::Left,
+                &fitted_pipe,
+            );
+            cy += 18.0;
+        }
 
         // Host CPU / GPU / RAM utilization bars.
-        let bar_gap = 6.0_f32;
-        let bar_w = (inner_w - bar_gap * 2.0) / 3.0;
-        let bar_h = clamp_f32(y + h - cy - 8.0, 24.0, 38.0);
-        for (idx, (lbl, pct, col)) in [
-            ("CPU", latest.cpu_pct, palette.focus_halo),
-            ("GPU", latest.gpu_pct, palette.accent),
-            ("RAM", latest.mem_pct, palette.success),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bx = inner_x + (idx as f32) * (bar_w + bar_gap);
-            canvas.rounded_rect([bx, cy, bar_w, bar_h], 6.0, surface_2);
-            let pct_clamped = clamp_f32(pct, 0.0, 100.0);
-            let txt = format!("{lbl} {pct_clamped:.0}%");
-            let fitted_txt = fit_text_face(Face::MonoBold, &txt, (bar_w - 8.0).max(0.0), 10.0);
-            let _ = canvas.text_clipped_face(
-                [bx + 4.0, cy + 3.0, (bar_w - 8.0).max(0.0), 14.0],
-                10.0,
-                Face::MonoBold,
-                palette.text_primary,
-                TextAlign::Left,
-                &fitted_txt,
-            );
-            let track = [bx + 4.0, cy + bar_h - 9.0, (bar_w - 8.0).max(4.0), 5.0];
-            canvas.rounded_rect(track, 2.5, palette.surface_3);
-            let fw = clamp_f32(track[2] * (pct_clamped / 100.0), 0.0, track[2]);
-            if fw > 1.0 {
-                canvas.rounded_rect([track[0], track[1], fw, track[3]], 2.5, col);
+        let avail_bar_h = (y + h - cy - 8.0).max(0.0);
+        if avail_bar_h >= 24.0 {
+            let bar_gap = 6.0_f32;
+            let bar_w = (inner_w - bar_gap * 2.0) / 3.0;
+            let bar_h = avail_bar_h.min(38.0);
+            for (idx, (lbl, pct, col)) in [
+                ("CPU", latest.cpu_pct, palette.focus_halo),
+                ("GPU", latest.gpu_pct, palette.accent),
+                ("RAM", latest.mem_pct, palette.success),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = inner_x + (idx as f32) * (bar_w + bar_gap);
+                canvas.rounded_rect([bx, cy, bar_w, bar_h], 6.0, surface_2);
+                let pct_clamped = clamp_f32(pct, 0.0, 100.0);
+                let txt = format!("{lbl} {pct_clamped:.0}%");
+                let fitted_txt = fit_text_face(Face::MonoBold, &txt, (bar_w - 8.0).max(0.0), 10.0);
+                let _ = canvas.text_clipped_face(
+                    [bx + 4.0, cy + 3.0, (bar_w - 8.0).max(0.0), 14.0],
+                    10.0,
+                    Face::MonoBold,
+                    palette.text_primary,
+                    TextAlign::Left,
+                    &fitted_txt,
+                );
+                let track = [bx + 4.0, cy + bar_h - 9.0, (bar_w - 8.0).max(4.0), 5.0];
+                canvas.rounded_rect(track, 2.5, palette.surface_3);
+                let fw = clamp_f32(track[2] * (pct_clamped / 100.0), 0.0, track[2]);
+                if fw > 1.0 {
+                    canvas.rounded_rect([track[0], track[1], fw, track[3]], 2.5, col);
+                }
             }
         }
     }
@@ -5058,7 +5135,8 @@ pub fn draw_stats_overlay(
     canvas.end_region();
 }
 
-/// Renders the open floating dropdown popover anchored inside safe-area insets.
+/// Renders the open floating dropdown popover anchored inside safe-area insets with smooth
+/// continuous pixel scrolling and rubber-band bounce when options exceed available height.
 pub fn draw_dropdown(
     canvas: &mut Canvas,
     state: &UiState,
@@ -5075,15 +5153,31 @@ pub fn draw_dropdown(
     if safe[2] < 40.0 || safe[3] < 40.0 {
         return;
     }
-    let row_h = if metrics.touch { 46.0 } else { 34.0 };
+    let row_h = if metrics.touch {
+        if metrics.is_phone_landscape() {
+            44.0
+        } else {
+            46.0
+        }
+    } else {
+        34.0
+    };
     let header_h = 28.0_f32;
     let pad = 8.0_f32;
     let gap = 4.0_f32;
-
-    let max_visible = dd.options.len().clamp(1, 8);
-    let list_h = (max_visible as f32) * row_h + ((max_visible.saturating_sub(1)) as f32) * gap;
-    let pop_w = clamp_f32(dd.anchor[2], 180.0, 280.0).min((safe[2] - 16.0).max(40.0).min(safe[2]));
-    let pop_h = (header_h + pad * 2.0 + list_h + 4.0).min((safe[3] - 16.0).max(40.0).min(safe[3]));
+    let count = dd.options.len();
+    let row_stride = row_h + gap;
+    let total_h = if count == 0 {
+        0.0
+    } else {
+        (count as f32) * row_h + ((count - 1) as f32) * gap
+    };
+    let ideal_rows = count.clamp(1, 8);
+    let ideal_list_h = (ideal_rows as f32) * row_h + ((ideal_rows - 1) as f32) * gap;
+    let max_pop_w = (safe[2] - 16.0).max(40.0).min(safe[2]);
+    let max_pop_h = (safe[3] - 16.0).max(40.0).min(safe[3]);
+    let pop_w = clamp_f32(dd.anchor[2], 180.0_f32.min(max_pop_w), 280.0).min(max_pop_w);
+    let pop_h = (header_h + 6.0 + ideal_list_h + pad).min(max_pop_h);
 
     let slide_offset = (1.0 - clamp_f32(state.motion.dropdown_spring.current, 0.0, 1.0)) * 8.0;
     let mut x = if dd.anchor[2] > 0.0 {
@@ -5091,23 +5185,25 @@ pub fn draw_dropdown(
     } else {
         safe[0] + (safe[2] - pop_w) * 0.5
     };
+    let margin = 4.0_f32.min((safe[3] - pop_h).max(0.0) * 0.5);
+    let margin_x = 4.0_f32.min((safe[2] - pop_w).max(0.0) * 0.5);
     let below_y = dd.anchor[1] + dd.anchor[3] + 6.0;
-    let mut y = if dd.anchor[3] > 0.0 && below_y + pop_h <= safe[1] + safe[3] - 4.0 {
+    let mut y = if dd.anchor[3] > 0.0 && below_y + pop_h <= safe[1] + safe[3] - margin {
         below_y
-    } else if dd.anchor[3] > 0.0 && dd.anchor[1] - pop_h - 6.0 >= safe[1] + 4.0 {
+    } else if dd.anchor[3] > 0.0 && dd.anchor[1] - pop_h - 6.0 >= safe[1] + margin {
         dd.anchor[1] - pop_h - 6.0
     } else {
         safe[1] + (safe[3] - pop_h) * 0.5
     };
     x = clamp_f32(
         x,
-        safe[0] + 4.0,
-        (safe[0] + safe[2] - pop_w - 4.0).max(safe[0] + 4.0),
+        safe[0] + margin_x,
+        (safe[0] + safe[2] - pop_w - margin_x).max(safe[0] + margin_x),
     );
     y = clamp_f32(
         y + slide_offset,
-        safe[1] + 4.0,
-        (safe[1] + safe[3] - pop_h - 4.0).max(safe[1] + 4.0),
+        safe[1] + margin,
+        (safe[1] + safe[3] - pop_h - margin).max(safe[1] + margin),
     );
     let pop_rect = [x, y, pop_w, pop_h];
 
@@ -5159,18 +5255,40 @@ pub fn draw_dropdown(
         palette.border_subtle,
     );
 
+    let list_y = y + header_h + 6.0;
+    let list_h = (y + pop_h - pad - list_y).max(0.0);
+    let list_viewport = [x + pad, list_y, (pop_w - pad * 2.0).max(0.0), list_h];
+    canvas.register_scroll_area("dropdown", list_viewport, total_h);
+
     let surface_2 = palette.surface_2.blend_over(palette.bg_canvas);
     let item_radius = if shell == UiShellId::Vector01 {
         4.0
     } else {
         8.0
     };
-    let mut cy = y + header_h + 6.0;
-    for opt in dd.options.iter().take(max_visible) {
-        if cy + row_h > y + pop_h - 4.0 {
-            break;
+    let overflows = total_h > list_viewport[3] + 1.0;
+    let scrollbar_gutter = if overflows { 10.0 } else { 0.0 };
+    let item_w = (list_viewport[2] - scrollbar_gutter).max(24.0);
+    let scroll_y = state.dropdown_scroll.visual_offset();
+    let cull_top = list_viewport[1] - 40.0;
+    let cull_bot = list_viewport[1] + list_viewport[3] + 40.0;
+    let first_idx = (((cull_top - list_viewport[1] + scroll_y) / row_stride)
+        .floor()
+        .max(0.0) as usize)
+        .min(count);
+    let last_idx = (((cull_bot - list_viewport[1] + scroll_y) / row_stride)
+        .ceil()
+        .max(0.0) as usize)
+        .clamp(first_idx, count);
+
+    canvas.push_clip(list_viewport);
+    for (rel_idx, opt) in dd.options[first_idx..last_idx].iter().enumerate() {
+        let abs_idx = first_idx + rel_idx;
+        let cy = list_viewport[1] + (abs_idx as f32) * row_stride - scroll_y;
+        if cy + row_h < cull_top || cy > cull_bot {
+            continue;
         }
-        let item_rect = [x + pad, cy, pop_w - pad * 2.0, row_h];
+        let item_rect = [list_viewport[0], cy, item_w, row_h];
         let item_id = format!("dropdown:pick:{}:{}", dd.setting_key, opt.value);
         let is_selected = opt.value == dd.selected;
         let is_focused = focused_id == Some(item_id.as_str());
@@ -5270,7 +5388,19 @@ pub fn draw_dropdown(
                 &fitted_det,
             );
         }
-        cy += row_h + gap;
+    }
+    canvas.pop_clip();
+
+    if overflows {
+        ui_kit::draw_scrollbar(
+            canvas,
+            list_viewport,
+            state.dropdown_scroll.pos,
+            state.dropdown_scroll.overscroll.offset,
+            total_h,
+            palette.accent.with_alpha(180),
+            palette.surface_3.with_alpha(96),
+        );
     }
 
     canvas.end_region();
@@ -5934,17 +6064,20 @@ pub fn dispatch_action_with_rect(
         }
         "dropdown:close" => {
             state.open_dropdown = None;
+            state.dropdown_scroll.reset();
             state.motion.dropdown_spring.set_target(0.0);
             return cmds;
         }
         "files:open" | "modal:files" => {
             state.open_dropdown = None;
+            state.dropdown_scroll.reset();
             state.motion.dropdown_spring.set_target(0.0);
             state.modal = ModalKind::Files;
             state.motion.modal_spring.set_target(1.0);
             state.files.new_folder_open = false;
             state.files.new_folder_name.clear();
             state.files.scroll_offset = 0;
+            state.files_scroll.reset();
             state.files.loading = true;
             state.files.error = None;
             cmds.push(UiCommand::BrowseFiles {
@@ -5975,6 +6108,7 @@ pub fn dispatch_action_with_rect(
             };
             state.files.cwd.clone_from(&parent);
             state.files.scroll_offset = 0;
+            state.files_scroll.reset();
             state.files.new_folder_open = false;
             state.files.new_folder_name.clear();
             state.files.loading = true;
@@ -5985,11 +6119,13 @@ pub fn dispatch_action_with_rect(
         "files:toggle_hidden" => {
             state.files.show_hidden = !state.files.show_hidden;
             state.files.scroll_offset = 0;
+            state.files_scroll.reset();
             return cmds;
         }
         "files:toggle_view" => {
             state.files.grid_view = !state.files.grid_view;
             state.files.scroll_offset = 0;
+            state.files_scroll.reset();
             return cmds;
         }
         "files:mkdir_open" => {
@@ -6028,14 +6164,17 @@ pub fn dispatch_action_with_rect(
         "files:clear_search" => {
             state.files.search_query.clear();
             state.files.scroll_offset = 0;
+            state.files_scroll.reset();
             return cmds;
         }
         "files:scroll_up" => {
             state.files.scroll_offset = state.files.scroll_offset.saturating_sub(1);
+            state.files_scroll.apply_wheel_delta(-220.0);
             return cmds;
         }
         "files:scroll_down" => {
             state.files.scroll_offset = state.files.scroll_offset.saturating_add(1);
+            state.files_scroll.apply_wheel_delta(220.0);
             return cmds;
         }
         "files:search" | "files:mkdir_input" => {
@@ -6043,11 +6182,13 @@ pub fn dispatch_action_with_rect(
         }
         "apps:open" | "modal:apps" => {
             state.open_dropdown = None;
+            state.dropdown_scroll.reset();
             state.motion.dropdown_spring.set_target(0.0);
             state.modal = ModalKind::Apps;
             state.motion.modal_spring.set_target(1.0);
             state.apps.selected_app = None;
             state.apps.scroll_offset = 0;
+            state.apps_scroll.reset();
             state.apps.error = None;
             state.apps.loading = state.apps.entries.is_empty();
             cmds.push(UiCommand::AppsAction {
@@ -6070,11 +6211,13 @@ pub fn dispatch_action_with_rect(
         "apps:installed_only" => {
             state.apps.installed_only = !state.apps.installed_only;
             state.apps.scroll_offset = 0;
+            state.apps_scroll.reset();
             return cmds;
         }
         "apps:clear_search" => {
             state.apps.search_query.clear();
             state.apps.scroll_offset = 0;
+            state.apps_scroll.reset();
             return cmds;
         }
         "apps:clear_filters" => {
@@ -6082,18 +6225,21 @@ pub fn dispatch_action_with_rect(
             state.apps.category_filter.clear();
             state.apps.installed_only = false;
             state.apps.scroll_offset = 0;
+            state.apps_scroll.reset();
             return cmds;
         }
         "apps:back" => {
             state.apps.selected_app = None;
             return cmds;
         }
-        "apps:scroll_up" => {
+        "apps:scroll_up" | "apps:page_prev" => {
             state.apps.scroll_offset = state.apps.scroll_offset.saturating_sub(1);
+            state.apps_scroll.apply_wheel_delta(-240.0);
             return cmds;
         }
-        "apps:scroll_down" => {
+        "apps:scroll_down" | "apps:page_next" => {
             state.apps.scroll_offset = state.apps.scroll_offset.saturating_add(1);
+            state.apps_scroll.apply_wheel_delta(240.0);
             return cmds;
         }
         "apps:search" => {
@@ -6203,6 +6349,7 @@ pub fn dispatch_action_with_rect(
             .open_dropdown
             .as_ref()
             .is_some_and(|dd| dd.setting_key == key);
+        state.dropdown_scroll.reset();
         if already_same {
             state.open_dropdown = None;
             state.motion.dropdown_spring.set_target(0.0);
@@ -6216,6 +6363,7 @@ pub fn dispatch_action_with_rect(
 
     if let Some(rest) = id.strip_prefix("dropdown:pick:") {
         state.open_dropdown = None;
+        state.dropdown_scroll.reset();
         state.motion.dropdown_spring.set_target(0.0);
         return dispatch_direct_set(rest, state);
     }
@@ -6239,6 +6387,7 @@ pub fn dispatch_action_with_rect(
     if let Some(path) = id.strip_prefix("files:cd:") {
         path.clone_into(&mut state.files.cwd);
         state.files.scroll_offset = 0;
+        state.files_scroll.reset();
         state.files.new_folder_open = false;
         state.files.new_folder_name.clear();
         state.files.loading = true;
@@ -6270,6 +6419,7 @@ pub fn dispatch_action_with_rect(
             cat.clone_into(&mut state.apps.category_filter);
         }
         state.apps.scroll_offset = 0;
+        state.apps_scroll.reset();
         return cmds;
     }
 
@@ -7634,5 +7784,295 @@ mod tests {
         });
         assert!(!rt.state.files.new_folder_open);
         assert_eq!(rt.state.modal, ModalKind::Files);
+    }
+
+    #[test]
+    fn apps_files_dropdown_and_stats_scroll_bounce_and_clamp_cleanly_on_mobile_viewports() {
+        use crate::input::UiInput;
+        use crate::runtime::SelkiesUi;
+
+        // 1. Apps Catalog: 180 apps verify O(1) culling, pixel scroll, and rubber-band bounce.
+        let mut apps_state = UiState::new();
+        apps_state.snapshot.capabilities = ClientCapabilities::web();
+        apps_state.modal = ModalKind::Apps;
+        apps_state.apps.command_enabled = true;
+        apps_state.apps.entries = (0..180_usize)
+            .map(|idx| AppEntry {
+                name: format!("app-{idx:03}"),
+                full_name: format!("Sample App {idx:03}"),
+                description: format!("Description for remote application {idx:03}."),
+                category: match idx % 4 {
+                    0 => "WebBrowser",
+                    1 => "Development",
+                    2 => "Creative",
+                    _ => "Game",
+                }
+                .to_owned(),
+                installed: idx % 5 == 0,
+                running_job: None,
+                icon: String::new(),
+                icon_tex_id: None,
+            })
+            .collect();
+
+        for preset in [
+            ViewportPreset::MobilePortrait,
+            ViewportPreset::MobileLandscape,
+        ] {
+            let metrics = preset.metrics();
+            let mut rt = SelkiesUi::new(apps_state.clone(), metrics);
+            let tree0 = rt.inspect();
+            assert!(
+                tree0.lints().is_empty(),
+                "Apps 180 initial lints on {preset:?}: {:?}",
+                tree0.lints()
+            );
+            let area = tree0
+                .scroll_area("apps")
+                .expect("apps scroll area registered");
+            assert!(area.max_scroll() > 400.0);
+
+            // O(1) viewport culling: only a small visible slice of the 180 cards is tagged.
+            let visible_cards0: usize = tree0
+                .elements
+                .iter()
+                .filter(|el| el.id.starts_with("apps:select:"))
+                .count();
+            assert!(
+                visible_cards0 > 0 && visible_cards0 < 30,
+                "expected O(1) culled apps cards on {preset:?}, got {visible_cards0}"
+            );
+
+            // Pull past top edge for top rubber-band bounce and verify zero lints.
+            let _ = rt.handle_input(&UiInput::Scroll {
+                x: area.viewport[0] + 20.0,
+                y: area.viewport[1] + 20.0,
+                dx: 0.0,
+                dy: -90.0,
+            });
+            assert!(rt.state.apps_scroll.overscroll.offset < 0.0);
+            let bounce_top = rt.inspect();
+            assert!(
+                bounce_top.lints().is_empty(),
+                "Apps top bounce lints on {preset:?}: {:?}",
+                bounce_top.lints()
+            );
+            let _ = rt.handle_input(&UiInput::ScrollEnd {
+                x: area.viewport[0] + 20.0,
+                y: area.viewport[1] + 20.0,
+            });
+            for _ in 0..40 {
+                rt.tick(16, true);
+            }
+            assert_eq!(rt.state.apps_scroll.overscroll.offset, 0.0);
+
+            // Scroll deep into catalog and pull past bottom edge for bottom rubber-band bounce.
+            rt.state.apps_scroll.pos = area.max_scroll();
+            let _ = rt.handle_input(&UiInput::Scroll {
+                x: area.viewport[0] + 20.0,
+                y: area.viewport[1] + 20.0,
+                dx: 0.0,
+                dy: 90.0,
+            });
+            assert!(rt.state.apps_scroll.overscroll.offset > 0.0);
+            let bounce_bot = rt.inspect();
+            assert!(
+                bounce_bot.lints().is_empty(),
+                "Apps bottom bounce lints on {preset:?}: {:?}",
+                bounce_bot.lints()
+            );
+            assert!(
+                bounce_bot
+                    .elements
+                    .iter()
+                    .any(|el| el.id == "apps:select:app-179"),
+                "expected last app visible at bottom on {preset:?}"
+            );
+        }
+
+        // 2. File Manager: 80 files verify smooth scrolling, O(1) culling, bounce, and untruncated toolbar.
+        let mut files_state = UiState::new();
+        files_state.snapshot.capabilities = ClientCapabilities::web();
+        files_state.modal = ModalKind::Files;
+        files_state.files.cwd = "/home/user/Archive".to_owned();
+        files_state.files.entries = (0..80_usize)
+            .map(|idx| FileEntry {
+                name: format!("document-{idx:03}.txt"),
+                path: format!("/home/user/Archive/document-{idx:03}.txt"),
+                is_dir: idx < 4,
+                size: if idx < 4 {
+                    None
+                } else {
+                    Some(1024 * ((idx as u64) + 1))
+                },
+                mtime: "2026-04-12".to_owned(),
+            })
+            .collect();
+
+        for preset in [
+            ViewportPreset::Desktop1080p,
+            ViewportPreset::MobilePortrait,
+            ViewportPreset::MobileLandscape,
+        ] {
+            let metrics = preset.metrics();
+            let mut rt = SelkiesUi::new(files_state.clone(), metrics);
+            let tree = rt.inspect();
+            assert!(
+                tree.lints().is_empty(),
+                "Files 80 initial lints on {preset:?}: {:?}",
+                tree.lints()
+            );
+            let area = tree
+                .scroll_area("files")
+                .expect("files scroll area registered");
+            assert!(area.max_scroll() > 200.0);
+
+            // Verify every toolbar button has enough width for its full label without ellipsis.
+            let measure_canvas = Canvas::new_inspect(metrics);
+            for (btn_id, expected_label) in [
+                ("files:toggle_hidden", "Hidden"),
+                ("files:mkdir_open", "New Folder"),
+                ("files:upload", "Upload"),
+                ("files:refresh", "Refresh"),
+            ] {
+                let el = tree
+                    .find_id(btn_id)
+                    .unwrap_or_else(|| panic!("missing {btn_id} on {preset:?}"));
+                let min_w = button_min_width(&measure_canvas, expected_label, true, el.rect[3]);
+                assert!(
+                    el.rect[2] + 0.5 >= min_w,
+                    "button {btn_id} ({expected_label}) too narrow on {preset:?}: {:.1} < {:.1}",
+                    el.rect[2],
+                    min_w
+                );
+            }
+
+            let visible_rows: usize = tree
+                .elements
+                .iter()
+                .filter(|el| el.id.starts_with("files:download:") || el.id.starts_with("files:cd:"))
+                .count();
+            assert!(
+                visible_rows < 40,
+                "expected O(1) culled file rows on {preset:?}, got {visible_rows}"
+            );
+
+            if metrics.touch {
+                let _ = rt.handle_input(&UiInput::Scroll {
+                    x: area.viewport[0] + 20.0,
+                    y: area.viewport[1] + 20.0,
+                    dx: 0.0,
+                    dy: -80.0,
+                });
+                assert!(rt.state.files_scroll.overscroll.offset < 0.0);
+                assert!(rt.inspect().lints().is_empty());
+
+                rt.state.files_scroll.reset();
+                rt.state.files_scroll.pos = area.max_scroll();
+                let _ = rt.handle_input(&UiInput::Scroll {
+                    x: area.viewport[0] + 20.0,
+                    y: area.viewport[1] + 20.0,
+                    dx: 0.0,
+                    dy: 80.0,
+                });
+                assert!(rt.state.files_scroll.overscroll.offset > 0.0);
+                assert!(rt.inspect().lints().is_empty());
+            }
+        }
+
+        // 3. Dropdown Popover: 11 resolution options scroll smoothly inside safe_rect() on mobile.
+        for preset in [
+            ViewportPreset::MobilePortrait,
+            ViewportPreset::MobileLandscape,
+        ] {
+            let metrics = preset.metrics();
+            let safe = metrics.safe_rect();
+            let mut dd_state = UiState::new();
+            let _ = dispatch_action_with_rect(
+                "dropdown:open:resolution",
+                [safe[0] + 20.0, safe[1] + 40.0, 220.0, 44.0],
+                &mut dd_state,
+            );
+            let mut rt = SelkiesUi::new(dd_state, metrics);
+            let tree = rt.inspect();
+            assert!(
+                tree.lints().is_empty(),
+                "Dropdown resolution lints on {preset:?}: {:?}",
+                tree.lints()
+            );
+            let pop_region = tree
+                .regions
+                .iter()
+                .find(|r| r.label == "dropdown")
+                .expect("dropdown region");
+            assert!(pop_region.rect[0] >= safe[0] - 0.5);
+            assert!(pop_region.rect[1] >= safe[1] - 0.5);
+            assert!(pop_region.rect[0] + pop_region.rect[2] <= safe[0] + safe[2] + 0.5);
+            assert!(pop_region.rect[1] + pop_region.rect[3] <= safe[1] + safe[3] + 0.5);
+
+            let area = tree
+                .scroll_area("dropdown")
+                .expect("dropdown scroll area registered");
+            assert!(
+                area.max_scroll() > 0.0,
+                "expected scrollable dropdown on {preset:?}"
+            );
+
+            rt.state.dropdown_scroll.pos = area.max_scroll();
+            let _ = rt.handle_input(&UiInput::Scroll {
+                x: area.viewport[0] + 20.0,
+                y: area.viewport[1] + 20.0,
+                dx: 0.0,
+                dy: 60.0,
+            });
+            assert!(rt.state.dropdown_scroll.overscroll.offset > 0.0);
+            let scrolled = rt.inspect();
+            assert!(
+                scrolled.lints().is_empty(),
+                "Dropdown scrolled bounce lints on {preset:?}: {:?}",
+                scrolled.lints()
+            );
+            assert!(
+                scrolled
+                    .elements
+                    .iter()
+                    .any(|el| el.id == "dropdown:pick:resolution:320x240"),
+                "expected last resolution reachable after scroll on {preset:?}"
+            );
+        }
+
+        // 4. Floating Stats Overlay: strictly clamped inside safe_rect() at every corner on mobile.
+        for preset in [
+            ViewportPreset::MobilePortrait,
+            ViewportPreset::MobileLandscape,
+        ] {
+            let metrics = preset.metrics();
+            let safe = metrics.safe_rect();
+            for mode in [StatsOverlayMode::CompactStrip, StatsOverlayMode::FullPanel] {
+                for (xf, yf) in [(0.0_f32, 0.0_f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                    let mut st = UiState::new();
+                    st.stats_overlay.mode = mode;
+                    st.stats_overlay.x_frac = xf;
+                    st.stats_overlay.y_frac = yf;
+                    let mut canvas = Canvas::new_inspect(metrics);
+                    draw_stats_overlay(&mut canvas, &st, &metrics, None);
+                    let tree = canvas.into_inspect_tree();
+                    assert!(
+                        tree.lints().is_empty(),
+                        "stats overlay {mode:?} ({xf},{yf}) on {preset:?} lints: {:?}",
+                        tree.lints()
+                    );
+                    let reg = tree
+                        .regions
+                        .iter()
+                        .find(|r| r.label == "stats_overlay")
+                        .expect("stats_overlay region");
+                    assert!(reg.rect[0] >= safe[0] - 0.5);
+                    assert!(reg.rect[1] >= safe[1] - 0.5);
+                    assert!(reg.rect[0] + reg.rect[2] <= safe[0] + safe[2] + 0.5);
+                    assert!(reg.rect[1] + reg.rect[3] <= safe[1] + safe[3] + 0.5);
+                }
+            }
+        }
     }
 }
