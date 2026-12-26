@@ -11,14 +11,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log::{info, warn};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::agent::FileReceiver;
 use crate::config::Config;
 use crate::dbus::QemuClient;
 use crate::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone, run_microphone};
 use crate::event::{ClipboardEvent, InputEvent, display_channel};
-use crate::wayland;
+use crate::wayland::{self, GuestClipboard};
 
 /// How long after QEMU ended it is looked for again.
 const RECONNECT_PAUSE: Duration = Duration::from_millis(500);
@@ -35,7 +36,7 @@ enum Ended {
 /// Runs a QEMU D-Bus ↔ Wayland bridge session until `shutdown` becomes `true`, QEMU ends, or the
 /// Wayland session does. With `config.reconnect` a QEMU that was there and ended is waited for,
 /// and a new session begins. `densities` are the pixels per inch of the screens the consoles are
-/// shown on, 0 where only the compositor can say.
+/// shown on, 0 where only the compositor can say; `files` brings the files the guest's agent gets.
 ///
 /// # Errors
 ///
@@ -43,14 +44,17 @@ enum Ended {
 pub async fn run(
     config: &Config,
     densities: watch::Receiver<[u32; 2]>,
+    files: FileReceiver,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut config = config.clone();
+    let files = Arc::new(Mutex::new(files));
     keep(config.reconnect, shutdown.clone(), |again| {
         config.wait_for_qemu |= again;
         let (config, densities) = (config.clone(), densities.clone());
+        let files = Arc::clone(&files);
         let shutdown = shutdown.clone();
-        async move { run_once(config, densities, shutdown).await }
+        async move { run_once(config, densities, files, shutdown).await }
     })
     .await
 }
@@ -91,6 +95,7 @@ where
 async fn run_once(
     mut config: Config,
     densities: watch::Receiver<[u32; 2]>,
+    files: Arc<Mutex<FileReceiver>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (bool, Result<(), Ended>) {
     if *shutdown.borrow() {
@@ -132,10 +137,14 @@ async fn run_once(
         }
     };
     config.consoles = u32::try_from(client.consoles().len()).unwrap_or(1).max(1);
-    let active_clip_from_qemu_rx = client
+    let guest_clipboard = client
         .has_clipboard()
         .then_some(clip_to_wayland_rx)
-        .flatten();
+        .flatten()
+        .map(|events| GuestClipboard {
+            events,
+            pictures: client.carries_pictures(),
+        });
     info!(
         target: "qemu",
         "QEMU session bridge active: consoles={:?}, callbacks={}, clipboard={}",
@@ -147,6 +156,10 @@ async fn run_once(
     let webcam_task = config.webcam_socket_path().map(|socket| {
         let client = Arc::clone(&client);
         tokio::spawn(async move { client.run_webcam(socket).await })
+    });
+    let agent_task = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.run_agent(&mut *files.lock().await).await }
     });
     let microphone_task = if config.microphone && config.audio_mode.captures_input() {
         let config = config.clone();
@@ -166,7 +179,7 @@ async fn run_once(
                 &config,
                 &mut display_receiver,
                 input,
-                active_clip_from_qemu_rx,
+                guest_clipboard,
                 densities,
                 task_shutdown,
             )
@@ -187,6 +200,7 @@ async fn run_once(
         input: Some(input_task),
         microphone: microphone_task,
         webcam: webcam_task,
+        agent: Some(agent_task),
     };
     let outcome = tokio::select! {
         result = tasks.wayland.as_mut().expect("wayland task active") => {
@@ -223,12 +237,18 @@ struct Tasks {
     microphone: Option<JoinHandle<()>>,
     /// Has no end of its own: dropped, the guest's camera is unplugged.
     webcam: Option<JoinHandle<()>>,
+    /// Nor has this one, and the next session's waits for the files it holds.
+    agent: Option<JoinHandle<()>>,
 }
 
 impl Tasks {
     async fn stop(&mut self) {
         if let Some(webcam) = self.webcam.take() {
             webcam.abort();
+        }
+        if let Some(agent) = self.agent.take() {
+            agent.abort();
+            let _ = agent.await;
         }
         if let Some(mut wayland) = self.wayland.take() {
             stop_with_timeout(&mut wayland).await;
@@ -288,7 +308,10 @@ mod tests {
         };
         let (_tx, rx) = watch::channel(true);
         let (_, densities) = watch::channel([0; 2]);
-        assert_eq!(run(&config, densities, rx).await, Ok(()));
+        assert_eq!(
+            run(&config, densities, crate::agent::files().1, rx).await,
+            Ok(())
+        );
     }
 
     fn gone() -> Result<(), Ended> {

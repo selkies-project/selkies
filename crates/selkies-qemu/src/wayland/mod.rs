@@ -33,6 +33,7 @@ use tokio::time::{Instant, sleep_until};
 use wayland_client::Connection;
 use wayland_client::backend::WaylandError;
 
+use crate::agent::protocol::Copied;
 use crate::config::Config;
 use crate::event::{ClipboardEvent, DisplayReceiver, InputEvent};
 use surface::WaylandState;
@@ -41,6 +42,14 @@ use surface::WaylandState;
 /// default first, then for its own, and then for its size, and a guest told of each would scale
 /// its desktop down and up again.
 const DENSITY_SETTLES: Duration = Duration::from_secs(1);
+
+/// The guest's side of the clipboard.
+pub struct GuestClipboard {
+    /// What was copied in the guest.
+    pub events: mpsc::Receiver<ClipboardEvent>,
+    /// Whether it carries pictures.
+    pub pictures: bool,
+}
 
 /// Connects to the already-running session compositor and presents QEMU events until shutdown.
 ///
@@ -52,7 +61,7 @@ pub async fn run(
     config: &Config,
     display: &mut DisplayReceiver,
     input: mpsc::Sender<InputEvent>,
-    clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    guest_clipboard: Option<GuestClipboard>,
     densities: watch::Receiver<[u32; 2]>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -66,7 +75,7 @@ pub async fn run(
         config.consoles,
         display,
         &input,
-        clipboard_from_qemu,
+        guest_clipboard,
         densities,
         shutdown,
     )
@@ -80,13 +89,20 @@ async fn run_session(
     consoles: u32,
     display: &mut DisplayReceiver,
     input: &mpsc::Sender<InputEvent>,
-    mut clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    guest_clipboard: Option<GuestClipboard>,
     mut densities: watch::Receiver<[u32; 2]>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut event_queue = connection.new_event_queue::<WaylandState>();
     let queue = event_queue.handle();
-    let mut state = WaylandState::new(consoles, input.clone(), clipboard_from_qemu.is_some());
+    let pictures = guest_clipboard.as_ref().is_some_and(|guest| guest.pictures);
+    let mut clipboard_from_qemu = guest_clipboard.map(|guest| guest.events);
+    let mut state = WaylandState::new(
+        consoles,
+        input.clone(),
+        clipboard_from_qemu.is_some(),
+        pictures,
+    );
     state.densities = *densities.borrow_and_update();
     let mut densities = Some(densities);
     let mut settled: Option<Instant> = None;
@@ -183,9 +199,9 @@ async fn run_session(
                 settled = None;
                 state.announce_screens();
             }
-            text = finished(&mut state.clipboard.reading), if state.clipboard.reading.is_some() => {
+            copied = finished(&mut state.clipboard.reading), if state.clipboard.reading.is_some() => {
                 drop(read_guard);
-                state.copied_on_host(text);
+                state.copied_on_host(copied);
             }
             () = sleep_until(held_until), if state.input_outbox.held_until().is_some() => {
                 drop(read_guard);
@@ -207,7 +223,7 @@ async fn run_session(
 }
 
 /// What a reader of the host's clipboard read, or nothing where it failed.
-async fn finished(reading: &mut Option<JoinHandle<Option<String>>>) -> Option<String> {
+async fn finished(reading: &mut Option<JoinHandle<Option<Copied>>>) -> Option<Copied> {
     match reading {
         Some(reading) => reading.await.ok().flatten(),
         None => std::future::pending().await,

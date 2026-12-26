@@ -922,7 +922,7 @@ mod tests {
     #[test]
     fn pointer_focus_changes_do_not_release_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, false);
+        let mut state = WaylandState::new(2, sender, false, false);
         state.emit_input(InputEvent::Key {
             console: 0,
             evdev_code: 30,
@@ -1060,7 +1060,7 @@ mod tests {
     #[test]
     fn legacy_seat_without_pointer_frame_dispatches_motion_immediately() {
         let (sender, mut receiver) = mpsc::channel(8);
-        let mut state = WaylandState::new(1, sender, false);
+        let mut state = WaylandState::new(1, sender, false, false);
         state.has_pointer_frame = false;
 
         state.handle_pointer_motion(0, 42.0, 24.0, 800, 600);
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn wayland_state_pointer_frame_emits_single_motion_event_for_dual_motion_frame() {
         let (sender, mut receiver) = mpsc::channel(8);
-        let mut state = WaylandState::new(2, sender, false);
+        let mut state = WaylandState::new(2, sender, false, false);
         state.pointer_console = 0;
         state
             .seat_state
@@ -1183,7 +1183,7 @@ mod tests {
     #[test]
     fn keyboard_leave_releases_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, false);
+        let mut state = WaylandState::new(2, sender, false, false);
         state.emit_input(InputEvent::Key {
             console: 1,
             evdev_code: 30,

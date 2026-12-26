@@ -36,6 +36,8 @@ use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{Flags, Message, Type as MessageType};
 use zbus::{Connection, DynamicType, MessageStream, OwnedVariant, Variant};
 
+use crate::agent::protocol::Mouse;
+use crate::agent::{self, Agent, FileReceiver};
 use crate::config::{Config, Transport};
 use crate::event::{ClipboardEvent, DisplaySender, InputEvent, Screen, TouchKind};
 use crate::keymap::{
@@ -44,7 +46,7 @@ use crate::keymap::{
 };
 use crate::{qmp, usbredir};
 use audio::{AudioInListener, AudioOut, AudioOutListener, Microphone};
-use clipboard::ClipboardBridge;
+use clipboard::{ClipboardBridge, GUEST_SETTLE};
 use display::{ConsoleState, DisplayListener, Dmabuf2Listener, LISTENER_PATH, MapListener};
 
 /// QEMU's VM object path.
@@ -95,6 +97,8 @@ pub struct QemuProbe {
     pub has_audio: bool,
     pub has_clipboard_interface: bool,
     pub has_webcam: bool,
+    /// Whether the bridge can be the peer of the guest's agent ([`agent`]).
+    pub has_agent: bool,
     pub vdagent: Option<qmp::VdagentStatus>,
 }
 
@@ -137,6 +141,7 @@ pub async fn probe(
     )
     .await;
     let webcam = chardev::find(&control, destination.as_deref(), chardev::WEBCAM_NAME).await;
+    let agent = chardev::find(&control, destination.as_deref(), agent::PORT_NAME).await;
     let vdagent = match transport {
         Transport::Qmp { socket } => qmp::query_vdagent(socket).await.ok(),
         _ => None,
@@ -147,6 +152,7 @@ pub async fn probe(
         has_audio,
         has_clipboard_interface,
         has_webcam: matches!(webcam, Ok(Some(_))),
+        has_agent: matches!(agent, Ok(Some(_))),
         vdagent,
     })
 }
@@ -216,6 +222,15 @@ pub struct QemuClient {
     consoles: Vec<u32>,
     state: Arc<ConsoleState>,
     clipboard: Option<ClipboardBridge>,
+    agent: Option<AgentPort>,
+}
+
+/// The guest's agent where the bridge is its peer.
+struct AgentPort {
+    agent: Arc<Agent>,
+    /// The character device of its port.
+    path: String,
+    to_wayland: Option<mpsc::Sender<ClipboardEvent>>,
 }
 
 impl QemuClient {
@@ -366,8 +381,15 @@ impl QemuClient {
             );
         }
 
+        let port = chardev::find(&control, destination.as_deref(), agent::PORT_NAME)
+            .await
+            .unwrap_or_else(|error| {
+                debug!(target: "qemu", "{error}");
+                None
+            });
         let clipboard = if config.clipboard
-            && let Some(to_wayland) = clipboard_to_wayland
+            && port.is_none()
+            && let Some(to_wayland) = clipboard_to_wayland.clone()
         {
             let bridge = ClipboardBridge::new(control.clone(), destination.clone(), to_wayland);
             match bridge.register().await {
@@ -386,6 +408,11 @@ impl QemuClient {
         } else {
             None
         };
+        let agent = port.map(|path| AgentPort {
+            agent: Arc::new(Agent::new(config.clipboard)),
+            path,
+            to_wayland: clipboard_to_wayland.filter(|_| config.clipboard),
+        });
 
         if destination.is_some() {
             for interface in [MOUSE_INTERFACE, KEYBOARD_INTERFACE] {
@@ -414,6 +441,7 @@ impl QemuClient {
             consoles: attached_slots,
             state,
             clipboard,
+            agent,
         })
     }
 
@@ -432,9 +460,39 @@ impl QemuClient {
         self.callbacks.len()
     }
 
-    /// Whether QEMU accepted clipboard registration.
+    /// Whether the guest's clipboard is carried, by QEMU or its agent's peer here.
     pub fn has_clipboard(&self) -> bool {
-        self.clipboard.is_some()
+        self.clipboard.is_some() || self.carries_pictures()
+    }
+
+    /// Whether the guest's clipboard is carried with pictures, by its agent's peer here.
+    pub fn carries_pictures(&self) -> bool {
+        self.agent
+            .as_ref()
+            .is_some_and(|port| port.to_wayland.is_some())
+    }
+
+    /// Serves the guest's agent for as long as the future runs, where its port is the bridge's.
+    pub async fn run_agent(&self, files: &mut FileReceiver) {
+        let Some(port) = self.agent.as_ref() else {
+            return;
+        };
+        let destination = self.destination.as_deref();
+        let (told, open) = watch::channel(false);
+        let plug = async || {
+            let stream = chardev::open(&self.control, destination, &port.path).await?;
+            rustix::net::sockopt::set_socket_send_buffer_size(&stream, agent::STREAM_HOLDS)
+                .map_err(|error| format!("size the stream to {}: {error}", port.path))?;
+            Ok(stream)
+        };
+        tokio::select! {
+            ended = chardev::follow(&self.control, destination, &port.path, &told) => {
+                if let Err(error) = ended {
+                    debug!(target: "qemu", "the guest's agent is no longer followed: {error}");
+                }
+            }
+            () = port.agent.run(open, plug, port.to_wayland.clone(), files) => {}
+        }
     }
 
     /// Offers the guest the webcam at `socket` for as long as the future runs, where QEMU has a
@@ -465,6 +523,8 @@ impl QemuClient {
             self.destination.clone(),
             Arc::clone(&self.state),
             self.clipboard.clone(),
+            self.agent.as_ref().map(|port| Arc::clone(&port.agent)),
+            self.consoles.len() > 1,
         );
         let mut signals = MessageStream::from(&self.control);
         let outcome = 'input: loop {
@@ -903,10 +963,16 @@ struct InputDriver {
     /// Owning console slot by pressed QEMU mouse button index.
     buttons: HashMap<u32, u32>,
     last_absolute: [(u32, u32); 2],
+    /// The console the last position was on.
+    pointed: usize,
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
     requested: [Screen; 2],
     clipboard: Option<ClipboardBridge>,
+    agent: Option<Arc<Agent>>,
+    two_screens: bool,
+    /// Whether the pointer went to the agent last.
+    by_agent: bool,
 }
 
 impl InputDriver {
@@ -915,6 +981,8 @@ impl InputDriver {
         destination: Option<String>,
         state: Arc<ConsoleState>,
         clipboard: Option<ClipboardBridge>,
+        agent: Option<Arc<Agent>>,
+        two_screens: bool,
     ) -> Self {
         Self {
             control,
@@ -924,11 +992,50 @@ impl InputDriver {
             caps_wanted: false,
             buttons: HashMap::new(),
             last_absolute: [(0, 0); 2],
+            pointed: 0,
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
             requested: [Screen::default(); 2],
             clipboard,
+            agent,
+            two_screens,
+            by_agent: false,
         }
+    }
+
+    /// The guest's agent, where the pointer on `console` goes to it: with two screens, of which
+    /// QEMU's tablet cannot name one, also while the page shows but one, as the guest may still use
+    /// both; and with no tablet. A lone screen needs no more than the tablet. What is held is let
+    /// go the way it was pressed.
+    fn pointing_agent(&mut self, console: u32) -> Option<&Agent> {
+        let agent = self.agent.as_ref().filter(|agent| agent.takes_mouse());
+        if agent.is_none() || self.buttons.is_empty() {
+            let needed = self.two_screens || !self.state.is_absolute(console);
+            self.by_agent = agent.is_some() && needed;
+        }
+        self.agent.as_deref().filter(|_| self.by_agent)
+    }
+
+    /// Tells the agent where the pointer is and what is held, `more` besides; whether the pointer
+    /// goes to it at all.
+    fn point(&mut self, more: u32) -> bool {
+        let slot = self.pointed;
+        let display = u8::from(slot == 1);
+        let buttons = self
+            .buttons
+            .keys()
+            .fold(more, |held, button| held | agent_button(*button));
+        let (x, y) = self.last_absolute[slot];
+        let Some(agent) = self.pointing_agent(u32::from(display)) else {
+            return false;
+        };
+        agent.point(Mouse {
+            x,
+            y,
+            buttons,
+            display,
+        });
+        true
     }
 
     fn path_for(&self, console_slot: u32) -> String {
@@ -968,7 +1075,7 @@ impl InputDriver {
                 enter,
                 delta,
             } => {
-                if self.state.is_absolute(console) {
+                if self.pointing_agent(console).is_some() || self.state.is_absolute(console) {
                     if let Some(slot) = console_slot(console) {
                         self.last_surface_pointer[slot] = Some((x, y));
                     }
@@ -1017,6 +1124,15 @@ impl InputDriver {
                     };
                     owner
                 };
+                if self.pointing_agent(target_console).is_some() {
+                    if pressed {
+                        self.buttons.insert(button, target_console);
+                    } else {
+                        self.buttons.remove(&button);
+                    }
+                    self.point(0);
+                    return Ok(());
+                }
                 let method = if pressed { "Press" } else { "Release" };
                 call_noreply(
                     &self.control,
@@ -1078,7 +1194,10 @@ impl InputDriver {
                 }
             }
             InputEvent::Clipboard(event) => {
-                if let Some(bridge) = self.clipboard.as_ref()
+                if let Some(agent) = self.agent.as_ref() {
+                    agent.copied(event);
+                    tokio::time::sleep(GUEST_SETTLE).await;
+                } else if let Some(bridge) = self.clipboard.as_ref()
                     && let Err(error) = bridge.handle_wayland_event(event).await
                 {
                     debug!(target: "clipboard", "clipboard send failed: {error}");
@@ -1187,7 +1306,7 @@ impl InputDriver {
         if dx == 0 && dy == 0 {
             return Ok(());
         }
-        if self.state.is_absolute(console) {
+        if self.pointing_agent(console).is_some() || self.state.is_absolute(console) {
             let (last_x, last_y) = self.last_absolute[slot];
             let (width, height) = self.state.size(console);
             let x = clamp_position(i64::from(last_x) + i64::from(dx), width);
@@ -1246,6 +1365,13 @@ impl InputDriver {
     }
 
     async fn set_absolute(&mut self, console: u32, x: u32, y: u32) -> Result<(), String> {
+        if let Some(slot) = console_slot(console) {
+            self.last_absolute[slot] = (x, y);
+            self.pointed = slot;
+        }
+        if self.point(0) {
+            return Ok(());
+        }
         call_noreply(
             &self.control,
             self.destination.as_deref(),
@@ -1254,14 +1380,15 @@ impl InputDriver {
             "SetAbsPosition",
             &(x, y),
         )
-        .await?;
-        if let Some(slot) = console_slot(console) {
-            self.last_absolute[slot] = (x, y);
-        }
-        Ok(())
+        .await
     }
 
-    async fn send_wheel(&self, console: u32, vertical: i32, horizontal: i32) -> Result<(), String> {
+    async fn send_wheel(
+        &mut self,
+        console: u32,
+        vertical: i32,
+        horizontal: i32,
+    ) -> Result<(), String> {
         let path = self.path_for(console);
         if vertical != 0 {
             let button = if vertical > 0 {
@@ -1270,6 +1397,10 @@ impl InputDriver {
                 QEMU_BUTTON_WHEEL_DOWN
             };
             for _ in 0..vertical.unsigned_abs().min(32) {
+                if self.point(agent_button(button)) {
+                    self.point(0);
+                    continue;
+                }
                 call_noreply(
                     &self.control,
                     self.destination.as_deref(),
@@ -1322,6 +1453,13 @@ impl InputDriver {
 
     async fn release_pointer_buttons(&mut self) {
         self.last_surface_pointer = [None, None];
+        if let Some(&console) = self.buttons.values().next()
+            && self.pointing_agent(console).is_some()
+        {
+            self.buttons.clear();
+            self.point(0);
+            return;
+        }
         let buttons: Vec<(u32, u32)> = self
             .buttons
             .drain()
@@ -1346,6 +1484,15 @@ impl InputDriver {
             let _ = self.send_key(console, key, false).await;
         }
         self.release_pointer_buttons().await;
+    }
+}
+
+/// The bit of QEMU's mouse button `button` in what the agent is told: the buttons and the wheel up
+/// and down come in one order in both. The sideways wheel has none, and QEMU passes it on.
+fn agent_button(button: u32) -> u32 {
+    match button {
+        0..=6 => 1 << (button + 1),
+        _ => 0,
     }
 }
 

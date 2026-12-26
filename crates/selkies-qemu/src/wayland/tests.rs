@@ -36,7 +36,8 @@ use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
 };
 
-use super::run_session;
+use super::{GuestClipboard, run_session};
+use crate::agent::protocol::{Copied, Kind};
 use crate::event::{
     CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, DisplaySender, InputEvent, Screen,
     display_channel,
@@ -85,17 +86,24 @@ struct Stand {
 impl Stand {
     /// Puts `text` in the host's clipboard as Smithay does: the old source is cancelled first.
     fn copy_on_host(&mut self, dh: &DisplayHandle, text: &'static (impl AsRef<[u8]> + ?Sized)) {
+        self.offer_on_host(dh, text.as_ref(), &["text/plain;charset=utf-8"]);
+    }
+
+    /// The same with `data` that is offered as each of `mimes`.
+    fn offer_on_host(&mut self, dh: &DisplayHandle, data: &'static [u8], mimes: &[&str]) {
         if let Some(old) = self.selection.take() {
             old.cancelled();
         }
-        self.host_text = text.as_ref();
+        self.host_text = data;
         let device = self.device.as_ref().expect("a data control device");
         let client = device.client().expect("the client");
         let offer = client
             .create_resource::<offer::ExtDataControlOfferV1, _, Self>(dh, 1, ())
             .unwrap();
         device.data_offer(&offer);
-        offer.offer("text/plain;charset=utf-8".to_owned());
+        for mime in mimes {
+            offer.offer((*mime).to_owned());
+        }
         device.selection(Some(&offer));
     }
 
@@ -150,6 +158,11 @@ struct Rig {
 
 impl Rig {
     fn start(consoles: u32) -> Self {
+        Self::with_pictures(consoles, false)
+    }
+
+    /// A session whose guest takes pictures too, where `pictures`.
+    fn with_pictures(consoles: u32, pictures: bool) -> Self {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let (orders, inbox) = channel::channel::<Order>();
         thread::spawn(move || {
@@ -188,7 +201,10 @@ impl Rig {
                 consoles,
                 &mut receiver,
                 &to_qemu,
-                Some(from_qemu),
+                Some(GuestClipboard {
+                    events: from_qemu,
+                    pictures,
+                }),
                 told,
                 stopped,
             )
@@ -633,6 +649,63 @@ async fn a_cleared_or_unreadable_clipboard_clears_the_guests() {
     rig.on_host(|stand, dh| stand.copy_on_host(dh, &[0xFF, 0xFE]))
         .await;
     assert_eq!(rig.next_input(WAIT).await, cleared());
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+
+fn picture(kind: Kind, data: &'static [u8]) -> ClipboardEvent {
+    ClipboardEvent::SetPicture {
+        selection: CLIPBOARD_SELECTION_CLIPBOARD,
+        picture: Copied {
+            kind,
+            data: data.into(),
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_reaches_a_guest_that_takes_them_and_clears_one_that_does_not() {
+    for (pictures, mimes, expected) in [
+        (true, &["image/jpeg", "image/png"][..], Some(Kind::Png)),
+        // The bytes are no JPEG.
+        (true, &["image/jpeg"], None),
+        (true, &["image/webp"], None),
+        (false, &["image/png"], None),
+    ] {
+        let mut rig = Rig::with_pictures(1, pictures);
+        rig.until("a data control device", |s| s.device.is_some())
+            .await;
+        rig.on_host(move |stand, dh| stand.offer_on_host(dh, PNG, mimes))
+            .await;
+        let expected = expected.map_or_else(cleared, |kind| {
+            Some(InputEvent::Clipboard(picture(kind, PNG)))
+        });
+        assert_eq!(rig.next_input(WAIT).await, expected, "{mimes:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_of_the_guests_is_read_whole_and_as_what_it_is() {
+    let rig = Rig::with_pictures(1, true);
+    rig.until("a data control device", |s| s.device.is_some())
+        .await;
+    rig.from_guest.send(picture(Kind::Png, PNG)).await.unwrap();
+    rig.until("the guest's selection", |s| s.selection.is_some())
+        .await;
+    for (mime, expected) in [("image/png", PNG), ("text/plain", b"")] {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        rig.on_host(move |stand, _| {
+            let source = stand.selection.as_ref().unwrap();
+            source.send(mime.to_owned(), writer.as_fd());
+        })
+        .await;
+        let read = tokio::task::spawn_blocking(move || {
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut std::fs::File::from(reader), &mut data).unwrap();
+            data
+        });
+        assert_eq!(read.await.unwrap(), expected, "{mime}");
+    }
 }
 
 #[test]

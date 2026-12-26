@@ -10,9 +10,10 @@
 //! Container-desktop features that cannot reach inside a virtual machine (gamepads, webcam,
 //! host file transfers, portal file dialogs, `proot-apps`, container printing, host DPI/CSS
 //! scaling, and window-manager color schemes) are disabled and hidden from the Selkies dashboard
-//! by default. Optional VM capabilities (second monitor, audio playback, microphone capture, and
-//! UTF-8 clipboard via `qemu-vdagent`) are enabled only when configured and, in live probe mode,
-//! detected on the target QEMU instance and session audio server.
+//! by default. Optional VM capabilities (second monitor, audio playback, microphone capture, the
+//! clipboard with the guest's agent) are enabled only when
+//! configured and, in live probe mode, detected on the target QEMU instance and session audio
+//! server.
 
 use std::fmt::Write as _;
 use std::process::Stdio;
@@ -76,6 +77,8 @@ pub struct DetectedCapabilities {
     pub audio_in: bool,
     pub clipboard: bool,
     pub webcam: bool,
+    /// Whether the bridge is the peer of the guest's agent, for pictures.
+    pub agent: bool,
     /// Whether QEMU's own controls are in reach (`--qmp`).
     pub qmp: bool,
     pub fixed_resolution: Option<(u32, u32)>,
@@ -99,6 +102,7 @@ pub async fn resolve_capabilities(
             audio_in: audio_out && request.microphone,
             clipboard: request.clipboard,
             webcam: false,
+            agent: false,
             qmp: false,
             fixed_resolution: request.fixed_resolution,
         });
@@ -122,7 +126,9 @@ pub async fn resolve_capabilities(
     let audio_out = request.audio_mode == AudioMode::Pulse && probe.has_audio && pulse_ok;
     let audio_in = audio_out && request.microphone;
 
-    let clipboard = if !request.clipboard || !probe.has_clipboard_interface {
+    let clipboard = if probe.has_agent {
+        request.clipboard
+    } else if !request.clipboard || !probe.has_clipboard_interface {
         false
     } else {
         match probe.vdagent {
@@ -151,13 +157,14 @@ pub async fn resolve_capabilities(
 
     info!(
         target: "qemu",
-        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}, webcam={}",
+        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}, webcam={}, agent={}",
         probe.vm.name,
         probe.graphic_consoles,
         audio_out,
         audio_in,
         clipboard,
-        probe.has_webcam
+        probe.has_webcam,
+        probe.has_agent
     );
 
     Ok(DetectedCapabilities {
@@ -166,6 +173,7 @@ pub async fn resolve_capabilities(
         audio_in,
         clipboard,
         webcam: probe.has_webcam,
+        agent: probe.has_agent,
         qmp: matches!(transport, Transport::Qmp { .. }),
         fixed_resolution: request.fixed_resolution,
     })
@@ -251,8 +259,13 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
     }
     // The guest's programs get the text as it was copied, and those of Windows need its CRLF.
     pairs.push(("SELKIES_CLIPBOARD_CRLF", "true".to_owned()));
-    // `selkies-qemu` currently bridges UTF-8 text selections only.
-    pairs.push(("SELKIES_ENABLE_BINARY_CLIPBOARD", "false|locked".to_owned()));
+    // QEMU's own clipboard carries text alone.
+    let pictures = if caps.agent && caps.clipboard {
+        "true"
+    } else {
+        "false|locked"
+    };
+    pairs.push(("SELKIES_ENABLE_BINARY_CLIPBOARD", pictures.to_owned()));
 
     // The camera takes JPEG pictures alone, and every size is fitted to the one it has.
     if caps.webcam {
@@ -310,6 +323,7 @@ mod tests {
             audio_in: false,
             clipboard: false,
             webcam: false,
+            agent: false,
             qmp: false,
             fixed_resolution: None,
         };
@@ -362,6 +376,7 @@ mod tests {
             audio_in: true,
             clipboard: true,
             webcam: true,
+            agent: true,
             qmp: false,
             fixed_resolution: Some((1920, 1080)),
         };
@@ -373,7 +388,9 @@ mod tests {
             "export SELKIES_MICROPHONE_ENABLED='true'",
             "export SELKIES_ENABLE_CLIPBOARD='true'",
             "export SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD='true'",
-            "export SELKIES_ENABLE_BINARY_CLIPBOARD='false|locked'",
+            "export SELKIES_ENABLE_BINARY_CLIPBOARD='true'",
+            "export SELKIES_FILE_TRANSFERS='none'",
+            "export SELKIES_UI_SIDEBAR_SHOW_FILES='false'",
             "export SELKIES_WEBCAM_ENABLED='true'",
             "export SELKIES_WEBCAM_PIXEL_FORMAT='MJPEG'",
             "export SELKIES_UI_SIDEBAR_SHOW_WEBCAM='true'",
@@ -386,5 +403,13 @@ mod tests {
                 "missing {expected} in:\n{rendered}"
             );
         }
+
+        // Without a clipboard there are no pictures either.
+        let caps = DetectedCapabilities {
+            clipboard: false,
+            ..caps
+        };
+        let rendered = render_selkies_env(&caps, EnvFormat::Dotenv);
+        assert!(rendered.contains("SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked\n"));
     }
 }

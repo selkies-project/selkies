@@ -13,7 +13,7 @@
 //! the Wayland event loop nor the exit.
 
 use std::os::fd::AsFd;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use log::debug;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,6 +31,9 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1
     self, ExtDataControlSourceV1,
 };
 
+use bytes::Bytes;
+
+use crate::agent::protocol::{Copied, Kind, MAX_COPY};
 use crate::dbus::clipboard::is_utf8_text_mime;
 use crate::event::{
     CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, InputEvent,
@@ -52,6 +55,20 @@ impl OfferMimes {
         }
     }
 
+    /// What is read of the offer and under which name: its text, else, with `pictures`, the best
+    /// of its pictures.
+    fn preferred(&self, pictures: bool) -> Option<(Kind, String)> {
+        if let Some(mime) = self.preferred_utf8() {
+            return Some((Kind::Text, mime));
+        }
+        let mimes = self.mimes.lock().unwrap_or_else(PoisonError::into_inner);
+        let offered = |kind: &Kind| mimes.iter().any(|mime| mime == kind.mime());
+        let picture = Kind::PREFERRED.into_iter().find(offered);
+        picture
+            .filter(|_| pictures)
+            .map(|kind| (kind, kind.mime().to_owned()))
+    }
+
     fn preferred_utf8(&self) -> Option<String> {
         let mimes = self.mimes.lock().unwrap_or_else(PoisonError::into_inner);
         mimes
@@ -67,14 +84,16 @@ pub(crate) struct WaylandClipboard {
     pub(crate) manager: Option<ExtDataControlManagerV1>,
     pub(crate) device: Option<ExtDataControlDeviceV1>,
     active_offer: Option<ExtDataControlOfferV1>,
-    /// Reads the text of `active_offer`. Input is held back meanwhile.
-    pub(crate) reading: Option<JoinHandle<Option<String>>>,
-    own_source: Option<(ExtDataControlSourceV1, Arc<str>)>,
+    /// Reads what `active_offer` has. Input is held back meanwhile.
+    pub(crate) reading: Option<JoinHandle<Option<Copied>>>,
+    own_source: Option<ExtDataControlSourceV1>,
     enabled: bool,
+    /// Whether the guest takes pictures too, and then text of any size a page may send.
+    pictures: bool,
 }
 
 impl WaylandClipboard {
-    pub(crate) fn new(enabled: bool) -> Self {
+    pub(crate) fn new(enabled: bool, pictures: bool) -> Self {
         Self {
             manager: None,
             device: None,
@@ -82,6 +101,7 @@ impl WaylandClipboard {
             reading: None,
             own_source: None,
             enabled,
+            pictures,
         }
     }
 
@@ -97,32 +117,31 @@ impl WaylandClipboard {
         let (Some(manager), Some(device)) = (self.manager.as_ref(), self.device.as_ref()) else {
             return;
         };
-        match event {
-            ClipboardEvent::SetText { selection, text } => {
-                if selection != CLIPBOARD_SELECTION_CLIPBOARD || text.len() > MAX_CLIPBOARD_BYTES {
-                    return;
-                }
-                if let Some((old, _)) = self.own_source.take() {
-                    old.destroy();
-                }
-                let payload: Arc<str> = Arc::from(text);
-                let source = manager.create_data_source(queue, Arc::clone(&payload));
-                source.offer(CLIPBOARD_MIME_UTF8.to_owned());
-                source.offer("text/plain".to_owned());
-                source.offer("UTF8_STRING".to_owned());
-                device.set_selection(Some(&source));
-                self.own_source = Some((source, payload));
-            }
-            ClipboardEvent::Clear { selection } => {
-                if selection != CLIPBOARD_SELECTION_CLIPBOARD {
-                    return;
-                }
-                if let Some((old, _)) = self.own_source.take() {
-                    device.set_selection(None);
-                    old.destroy();
-                }
-            }
+        let (selection, copied) = event.into_copied();
+        if selection != CLIPBOARD_SELECTION_CLIPBOARD {
+            return;
         }
+        let Some(copied) = copied else {
+            if let Some(old) = self.own_source.take() {
+                device.set_selection(None);
+                old.destroy();
+            }
+            return;
+        };
+        if copied.data.len() > most(self.pictures) {
+            return;
+        }
+        if let Some(old) = self.own_source.take() {
+            old.destroy();
+        }
+        let source = manager.create_data_source(queue, copied.clone());
+        source.offer(copied.kind.mime().to_owned());
+        if copied.kind == Kind::Text {
+            source.offer("text/plain".to_owned());
+            source.offer("UTF8_STRING".to_owned());
+        }
+        device.set_selection(Some(&source));
+        self.own_source = Some(source);
     }
 
     pub(crate) fn destroy(&mut self) {
@@ -132,7 +151,7 @@ impl WaylandClipboard {
         if let Some(offer) = self.active_offer.take() {
             offer.destroy();
         }
-        if let Some((source, _)) = self.own_source.take() {
+        if let Some(source) = self.own_source.take() {
             source.destroy();
         }
         if let Some(device) = self.device.take() {
@@ -154,37 +173,44 @@ impl WaylandState {
         }
     }
 
-    /// Passes on what was copied on the host, ahead of the input since. A copy without readable
-    /// text clears the guest's clipboard, which would paste the one before it.
-    pub(crate) fn copied_on_host(&mut self, text: Option<String>) {
+    /// Passes on what was copied on the host, ahead of the input since. A copy with nothing the
+    /// guest takes clears its clipboard, which would paste the one before it.
+    pub(crate) fn copied_on_host(&mut self, copied: Option<Copied>) {
         self.clipboard.reading = None;
         let selection = CLIPBOARD_SELECTION_CLIPBOARD;
         self.input_outbox
-            .release(Some(InputEvent::Clipboard(match text {
-                Some(text) => ClipboardEvent::SetText { selection, text },
-                None => ClipboardEvent::Clear { selection },
-            })));
+            .release(Some(InputEvent::Clipboard(ClipboardEvent::of(
+                selection, copied,
+            ))));
     }
 }
 
-/// Starts reading the text of `offer`, where it has any.
-fn read_text(offer: &ExtDataControlOfferV1) -> Option<JoinHandle<Option<String>>> {
-    let mime = offer.data::<OfferMimes>()?.preferred_utf8()?;
+/// The most of a copy that is carried, by whether the guest's agent is spoken to directly.
+fn most(pictures: bool) -> usize {
+    if pictures {
+        MAX_COPY
+    } else {
+        MAX_CLIPBOARD_BYTES
+    }
+}
+
+/// Starts reading what of `offer` the guest takes, where there is any.
+fn read(offer: &ExtDataControlOfferV1, pictures: bool) -> Option<JoinHandle<Option<Copied>>> {
+    let (kind, mime) = offer.data::<OfferMimes>()?.preferred(pictures)?;
     let (read_end, write_end) = cloexec_pipe().ok()?;
     offer.receive(mime, write_end.as_fd());
     let receiver = pipe::Receiver::from_owned_fd(read_end).ok()?;
+    let most = most(pictures);
     Some(tokio::spawn(async move {
         let mut bytes = Vec::new();
-        let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
+        let limit = u64::try_from(most + 1).unwrap_or(u64::MAX);
         if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
             debug!(target: "clipboard", "Wayland clipboard pipe read failed: {error}");
             return None;
         }
         debug!(target: "clipboard", "read {} bytes from the Wayland clipboard", bytes.len());
-        if bytes.len() > MAX_CLIPBOARD_BYTES {
-            return None;
-        }
-        String::from_utf8(bytes).ok()
+        let data = Bytes::from(bytes);
+        (data.len() <= most && kind.fits(&data)).then_some(Copied { kind, data })
     }))
 }
 
@@ -203,28 +229,32 @@ impl Dispatch<ExtDataControlOfferV1, OfferMimes> for WaylandState {
     }
 }
 
-impl Dispatch<ExtDataControlSourceV1, Arc<str>> for WaylandState {
+impl Dispatch<ExtDataControlSourceV1, Copied> for WaylandState {
     fn event(
         state: &mut Self,
         source: &ExtDataControlSourceV1,
         event: ext_data_control_source_v1::Event,
-        payload: &Arc<str>,
+        copied: &Copied,
         _connection: &Connection,
         _queue: &QueueHandle<Self>,
     ) {
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                if !is_utf8_text_mime(&mime_type) {
+                let known = match copied.kind {
+                    Kind::Text => is_utf8_text_mime(&mime_type),
+                    kind => mime_type == kind.mime(),
+                };
+                if !known {
                     drop(fd);
                     return;
                 }
-                let text = Arc::clone(payload);
-                // The reader decides when a pipe takes the text, so waiting for it must not hold
+                let data = copied.data.clone();
+                // The reader decides when a pipe takes the copy, so waiting for it must not hold
                 // a blocking thread, which the runtime would wait for at exit.
                 match pipe::Sender::from_owned_fd(fd) {
                     Ok(mut sender) => {
                         tokio::spawn(async move {
-                            let _ = sender.write_all(text.as_bytes()).await;
+                            let _ = sender.write_all(&data).await;
                         });
                     }
                     Err(error) => {
@@ -233,12 +263,7 @@ impl Dispatch<ExtDataControlSourceV1, Arc<str>> for WaylandState {
                 }
             }
             ext_data_control_source_v1::Event::Cancelled => {
-                if state
-                    .clipboard
-                    .own_source
-                    .as_ref()
-                    .is_some_and(|(active, _)| active == source)
-                {
+                if state.clipboard.own_source.as_ref() == Some(source) {
                     state.clipboard.own_source = None;
                 }
                 source.destroy();
@@ -274,7 +299,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 state.clipboard.reading = id.as_ref().and_then(|offer| {
                     // The bridge's own selection comes back as an offer too.
                     let own = state.clipboard.own_source.is_some();
-                    (!own).then(|| read_text(offer)).flatten()
+                    (!own)
+                        .then(|| read(offer, state.clipboard.pictures))
+                        .flatten()
                 });
                 state.clipboard.active_offer = id;
                 if state.clipboard.reading.is_some() {

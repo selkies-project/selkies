@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use log::{error, info, warn};
+use selkies_qemu::agent;
 use selkies_qemu::config::{Action, Config, Transport, USAGE};
 use selkies_qemu::profile::{
     DetectedCapabilities, ProfileRequest, render_selkies_env, resolve_capabilities,
@@ -351,7 +352,13 @@ fn run_attach(config: &Config, prog: &str) -> i32 {
             info!(target: "main", "Received {name}, shutting down");
             let _ = shutdown_tx.send(true);
         });
-        let outcome = selkies_qemu::run(config, watch::channel([0; 2]).1, shutdown_rx).await;
+        let outcome = selkies_qemu::run(
+            config,
+            watch::channel([0; 2]).1,
+            agent::files().1,
+            shutdown_rx,
+        )
+        .await;
         signal_task.abort();
         outcome
     });
@@ -392,6 +399,7 @@ fn run_integrated(
             audio_in: config.audio_mode.captures_input() && config.microphone,
             clipboard: config.clipboard,
             webcam: false,
+            agent: false,
             qmp: false,
             fixed_resolution: config.fixed_resolution,
         },
@@ -581,8 +589,11 @@ fn run_integrated(
             config.wayland_display
         );
 
+        let (_, files) = agent::files();
         let mut bridge_task =
-            tokio::spawn(async move { selkies_qemu::run(&config, densities, shutdown_rx).await });
+            tokio::spawn(
+                async move { selkies_qemu::run(&config, densities, files, shutdown_rx).await },
+            );
 
         let exit_code = tokio::select! {
             res = &mut bridge_task => {
@@ -818,6 +829,7 @@ mod tests {
             audio_in: false,
             clipboard: true,
             webcam: false,
+            agent: false,
             qmp: false,
             fixed_resolution: Some((1920, 1080)),
         };

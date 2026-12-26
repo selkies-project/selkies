@@ -5,7 +5,8 @@
 # Fuzzes the parsers of what a peer sends in selkies-rtc (rtp, sctp, sdp,
 # stun), pixelflux (sps, keyframe, vnc), and pcmflux (red), and of what the
 # server sends its helper and the gamepad driver on Windows (secure_desktop and
-# gamepad_driver in selkies), with ClusterFuzzLite:
+# gamepad_driver in selkies) and a virtual machine's guest its agent's peer
+# (vm_agent there), with ClusterFuzzLite:
 # changed code for five minutes on a pull request, and every fuzzer for an
 # hour a day, whose corpus is then pruned. Corpora and crashes are kept as artifacts.
 name: Fuzz
@@ -22,6 +23,7 @@ on:
       - "crates/selkies/src/input/windows_queue.rs"
       - "crates/selkies/src/secure_desktop/**"
       - "crates/selkies-pads/src/**"
+      - "crates/selkies-qemu/src/agent/**"
       - "crates/selkies/fuzz/**"
       - "crates/pixelflux/src/encoders/bits.rs"
       - "crates/pixelflux/src/encoders/codec.rs"
