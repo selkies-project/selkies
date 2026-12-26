@@ -452,36 +452,21 @@ fn main() -> ExitCode {
                 fullscreen,
                 grab_shortcut,
             } = *launch;
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
-            {
-                let cfg = selkies_app::desktop::DesktopLaunchConfig {
-                    data_dir,
-                    direct_connect,
-                    sealskin,
-                    shell,
-                    fullscreen,
-                    grab_shortcut,
-                };
-                match selkies_app::desktop::run_desktop_app(cfg) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(err) => {
-                        console::fail(&format!("selkies-client error: {err}"));
-                        ExitCode::FAILURE
-                    }
+            console::start_log();
+            let cfg = selkies_app::desktop::DesktopLaunchConfig {
+                data_dir,
+                direct_connect,
+                sealskin,
+                shell,
+                fullscreen,
+                grab_shortcut,
+            };
+            match selkies_app::desktop::run_desktop_app(cfg) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    console::fail(&format!("selkies-client error: {err}"));
+                    ExitCode::FAILURE
                 }
-            }
-            #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
-            {
-                let _ = (
-                    data_dir,
-                    direct_connect,
-                    sealskin,
-                    shell,
-                    fullscreen,
-                    grab_shortcut,
-                );
-                eprintln!("desktop window runner is unavailable on mobile/wasm targets");
-                ExitCode::FAILURE
             }
         }
     }

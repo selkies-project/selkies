@@ -18,6 +18,20 @@ use selkies_client_core::input::{ClipboardEncoder, ClipboardPayload, ClipboardRe
 #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
 use arboard::Clipboard;
 
+/// The text on the clipboard of the system, for a paste into the client's own fields. A phone's
+/// is out of reach yet.
+#[must_use]
+pub fn read_text_once() -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+    {
+        Clipboard::new().ok()?.get_text().ok()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+    {
+        None
+    }
+}
+
 /// Bidirectional OS clipboard bridge with echo-loop suppression.
 pub struct ClipboardBridge {
     #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
