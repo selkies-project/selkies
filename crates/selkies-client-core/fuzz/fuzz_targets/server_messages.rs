@@ -21,17 +21,15 @@ use selkies_rtc::rtp::codecs::Codec;
 
 #[path = "../../src/rtc/messages.rs"]
 mod messages;
-#[path = "../../src/types.rs"]
-mod types;
 #[path = "../../src/ws/protocol.rs"]
 mod protocol;
+#[path = "../../src/types.rs"]
+mod types;
 mod ws {
     pub(crate) use super::protocol;
 }
 
-use protocol::{
-    AudioRedExtractor, inflate_gzip_payload, parse_binary_frame, parse_server_control,
-};
+use protocol::{AudioRedExtractor, inflate_gzip_payload, parse_binary_frame, parse_server_control};
 
 /// The most a gzipped message may grow to here, so that a run stays small.
 const INFLATED: usize = 1 << 20;
