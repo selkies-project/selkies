@@ -1160,6 +1160,9 @@ impl FrontController {
             "{why}\nTo trust it, pass --fingerprint {}",
             question.certificate.fingerprint
         );
+        self.ui
+            .state
+            .push_toast(ToastLevel::Error, why.clone(), 12_000);
         self.mode = FrontMode::Error(why);
         self.certificate_question = Some(question);
         self.ui.mark_dirty();
