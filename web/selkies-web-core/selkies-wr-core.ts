@@ -3964,6 +3964,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				if (isSharedMode) {
 					return;
 				}
+				if (msg.data.copied === true) incomingClipboard.markCopied();
 				switch (msg.type) {
 					case 'clipboard-msg':
 						incomingClipboard.single(msg.data.mime_type || 'text/plain', msg.data.content!,

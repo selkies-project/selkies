@@ -68,8 +68,8 @@
  * `DISPLAY_CONFIG_UPDATE,{json}`, `cursor,{json}`, `system,{json}`,
  * `KILL <reason>`, the clipboard family (`clipboard,`, `clipboard_binary,`,
  * `clipboard_start,`, `clipboard_data,`, `clipboard_finish`,
- * `clipboard_reply,`, `clipboard_secret`), and JSON objects typed `server_settings`,
- * `server_apps`, `pipeline_status`, `stream_resolution`, `stream_info`, and
+ * `clipboard_reply,`, `clipboard_copied`, `clipboard_secret`), and JSON objects typed
+ * `server_settings`, `server_apps`, `pipeline_status`, `stream_resolution`, `stream_info`, and
  * `stream_stats` (lib/stream-stats.ts).
  *
  * Video is decoded with WebCodecs: a JPEG stripe through ImageDecoder and a
@@ -10691,6 +10691,8 @@ class WorkerWebSocket {
             if (event.data.substring(16) === 'cr') armTaggedClipboardReply();
         } else if (event.data === 'clipboard_secret') {
             incomingClipboard.markSecret();
+        } else if (event.data === 'clipboard_copied') {
+            incomingClipboard.markCopied();
         } else if (event.data.startsWith('clipboard_start,')) {
             const parts = event.data.split(',');
             // Consumed at a payload's first frame, so message order decides which payload settles the connect-time fetch.
