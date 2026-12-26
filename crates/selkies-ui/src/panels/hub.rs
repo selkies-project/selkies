@@ -9,8 +9,7 @@
 use serde_json::json;
 
 use super::Make;
-use super::known_as;
-use crate::contract::{ConnectionStatus, TransportKind, UiCommand};
+use crate::contract::{ConnectionStatus, UiCommand};
 use crate::icons::ui as icon;
 use crate::state::{HubTab, SavedHost, SealSkinWorkspace, UiState};
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
@@ -162,11 +161,7 @@ fn hosts(make: &Make<'_>) -> Vec<Node> {
 
 /// One saved host.
 fn one_host(make: &Make<'_>, host: &SavedHost) -> Node {
-    let transport = match host.transport {
-        TransportKind::WebSockets => "websockets",
-        TransportKind::WebRtc => "webrtc",
-    };
-    let mut badges = vec![(known_as(transport), false)];
+    let mut badges = Vec::new();
     if host.tls_fingerprint.is_some() {
         badges.push((make.words("client.pinned"), true));
     }

@@ -772,6 +772,15 @@ fn map_ws_connect_error(err: tokio_websockets::Error) -> ClientCoreError {
     }
 }
 
+/// Tells the server that the client goes, and closes the link where that still went out: one that
+/// has failed takes nothing after.
+async fn goodbye(ws_sink: &mut LinkOut) {
+    let goes = Message::close(Some(CloseCode::NORMAL_CLOSURE), "client closing");
+    if ws_sink.send(goes).await.is_ok() {
+        let _ = ws_sink.close().await;
+    }
+}
+
 async fn run_writer_task(
     mut ws_sink: LinkOut,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
@@ -810,13 +819,7 @@ async fn run_writer_task(
             OutboundCommand::RawText(text) => Message::text(text),
             OutboundCommand::Binary(bytes) => Message::binary(bytes),
             OutboundCommand::Close => {
-                let _ = ws_sink
-                    .send(Message::close(
-                        Some(CloseCode::NORMAL_CLOSURE),
-                        "client closing",
-                    ))
-                    .await;
-                let _ = ws_sink.close().await;
+                goodbye(&mut ws_sink).await;
                 break;
             }
         };
@@ -1264,6 +1267,8 @@ async fn handle_control_text(
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use selkies_ui::contract::SessionRole;
@@ -1272,6 +1277,7 @@ mod tests {
     use tokio_websockets::ServerBuilder;
 
     use super::*;
+    use crate::link::LinkError;
     use crate::tls::{aws_lc_provider, sha256_fingerprint};
     use crate::types::{
         DisplayPosition, EncodedVideoFrame, MemoryPinStore, PathPacingHint, StillTileUpdate,
@@ -2133,5 +2139,37 @@ mod tests {
         assert_eq!(pin_store.get_pin(&addr.to_string()), Some(fp_a));
 
         server_task.await.expect("tls server finished cleanly");
+    }
+
+    /// A link whose connection is gone.
+    struct Gone;
+
+    type Sent = std::result::Result<(), ()>;
+
+    impl futures_util::Sink<Message> for Gone {
+        type Error = ();
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Sent> {
+            Poll::Ready(Err(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Sent {
+            Err(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Sent> {
+            Poll::Ready(Err(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Sent> {
+            Poll::Ready(Err(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_goodbye_on_a_link_that_is_gone_is_harmless() {
+        // Made as a WebSocket's link is, which panics at a second error.
+        let mut link: LinkOut = Box::pin(Gone.sink_map_err(|()| LinkError::Closed));
+        goodbye(&mut link).await;
     }
 }
