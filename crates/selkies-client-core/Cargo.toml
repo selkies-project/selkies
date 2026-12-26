@@ -4,7 +4,7 @@
 
 [package]
 name = "selkies-client-core"
-description = "Transport-agnostic native Selkies streaming client core covering WebSockets, TOFU TLS, hardware/software decoding, Opus audio, input/grab/gamepad/clipboard, dual-monitor state, and HTTP APIs."
+description = "Transport-agnostic native Selkies streaming client core covering WebSockets, WebTransport and WebRTC, TLS trust, hardware/software decoding, Opus audio, input/grab/gamepad/clipboard, several displays, and HTTP APIs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

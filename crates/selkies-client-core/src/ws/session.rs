@@ -37,6 +37,7 @@ use tokio_websockets::{
 use url::Url;
 
 use crate::link::{Incoming, Link, LinkIn, LinkOut};
+use crate::monitors::PRIMARY_DISPLAY_ID;
 use crate::tls::build_rustls_client_config;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
 use crate::types::{
@@ -442,8 +443,10 @@ impl WsTransport {
                 ClientCoreError::Transport(format!("initial SETTINGS send failed: {e}"))
             })?;
 
-        // Immediately request video and audio pipelines just like the web client does on ready.
-        for verb in ["START_VIDEO", "START_AUDIO"] {
+        // Immediately request video and audio pipelines just like the web client does on ready. The
+        // sound is the primary's: the server has one switch for it over a WebSocket.
+        let sound = (config.display_id == PRIMARY_DISPLAY_ID).then_some("START_AUDIO");
+        for verb in std::iter::once("START_VIDEO").chain(sound) {
             ws_sink.send(Message::text(verb)).await.map_err(|e| {
                 ClientCoreError::Transport(format!("initial {verb} send failed: {e}"))
             })?;

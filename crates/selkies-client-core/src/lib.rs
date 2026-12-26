@@ -12,11 +12,13 @@
 //! user's own word ([`tls`]), cross-platform hardware and
 //! software video decoding + still-screen compositing ([`decode`]), Opus audio playback and
 //! microphone encoding ([`audio`]), input/grab/gamepad/clipboard state machines ([`input`]),
-//! dual-monitor topology ([`monitors`]), and authenticated Selkies REST APIs ([`http`]).
+//! the displays of a session
+//! ([`monitors`]) and the connection of each beside the primary ([`display`]), and authenticated Selkies REST APIs ([`http`]).
 
 pub mod audio;
 pub mod carrier;
 pub mod decode;
+pub mod display;
 pub mod http;
 pub mod input;
 pub mod link;

@@ -33,11 +33,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use selkies_client_core::audio::{OpusAudioDecoder, OpusMicEncoder};
 use selkies_client_core::carrier::Carrier;
 use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder};
+use selkies_client_core::display::{DisplayEvent, RemoteDisplay};
 use selkies_client_core::input::encoder::{key_down, key_up, mouse_absolute};
+use selkies_client_core::monitors::displays_of;
 use selkies_client_core::tls::sha256_fingerprint;
 use selkies_client_core::{
-    AuthConfig, ClientConfig, ClientCoreError, MemoryPinStore, NativeTransport, TlsPinStore,
-    TlsPolicy, TransportChoice, TransportEvent, Wire,
+    AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, MemoryPinStore, NativeTransport,
+    TlsPinStore, TlsPolicy, TransportChoice, TransportEvent, Wire,
 };
 use selkies_ui::contract::ConnectionStatus;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -203,6 +205,8 @@ struct Watched {
     video: AutoVideoDecoder,
     audio: OpusAudioDecoder,
     seen: Seen,
+    /// The displays the server last said are attached.
+    displays: Vec<String>,
 }
 
 impl Watched {
@@ -213,6 +217,7 @@ impl Watched {
             video: AutoVideoDecoder::new(),
             audio: OpusAudioDecoder::new_48k_stereo().expect("an Opus decoder"),
             seen: Seen::default(),
+            displays: Vec::new(),
         }
     }
 
@@ -250,6 +255,12 @@ impl Watched {
             TransportEvent::ConnectionChanged(status) => seen.statuses.push(status),
             TransportEvent::InUse(in_use) => eprintln!("  in use: {in_use:?}"),
             TransportEvent::Notice(notice) => eprintln!("  notice: {notice}"),
+            TransportEvent::ControlText(text) => {
+                let config = text.strip_prefix("DISPLAY_CONFIG_UPDATE,");
+                if let Some(displays) = config.and_then(displays_of) {
+                    self.displays = displays;
+                }
+            }
             _ => {}
         }
     }
@@ -826,4 +837,129 @@ async fn its_own_certificate_webtransport() {
 #[ignore = "needs a server, an X server and a sound server"]
 async fn its_own_certificate_webrtc() {
     behind_its_own_certificate("webrtc", Wire::WebRtc).await;
+}
+
+/// A second display beside the first: a picture of its own size, a pointer and keys that land on it,
+/// and the first one going on as it comes, leaves, and comes back.
+async fn beside_the_primary(desk: &mut Desk, wire: Wire) {
+    let typed = desk.folder.join("typed-beside");
+    let into = format!("stty -echo; exec cat > '{}'", typed.display());
+    // It lies right of the 800 pixels of the first.
+    let _window = run(
+        "xterm",
+        &["-geometry", "80x20+830+20", "-e", "sh", "-c", &into],
+    );
+    let mut first = desk.client().await;
+    first.on(wire, S).await;
+    let mut config = desk.config.clone();
+    "display2".clone_into(&mut config.display_id);
+    config.display_position = Some(DisplayPosition::Right);
+    (config.initial_width, config.initial_height) = (640, 480);
+    let mut words = String::new();
+    for word in ["beside", "besideagain"] {
+        let mut second = RemoteDisplay::open(&tokio::runtime::Handle::current(), config.clone());
+        let begun = Instant::now();
+        let (mut pictures, mut sized) = (0, None);
+        first.seen = Seen::default();
+        while begun.elapsed() < 4 * S {
+            first.until(Duration::from_millis(10), |_| false).await;
+            while let Some(event) = second.try_next() {
+                match event {
+                    DisplayEvent::Picture(picture) => {
+                        pictures += 1;
+                        if (picture.width, picture.height) == (640, 480) {
+                            sized.get_or_insert_with(|| begun.elapsed());
+                        }
+                    }
+                    DisplayEvent::Still(_) => {}
+                    DisplayEvent::Ended(why) => panic!("{word}: ended: {why}"),
+                }
+            }
+        }
+        eprintln!("  {word}: {pictures} pictures, of its size after {sized:?}");
+        assert!(sized.is_some(), "{word}: no picture of its size");
+        let seen = &first.seen;
+        eprintln!(
+            "  the first meanwhile: {} pictures, {} sounds",
+            seen.pictures, seen.sounds
+        );
+        assert!(
+            seen.pictures >= 60 && seen.sounds >= 200,
+            "the first stopped"
+        );
+        assert!(first.displays.contains(&"display2".to_owned()));
+        // The server passes on what moved, and the X server moves the pointer as a display leaves.
+        second.say(mouse_absolute(180, 90, 0, 0));
+        second.say(mouse_absolute(200, 100, 0, 0));
+        for c in format!("{word}\n").chars() {
+            let key = if c == '\n' { 0xff0d } else { u32::from(c) };
+            second.say(key_down(key, 0));
+            second.say(key_up(key, 0));
+        }
+        words.push_str(&format!("{word}\n"));
+        let there = || std::fs::read_to_string(&typed).unwrap_or_default();
+        for _ in 0..50 {
+            if there() == words {
+                break;
+            }
+            first.until(Duration::from_millis(60), |_| false).await;
+        }
+        assert_eq!(there(), words, "typed on the second display");
+        drop(second);
+        let left = |w: &Watched| !w.displays.contains(&"display2".to_owned());
+        let left = first.until(10 * S, left).await;
+        eprintln!("  {word}: gone after {left:?}");
+        assert!(left.is_some(), "{word}: {:?}", first.displays);
+    }
+    // Another opens the same display: it takes it over, and who had it is told so, but over WebRTC,
+    // where the server has both of them on it.
+    let runtime = tokio::runtime::Handle::current();
+    let mut mine = Some(RemoteDisplay::open(&runtime, config.clone()));
+    let mut theirs = None;
+    let (mut shown, mut why) = ([false; 2], None);
+    let begun = Instant::now();
+    while begun.elapsed() < 8 * S && !(shown[1] && (why.is_some() || wire == Wire::WebRtc)) {
+        first.until(Duration::from_millis(10), |_| false).await;
+        if shown[0] && theirs.is_none() && begun.elapsed() > 2 * S {
+            theirs = Some(RemoteDisplay::open(&runtime, config.clone()));
+        }
+        for (at, display) in [&mut mine, &mut theirs].into_iter().enumerate() {
+            while let Some(event) = display.as_mut().and_then(RemoteDisplay::try_next) {
+                match event {
+                    DisplayEvent::Picture(_) => shown[at] = true,
+                    DisplayEvent::Still(_) => {}
+                    DisplayEvent::Ended(told) => why = Some(told),
+                }
+            }
+        }
+    }
+    eprintln!("  opened by another: {why:?}");
+    assert_eq!(shown, [true; 2]);
+    assert_eq!(why.is_some_and(|why| !why.is_empty()), wire != Wire::WebRtc);
+    drop((mine, theirs));
+
+    first.say(mouse_absolute(200, 100, 0, 0)).await;
+    first.works(desk, "alone").await;
+    first.client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn two_displays_websocket() {
+    let mut desk = Desk::new("websockets").await;
+    beside_the_primary(&mut desk, Wire::WebSocket).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn two_displays_webtransport() {
+    let mut desk = Desk::new("webtransport").await;
+    beside_the_primary(&mut desk, Wire::WebTransport).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn two_displays_webrtc() {
+    let mut desk = Desk::of_webrtc(&[]).await;
+    beside_the_primary(&mut desk, Wire::WebRtc).await;
 }

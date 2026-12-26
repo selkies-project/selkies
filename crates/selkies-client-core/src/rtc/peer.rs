@@ -44,6 +44,7 @@ use tokio_websockets::{CloseCode, Message};
 use super::messages::{self, picture, said, samples, sound, verbs};
 use super::signaling::{Signal, Signaling};
 use crate::link::{Incoming, Link, LinkError};
+use crate::monitors::PRIMARY_DISPLAY_ID;
 use crate::types::{ClientConfig, ClientCoreError, Result};
 use crate::ws::protocol::{
     MAX_INFLATED_BYTES, OPCODE_GZIP, OPCODE_MIC, OPCODE_STILL, OPCODE_WEBCAM, WEBCAM_HEADER_LEN,
@@ -348,7 +349,7 @@ impl Peer {
             channel: None,
             says: None,
             frames: 0,
-            hears: true,
+            hears: config.display_id == PRIMARY_DISPLAY_ID,
         };
         peer.tracks(&session);
         for candidate in negotiated.candidates {
@@ -707,6 +708,10 @@ impl Peer {
                 // The size it streams at is a verb here, where the WebSocket's settings hold it.
                 let (width, height) = (self.config.initial_width, self.config.initial_height);
                 self.say(format!("r,{width}x{height}"));
+                // The sound is the primary's, and this peer's own is a stream nobody would hear.
+                if !self.hears {
+                    self.say("STOP_AUDIO".to_owned());
+                }
                 if let Some(opened) = self.ends.opened.take() {
                     let _ = opened.send(());
                 }

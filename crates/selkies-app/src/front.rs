@@ -8,7 +8,7 @@
 //! `selkies-sealskin`, the encrypted vault, and native window/peripheral hosts.
 //!
 //! [`FrontController`] manages [`FrontMode`] (`Hub`, `Connecting`, `Streaming`, `Error`),
-//! owns [`SelkiesUi`], [`GrabController`], [`DualMonitorTopology`], [`StillOverlayCompositor`],
+//! owns [`SelkiesUi`], [`GrabController`], [`MonitorTopology`], [`StillOverlayCompositor`],
 //! [`ClipboardBridge`], [`GamepadStateTracker`], [`ClientVault`], and [`FilePinStore`], runs live
 //! WebSockets transport and authenticated REST calls on an internal Tokio runtime, and decodes
 //! video frames on a dedicated OS thread into a latest-frame slot without ever blocking Tokio
@@ -40,7 +40,9 @@ use selkies_client_core::http::{BrowseResponse, RecordingStatus, SelkiesHttpClie
 use selkies_client_core::input::{
     GamepadStateTracker, GrabController, RateControlMode, RumbleCommand, encoder,
 };
-use selkies_client_core::monitors::{DisplayGeometry, DualMonitorTopology, PRIMARY_DISPLAY_ID};
+use selkies_client_core::monitors::{
+    DISPLAYS, DisplayGeometry, MonitorTopology, PRIMARY_DISPLAY_ID, displays_of,
+};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
     AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, EncodedJpegStripe,
@@ -184,13 +186,8 @@ pub enum WindowAction {
     UpdateWindowTitle(String),
     /// Update the grab-hotkey badge label rendered in borderless chrome.
     UpdateGrabShortcutLabel(String),
-    /// Spawn a secondary OS window connected to `display2`.
-    LaunchSecondDisplay {
-        /// Placement relative to `primary`.
-        direction: DisplayPosition,
-        /// Ready-to-connect `display2` client configuration.
-        config: ClientConfig,
-    },
+    /// Open a window for the display beside the primary this configuration names.
+    LaunchDisplay(Box<ClientConfig>),
     /// Push an inbound Opus audio packet to [`crate::audio_io::AudioEngine`].
     PushAudioPacket(AudioPacket),
     /// Deliver a congestion/starvation hint to [`crate::audio_io::AudioEngine`].
@@ -417,7 +414,10 @@ pub struct FrontController {
     /// Configurable keyboard grab and fullscreen-release state machine.
     pub grab: GrabController,
     /// Dual-monitor geometry, DPI, and letterbox coordinate mapper.
-    pub topology: DualMonitorTopology,
+    pub topology: MonitorTopology,
+    /// The displays the server says are attached, and how many it has room for.
+    server_displays: Vec<String>,
+    displays_max: usize,
     /// Lossless `0x08` PNG still-screen overlay compositor.
     pub still_overlay: StillOverlayCompositor,
     /// Bidirectional clipboard bridge with echo suppression.
@@ -577,7 +577,9 @@ impl FrontController {
             mode: FrontMode::Hub,
             ui,
             grab,
-            topology: DualMonitorTopology::new(primary_geom),
+            topology: MonitorTopology::new(primary_geom),
+            server_displays: Vec::new(),
+            displays_max: DISPLAYS,
             still_overlay: StillOverlayCompositor::new(),
             clipboard: ClipboardBridge::new(),
             gamepad_tracker: GamepadStateTracker::default(),
@@ -1009,24 +1011,8 @@ impl FrontController {
     /// Synchronizes the primary display's physical stream resolution in [`Self::topology`] with
     /// incoming decoded video frame dimensions so absolute pointer mapping stays pixel-accurate.
     pub fn sync_primary_stream_size(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        let primary = self.topology.primary();
-        if primary.physical_width == width && primary.physical_height == height {
-            return;
-        }
-        let scale = primary.scale_factor;
-        let dpi = primary.scaling_dpi;
-        let secondary = self.topology.secondary().cloned();
-        let secondary_pos = self.topology.secondary_position();
-        let mut updated = DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, width, height, scale);
-        updated.scaling_dpi = dpi;
-        let mut topology = DualMonitorTopology::new(updated);
-        if let Some(sec) = secondary {
-            topology.attach_secondary(sec, secondary_pos);
-        }
-        self.topology = topology;
+        self.topology
+            .update_stream_size(PRIMARY_DISPLAY_ID, width, height);
     }
 
     fn spawn_sealskin_launch(
@@ -1216,6 +1202,8 @@ impl FrontController {
         self.active_sealskin_session_id = None;
         self.latest_video = None;
         self.still_overlay.clear();
+        self.server_displays.clear();
+        self.displays_max = DISPLAYS;
         self.mode = FrontMode::Hub;
         "Selkies Hub".clone_into(&mut self.stream_title);
         self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
@@ -1386,22 +1374,26 @@ impl FrontController {
             }
             UiCommand::LaunchSecondDisplay { direction } => {
                 let pos = parse_display_position(&direction);
-                if let Some(session) = &self.session {
-                    let mut cfg = session.config.clone();
-                    selkies_client_core::monitors::SECONDARY_DISPLAY_ID
-                        .clone_into(&mut cfg.display_id);
-                    cfg.display_position = Some(pos);
-                    self.pending_actions
-                        .push(WindowAction::LaunchSecondDisplay {
-                            direction: pos,
-                            config: cfg,
-                        });
-                } else {
-                    self.ui.state.push_toast(
-                        ToastLevel::Warn,
-                        "Connect a primary session before launching Display 2",
-                        2800,
-                    );
+                let next = self
+                    .topology
+                    .next_display(&self.server_displays, self.displays_max);
+                match (&self.session, next) {
+                    (Some(session), Some(display_id)) => {
+                        let mut config = session.config.clone();
+                        config.display_id = display_id;
+                        config.display_position = Some(pos);
+                        self.pending_actions
+                            .push(WindowAction::LaunchDisplay(Box::new(config)));
+                    }
+                    (Some(_), None) => {
+                        let most = self.displays_max;
+                        let message = format!("This server allows {most} displays.");
+                        self.ui.state.push_toast(ToastLevel::Warn, message, 2800);
+                    }
+                    (None, _) => {
+                        let message = "Connect a session before adding a display";
+                        self.ui.state.push_toast(ToastLevel::Warn, message, 2800);
+                    }
                 }
             }
             UiCommand::SetTouchGamepad(open) => {
@@ -2324,6 +2316,10 @@ impl FrontController {
             SessionUpdate::ServerSettings(map) => {
                 let first = self.ui.state.settings.server_setting("encoder").is_none();
                 let parsed = parse_server_settings_map(&map);
+                if let Some(most) = parsed.get("max_displays") {
+                    let most = most.value.as_u64().and_then(|n| usize::try_from(n).ok());
+                    self.displays_max = most.unwrap_or(DISPLAYS);
+                }
                 self.ui.state.settings.apply_server_settings(parsed);
                 if first {
                     self.send_picks();
@@ -2594,7 +2590,23 @@ impl FrontController {
 
     /// Handles inbound control-plane text frames including `system,{"action":...}` events for the
     /// in-session Apps panel (`apps_state`, `apps_job`, and `command_error`).
+    /// Say why the window of a display is gone; one the server ended without a word was closed with
+    /// the session.
+    pub fn say_display_ended(&mut self, display_id: &str, why: &str) {
+        if !why.is_empty() {
+            let message = format!("{display_id} closed: {why}");
+            self.ui.state.push_toast(ToastLevel::Warn, message, 4500);
+            self.ui.mark_dirty();
+        }
+    }
+
     fn handle_control_text(&mut self, text: &str) -> bool {
+        if let Some(config) = text.strip_prefix("DISPLAY_CONFIG_UPDATE,") {
+            if let Some(displays) = displays_of(config) {
+                self.server_displays = displays;
+            }
+            return false;
+        }
         let action_owned: String;
         let action = if let Some(json_str) = text.strip_prefix("system,") {
             let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(json_str) else {
@@ -3891,6 +3903,54 @@ mod tests {
                 .map(|p| p.edge.as_str()),
             Some("left")
         );
+    }
+
+    #[test]
+    fn a_display_is_added_as_long_as_the_server_has_room() {
+        let dir = TempDirGuard::new("displays");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let add = |front: &mut FrontController, direction: &str| {
+            front.drain_window_actions();
+            front.execute_ui_command(UiCommand::LaunchSecondDisplay {
+                direction: direction.to_owned(),
+            });
+            let mut actions = front.drain_window_actions().into_iter();
+            let config = actions.find_map(|action| match action {
+                WindowAction::LaunchDisplay(config) => Some(*config),
+                _ => None,
+            })?;
+            let size = DisplayGeometry::from_logical(&config.display_id, 800, 600, 1.0);
+            front.topology.attach(size);
+            Some((config.display_id, config.display_position?))
+        };
+        assert_eq!(add(&mut front, "left"), None, "no session yet");
+
+        front.connect_direct(ClientConfig::new("https://127.0.0.1:9"));
+        let second = Some(("display2".to_owned(), DisplayPosition::Left));
+        assert_eq!(add(&mut front, "left"), second);
+        assert_eq!(
+            add(&mut front, "right"),
+            None,
+            "a server that says no number has two"
+        );
+
+        let most = Map::from_iter([("max_displays".to_owned(), json!({ "value": 4 }))]);
+        front.apply_session_update(SessionUpdate::ServerSettings(most));
+        let listed = r#"DISPLAY_CONFIG_UPDATE,{"displays":["primary","display2","display3"]}"#;
+        front.apply_session_update(SessionUpdate::ControlText(listed.to_owned()));
+        let fourth = Some(("display4".to_owned(), DisplayPosition::Up));
+        assert_eq!(add(&mut front, "up"), fourth, "display3 is somebody else's");
+        assert_eq!(add(&mut front, "up"), None);
+
+        front.disconnect();
+        assert!(front.server_displays.is_empty());
+        assert_eq!(front.displays_max, DISPLAYS);
     }
 
     #[test]
