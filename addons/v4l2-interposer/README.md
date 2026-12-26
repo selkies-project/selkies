@@ -19,7 +19,7 @@ Where a v4l2loopback device is available (a desktop host, or a privileged
 container), pixelflux mirrors the same frames into it (`webcam_device`), and
 applications need no preload at all — the kernel-device counterpart of
 `/dev/uinput` for the gamepads. Where a PipeWire daemon is reachable, the same
-camera is also published as a PipeWire `Video/Source` node where a daemon is reachable
+camera is also published as a PipeWire `Video/Source` node
 for PipeWire-native applications and the `pipewire-v4l2` wrapper — and this
 library can take its frames from that node instead of the socket (see
 [Frame sources](#frame-sources)), so everything the interposer covers works
@@ -66,7 +66,7 @@ from a PipeWire node alone.
   `O_NONBLOCK` behavior, matching real device-fd semantics.
 
 The shared-memory layout and the on-connect configuration struct are defined
-once in `pixelflux/src/webcam/ring.rs` and mirrored byte-for-byte by the
+once in `crates/pixelflux/src/webcam/ring.rs` and mirrored byte-for-byte by the
 `WC_SHM_*` constants and `webcam_config_t` here; `pixelflux.VirtualCamera.shm_layout()`
 reports the writer's view, and `crates/selkies/tests/webcam_device.rs` reads frames back
 through the interposer.
