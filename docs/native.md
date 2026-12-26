@@ -101,7 +101,7 @@ chmod +x "./${APP}"
 
 Where there is no FUSE, as in most containers, it says that it cannot be mounted: set `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
 
-Given `session` as its first argument, it runs a whole session with the desktop you choose, as [Jupyter, Coder, and Open OnDemand](platforms.md) describes: `"./${APP}" session --port=8080 --enable-basic-auth=false`. Given `resize` or `gpu-probe`, it runs that command on the display already up. Given any other arguments, they are the server's: it streams the display it is pointed at, starting the bundle's `Xvfb` when that display is not up and its PulseAudio when none is listening:
+Given `session` as its first argument, it runs a whole session with the desktop you choose, as [Jupyter, Coder, and Open OnDemand](platforms.md) describes: `"./${APP}" session --port=8080 --enable-basic-auth=false`. Given another of the commands `--help` lists, such as `qemu`, `resize`, or `gpu-probe`, it runs that command alone. Given any other arguments, they are the server's: it streams the display it is pointed at, starting the bundle's `Xvfb` when that display is not up and its PulseAudio when none is listening:
 
 ```bash
 "./${APP}" --public --port=8080 --basic-auth-user=user --basic-auth-password=mypasswd
