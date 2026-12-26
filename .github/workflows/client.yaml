@@ -27,6 +27,9 @@ on:
         type: string
         default: 0.0.0.dev0
   workflow_dispatch:
+  # By itself on the branch it is made on, without the server's CI around it
+  push:
+    branches: [feat/unified-rust-client]
 
 permissions:
   contents: read

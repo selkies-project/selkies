@@ -21,13 +21,16 @@ on:
         description: Version string stamped into the programs
         type: string
         default: 0.0.0.dev0
+  # By itself on the branch it is made on, the tests and the programs
+  push:
+    branches: [feat/unified-rust-client]
 
 permissions:
   contents: read
 
 env:
   CRATES: -p selkies-client -p selkies-app -p selkies-client-core -p selkies-sealskin -p selkies-ui -p selkies-ui-wasm
-  SELKIES_VERSION: ${{ inputs.package_version }}
+  SELKIES_VERSION: ${{ inputs.package_version || '0.0.0.dev0' }}
 
 jobs:
   tests:
@@ -64,7 +67,7 @@ jobs:
   # One job for both systems, since a run may get no runner for a second
   programs:
     name: macOS program and iOS simulator
-    if: inputs.programs
+    if: inputs.programs || github.ref_name == 'feat/unified-rust-client' && github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
