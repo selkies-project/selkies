@@ -32,8 +32,8 @@ use selkies_ui::presets::PresetCatalog;
 use selkies_ui::runtime::{CursorKind, HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    ActivatorEdge, AppEntry, AudioDeviceEntry, AudioDevicesState, ClipboardState, FileEntry,
-    FilesState, GamepadSnapshot, MediaPlayerInfo, ModalKind, StatsOverlayMode, StreamPipelineInfo,
+    ActivatorEdge, AppEntry, AppJobInfo, AudioDeviceEntry, AudioDevicesState, ClipboardState,
+    FileEntry, GamepadSnapshot, MediaPlayerInfo, ModalKind, StatsOverlayMode, StreamPipelineInfo,
     TelemetrySample, ToastLevel, TouchGamepadProfile, UiState, ViewerGrantEntry,
 };
 use serde::Deserialize;
@@ -331,11 +331,17 @@ pub enum CoreEvent {
         #[serde(default)]
         error: Option<String>,
     },
-    /// Remote application catalog and installation status update.
+    /// Remote application catalog, active/recent jobs, and installation status update.
     AppsList {
         /// Available and installed remote applications.
         #[serde(default)]
         entries: Vec<AppEntry>,
+        /// Active and recent application install/update/remove jobs.
+        #[serde(default)]
+        jobs: Vec<AppJobInfo>,
+        /// Optional error message if loading the catalog failed.
+        #[serde(default)]
+        error: Option<String>,
         /// Whether the server permits running application commands.
         #[serde(default)]
         command_enabled: bool,
@@ -845,22 +851,28 @@ impl WasmUi {
                 entries,
                 error,
             } => {
-                self.ui.state.files = FilesState {
-                    cwd,
-                    entries,
-                    loading: false,
-                    error,
-                };
+                if self.ui.state.files.cwd != cwd {
+                    self.ui.state.files.scroll_offset = 0;
+                }
+                self.ui.state.files.cwd = cwd;
+                self.ui.state.files.entries = entries;
+                self.ui.state.files.loading = false;
+                self.ui.state.files.error = error;
                 self.ui.mark_dirty();
                 true
             }
             CoreEvent::AppsList {
                 entries,
+                jobs,
+                error,
                 command_enabled,
             } => {
                 self.ui.state.apps.entries = entries;
+                self.ui.state.apps.jobs = jobs;
+                self.ui.state.apps.error = error;
                 self.ui.state.apps.loading = false;
                 self.ui.state.apps.command_enabled = command_enabled;
+                self.ui.state.relink_app_icons();
                 self.ui.mark_dirty();
                 true
             }
@@ -1109,23 +1121,6 @@ pub unsafe extern "C" fn selkies_ui_input(ptr: *const u8, len: usize) -> u32 {
         };
         let prev_translucency = wasm_ui.ui.state.translucency;
         let commands = wasm_ui.ui.handle_input(&input);
-        let opens_host_apps = commands.iter().any(|cmd| {
-            matches!(
-                cmd,
-                UiCommand::AppsAction { op, .. } if op == "open_dialog" || op == "refresh"
-            )
-        });
-        let opens_host_files = commands
-            .iter()
-            .any(|cmd| matches!(cmd, UiCommand::BrowseFiles { path } if path == "__open_dialog__"));
-        if opens_host_apps && wasm_ui.ui.state.modal == ModalKind::Apps {
-            wasm_ui.ui.state.modal = ModalKind::None;
-            wasm_ui.ui.state.motion.modal_spring.snap(0.0);
-        }
-        if opens_host_files && wasm_ui.ui.state.modal == ModalKind::Files {
-            wasm_ui.ui.state.modal = ModalKind::None;
-            wasm_ui.ui.state.motion.modal_spring.snap(0.0);
-        }
         wasm_ui.pending_commands.extend(commands);
         if wasm_ui.ui.state.translucency != prev_translucency {
             wasm_ui.pending_commands.push(UiCommand::SetSetting {
@@ -1293,9 +1288,68 @@ pub extern "C" fn selkies_ui_draw_gpu() -> *const i32 {
     })
 }
 
-/// Invalidates GPU-resident texture uploads (such as the dynamic `Alpha8` glyph atlas) after a
-/// WebGL context loss and marks the UI dirty so the next [`selkies_ui_draw_gpu`] re-uploads all
-/// required textures.
+/// Registers a decoded straight-alpha RGBA8 application icon for `name` and queues a GPU texture
+/// upload for the next [`selkies_ui_draw_gpu`] call.
+///
+/// Returns the assigned GPU texture handle (`>= 100`), or `0` if the runtime is uninitialized or
+/// if `name`, dimensions, or pixel buffer length are invalid.
+///
+/// # Safety
+///
+/// - When `name_len > 0`, `name_ptr` must be non-null and valid for reads of `name_len`
+///   contiguous bytes.
+/// - When `rgba_len > 0`, `rgba_ptr` must be non-null and valid for reads of `rgba_len`
+///   contiguous bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn selkies_ui_upload_icon(
+    name_ptr: *const u8,
+    name_len: usize,
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+) -> u32 {
+    if name_len == 0 || width == 0 || height == 0 || rgba_ptr.is_null() {
+        return 0;
+    }
+    let Some(expected_len) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return 0;
+    };
+    if rgba_len != expected_len {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `(name_ptr, name_len)` is readable for the duration of this call.
+    let Some(name) = (unsafe { read_host_str(name_ptr, name_len) }) else {
+        return 0;
+    };
+    if name.is_empty() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `rgba_ptr` is non-null and valid for reading `rgba_len` bytes.
+    let rgba_slice = unsafe { std::slice::from_raw_parts(rgba_ptr, rgba_len) };
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_mut() else {
+            return 0;
+        };
+        let tex_id = wasm_ui
+            .ui
+            .state
+            .register_app_icon(name, width, height, rgba_slice.to_vec());
+        wasm_ui.ui.mark_dirty();
+        tex_id
+    })
+}
+
+/// Invalidates GPU-resident texture uploads (the dynamic `Alpha8` glyph atlas and cached RGBA8
+/// application icons) after a WebGL context loss and marks the UI dirty so the next
+/// [`selkies_ui_draw_gpu`] re-uploads all required textures.
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_invalidate_gpu() {
     selkies_ui::font::invalidate_gpu_atlas();
@@ -1303,6 +1357,7 @@ pub extern "C" fn selkies_ui_invalidate_gpu() {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(wasm_ui) = guard.as_mut()
         {
+            wasm_ui.ui.state.invalidate_icon_uploads();
             wasm_ui.ui.mark_dirty();
         }
     });
@@ -2046,5 +2101,154 @@ mod tests {
                 DisplayMode::Windowed
             );
         });
+    }
+
+    #[test]
+    fn apps_list_jobs_error_icon_upload_relink_and_gpu_invalidation_work() {
+        assert_eq!(init_with_json(default_init_json()), 1);
+
+        let apps_ev = r#"{
+            "type": "apps_list",
+            "entries": [
+                {
+                    "name": "firefox",
+                    "full_name": "Mozilla Firefox",
+                    "description": "Web browser",
+                    "category": "WebBrowser",
+                    "icon": "firefox.png",
+                    "installed": false,
+                    "running_job": "7"
+                }
+            ],
+            "jobs": [
+                {
+                    "id": 7,
+                    "app": "firefox",
+                    "op": "install",
+                    "state": "running",
+                    "phase": "download",
+                    "progress": 0.42,
+                    "code": null,
+                    "lines": ["Fetching package..."],
+                    "current": "42%"
+                }
+            ],
+            "error": "transient notice",
+            "command_enabled": true
+        }"#;
+        assert_eq!(push_event_json(apps_ev), 1);
+
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            let apps = &wasm_ui.ui.state.apps;
+            assert!(!apps.loading);
+            assert!(apps.command_enabled);
+            assert_eq!(apps.error.as_deref(), Some("transient notice"));
+            assert_eq!(apps.entries.len(), 1);
+            assert_eq!(apps.entries[0].icon, "firefox.png");
+            assert_eq!(apps.entries[0].icon_tex_id, None);
+            assert_eq!(apps.jobs.len(), 1);
+            assert_eq!(apps.jobs[0].id, 7);
+            assert_eq!(apps.jobs[0].progress, Some(0.42));
+            assert_eq!(apps.jobs[0].lines, vec!["Fetching package...".to_owned()]);
+            assert_eq!(apps.jobs[0].current, "42%");
+        });
+
+        // Invalid icon uploads return 0 without mutating state.
+        let bad_pixels = [255_u8; 4];
+        // SAFETY: Valid slices and explicit invalid arguments tested safely.
+        unsafe {
+            assert_eq!(
+                selkies_ui_upload_icon(ptr::null(), 0, 2, 2, bad_pixels.as_ptr(), 16),
+                0
+            );
+            assert_eq!(
+                selkies_ui_upload_icon(b"firefox".as_ptr(), 7, 0, 2, bad_pixels.as_ptr(), 0),
+                0
+            );
+            assert_eq!(
+                selkies_ui_upload_icon(b"firefox".as_ptr(), 7, 2, 2, bad_pixels.as_ptr(), 4),
+                0
+            );
+            assert_eq!(
+                selkies_ui_upload_icon(b"firefox".as_ptr(), 7, 2, 2, ptr::null(), 16),
+                0
+            );
+        }
+
+        // Valid 2x2 RGBA8 upload assigns tex_id >= 100 and links the matching AppEntry.
+        let rgba = [
+            255_u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        // SAFETY: `b"firefox"` and `rgba` are valid contiguous byte buffers.
+        let tex_id = unsafe {
+            selkies_ui_upload_icon(b"firefox".as_ptr(), 7, 2, 2, rgba.as_ptr(), rgba.len())
+        };
+        assert!(tex_id >= 100, "expected icon tex_id >= 100, got {tex_id}");
+        assert_eq!(selkies_ui_changed(), 1);
+
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(wasm_ui.ui.state.apps.entries[0].icon_tex_id, Some(tex_id));
+        });
+
+        // Subsequent AppsList refresh relinks previously uploaded icon_tex_id cleanly.
+        let refreshed_ev = r#"{
+            "type": "apps_list",
+            "entries": [
+                {
+                    "name": "firefox",
+                    "full_name": "Mozilla Firefox",
+                    "description": "Web browser",
+                    "category": "WebBrowser",
+                    "icon": "firefox.png",
+                    "installed": true,
+                    "running_job": null
+                }
+            ],
+            "jobs": [],
+            "error": null,
+            "command_enabled": true
+        }"#;
+        assert_eq!(push_event_json(refreshed_ev), 1);
+        STATE.with(|cell| {
+            let guard = cell.borrow();
+            let wasm_ui = guard.as_ref().expect("initialized");
+            assert_eq!(wasm_ui.ui.state.apps.error, None);
+            assert!(wasm_ui.ui.state.apps.entries[0].installed);
+            assert_eq!(wasm_ui.ui.state.apps.entries[0].icon_tex_id, Some(tex_id));
+        });
+
+        // Draw GPU emits the RGBA8 icon upload and drains pending uploads.
+        let has_icon_upload = |header_ptr: *const i32| -> bool {
+            assert!(!header_ptr.is_null());
+            // SAFETY: `header_ptr` points to a valid packed batch header in `STATE`.
+            let header = unsafe { std::slice::from_raw_parts(header_ptr, HEADER_WORDS) };
+            let call_count = header[6] as usize;
+            let upload_count = header[7] as usize;
+            let total_words =
+                HEADER_WORDS + call_count * DRAW_CALL_WORDS + upload_count * UPLOAD_WORDS;
+            // SAFETY: `header_ptr` spans at least `total_words` contiguous `i32` words.
+            let words = unsafe { std::slice::from_raw_parts(header_ptr, total_words) };
+            let upload_base = HEADER_WORDS + call_count * DRAW_CALL_WORDS;
+            (0..upload_count).any(|idx| {
+                let off = upload_base + idx * UPLOAD_WORDS;
+                words[off] == tex_id as i32
+                    && words[off + 1] == 1
+                    && words[off + 4] == 2
+                    && words[off + 5] == 2
+                    && words[off + 6] == 4
+                    && words[off + 7] != 0
+            })
+        };
+
+        assert!(has_icon_upload(selkies_ui_draw_gpu()));
+
+        // After WebGL context loss, selkies_ui_invalidate_gpu re-queues every cached icon.
+        selkies_ui_invalidate_gpu();
+        assert_eq!(selkies_ui_changed(), 1);
+        assert!(has_icon_upload(selkies_ui_draw_gpu()));
     }
 }

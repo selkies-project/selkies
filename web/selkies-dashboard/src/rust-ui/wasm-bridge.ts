@@ -194,8 +194,22 @@ export interface WasmAppEntry {
   full_name: string;
   description: string;
   category: string;
+  icon?: string;
   installed: boolean;
   running_job: string | null;
+}
+
+/** Background application job serialized into `WasmEvent::apps_list`. */
+export interface WasmAppJobInfo {
+  id: number;
+  app: string;
+  op: string;
+  state: string;
+  phase: string | null;
+  progress: number | null;
+  code: number | null;
+  lines: string[];
+  current: string;
 }
 
 /** Host audio device entry serialized into `WasmEvent::audio_devices`. */
@@ -275,7 +289,13 @@ export type WasmEvent =
   | { type: 'gamepads_snapshot'; pads: WasmGamepadSnapshot[] }
   | { type: 'clipboard'; text: string; truncated: boolean; secret: boolean }
   | { type: 'files_list'; cwd: string; entries: WasmFileEntry[]; error: string | null }
-  | { type: 'apps_list'; entries: WasmAppEntry[]; command_enabled: boolean }
+  | {
+      type: 'apps_list';
+      entries: WasmAppEntry[];
+      jobs?: WasmAppJobInfo[];
+      error?: string | null;
+      command_enabled: boolean;
+    }
   | {
       type: 'audio_devices';
       inputs: WasmAudioDeviceEntry[];
@@ -314,8 +334,12 @@ export type UiCommand =
   | { kind: 'set_gamepad_rumble'; data: boolean }
   | { kind: 'browse_files'; data: { path: string } }
   | { kind: 'download_file'; data: { path: string } }
+  | { kind: 'download_folder'; data: { path: string } }
+  | { kind: 'create_folder'; data: { path: string } }
   | { kind: 'upload_file' }
+  | { kind: 'upload_file_to'; data: { directory: string } }
   | { kind: 'apps_action'; data: { op: string; app?: string; job_id?: string } }
+  | { kind: 'request_app_icons'; data: { names: string[] } }
   | { kind: 'copy_share_link'; data: { slot: string } }
   | { kind: 'select_audio_device'; data: { kind: 'input' | 'output'; device_id: string } }
   | { kind: 'copy_clipboard_secret' }
@@ -329,7 +353,8 @@ type WasmFn1 = (a: number) => number;
 type WasmFn2 = (a: number, b: number) => number;
 type WasmFn2Void = (a: number, b: number) => void;
 type WasmFn5Void = (a: number, b: number, c: number, d: number, e: number) => void;
-type AnyWasmFn = WasmFn0 | WasmFn0Void | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn5Void;
+type WasmFn6 = (a: number, b: number, c: number, d: number, e: number, f: number) => number;
+type AnyWasmFn = WasmFn0 | WasmFn0Void | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn5Void | WasmFn6;
 
 interface WasmUiExports {
   memory: WebAssembly.Memory;
@@ -349,6 +374,7 @@ interface WasmUiExports {
   selkies_ui_media_panel_open: WasmFn0;
   selkies_ui_take_commands: WasmFn0;
   selkies_ui_draw_gpu: WasmFn0;
+  selkies_ui_upload_icon: WasmFn6;
   selkies_ui_invalidate_gpu: WasmFn0Void;
   selkies_ui_draw_cpu: WasmFn0;
   selkies_ui_cpu_ptr: WasmFn0;
@@ -409,6 +435,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_media_panel_open: requireExport<WasmFn0>(exports, 'selkies_ui_media_panel_open', 0),
     selkies_ui_take_commands: requireExport<WasmFn0>(exports, 'selkies_ui_take_commands', 0),
     selkies_ui_draw_gpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_gpu', 0),
+    selkies_ui_upload_icon: requireExport<WasmFn6>(exports, 'selkies_ui_upload_icon', 6),
     selkies_ui_invalidate_gpu: requireExport<WasmFn0Void>(exports, 'selkies_ui_invalidate_gpu', 0),
     selkies_ui_draw_cpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_cpu', 0),
     selkies_ui_cpu_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_cpu_ptr', 0),
@@ -480,8 +507,23 @@ function parseUiCommand(raw: unknown): UiCommand | null {
       const path = stringOr(data.path);
       return path ? { kind: 'download_file', data: { path } } : null;
     }
+    case 'download_folder': {
+      const data = fields(raw.data);
+      const path = stringOr(data.path);
+      return path !== undefined ? { kind: 'download_folder', data: { path } } : null;
+    }
+    case 'create_folder': {
+      const data = fields(raw.data);
+      const path = stringOr(data.path);
+      return path ? { kind: 'create_folder', data: { path } } : null;
+    }
     case 'upload_file':
       return { kind: 'upload_file' };
+    case 'upload_file_to': {
+      const data = fields(raw.data);
+      const directory = stringOr(data.directory);
+      return directory !== undefined ? { kind: 'upload_file_to', data: { directory } } : null;
+    }
     case 'apps_action': {
       const data = fields(raw.data);
       const op = stringOr(data.op);
@@ -489,6 +531,16 @@ function parseUiCommand(raw: unknown): UiCommand | null {
       const app = stringOr(data.app);
       const jobId = stringOr(data.job_id);
       return { kind: 'apps_action', data: { op, app, job_id: jobId } };
+    }
+    case 'request_app_icons': {
+      const data = fields(raw.data);
+      if (!Array.isArray(data.names)) return null;
+      const names: string[] = [];
+      for (const item of data.names) {
+        const name = stringOr(item);
+        if (name) names.push(name);
+      }
+      return { kind: 'request_app_icons', data: { names } };
     }
     case 'copy_share_link': {
       const data = fields(raw.data);
@@ -726,8 +778,52 @@ export class WasmUiBridge {
   }
 
   /**
-   * Invalidates GPU-side glyph atlas uploads after WebGL context restoration so
-   * the next `drawGpu` call re-uploads the full `Alpha8` glyph texture.
+   * Registers a decoded straight-alpha RGBA8 application icon in WASM linear
+   * memory so the next GPU draw uploads it as a texture.
+   * @param appName Canonical application name matching `WasmAppEntry.name`.
+   * @param width Icon width in pixels.
+   * @param height Icon height in pixels.
+   * @param rgba Tightly packed RGBA8 pixel bytes (`width * height * 4`).
+   * @returns Assigned GPU texture handle (`>= 100`), or `0` on invalid input.
+   */
+  uploadIcon(appName: string, width: number, height: number, rgba: Uint8Array): number {
+    const w = Math.max(0, Math.round(width));
+    const h = Math.max(0, Math.round(height));
+    const expectedLen = w * h * 4;
+    if (!appName || w === 0 || h === 0 || rgba.byteLength !== expectedLen) {
+      return 0;
+    }
+    const nameBytes = this.encoder.encode(appName);
+    const nameLen = nameBytes.byteLength;
+    const rgbaLen = rgba.byteLength;
+    if (nameLen === 0) return 0;
+
+    const namePtr = this.api.selkies_ui_alloc(nameLen) >>> 0;
+    if (namePtr === 0) {
+      throw new Error(`WASM allocation failed for ${nameLen} bytes`);
+    }
+    let rgbaPtr = 0;
+    try {
+      rgbaPtr = this.api.selkies_ui_alloc(rgbaLen) >>> 0;
+      if (rgbaPtr === 0) {
+        throw new Error(`WASM allocation failed for ${rgbaLen} bytes`);
+      }
+      // Re-acquire memory view after both allocations in case linear memory grew.
+      const mem = new Uint8Array(this.api.memory.buffer);
+      mem.set(nameBytes, namePtr);
+      mem.set(rgba, rgbaPtr);
+      return this.api.selkies_ui_upload_icon(namePtr, nameLen, w, h, rgbaPtr, rgbaLen);
+    } finally {
+      if (rgbaPtr !== 0) {
+        this.api.selkies_ui_dealloc(rgbaPtr, rgbaLen);
+      }
+      this.api.selkies_ui_dealloc(namePtr, nameLen);
+    }
+  }
+
+  /**
+   * Invalidates GPU-side glyph atlas and application icon uploads after WebGL
+   * context restoration so the next `drawGpu` call re-uploads every texture.
    */
   invalidateGpu(): void {
     this.api.selkies_ui_invalidate_gpu();

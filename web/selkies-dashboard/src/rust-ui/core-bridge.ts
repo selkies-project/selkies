@@ -30,7 +30,7 @@
  * @module
  */
 import * as yaml from 'js-yaml';
-import { listSessionFiles } from '@/lib/session-files';
+import { listSessionFiles, request as fileManagerRequest } from '@/lib/session-files';
 import {
   getLastAudioDevices,
   getLastClipboardContent,
@@ -68,13 +68,13 @@ import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/
 import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
 import { NO_GRANTS, isViewerGrants, type ViewerGrants } from '../../../selkies-web-core/lib/viewer-grants.ts';
 import { showVirtualKeyboard } from '../../../selkies-web-core/lib/virtual-keyboard.ts';
-import type { HostDialogKind, HostDialogsController } from './host-dialogs';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
 import {
   RUST_SHELL_IDS,
   type RustShellId,
   type UiCommand,
   type WasmAppEntry,
+  type WasmAppJobInfo,
   type WasmAudioDeviceEntry,
   type WasmDisplayMode,
   type WasmEvent,
@@ -114,6 +114,12 @@ const MAX_TICK_DT_MS = 100;
 const RAF_WAKE_THRESHOLD_MS = 32;
 /** Fetch timeout for remote or local proot-apps metadata catalogs. */
 const APPS_CATALOG_TIMEOUT_MS = 10_000;
+/** Fetch timeout for individual application icon assets. */
+const APP_ICON_TIMEOUT_MS = 8_000;
+/** Square pixel resolution for decoded RGBA8 application icons uploaded to GPU. */
+const APP_ICON_SIZE = 48;
+/** Maximum number of concurrent application icon fetch/decode operations. */
+const MAX_CONCURRENT_ICON_LOADS = 6;
 
 const ROLES = ['controller', 'collaborator', 'viewer'] as const;
 const TRANSPORTS: readonly WasmTransportKind[] = ['websockets', 'webrtc'] as const;
@@ -147,6 +153,7 @@ interface CatalogApp {
   name: string;
   full_name: string;
   description: string;
+  icon?: string;
   category?: string;
   disabled?: boolean;
 }
@@ -156,7 +163,6 @@ export interface CoreBridgeOptions {
   bridge: WasmUiBridge;
   dashboardRoot: HTMLElement;
   canvas: HTMLCanvasElement;
-  hostDialogs: HostDialogsController;
   gpuPicture: InterfacePicture | null;
   cpuPicture: CpuPicture | null;
   allowedShells: readonly RustShellId[];
@@ -181,8 +187,27 @@ function isCatalogApp(entry: unknown): entry is CatalogApp {
     name: 'string',
     full_name: 'string',
     description: 'string',
+    icon: ['string', 'undefined'],
     category: ['string', 'undefined'],
     disabled: ['boolean', 'undefined'],
+  });
+}
+
+/** Loads an image blob via an `HTMLImageElement` fallback (used for SVG icons). */
+function loadImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Image decode failed'));
+    };
+    img.src = objectUrl;
   });
 }
 
@@ -319,7 +344,6 @@ export class CoreBridge {
   private readonly bridge: WasmUiBridge;
   private readonly dashboardRoot: HTMLElement;
   private readonly canvas: HTMLCanvasElement;
-  private readonly hostDialogs: HostDialogsController;
   private readonly gpuPicture: InterfacePicture | null;
   private readonly cpuPicture: CpuPicture | null;
   private readonly isGpu: boolean;
@@ -346,9 +370,21 @@ export class CoreBridge {
   private selectedAudioInput = '';
   private selectedAudioOutput = '';
 
+  private filesCwd = '';
+  private filesBrowsed = false;
+
   private appsCatalogEntries: CatalogApp[] = [];
   private appsCatalogUrl: string | null = null;
+  private appsCatalogIconUrl: ((name: string) => string) | null = null;
+  private appsCatalogLocal = true;
+  private appsCatalogError: string | null = null;
   private appsCatalogFetching = false;
+  private readonly uploadedIcons = new Set<string>();
+  private readonly iconQueuedNames = new Set<string>();
+  private readonly iconQueue: CatalogApp[] = [];
+  private iconActiveLoads = 0;
+  private iconCanvas: HTMLCanvasElement | null = null;
+  private iconCtx: CanvasRenderingContext2D | null = null;
 
   private rafId: number | null = null;
   private wakeTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -374,7 +410,6 @@ export class CoreBridge {
     this.bridge = options.bridge;
     this.dashboardRoot = options.dashboardRoot;
     this.canvas = options.canvas;
-    this.hostDialogs = options.hostDialogs;
     this.gpuPicture = options.gpuPicture;
     this.cpuPicture = options.cpuPicture;
     this.isGpu = options.gpuPicture !== null;
@@ -453,7 +488,6 @@ export class CoreBridge {
    */
   notifyTheme(dark: boolean): void {
     if (this.disposed) return;
-    this.hostDialogs.setDark(dark);
     try {
       this.bridge.pushEvent({ type: 'theme', dark });
       this.scheduleFrame();
@@ -475,18 +509,6 @@ export class CoreBridge {
     } catch (err) {
       console.error('[selkies-ui] runtime error:', err);
     }
-  }
-
-  /**
-   * Synchronizes `selkies-web-core` sidebar visibility and focus when a React
-   * host dialog opens or closes.
-   */
-  notifyHostDialogChange(): void {
-    if (this.disposed) return;
-    if (this.hostDialogs.isOpen() && document.activeElement === this.canvas) {
-      this.canvas.blur();
-    }
-    this.syncInputCapture();
   }
 
   /** Schedules a render pass if one is not already queued. */
@@ -672,7 +694,10 @@ export class CoreBridge {
         const payload = serverSettingsOf(message.payload);
         if (payload) {
           this.bridge.pushEvent({ type: 'server_settings', settings: payload });
-          if (this.appsCatalogEntries.length > 0) {
+          const nextCatalog = appsCatalog(payload, withSessionToken);
+          if (this.appsCatalogUrl !== null && nextCatalog.metadata !== this.appsCatalogUrl) {
+            void this.ensureAppsCatalog(true);
+          } else if (this.appsCatalogEntries.length > 0 || this.appsCatalogError !== null) {
             this.pushAppsList();
           }
           this.scheduleFrame();
@@ -887,6 +912,9 @@ export class CoreBridge {
         level: 'success',
         message: fileName ? `Uploaded ${fileName}` : 'Upload complete',
       });
+      if (this.filesBrowsed) {
+        void this.browseFiles(this.filesCwd);
+      }
       this.scheduleFrame();
     } else if (status === 'error') {
       const detail = errMsg ? `: ${errMsg}` : '';
@@ -1119,7 +1147,7 @@ export class CoreBridge {
         break;
       }
       case 'set_input_ownership': {
-        const captured = cmd.data === 'osd_captured' || cmd.data === 'hub' || this.hostDialogs.isOpen();
+        const captured = cmd.data === 'osd_captured' || cmd.data === 'hub';
         this.applyInputCapture(captured);
         break;
       }
@@ -1167,23 +1195,36 @@ export class CoreBridge {
         break;
       }
       case 'browse_files': {
-        if (cmd.data.path === '__open_dialog__') {
-          this.openHostDialog('files');
-        } else {
-          void this.browseFiles(cmd.data.path);
-        }
+        void this.browseFiles(cmd.data.path);
         break;
       }
       case 'download_file': {
         this.downloadFile(cmd.data.path);
         break;
       }
+      case 'download_folder': {
+        this.downloadFolder(cmd.data.path);
+        break;
+      }
+      case 'create_folder': {
+        void this.createFolder(cmd.data.path);
+        break;
+      }
       case 'upload_file': {
-        window.dispatchEvent(new CustomEvent('requestFileUpload'));
+        window.dispatchEvent(new CustomEvent('requestFileUpload', { detail: { directory: this.filesCwd } }));
+        break;
+      }
+      case 'upload_file_to': {
+        const directory = cmd.data.directory.replace(/^\/+|\/+$/g, '');
+        window.dispatchEvent(new CustomEvent('requestFileUpload', { detail: { directory } }));
         break;
       }
       case 'apps_action': {
         this.executeAppsAction(cmd.data.op, cmd.data.app, cmd.data.job_id);
+        break;
+      }
+      case 'request_app_icons': {
+        this.prioritizeAppIcons(cmd.data.names);
         break;
       }
       case 'copy_share_link': {
@@ -1367,7 +1408,6 @@ export class CoreBridge {
                 : null;
         if (scheme) {
           safeSetStorage('theme', scheme);
-          this.hostDialogs.setDark(scheme === 'dark');
         }
         postToCore({ type: 'setColorScheme', value: scheme });
         return;
@@ -1514,6 +1554,8 @@ export class CoreBridge {
 
   private async browseFiles(path: string): Promise<void> {
     const normalized = path.replace(/^\/+|\/+$/g, '');
+    this.filesCwd = normalized;
+    this.filesBrowsed = true;
     try {
       const items = await listSessionFiles(normalized);
       if (this.disposed) return;
@@ -1542,6 +1584,31 @@ export class CoreBridge {
     this.scheduleFrame();
   }
 
+  private async createFolder(path: string): Promise<void> {
+    const normalized = path.replace(/^\/+|\/+$/g, '');
+    if (!normalized) return;
+    const folderName = normalized.split('/').pop() ?? normalized;
+    try {
+      const url = new URL('api/file-manager/mkdir', window.location.href).href;
+      await fileManagerRequest(url, { path: normalized });
+      if (this.disposed) return;
+      this.bridge.pushEvent({
+        type: 'toast',
+        level: 'success',
+        message: `Created folder ${folderName}`,
+      });
+      await this.browseFiles(this.filesCwd);
+    } catch (err) {
+      if (this.disposed) return;
+      this.bridge.pushEvent({
+        type: 'toast',
+        level: 'error',
+        message: `Failed to create folder: ${errorMessage(err)}`,
+      });
+      this.scheduleFrame();
+    }
+  }
+
   private downloadFile(path: string): void {
     const segments = path
       .replace(/^\/+/, '')
@@ -1549,7 +1616,17 @@ export class CoreBridge {
       .filter(Boolean)
       .map((seg) => encodeURIComponent(seg));
     if (segments.length === 0) return;
-    const url = withSessionToken(`${getRoutePrefix()}/api/files/${segments.join('/')}`);
+    const url = withSessionToken(['api/files', ...segments].join('/'));
+    this.triggerDownload(url);
+  }
+
+  private downloadFolder(path: string): void {
+    const normalized = path.replace(/^\/+|\/+$/g, '');
+    const url = withSessionToken(`api/file-manager/zip?path=${encodeURIComponent(normalized)}`);
+    this.triggerDownload(url);
+  }
+
+  private triggerDownload(url: string): void {
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = '';
@@ -1558,22 +1635,14 @@ export class CoreBridge {
     anchor.remove();
   }
 
-  private openHostDialog(kind: HostDialogKind): void {
-    if (document.activeElement === this.canvas) {
-      this.canvas.blur();
-    }
-    this.hostDialogs.open(kind);
-    this.syncInputCapture();
-  }
-
   private executeAppsAction(op: string, app?: string, jobId?: string): void {
-    if (op === 'open_dialog' || op === 'refresh') {
-      this.openHostDialog('apps');
-      return;
-    }
-    if (op === 'list') {
-      sendAppsRequest('list');
-      void this.ensureAppsCatalog(false);
+    if (op === 'refresh' || op === 'list') {
+      const commandEnabled = getLastServerSettings()?.command_enabled?.value === true;
+      if (commandEnabled) {
+        sendAppsRequest('list');
+      }
+      const needsRefetch = this.appsCatalogEntries.length === 0 || this.appsCatalogError !== null;
+      void this.ensureAppsCatalog(needsRefetch);
       return;
     }
     if (op === 'launch' || op === 'install' || op === 'remove' || op === 'update') {
@@ -1591,6 +1660,7 @@ export class CoreBridge {
     const catalog = appsCatalog(serverSettings, withSessionToken);
     if (!force && this.appsCatalogUrl === catalog.metadata && this.appsCatalogEntries.length > 0) {
       this.pushAppsList();
+      this.enqueueAppIcons(this.appsCatalogEntries);
       return;
     }
     if (this.appsCatalogFetching) return;
@@ -1598,6 +1668,7 @@ export class CoreBridge {
     try {
       const resp = await fetch(catalog.metadata, {
         credentials: catalog.local ? 'same-origin' : 'omit',
+        headers: catalog.local ? sessionAuthHeaders() : undefined,
         signal: AbortSignal.timeout(APPS_CATALOG_TIMEOUT_MS),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1606,15 +1677,146 @@ export class CoreBridge {
       const listed = fields(loaded).include;
       const entries = Array.isArray(listed) ? listed.filter(isCatalogApp).filter((item) => !item.disabled) : [];
       if (this.disposed) return;
+      if (this.appsCatalogUrl !== catalog.metadata) {
+        this.uploadedIcons.clear();
+        this.iconQueuedNames.clear();
+        this.iconQueue.length = 0;
+      }
       this.appsCatalogEntries = entries;
       this.appsCatalogUrl = catalog.metadata;
+      this.appsCatalogIconUrl = catalog.icon;
+      this.appsCatalogLocal = catalog.local;
+      this.appsCatalogError = null;
     } catch (err) {
       console.warn('Failed to fetch apps catalog:', err);
+      if (!this.disposed) {
+        this.appsCatalogUrl = catalog.metadata;
+        this.appsCatalogError = `Failed to load apps catalog: ${errorMessage(err)}`;
+      }
     } finally {
       this.appsCatalogFetching = false;
     }
     if (!this.disposed) {
       this.pushAppsList();
+      if (this.appsCatalogEntries.length > 0) {
+        this.enqueueAppIcons(this.appsCatalogEntries);
+      }
+    }
+  }
+
+  private prioritizeAppIcons(names: readonly string[]): void {
+    if (names.length === 0 || this.appsCatalogEntries.length === 0) return;
+    const requested = new Set(names);
+    const matching = this.appsCatalogEntries.filter((entry) => requested.has(entry.name));
+    if (matching.length > 0) {
+      this.enqueueAppIcons(matching, true);
+    }
+  }
+
+  private enqueueAppIcons(entries: readonly CatalogApp[], prioritize = false): void {
+    if (!this.appsCatalogIconUrl || entries.length === 0) return;
+    for (const entry of entries) {
+      if (!entry.icon) continue;
+      if (this.uploadedIcons.has(entry.name) || this.iconQueuedNames.has(entry.name)) continue;
+      this.iconQueuedNames.add(entry.name);
+      if (prioritize) {
+        this.iconQueue.unshift(entry);
+      } else {
+        this.iconQueue.push(entry);
+      }
+    }
+    this.pumpIconQueue();
+  }
+
+  private pumpIconQueue(): void {
+    while (!this.disposed && this.iconActiveLoads < MAX_CONCURRENT_ICON_LOADS && this.iconQueue.length > 0) {
+      const entry = this.iconQueue.shift();
+      if (!entry) break;
+      this.iconActiveLoads += 1;
+      void this.loadAndUploadAppIcon(entry).finally(() => {
+        this.iconActiveLoads -= 1;
+        this.pumpIconQueue();
+      });
+    }
+  }
+
+  private getIconCanvasCtx(): CanvasRenderingContext2D | null {
+    if (!this.iconCanvas) {
+      const canvas = document.createElement('canvas');
+      canvas.width = APP_ICON_SIZE;
+      canvas.height = APP_ICON_SIZE;
+      this.iconCanvas = canvas;
+      this.iconCtx = canvas.getContext('2d', { willReadFrequently: true });
+    }
+    return this.iconCtx;
+  }
+
+  private async loadAndUploadAppIcon(entry: CatalogApp): Promise<void> {
+    if (this.disposed || !entry.icon || !this.appsCatalogIconUrl || this.uploadedIcons.has(entry.name)) {
+      return;
+    }
+    const url = this.appsCatalogIconUrl(entry.icon);
+    if (!url) return;
+
+    try {
+      const resp = await fetch(url, {
+        credentials: this.appsCatalogLocal ? 'same-origin' : 'omit',
+        headers: this.appsCatalogLocal ? sessionAuthHeaders() : undefined,
+        mode: this.appsCatalogLocal ? 'same-origin' : 'cors',
+        signal: AbortSignal.timeout(APP_ICON_TIMEOUT_MS),
+      });
+      if (!resp.ok || this.disposed) return;
+      const blob = await resp.blob();
+      if (this.disposed || blob.size === 0) return;
+
+      const ctx = this.getIconCanvasCtx();
+      if (!ctx) return;
+
+      let bitmap: ImageBitmap | null = null;
+      let source: CanvasImageSource;
+      let srcW = 0;
+      let srcH = 0;
+      try {
+        if (typeof createImageBitmap === 'function') {
+          try {
+            bitmap = await createImageBitmap(blob);
+            source = bitmap;
+            srcW = bitmap.width;
+            srcH = bitmap.height;
+          } catch {
+            const img = await loadImageFromBlob(blob);
+            source = img;
+            srcW = img.naturalWidth || img.width;
+            srcH = img.naturalHeight || img.height;
+          }
+        } else {
+          const img = await loadImageFromBlob(blob);
+          source = img;
+          srcW = img.naturalWidth || img.width;
+          srcH = img.naturalHeight || img.height;
+        }
+        if (this.disposed || srcW <= 0 || srcH <= 0) return;
+
+        const scale = Math.min(APP_ICON_SIZE / srcW, APP_ICON_SIZE / srcH);
+        const dw = Math.max(1, Math.round(srcW * scale));
+        const dh = Math.max(1, Math.round(srcH * scale));
+        const dx = Math.floor((APP_ICON_SIZE - dw) / 2);
+        const dy = Math.floor((APP_ICON_SIZE - dh) / 2);
+
+        ctx.clearRect(0, 0, APP_ICON_SIZE, APP_ICON_SIZE);
+        ctx.drawImage(source, dx, dy, dw, dh);
+        const imageData = ctx.getImageData(0, 0, APP_ICON_SIZE, APP_ICON_SIZE);
+        const rgba = new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength);
+        const texId = this.bridge.uploadIcon(entry.name, APP_ICON_SIZE, APP_ICON_SIZE, rgba);
+        if (texId > 0) {
+          this.uploadedIcons.add(entry.name);
+          this.scheduleFrame();
+        }
+      } finally {
+        bitmap?.close();
+      }
+    } catch {
+      // Fall back silently to the pure-Rust initial medallion on CORS/404/decode errors.
     }
   }
 
@@ -1635,6 +1837,7 @@ export class CoreBridge {
         full_name: item.full_name,
         description: item.description,
         category: item.category ?? '',
+        icon: item.icon ?? '',
         installed: installedSet.has(item.name),
         running_job: pending ? String(pending.id) : null,
       });
@@ -1649,14 +1852,29 @@ export class CoreBridge {
         full_name: installedName,
         description: '',
         category: '',
+        icon: '',
         installed: true,
         running_job: pending ? String(pending.id) : null,
       });
     }
 
+    const jobs: WasmAppJobInfo[] = snap.jobs.map((job) => ({
+      id: job.id,
+      app: job.app,
+      op: job.op,
+      state: job.state,
+      phase: job.phase,
+      progress: job.progress === null ? null : Math.max(0, Math.min(1, job.progress / 100)),
+      code: job.code,
+      lines: job.lines,
+      current: job.current,
+    }));
+
     this.bridge.pushEvent({
       type: 'apps_list',
       entries,
+      jobs,
+      error: this.appsCatalogError,
       command_enabled: commandEnabled,
     });
     this.scheduleFrame();
@@ -1790,28 +2008,17 @@ export class CoreBridge {
   }
 
   private syncInputCapture(): void {
-    const captured = this.bridge.inputCaptured() || this.hostDialogs.isOpen();
-    this.applyInputCapture(captured);
+    this.applyInputCapture(this.bridge.inputCaptured());
   }
 
   private applyInputCapture(captured: boolean): void {
-    const hostOpen = this.hostDialogs.isOpen();
-    if (captured === this.lastCaptured) {
-      if (hostOpen && document.activeElement === this.canvas) {
-        this.canvas.blur();
-      }
-      return;
-    }
+    if (captured === this.lastCaptured) return;
     this.lastCaptured = captured;
     // Always keep pointerEvents = 'none' so pass-through hits reach the live stream canvas directly.
     this.canvas.style.pointerEvents = 'none';
     this.dashboardRoot.classList.toggle('allow-native-input', true);
     if (captured) {
-      if (!hostOpen) {
-        this.canvas.focus({ preventScroll: true });
-      } else if (document.activeElement === this.canvas) {
-        this.canvas.blur();
-      }
+      this.canvas.focus({ preventScroll: true });
       if (!this.audioDevicesLoaded) {
         void this.enumerateAudioDevices();
       }

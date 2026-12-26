@@ -21,7 +21,6 @@ import { isMobileClient, isSecondaryDisplay } from '@/utils';
 import { oneOf } from '../../../selkies-web-core/lib/narrow.ts';
 import { TOUCH_GAMEPAD_ID } from '../../../universal-touch-gamepad/universalTouchGamepad.ts';
 import { CoreBridge, fetchPresetsJson, resolveRustShell } from './core-bridge';
-import { mountHostDialogs } from './host-dialogs';
 import { CpuPicture, InterfacePicture, detectRealGpu } from './interface-picture';
 import {
   CURSOR_DEFAULT,
@@ -280,18 +279,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   let activePointerId: number | null = null;
   let hoverActive = false;
 
-  const hostDialogs = mountHostDialogs(dashboardRoot, {
-    initialDark: darkActive,
-    onOpenChange: (open) => {
-      if (open) {
-        activePointerId = null;
-        hoverActive = false;
-        syncCursor(false);
-      }
-      coreBridge?.notifyHostDialogChange();
-    },
-  });
-
   const hasPhysicalGamepad = (): boolean => {
     if (typeof navigator.getGamepads !== 'function') return false;
     let pads: (Gamepad | null)[];
@@ -336,7 +323,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     }
     try {
       const captured = bridge.inputCaptured();
-      const hostOpen = hostDialogs.isOpen();
       if (!physicalPadConnected && !captured) {
         prevPadButtons.clear();
         prevComboActive.clear();
@@ -372,7 +358,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
         const toggleTriggered = (guideNow && !guidePrev) || (chordNow && !chordPrev);
         prevComboActive.set(p, chordNow);
 
-        if (toggleTriggered && !hostOpen) {
+        if (toggleTriggered) {
           dispatchPadButton('guide');
           for (let i = 0; i < pad.buttons.length; i++) {
             prev[i] = pad.buttons[i]?.pressed === true;
@@ -380,7 +366,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
           continue;
         }
 
-        if (captured && !hostOpen) {
+        if (captured) {
           for (const [idx, buttonName] of STANDARD_PAD_MAP) {
             if (idx === 16) continue;
             const pressed = pad.buttons[idx]?.pressed === true;
@@ -446,7 +432,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     bridge,
     dashboardRoot,
     canvas,
-    hostDialogs,
     gpuPicture,
     cpuPicture,
     allowedShells,
@@ -576,10 +561,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   } | null = null;
 
   const onPointerDown = (event: PointerEvent): void => {
-    if (hostDialogs.isOpen()) {
-      clearMouseSuppression();
-      return;
-    }
     if (event.pointerType === 'touch') {
       if (!touchActive) {
         touchActive = true;
@@ -622,7 +603,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       y,
       button: mouseButtonOf(event.button),
     });
-    if (hit === HIT_BACKDROP_DISMISS || hostDialogs.isOpen()) {
+    if (hit === HIT_BACKDROP_DISMISS) {
       hoverActive = false;
       syncCursor(false);
     } else {
@@ -632,7 +613,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onPointerMove = (event: PointerEvent): void => {
-    if (hostDialogs.isOpen()) return;
     if (event.pointerType === 'touch') {
       if (touchStart?.captured || bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH) {
         event.stopImmediatePropagation();
@@ -664,7 +644,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onPointerRawUpdate = (event: Event): void => {
-    if (hostDialogs.isOpen()) return;
     if (!(event instanceof PointerEvent)) return;
     if (activePointerId !== null || bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH) {
       event.stopImmediatePropagation();
@@ -672,7 +651,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onPointerUp = (event: PointerEvent): void => {
-    if (hostDialogs.isOpen()) return;
     if (event.pointerType === 'touch') {
       if (touchStart?.captured || bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH) {
         event.stopImmediatePropagation();
@@ -698,11 +676,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       y,
       button: mouseButtonOf(event.button),
     });
-    syncCursor(!hostDialogs.isOpen() && bridge.hitTest(x, y) === HIT_UI_CONTROL);
+    syncCursor(bridge.hitTest(x, y) === HIT_UI_CONTROL);
   };
 
   const onPointerCancel = (event: PointerEvent): void => {
-    if (hostDialogs.isOpen()) return;
     const ownsDrag = activePointerId === event.pointerId;
     if (ownsDrag) activePointerId = null;
     const hit = bridge.hitTest(event.clientX, event.clientY);
@@ -722,22 +699,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onMouseEvent = (event: MouseEvent): void => {
-    if (hostDialogs.isOpen()) {
-      // Absorb the trailing mouseup/click from the WASM button press that opened
-      // the dialog so it cannot dismiss the newly opened dialog backdrop.
-      if (suppressMouseSequence && (event.type === 'mouseup' || event.type === 'click')) {
-        event.stopImmediatePropagation();
-        event.preventDefault();
-        if (event.type === 'click') {
-          clearMouseSuppression();
-        } else {
-          shortenMouseSuppression();
-        }
-      } else if (event.type === 'mousedown') {
-        clearMouseSuppression();
-      }
-      return;
-    }
     const overUi =
       activePointerId !== null ||
       suppressMouseSequence ||
@@ -754,7 +715,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onWheel = (event: WheelEvent): void => {
-    if (hostDialogs.isOpen()) return;
     const x = event.clientX;
     const y = event.clientY;
     const hit = bridge.hitTest(x, y);
@@ -773,7 +733,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onTouchStart = (event: TouchEvent): void => {
-    if (hostDialogs.isOpen()) return;
     if (!touchActive) {
       touchActive = true;
       syncViewport();
@@ -813,7 +772,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onTouchMove = (event: TouchEvent): void => {
-    if (hostDialogs.isOpen() || !touchStart) return;
+    if (!touchStart) return;
     let moved: Touch | null = null;
     for (let i = 0; i < event.changedTouches.length; i++) {
       const candidate = event.changedTouches[i];
@@ -837,7 +796,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onTouchEnd = (event: TouchEvent): void => {
-    if (hostDialogs.isOpen() || !touchStart) return;
+    if (!touchStart) return;
     let ended: Touch | null = null;
     for (let i = 0; i < event.changedTouches.length; i++) {
       const candidate = event.changedTouches[i];
@@ -903,7 +862,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onTouchCancel = (event: TouchEvent): void => {
-    if (hostDialogs.isOpen()) return;
     const start = touchStart;
     touchStart = null;
     if (start?.captured) {
@@ -916,18 +874,17 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (hostDialogs.isOpen()) return;
-    const key = keyCodeOf(event);
-    if (!key) return;
     const mods = {
       ctrl: event.ctrlKey,
       shift: event.shiftKey,
       alt: event.altKey,
       meta: event.metaKey,
     };
+    const key = keyCodeOf(event);
     const isMenuToggleChord =
       mods.ctrl &&
       mods.shift &&
+      key !== null &&
       typeof key !== 'string' &&
       (key.char === 'm' || key.char === 'M');
     if (isMenuToggleChord && event.defaultPrevented) {
@@ -938,9 +895,32 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
 
     const isGlobalChord =
       isMenuToggleChord ||
-      (mods.ctrl && mods.shift && typeof key !== 'string' && (key.char === 'p' || key.char === 'P'));
+      (mods.ctrl &&
+        mods.shift &&
+        key !== null &&
+        typeof key !== 'string' &&
+        (key.char === 'p' || key.char === 'P'));
 
-    if (!isGlobalChord && !bridge.inputCaptured()) return;
+    const captured = bridge.inputCaptured();
+    if (!isGlobalChord && !captured) return;
+
+    const isPrintableText =
+      !isGlobalChord &&
+      captured &&
+      !mods.ctrl &&
+      !mods.alt &&
+      !mods.meta &&
+      !event.isComposing &&
+      Array.from(event.key).length === 1;
+
+    if (isPrintableText) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      coreBridge?.dispatchInput({ kind: 'text_input', text: event.key });
+      return;
+    }
+
+    if (!key) return;
     event.stopImmediatePropagation();
     event.preventDefault();
     coreBridge?.dispatchInput({ kind: 'key_press', key, mods });
@@ -1003,7 +983,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       window.removeEventListener('touchend', onTouchEnd, { capture: true });
       window.removeEventListener('touchcancel', onTouchCancel, { capture: true });
       window.removeEventListener('keydown', onKeyDown, { capture: true });
-      hostDialogs.dispose();
       coreBridge?.dispose();
       gpuPicture?.dispose();
       cpuPicture?.dispose();
