@@ -529,6 +529,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/windows.yaml
+    with:
+      tests: true
 
   wheel-smoke:
     name: Smoke test the wheel
