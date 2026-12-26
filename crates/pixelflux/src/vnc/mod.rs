@@ -476,7 +476,7 @@ impl VncCapture {
         let text = entries
             .iter()
             .find(|(mime, _)| mime.starts_with("text/plain"))
-            .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+            .map(|(_, data)| clipboard::start_of(&String::from_utf8_lossy(data)))
             .ok_or_else(|| {
                 Error::Unavailable("a VNC server's clipboard takes text alone".into())
             })?;

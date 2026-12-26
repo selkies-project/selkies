@@ -9,8 +9,10 @@
 //! them to the connection in that order.
 //!
 //! A pointer's motion replaces the motion queued before it, so a slow link delivers where the
-//! pointer is rather than where it was; presses, releases, and keys are never dropped. A queue
-//! that fills all the same belongs to a server that reads nothing, and ends the connection.
+//! pointer is rather than where it was, and a text for the clipboard the one queued right before
+//! it; presses, releases, and keys are never dropped. A queue that fills all the same, by its
+//! messages or the texts among them, belongs to a server that reads nothing, and ends the
+//! connection.
 //!
 //! The same thread watches for updates that stop coming. A server may lose the update it owed:
 //! a virtual machine that replaces its display surface, as a switch to a login screen does,
@@ -38,6 +40,8 @@ use super::transport::{Outgoing, Switch};
 
 /// The most messages queued before the connection counts as dead.
 const MAX_QUEUED: usize = 4096;
+/// And the most bytes of texts among them.
+const MAX_TEXTS: usize = 32 << 20;
 /// How often a still queue looks for a stall.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -270,7 +274,18 @@ impl Outbox {
                 queue.messages.pop_back();
             }
         }
-        if queue.messages.len() >= MAX_QUEUED {
+        let mut full = queue.messages.len() >= MAX_QUEUED;
+        if let Outbound::Text(text) = &message {
+            if matches!(queue.messages.back(), Some(Outbound::Text(_))) {
+                queue.messages.pop_back();
+            }
+            let waiting = queue.messages.iter().map(|message| match message {
+                Outbound::Text(text) => text.len(),
+                _ => 0,
+            });
+            full |= waiting.sum::<usize>() + text.len() > MAX_TEXTS;
+        }
+        if full {
             drop(queue);
             self.cut();
             return false;
@@ -567,6 +582,32 @@ mod tests {
                 pointer(9, 0)
             ]
         );
+    }
+
+    /// A clipboard has one text: the one copied last, unless a key may have pasted the one before.
+    #[test]
+    fn texts_a_server_does_not_take_are_held_up_to_a_bound() {
+        let outbox = opened();
+        let key = Outbound::Key {
+            keysym: 0x61,
+            down: true,
+            number: None,
+        };
+        let text = |n: usize| Outbound::Text(n.to_string());
+        for n in 1..=3 {
+            assert!(outbox.push(text(n)));
+        }
+        outbox.push(key.clone());
+        outbox.push(text(4));
+        let sent: Vec<Outbound> = outbox.lock().messages.drain(..).collect();
+        assert_eq!(sent, [text(3), key.clone(), text(4)]);
+
+        let long = "x".repeat(1 << 20);
+        let taken = (0..200)
+            .filter(|_| outbox.push(Outbound::Text(long.clone())) && outbox.push(key.clone()))
+            .count();
+        assert_eq!(taken, 32, "MiB wait");
+        assert!(outbox.next().is_err(), "the connection goes on");
     }
 
     #[test]
