@@ -53,7 +53,7 @@ jobs:
             -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(2)
           $signed = Set-AuthenticodeSignature package/selkies-pads.cat $certificate -HashAlgorithm SHA256
           if (-not $signed.SignerCertificate) { throw "the catalog was not signed: $($signed.StatusMessage)" }
-          Export-Certificate $certificate -FilePath package/throwaway.cer | Out-Null
+          Export-Certificate -Cert $certificate -FilePath package/throwaway.cer | Out-Null
           Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
       - name: Build the tests
         shell: pwsh
