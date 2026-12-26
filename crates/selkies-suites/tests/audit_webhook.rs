@@ -280,6 +280,9 @@ async fn a_stalled_collector_does_not_pace_the_transfers() {
 /// acking each. Each paste is one audit event, so a run against a collector that never answers
 /// is what a POST on the event loop would show up in.
 async fn frames_while_pasting(server: &Server) -> usize {
+    // A motion of its own: a hardware encoder sends frames between two of its steps as well, and
+    // how many depends on how long the motion has run.
+    let motion = Damage::start(&test_display());
     let page = Client::connect(server, "").await;
     page.send(&format!(
         "SETTINGS,{}",
@@ -309,6 +312,7 @@ async fn frames_while_pasting(server: &Server) -> usize {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     page.close().await;
+    drop(motion);
     seen
 }
 
@@ -321,13 +325,11 @@ async fn the_audit_channel_costs_the_stream_no_frames() {
     // The stream's own rate, with the channel off and then on against a collector that never
     // answers: an event that reached the loop would cost frames here.
     let server = audited("quiet", &folder, None).await;
-    let motion = Damage::start(&test_display());
     let quiet = frames_while_pasting(&server).await;
     let mut logs = server.stop().await;
     collector.stall(true);
     let server = audited("audited", &folder, Some(&collector)).await;
     let with_audit = frames_while_pasting(&server).await;
-    drop(motion);
     collector.stall(false);
     checks.check(
         "the audit channel costs the stream no frames",

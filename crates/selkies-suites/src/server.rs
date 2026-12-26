@@ -216,7 +216,7 @@ impl Launch {
             socket: self.socket,
             status_path,
             log,
-            last_page: std::sync::Mutex::new(None),
+            last_page: Mutex::new(None),
             pages: std::sync::Mutex::new(Vec::new()),
             _turn: turn,
         }
@@ -258,8 +258,8 @@ pub struct Server {
     /// names (`SELKIES_SUBFOLDER`), since a subfolder deployment moves every route.
     status_path: String,
     log: PathBuf,
-    /// When the last page set out to connect.
-    last_page: std::sync::Mutex<Option<Instant>>,
+    /// The connecting page's turn, holding when the server answered the last page.
+    last_page: Mutex<Option<Instant>>,
     /// The pages that connected, for [`Server::stop`] to close.
     pages: std::sync::Mutex<Vec<PageSender>>,
     _turn: MutexGuard<'static, ()>,
@@ -281,20 +281,17 @@ impl Server {
         format!("ws://127.0.0.1:{}/api/websockets{query}", self.port)
     }
 
-    /// Wait until a page may connect without being taken for a reconnect storm
-    /// ([`BETWEEN_PAGES`]), and count the page that asked as the latest.
-    pub(crate) async fn page_turn(&self) {
-        let ready = {
-            let mut last = self
-                .last_page
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ready =
-                last.map_or_else(Instant::now, |at| (at + BETWEEN_PAGES).max(Instant::now()));
-            *last = Some(ready);
-            ready
-        };
-        tokio::time::sleep_until(ready.into()).await;
+    /// Wait until a page may connect without being taken for a reconnect storm: until
+    /// [`BETWEEN_PAGES`] after the server answered the last one. The page holds the turn while it
+    /// connects and leaves the time of its own answer in it, because the server counts a
+    /// connection from its handshake, which a page that connects while the server still probes
+    /// the GPU waits for.
+    pub(crate) async fn page_turn(&self) -> MutexGuard<'_, Option<Instant>> {
+        let last = self.last_page.lock().await;
+        if let Some(answered) = *last {
+            tokio::time::sleep_until((answered + BETWEEN_PAGES).into()).await;
+        }
+        last
     }
 
     /// The server's exit status once it has exited.
@@ -689,4 +686,62 @@ fn pulse_server() -> Option<String> {
     info.lines()
         .find_map(|line| line.strip_prefix("Server String:"))
         .map(|address| address.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::SinkExt;
+    use tokio_websockets::{Message, ServerBuilder};
+
+    use super::*;
+    use crate::Client;
+
+    /// The second page stays clear of the reconnect debounce where the first one's handshake was
+    /// held, as a server that still probes its GPU holds it.
+    #[tokio::test]
+    async fn a_page_keeps_its_distance_from_the_last_ones_answer() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("a loopback port");
+        let mut process = Command::new("sleep");
+        process.arg("60");
+        tie_to_this_thread(&mut process);
+        let child = process.spawn().expect("a process for the server to own");
+        let server = Server {
+            pid: child.id(),
+            child: std::sync::Mutex::new(child),
+            port: listener.local_addr().expect("the port").port(),
+            socket: None,
+            status_path: String::new(),
+            log: PathBuf::new(),
+            last_page: Mutex::new(None),
+            pages: std::sync::Mutex::new(Vec::new()),
+            _turn: SESSION.lock().await,
+        };
+        let answering = async {
+            let mut handshakes = Vec::new();
+            for held in [BETWEEN_PAGES, Duration::ZERO] {
+                let (stream, _) = listener.accept().await.expect("a page");
+                tokio::time::sleep(held).await;
+                let (_, mut page) = ServerBuilder::new()
+                    .accept(stream)
+                    .await
+                    .expect("a WebSocket");
+                handshakes.push(Instant::now());
+                page.send(Message::text("MODE websockets"))
+                    .await
+                    .expect("the page takes its first message");
+            }
+            handshakes[1] - handshakes[0]
+        };
+        let connecting = async {
+            let first = Client::connect(&server, "").await;
+            (first, Client::connect(&server, "").await)
+        };
+        let (apart, _pages) = tokio::join!(answering, connecting);
+        assert!(
+            apart >= Duration::from_millis(500),
+            "handshakes {apart:?} apart"
+        );
+    }
 }
