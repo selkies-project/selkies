@@ -22,6 +22,7 @@
   <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
   <application android:label="Selkies Client" android:icon="@mipmap/icon" android:hasCode="true"
       android:allowBackup="false" android:extractNativeLibs="false"
+      android:usesCleartextTraffic="false"
       android:theme="@style/Client">
     <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask"
         android:configChanges="mcc|mnc|locale|layoutDirection|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale|colorMode|fontWeightAdjustment|grammaticalGender">
