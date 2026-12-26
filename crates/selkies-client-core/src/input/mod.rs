@@ -6,6 +6,7 @@
 
 //! Keyboard, pointer, configurable grab shortcut, gamepad, and clipboard state engines.
 
+pub mod backlog;
 pub mod clipboard;
 pub mod copies;
 pub mod encoder;
@@ -15,6 +16,7 @@ pub mod grab;
 pub mod keyboard;
 pub mod wheel;
 
+pub use backlog::{Backlog, Waits};
 pub use clipboard::{
     CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardContent, ClipboardEncoder,
     ClipboardPayload, ClipboardReceiver,

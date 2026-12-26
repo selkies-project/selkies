@@ -36,7 +36,7 @@ use selkies_client_core::display::RemoteDisplay;
 use selkies_client_core::http::{BrowseResponse, RecordingStatus, SelkiesHttpClient, Source};
 use selkies_client_core::input::copies::send_copies;
 use selkies_client_core::input::{
-    GamepadStateTracker, GrabController, RateControlMode, RumbleCommand, encoder,
+    Backlog, GamepadStateTracker, GrabController, RateControlMode, RumbleCommand, Waits, encoder,
 };
 use selkies_client_core::monitors::{
     DISPLAYS, DisplayGeometry, HostDisplays, MonitorTopology, PRIMARY_DISPLAY_ID, displays_of,
@@ -350,6 +350,19 @@ enum SessionCommand {
     Disconnect,
 }
 
+impl Waits for SessionCommand {
+    fn verb(&self) -> Option<&str> {
+        match self {
+            Self::SendControl(verb) => Some(verb),
+            _ => None,
+        }
+    }
+
+    fn of(verb: String) -> Self {
+        Self::SendControl(verb)
+    }
+}
+
 /// One application entry parsed from a Selkies proot-apps YAML catalog (`metadata.yml`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CatalogAppRecord {
@@ -537,6 +550,8 @@ pub struct FrontController {
     copied_files: Copies,
     runtime: Arc<Runtime>,
     session: Option<ActiveSession>,
+    /// What the session's queue had no room for.
+    backlog: Mutex<Backlog<SessionCommand>>,
     sealskin_client: Option<Arc<SealSkinClient>>,
     sealskin_sessions: Vec<SessionInfo>,
     active_sealskin_session_id: Option<String>,
@@ -787,6 +802,7 @@ impl FrontController {
             copied_files,
             runtime,
             session: None,
+            backlog: Mutex::default(),
             sealskin_client: None,
             sealskin_sessions: Vec::new(),
             active_sealskin_session_id: None,
@@ -1413,6 +1429,7 @@ impl FrontController {
             .await;
         });
 
+        *self.backlog.lock() = Backlog::default();
         self.session = Some(ActiveSession {
             config,
             cmd_tx,
@@ -1560,6 +1577,7 @@ impl FrontController {
 
     /// Gracefully disconnects any active session and returns to [`FrontMode::Hub`].
     pub fn disconnect(&mut self) {
+        *self.backlog.lock() = Backlog::default();
         if let Some(session) = self.session.take() {
             let _ = session.cmd_tx.try_send(SessionCommand::Disconnect);
         }
@@ -1650,18 +1668,19 @@ impl FrontController {
     }
 
     fn say(&self, verb: String) {
+        self.order(SessionCommand::SendControl(verb));
+    }
+
+    /// Has the session do what is asked once it can, in its order.
+    fn order(&self, command: SessionCommand) {
         if let Some(session) = &self.session {
-            let _ = session.cmd_tx.try_send(SessionCommand::SendControl(verb));
+            self.backlog.lock().say(&session.cmd_tx, command);
         }
     }
 
     /// Sends a structured `SETTINGS,{json}` map to the active session (non-blocking).
     pub fn send_settings(&self, settings: Map<String, Value>) {
-        if let Some(session) = &self.session {
-            let _ = session
-                .cmd_tx
-                .try_send(SessionCommand::SendSettings(settings));
-        }
+        self.order(SessionCommand::SendSettings(settings));
     }
 
     /// Routes a normalized [`UiInput`] through [`SelkiesUi`] and executes every emitted
@@ -2754,6 +2773,7 @@ impl FrontController {
         self.end_chord(Instant::now());
 
         if let Some(session) = self.session.as_mut() {
+            self.backlog.lock().go(&session.cmd_tx);
             newest_frame = session.latest_video.lock().take();
             while let Ok(update) = session.update_rx.try_recv() {
                 updates.push(update);
@@ -4941,6 +4961,65 @@ mod tests {
                 r#"{"audio_bitrate":96000,"picked":["audio_bitrate"]}"#
             ]
         );
+    }
+
+    /// The session's task waits for a connection that takes nothing, and its queue is full.
+    #[test]
+    fn what_ends_while_the_session_stands_has_ended_once_it_goes_on() {
+        let dir = TempDirGuard::new("stands");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(3);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &front.painter);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("https://host.example"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::default(),
+        });
+        front.focused = true;
+        for x in 0..1000 {
+            front.send_control(encoder::mouse_absolute(x, 0, 1, 0));
+        }
+        front.send_control(encoder::mouse_absolute(1000, 0, 0, 0));
+        for verb in ["kd,65507", "kd,99", "ku,99", "ku,65507"] {
+            front.send_control(verb.to_owned());
+        }
+        let picked = json!({ "encoder": "vp8enc" });
+        front.send_settings(picked.as_object().cloned().unwrap_or_default());
+
+        let mut heard = Vec::new();
+        while let Ok(command) = cmd_rx.try_recv() {
+            heard.push(match command {
+                SessionCommand::SendControl(verb) => verb,
+                SessionCommand::SendSettings(map) => Value::Object(map).to_string(),
+                _ => "something else".to_owned(),
+            });
+            front.poll_session_events();
+        }
+        // The queue takes three, and of what waits behind it the first place and the last matter.
+        let due = [
+            "m,0,0,1,0",
+            "m,1,0,1,0",
+            "m,2,0,1,0",
+            "m,3,0,1,0",
+            "m,999,0,1,0",
+            "m,1000,0,0,0",
+            "kd,65507",
+            "kd,99",
+            "ku,99",
+            "ku,65507",
+            r#"{"encoder":"vp8enc"}"#,
+        ];
+        assert_eq!(heard, due);
     }
 
     #[test]

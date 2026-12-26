@@ -10,11 +10,13 @@
 
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::carrier::Carrier;
 use crate::decode::DecodedFrame;
+use crate::input::Backlog;
 use crate::picture::{Pictures, Told};
 use crate::stills::{StillChange, Stills};
 use crate::transport::NativeTransport as _;
@@ -38,6 +40,8 @@ pub enum DisplayEvent {
 #[derive(Debug)]
 pub struct RemoteDisplay {
     says: mpsc::Sender<String>,
+    /// What found no room there.
+    backlog: Mutex<Backlog<String>>,
     events: mpsc::Receiver<DisplayEvent>,
 }
 
@@ -59,18 +63,22 @@ impl RemoteDisplay {
             let _ = tells.send(DisplayEvent::Ended(ended)).await;
             wake();
         });
-        RemoteDisplay { says, events }
-    }
-
-    /// Say `verb` on the display's connection.
-    pub fn say(&self, verb: String) {
-        if self.says.try_send(verb).is_err() {
-            log::debug!("the display takes no more input");
+        RemoteDisplay {
+            says,
+            backlog: Mutex::default(),
+            events,
         }
     }
 
-    /// The next event that has come already.
+    /// Say `verb` on the display's connection, once that takes it.
+    pub fn say(&self, verb: String) {
+        self.backlog.lock().say(&self.says, verb);
+    }
+
+    /// The next event that has come already. Asked for now and then, which also sends on what
+    /// waited for the connection.
     pub fn try_next(&mut self) -> Option<DisplayEvent> {
+        self.backlog.lock().go(&self.says);
         self.events.try_recv().ok()
     }
 
@@ -152,4 +160,37 @@ async fn serve(
     }
     let _ = connection.close().await;
     why
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_display_that_stands_is_told_that_the_button_came_up() {
+        let (says, mut verbs) = mpsc::channel(2);
+        let (_tells, events) = mpsc::channel(1);
+        let mut display = RemoteDisplay {
+            says,
+            backlog: Mutex::default(),
+            events,
+        };
+        for x in 0..500 {
+            display.say(format!("m,{x},0,1,0"));
+        }
+        display.say("m,500,0,0,0".to_owned());
+        let mut heard = Vec::new();
+        while let Ok(verb) = verbs.try_recv() {
+            heard.push(verb);
+            assert!(display.try_next().is_none());
+        }
+        let due = [
+            "m,0,0,1,0",
+            "m,1,0,1,0",
+            "m,2,0,1,0",
+            "m,499,0,1,0",
+            "m,500,0,0,0",
+        ];
+        assert_eq!(heard, due);
+    }
 }
