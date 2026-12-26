@@ -22,15 +22,21 @@
 //! congestion steer (`WsService::backpressure_check`), and its frames go re-framed to that
 //! depth ([`shed_red`]), the newest blocks kept. A frame of the shared stream stays as it is
 //! for every other socket, and a socket at the capture's depth is handed the shared bytes.
+//!
+//! While the capture sends raw PCM, a socket whose page has not said it takes any
+//! (`Client::takes_pcm`) is sent Opus made of it here ([`OpusCopy`]): one that joins hears the
+//! stream from its first packet, whatever it speaks, and the capture restarts for nobody before
+//! the engine's gate has heard the page out.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use log::debug;
+use pcmflux::PushAudioEncoder;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::audio::{AudioPacket, red_step};
+use crate::audio::{AudioPacket, FrameOwner, opus_capture_settings, red_step};
 use crate::ws::client::{Client, ClientId, Frame};
 
 /// The second byte's bit pcmflux sets where a sound ends, apart from the block count.
@@ -157,16 +163,63 @@ impl RedShed {
     }
 }
 
+/// Plain Opus made of the capture's raw PCM, packet for packet, for the sockets whose pages have
+/// not said they take PCM. Coding a packet takes a fraction of a millisecond, so it runs where the
+/// frames are fanned out, and only while such a socket listens: a second at the most, after which
+/// the engine's gate has the capture itself send what every page takes.
+#[derive(Default)]
+struct OpusCopy {
+    /// The encoder, with the channels and the samples of a packet it was opened for.
+    encoder: Option<(PushAudioEncoder, u8, usize)>,
+    samples: Vec<f32>,
+}
+
+impl OpusCopy {
+    /// The messages that say in Opus at `bps` what `packet` says in PCM: one, two where a sound
+    /// ends (its mark and its last frame), or none where the encoder cannot be opened.
+    fn code(&mut self, packet: &AudioPacket, bps: i32) -> Vec<Bytes> {
+        self.samples.clear();
+        let pcm = packet.data.get(2..).unwrap_or_default();
+        self.samples.extend(
+            pcm.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|s| f32::from_le_bytes(*s)),
+        );
+        let shape = (packet.channels, self.samples.len());
+        if self.encoder.as_ref().map(|(_, c, n)| (*c, *n)) != Some(shape) {
+            let ms = shape.1 as f64 / f64::from(shape.0.max(1)) / 48.0;
+            let settings = opus_capture_settings(None, i32::from(shape.0), bps, ms);
+            self.encoder = PushAudioEncoder::new(settings)
+                .inspect_err(|e| debug!(target: "ws", "No Opus copy of the PCM stream: {e}."))
+                .ok()
+                .map(|encoder| (encoder, shape.0, shape.1));
+        }
+        let mut coded = Vec::new();
+        if let Some((encoder, ..)) = &mut self.encoder {
+            encoder.push_f32(&self.samples, |frame| {
+                if frame.channels() == packet.channels {
+                    coded.push(Bytes::from_owner(FrameOwner(frame)));
+                }
+            });
+        }
+        coded
+    }
+}
+
 /// Who a frame goes to, and who leaves the registry for a dead socket.
 pub trait AudioTargets: Send + Sync + 'static {
     /// The sockets the stream serves right now.
     fn audio_targets(&self) -> Vec<Arc<Client>>;
+    /// The bitrate the stream's Opus is coded at.
+    fn audio_bitrate(&self) -> i32;
     /// A socket died under a send.
     fn audio_socket_died(&self, client: ClientId);
 }
 
 /// Fan `rx`'s frames out until the channel closes.
 pub async fn run_fanout<T: AudioTargets>(host: Arc<T>, mut rx: broadcast::Receiver<AudioPacket>) {
+    let mut copy = OpusCopy::default();
     loop {
         let packet = match rx.recv().await {
             Ok(packet) => packet,
@@ -179,25 +232,43 @@ pub async fn run_fanout<T: AudioTargets>(host: Arc<T>, mut rx: broadcast::Receiv
         if packet.companion || packet.data.is_empty() {
             continue;
         }
-        for client in host.audio_targets() {
+        let targets = host.audio_targets();
+        let pcm = matches!(packet.data[..], [0x01, flags, ..] if flags & AUDIO_PCM != 0);
+        let opus = if pcm && targets.iter().any(|c| !c.takes_pcm()) {
+            copy.code(&packet, host.audio_bitrate())
+        } else {
+            if pcm {
+                copy.encoder = None;
+            }
+            Vec::new()
+        };
+        for client in targets {
             if client.closed() {
                 host.audio_socket_died(client.id);
                 continue;
             }
-            let data = client
-                .red_depth()
-                .and_then(|depth| shed_red(&packet.data, depth))
-                .unwrap_or_else(|| packet.data.clone());
-            let Ok(wait) = client.send_audio_later(Frame::Binary(data)) else {
-                host.audio_socket_died(client.id);
-                continue;
+            let own;
+            let frames = if pcm && !client.takes_pcm() {
+                &opus[..]
+            } else {
+                own = client
+                    .red_depth()
+                    .and_then(|depth| shed_red(&packet.data, depth))
+                    .unwrap_or_else(|| packet.data.clone());
+                std::slice::from_ref(&own)
             };
-            let (host, id) = (host.clone(), client.id);
-            tokio::spawn(async move {
-                if wait.await.is_err() {
-                    host.audio_socket_died(id);
-                }
-            });
+            for data in frames {
+                let Ok(wait) = client.send_audio_later(Frame::Binary(data.clone())) else {
+                    host.audio_socket_died(client.id);
+                    break;
+                };
+                let (host, id) = (host.clone(), client.id);
+                tokio::spawn(async move {
+                    if wait.await.is_err() {
+                        host.audio_socket_died(id);
+                    }
+                });
+            }
         }
     }
 }
@@ -219,6 +290,9 @@ mod tests {
     impl AudioTargets for Host {
         fn audio_targets(&self) -> Vec<Arc<Client>> {
             self.clients.lock().clone()
+        }
+        fn audio_bitrate(&self) -> i32 {
+            128_000
         }
         fn audio_socket_died(&self, client: ClientId) {
             self.clients.lock().retain(|c| c.id != client);
@@ -597,6 +671,65 @@ mod tests {
         tx.send(frame(false)).unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(page.sent.lock().len(), 1);
+        task.abort();
+    }
+
+    /// A page that has not said it takes PCM hears a PCM stream in Opus from the packet it joins
+    /// at, the sound's end marked, and PCM once it has said so; the page beside it is sent the
+    /// capture's own bytes throughout.
+    #[tokio::test]
+    async fn a_page_that_said_nothing_of_pcm_is_sent_opus_from_its_first_packet() {
+        let pages = [9, 10].map(|id| crate::ws::client::testing::Page::new(id, "controller"));
+        pages[0].client.set_takes_pcm(true);
+        let host = Arc::new(Host {
+            clients: Mutex::new(pages.iter().map(|p| p.client.clone()).collect()),
+        });
+        let (tx, rx) = broadcast::channel(8);
+        let task = tokio::spawn(run_fanout(host, rx));
+        let packet = |flags: u8, level: f32| {
+            let mut data = vec![0x01, AUDIO_PCM | flags];
+            for i in 0..960 {
+                data.extend_from_slice(&((i as f32 * 0.07).sin() * level).to_le_bytes());
+            }
+            AudioPacket {
+                data: Bytes::from(data),
+                pts: 0,
+                rtp_pts: 0,
+                channels: 2,
+                companion: false,
+            }
+        };
+        let heard = |page: usize| -> Vec<(u8, usize)> {
+            let sent = pages[page].sent.lock();
+            sent.iter()
+                .map(|f| match f {
+                    Frame::Binary(b) => (b[1], b.len()),
+                    _ => (0xff, 0),
+                })
+                .collect()
+        };
+        let settle = || tokio::time::sleep(Duration::from_millis(60));
+        tx.send(packet(0, 0.5)).unwrap();
+        tx.send(packet(0, 0.5)).unwrap();
+        tx.send(packet(AUDIO_QUIET, 0.0)).unwrap();
+        settle().await;
+        let raw = 2 + 960 * 4;
+        assert_eq!(
+            heard(0),
+            [
+                (AUDIO_PCM, raw),
+                (AUDIO_PCM, raw),
+                (AUDIO_PCM | AUDIO_QUIET, raw)
+            ]
+        );
+        let opus = heard(1);
+        let flags: Vec<u8> = opus.iter().map(|(flags, _)| *flags).collect();
+        assert_eq!(flags, [0, 0, AUDIO_QUIET, AUDIO_QUIET], "{opus:?}");
+        assert!(opus.iter().all(|(_, len)| *len < 600), "{opus:?}");
+        pages[1].client.set_takes_pcm(true);
+        tx.send(packet(0, 0.5)).unwrap();
+        settle().await;
+        assert_eq!(heard(1).last(), Some(&(AUDIO_PCM, raw)));
         task.abort();
     }
 }

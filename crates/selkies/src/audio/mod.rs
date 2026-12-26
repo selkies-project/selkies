@@ -57,6 +57,7 @@ use pcmflux::AudioCaptureSettings;
 pub use control::{AudioControl, BackendKind, PulseNode, ensure_capture_sink};
 #[cfg(target_os = "linux")]
 pub use control::{AudioControlError, Connector, ControlBackend, PactlRunner, parse_pactl_list};
+pub(crate) use engine::FrameOwner;
 pub use engine::{
     AUDIO_RED_DISTANCE, AUDIO_SHARE, AudioCapability, AudioDecodes, AudioEngine, AudioGuard,
     AudioPacket, ClientId, Framing, HEALTH_INTERVAL, HealthCheck, HealthMonitor, PtsClock,

@@ -482,6 +482,8 @@ pub struct Client {
     stale_audio: AtomicU64,
     /// The audio bytes the writer has handed the socket.
     audio_written: AtomicU64,
+    /// Whether the page has said it takes raw PCM (`ws::audio`).
+    takes_pcm: AtomicBool,
     /// The RED depth this socket's path takes (`ws::audio`).
     pub red: Mutex<RedShed>,
     /// What the path still holds of what the writer handed it, and the writer's wake for
@@ -560,6 +562,7 @@ impl Client {
             opening_ping: watch::Sender::new(false),
             stale_audio: AtomicU64::new(0),
             audio_written: AtomicU64::new(0),
+            takes_pcm: AtomicBool::new(false),
             red: Mutex::new(RedShed::default()),
             flight: Mutex::new(Flight::default()),
             flight_wake: Notify::new(),
@@ -867,6 +870,16 @@ impl Client {
     /// The audio bytes the writer has handed this socket.
     pub fn audio_written(&self) -> u64 {
         self.audio_written.load(Ordering::Relaxed)
+    }
+
+    /// Whether the page has said it takes raw PCM.
+    pub fn takes_pcm(&self) -> bool {
+        self.takes_pcm.load(Ordering::Relaxed)
+    }
+
+    /// The page's word on raw PCM.
+    pub fn set_takes_pcm(&self, takes: bool) {
+        self.takes_pcm.store(takes, Ordering::Relaxed);
     }
 
     /// The RED depth this socket's audio is re-framed to now, `None` for the capture's own.

@@ -182,7 +182,7 @@ pub struct AudioPacket {
 }
 
 /// The frame as the owner a `Bytes` borrows from; dropping it returns the buffer to pcmflux.
-struct FrameOwner(AudioFrame);
+pub(crate) struct FrameOwner(pub(crate) AudioFrame);
 
 impl AsRef<[u8]> for FrameOwner {
     fn as_ref(&self) -> &[u8] {

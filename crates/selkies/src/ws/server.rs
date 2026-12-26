@@ -6389,6 +6389,10 @@ impl AudioTargets for WsService {
             .collect()
     }
 
+    fn audio_bitrate(&self) -> i32 {
+        i32::try_from(self.st.lock().seeds.audio_bitrate).unwrap_or(128_000)
+    }
+
     fn audio_socket_died(&self, client: ClientId) {
         self.discard(&[client]);
     }

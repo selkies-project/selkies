@@ -1000,6 +1000,7 @@ impl Connection {
     /// nothing.
     fn say_audio(&mut self, decodes: AudioDecodes) {
         if !std::mem::replace(&mut self.audio_said, true) {
+            self.client.set_takes_pcm(decodes.pcm);
             self.service
                 .deps
                 .audio
