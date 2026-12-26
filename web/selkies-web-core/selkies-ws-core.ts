@@ -7538,7 +7538,8 @@ function initWebsockets(): void {
     const names = Object.keys(JPEG_ROUTES).filter((n: string): boolean =>
       (n !== 'imagedecoder' || typeof ImageDecoder !== 'undefined')
       && (n !== 'bitmap' || typeof createImageBitmap === 'function')
-      && (n !== 'img' || typeof Image !== 'undefined'));
+      // An element cannot go to the worker that composites the stripes.
+      && (n !== 'img' || (typeof Image !== 'undefined' && !ensureStripeWorker())));
     if (names.length <= 1) return names[0] || null;
     const LANES = 8, ROUNDS = 2, SW = 1920, SH = 136;
     let samples, sink;
