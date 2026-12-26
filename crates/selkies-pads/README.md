@@ -37,7 +37,7 @@ infra/windows/msi.sh out 1.2.3
 
 ## Turn it on in the releases
 
-One variable does it: set `SELKIES_GAMEPAD_DRIVER_PACKAGE` to the folder of the signed package at the step **Build the programs** of `.github/workflows/windows.yaml`. `infra/windows/build.sh` then builds the server with the feature and puts the package beside it, and `infra/windows/msi.sh` packs it and offers it as a choice that is off. Do so once `gamepad-driver.yaml` has passed, a Windows 11 has shown XInput (GitHub's runner is a Windows Server, which has no filter for it), and a publisher signs the catalog. The documentation follows by hand: `OWN_GAMEPAD_DRIVER` of `crates/selkies/src/settings/mod.rs` takes the place of the table's entry, from which `docs/settings.md` is generated, and `docs/windows-drivers.md` tells the users what follows here.
+One variable does it: set `SELKIES_GAMEPAD_DRIVER_PACKAGE` to the folder of the signed package at the step **Build the programs** of `.github/workflows/windows.yaml`. `infra/windows/build.sh` then builds the server with the feature and puts the package beside it, and `infra/windows/msi.sh` packs it and offers it as a choice that is off. Do so once `gamepad-driver.yaml` has passed, a Windows 11 without test signing has shown that it installs and has XInput (GitHub's runner is a Windows Server, which has no filter for it, and has test signing on), and a publisher signs the catalog. The documentation follows by hand: `OWN_GAMEPAD_DRIVER` of `crates/selkies/src/settings/mod.rs` takes the place of the table's entry, from which `docs/settings.md` is generated, and `docs/windows-drivers.md` tells the users what follows here.
 
 ## What users have to know then
 
