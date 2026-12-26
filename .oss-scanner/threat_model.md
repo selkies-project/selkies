@@ -98,7 +98,9 @@
   connects to where `CaptureSettings::vnc_url` names one (`SELKIES_VNC_URL`, its login `SELKIES_VNC_USERNAME` and
   `SELKIES_VNC_PASSWORD`; no client reads or sets any, and the diagnostics leave them out). A controller's keys, pointer, clipboard text, and
   size then go to that server under the rules they pass for this host's desktop, and never to that desktop
-  (`crates/selkies/src/remote`). The operator picks the server and nobody else does, but its
+  (`crates/selkies/src/remote`). A login that server refused is not sent again by itself: a page asks for one more
+  attempt (the `vnc` verb, controller-only, held to secure mode's input token like `cmd`), and is told the kind of the
+  refusal alone. The operator picks the server and nobody else does, but its
   bytes are not trusted, so every size, length, and compressed stream decodes within a fixed bound or ends the
   connection, and the text it gives the log or an error is one printable line. The server's password is never
   logged. Over TLS (`wss://`, VeNCrypt with a certificate) the server's certificate is checked against its host and the

@@ -11,8 +11,9 @@
 //! that comes back. So it is tried again for as long as the capture runs, the first connection as
 //! any later one: half a second apart at first and up to [`MAX_BACKOFF`], the wait starting over
 //! once a connection held for a while, with the last picture on screen where there was one. A
-//! refusal that would be the same every time ([`Failure::Refused`]) ends the capture with the
-//! server's reason, which is the start's answer where it is the first. So does a server that turns
+//! refusal that would be the same every time ([`Failure::Login`], [`Failure::Certificate`],
+//! [`Failure::Refused`]) ends the capture with the server's reason, which is the start's answer
+//! where it is the first. So does a server that turns
 //! the client away before a connection ever stood ([`Failure::TurnedAway`]): it may hold the
 //! address off for passwords it refused before, and an attempt nobody asked for would add to them.
 //! Once one stood, the login was right, and the server is only busy.
