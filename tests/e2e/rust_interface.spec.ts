@@ -99,6 +99,9 @@ const stored = (page: Page, name: string): Promise<string | null> => ev(page, `(
 const video = (page: Page, mode: string): ReturnType<typeof waitWsVideo> =>
     (mode === 'webrtc' ? waitWrVideo(page, 60) : waitWsVideo(page, 45));
 
+/** Whether the page asks the user for a file within some seconds. */
+const chosen = (page: Page): Promise<boolean> => page.waitForEvent('filechooser', { timeout: 5000 }).then(() => true, () => false);
+
 async function open(page: Page): Promise<boolean> {
     if (await find(page, 'close_dashboard')) return true;
     await press(page, 'activator');
@@ -199,6 +202,12 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
 
         await words.locator('[data-id="files:open"]').evaluate((element: HTMLElement) => { element.click(); });
         res.check('the files of the session are listed', await shows(page, 'file:letter.txt') && await shows(page, 'file:inside'));
+        const saved = page.waitForEvent('download', { timeout: 5000 }).then((file) => file.suggestedFilename(), () => '');
+        await press(page, 'file:letter.txt');
+        res.check('a press on a file saves it', await saved === 'letter.txt');
+        const uploads = chosen(page);
+        await press(page, 'files:upload');
+        res.check('and one on the upload asks for files', await uploads);
         await press(page, 'files:find');
         await page.keyboard.type('pict');
         res.check('typing finds the ones that match', await shows(page, 'file:letter.txt', true) && await shows(page, 'file:picture.png'));

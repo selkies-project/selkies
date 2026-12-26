@@ -978,6 +978,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
   const onMouseEvent = (event: MouseEvent): void => {
     if (isFields(event) || spoken.takes(event)) return;
+    // The page's own click, on a link it saves a file by or an input it asks for one with, which is nowhere on the screen.
+    if (!event.isTrusted) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     const overUi =
       activePointerId !== null ||
