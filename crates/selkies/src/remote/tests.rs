@@ -750,6 +750,10 @@ fn a_machine_of_another_layout_is_typed_on_by_its_keys() {
     expected.extend([shift.clone(), e, e_up, shift_up.clone(), shift, shift_up]);
     assert_eq!(peer.hears(), expected);
 
+    // The accent of a dead key, which a page types until the letter comes.
+    assert!(keyboard.type_text("´", true, &[]));
+    assert_eq!(peer.hears(), [tap(0xfe51, 0x0d), tap(0x20, 0x39)].concat());
+
     // Two keys have ’, and it goes by the one that has it at the level held.
     keyboard.press(SHIFT, false, &[]).unwrap();
     keyboard.press(0xfe03, false, &[SHIFT]).unwrap();

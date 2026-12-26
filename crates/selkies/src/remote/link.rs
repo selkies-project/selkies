@@ -60,6 +60,11 @@ const MODIFIERS: [u32; 15] = [
     0xffee, 0xfe03, 0xff7e,
 ];
 
+/// The accents that are characters by themselves, in the order of their dead keys from
+/// `dead_grave` on.
+const ACCENTS: &str = "`´^~¯˘˙¨˚˝ˇ¸˛";
+const DEAD_GRAVE: u32 = 0xfe50;
+
 /// The keyboard: what each number stands for, and what is down.
 struct Keys {
     /// The keys that carry characters, from [`FIRST`] on.
@@ -129,12 +134,20 @@ impl Keys {
     /// What types a character the machine's layout has no key for: a dead key and a letter, each
     /// pressed and let go with the Shift and AltGr of its level, as keysyms with their numbers.
     /// Those held go up for it, and down again after.
+    ///
+    /// An accent alone is its dead key and the space bar. A page types it ahead of the letter and
+    /// takes it back, so it has to be one character there, though a Linux system makes ´ an
+    /// apostrophe.
     fn spelled(&self, keysym: u32) -> Option<Vec<(u32, bool, Option<u32>)>> {
         let numbered = |keysym| {
             let (at, level) = self.place(keysym, 0)?;
             Some((self.characters[at].number?, level))
         };
-        let parts = dead_key_keysyms(keysym_to_character(keysym)?, |k| numbered(k).is_some())?;
+        let character = keysym_to_character(keysym)?;
+        let parts = match ACCENTS.chars().position(|accent| accent == character) {
+            Some(at) => [DEAD_GRAVE + at as u32, u32::from(b' ')],
+            None => dead_key_keysyms(character, |k| numbered(k).is_some())?,
+        };
         let held = self
             .down
             .iter()
