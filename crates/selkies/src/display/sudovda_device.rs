@@ -74,23 +74,29 @@ struct Device(std::fs::File);
 
 /// The path of the driver's device interface, where the driver is installed and running.
 fn interface() -> Option<String> {
-    let class = GUID::from_u128(sudovda::INTERFACE);
+    interfaces(sudovda::INTERFACE).into_iter().next()
+}
+
+/// The paths of the devices of the interface `class` that are there, of any driver.
+pub(crate) fn interfaces(class: u128) -> Vec<String> {
+    let class = GUID::from_u128(class);
     let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
     let mut length = 0;
     // SAFETY: the class outlives the calls, and the list is as long as it says. One that grew in
     // between is refused rather than written past its end.
     let list = unsafe {
         if CM_Get_Device_Interface_List_SizeW(&mut length, &class, None, flags) != CR_SUCCESS {
-            return None;
+            return Vec::new();
         }
         let mut list = vec![0u16; length as usize];
         if CM_Get_Device_Interface_ListW(&class, None, &mut list, flags) != CR_SUCCESS {
-            return None;
+            return Vec::new();
         }
         list
     };
-    let first = list.split(|unit| *unit == 0).next()?;
-    (!first.is_empty()).then(|| String::from_utf16_lossy(first))
+    let paths = list.split(|unit| *unit == 0);
+    let paths = paths.filter(|path| !path.is_empty());
+    paths.map(String::from_utf16_lossy).collect()
 }
 
 impl Device {

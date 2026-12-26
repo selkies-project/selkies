@@ -13,6 +13,10 @@
 //! all, as when the machine sleeps, they come back in the order of the slots. A controller that is
 //! there is never unplugged for another slot's sake, so whoever stays keeps its place.
 //!
+//! Windows sets each new controller up in its own time, on a machine that never had one for up to
+//! seconds, and gives the places in the order they are ready. So the next is plugged in only once
+//! Windows shows the one before, or has not for [`ARRIVAL`].
+//!
 //! [`Places`] decides and [`Desk`] carries it out through a [`Maker`]. Nothing here calls Windows,
 //! so both are tested on every platform.
 
@@ -33,9 +37,14 @@ const GRACE: Duration = Duration::from_secs(15);
 const AGAIN: Duration = Duration::from_secs(3);
 /// How often the driver may refuse a slot its controller before the slots after it go first.
 const PATIENCE: u32 = 3;
-/// When a controller is given its state again after it was plugged in, each counted from there.
-/// Windows takes a moment to read a new controller, and what it was given before is lost: a button
-/// held all along would be at rest until the client next moves something.
+/// How long Windows may take to show a controller that was plugged in before the next one is, and
+/// how often it is looked for meanwhile.
+const ARRIVAL: Duration = Duration::from_secs(3);
+const LOOK: Duration = Duration::from_millis(10);
+/// When a controller is given its state again after it was plugged in, each counted from there, and
+/// from anew once Windows shows it. Windows takes a moment to read a new controller, and what it
+/// was given before is lost: a button held all along would be at rest until the client next moves
+/// something.
 const TOLD_AGAIN: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(1000)];
 
 /// The controllers a slot can be.
@@ -72,6 +81,8 @@ pub(super) trait Maker: Send + 'static {
     fn plug(&self, slot: usize, kind: Kind, lost: Lost) -> Result<(), Refusal>;
     /// Take the controller of `slot` away.
     fn unplug(&self, slot: usize);
+    /// Whether Windows shows the controller of `slot`, plugged in a moment ago, to programs.
+    fn shown(&self, slot: usize) -> bool;
     /// Give the controller of `slot` the state its client holds, once more.
     fn tell(&self, slot: usize);
 }
@@ -86,7 +97,8 @@ struct Slot {
     there: Option<Kind>,
     /// The driver ended that one.
     lost: bool,
-    /// When it was plugged in, and how often it was given its state again since.
+    /// When it was plugged in or Windows showed it, and how often it was given its state again
+    /// since.
     since: Option<Instant>,
     told: usize,
     /// How often in a row the driver refused it one, and when it is asked again.
@@ -99,9 +111,20 @@ struct Slot {
 enum Step {
     Plug(usize, Kind),
     Unplug(usize),
+    /// See whether Windows shows it.
+    Look(usize),
     Tell(usize),
     /// Nothing until then, or until something changes.
     Wait(Option<Instant>),
+}
+
+/// A controller that was plugged in and that Windows does not show yet.
+#[derive(Clone, Copy, Debug)]
+struct Arrival {
+    slot: usize,
+    /// When it is looked for next, and when it is waited for no more.
+    look: Instant,
+    until: Instant,
 }
 
 /// The slots, and what is to be done about them.
@@ -112,6 +135,8 @@ struct Places {
     away: bool,
     /// No slot is given a controller before then, the driver having been away a moment ago.
     not_before: Option<Instant>,
+    /// The controller the next one waits for.
+    arrival: Option<Arrival>,
 }
 
 impl Slot {
@@ -182,11 +207,19 @@ impl Places {
             self.slots[index].told += 1;
             return Step::Tell(index);
         }
+        if let Some(arrival) = self.arrival.as_mut().filter(|arrival| arrival.look <= now) {
+            arrival.look = now + LOOK;
+            return Step::Look(arrival.slot);
+        }
         let times = self
             .slots
             .iter()
             .flat_map(|slot| [slot.until, slot.tell_at()]);
-        let mut wake = times.flatten().min();
+        let look = self.arrival.map(|arrival| arrival.look);
+        let mut wake = times.flatten().chain(look).min();
+        if look.is_some() {
+            return Step::Wait(wake);
+        }
         let mut wait = |until: Instant| wake = Some(wake.map_or(until, |wake| wake.min(until)));
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let (Some(kind), None) = (slot.wanted, slot.there) else {
@@ -209,12 +242,31 @@ impl Places {
         Step::Wait(wake)
     }
 
-    /// The slot [`Self::next`] named has its controller.
+    /// The slot [`Self::next`] named has its controller, which Windows is still to show.
     fn plugged(&mut self, slot: usize, now: Instant) {
         self.away = false;
+        self.arrival = Some(Arrival {
+            slot,
+            look: now,
+            until: now + ARRIVAL,
+        });
         let slot = &mut self.slots[slot];
         (slot.refusals, slot.again) = (0, None);
         (slot.since, slot.told) = (Some(now), 0);
+    }
+
+    /// Windows shows the controller that was looked for, or not yet; whether it is waited for no
+    /// more without having come.
+    fn looked(&mut self, shown: bool, now: Instant) -> bool {
+        let over = |arrival: &mut Arrival| shown || arrival.until <= now;
+        let Some(arrival) = self.arrival.take_if(over) else {
+            return false;
+        };
+        if shown {
+            let slot = &mut self.slots[arrival.slot];
+            (slot.since, slot.told) = (Some(now), 0);
+        }
+        !shown
     }
 
     /// It got none; whether that is the first word of it, which is worth a line of the log.
@@ -236,6 +288,7 @@ impl Places {
 
     /// The controller of `slot` is gone.
     fn unplugged(&mut self, slot: usize) {
+        self.arrival.take_if(|arrival| arrival.slot == slot);
         let slot = &mut self.slots[slot];
         (slot.there, slot.lost, slot.since) = (None, false, None);
     }
@@ -276,6 +329,14 @@ impl Shared {
                     log::info!(target: "gamepad", "slot {slot}: the controller is unplugged");
                     table = self.table.lock();
                     table.places.unplugged(slot);
+                }
+                Step::Look(slot) => {
+                    drop(table);
+                    let shown = maker.shown(slot);
+                    table = self.table.lock();
+                    if table.places.looked(shown, Instant::now()) {
+                        log::info!(target: "gamepad", "slot {slot}: Windows does not show the controller yet; the next one waits no longer");
+                    }
                 }
                 Step::Tell(slot) => {
                     drop(table);
@@ -403,6 +464,10 @@ mod tests {
         done: Vec<Step>,
         /// Which slot was given its state again, and how long after the start.
         told: Vec<(usize, Instant)>,
+        /// How long Windows takes to show the controller of each slot; it gives it a place in
+        /// XInput then.
+        setup: [Duration; GAMEPAD_SLOTS],
+        coming: Vec<(usize, Instant)>,
     }
 
     impl Stage {
@@ -415,6 +480,8 @@ mod tests {
                 xinput: [None; 4],
                 done: Vec::new(),
                 told: Vec::new(),
+                setup: [Duration::ZERO; GAMEPAD_SLOTS],
+                coming: Vec::new(),
             }
         }
 
@@ -441,6 +508,7 @@ mod tests {
                         for place in &mut self.xinput {
                             place.take_if(|of| *of == slot);
                         }
+                        self.coming.retain(|(of, _)| *of != slot);
                         self.places.unplugged(slot);
                     }
                     Step::Plug(slot, _) if self.away || self.refused.contains(&slot) => {
@@ -448,13 +516,29 @@ mod tests {
                     }
                     Step::Plug(slot, kind) => {
                         if kind == Kind::Xbox {
-                            let free = self.xinput.iter_mut().find(|place| place.is_none());
-                            *free.unwrap() = Some(slot);
+                            self.coming.push((slot, self.now + self.setup[slot]));
                         }
                         self.places.plugged(slot, self.now);
+                        self.arrive();
+                    }
+                    Step::Look(slot) => {
+                        self.arrive();
+                        let shown = self.coming.iter().all(|(of, _)| *of != slot);
+                        self.places.looked(shown, self.now);
+                        continue;
                     }
                 }
                 self.done.push(step);
+            }
+        }
+
+        /// Give each controller that is set up by now its place, in the order they are.
+        fn arrive(&mut self) {
+            self.coming.sort_by_key(|(_, at)| *at);
+            while let Some((slot, _)) = self.coming.first().filter(|(_, at)| *at <= self.now) {
+                let free = self.xinput.iter_mut().find(|place| place.is_none());
+                *free.unwrap() = Some(*slot);
+                self.coming.remove(0);
             }
         }
 
@@ -466,6 +550,7 @@ mod tests {
                 self.now = due;
             }
             self.now = end;
+            self.arrive();
         }
 
         fn lose(&mut self, slots: &[usize]) {
@@ -559,6 +644,70 @@ mod tests {
         assert_eq!(stage.told, []);
         stage.pass(AGAIN);
         assert_eq!(stage.told.len(), 2, "{:?}", stage.told);
+    }
+
+    /// A Windows that never had a gamepad sets each up in its own time, the first the longest.
+    #[test]
+    fn controllers_new_to_windows_come_up_in_the_order_of_the_slots() {
+        let mut stage = Stage::new();
+        stage.setup = [690, 320, 540, 20].map(Duration::from_millis);
+        for slot in [2, 0, 3, 1] {
+            stage.places.enter(slot, Kind::Xbox);
+        }
+        stage.pass(AGAIN);
+        assert_eq!(stage.xinput, [0, 1, 2, 3].map(Some));
+        let last = stage.told.iter().filter(|(slot, _)| *slot == 3).count();
+        assert_eq!(last, TOLD_AGAIN.len(), "the last is told as the first is");
+    }
+
+    /// What it was given before Windows had it is lost.
+    #[test]
+    fn a_controller_that_took_long_is_given_its_state_again_once_it_is_there() {
+        let mut stage = Stage::new();
+        stage.setup[0] = ARRIVAL - LOOK / 2;
+        let start = stage.now;
+        stage.places.enter(0, Kind::Xbox);
+        stage.pass(2 * ARRIVAL);
+        let after: Vec<_> = stage.told.iter().map(|(_, at)| *at - start).collect();
+        let anew = TOLD_AGAIN.map(|after| ARRIVAL + after);
+        assert_eq!(after, [TOLD_AGAIN, anew].concat());
+        assert_eq!(stage.settle(), None, "nothing is left to wait for");
+    }
+
+    #[test]
+    fn a_controller_windows_does_not_show_holds_the_next_up_a_while_only() {
+        let mut stage = Stage::new();
+        stage.setup[0] = 100 * ARRIVAL;
+        stage.places.enter(0, Kind::Xbox);
+        stage.places.enter(1, Kind::Xbox);
+        stage.pass(ARRIVAL - LOOK);
+        assert_eq!(stage.done, [Step::Plug(0, Kind::Xbox)]);
+        stage.pass(2 * LOOK);
+        assert_eq!(stage.xinput, [Some(1), None, None, None]);
+        let of_it = |told: &[(usize, Instant)]| told.iter().filter(|(of, _)| *of == 0).count();
+        assert_eq!(
+            of_it(&stage.told),
+            TOLD_AGAIN.len(),
+            "told from the plug on"
+        );
+    }
+
+    /// The one that is waited for goes, or the one that waits does.
+    #[test]
+    fn a_wait_for_a_controller_ends_with_either_slot() {
+        let mut stage = Stage::new();
+        stage.setup[0] = 100 * ARRIVAL;
+        for slot in [0, 1, 2] {
+            stage.places.enter(slot, Kind::Xbox);
+        }
+        stage.pass(5 * LOOK);
+        stage.places.leave(1, stage.now);
+        stage.places.enter(0, Kind::DualShock4);
+        stage.settle();
+        let plugged: Vec<_> = stage.done.iter().skip(1).collect();
+        let shock = Step::Plug(0, Kind::DualShock4);
+        let wanted = [Step::Unplug(0), shock, Step::Plug(2, Kind::Xbox)];
+        assert_eq!(plugged, wanted.iter().collect::<Vec<_>>());
     }
 
     /// The one it was refused by has gone, and another has come.
@@ -670,6 +819,8 @@ mod tests {
         places.leave(0, now);
         places.enter(0, Kind::Xbox);
         places.plugged(0, now);
+        assert_eq!(places.next(now), Step::Look(0));
+        assert!(!places.looked(true, now));
         let told = Step::Wait(Some(now + TOLD_AGAIN[0]));
         assert_eq!(places.next(now), told, "it is as it was");
         places.lost(0, now);
@@ -700,6 +851,9 @@ mod tests {
         answers: mpsc::Receiver<Result<(), Refusal>>,
     }
 
+    /// The slot whose controller Windows does not show there.
+    const NEVER_SHOWN: usize = 3;
+
     impl Maker for StandIn {
         fn plug(&self, slot: usize, _kind: Kind, lost: Lost) -> Result<(), Refusal> {
             self.told.send(("plug", slot, Some(lost))).unwrap();
@@ -708,6 +862,10 @@ mod tests {
 
         fn unplug(&self, slot: usize) {
             self.told.send(("unplug", slot, None)).unwrap();
+        }
+
+        fn shown(&self, slot: usize) -> bool {
+            slot != NEVER_SHOWN
         }
 
         fn tell(&self, _slot: usize) {}
@@ -772,6 +930,26 @@ mod tests {
         desk.end();
         let rest: Vec<_> = asked.iter().map(|(what, slot, _)| (what, slot)).collect();
         assert_eq!(rest, [("unplug", 0)], "slot 1 is not plugged in");
+    }
+
+    /// Nobody is kept waiting while a controller is on its way, nor is the end.
+    #[test]
+    fn the_desk_waits_for_windows_with_no_lock_and_ends_at_once() {
+        let (told, asked) = mpsc::channel();
+        let (answer, answers) = mpsc::channel();
+        let desk = Desk::default();
+        desk.start(StandIn { told, answers }).unwrap();
+        desk.enter(NEVER_SHOWN, Kind::Xbox);
+        answer.send(Ok(())).unwrap();
+        let (what, slot, _) = asked.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!((what, slot), ("plug", NEVER_SHOWN));
+        let begun = Instant::now();
+        desk.enter(0, Kind::Xbox);
+        desk.leave(0);
+        desk.end();
+        assert!(begun.elapsed() < ARRIVAL / 2, "it ended within the wait");
+        let rest: Vec<_> = asked.iter().map(|(what, slot, _)| (what, slot)).collect();
+        assert_eq!(rest, [("unplug", NEVER_SHOWN)]);
     }
 
     /// Slot 0 is to try again in a while, and slot 1 waits for it.
