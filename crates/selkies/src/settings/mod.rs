@@ -1165,7 +1165,7 @@ impl Settings {
         if !node.is_empty() {
             let index = parse_dri_node_to_index(node);
             if index >= 0 && self.absent_encode_dri().is_some() {
-                warn!(target: "display", "DRI node '{node}' does not exist. VA-API will be disabled, and NVENC takes the first NVIDIA GPU.");
+                warn!(target: "display", "DRI node '{node}' does not exist. VA-API will be disabled, and NVENC takes the first NVIDIA GPU, if there is one.");
             }
             return (index >= 0).then_some(index);
         }
