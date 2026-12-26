@@ -283,18 +283,24 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Show the monitor at `width` x `height` from here on. The capture is of the whole monitor,
+    /// wherever it is, and follows its mode by itself, but never streams more than this size.
+    ///
     /// # Errors
-    /// Always: a capture is of a whole monitor, and follows its mode by itself.
+    /// There is no size: a Windows capture has no root to follow.
     pub fn update_capture_region(
         &self,
         _x: i32,
         _y: i32,
-        _width: i32,
-        _height: i32,
+        width: i32,
+        height: i32,
     ) -> Result<(), Error> {
-        Err(Error::Capture(
-            "update_capture_region is X11-only; a Windows capture is of a whole monitor".into(),
-        ))
+        if width <= 0 || height <= 0 {
+            return Err(Error::Capture(
+                "a Windows capture is of a monitor and takes no region without a size".into(),
+            ));
+        }
+        self.tell(|c| *c.size.lock().unwrap() = Some((width, height)))
     }
 
     /// Whether the capture delivers what its monitor shows: false once it stopped, failed, or has

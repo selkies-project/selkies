@@ -5286,8 +5286,9 @@ impl WsService {
         }
     }
 
-    /// Give every display the size its monitor took, and stop the captures of those whose size
-    /// changed: the settings a kept one runs with name the size asked for.
+    /// Give every display the size its monitor took, and stop the captures of those that took
+    /// another than asked, which the settings a kept one runs with name. A capture that is kept is
+    /// told the size, which it otherwise streams no more than it was started with.
     async fn take_monitor_sizes(&self, layouts: &Layouts, keep: &mut HashSet<String>) {
         for (display_id, layout) in layouts {
             let captured = {
@@ -5304,6 +5305,15 @@ impl WsService {
             };
             if captured.is_some_and(|size| size != (layout.w, layout.h)) && keep.remove(display_id)
             {
+                self.stop_capture_for_display(display_id).await;
+            }
+            if keep.contains(display_id)
+                && let Some(capture) = self.capture_of(display_id)
+                && let Err(e) =
+                    capture.update_capture_region(layout.x, layout.y, layout.w, layout.h)
+            {
+                warn!(target: "ws", "Live re-target failed for '{display_id}' ({e}); restarting it.");
+                keep.remove(display_id);
                 self.stop_capture_for_display(display_id).await;
             }
         }
