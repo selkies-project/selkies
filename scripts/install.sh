@@ -25,7 +25,7 @@ has() { command -v "$1" > /dev/null 2>&1; }
 
 get() {
     if has curl; then
-        curl -fsSL --retry 3 -o "$2" "$1"
+        curl -fsSL --proto '=https' --retry 3 -o "$2" "$1"
     else
         wget -q -O "$2" "$1"
     fi
@@ -34,7 +34,7 @@ get() {
 # The tag the newest release's page redirects to; no API, whose limit an address shares.
 newest() {
     if has curl; then
-        curl -fsSLI -o /dev/null -w '%{url_effective}' "${REPO}/releases/latest"
+        curl -fsSLI --proto '=https' -o /dev/null -w '%{url_effective}' "${REPO}/releases/latest"
     else
         wget -S --spider "${REPO}/releases/latest" 2>&1 | sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' | tail -n 1
     fi | sed 's|.*/tag/||'
