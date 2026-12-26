@@ -2557,7 +2557,11 @@ fn software_fallback(
             session_bit_depth(None, settings),
             settings.width,
             settings.height,
-            threads_desc(session::h264_fullframe_threads(settings))
+            threads_desc(session::h264_fullframe_threads(
+                settings,
+                settings.width,
+                settings.height
+            ))
         );
         return None;
     }

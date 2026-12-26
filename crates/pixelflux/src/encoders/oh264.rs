@@ -167,7 +167,8 @@ impl Openh264Encoder {
         let bps = (bitrate_kbps.max(1) as u32).saturating_mul(1000);
         let fps = Self::clamp_fps(settings.target_fps);
         let crf = crf.clamp(1, 51);
-        let threads = super::session::h264_fullframe_threads(settings) as u16;
+        let threads =
+            super::session::h264_fullframe_threads(settings, width as i32, height as i32) as u16;
         let slices = 4;
 
         let encoder = Self::build_encoder(settings, fps, bps, crf as u8, threads)?;
@@ -267,9 +268,9 @@ impl Openh264Encoder {
         Encoder::with_api_config(OpenH264API::from_source(), config).ok()
     }
 
-    /// Give every frame of a multi-threaded instance `slices` fixed slices, so its encoder
-    /// threads and the client's decoder can parallelize within the frame; more than four slices
-    /// upsets some Chromium decoders, so the count is pinned to four (`SM_FIXEDSLCNUM_SLICE`).
+    /// Give every frame of a multi-threaded instance `slices` fixed slices
+    /// (`SM_FIXEDSLCNUM_SLICE`), so its encoder threads and the client's decoder can parallelize
+    /// within the frame.
     /// The same re-init shortens the long-term marking period (`LTR_MARK_PERIOD`), which the crate's
     /// config fixes at 30.
     ///
@@ -815,7 +816,7 @@ mod tests {
             cpu_encode_threading: true,
             ..off
         };
-        let threads = super::super::session::h264_fullframe_threads(&on) as u16;
+        let threads = super::super::session::h264_fullframe_threads(&on, 320, 192) as u16;
         let enc = Openh264Encoder::new(&on).expect("openh264 init");
         assert_eq!((enc.threads, enc.slices), (threads, 4));
         assert_eq!(enc.csc_bands, if threads > 1 { 4 } else { 1 });

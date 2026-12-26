@@ -265,7 +265,8 @@ ultrafast, with the uneven multi-hexagon motion search in place of its diamond, 
 millisecond and finds the scrolls and moved windows the diamond codes as new pixels, VP8 speed 16, VP9 speed 8 with screen tuning, SVT-AV1 preset 11 in its real-time mode, a frame
 predicting from an anchor alone at preset 10, since preset 11 leaves some blocks the picture changed since the anchor
 as they stood in it (`ANCHOR_PRESET`), x265 ultrafast with wavefront threads; each full-frame software session, and the conversion ahead of it, on the
-threads `encoders::session::encode_threads` names, one less than the cores up to eight, four for H.264's slices,
+threads `encoders::session::encode_threads` names, one less than the cores up to eight, four for H.264's slices
+(eight for x264's of a picture past 4K in 4:2:0, `h264_most_threads`),
 or one alone where `cpu_encode_threading` is off, which also codes JPEG's stripes one after another;
 a Turbo frame keeps its hash beside the encode either way), NVENC at preset P3 with two-pass quarter-resolution rate control
 (`gpu_bench_tuning` measures the alternatives), and VA-API at the fastest quality level the driver takes, on the low-power entry point where the driver lists one, except H.264 on Skylake and Broxton, whose low-power encoder codes a picture as one slice whatever it is handed and reports nothing of it (told by the kernel's PCI id; the full entry point first, the low-power one in a single slice where the driver build carries no other); the VP8, VP9, and AV1 quantizer tables in `codec.rs`,

@@ -736,11 +736,28 @@ pub fn encode_threads(settings: &CaptureSettings) -> i32 {
     threads_up_to(settings, 8)
 }
 
-/// The encode threads a full-frame H.264 software session spreads across (`threads_up_to`
-/// four): x264's sliced threads, and OpenH264's threads over its four slices, more than which
-/// would buy nothing.
-pub fn h264_fullframe_threads(settings: &CaptureSettings) -> i32 {
-    threads_up_to(settings, 4)
+/// The most encode threads a full-frame H.264 software session spreads a `width` x `height`
+/// picture across. x264 codes a slice on each, and each one more costs bytes and CPU: four hold
+/// 60 fps on a desktop's cores up to 4K in 4:2:0, and eight take a quarter off the time of a
+/// larger picture for 1% more bytes. The line is 4:2:0 at 4096x2304, the largest picture of
+/// H.264's level 5.2, counted in samples, luma and chroma. OpenH264 takes four, more than which
+/// would buy nothing over its four slices.
+fn h264_most_threads(fullcolor: bool, width: i32, height: i32) -> usize {
+    const FOUR_THREAD_SAMPLES: i64 = 4096 * 2304 * 3 / 2;
+    let luma = i64::from(width) * i64::from(height);
+    let samples = if fullcolor { luma * 3 } else { luma * 3 / 2 };
+    if cfg!(feature = "gpl") && samples > FOUR_THREAD_SAMPLES {
+        8
+    } else {
+        4
+    }
+}
+
+/// The encode threads a full-frame H.264 software session spreads a `width` x `height` picture
+/// across (`threads_up_to` `h264_most_threads`).
+pub fn h264_fullframe_threads(settings: &CaptureSettings, width: i32, height: i32) -> i32 {
+    let most = h264_most_threads(settings.video_fullcolor, width, height);
+    threads_up_to(settings, most)
 }
 
 #[cfg(test)]
@@ -756,7 +773,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(encode_threads(&off), 1);
-        assert_eq!(h264_fullframe_threads(&off), 1);
+        assert_eq!(h264_fullframe_threads(&off, 5120, 2880), 1);
         let on = CaptureSettings::default();
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -766,9 +783,30 @@ mod tests {
             cores.saturating_sub(1).clamp(1, 8) as i32
         );
         assert_eq!(
-            h264_fullframe_threads(&on),
+            h264_fullframe_threads(&on, 1920, 1080),
             cores.saturating_sub(1).clamp(1, 4) as i32
         );
+    }
+
+    /// x264 takes up to four threads for a picture of 4K in 4:2:0 or fewer samples and up to eight
+    /// for a larger one, on its side as well; OpenH264 up to four for any.
+    #[test]
+    fn a_large_picture_takes_up_to_eight_x264_threads() {
+        let large = if cfg!(feature = "gpl") { 8 } else { 4 };
+        for (fullcolor, width, height, most) in [
+            (true, 2560, 1440, 4),
+            (false, 3840, 2160, 4),
+            (false, 4096, 2304, 4),
+            (true, 3840, 2160, large),
+            (true, 2160, 3840, large),
+            (false, 5120, 2880, large),
+        ] {
+            assert_eq!(
+                h264_most_threads(fullcolor, width, height),
+                most,
+                "{width}x{height}, 4:4:4 {fullcolor}"
+            );
+        }
     }
 
     #[test]

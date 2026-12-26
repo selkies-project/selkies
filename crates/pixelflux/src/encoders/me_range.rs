@@ -100,7 +100,7 @@ pub(crate) struct AdaptiveMeRange {
     th: usize,
     base_range: i32,
     narrow_range: i32,
-    /// The threads the thumbnail is sampled on, those the color conversion runs on.
+    /// The threads the thumbnail is sampled on, up to four of those the color conversion runs on.
     threads: usize,
     raw_thumb: Vec<u8>,
     /// The macroblocks changed since `raw_thumb` was last brought up to date, 0 as in `mb_info`.

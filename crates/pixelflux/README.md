@@ -303,8 +303,9 @@ settings.codec = "h264"
 settings.use_cpu = False
 # Software encoders thread within a frame (x264's and OpenH264's slices, x265's and
 # kvazaar's wavefront, libvpx's partitions and rows, SVT-AV1's processors, and the color
-# conversion ahead of each), on one less than the host's cores, up to four for H.264 and eight
-# otherwise; JPEG codes its stripes in parallel. False codes each frame on one thread, the stripes one after another, to bound what one
+# conversion ahead of each), on one less than the host's cores, up to four for H.264 (eight in
+# x264 for a picture larger than 4K in 4:2:0) and eight otherwise; JPEG codes its stripes in
+# parallel. False codes each frame on one thread, the stripes one after another, to bound what one
 # capture takes of a host that runs many; a Turbo session still hashes its frame on a thread
 # beside the encode.
 settings.cpu_encode_threading = True

@@ -1609,17 +1609,10 @@ where
     // Each pool surface's planes, where the pipeline takes them (`Controls::host_planes`), their
     // layout, and whether the last frame was converted into them rather than copied. They are
     // converted in as many bands as the session's own conversion runs in.
-    let threads = (
-        crate::encoders::session::h264_fullframe_threads(&rsettings).max(1) as usize,
-        crate::encoders::session::encode_threads(&rsettings).max(1) as usize,
-    );
-    let bands_of = move |layout: PlaneLayout| match layout {
-        PlaneLayout::Nv12 => threads.0,
-        PlaneLayout::I420 { .. } => threads.1,
-    };
     let mut planes_pool: Vec<HostPlanes> = Vec::new();
     let mut planes_dims = (0u16, 0u16);
     let mut planes_layout = None;
+    let mut planes_bands = 1;
     let mut planes_mode = false;
     // Whether the session would take planes but for the still refresh reading the pixels.
     let mut planes_but_still = false;
@@ -1810,6 +1803,17 @@ where
                     .collect();
                 planes_dims = (cap_w, cap_h);
                 planes_layout = Some(layout);
+                planes_bands = match layout {
+                    PlaneLayout::Nv12 => crate::encoders::session::h264_fullframe_threads(
+                        &rsettings,
+                        i32::from(cap_w),
+                        i32::from(cap_h),
+                    ),
+                    PlaneLayout::I420 { .. } => {
+                        crate::encoders::session::encode_threads(&rsettings)
+                    }
+                }
+                .max(1) as usize;
             }
             if fresh || use_planes != planes_mode {
                 planes_mode = use_planes;
@@ -1825,10 +1829,9 @@ where
                 let surface = &mut surfaces[idx];
                 let stride = surface.stride;
                 match (shared.as_mut(), layout) {
-                    (Some(grab), Some(layout)) => {
+                    (Some(grab), Some(_)) => {
                         let planes = &mut planes_pool[idx];
-                        let bands = bands_of(layout);
-                        if grab.convert(idx, planes, region, bands) {
+                        if grab.convert(idx, planes, region, planes_bands) {
                             Ok(())
                         } else {
                             grab_frame(&conn, root, surface, cap_x, cap_y, cap_w, cap_h).and_then(
@@ -1839,7 +1842,7 @@ where
                                             stride,
                                             0,
                                             cap_h as usize,
-                                            bands,
+                                            planes_bands,
                                         )
                                         .map_err(|e| format!("convert: {e}"))?;
                                     grab.grabbed(idx);

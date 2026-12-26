@@ -1908,11 +1908,11 @@ fn ledger_frame(
 /// 7. **Dispatch**: H.264 runs inline with `h264_fullframe_threads` encode threads, its color
 ///    conversion split into as many bands (x264: a whole 2560x1600 frame took 0.98 ms on one
 ///    thread and 0.62 on four; OpenH264 adds four slices and a four-band conversion of its own),
-///    or none where the capture hands over the planes ([`encode_cpu_from`]). The slice threads keep the in-frame encode latency inside the frame budget at high
-///    resolutions; the cap is four because `zerolatency` makes x264 slice-threaded and more than
-///    four slices trips decode glitches in some Chromium builds, and the minus-one leaves
-///    headroom for the capture thread. JPEG stripes instead run across the rayon pool, or one
-///    after another without `cpu_encode_threading` (`stripes_at_once`).
+///    or none where the capture hands over the planes ([`encode_cpu_from`]). The slice threads keep
+///    the in-frame encode latency inside the frame budget at high resolutions, more of them for a
+///    larger picture, and the minus-one leaves headroom for the capture thread. JPEG stripes
+///    instead run across the rayon pool, or one after another without `cpu_encode_threading`
+///    (`stripes_at_once`).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_cpu(
     stripes: &mut Vec<StripeState>,
@@ -2263,7 +2263,7 @@ pub fn encode_cpu_from(
     let cleanup_vbv = cleanup_vbv_kbit(settings, video_bitrate).max(video_vbv);
     // x264 runs the H.264 thread policy, as OpenH264 does internally.
     #[cfg(feature = "gpl")]
-    let h264_threads = crate::encoders::session::h264_fullframe_threads(settings);
+    let h264_threads = crate::encoders::session::h264_fullframe_threads(settings, width, height);
     // A frame of x264's slices, one a thread, that refines nothing.
     #[cfg(feature = "gpl")]
     let empty_bytes = crate::encoders::codec::VIDEO_HEADER_LEN
@@ -3251,6 +3251,59 @@ mod tests {
     }
 
     use super::{Codec, Rectangle, StripeState, compute_stripe_geometries};
+
+    /// x264 codes a picture in as many slices as `h264_fullframe_threads` names for it: a session
+    /// whose picture crosses the line, by its size or its chroma, opens again on a key frame of the
+    /// new count.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn a_large_picture_is_coded_in_up_to_eight_slices() {
+        use crate::CaptureSettings;
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let mut stripes = Vec::new();
+        for (frame, (w, h, fullcolor, most)) in [
+            (2560, 1840, true, 4),
+            (2560, 1920, true, 8),
+            (2560, 1920, false, 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let settings = CaptureSettings {
+                width: w,
+                height: h,
+                codec: Codec::H264,
+                video_fullcolor: fullcolor,
+                ..Default::default()
+            };
+            let pixels = vec![frame as u8; (w * h * 4) as usize];
+            let coded = super::encode_cpu(
+                &mut stripes,
+                &pixels,
+                w,
+                h,
+                &[],
+                &settings,
+                frame as u16,
+                false,
+                true,
+                false,
+            );
+            let key_slices = coded.first().map(|s| {
+                let starts = s.data.windows(4);
+                starts
+                    .filter(|b| b[..3] == [0, 0, 1] && b[3] & 31 == 5)
+                    .count()
+            });
+            assert_eq!(
+                key_slices,
+                Some(cores.saturating_sub(1).clamp(1, most)),
+                "{w}x{h}, 4:4:4 {fullcolor}"
+            );
+        }
+    }
 
     /// Without `gpl` a constant-rate stripe is cleaned up through OpenH264's rate control past the
     /// frames it skips: a page coded far over the target is followed by seconds of skipped frames,
