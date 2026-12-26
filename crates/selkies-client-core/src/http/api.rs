@@ -15,17 +15,18 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
 use crate::tls::build_rustls_client_config;
-use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result};
+use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, UntrustedCertificate};
 
 /// Custom token header attached for [`AuthConfig::Token`] alongside `Authorization: Bearer`.
 pub const SELKIES_TOKEN_HEADER: &str = "x-selkies-token";
@@ -36,14 +37,23 @@ pub const UPLOAD_PATH_HEADER: &str = "x-upload-path";
 /// Maximum response size accepted for JSON/metadata API endpoints (4 MiB).
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum response size accepted by [`SelkiesHttpClient::download_file`] (256 MiB).
+/// How much of a file one upload request carries.
+const UPLOAD_SLICE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum response size accepted by [`SelkiesHttpClient::fetch`] (256 MiB).
 const MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// A string, empty where it is `null`.
+fn or_empty<'de, D: Deserializer<'de>>(from: D) -> std::result::Result<String, D::Error> {
+    Option::<String>::deserialize(from).map(Option::unwrap_or_default)
+}
 
 /// Response payload returned by `GET /api/status`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerStatus {
-    /// Active streaming mode (`"websockets"` or `"webrtc"`).
-    #[serde(default)]
+    /// Active streaming mode (`"websockets"`, `"webtransport"`, or `"webrtc"`), empty while the server
+    /// is between two of them.
+    #[serde(default, deserialize_with = "or_empty")]
     pub current_mode: String,
     /// Streaming modes available on this server.
     #[serde(default)]
@@ -199,6 +209,50 @@ impl SelkiesHttpClient {
             .map_err(|e| ClientCoreError::Http(format!("failed to parse /api/status JSON: {e}")))
     }
 
+    /// Asks for a WebTransport session with `POST /api/webtransport`, as the role and the player's
+    /// slot the endpoint names: the answer's bytes, empty where the server offers none. The server
+    /// ties what it gives out to the origin it was asked from.
+    pub async fn webtransport_offer(
+        &self,
+        role: Option<String>,
+        slot: Option<String>,
+    ) -> Result<Bytes> {
+        let mut url = self.api_url("/api/webtransport")?;
+        for (name, value) in [("role", role), ("slot", slot)] {
+            if let Some(value) = value {
+                url.query_pairs_mut().append_pair(name, &value);
+            }
+        }
+        let origin = self.base_url.origin().ascii_serialization();
+        let headers = [("origin", origin.as_str())];
+        let most = MAX_JSON_RESPONSE_BYTES;
+        self.send_bytes(Method::POST, &url, None, Bytes::new(), &headers, most)
+            .await
+    }
+
+    /// Fetches the STUN and TURN servers of `GET /api/turn`, credentials and all, as the server wrote
+    /// them.
+    pub async fn rtc_config(&self) -> Result<Bytes> {
+        let url = self.api_url("/api/turn")?;
+        let most = MAX_JSON_RESPONSE_BYTES;
+        self.send_bytes(Method::GET, &url, None, Bytes::new(), &[], most)
+            .await
+    }
+
+    /// Switches the server, and with it every client, to another streaming mode with
+    /// `POST /api/switch`.
+    pub async fn switch_mode(&self, mode: &str) -> Result<()> {
+        let url = self.api_url("/api/switch")?;
+        let body = Bytes::from(serde_json::json!({ "mode": mode }).to_string());
+        let kind = Some("application/json");
+        let origin = self.base_url.origin().ascii_serialization();
+        let headers = [("origin", origin.as_str())];
+        let most = MAX_JSON_RESPONSE_BYTES;
+        self.send_bytes(Method::POST, &url, kind, body, &headers, most)
+            .await
+            .map(drop)
+    }
+
     /// Fetches the raw JSON preset catalog from `GET /api/ui/presets`.
     pub async fn presets_json(&self) -> Result<String> {
         let url = self.api_url("/api/ui/presets")?;
@@ -336,18 +390,9 @@ impl SelkiesHttpClient {
         Ok(())
     }
 
-    /// Downloads a file from `GET /api/files/<path>`.
-    pub async fn download_file(&self, path: &str) -> Result<Bytes> {
-        let segments = validated_relative_segments(path)?;
-        let mut url = self.api_url("/api/files")?;
-        {
-            let mut path_mut = url
-                .path_segments_mut()
-                .map_err(|()| ClientCoreError::InvalidUrl("cannot modify URL path".to_owned()))?;
-            for seg in segments {
-                path_mut.push(seg);
-            }
-        }
+    /// Downloads what a route under `/api` serves, whole into memory.
+    pub async fn fetch(&self, route: &str) -> Result<Bytes> {
+        let url = self.api_url(route)?;
         self.send_bytes(
             Method::GET,
             &url,
@@ -357,6 +402,73 @@ impl SelkiesHttpClient {
             MAX_DOWNLOAD_BYTES,
         )
         .await
+    }
+
+    /// Posts JSON to a route under `/api`.
+    pub async fn post_json(&self, route: &str, body: &serde_json::Value) -> Result<()> {
+        let url = self.api_url(route)?;
+        let _ = self
+            .send_bytes(
+                Method::POST,
+                &url,
+                Some("application/json"),
+                Bytes::from(body.to_string()),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Uploads a file of this device through an upload route, in slices the server joins, so that
+    /// no more than one of them is in memory.
+    pub async fn upload_from(&self, route: &str, path: &str, file: &std::path::Path) -> Result<()> {
+        use std::io::Read as _;
+
+        let failed = |e: std::io::Error| ClientCoreError::Http(format!("{}: {e}", file.display()));
+        let url = self.api_url(route)?;
+        let to = percent_encode_upload_path(&validated_relative_segments(path)?.join("/"));
+        let mut source = std::fs::File::open(file).map_err(failed)?;
+        let total = source.metadata().map_err(failed)?.len();
+        let mut name = [0_u8; 16];
+        aws_lc_rs::rand::fill(&mut name)
+            .map_err(|_| ClientCoreError::Http("no random numbers for an upload".to_owned()))?;
+        let id = format!("{:032x}", u128::from_be_bytes(name));
+        let mut offset = 0_u64;
+        loop {
+            let mut slice = Vec::new();
+            let mut part = source.by_ref().take(UPLOAD_SLICE_BYTES);
+            part.read_to_end(&mut slice).map_err(failed)?;
+            let next = offset + slice.len() as u64;
+            // A file that shrank or grew meanwhile ends where it was said to.
+            let last = next >= total || slice.is_empty();
+            let (at, all) = (offset.to_string(), total.to_string());
+            let mut headers = vec![(UPLOAD_PATH_HEADER, to.as_str())];
+            if total > UPLOAD_SLICE_BYTES {
+                headers.extend([
+                    ("X-Upload-Id", id.as_str()),
+                    ("X-Upload-Offset", at.as_str()),
+                    ("X-Upload-Total", all.as_str()),
+                ]);
+                if last {
+                    headers.push(("X-Upload-Final", "1"));
+                }
+            }
+            let _ = self
+                .send_bytes(
+                    Method::POST,
+                    &url,
+                    Some("application/octet-stream"),
+                    Bytes::from(slice),
+                    &headers,
+                    MAX_JSON_RESPONSE_BYTES,
+                )
+                .await?;
+            if last {
+                return Ok(());
+            }
+            offset = next;
+        }
     }
 
     /// Uploads a file via `POST /api/upload` with the URL-encoded target path in `X-Upload-Path`.
@@ -522,7 +634,7 @@ impl SelkiesHttpClient {
 
     /// Resolves a Selkies `/api/...` route under the client's normalized base URL and subfolder
     /// prefix.
-    fn api_url(&self, route: &str) -> Result<Url> {
+    pub(super) fn api_url(&self, route: &str) -> Result<Url> {
         let mut url = self.base_url.clone();
         let full_path = if self.base_prefix.is_empty() {
             route.to_owned()
@@ -545,6 +657,39 @@ impl SelkiesHttpClient {
         extra_headers: &[(&str, &str)],
         max_response_bytes: usize,
     ) -> Result<Bytes> {
+        let response = self
+            .respond(method, url, content_type, body, extra_headers)
+            .await?;
+        Self::collected(response, url, max_response_bytes).await
+    }
+
+    /// Reads a response that has at most `max_response_bytes`.
+    async fn collected(
+        response: Response<Incoming>,
+        url: &Url,
+        max_response_bytes: usize,
+    ) -> Result<Bytes> {
+        let collected = Limited::new(response.into_body(), max_response_bytes)
+            .collect()
+            .await
+            .map_err(|e| {
+                ClientCoreError::Http(format!(
+                    "failed reading response body from {url} (limit {max_response_bytes} bytes): {e}"
+                ))
+            })?;
+        Ok(collected.to_bytes())
+    }
+
+    /// Executes one HTTP request with auth headers and returns the response once it has begun, or
+    /// what an error response says.
+    pub(super) async fn respond(
+        &self,
+        method: Method,
+        url: &Url,
+        content_type: Option<&str>,
+        body: Bytes,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Response<Incoming>> {
         let uri: http::Uri = url
             .as_str()
             .parse()
@@ -599,6 +744,9 @@ impl SelkiesHttpClient {
             .map_err(|e| ClientCoreError::Http(format!("failed to construct HTTP request: {e}")))?;
 
         let response = self.client.request(request).await.map_err(|err| {
+            if let Some(untrusted) = UntrustedCertificate::behind(&err) {
+                return untrusted.into();
+            }
             let msg = format!("{err:?}");
             if msg.contains("TLS")
                 || msg.contains("TOFU")
@@ -612,33 +760,21 @@ impl SelkiesHttpClient {
         })?;
 
         let status = response.status();
-        let collected = Limited::new(response.into_body(), max_response_bytes)
-            .collect()
-            .await
-            .map_err(|e| {
-                ClientCoreError::Http(format!(
-                    "failed reading response body from {url} (limit {max_response_bytes} bytes): {e}"
-                ))
-            })?;
-        let resp_bytes = collected.to_bytes();
-
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            let snippet = body_snippet(&resp_bytes);
-            return Err(ClientCoreError::Auth(format!(
-                "HTTP {} for {}: {snippet}",
-                status.as_u16(),
-                url.path()
-            )));
+        if status.is_success() {
+            return Ok(response);
         }
-        if !status.is_success() {
-            let snippet = body_snippet(&resp_bytes);
-            return Err(ClientCoreError::Http(format!(
-                "HTTP {} for {}: {snippet}",
-                status.as_u16(),
-                url.path()
-            )));
-        }
-        Ok(resp_bytes)
+        let answer = Self::collected(response, url, MAX_JSON_RESPONSE_BYTES).await?;
+        let said = format!(
+            "HTTP {} for {}: {}",
+            status.as_u16(),
+            url.path(),
+            body_snippet(&answer)
+        );
+        Err(match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ClientCoreError::Auth(said),
+            StatusCode::NOT_FOUND => ClientCoreError::NotFound(said),
+            _ => ClientCoreError::Http(said),
+        })
     }
 }
 
@@ -674,7 +810,8 @@ fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
 
     let raw_path = url.path().trim_end_matches('/');
     let stripped = raw_path
-        .strip_suffix("/websockets")
+        .strip_suffix("/api/websockets")
+        .or_else(|| raw_path.strip_suffix("/websockets"))
         .or_else(|| raw_path.strip_suffix("/ws"))
         .unwrap_or(raw_path)
         .trim_end_matches('/');
@@ -693,7 +830,7 @@ fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
 }
 
 /// Validates and splits a root-relative file path, rejecting empty or traversal (`..`) segments.
-fn validated_relative_segments(path: &str) -> Result<Vec<&str>> {
+pub(super) fn validated_relative_segments(path: &str) -> Result<Vec<&str>> {
     let normalized = path.trim_matches(['/', '\\']);
     if normalized.is_empty() {
         return Err(ClientCoreError::Http(
@@ -942,9 +1079,9 @@ mod tests {
         client.mkdir("docs/new folder").await.expect("mkdir");
 
         let file_bytes = client
-            .download_file("docs/readme.txt")
+            .fetch("/api/files/docs/readme.txt")
             .await
-            .expect("download_file");
+            .expect("fetch");
         assert_eq!(file_bytes.as_ref(), b"hello file!");
 
         client
@@ -984,7 +1121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_tofu_pins_self_signed_cert_sends_basic_auth_and_rejects_mitm_cert() {
+    async fn https_sends_a_login_to_a_trusted_certificate_alone() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind tls loopback");
@@ -997,15 +1134,14 @@ mod tests {
         let basic_srv = Arc::clone(&basic_seen);
 
         let server = tokio::spawn(async move {
-            // Two connections with cert A (TOFU pin + pinned reuse), then one with cert B (MITM).
+            // Cert A before and after its user trusts it, then cert B.
             for (idx, acceptor) in [&acceptor_a, &acceptor_a, &acceptor_b]
                 .into_iter()
                 .enumerate()
             {
                 let (tcp, _) = listener.accept().await.expect("accept tls");
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
-                    // Third connection is expected to fail TLS handshake on cert mismatch.
-                    assert_eq!(idx, 2);
+                    assert_ne!(idx, 1, "the trusted one is taken");
                     continue;
                 };
                 if let Some(req) = read_http1_request(&mut tls).await {
@@ -1028,37 +1164,58 @@ mod tests {
             store: pin_store.clone(),
         };
 
-        // First request: TOFU accepts and pins cert A.
+        // Nobody has trusted cert A yet: the login is not sent.
         let client1 = SelkiesHttpClient::new(&cfg).expect("client 1");
-        let st1 = client1.status().await.expect("TOFU first HTTPS status");
-        assert_eq!(st1.current_mode, "websockets");
-        assert_eq!(pin_store.get_pin(client1.host_key()), Some(fp_a));
+        let ClientCoreError::Untrusted(new) = client1.status().await.expect_err("asked about")
+        else {
+            panic!("an error of its own");
+        };
+        assert_eq!(
+            (new.host_key(), &new.fingerprint, new.changed),
+            (addr.to_string(), &fp_a, false)
+        );
+        assert_eq!(pin_store.get_pin(client1.host_key()), None);
 
-        // Second request (fresh client instance to force a fresh TLS handshake): matches pin A.
-        let client2 = SelkiesHttpClient::new(&cfg).expect("client 2");
-        let presets = client2
-            .presets_json()
-            .await
-            .expect("TOFU second HTTPS presets");
-        assert!(presets.contains("\"Balanced\""));
-
-        // Third request: server swaps to self-signed cert B -> MUST fail closed!
-        let client3 = SelkiesHttpClient::new(&cfg).expect("client 3");
-        let err = client3
+        // Trusted, it is.
+        pin_store.set_pin(&new.host_key(), new.fingerprint);
+        let st = client1
             .status()
             .await
-            .expect_err("MITM self-signed cert B must be rejected by TOFU");
-        assert!(
-            matches!(err, ClientCoreError::Tls(_) | ClientCoreError::Http(_)),
-            "unexpected error variant: {err:?}"
-        );
+            .expect("status over a trusted certificate");
+        assert_eq!(st.current_mode, "websockets");
+
+        // The server presents another one, cert B.
+        let client3 = SelkiesHttpClient::new(&cfg).expect("client 3");
+        let refused = client3.status().await.expect_err("asked about");
+        assert!(matches!(refused, ClientCoreError::Untrusted(cert) if cert.changed));
 
         server.await.expect("tls server join");
 
         let expected_basic = format!("Basic {}", BASE64.encode(b"abc:secret"));
         let recorded_auth = basic_seen.lock();
-        assert_eq!(recorded_auth.len(), 2);
-        assert_eq!(recorded_auth[0].as_deref(), Some(expected_basic.as_str()));
-        assert_eq!(recorded_auth[1].as_deref(), Some(expected_basic.as_str()));
+        assert_eq!(
+            *recorded_auth,
+            [Some(expected_basic)],
+            "one login, to the trusted one"
+        );
+    }
+
+    #[test]
+    fn a_socket_endpoint_and_its_page_have_the_same_routes() {
+        for (endpoint, status) in [
+            ("https://desk.example", "https://desk.example/api/status"),
+            (
+                "wss://desk.example/api/websockets",
+                "https://desk.example/api/status",
+            ),
+            (
+                "wss://desk.example/sub/api/websockets",
+                "https://desk.example/sub/api/status",
+            ),
+            ("ws://127.0.0.1:9000/ws", "http://127.0.0.1:9000/api/status"),
+        ] {
+            let client = SelkiesHttpClient::new(&ClientConfig::new(endpoint)).expect("client");
+            assert_eq!(client.api_url("/api/status").expect("url").as_str(), status);
+        }
     }
 }

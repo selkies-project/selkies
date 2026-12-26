@@ -151,15 +151,50 @@ pub fn decode_qr_rgba(
     decode_qr_luma(&luma, width, height)
 }
 
-/// Builds a [`MobileHostConfig`] from an Android `android_activity::AndroidApp` handle, deriving
-/// the app-private internal storage path automatically.
+/// The property of Android's that names an address to connect to at the start, as `--connect` does
+/// elsewhere, without asking. The system lets the shell of `adb` set a `debug.` property, and no application, so
+/// none can send the client to a server.
+#[cfg(target_os = "android")]
+const OPEN_PROPERTY: &std::ffi::CStr = c"debug.selkies.open";
+
+/// Whether the keyboard on the screen is up when a session begins. A test has it so with the
+/// property `debug.selkies.keyboard` of Android's; otherwise the user asks for it.
+#[must_use]
+pub fn keyboard_asked_for() -> bool {
+    #[cfg(target_os = "android")]
+    return property(c"debug.selkies.keyboard").is_some();
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
+#[cfg(target_os = "android")]
+fn address_to_open() -> Option<String> {
+    property(OPEN_PROPERTY)
+}
+
+/// What a property of the system's holds, if anything.
+#[cfg(target_os = "android")]
+fn property(name: &std::ffi::CStr) -> Option<String> {
+    let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: the name ends in a zero, and the system writes at most `PROP_VALUE_MAX` bytes, with
+    // the zero at the end.
+    let length = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
+    let value = value.get(..usize::try_from(length).ok()?)?;
+    (!value.is_empty()).then(|| String::from_utf8_lossy(value).into_owned())
+}
+
+/// Builds a [`MobileHostConfig`] from an Android `android_activity::AndroidApp` handle: the
+/// application's own folder, and the address `adb` names, if any.
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn android_host_config(app: &android_activity::AndroidApp) -> MobileHostConfig {
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/selkies-client"));
-    MobileHostConfig::new(data_dir)
+    MobileHostConfig {
+        initial_handoff_url: address_to_open(),
+        ..MobileHostConfig::new(data_dir)
+    }
 }
 
 #[cfg(test)]

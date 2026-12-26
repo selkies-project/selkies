@@ -4,21 +4,18 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Decoded video frame representation, backend identifiers, bounds validation, and SIMD YUV-to-RGBA
-//! color-space conversion helpers.
+//! Decoded video frame representation, backend identifiers, and bounds validation.
 //!
 //! Every video decoder backend in [`crate::decode`] outputs [`DecodedFrame`] values validated
 //! against [`MAX_DECODED_DIMENSION`] so malformed or malicious bitstreams cannot trigger
-//! out-of-memory allocations. Planar I420 and semi-planar NV12 surfaces are converted to packed
-//! RGBA8 through the SIMD-accelerated `yuv` crate using BT.709 limited-range matrices by default.
+//! out-of-memory allocations.
 
 use std::fmt;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use yuv::{
-    YuvBiPlanarImage, YuvConversionMode, YuvPlanarImage, YuvRange, YuvStandardMatrix,
-    yuv_nv12_to_rgba, yuv420_to_rgba, yuv444_to_rgba,
-};
-
+use crate::decode::color::{Colors, Planes};
+use crate::decode::hardware::CardPicture;
 use crate::types::{ClientCoreError, Result};
 
 /// Maximum decoded frame width or height accepted by any decoder or compositor (`8192` pixels).
@@ -29,30 +26,6 @@ pub const MAX_DECODED_DIMENSION: u32 = 8192;
 
 /// Maximum encoded video payload size accepted by a single decode call (64 MiB).
 pub const MAX_ENCODED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
-
-/// Pixel layout of a [`DecodedFrame`]'s byte buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PixelFormat {
-    /// Packed 8-bit red, green, blue, alpha (`4` bytes per pixel).
-    Rgba8,
-    /// Packed 8-bit blue, green, red, alpha (`4` bytes per pixel).
-    Bgra8,
-    /// Semi-planar 4:2:0 YUV with full-resolution Y plane followed by interleaved UV plane.
-    Nv12,
-    /// Planar 4:2:0 YUV with separate Y, U, and V planes.
-    I420,
-}
-
-impl PixelFormat {
-    /// Returns the bytes per pixel for packed 4-channel formats, or `None` for planar YUV formats.
-    #[must_use]
-    pub const fn packed_bytes_per_pixel(self) -> Option<usize> {
-        match self {
-            Self::Rgba8 | Self::Bgra8 => Some(4),
-            Self::Nv12 | Self::I420 => None,
-        }
-    }
-}
 
 /// Decoder backend that produced a [`DecodedFrame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,6 +40,10 @@ pub enum DecoderBackend {
     HardwareMediaFoundation,
     /// Android NDK MediaCodec hardware video decode (`libmediandk.so`).
     HardwareMediaCodec,
+    /// Windows Media Foundation on the processor.
+    MediaFoundation,
+    /// Apple's VideoToolbox on the processor.
+    VideoToolbox,
     /// Runtime-loaded system FFmpeg (`libavcodec` + `libavutil`) dynamic fallback decoder.
     FfmpegDynamic,
     /// Built-in permissive Cisco OpenH264 software H.264 decoder.
@@ -98,6 +75,8 @@ impl DecoderBackend {
             Self::HardwareVideoToolbox => "videotoolbox",
             Self::HardwareMediaFoundation => "mediafoundation",
             Self::HardwareMediaCodec => "mediacodec",
+            Self::MediaFoundation => "mediafoundation-processor",
+            Self::VideoToolbox => "videotoolbox-processor",
             Self::FfmpegDynamic => "ffmpeg-dynamic",
             Self::SoftwareOpenH264 => "openh264",
             Self::SoftwareJpeg => "jpeg-software",
@@ -111,25 +90,122 @@ impl fmt::Display for DecoderBackend {
     }
 }
 
-/// Decoded video frame ready for GPU upload, software presentation, or still-screen compositing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a decoder left its picture.
+pub enum Picture {
+    /// Tightly packed RGBA of 8 bits.
+    Rgba(Vec<u8>),
+    /// Planes in memory, in a buffer of the decoder's own.
+    Planes(Box<dyn HeldPlanes>),
+    /// A surface of the graphics card.
+    Card(CardPicture),
+}
+
+/// Planes that are held as long as this is.
+pub trait HeldPlanes: Send + Sync {
+    fn planes(&self) -> Planes<'_>;
+}
+
+/// A decoded picture. It stays where the decoder left it: a host that draws with the graphics card
+/// takes it from there ([`Self::picture`]), and [`Self::pixels`] brings it into memory for the
+/// others.
 pub struct DecodedFrame {
-    /// Frame width in pixels.
     pub width: u32,
-    /// Frame height in pixels.
     pub height: u32,
-    /// Row stride in bytes for the primary plane (for packed `Rgba8`, `width * 4`).
-    pub stride: u32,
-    /// Pixel format of [`Self::pixels`].
-    pub format: PixelFormat,
-    /// Raw pixel bytes laid out according to [`Self::format`] and [`Self::stride`].
-    pub pixels: Vec<u8>,
     /// Wrapping 16-bit Selkies frame identifier carried from the encoded input.
     pub frame_id: u16,
-    /// Presentation timestamp in microseconds (`0` when unspecified by the wire header).
-    pub pts_us: u64,
     /// Decoder backend that produced this frame.
     pub backend: DecoderBackend,
+    /// Tells pictures apart, so that one that is on the graphics card already is not brought there
+    /// again.
+    serial: u64,
+    /// What the samples of its planes stand for.
+    pub colors: Colors,
+    picture: Picture,
+    /// The picture in memory, once somebody asked.
+    pixels: OnceLock<Vec<u8>>,
+}
+
+impl fmt::Debug for DecodedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.picture {
+            Picture::Rgba(_) => "RGBA".to_owned(),
+            Picture::Planes(held) => format!("{:?}", held.planes().layout),
+            Picture::Card(_) => "on the graphics card".to_owned(),
+        };
+        write!(
+            f,
+            "frame {} of {}x{} by {}, {kind}",
+            self.frame_id, self.width, self.height, self.backend
+        )
+    }
+}
+
+impl DecodedFrame {
+    /// A picture of the size, as the decoder left it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientCoreError::Codec`] where the size is out of bounds, or packed pixels are
+    /// fewer than it asks for.
+    pub fn new(
+        (width, height): (u32, u32),
+        frame_id: u16,
+        backend: DecoderBackend,
+        picture: Picture,
+    ) -> Result<Self> {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let (_, length) = checked_rgba_buffer_len(width, height)?;
+        if let Picture::Rgba(pixels) = &picture
+            && pixels.len() != length
+        {
+            return Err(ClientCoreError::Codec(format!(
+                "{} bytes for a picture of {width}x{height}",
+                pixels.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            frame_id,
+            backend,
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            colors: Colors::default(),
+            picture,
+            pixels: OnceLock::new(),
+        })
+    }
+
+    #[must_use]
+    pub const fn picture(&self) -> &Picture {
+        &self.picture
+    }
+
+    /// A number no other picture has.
+    #[must_use]
+    pub const fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// The picture as tightly packed RGBA of 8 bits, brought into memory and converted the first
+    /// time. One that cannot be is black.
+    pub fn pixels(&self) -> &[u8] {
+        if let Picture::Rgba(pixels) = &self.picture {
+            return pixels;
+        }
+        self.pixels.get_or_init(|| {
+            let pixels = match &self.picture {
+                Picture::Rgba(_) => Ok(Vec::new()),
+                Picture::Planes(held) => held.planes().to_rgba8(self.colors),
+                Picture::Card(card) => card
+                    .read_back()
+                    .and_then(|planes| planes.planes().to_rgba8(self.colors)),
+            };
+            pixels.unwrap_or_else(|err| {
+                log::warn!(target: "decode", "a picture is not read: {err}");
+                [0, 0, 0, 255].repeat(self.width as usize * self.height as usize)
+            })
+        })
+    }
 }
 
 /// Validates that `width` and `height` are non-zero and within [`MAX_DECODED_DIMENSION`].
@@ -173,213 +249,30 @@ pub fn checked_rgba_buffer_len(width: u32, height: u32) -> Result<(u32, usize)> 
     Ok((stride, total))
 }
 
-fn validate_plane(name: &str, plane: &[u8], stride: u32, row_bytes: u32, rows: u32) -> Result<()> {
-    if stride < row_bytes {
-        return Err(ClientCoreError::Codec(format!(
-            "{name} plane stride {stride} is smaller than row width {row_bytes}"
-        )));
-    }
-    let stride_usize = usize::try_from(stride)
-        .map_err(|_| ClientCoreError::Codec(format!("{name} stride exceeds usize")))?;
-    let row_bytes_usize = usize::try_from(row_bytes)
-        .map_err(|_| ClientCoreError::Codec(format!("{name} row bytes exceed usize")))?;
-    let rows_usize = usize::try_from(rows)
-        .map_err(|_| ClientCoreError::Codec(format!("{name} row count exceeds usize")))?;
-    let required = if rows_usize == 0 {
-        0
-    } else {
-        stride_usize
-            .checked_mul(rows_usize - 1)
-            .and_then(|n| n.checked_add(row_bytes_usize))
-            .ok_or_else(|| ClientCoreError::Codec(format!("{name} plane byte length overflow")))?
-    };
-    if plane.len() < required {
-        return Err(ClientCoreError::Codec(format!(
-            "{name} plane too short: got {} bytes, need at least {required}",
-            plane.len()
-        )));
-    }
-    Ok(())
-}
-
-/// Converts a planar I420 (YUV 4:2:0) image into tightly packed RGBA8 using SIMD acceleration
-/// (`YuvRange::Limited`, `YuvStandardMatrix::Bt709`).
-///
-/// # Errors
-///
-/// Returns [`ClientCoreError::Codec`] when dimensions exceed [`MAX_DECODED_DIMENSION`], plane
-/// strides are narrower than the image width, any plane slice is truncated, or the underlying
-/// SIMD converter rejects the geometry.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "planar YUV conversion requires three plane slices, three strides, and width/height"
-)]
-pub fn i420_to_rgba8(
-    y: &[u8],
-    y_stride: u32,
-    u: &[u8],
-    u_stride: u32,
-    v: &[u8],
-    v_stride: u32,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>> {
-    i420_to_rgba8_with_color(
-        y,
-        y_stride,
-        u,
-        u_stride,
-        v,
-        v_stride,
-        width,
-        height,
-        YuvRange::Limited,
-        YuvStandardMatrix::Bt709,
-    )
-}
-
-/// Converts a planar I420 (YUV 4:2:0) image into tightly packed RGBA8 with an explicit YUV range
-/// and color matrix.
-///
-/// # Errors
-///
-/// Returns [`ClientCoreError::Codec`] if dimensions or plane bounds are invalid.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "planar YUV conversion requires three plane slices, three strides, dimensions, and color metadata"
-)]
-pub fn i420_to_rgba8_with_color(
-    y: &[u8],
-    y_stride: u32,
-    u: &[u8],
-    u_stride: u32,
-    v: &[u8],
-    v_stride: u32,
-    width: u32,
-    height: u32,
-    range: YuvRange,
-    matrix: YuvStandardMatrix,
-) -> Result<Vec<u8>> {
-    let (rgba_stride, total_bytes) = checked_rgba_buffer_len(width, height)?;
-    let chroma_w = width.div_ceil(2);
-    let chroma_h = height.div_ceil(2);
-
-    validate_plane("Y", y, y_stride, width, height)?;
-    validate_plane("U", u, u_stride, chroma_w, chroma_h)?;
-    validate_plane("V", v, v_stride, chroma_w, chroma_h)?;
-
-    let mut rgba = vec![0u8; total_bytes];
-    let image = YuvPlanarImage {
-        y_plane: y,
-        y_stride,
-        u_plane: u,
-        u_stride,
-        v_plane: v,
-        v_stride,
-        width,
-        height,
-    };
-
-    yuv420_to_rgba(&image, &mut rgba, rgba_stride, range, matrix)
-        .map_err(|err| ClientCoreError::Codec(format!("I420 to RGBA8 conversion failed: {err}")))?;
-    Ok(rgba)
-}
-
-/// Converts a planar YUV 4:4:4 image into tightly packed RGBA8 with an explicit YUV range and
-/// color matrix.
-///
-/// # Errors
-///
-/// Returns [`ClientCoreError::Codec`] if dimensions or plane bounds are invalid.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "planar YUV conversion requires three plane slices, three strides, dimensions, and color metadata"
-)]
-pub fn i444_to_rgba8_with_color(
-    y: &[u8],
-    y_stride: u32,
-    u: &[u8],
-    u_stride: u32,
-    v: &[u8],
-    v_stride: u32,
-    width: u32,
-    height: u32,
-    range: YuvRange,
-    matrix: YuvStandardMatrix,
-) -> Result<Vec<u8>> {
-    let (rgba_stride, total_bytes) = checked_rgba_buffer_len(width, height)?;
-
-    validate_plane("Y", y, y_stride, width, height)?;
-    validate_plane("U", u, u_stride, width, height)?;
-    validate_plane("V", v, v_stride, width, height)?;
-
-    let mut rgba = vec![0u8; total_bytes];
-    let image = YuvPlanarImage {
-        y_plane: y,
-        y_stride,
-        u_plane: u,
-        u_stride,
-        v_plane: v,
-        v_stride,
-        width,
-        height,
-    };
-
-    yuv444_to_rgba(&image, &mut rgba, rgba_stride, range, matrix)
-        .map_err(|err| ClientCoreError::Codec(format!("I444 to RGBA8 conversion failed: {err}")))?;
-    Ok(rgba)
-}
-
-/// Converts a semi-planar NV12 (YUV 4:2:0) image into tightly packed RGBA8 using SIMD fast mode
-/// (`YuvRange::Limited`, `YuvStandardMatrix::Bt709`, `YuvConversionMode::Fast`).
-///
-/// # Errors
-///
-/// Returns [`ClientCoreError::Codec`] when dimensions exceed [`MAX_DECODED_DIMENSION`], plane
-/// strides are too small, either plane slice is truncated, or conversion fails.
-pub fn nv12_to_rgba8(
-    y: &[u8],
-    y_stride: u32,
-    uv: &[u8],
-    uv_stride: u32,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>> {
-    let (rgba_stride, total_bytes) = checked_rgba_buffer_len(width, height)?;
-    let uv_row_bytes = width
-        .div_ceil(2)
-        .checked_mul(2)
-        .ok_or_else(|| ClientCoreError::Codec("NV12 UV row byte width overflow".to_owned()))?;
-    let chroma_h = height.div_ceil(2);
-
-    validate_plane("Y", y, y_stride, width, height)?;
-    validate_plane("UV", uv, uv_stride, uv_row_bytes, chroma_h)?;
-
-    let mut rgba = vec![0u8; total_bytes];
-    let image = YuvBiPlanarImage {
-        y_plane: y,
-        y_stride,
-        uv_plane: uv,
-        uv_stride,
-        width,
-        height,
-    };
-
-    yuv_nv12_to_rgba(
-        &image,
-        &mut rgba,
-        rgba_stride,
-        YuvRange::Limited,
-        YuvStandardMatrix::Bt709,
-        YuvConversionMode::Fast,
-    )
-    .map_err(|err| ClientCoreError::Codec(format!("NV12 to RGBA8 conversion failed: {err}")))?;
-    Ok(rgba)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::color::{PlaneBuffer, PlaneLayout};
+
+    #[test]
+    fn a_picture_is_converted_when_it_is_asked_for() {
+        let layout = PlaneLayout::default();
+        let gray = Planes {
+            width: 4,
+            height: 2,
+            layout,
+            planes: [(&[126; 8], 4), (&[128; 2], 2), (&[128; 2], 2)],
+        };
+        let held = Picture::Planes(Box::new(PlaneBuffer::copy(&gray).expect("copied")));
+        let backend = DecoderBackend::FfmpegDynamic;
+        let frame = DecodedFrame::new((4, 2), 3, backend, held).expect("a picture");
+        assert!(frame.pixels.get().is_none());
+        assert_eq!(frame.pixels().len(), 4 * 2 * 4);
+        assert!(frame.pixels()[0].abs_diff(128) <= 2);
+        let next = DecodedFrame::new((1, 1), 4, backend, Picture::Rgba(vec![0; 4]));
+        assert_ne!(next.expect("a picture").serial(), frame.serial());
+        assert!(DecodedFrame::new((2, 1), 5, backend, Picture::Rgba(vec![0; 4])).is_err());
+    }
 
     #[test]
     fn validate_dimensions_enforces_bounds() {
@@ -389,80 +282,5 @@ mod tests {
         assert!(validate_dimensions(1920, 0).is_err());
         assert!(validate_dimensions(MAX_DECODED_DIMENSION + 1, 1080).is_err());
         assert!(validate_dimensions(1920, MAX_DECODED_DIMENSION + 1).is_err());
-    }
-
-    #[test]
-    fn i420_to_rgba8_converts_neutral_gray_and_validates_bounds() {
-        let (w, h) = (16u32, 16u32);
-        let y = vec![128u8; (w * h) as usize];
-        let u = vec![128u8; ((w / 2) * (h / 2)) as usize];
-        let v = vec![128u8; ((w / 2) * (h / 2)) as usize];
-
-        let rgba = i420_to_rgba8(&y, w, &u, w / 2, &v, w / 2, w, h).expect("convert i420");
-        assert_eq!(rgba.len(), (w * h * 4) as usize);
-        for px in rgba.as_chunks::<4>().0 {
-            assert!((125..=135).contains(&px[0]), "unexpected R: {}", px[0]);
-            assert!((125..=135).contains(&px[1]), "unexpected G: {}", px[1]);
-            assert!((125..=135).contains(&px[2]), "unexpected B: {}", px[2]);
-            assert_eq!(px[3], 255);
-        }
-
-        // Truncated plane must return Err rather than panicking.
-        assert!(i420_to_rgba8(&y[..10], w, &u, w / 2, &v, w / 2, w, h).is_err());
-        // Oversized dimensions must be rejected cleanly.
-        assert!(i420_to_rgba8(&y, 9000, &u, 4500, &v, 4500, 9000, 9000).is_err());
-    }
-
-    #[test]
-    fn nv12_to_rgba8_converts_white_and_rejects_short_uv() {
-        let (w, h) = (16u32, 16u32);
-        let y = vec![235u8; (w * h) as usize];
-        let uv = vec![128u8; (w * (h / 2)) as usize];
-
-        let rgba = nv12_to_rgba8(&y, w, &uv, w, w, h).expect("convert nv12");
-        assert_eq!(rgba.len(), (w * h * 4) as usize);
-        for px in rgba.as_chunks::<4>().0 {
-            assert!(px[0] >= 250 && px[1] >= 250 && px[2] >= 250);
-            assert_eq!(px[3], 255);
-        }
-
-        assert!(nv12_to_rgba8(&y, w, &uv[..4], w, w, h).is_err());
-    }
-
-    #[test]
-    fn i420_and_nv12_support_padded_strides_and_i444_converts_cleanly() {
-        let (w, h) = (16u32, 16u32);
-        let y_stride = 32u32;
-        let uv_stride = 16u32;
-        let y = vec![128u8; (y_stride * h) as usize];
-        let u = vec![128u8; (uv_stride * (h / 2)) as usize];
-        let v = vec![128u8; (uv_stride * (h / 2)) as usize];
-        let rgba =
-            i420_to_rgba8(&y, y_stride, &u, uv_stride, &v, uv_stride, w, h).expect("padded i420");
-        assert_eq!(rgba.len(), (w * h * 4) as usize);
-
-        let uv_interleaved = vec![128u8; (y_stride * (h / 2)) as usize];
-        let rgba_nv12 =
-            nv12_to_rgba8(&y, y_stride, &uv_interleaved, y_stride, w, h).expect("padded nv12");
-        assert_eq!(rgba_nv12.len(), (w * h * 4) as usize);
-
-        let y444 = vec![235u8; (w * h) as usize];
-        let u444 = vec![128u8; (w * h) as usize];
-        let v444 = vec![128u8; (w * h) as usize];
-        let rgba_444 = i444_to_rgba8_with_color(
-            &y444,
-            w,
-            &u444,
-            w,
-            &v444,
-            w,
-            w,
-            h,
-            YuvRange::Limited,
-            YuvStandardMatrix::Bt709,
-        )
-        .expect("i444 convert");
-        assert_eq!(rgba_444.len(), (w * h * 4) as usize);
-        assert!(rgba_444[0] >= 250 && rgba_444[3] == 255);
     }
 }

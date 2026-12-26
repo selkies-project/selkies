@@ -22,6 +22,8 @@ use selkies_ui::contract::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::input::clipboard::ClipboardPayload;
+
 /// Unified error type returned by transport, TLS, codec, audio, and HTTP API operations.
 #[derive(Debug, Error)]
 pub enum ClientCoreError {
@@ -31,27 +33,109 @@ pub enum ClientCoreError {
     /// TLS handshake failed or a TOFU pinned certificate fingerprint changed unexpectedly.
     #[error("TLS verification error: {0}")]
     Tls(String),
+    /// The server's certificate is neither one the system trusts nor the one its user does: nothing
+    /// was sent, and whether to go on is the user's to say.
+    #[error(transparent)]
+    Untrusted(#[from] UntrustedCertificate),
     /// Server rejected credentials or session token (`401`/`403`).
     #[error("authentication failed: {0}")]
     Auth(String),
     /// Underlying network socket or WebSocket connection failed.
     #[error("transport error: {0}")]
     Transport(String),
+    /// No Selkies server was reached at the address.
+    #[error("{detail}")]
+    Unreached {
+        why: Unreached,
+        /// What the system or the library said.
+        detail: String,
+    },
     /// Wire framing or control-plane message violated protocol bounds.
     #[error("protocol error: {0}")]
     Protocol(String),
     /// Video, JPEG, PNG still-tile, or Opus decoder/encoder error.
     #[error("codec error: {0}")]
     Codec(String),
+    /// No decoder of this device shows the stream's format.
+    #[error("no decoder for {0}")]
+    Undecodable(crate::decode::StreamFormat),
     /// HTTP REST API request failed.
     #[error("HTTP API error: {0}")]
     Http(String),
+    /// The server has nothing under the name asked for (`404`).
+    #[error("nothing there: {0}")]
+    NotFound(String),
     /// Requested transport or operation is not yet implemented or disabled.
     #[error("unsupported operation: {0}")]
     Unsupported(String),
     /// Underlying I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Why no Selkies server was reached, where that can be told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreached {
+    /// The host's name leads to no address.
+    NameNotFound,
+    /// Nothing listens on the port.
+    Refused,
+    /// Nothing came back in time, or no way leads there.
+    NoAnswer,
+    /// An `https` address of something that does not speak TLS.
+    SpeaksNoTls,
+    /// An `http` address of something that does not speak HTTP, as a port for HTTPS does not.
+    SpeaksNoHttp,
+    /// A web server without the route of the session.
+    NotSelkies,
+}
+
+/// A certificate nobody has vouched for, by which a connection ended before anything was sent on it.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("the certificate of {host}:{port} is {}, its fingerprint {fingerprint}",
+    if *changed { "not the one trusted before" } else { "not trusted yet" })]
+pub struct UntrustedCertificate {
+    /// Host name or address as it was connected to.
+    pub host: String,
+    pub port: u16,
+    /// Canonical `sha256:<hex>` fingerprint of the certificate.
+    pub fingerprint: String,
+    /// Whether another certificate was trusted for this address, rather than none.
+    pub changed: bool,
+}
+
+impl UntrustedCertificate {
+    /// The key a [`TlsPinStore`] holds the address under.
+    #[must_use]
+    pub fn host_key(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// The certificate a connection failed over, wherever in its error that stands.
+    #[must_use]
+    pub fn behind(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let mut next = Some(error);
+        while let Some(error) = next {
+            if let Some(found) = error.downcast_ref::<Self>() {
+                return Some(found.clone());
+            }
+            let tls = error.downcast_ref::<rustls::Error>();
+            if let Some(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other))) =
+                tls
+            {
+                return Self::behind(other.0.as_ref());
+            }
+            // An I/O error names what it wraps by its source only from one level further down.
+            let wrapped = error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref);
+            next = match wrapped {
+                Some(wrapped) => Some(wrapped as &(dyn std::error::Error + 'static)),
+                None => error.source(),
+            };
+        }
+        None
+    }
 }
 
 /// Convenience result alias for `selkies-client-core`.
@@ -83,10 +167,10 @@ pub enum AuthConfig {
     },
 }
 
-/// Persistence interface for Trust-On-First-Use (TOFU) SHA-256 leaf certificate fingerprints.
+/// The certificates a user has trusted by hand, as `host:port -> sha256:...` fingerprints.
 ///
-/// Hosts (such as `selkies-client`'s encrypted vault in Phase 4) implement this trait to persist
-/// approved `host:port -> sha256:...` pins across launches.
+/// The verifier only reads it. A pin is written by the host application once its user has said so
+/// ([`UntrustedCertificate`]).
 pub trait TlsPinStore: Send + Sync + std::fmt::Debug {
     /// Looks up the pinned `sha256:<hex>` fingerprint for `host_key` (for example `"10.0.0.5:3001"`).
     fn get_pin(&self, host_key: &str) -> Option<String>;
@@ -130,11 +214,10 @@ pub enum TlsPolicy {
     /// Verify strictly against the OS native CA certificate store.
     #[default]
     SystemRoots,
-    /// Verify against OS roots first; if the server presents a self-signed or private-CA
-    /// certificate, trust and pin its SHA-256 leaf fingerprint on first use and fail closed if
-    /// the fingerprint ever changes.
+    /// Verify against OS roots, name included; else take the certificate its user trusted for the
+    /// address, and end the connection on any other with [`ClientCoreError::Untrusted`].
     Tofu {
-        /// Pin store recording approved `host:port -> sha256:...` fingerprints.
+        /// Pin store holding the user's `host:port -> sha256:...` fingerprints.
         store: Arc<dyn TlsPinStore>,
     },
     /// Require the server's leaf certificate to match this exact `sha256:<hex>` fingerprint
@@ -170,6 +253,68 @@ impl DisplayPosition {
     }
 }
 
+/// Which transport the user wants the session carried by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportChoice {
+    /// The one the server is in, as a page takes it.
+    #[default]
+    Automatic,
+    /// The WebSockets session over QUIC, on the WebSocket where the network carries no UDP.
+    WebTransport,
+    WebRtc,
+    /// The WebSocket, whether or not the server offers WebTransport.
+    WebSockets,
+}
+
+impl TransportChoice {
+    /// The choice of a setting's or an option's value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let is = |name: &str| value.trim().eq_ignore_ascii_case(name);
+        [
+            Self::Automatic,
+            Self::WebTransport,
+            Self::WebRtc,
+            Self::WebSockets,
+        ]
+        .into_iter()
+        .find(|choice| is(choice.as_str()))
+    }
+
+    /// The value by which [`Self::parse`] and a saved preference know the choice.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::WebTransport => "webtransport",
+            Self::WebRtc => "webrtc",
+            Self::WebSockets => "websockets",
+        }
+    }
+}
+
+/// What carries a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wire {
+    WebSocket,
+    WebTransport,
+    WebRtc,
+}
+
+/// What carries the session now, for the interface to show beside the choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUse {
+    pub wire: Wire,
+    /// The streaming mode the server is in: `websockets`, `webtransport` or `webrtc`.
+    pub mode: String,
+    pub choice: TransportChoice,
+    /// Why a session that was to go over WebTransport does not: `network` where none opened or held,
+    /// `address` where this one is neither TLS nor this machine's, `none` where the server had none.
+    pub reason: Option<String>,
+}
+
 /// Session configuration for connecting a native client to a Selkies server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -177,6 +322,12 @@ pub struct ClientConfig {
     pub endpoint: String,
     /// Transport protocol used for the session (WebSockets by default).
     pub transport: TransportKind,
+    /// The transport the user wants; [`Self::transport`] is the last one a session was seen on.
+    #[serde(default)]
+    pub transport_choice: TransportChoice,
+    /// By which the server knows this client when it comes back; one is made where it is empty.
+    #[serde(skip)]
+    pub client_id: String,
     /// Authentication mode and credentials.
     #[serde(default)]
     pub auth: AuthConfig,
@@ -232,6 +383,7 @@ impl PartialEq for ClientConfig {
     fn eq(&self, other: &Self) -> bool {
         self.endpoint == other.endpoint
             && self.transport == other.transport
+            && self.transport_choice == other.transport_choice
             && self.auth == other.auth
             && self.display_id == other.display_id
             && self.display_position == other.display_position
@@ -253,6 +405,8 @@ impl ClientConfig {
         Self {
             endpoint: endpoint.into(),
             transport: TransportKind::WebSockets,
+            transport_choice: TransportChoice::Automatic,
+            client_id: String::new(),
             auth: AuthConfig::None,
             display_id: default_display_id(),
             display_position: None,
@@ -300,6 +454,9 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    /// The codecs of whole frames.
+    pub const VIDEO: [Self; 5] = [Self::H264, Self::H265, Self::Vp8, Self::Vp9, Self::Av1];
+
     /// Decodes the 4-bit codec nibble from a `0x04` video wire header (`data[1] >> 4`), matching
     /// `pixelflux` and `web/selkies-web-core/lib/wire-codecs.ts` (`1=H264, 2=VP8, 3=VP9, 4=AV1,
     /// 5=H265`).
@@ -325,6 +482,32 @@ impl VideoCodec {
             Self::Av1 => 4,
             Self::H265 => 5,
             Self::Jpeg => 0,
+        }
+    }
+
+    /// The codec's name as people write it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+            Self::Vp8 => "VP8",
+            Self::Vp9 => "VP9",
+            Self::Av1 => "AV1",
+            Self::Jpeg => "JPEG",
+        }
+    }
+
+    /// The codec's name in the server's tables and a hello.
+    #[must_use]
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+            Self::Vp8 => "vp8",
+            Self::Vp9 => "vp9",
+            Self::Av1 => "av1",
+            Self::Jpeg => "jpeg",
         }
     }
 
@@ -405,6 +588,11 @@ pub enum StillTileUpdate {
         /// Rectangles to clear back to live video.
         rects: Vec<[u16; 4]>,
     },
+    /// Ends the refresh of `stamp`, whose last tile was not sent (`kind == 5`).
+    End {
+        /// Frame stamp of the refresh.
+        stamp: u32,
+    },
     /// Reset and discard the entire still-screen overlay (`kind == 2`).
     Reset {
         /// Frame stamp associated with this reset.
@@ -439,8 +627,12 @@ pub struct PathPacingHint {
 /// Inbound event emitted by any [`crate::transport::NativeTransport`] implementation.
 #[derive(Clone, Debug)]
 pub enum TransportEvent {
+    /// The session could not be opened again, and why: another try would end the same.
+    Refused(std::sync::Arc<ClientCoreError>),
     /// Connection lifecycle state changed.
     ConnectionChanged(ConnectionStatus),
+    /// What carries the session, or what is wanted, changed.
+    InUse(InUse),
     /// Server reported the client's effective session role.
     RoleChanged(SessionRole),
     /// Server updated this viewer's interactive input/gamepad grants.
@@ -461,15 +653,8 @@ pub enum TransportEvent {
     Telemetry(TelemetrySnapshot),
     /// Server-side cursor image or visibility update (raw control text payload).
     CursorUpdate(String),
-    /// Server-side clipboard update (text or binary MIME payload).
-    ClipboardText {
-        /// Clipboard text content.
-        text: String,
-        /// Whether the server truncated the preview.
-        truncated: bool,
-        /// Whether the entry is marked secret.
-        secret: bool,
-    },
+    /// What was copied in the session, whole.
+    Clipboard(ClipboardPayload),
     /// Server requested gamepad rumble haptics (`0.0..=1.0`).
     GamepadRumble {
         /// Zero-based gamepad slot index.
@@ -484,6 +669,32 @@ pub enum TransportEvent {
     /// Raw server control-plane text message not consumed directly by the transport layer
     /// (for example `apps`, `media`, `stream_info`, or future extensions).
     ControlText(String),
+    /// The session cannot be opened again: its server presents a certificate its user has not trusted.
+    UntrustedCertificate(UntrustedCertificate),
     /// Non-fatal diagnostic notice or server warning.
     Notice(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_choice_is_known_by_the_name_it_is_saved_under() {
+        for choice in [
+            TransportChoice::Automatic,
+            TransportChoice::WebTransport,
+            TransportChoice::WebRtc,
+            TransportChoice::WebSockets,
+        ] {
+            assert_eq!(TransportChoice::parse(choice.as_str()), Some(choice));
+            let saved = serde_json::to_value(choice).expect("a value");
+            assert_eq!(saved, choice.as_str());
+        }
+        assert_eq!(
+            TransportChoice::parse(" WebRTC"),
+            Some(TransportChoice::WebRtc)
+        );
+        assert_eq!(TransportChoice::parse("udp"), None);
+    }
 }

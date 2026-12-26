@@ -8,7 +8,7 @@
 //!
 //! Selkies never statically links or compile-time links against FFmpeg so the native client
 //! remains free of GPL/LGPL static-link obligations. Instead, this module probes the host's
-//! shared libraries at runtime (`libavcodec.so.61`/`.60`/`.59`/`.58`, `avcodec-61.dll`,
+//! shared libraries at runtime (`libavcodec.so.62` down to `.58`, `avcodec-62.dll`,
 //! `libavcodec.dylib` paired with matching `libavutil`) and resolves only the ABI-stable prefix
 //! fields of `AVPacket` and `AVFrame` (identical across FFmpeg 4 through 8) plus opaque C entry
 //! points (`avcodec_find_decoder_by_name`, `avcodec_alloc_context3`, `avcodec_open2`,
@@ -16,35 +16,50 @@
 //! `av_frame_alloc`). When no system FFmpeg shared library is installed, loading returns
 //! [`ClientCoreError::Unsupported`] cleanly so callers fall back to built-in permissive decoders.
 
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+#[cfg(target_os = "linux")]
+pub mod vaapi;
+
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, OnceLock};
 
-use bytes::Bytes;
 use libloading::Library;
-use yuv::{YuvRange, YuvStandardMatrix};
 
 use crate::decode::VideoDecoder;
+use crate::decode::color::{Depth, PlaneLayout, Planes};
 use crate::decode::frame::{
-    DecodedFrame, DecoderBackend, MAX_ENCODED_PAYLOAD_BYTES, PixelFormat, checked_rgba_buffer_len,
-    i420_to_rgba8_with_color, i444_to_rgba8_with_color, nv12_to_rgba8, validate_dimensions,
+    DecodedFrame, DecoderBackend, HeldPlanes, MAX_ENCODED_PAYLOAD_BYTES, Picture,
+    validate_dimensions,
 };
 use crate::types::{ClientCoreError, EncodedVideoFrame, Result, VideoCodec};
 
-/// FFmpeg `AV_PIX_FMT_YUV420P`.
-const AV_PIX_FMT_YUV420P: c_int = 0;
-/// FFmpeg `AV_PIX_FMT_YUV444P`.
-const AV_PIX_FMT_YUV444P: c_int = 5;
-/// FFmpeg `AV_PIX_FMT_YUVJ420P` (full-range 4:2:0).
-const AV_PIX_FMT_YUVJ420P: c_int = 12;
-/// FFmpeg `AV_PIX_FMT_YUVJ444P` (full-range 4:4:4).
-const AV_PIX_FMT_YUVJ444P: c_int = 14;
-/// FFmpeg `AV_PIX_FMT_NV12`.
-const AV_PIX_FMT_NV12: c_int = 23;
-/// FFmpeg `AV_PIX_FMT_RGBA`.
-const AV_PIX_FMT_RGBA: c_int = 26;
-/// FFmpeg `AV_PIX_FMT_BGRA`.
-const AV_PIX_FMT_BGRA: c_int = 28;
+/// FFmpeg's names of the pixel formats its decoders give, whose numbers it does not promise.
+const PIXEL_FORMATS: [(&CStr, PlaneLayout); 10] = [
+    (c"yuv420p", layout(false, false, Depth::Eight)),
+    (c"yuvj420p", layout(false, false, Depth::Eight)),
+    (c"yuv444p", layout(true, false, Depth::Eight)),
+    (c"yuvj444p", layout(true, false, Depth::Eight)),
+    (c"nv12", layout(false, true, Depth::Eight)),
+    (c"nv24", layout(true, true, Depth::Eight)),
+    (c"yuv420p10le", layout(false, false, Depth::TenLow)),
+    (c"yuv444p10le", layout(true, false, Depth::TenLow)),
+    (c"p010le", layout(false, true, Depth::TenHigh)),
+    (c"p410le", layout(true, true, Depth::TenHigh)),
+];
+
+const fn layout(full_color: bool, interleaved: bool, depth: Depth) -> PlaneLayout {
+    PlaneLayout {
+        full_color,
+        interleaved,
+        depth,
+    }
+}
+
+/// The most threads a picture is decoded on.
+const MAX_THREADS: usize = 8;
+
+/// `AV_LOG_FATAL`
+const LOG_FATAL: c_int = 8;
 
 /// FFmpeg `AVERROR_EOF = -MKTAG('E', 'O', 'F', ' ')`.
 const AVERROR_EOF: c_int =
@@ -86,7 +101,7 @@ struct AvCodecContext {
     _private: [u8; 0],
 }
 
-/// ABI-stable prefix of FFmpeg's `AVPacket` across libavcodec 58, 59, 60, and 61.
+/// ABI-stable prefix of FFmpeg's `AVPacket` across libavcodec 58 to 62.
 ///
 /// Only the first five fields are ever read through this header; packet allocation, resizing,
 /// padding, and deallocation are always delegated to `av_packet_alloc`, `av_new_packet`,
@@ -100,7 +115,7 @@ struct AvPacketPrefix {
     size: c_int,
 }
 
-/// ABI-stable prefix of FFmpeg's `AVFrame` across libavutil 56, 57, 58, and 59.
+/// ABI-stable prefix of FFmpeg's `AVFrame` across libavutil 56 to 60.
 ///
 /// Every field read by this module sits strictly before FFmpeg's `#if FF_API_FRAME_KEY` boundary.
 /// Allocation, reference clearing, and freeing are always delegated to `av_frame_alloc`,
@@ -137,6 +152,7 @@ type AvFrameUnrefFn = unsafe extern "C" fn(*mut AvFramePrefix);
 type AvDictSetFn =
     unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int) -> c_int;
 type AvDictFreeFn = unsafe extern "C" fn(*mut *mut c_void);
+type AvGetPixFmtFn = unsafe extern "C" fn(*const c_char) -> c_int;
 
 /// Resolved runtime FFmpeg function table paired with the loaded dynamic library handles.
 ///
@@ -164,6 +180,11 @@ struct FfmpegApi {
     av_frame_unref: AvFrameUnrefFn,
     av_dict_set: AvDictSetFn,
     av_dict_free: AvDictFreeFn,
+    /// The numbers this library has for [`PIXEL_FORMATS`].
+    pixel_formats: Vec<(c_int, PlaneLayout)>,
+    /// What decodes on a graphics card, where the library has it.
+    #[cfg(target_os = "linux")]
+    card: Option<vaapi::CardApi>,
     _avcodec: Library,
     _avutil: Library,
 }
@@ -211,6 +232,7 @@ const fn platform_library_pairs() -> &'static [(&'static str, &'static str)] {
     #[cfg(target_os = "windows")]
     {
         &[
+            ("avcodec-62.dll", "avutil-60.dll"),
             ("avcodec-61.dll", "avutil-59.dll"),
             ("avcodec-60.dll", "avutil-58.dll"),
             ("avcodec-59.dll", "avutil-57.dll"),
@@ -221,6 +243,7 @@ const fn platform_library_pairs() -> &'static [(&'static str, &'static str)] {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         &[
+            ("libavcodec.62.dylib", "libavutil.60.dylib"),
             ("libavcodec.61.dylib", "libavutil.59.dylib"),
             ("libavcodec.60.dylib", "libavutil.58.dylib"),
             ("libavcodec.59.dylib", "libavutil.57.dylib"),
@@ -239,6 +262,7 @@ const fn platform_library_pairs() -> &'static [(&'static str, &'static str)] {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
     {
         &[
+            ("libavcodec.so.62", "libavutil.so.60"),
             ("libavcodec.so.61", "libavutil.so.59"),
             ("libavcodec.so.60", "libavutil.so.58"),
             ("libavcodec.so.59", "libavutil.so.57"),
@@ -248,45 +272,16 @@ const fn platform_library_pairs() -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Maximum buffered pre-first-frame packets retained for hardware-to-software replay.
-const MAX_PENDING_HW_FALLBACK_PACKETS: usize = 8;
-
-/// Maximum total encoded bytes retained in the hardware-to-software replay buffer (8 MiB).
-const MAX_PENDING_HW_FALLBACK_BYTES: usize = 8 * 1024 * 1024;
-
-/// Returns `true` when an FFmpeg decoder name refers to a GPU hardware decoder.
-fn is_hardware_decoder_name(name: &CStr) -> bool {
-    name.to_str()
-        .is_ok_and(|s| s.ends_with("_cuvid") || s.ends_with("_qsv") || s.ends_with("_mediacodec"))
-}
-
-/// Candidate FFmpeg decoder names for each Selkies [`VideoCodec`], ordered by preference.
-///
-/// On Linux and Windows, NVIDIA NVDEC CUVID hardware decoders are attempted before software
-/// decoders; if CUVID is absent, fails `avcodec_open2`, or rejects a bitstream profile before the
-/// first decoded frame, [`FfmpegDynamicDecoder`] falls back cleanly to the software candidates.
+/// The FFmpeg decoders of each codec, the preferred first. Those of a graphics card are not among
+/// them: they hold a frame back, and [`crate::decode::hardware`] has the card without that.
 const fn ffmpeg_decoder_names(codec: VideoCodec) -> &'static [&'static CStr] {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    {
-        match codec {
-            VideoCodec::H264 => &[c"h264_cuvid", c"h264", c"libopenh264"],
-            VideoCodec::H265 => &[c"hevc_cuvid", c"hevc"],
-            VideoCodec::Vp8 => &[c"vp8_cuvid", c"vp8", c"libvpx"],
-            VideoCodec::Vp9 => &[c"vp9_cuvid", c"vp9", c"libvpx-vp9"],
-            VideoCodec::Av1 => &[c"av1_cuvid", c"libdav1d", c"av1"],
-            VideoCodec::Jpeg => &[],
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        match codec {
-            VideoCodec::H264 => &[c"h264", c"libopenh264"],
-            VideoCodec::H265 => &[c"hevc"],
-            VideoCodec::Vp8 => &[c"vp8", c"libvpx"],
-            VideoCodec::Vp9 => &[c"vp9", c"libvpx-vp9"],
-            VideoCodec::Av1 => &[c"libdav1d", c"av1"],
-            VideoCodec::Jpeg => &[],
-        }
+    match codec {
+        VideoCodec::H264 => &[c"h264", c"libopenh264"],
+        VideoCodec::H265 => &[c"hevc"],
+        VideoCodec::Vp8 => &[c"vp8", c"libvpx"],
+        VideoCodec::Vp9 => &[c"vp9", c"libvpx-vp9"],
+        VideoCodec::Av1 => &[c"libdav1d", c"av1"],
+        VideoCodec::Jpeg => &[],
     }
 }
 
@@ -346,8 +341,28 @@ impl FfmpegLibrary {
             ClientCoreError::Unsupported(format!("failed to load {avcodec_path}: {err}"))
         })?;
 
+        // SAFETY: the symbol has had this signature since it exists.
+        let get_pix_fmt: AvGetPixFmtFn = unsafe { load_sym(&avutil, b"av_get_pix_fmt\0")? };
+        // SAFETY: the names are NUL-terminated; one it does not know is a negative number.
+        let number = |name: &CStr| unsafe { get_pix_fmt(name.as_ptr()) };
+        let pixel_formats = PIXEL_FORMATS
+            .iter()
+            .map(|(name, layout)| (number(name), *layout))
+            .filter(|(number, _)| *number >= 0)
+            .collect();
+
+        // What a card or a build lacks is asked and answered in words of our own.
+        // SAFETY: the symbol has had this signature since it exists, and takes a number alone.
+        unsafe {
+            if let Ok(quiet) =
+                load_sym::<unsafe extern "C" fn(c_int)>(&avutil, b"av_log_set_level\0")
+            {
+                quiet(LOG_FATAL);
+            }
+        }
+
         // SAFETY: Every symbol name below matches the official FFmpeg C API signature for
-        // libavcodec 58..=61 and libavutil 56..=59, and both `Library` handles are stored inside
+        // libavcodec 58 to 62 and libavutil 56 to 60, and both `Library` handles are stored inside
         // the returned `FfmpegApi` so the pointers never outlive the libraries.
         let api = unsafe {
             FfmpegApi {
@@ -374,6 +389,9 @@ impl FfmpegLibrary {
                 av_frame_unref: load_sym(&avutil, b"av_frame_unref\0")?,
                 av_dict_set: load_sym(&avutil, b"av_dict_set\0")?,
                 av_dict_free: load_sym(&avutil, b"av_dict_free\0")?,
+                pixel_formats,
+                #[cfg(target_os = "linux")]
+                card: vaapi::CardApi::load(&avutil).ok(),
                 _avcodec: avcodec,
                 _avutil: avutil,
             }
@@ -444,21 +462,28 @@ pub fn available_codecs() -> Vec<VideoCodec> {
         .unwrap_or_default()
 }
 
-/// Opens the first usable `AVCodecContext` for `codec` from [`ffmpeg_decoder_names`], skipping
-/// hardware decoders when `software_only` is `true`.
+/// The graphics card a decoder is handed, on the systems whose FFmpeg has one.
+#[cfg(target_os = "linux")]
+type Device = Arc<vaapi::Device>;
+#[cfg(not(target_os = "linux"))]
+type Device = std::convert::Infallible;
+
+/// Opens the first usable `AVCodecContext` for `codec` from [`ffmpeg_decoder_names`], or FFmpeg's
+/// own one for a graphics card.
 fn open_decoder_context(
     api: &FfmpegApi,
     codec: VideoCodec,
-    software_only: bool,
-) -> Result<(NonNull<AvCodecContext>, String, bool)> {
+    device: Option<&Device>,
+) -> Result<(NonNull<AvCodecContext>, String)> {
     let mut found_any = false;
     let mut last_err = String::new();
 
-    for &name in ffmpeg_decoder_names(codec) {
-        let is_hw = is_hardware_decoder_name(name);
-        if software_only && is_hw {
-            continue;
-        }
+    let names = match codec {
+        VideoCodec::Av1 if device.is_some() => &[c"av1"],
+        _ if device.is_some() => &ffmpeg_decoder_names(codec)[..1],
+        _ => ffmpeg_decoder_names(codec),
+    };
+    for &name in names {
         // SAFETY: `name.as_ptr()` is a valid NUL-terminated static C string, and
         // `avcodec_find_decoder_by_name` returns either null or a static `AVCodec*`.
         let av_codec = unsafe { (api.avcodec_find_decoder_by_name)(name.as_ptr()) };
@@ -476,14 +501,42 @@ fn open_decoder_context(
             continue;
         };
 
-        // Set low-delay decoding via AVDictionary so CUVID (`ulMaxDisplayDelay = 0`) and software
-        // decoders emit interactive desktop frames immediately without multi-frame buffering.
-        let mut opts: *mut c_void = ptr::null_mut();
-        // SAFETY: `opts` is a valid pointer-to-pointer initialized to null, and the key/value
-        // pointers are valid static NUL-terminated C strings.
-        let _ = unsafe {
-            (api.av_dict_set)(&raw mut opts, c"flags".as_ptr(), c"+low_delay".as_ptr(), 0)
+        // A frame in, a frame out: threads share a frame's slices and never take frames of their
+        // own, each of which would come out a frame later.
+        let threads = match device {
+            Some(_) => 1,
+            None => std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_THREADS),
         };
+        let threads = CString::new(threads.to_string()).unwrap_or_default();
+        let mut opts: *mut c_void = ptr::null_mut();
+        for (key, value) in [
+            (c"flags", c"+low_delay"),
+            (c"thread_type", c"slice"),
+            (c"threads", threads.as_c_str()),
+        ] {
+            // SAFETY: `opts` starts out null, as a dictionary does, and the strings end in NUL.
+            unsafe {
+                (api.av_dict_set)(&raw mut opts, key.as_ptr(), value.as_ptr(), 0);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(device) = device {
+            let extra = (c"extra_hw_frames".as_ptr(), vaapi::EXTRA_SURFACES.as_ptr());
+            // SAFETY: as above.
+            unsafe { (api.av_dict_set)(&raw mut opts, extra.0, extra.1, 0) };
+            if let Err(err) = device.give(ctx) {
+                let mut ctx = ctx.as_ptr();
+                // SAFETY: both were made above and are not used again.
+                unsafe {
+                    (api.av_dict_free)(&raw mut opts);
+                    (api.avcodec_free_context)(&raw mut ctx);
+                }
+                return Err(err);
+            }
+        }
 
         // SAFETY: `ctx` and `av_codec` are valid pointers; `opts` is a valid AVDictionary**.
         let open_rc = unsafe { (api.avcodec_open2)(ctx.as_ptr(), av_codec, &raw mut opts) };
@@ -504,15 +557,14 @@ fn open_decoder_context(
 
         log::info!(
             target: "decode",
-            "opened FFmpeg decoder {label} (hardware={is_hw}) for {codec:?}"
+            "opened FFmpeg decoder {label} for {codec:?}"
         );
-        return Ok((ctx, label, is_hw));
+        return Ok((ctx, label));
     }
 
     if !found_any {
         return Err(ClientCoreError::Unsupported(format!(
-            "system FFmpeg has no {}decoder for codec {codec:?}",
-            if software_only { "software " } else { "" }
+            "system FFmpeg has no decoder for codec {codec:?}"
         )));
     }
     Err(ClientCoreError::Codec(last_err))
@@ -520,20 +572,15 @@ fn open_decoder_context(
 
 /// Dynamic runtime FFmpeg video decoder for H.264, H.265, VP8, VP9, and AV1.
 ///
-/// Prefers hardware CUVID decoders on Linux and Windows when available and automatically demotes
-/// to the first software FFmpeg decoder if hardware decode fails before emitting its first frame.
 /// All FFmpeg objects (`AVCodecContext`, `AVPacket`, `AVFrame`) are freed deterministically in
 /// [`Drop`] before the underlying `Arc<FfmpegApi>` releases its library handles.
 pub struct FfmpegDynamicDecoder {
     codec: VideoCodec,
     decoder_name: String,
-    is_hardware: bool,
-    decoded_first_frame: bool,
-    pending_hw_packets: Vec<(u16, Bytes)>,
-    pending_hw_bytes: usize,
     ctx: NonNull<AvCodecContext>,
     packet: NonNull<AvPacketPrefix>,
     frame: NonNull<AvFramePrefix>,
+    device: Option<Device>,
     api: Arc<FfmpegApi>,
 }
 
@@ -547,8 +594,6 @@ impl std::fmt::Debug for FfmpegDynamicDecoder {
         f.debug_struct("FfmpegDynamicDecoder")
             .field("codec", &self.codec)
             .field("decoder_name", &self.decoder_name)
-            .field("is_hardware", &self.is_hardware)
-            .field("decoded_first_frame", &self.decoded_first_frame)
             .field("api", &self.api)
             .finish()
     }
@@ -585,16 +630,20 @@ impl FfmpegDynamicDecoder {
 
     /// Opens a dynamic FFmpeg decoder for `codec` from an explicitly loaded [`FfmpegLibrary`].
     ///
-    /// Probes candidate decoders in order (hardware CUVID first on Linux/Windows, then software)
-    /// and skips candidates whose `avcodec_open2` fails.
+    /// Skips candidates whose `avcodec_open2` fails.
     ///
     /// # Errors
     ///
     /// Returns [`ClientCoreError::Unsupported`] if `codec` is not supported by `lib`, or
     /// [`ClientCoreError::Codec`] if every matching candidate fails context initialization.
     pub fn with_library(lib: FfmpegLibrary, codec: VideoCodec) -> Result<Self> {
+        Self::on(lib, codec, None)
+    }
+
+    /// A decoder on the graphics card, or on the processor without one.
+    fn on(lib: FfmpegLibrary, codec: VideoCodec, device: Option<Device>) -> Result<Self> {
         let api = lib.api;
-        let (ctx, decoder_name, is_hardware) = open_decoder_context(&api, codec, false)?;
+        let (ctx, decoder_name) = open_decoder_context(&api, codec, device.as_ref())?;
 
         // SAFETY: `av_packet_alloc` and `av_frame_alloc` take no arguments and return owned
         // heap allocations or null on OOM.
@@ -619,68 +668,12 @@ impl FfmpegDynamicDecoder {
         Ok(Self {
             codec,
             decoder_name,
-            is_hardware,
-            decoded_first_frame: false,
-            pending_hw_packets: Vec::new(),
-            pending_hw_bytes: 0,
             ctx,
             packet,
             frame,
+            device,
             api,
         })
-    }
-
-    /// Returns the active FFmpeg decoder name (for example `"h264_cuvid"` or `"h264"`).
-    #[must_use]
-    pub fn active_decoder_label(&self) -> String {
-        self.decoder_name.clone()
-    }
-
-    /// Returns `true` when the currently active FFmpeg decoder uses GPU hardware acceleration.
-    #[must_use]
-    pub const fn is_hardware(&self) -> bool {
-        self.is_hardware
-    }
-
-    /// Replaces the active hardware decoder context with the first available software FFmpeg
-    /// decoder for the same codec.
-    fn fallback_to_software(&mut self) -> Result<()> {
-        let (sw_ctx, sw_name, sw_is_hw) = open_decoder_context(&self.api, self.codec, true)?;
-        let prev_name = std::mem::replace(&mut self.decoder_name, sw_name);
-        let mut old_ctx_ptr = self.ctx.as_ptr();
-        self.ctx = sw_ctx;
-        self.is_hardware = sw_is_hw;
-        // SAFETY: `old_ctx_ptr` was owned by `self.ctx` and has been replaced with `sw_ctx`.
-        unsafe {
-            (self.api.avcodec_free_context)(&raw mut old_ctx_ptr);
-        }
-        log::warn!(
-            target: "decode",
-            "hardware FFmpeg decoder {prev_name} failed before first frame; fell back to {}",
-            self.decoder_name
-        );
-        Ok(())
-    }
-
-    fn clear_pending_hw_packets(&mut self) {
-        self.pending_hw_packets.clear();
-        self.pending_hw_packets.shrink_to_fit();
-        self.pending_hw_bytes = 0;
-    }
-
-    fn record_pending_hw_packet(&mut self, frame: &EncodedVideoFrame) {
-        if self.pending_hw_packets.len() >= MAX_PENDING_HW_FALLBACK_PACKETS {
-            return;
-        }
-        let Some(next_total) = self.pending_hw_bytes.checked_add(frame.payload.len()) else {
-            return;
-        };
-        if next_total > MAX_PENDING_HW_FALLBACK_BYTES {
-            return;
-        }
-        self.pending_hw_packets
-            .push((frame.frame_id, frame.payload.clone()));
-        self.pending_hw_bytes = next_total;
     }
 
     fn decode_payload_once(
@@ -755,157 +748,105 @@ impl FfmpegDynamicDecoder {
             )));
         }
 
-        let result = self.copy_frame_to_rgba(frame_id);
-        // SAFETY: `self.frame` holds a valid frame reference returned by `avcodec_receive_frame`.
-        unsafe {
-            (self.api.av_frame_unref)(self.frame.as_ptr());
+        let mut held = HeldFrame::empty(&self.api)?;
+        std::mem::swap(&mut self.frame, &mut held.frame);
+        #[cfg(target_os = "linux")]
+        if self.device.is_some() {
+            return vaapi::picture(held, frame_id).map(Some);
         }
-        result.map(Some)
-    }
-
-    fn copy_frame_to_rgba(&self, frame_id: u16) -> Result<DecodedFrame> {
-        // SAFETY: `self.frame` was populated by a successful `avcodec_receive_frame` call and is
-        // valid until `av_frame_unref` is called after this function returns.
-        let header = unsafe { &*self.frame.as_ptr() };
-        let width = u32::try_from(header.width).map_err(|_| {
-            ClientCoreError::Codec(format!("invalid FFmpeg frame width {}", header.width))
-        })?;
-        let height = u32::try_from(header.height).map_err(|_| {
-            ClientCoreError::Codec(format!("invalid FFmpeg frame height {}", header.height))
-        })?;
-        validate_dimensions(width, height)?;
-
-        let (rgba_stride, total_rgba_bytes) = checked_rgba_buffer_len(width, height)?;
-        let pixels = match header.format {
-            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => {
-                let range = if header.format == AV_PIX_FMT_YUVJ420P {
-                    YuvRange::Full
-                } else {
-                    YuvRange::Limited
-                };
-                let chroma_h = height.div_ceil(2);
-                let (y, y_stride) = extract_plane(header, 0, height)?;
-                let (u, u_stride) = extract_plane(header, 1, chroma_h)?;
-                let (v, v_stride) = extract_plane(header, 2, chroma_h)?;
-                i420_to_rgba8_with_color(
-                    y,
-                    y_stride,
-                    u,
-                    u_stride,
-                    v,
-                    v_stride,
-                    width,
-                    height,
-                    range,
-                    YuvStandardMatrix::Bt709,
-                )?
-            }
-            AV_PIX_FMT_NV12 => {
-                let chroma_h = height.div_ceil(2);
-                let (y, y_stride) = extract_plane(header, 0, height)?;
-                let (uv, uv_stride) = extract_plane(header, 1, chroma_h)?;
-                nv12_to_rgba8(y, y_stride, uv, uv_stride, width, height)?
-            }
-            AV_PIX_FMT_YUV444P | AV_PIX_FMT_YUVJ444P => {
-                let range = if header.format == AV_PIX_FMT_YUVJ444P {
-                    YuvRange::Full
-                } else {
-                    YuvRange::Limited
-                };
-                let (y, y_stride) = extract_plane(header, 0, height)?;
-                let (u, u_stride) = extract_plane(header, 1, height)?;
-                let (v, v_stride) = extract_plane(header, 2, height)?;
-                i444_to_rgba8_with_color(
-                    y,
-                    y_stride,
-                    u,
-                    u_stride,
-                    v,
-                    v_stride,
-                    width,
-                    height,
-                    range,
-                    YuvStandardMatrix::Bt709,
-                )?
-            }
-            AV_PIX_FMT_RGBA | AV_PIX_FMT_BGRA => {
-                let (src, src_stride) = extract_plane(header, 0, height)?;
-                let row_bytes = usize::try_from(rgba_stride)
-                    .map_err(|_| ClientCoreError::Codec("RGBA stride exceeds usize".to_owned()))?;
-                let src_stride_usize = usize::try_from(src_stride)
-                    .map_err(|_| ClientCoreError::Codec("src stride exceeds usize".to_owned()))?;
-                if src_stride_usize < row_bytes {
-                    return Err(ClientCoreError::Codec(
-                        "FFmpeg packed RGB linesize narrower than frame width".to_owned(),
-                    ));
-                }
-                let height_usize = usize::try_from(height)
-                    .map_err(|_| ClientCoreError::Codec("height exceeds usize".to_owned()))?;
-                let mut out = vec![0u8; total_rgba_bytes];
-                let swap_rb = header.format == AV_PIX_FMT_BGRA;
-                for row in 0..height_usize {
-                    let s = &src[row * src_stride_usize..row * src_stride_usize + row_bytes];
-                    let d = &mut out[row * row_bytes..(row + 1) * row_bytes];
-                    if swap_rb {
-                        for (sp, dp) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0) {
-                            dp[0] = sp[2];
-                            dp[1] = sp[1];
-                            dp[2] = sp[0];
-                            dp[3] = sp[3];
-                        }
-                    } else {
-                        d.copy_from_slice(s);
-                    }
-                }
-                out
-            }
-            other => {
-                return Err(ClientCoreError::Codec(format!(
-                    "unsupported FFmpeg output pixel format {other}"
-                )));
-            }
-        };
-
-        Ok(DecodedFrame {
-            width,
-            height,
-            stride: rgba_stride,
-            format: PixelFormat::Rgba8,
-            pixels,
-            frame_id,
-            pts_us: 0,
-            backend: DecoderBackend::FfmpegDynamic,
-        })
+        held.checked()?.into_picture(frame_id).map(Some)
     }
 }
 
-fn extract_plane(header: &AvFramePrefix, index: usize, rows: u32) -> Result<(&[u8], u32)> {
-    let ptr = header.data[index];
-    if ptr.is_null() {
-        return Err(ClientCoreError::Codec(format!(
-            "FFmpeg frame plane {index} pointer is null"
-        )));
+/// A picture in FFmpeg's own buffer, which goes back to the decoder's pool with it.
+struct HeldFrame {
+    frame: NonNull<AvFramePrefix>,
+    api: Arc<FfmpegApi>,
+    size: (u32, u32),
+    layout: PlaneLayout,
+}
+
+// SAFETY: the frame is this one's alone, nothing writes to it, and the count of who holds its
+// buffers is kept with atomic operations.
+unsafe impl Send for HeldFrame {}
+// SAFETY: as above.
+unsafe impl Sync for HeldFrame {}
+
+impl Drop for HeldFrame {
+    fn drop(&mut self) {
+        let mut frame = self.frame.as_ptr();
+        // SAFETY: the frame came of `av_frame_alloc` and is freed once.
+        unsafe { (self.api.av_frame_free)(&raw mut frame) };
     }
-    let linesize = header.linesize[index];
-    if linesize <= 0 {
-        return Err(ClientCoreError::Codec(format!(
-            "FFmpeg frame plane {index} has non-positive linesize {linesize}"
-        )));
+}
+
+impl HeldFrame {
+    fn empty(api: &Arc<FfmpegApi>) -> Result<Self> {
+        // SAFETY: it takes nothing and gives an empty frame, or null without memory for one.
+        let frame = NonNull::new(unsafe { (api.av_frame_alloc)() })
+            .ok_or_else(|| ClientCoreError::Codec("no memory for a frame".to_owned()))?;
+        Ok(Self {
+            frame,
+            api: Arc::clone(api),
+            size: (0, 0),
+            layout: PlaneLayout::default(),
+        })
     }
-    let stride = u32::try_from(linesize)
-        .map_err(|_| ClientCoreError::Codec("FFmpeg plane linesize overflow".to_owned()))?;
-    let stride_usize = usize::try_from(stride)
-        .map_err(|_| ClientCoreError::Codec("FFmpeg plane stride exceeds usize".to_owned()))?;
-    let rows_usize = usize::try_from(rows)
-        .map_err(|_| ClientCoreError::Codec("FFmpeg plane row count exceeds usize".to_owned()))?;
-    let len = stride_usize
-        .checked_mul(rows_usize)
-        .ok_or_else(|| ClientCoreError::Codec("FFmpeg plane byte length overflow".to_owned()))?;
-    // SAFETY: `header` came from a successful `avcodec_receive_frame` call, `ptr` is non-null,
-    // `linesize` is positive, and FFmpeg guarantees `linesize * plane_height` readable bytes for
-    // the lifetime of the frame reference prior to `av_frame_unref`.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    Ok((slice, stride))
+
+    /// The frame with its size and layout read, where they are ones this program knows.
+    fn checked(mut self) -> Result<Self> {
+        // SAFETY: `avcodec_receive_frame` filled the frame.
+        let header = unsafe { self.frame.as_ref() };
+        let side = |side: c_int| u32::try_from(side).unwrap_or(0);
+        self.size = (side(header.width), side(header.height));
+        validate_dimensions(self.size.0, self.size.1)?;
+        let mut known = self.api.pixel_formats.iter();
+        self.layout = known
+            .find(|(number, _)| *number == header.format)
+            .map(|(_, layout)| *layout)
+            .ok_or_else(|| {
+                ClientCoreError::Codec(format!("a pixel format of FFmpeg's: {}", header.format))
+            })?;
+        self.planes().check()?;
+        Ok(self)
+    }
+
+    fn into_picture(self, frame_id: u16) -> Result<DecodedFrame> {
+        let (size, held) = (self.size, Picture::Planes(Box::new(self)));
+        DecodedFrame::new(size, frame_id, DecoderBackend::FfmpegDynamic, held)
+    }
+}
+
+impl HeldPlanes for HeldFrame {
+    fn planes(&self) -> Planes<'_> {
+        // SAFETY: the frame lives as long as this does.
+        let header = unsafe { self.frame.as_ref() };
+        let mut planes = Planes {
+            width: self.size.0,
+            height: self.size.1,
+            layout: self.layout,
+            planes: [(&[], 0); 3],
+        };
+        for index in 0..3 {
+            let rows = planes.extent(index).1;
+            planes.planes[index] = extract_plane(header, index, rows);
+        }
+        planes
+    }
+}
+
+/// Plane `index` of a frame FFmpeg gave, and the bytes from one of its rows to the next; empty
+/// where it has none.
+fn extract_plane(header: &AvFramePrefix, index: usize, rows: u32) -> (&[u8], usize) {
+    let start = header.data[index];
+    let stride = usize::try_from(header.linesize[index]).unwrap_or(0);
+    let length = stride.saturating_mul(rows as usize);
+    if start.is_null() || length == 0 || length > isize::MAX as usize {
+        return (&[], 0);
+    }
+    // SAFETY: the frame came of `avcodec_receive_frame`, which gives every plane its rows of
+    // `linesize` bytes, and holds them as long as the frame.
+    (unsafe { std::slice::from_raw_parts(start, length) }, stride)
 }
 
 impl VideoDecoder for FfmpegDynamicDecoder {
@@ -929,69 +870,26 @@ impl VideoDecoder for FfmpegDynamicDecoder {
             validate_dimensions(u32::from(frame.width), u32::from(frame.height))?;
         }
 
-        match self.decode_payload_once(frame.frame_id, &frame.payload) {
-            Ok(Some(decoded)) => {
-                self.decoded_first_frame = true;
-                self.clear_pending_hw_packets();
-                Ok(Some(decoded))
-            }
-            Ok(None) => {
-                if self.is_hardware && !self.decoded_first_frame {
-                    self.record_pending_hw_packet(frame);
-                }
-                Ok(None)
-            }
-            Err(err) if self.is_hardware && !self.decoded_first_frame => {
-                if self.fallback_to_software().is_err() {
-                    return Err(err);
-                }
-                let buffered = std::mem::take(&mut self.pending_hw_packets);
-                self.pending_hw_bytes = 0;
-                let mut latest = None;
-                for (prev_id, prev_payload) in buffered {
-                    if let Ok(Some(decoded)) = self.decode_payload_once(prev_id, &prev_payload) {
-                        latest = Some(decoded);
-                    }
-                }
-                match self.decode_payload_once(frame.frame_id, &frame.payload) {
-                    Ok(Some(decoded)) => {
-                        self.decoded_first_frame = true;
-                        Ok(Some(decoded))
-                    }
-                    Ok(None) => {
-                        if latest.is_some() {
-                            self.decoded_first_frame = true;
-                        }
-                        Ok(latest)
-                    }
-                    Err(replay_err) => {
-                        if latest.is_some() {
-                            self.decoded_first_frame = true;
-                            Ok(latest)
-                        } else {
-                            Err(replay_err)
-                        }
-                    }
-                }
-            }
-            Err(err) => Err(err),
-        }
+        self.decode_payload_once(frame.frame_id, &frame.payload)
     }
 
     fn backend(&self) -> DecoderBackend {
-        DecoderBackend::FfmpegDynamic
+        if self.device.is_some() {
+            DecoderBackend::HardwareVaapi
+        } else {
+            DecoderBackend::FfmpegDynamic
+        }
     }
 
     fn decoder_label(&self) -> String {
-        self.active_decoder_label()
-    }
-
-    fn is_hardware(&self) -> bool {
-        self.is_hardware
+        #[cfg(target_os = "linux")]
+        if let Some(device) = &self.device {
+            return device.label();
+        }
+        self.decoder_name.clone()
     }
 
     fn reset(&mut self) {
-        self.clear_pending_hw_packets();
         // SAFETY: `self.ctx` is an open `AVCodecContext*` exclusively owned by `self`.
         unsafe {
             (self.api.avcodec_flush_buffers)(self.ctx.as_ptr());
@@ -1040,14 +938,8 @@ mod tests {
         let (w, h) = (64usize, 48usize);
         let mut encoder = Encoder::new().expect("openh264 encoder");
         let mut decoder = FfmpegDynamicDecoder::new(VideoCodec::H264).expect("ffmpeg h264");
-        println!(
-            "FfmpegDynamicDecoder opened: label={} hardware={}",
-            decoder.active_decoder_label(),
-            decoder.is_hardware()
-        );
+        println!("FfmpegDynamicDecoder opened: {}", decoder.decoder_label());
 
-        // Encode an IDR + P sequence so hardware decoders like `h264_cuvid` that buffer 1-2
-        // frames before emitting NV12 produce a decoded RGBA8 frame cleanly.
         let mut decoded = None;
         let mut last_frame = None;
         for idx in 0u16..4 {
@@ -1077,17 +969,8 @@ mod tests {
         let frame = last_frame.expect("at least one encoded frame");
         assert_eq!(decoded.width, 64);
         assert_eq!(decoded.height, 48);
-        assert_eq!(decoded.format, PixelFormat::Rgba8);
         assert_eq!(decoded.backend, DecoderBackend::FfmpegDynamic);
-        assert_eq!(decoded.pixels.len(), 64 * 48 * 4);
-        println!(
-            "FfmpegDynamicDecoder decoded {}x{} frame via {} (hardware={})",
-            decoded.width,
-            decoded.height,
-            decoder.active_decoder_label(),
-            decoder.is_hardware()
-        );
-
+        assert_eq!(decoded.pixels().len(), 64 * 48 * 4);
         // Corrupt packet must not panic.
         let bad = EncodedVideoFrame {
             payload: Bytes::from_static(&[0x00, 0x00, 0x01, 0xFF, 0xAA, 0x55]),
@@ -1095,66 +978,5 @@ mod tests {
         };
         let _ = decoder.decode_video(&bad);
         decoder.reset();
-    }
-
-    #[test]
-    fn hardware_decoder_falls_back_to_software_on_unsupported_high444_profile() {
-        let Ok(info) = probe_ffmpeg() else {
-            return;
-        };
-        if !info.codecs.contains(&VideoCodec::H264) {
-            return;
-        }
-
-        // Valid 64x48 zerolatency H.264 High 4:4:4 Predictive (profile_idc=244, yuv444p)
-        // SPS + PPS + IDR. NVDEC `h264_cuvid` rejects 4:4:4 on the first packet, exercising
-        // runtime software fallback and immediate packet replay.
-        const HIGH444_IDR: &[u8] = &[
-            0x00, 0x00, 0x00, 0x01, 0x67, 0xF4, 0x00, 0x0A, 0x91, 0x96, 0x41, 0x1E, 0xC0, 0x44,
-            0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xCA, 0x3C, 0x48, 0x99, 0x20,
-            0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xC3, 0xC4, 0x48, 0x44, 0x00, 0x00, 0x01, 0x65,
-            0x88, 0x84, 0x04, 0xBF, 0xFE, 0xF7, 0x84, 0x7E, 0x05, 0x35, 0xC1, 0x3B, 0xFE, 0x65,
-            0x93, 0x28, 0xBF, 0xF9, 0x96, 0x50, 0xA9, 0x25, 0x43, 0xFF, 0xF4, 0x67, 0xFF, 0xF3,
-            0x57, 0xFC, 0x92, 0xFF, 0xBF, 0xFB, 0xEF, 0x24, 0x07, 0x93, 0x9F, 0xEB, 0xBB,
-        ];
-
-        let mut decoder = FfmpegDynamicDecoder::new(VideoCodec::H264).expect("open ffmpeg h264");
-        let frame = EncodedVideoFrame {
-            codec: VideoCodec::H264,
-            is_keyframe: true,
-            is_anchor: true,
-            frame_id: 99,
-            stripe_y: 0,
-            width: 64,
-            height: 48,
-            reference_frame_id: 0,
-            payload: Bytes::from_static(HIGH444_IDR),
-        };
-
-        let mut decoded = None;
-        for attempt in 0..3 {
-            let res = decoder
-                .decode_video(&frame)
-                .expect("High 4:4:4 should decode or fall back to software cleanly");
-            println!(
-                "High 4:4:4 attempt {attempt}: label={} hardware={} got_frame={}",
-                decoder.active_decoder_label(),
-                decoder.is_hardware(),
-                res.is_some()
-            );
-            if let Some(out) = res {
-                decoded = Some(out);
-                break;
-            }
-        }
-        let decoded = decoded.expect("produced 64x48 RGBA8 frame for High 4:4:4 Predictive");
-        assert_eq!((decoded.width, decoded.height), (64, 48));
-        assert_eq!(decoded.format, PixelFormat::Rgba8);
-        assert_eq!(decoded.pixels.len(), 64 * 48 * 4);
-        assert!(
-            !decoder.is_hardware(),
-            "High 4:4:4 should have demoted to software decoder, still using {}",
-            decoder.active_decoder_label()
-        );
     }
 }

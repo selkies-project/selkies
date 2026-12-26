@@ -69,5 +69,24 @@ pub enum SealSkinError {
     ClientCore(#[from] selkies_client_core::ClientCoreError),
 }
 
+impl SealSkinError {
+    /// The certificate nobody has trusted yet, where a request ended over one.
+    #[must_use]
+    pub fn untrusted(&self) -> Option<&selkies_client_core::UntrustedCertificate> {
+        match self {
+            Self::ClientCore(selkies_client_core::ClientCoreError::Untrusted(untrusted)) => {
+                Some(untrusted)
+            }
+            _ => None,
+        }
+    }
+
+    /// The error of a request that ended over such a certificate.
+    pub(crate) fn of_certificate(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let untrusted = selkies_client_core::UntrustedCertificate::behind(error)?;
+        Some(selkies_client_core::ClientCoreError::from(untrusted).into())
+    }
+}
+
 /// Convenience result alias for `selkies-sealskin`.
 pub type Result<T> = std::result::Result<T, SealSkinError>;

@@ -1,0 +1,60 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Fuzz target for what a server sends the native client, built with `cargo fuzz` (nightly) and run by
+# ClusterFuzzLite (.clusterfuzzlite/, .github/workflows/fuzz.yaml). It compiles the modules it fuzzes
+# from ../src on their own, so it needs none of the codecs the client links.
+[package]
+name = "selkies-client-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base64 = "0.23"
+bytes = "1"
+flate2 = "1"
+libfuzzer-sys = "0.4"
+log = "0.4"
+parking_lot = "0.12"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+selkies-rtc = { path = "../../selkies-rtc" }
+selkies-ui = { path = "../../selkies-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[[bin]]
+name = "server_messages"
+path = "fuzz_targets/server_messages.rs"
+test = false
+doc = false
+bench = false
+
+# A crate of its own, outside the workspace above it.
+[workspace]
+members = ["."]
+
+# The workspace's patch, which a crate outside the workspace does not inherit.
+[patch.crates-io]
+rtc-dtls = { path = "../../selkies-rtc/vendor/rtc-dtls" }
+rtc-ice = { path = "../../selkies-rtc/vendor/rtc-ice" }
+rtc-sctp = { path = "../../selkies-rtc/vendor/rtc-sctp" }
+rtc-srtp = { path = "../../selkies-rtc/vendor/rtc-srtp" }
+rtc-turn = { path = "../../selkies-rtc/vendor/rtc-turn" }
+
+# The workspace's lint table, which a crate outside the workspace does not inherit.
+[lints.clippy]
+assigning_clones = "deny"
+cast_lossless = "deny"
+cloned_instead_of_copied = "deny"
+implicit_clone = "deny"
+large_types_passed_by_value = "deny"
+needless_collect = "deny"
+rc_buffer = "deny"
+redundant_clone = "deny"
+trivially_copy_pass_by_ref = "deny"

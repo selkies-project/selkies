@@ -8,7 +8,7 @@
 //! `selkies-sealskin`, the encrypted vault, and native window/peripheral hosts.
 //!
 //! [`FrontController`] manages [`FrontMode`] (`Hub`, `Connecting`, `Streaming`, `Error`),
-//! owns [`SelkiesUi`], [`GrabController`], [`DualMonitorTopology`], [`StillOverlayCompositor`],
+//! owns [`SelkiesUi`], [`GrabController`], [`MonitorTopology`], [`StillOverlayCompositor`],
 //! [`ClipboardBridge`], [`GamepadStateTracker`], [`ClientVault`], and [`FilePinStore`], runs live
 //! WebSockets transport and authenticated REST calls on an internal Tokio runtime, and decodes
 //! video frames on a dedicated OS thread into a latest-frame slot without ever blocking Tokio
@@ -16,10 +16,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -32,58 +30,112 @@ use png::{
     ColorType as PngColorType, Decoder as PngDecoder, Limits as PngLimits,
     Transformations as PngTransformations,
 };
-use selkies_client_core::decode::{
-    AutoVideoDecoder, DecodedFrame, PixelFormat, StillOverlayCompositor, VideoDecoder as _,
-};
-use selkies_client_core::http::{BrowseResponse, RecordingStatus, SelkiesHttpClient};
+use selkies_client_core::carrier::{self, Carrier};
+use selkies_client_core::decode::{Abilities, DecodedFrame, StillOverlayCompositor, StreamFormat};
+use selkies_client_core::display::RemoteDisplay;
+use selkies_client_core::http::{BrowseResponse, RecordingStatus, SelkiesHttpClient, Source};
+use selkies_client_core::input::copies::send_copies;
 use selkies_client_core::input::{
     GamepadStateTracker, GrabController, RateControlMode, RumbleCommand, encoder,
 };
-use selkies_client_core::monitors::{DisplayGeometry, DualMonitorTopology, PRIMARY_DISPLAY_ID};
+use selkies_client_core::monitors::{
+    DISPLAYS, DisplayGeometry, HostDisplays, MonitorTopology, PRIMARY_DISPLAY_ID, displays_of,
+    host_displays,
+};
+use selkies_client_core::picture::{Pictures, Told};
+use selkies_client_core::seamless::{Applied, RemoteDesktop};
+use selkies_client_core::stills::{StillChange, Stills};
 use selkies_client_core::transport::NativeTransport;
-use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{
-    AudioPacket, AuthConfig, ClientConfig, DisplayPosition, EncodedJpegStripe, EncodedVideoFrame,
-    PathPacingHint, TlsPinStore, TlsPolicy, TransportEvent,
+    AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, InUse, PathPacingHint,
+    TlsPinStore, TlsPolicy, TransportChoice, TransportEvent, UntrustedCertificate, Wire,
 };
 use selkies_sealskin::{
     Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
-    PairingPayload, ParsedKeyFile, SealSkinClient, ServerProfile, SessionInfo,
+    PairingPayload, ParsedKeyFile, SealSkinClient, SealSkinError, ServerProfile, SessionInfo,
     parse_pairing_payload,
 };
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
     SessionSnapshot, ShellPolicy, StreamKind, TelemetrySnapshot, TransportKind, UI_ABI_VERSION,
-    UiCommand, UiShellId, ViewerGrants,
+    UiCommand, UiShellId, ViewerGrants, WmAction,
 };
 use selkies_ui::input::{DisplayMetrics, UiInput};
+use selkies_ui::rules::seamless_key;
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, FileEntry, HubTransitionKind, LaunchProgress as UiLaunchProgress,
+    AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt,
+    HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo, ModalKind,
     RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
-    TelemetrySample, ToastLevel, UiState,
+    StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use crate::clipboard_io::ClipboardBridge;
+mod heard;
+mod palette;
+mod playing;
+mod seen;
+
+use playing::{Asked, FORMAT_SETTINGS};
+pub use seen::{Seen, rate_of};
+
+use crate::audio_io::Unheard;
+use crate::clipboard_io::{
+    ClipboardBridge, ClipboardPolicy, ClipboardSession, Failure, Shown, Way,
+};
+use crate::consent;
+use crate::copied::{self, Asks, CopiedFile, Copies, Taken};
+use crate::failure::{Unopened, shown};
+use crate::keep::{clear_downloads, downloads, keep};
+use crate::painter::Painter;
+use crate::place::WindowPlace;
+use crate::sent;
+use crate::taken;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
     parse_grab_shortcut,
 };
 
+mod paste;
+
+/// How long the session's windows stay as they were while its connection is opened again.
+const SEAMLESS_WITHOUT_CONNECTION: Duration = Duration::from_secs(5);
+
+/// How long the interface shows why no session was opened, in milliseconds: it says what to do.
+const FAILURE_STAYS_MS: u32 = 15_000;
+
+/// What a host that cannot place its windows on its user's desktop says of seamless mode.
+pub const NO_PLACES: &str = "no_window_places";
+
+/// Seamless mode as the session and the host stand: what a switch for it shows, and the session's
+/// windows while it is on.
+#[derive(Debug, Default)]
+pub struct Seamless {
+    /// Whether the user wants the session's windows as windows of their own.
+    pub wanted: bool,
+    /// The session's windows, once the server has told of them; `None` while the mode is off.
+    pub desktop: Option<RemoteDesktop>,
+    /// Counts the lists applied, so that the host sees a change.
+    pub revision: u64,
+    /// When the connection was lost, while another is being opened.
+    lost: Option<Instant>,
+    /// The host's reason why it cannot, a key as the server's are.
+    pub host_refusal: Option<&'static str>,
+    /// The reason the server gave last.
+    server_refusal: Option<String>,
+}
+
 /// Interval between background live session screenshot refreshes while the Hub is visible.
 const HUB_PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
-
-/// Minimum cooldown between automatic `REQUEST_KEYFRAME` recovery messages after decode errors.
-const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Maximum allowed width or height (in pixels) for decoded Hub logos and session screenshots.
 const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 2048;
@@ -96,9 +148,6 @@ const MAX_REMOTE_CURSOR_DIMENSION: u32 = 512;
 
 /// Maximum width (in pixels) for live video frames downscaled into immediate Hub session previews.
 const MAX_HUB_PREVIEW_WIDTH: u32 = 640;
-
-/// Bounded capacity of the job channel feeding the dedicated OS video decode thread.
-const VIDEO_DECODE_QUEUE_CAPACITY: usize = 8;
 
 /// Eight-byte PNG signature header.
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -174,6 +223,8 @@ pub enum RemoteCursorUpdate {
 pub enum WindowAction {
     /// Enter (`true`) or exit (`false`) native OS fullscreen.
     SetFullscreen(bool),
+    /// Begin or end gaming mode.
+    SetGaming(bool),
     /// Enable (`true`) or release (`false`) cursor/keyboard grab on the native window.
     SetGrab(bool),
     /// Apply a decoded remote cursor bitmap, hide the stream cursor, or restore the default cursor.
@@ -182,32 +233,33 @@ pub enum WindowAction {
     UpdateWindowTitle(String),
     /// Update the grab-hotkey badge label rendered in borderless chrome.
     UpdateGrabShortcutLabel(String),
-    /// Spawn a secondary OS window connected to `display2`.
-    LaunchSecondDisplay {
-        /// Placement relative to `primary`.
-        direction: DisplayPosition,
-        /// Ready-to-connect `display2` client configuration.
-        config: ClientConfig,
-    },
+    /// Open a window for the display beside the primary this configuration names.
+    LaunchDisplay(Box<ClientConfig>),
     /// Push an inbound Opus audio packet to [`crate::audio_io::AudioEngine`].
     PushAudioPacket(AudioPacket),
     /// Deliver a congestion/starvation hint to [`crate::audio_io::AudioEngine`].
     AudioPacingHint(PathPacingHint),
     /// Enable or mute local audio playback.
     SetAudioPlayback(bool),
+    /// Set how loud the session plays, from 0 to 1.
+    SetVolume(f32),
+    /// Silence the session without stopping its stream.
+    SetMuted(bool),
+    /// Put text on this device's clipboard.
+    CopyText(String),
+    /// Ask the user for files to send into a folder of the session.
+    PickFiles {
+        /// The folder, by its path in the session.
+        folder: String,
+    },
+    /// Ask the user for the files, or the place, an application's dialog wants.
+    PickFor(FilePrompt),
     /// Enable or disable microphone uplink capture.
     SetMicCapture {
         /// Target capture state.
         enabled: bool,
         /// Channel receiving encoded 48 kHz mono Opus frames when `enabled` is `true`.
         mic_tx: Option<mpsc::Sender<Bytes>>,
-    },
-    /// Switch active OS audio input or output device.
-    SelectAudioDevice {
-        /// `"input"` or `"output"`.
-        kind: String,
-        /// Host device identifier.
-        device_id: String,
     },
     /// Enable or disable physical gamepad polling.
     SetGamepadEnabled(bool),
@@ -225,6 +277,51 @@ pub enum WindowAction {
     RequestClose,
 }
 
+/// A server's certificate that neither the system nor the user has vouched for, and what was being
+/// done as it came. Nothing has been sent to that server.
+#[derive(Clone, Debug)]
+pub struct CertificateQuestion {
+    /// Address, fingerprint, and whether another certificate was trusted there before.
+    pub certificate: UntrustedCertificate,
+    waits: Waiting,
+}
+
+/// What goes on once a certificate is trusted.
+#[derive(Clone, Debug)]
+enum Waiting {
+    Session(Box<ClientConfig>),
+    SealSkinWorkspace,
+    SealSkinLaunch {
+        app_id: String,
+        open_url: Option<String>,
+    },
+}
+
+/// Where a link leads that another program opened.
+#[derive(Clone, Debug)]
+pub enum Linked {
+    Session(Box<ClientConfig>),
+    SealSkin(SealSkinLaunchConfig),
+}
+
+impl Linked {
+    /// The address as the user is to see it, or `None` where it is none to connect to.
+    fn address(&self) -> Option<url::Url> {
+        let address = match self {
+            Self::Session(config) => &config.endpoint,
+            Self::SealSkin(config) => &config.server_url,
+        };
+        let mut address = url::Url::parse(address.trim()).ok()?;
+        let known = matches!(address.scheme(), "http" | "https" | "ws" | "wss");
+        (known && address.has_host()).then_some(())?;
+        address.set_username("").ok()?;
+        address.set_password(None).ok()?;
+        address.set_query(None);
+        address.set_fragment(None);
+        Some(address)
+    }
+}
+
 /// Outbound command queued to the background Tokio streaming session task.
 #[derive(Debug)]
 enum SessionCommand {
@@ -233,6 +330,7 @@ enum SessionCommand {
     BrowseFiles(String),
     CreateFolder(String),
     DownloadFile(String),
+    DownloadFolder(String),
     FetchAppsCatalog {
         catalog_url: Option<String>,
     },
@@ -242,6 +340,7 @@ enum SessionCommand {
         catalog_url: Option<String>,
     },
     SetRecording(bool),
+    ChooseTransport(TransportChoice),
     Disconnect,
 }
 
@@ -261,20 +360,20 @@ enum SessionUpdate {
     Connected {
         endpoint: String,
     },
-    ConnectionFailed(String),
+    ConnectionFailed(Unopened),
+    UntrustedCertificate(UntrustedCertificate),
     ConnectionChanged(ConnectionStatus),
+    InUse(InUse),
     RoleChanged(SessionRole),
     ViewerGrantsChanged(ViewerGrants),
     ServerSettings(Map<String, Value>),
-    StillUpdate(selkies_client_core::StillTileUpdate),
+    /// No decoder here shows the stream.
+    Undecodable(StreamFormat),
+    Stills(Vec<StillChange>),
     AudioPacket(AudioPacket),
     PacingHint(PathPacingHint),
     Telemetry(TelemetrySnapshot),
-    ClipboardText {
-        text: String,
-        truncated: bool,
-        secret: bool,
-    },
+    Clipboard(Shown),
     CursorUpdate(String),
     GamepadRumble(RumbleCommand),
     ControlText(String),
@@ -283,13 +382,26 @@ enum SessionUpdate {
         path: String,
         result: std::result::Result<BrowseResponse, String>,
     },
-    FolderCreated {
-        path: String,
-        result: std::result::Result<(), String>,
+    FolderCreated(std::result::Result<(), String>),
+    FileDownloaded(std::result::Result<PathBuf, String>),
+    /// What came of the files of the copy `id`, for this device's clipboard.
+    CopiedFilesTaken {
+        id: u64,
+        taken: Taken,
+        /// How often the clipboard had changed as the user asked for them.
+        since: u64,
     },
-    FileDownloaded {
-        path: String,
-        result: std::result::Result<usize, String>,
+    /// Files went up into a folder, or did not.
+    FilesSent {
+        folder: String,
+        result: std::result::Result<String, String>,
+    },
+    /// An application's file dialog was answered, or could not be.
+    DialogAnswered(std::result::Result<(), String>),
+    /// Where the user wants the file the application of a save dialog writes.
+    SaveChosen {
+        id: String,
+        to: PathBuf,
     },
     AppsCatalogLoaded(std::result::Result<Vec<CatalogAppRecord>, String>),
     AppIconDecoded {
@@ -309,6 +421,7 @@ enum SealSkinUpdate {
         sessions: Vec<SessionInfo>,
     },
     WorkspaceError(String),
+    UntrustedCertificate(CertificateQuestion),
     AppLogoDecoded {
         app_id: String,
         width: u32,
@@ -324,7 +437,7 @@ enum SealSkinUpdate {
     LaunchReady {
         app_id: String,
         session_id: Option<String>,
-        config: ClientConfig,
+        config: Box<ClientConfig>,
     },
     LaunchFailed {
         app_id: String,
@@ -336,37 +449,9 @@ enum SealSkinUpdate {
     },
 }
 
-/// Shared latest-decoded-frame slot overwritten by the dedicated video decode OS thread and
+/// Shared latest-decoded-frame slot overwritten by the decoder's thread ([`Pictures`]) and
 /// swapped out by [`FrontController::poll_session_events`].
 type LatestVideoSlot = Arc<Mutex<Option<DecodedFrame>>>;
-
-/// Work item dispatched from the Tokio transport reader to the dedicated OS video decode thread.
-enum DecodeJob {
-    VideoFrame(EncodedVideoFrame),
-    JpegStripe(EncodedJpegStripe),
-    Stop,
-}
-
-/// Asynchronous feedback sent from the dedicated OS video decode thread back to the Tokio session
-/// task so frame acknowledgments and keyframe recovery never block decoding.
-enum DecodeFeedback {
-    FrameAck { frame_id: u16, decode_ms: f32 },
-    RequestKeyframe,
-}
-
-/// Drop guard that ensures the dedicated OS video decode thread stops immediately on disconnect
-/// or session task cancellation.
-struct DecodeThreadGuard {
-    tx: std_mpsc::SyncSender<DecodeJob>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for DecodeThreadGuard {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = self.tx.try_send(DecodeJob::Stop);
-    }
-}
 
 /// Active background streaming session channels and latest decoded video slot.
 struct ActiveSession {
@@ -375,6 +460,8 @@ struct ActiveSession {
     mic_tx: mpsc::Sender<Bytes>,
     update_rx: mpsc::Receiver<SessionUpdate>,
     latest_video: LatestVideoSlot,
+    /// Where a task of this program's reports to, as the session's own does.
+    update_tx: mpsc::Sender<SessionUpdate>,
 }
 
 /// Platform-agnostic application runtime combining `selkies-ui`, `selkies-client-core`, vault,
@@ -387,7 +474,12 @@ pub struct FrontController {
     /// Configurable keyboard grab and fullscreen-release state machine.
     pub grab: GrabController,
     /// Dual-monitor geometry, DPI, and letterbox coordinate mapper.
-    pub topology: DualMonitorTopology,
+    pub topology: MonitorTopology,
+    /// The displays the server says are attached, and how many it has room for.
+    server_displays: Vec<String>,
+    displays_max: usize,
+    /// Where those displays are, and what input the session takes.
+    pub(crate) host: HostDisplays,
     /// Lossless `0x08` PNG still-screen overlay compositor.
     pub still_overlay: StillOverlayCompositor,
     /// Bidirectional clipboard bridge with echo suppression.
@@ -400,8 +492,41 @@ pub struct FrontController {
     pub pin_store: Arc<FilePinStore>,
     /// Latest decoded RGBA8 video frame ready for compositing.
     pub latest_video: Option<DecodedFrame>,
+    /// Counts the pictures and still tiles shown, so that a host sees a new one.
+    pub pictures: u64,
+    /// Whether anybody can see the primary's picture, as its server knows it.
+    pub seen: Seen,
+    /// What the server said of itself.
+    heard: heard::Heard,
+    /// The turns a second of the primary's screen, once the system told.
+    refresh: Option<f64>,
+    /// Seamless mode.
+    pub seamless: Seamless,
     /// Pending SealSkin launch configuration when started via `--sealskin` or handoff.
     pub sealskin_launch: Option<SealSkinLaunchConfig>,
+    /// The certificate its user is asked about, and what waits for the answer.
+    pub certificate_question: Option<CertificateQuestion>,
+    /// The link its user is asked about.
+    link_question: Option<Linked>,
+    /// What carries the session, beside what the user chose, for the interface to show.
+    pub transport_in_use: Option<InUse>,
+    /// Where the session's text caret is: its display, and its place there in the stream's pixels.
+    pub session_caret: Option<(String, [f32; 4])>,
+    /// Whether the user of a phone wants its on-screen keyboard for the session.
+    pub soft_keyboard: bool,
+    /// What the session's tasks know of the thread that draws.
+    pub painter: Arc<Painter>,
+    /// Whether the interface was open when it was last told of the session.
+    interface_open: bool,
+    /// When the chord of the palette that is held is let go of, and by what.
+    chord_end: Option<(Instant, Vec<String>)>,
+    /// Whether a window of the session has the focus.
+    focused: bool,
+    /// The keys behind a paste whose copy is on its way, each with the display it was typed at, the
+    /// primary where there is none.
+    held_keys: Mutex<paste::Held<Option<String>>>,
+    /// The files last copied in the session, until the user asks for them.
+    copied_files: Copies,
     runtime: Arc<Runtime>,
     session: Option<ActiveSession>,
     sealskin_client: Option<Arc<SealSkinClient>>,
@@ -414,6 +539,10 @@ pub struct FrontController {
     stream_title: String,
     started_at: Instant,
     next_session_id: u64,
+    /// What was asked of the server for its stream to be shown here, until it answers.
+    settling: Option<Asked>,
+    /// Where the files of accepted save dialogs go, by the dialogs' names.
+    saves: BTreeMap<String, PathBuf>,
 }
 
 impl std::fmt::Debug for FrontController {
@@ -424,6 +553,87 @@ impl std::fmt::Debug for FrontController {
             .field("has_session", &self.session.is_some())
             .field("grabbed", &self.grab.is_grabbed())
             .finish()
+    }
+}
+
+/// The player a server's message describes, or `None` where none plays.
+fn player_of(message: &Value) -> Option<MediaPlayerInfo> {
+    let word = |key: &str| {
+        message
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let on = |key: &str| message.get(key) == Some(&Value::Bool(true));
+    let amount = |key: &str| {
+        message
+            .get(key)
+            .and_then(Value::as_f64)
+            .map(|v| v.max(0.0) as f32)
+    };
+    let state = word("state");
+    matches!(state.as_str(), "playing" | "paused" | "stopped").then(|| MediaPlayerInfo {
+        id: word("player"),
+        picked: on("picked"),
+        state,
+        title: word("title"),
+        artist: word("artist"),
+        album: word("album"),
+        can_next: on("can_next"),
+        can_previous: on("can_previous"),
+        can_seek: on("can_seek") && amount("length") > Some(0.0),
+        shuffle: message.get("shuffle").and_then(Value::as_bool),
+        repeat: message
+            .get("repeat")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        volume: amount("volume"),
+        length_secs: amount("length").unwrap_or(0.0),
+        position_secs: amount("position").unwrap_or(0.0),
+    })
+}
+
+/// The caret a server tells of (`<display>,<x>,<y>,<w>,<h>`), or `None` where it has none.
+fn caret_of(told: &str) -> Option<(String, [f32; 4])> {
+    let (display, place) = told.split_once(',')?;
+    let mut sides = place.split(',').map(|side| side.parse::<f32>().ok());
+    let mut side = || sides.next().flatten().filter(|side| side.is_finite());
+    let place = [side()?, side()?, side()?, side()?];
+    Some((display.to_owned(), place))
+}
+
+/// What passes with the session, or is kept elsewhere, and so is not a setting to keep.
+const PASSING: [&str; 12] = [
+    heard::DEMAND,
+    "certificate",
+    "keep_login",
+    "color_scheme",
+    "copied_files",
+    "gaming_mode",
+    "grab_shortcut",
+    "link",
+    "theme_dark",
+    "viewer_grant_input",
+    "viewer_grant_pad",
+    "show_virtual_keyboard",
+];
+
+/// Gives the interface a setting the user picked in an earlier session.
+fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
+    let part = |at: usize| value.get(at).and_then(Value::as_f64).unwrap_or(0.0);
+    match key {
+        "translucency" => {
+            let percent = value.as_u64().and_then(|v| u8::try_from(v).ok());
+            state.translucency = percent.unwrap_or(state.translucency);
+        }
+        "activator_auto_hide" => state.activator.auto_hide = value == &Value::Bool(true),
+        "stats_overlay" => {
+            state.stats_overlay.mode = StatsOverlayMode::from_u8(part(0) as u8);
+            state.stats_overlay.x_frac = part(1).clamp(0.0, 1.0) as f32;
+            state.stats_overlay.y_frac = part(2).clamp(0.0, 1.0) as f32;
+        }
+        _ => state.settings.set_client_override(key, value.clone(), true),
     }
 }
 
@@ -495,6 +705,22 @@ impl FrontController {
         };
         ui_state.recording.available = capabilities.supports_recording;
 
+        #[cfg(not(target_family = "wasm"))]
+        {
+            selkies_ui::font::set_type(Box::new(crate::system_type::SystemType::default()));
+            let language = sys_locale::get_locale().unwrap_or_default();
+            ui_state.locale = selkies_ui::i18n::Locale::from_tag(&language);
+        }
+        ui_state.device.macos = cfg!(target_os = "macos");
+        ui_state.device.density = f64::from(metrics.scale);
+        ui_state.device.modes = ["websockets", "webtransport", "webrtc"]
+            .map(str::to_owned)
+            .to_vec();
+        ui_state.device.webcam = false;
+        for (key, value) in &vault.prefs.picks {
+            restore_pick(&mut ui_state, key, value);
+        }
+
         let ui = SelkiesUi::new(ui_state, metrics);
         let primary_geom = DisplayGeometry::from_logical(
             PRIMARY_DISPLAY_ID,
@@ -504,19 +730,42 @@ impl FrontController {
         );
 
         let (sealskin_tx, sealskin_rx) = mpsc::channel::<SealSkinUpdate>(128);
+        let copied_files = Copies::new(vault.data_dir().join("copied"));
+        // macOS asks its user before a program sees the downloads, so there it waits for the first.
+        if !cfg!(any(target_os = "macos", test)) {
+            runtime.spawn_blocking(clear_downloads);
+        }
 
         Ok(Self {
             mode: FrontMode::Hub,
             ui,
             grab,
-            topology: DualMonitorTopology::new(primary_geom),
+            topology: MonitorTopology::new(primary_geom),
+            server_displays: Vec::new(),
+            host: HostDisplays::default(),
+            displays_max: DISPLAYS,
             still_overlay: StillOverlayCompositor::new(),
             clipboard: ClipboardBridge::new(),
             gamepad_tracker: GamepadStateTracker::default(),
             vault,
             pin_store,
             latest_video: None,
+            pictures: 0,
+            seen: Seen::default(),
+            heard: heard::Heard::default(),
+            refresh: None,
+            seamless: Seamless::default(),
             sealskin_launch: None,
+            certificate_question: None,
+            link_question: None,
+            transport_in_use: None,
+            session_caret: None,
+            soft_keyboard: false,
+            interface_open: false,
+            chord_end: None,
+            focused: false,
+            held_keys: Mutex::default(),
+            copied_files,
             runtime,
             session: None,
             sealskin_client: None,
@@ -529,6 +778,9 @@ impl FrontController {
             stream_title: "Selkies Hub".to_owned(),
             started_at: Instant::now(),
             next_session_id: 1,
+            painter: Arc::default(),
+            settling: None,
+            saves: BTreeMap::new(),
         })
     }
 
@@ -536,6 +788,14 @@ impl FrontController {
     #[must_use]
     pub fn runtime(&self) -> Arc<Runtime> {
         Arc::clone(&self.runtime)
+    }
+
+    /// Keeps where the window is, for the next start.
+    pub fn keep_window(&mut self, place: Option<WindowPlace>) {
+        if self.vault.prefs.window != place {
+            self.vault.prefs.window = place;
+            let _ = self.vault.save_prefs();
+        }
     }
 
     /// Returns the human-readable window title for borderless chrome.
@@ -548,6 +808,12 @@ impl FrontController {
     #[must_use]
     pub const fn has_active_session(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// What the session that runs was opened with, to open it again.
+    #[must_use]
+    pub fn open_session(&self) -> Option<ClientConfig> {
+        self.session.as_ref().map(|session| session.config.clone())
     }
 
     /// Drains pending [`WindowAction`] side-effects for the platform window loop to apply.
@@ -576,6 +842,49 @@ impl FrontController {
             .push(WindowAction::UpdateGrabShortcutLabel(label));
     }
 
+    /// Goes where a link leads that another program opened, once its user says so: any web page can
+    /// open one, and what is typed and copied here goes to the server it names. Only the address of
+    /// a saved host needs no word, where the link brings nothing to sign in with. While one is asked
+    /// about, another is dropped.
+    pub fn open_link(&mut self, link: Linked) {
+        if self.link_question.is_some() {
+            log::warn!(target: "front", "a link was dropped: another one waits for its answer");
+            return;
+        }
+        if link.address().is_none() {
+            self.notice(ToastLevel::Error, "client.badAddress", "");
+            return;
+        }
+        if let Linked::Session(config) = &link
+            && config.auth == AuthConfig::None
+            && let Ok(address) = url::Url::parse(config.endpoint.trim())
+        {
+            let hosts = &self.vault.prefs.saved_hosts;
+            let same = |host: &&SavedHost| url::Url::parse(&host.url).as_ref() == Ok(&address);
+            if let Some(host) = hosts.iter().find(same) {
+                let mut config = config.as_ref().clone();
+                config.auth = self.vault.host_auth(&host.id);
+                config.transport = host.transport;
+                config.tls_fingerprint.clone_from(&host.tls_fingerprint);
+                self.connect_direct(config);
+                return;
+            }
+        }
+        self.link_question = Some(link);
+        self.ui.mark_dirty();
+    }
+
+    /// Opens the link asked about, or leaves it.
+    fn answer_link(&mut self, open: bool) {
+        let link = self.link_question.take().filter(|_| open);
+        self.ui.mark_dirty();
+        match link {
+            Some(Linked::Session(config)) => self.connect_direct(*config),
+            Some(Linked::SealSkin(config)) => self.configure_sealskin(config),
+            None => {}
+        }
+    }
+
     /// Configures a live [`SealSkinClient`] from `config`, refreshes the catalog and running
     /// sessions asynchronously, and immediately launches `config.launch_app_id` if specified.
     pub fn configure_sealskin(&mut self, config: SealSkinLaunchConfig) {
@@ -596,18 +905,10 @@ impl FrontController {
                     config.launch_app_id.clone(),
                     config.open_url.clone(),
                 );
-                self.ui.state.push_toast(
-                    ToastLevel::Info,
-                    format!("Connecting to SealSkin at {server_url}..."),
-                    3000,
-                );
+                self.notice(ToastLevel::Info, "client.connecting", &server_url);
             }
             Err(err) => {
-                self.ui.state.push_toast(
-                    ToastLevel::Error,
-                    format!("SealSkin configuration error: {err}"),
-                    5000,
-                );
+                self.notice(ToastLevel::Error, "client.failed", &err);
             }
         }
         self.sealskin_launch = Some(config);
@@ -709,11 +1010,7 @@ impl FrontController {
                 }
             }
             Err(err) => {
-                self.ui.state.push_toast(
-                    ToastLevel::Error,
-                    format!("SealSkin client init failed: {err}"),
-                    5000,
-                );
+                self.notice(ToastLevel::Error, "client.failed", &err.to_string());
             }
         }
     }
@@ -730,6 +1027,16 @@ impl FrontController {
                         .await;
                 }
                 (Err(err), _) | (_, Err(err)) => {
+                    if let Some(certificate) = err.untrusted().cloned() {
+                        let question = CertificateQuestion {
+                            certificate,
+                            waits: Waiting::SealSkinWorkspace,
+                        };
+                        let _ = tx
+                            .send(SealSkinUpdate::UntrustedCertificate(question))
+                            .await;
+                        return;
+                    }
                     let _ = tx
                         .send(SealSkinUpdate::WorkspaceError(err.to_string()))
                         .await;
@@ -855,6 +1162,7 @@ impl FrontController {
     /// origin rectangle, switches input ownership to [`InputOwnership::Hub`], releases local
     /// cursor/keyboard grab while emitting `kr`, and refreshes SealSkin sessions and screenshots.
     pub fn return_to_hub(&mut self) {
+        self.end_seamless();
         let origin_rect = self.ui.state.hub.transition.origin_rect;
         let active_session_id = self
             .active_sealskin_session_id
@@ -929,24 +1237,8 @@ impl FrontController {
     /// Synchronizes the primary display's physical stream resolution in [`Self::topology`] with
     /// incoming decoded video frame dimensions so absolute pointer mapping stays pixel-accurate.
     pub fn sync_primary_stream_size(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        let primary = self.topology.primary();
-        if primary.physical_width == width && primary.physical_height == height {
-            return;
-        }
-        let scale = primary.scale_factor;
-        let dpi = primary.scaling_dpi;
-        let secondary = self.topology.secondary().cloned();
-        let secondary_pos = self.topology.secondary_position();
-        let mut updated = DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, width, height, scale);
-        updated.scaling_dpi = dpi;
-        let mut topology = DualMonitorTopology::new(updated);
-        if let Some(sec) = secondary {
-            topology.attach_secondary(sec, secondary_pos);
-        }
-        self.topology = topology;
+        self.topology
+            .update_stream_size(PRIMARY_DISPLAY_ID, width, height);
     }
 
     fn spawn_sealskin_launch(
@@ -967,6 +1259,20 @@ impl FrontController {
         self.ui.mark_dirty();
 
         let tx = self.sealskin_tx.clone();
+        let waits = Waiting::SealSkinLaunch {
+            app_id: app_id.clone(),
+            open_url: open_url.clone(),
+        };
+        // Which of the launch's requests met the certificate makes no difference to its user.
+        let failed = move |app_id: String, err: &SealSkinError| match err.untrusted().cloned() {
+            Some(certificate) => {
+                SealSkinUpdate::UntrustedCertificate(CertificateQuestion { certificate, waits })
+            }
+            None => SealSkinUpdate::LaunchFailed {
+                app_id,
+                error: err.to_string(),
+            },
+        };
         let req = match open_url {
             Some(url) => LaunchRequest::Url(LaunchUrlRequest {
                 app_id: app_id.clone(),
@@ -995,36 +1301,27 @@ impl FrontController {
                                 .send(SealSkinUpdate::LaunchReady {
                                     app_id,
                                     session_id,
-                                    config: cfg,
+                                    config: Box::new(cfg),
                                 })
                                 .await;
                         }
                         Err(err) => {
-                            let _ = tx
-                                .send(SealSkinUpdate::LaunchFailed {
-                                    app_id,
-                                    error: err.to_string(),
-                                })
-                                .await;
+                            let _ = tx.send(failed(app_id, &err)).await;
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = tx
-                        .send(SealSkinUpdate::LaunchFailed {
-                            app_id,
-                            error: err.to_string(),
-                        })
-                        .await;
+                    let _ = tx.send(failed(app_id, &err)).await;
                 }
             }
         });
     }
 
-    /// Starts an asynchronous WebSockets streaming session using `config` with persistent TOFU
-    /// certificate pinning via [`Self::pin_store`].
+    /// Starts an asynchronous streaming session using `config` with the certificates
+    /// its user has trusted ([`Self::pin_store`]).
     pub fn connect_direct(&mut self, mut config: ClientConfig) {
         self.disconnect();
+        self.certificate_question = None;
 
         if matches!(config.tls_policy, TlsPolicy::SystemRoots) && config.tls_fingerprint.is_none() {
             config.tls_policy = TlsPolicy::Tofu {
@@ -1043,6 +1340,14 @@ impl FrontController {
         config.initial_height = aligned_h;
         config.display_scale = self.topology.primary().scale_factor;
 
+        if config.transport_choice == TransportChoice::Automatic {
+            config.transport_choice = self.vault.prefs.transport_choice;
+        }
+        self.begin_playing();
+        self.transport_in_use = None;
+        self.session_caret = None;
+        self.soft_keyboard = crate::mobile::keyboard_asked_for();
+
         let endpoint_label = config.endpoint.clone();
         self.stream_title = format!("Selkies - {endpoint_label}");
         self.mode = FrontMode::Connecting;
@@ -1060,10 +1365,29 @@ impl FrontController {
         let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
 
         let session_config = config.clone();
-        let bg_video_slot = Arc::clone(&latest_video);
+        let own_tx = update_tx.clone();
+        let (slot, painter) = (Arc::clone(&latest_video), Arc::clone(&self.painter));
         self.next_session_id = self.next_session_id.saturating_add(1);
+        let clipboard = self.clipboard.session();
+        // What the last server allowed is not this one's word.
+        self.ui
+            .state
+            .settings
+            .apply_server_settings(BTreeMap::new());
+        self.heard = heard::Heard::default();
+        *self.held_keys.lock() = paste::Held::default();
+        self.copied_files.begin();
         self.runtime.spawn(async move {
-            run_background_session(session_config, cmd_rx, mic_rx, update_tx, bg_video_slot).await;
+            run_background_session(
+                session_config,
+                cmd_rx,
+                mic_rx,
+                update_tx,
+                slot,
+                painter,
+                clipboard,
+            )
+            .await;
         });
 
         self.session = Some(ActiveSession {
@@ -1072,7 +1396,143 @@ impl FrontController {
             mic_tx,
             update_rx,
             latest_video,
+            update_tx: own_tx,
         });
+    }
+
+    /// Hands the interface what it is to ask or to say of this program, and returns whether that
+    /// is something else than before.
+    fn tell_interface(&mut self) -> bool {
+        let certificate = self.certificate_question.as_ref().map(|asked| {
+            let UntrustedCertificate {
+                host,
+                port,
+                fingerprint,
+                changed,
+            } = &asked.certificate;
+            let v6 = host.contains(':') && !host.starts_with('[');
+            let before = self.ui.state.certificate.as_ref();
+            CertificateAsk {
+                address: if v6 {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                },
+                fingerprint: fingerprint.clone(),
+                changed: *changed,
+                sure: before.is_some_and(|asked| asked.sure && asked.fingerprint == *fingerprint),
+            }
+        });
+        let link = self.link_question.as_ref().and_then(|link| {
+            let (signs_in, starts) = match link {
+                Linked::Session(config) => (config.auth != AuthConfig::None, None),
+                Linked::SealSkin(config) => {
+                    (config.app_key.is_some(), config.launch_app_id.clone())
+                }
+            };
+            Some(LinkAsk {
+                address: link.address()?.to_string(),
+                signs_in,
+                starts,
+            })
+        });
+        // What the session runs can have changed since the server refused: it is asked anew by who
+        // opens the interface again.
+        let open = self.ui.state.dashboard_open;
+        if open && !std::mem::replace(&mut self.interface_open, open) {
+            self.seamless.server_refusal = None;
+        }
+        self.interface_open = open;
+        let refusal = self.seamless_refusal().map(str::to_owned);
+        let screens = self.session.is_some().then(|| {
+            let most = self.displays_max;
+            let next = self.topology.next_display(&self.server_displays, most);
+            // Displays another client has open count as well, which only the search knows of.
+            (if next.is_some() { 1 } else { most }, most)
+        });
+        let in_use = self.transport_in_use.as_ref().map(|now| TransportUse {
+            picked: match now.choice {
+                TransportChoice::Automatic => now.mode.clone(),
+                TransportChoice::WebSockets => "websockets".to_owned(),
+                TransportChoice::WebTransport => "webtransport".to_owned(),
+                TransportChoice::WebRtc => "webrtc".to_owned(),
+            },
+            carries: match now.wire {
+                Wire::WebSocket => "websockets",
+                Wire::WebTransport => "webtransport",
+                Wire::WebRtc => "webrtc",
+            }
+            .to_owned(),
+            fell_back: now.reason.is_some(),
+            mode: now.mode.clone(),
+        });
+        let tools = self.tools();
+        let state = &mut self.ui.state;
+        let same = state.certificate == certificate
+            && state.page_tools == tools
+            && state.link == link
+            && state.seamless_refusal == refusal
+            && state.screens == screens
+            && state.transport_in_use == in_use;
+        if !same {
+            if certificate.is_some() || link.is_some() {
+                // Nothing may lie over the question.
+                state.open_list.clear();
+            }
+            state.page_tools = tools;
+            state.certificate = certificate;
+            state.link = link;
+            state.seamless_refusal = refusal;
+            state.screens = screens;
+            state.transport_in_use = in_use;
+            self.ui.rebuild();
+            // What was drawn since the answer still has the question on it.
+            self.ui.mark_dirty();
+        }
+        !same
+    }
+
+    /// Asks the user about a certificate ([`UiState::certificate`]), and says the same to who
+    /// started the program from a terminal.
+    fn ask_about(&mut self, question: CertificateQuestion) {
+        let why = question.certificate.to_string();
+        log::warn!(target: "front", "{why}");
+        eprintln!(
+            "{why}\nTo trust it, pass --fingerprint {}",
+            question.certificate.fingerprint
+        );
+        self.mode = FrontMode::Error(why);
+        self.certificate_question = Some(question);
+        self.ui.mark_dirty();
+    }
+
+    /// Trusts the certificate asked about for its address, and goes on with what waited for it.
+    pub fn trust_certificate(&mut self) {
+        let Some(CertificateQuestion { certificate, waits }) = self.certificate_question.take()
+        else {
+            return;
+        };
+        self.pin_store
+            .set_pin(&certificate.host_key(), certificate.fingerprint);
+        self.mode = FrontMode::Hub;
+        self.ui.mark_dirty();
+        match (waits, self.sealskin_client.clone()) {
+            (Waiting::Session(config), _) => self.connect_direct(*config),
+            (Waiting::SealSkinWorkspace, Some(client)) => self.spawn_sealskin_refresh(client),
+            (Waiting::SealSkinLaunch { app_id, open_url }, Some(client)) => {
+                self.spawn_sealskin_launch(client, app_id, open_url);
+            }
+            (_, None) => {}
+        }
+    }
+
+    /// Leaves the certificate asked about untrusted, and what waited for it undone.
+    pub fn refuse_certificate(&mut self) {
+        if self.certificate_question.take().is_some() {
+            self.mode = FrontMode::Hub;
+            self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
+            self.ui.mark_dirty();
+        }
     }
 
     /// Gracefully disconnects any active session and returns to [`FrontMode::Hub`].
@@ -1080,12 +1540,21 @@ impl FrontController {
         if let Some(session) = self.session.take() {
             let _ = session.cmd_tx.try_send(SessionCommand::Disconnect);
         }
+        *self.held_keys.lock() = paste::Held::default();
+        self.copied_files.begin();
+        self.drop_copied_notice();
+        self.end_seamless();
         self.active_sealskin_session_id = None;
         self.latest_video = None;
         self.still_overlay.clear();
+        self.server_displays.clear();
+        self.host = HostDisplays::default();
+        self.displays_max = DISPLAYS;
         self.mode = FrontMode::Hub;
         "Selkies Hub".clone_into(&mut self.stream_title);
         self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
+        self.ui.state.say_lost(false);
+        self.drop_offers();
         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
         self.ui.state.dashboard_open = false;
         self.ui.state.recording.active = false;
@@ -1103,6 +1572,56 @@ impl FrontController {
 
     /// Sends one raw Selkies control-plane verb to the active session (non-blocking).
     pub fn send_control(&self, verb: String) {
+        if let Some(verb) = self.pass_key(None, verb) {
+            self.say(verb);
+        }
+    }
+
+    /// Takes a verb for `display`, the primary where it is none, and returns it where it goes at once:
+    /// a paste waits for the copy it is to paste, and the keys after it for the paste.
+    pub fn pass_key(&self, display: Option<&str>, verb: String) -> Option<String> {
+        // A window that has just gained the focus may have a copy to send that nobody looked for yet.
+        let busy = || !self.focused || self.clipboard.way() == Way::Busy;
+        let mut held = self.held_keys.lock();
+        let passed = held.pass(display.map(str::to_owned), verb, busy);
+        passed.map(|(_, verb)| verb)
+    }
+
+    /// Sends a verb on the connection of another display, once it goes ([`pass_key`](Self::pass_key)).
+    pub fn tell(&self, id: &str, display: &RemoteDisplay, verb: String) {
+        if let Some(verb) = self.pass_key(Some(id), verb) {
+            display.say(verb);
+        }
+    }
+
+    /// Sends what a paste held up, once its copy is there, or without the paste where the copy does not
+    /// come; what is for the other displays is returned, each with its display.
+    pub fn release_keys(&mut self) -> Vec<(String, String)> {
+        let mut held = self.held_keys.lock();
+        let beat = held.beat(Instant::now());
+        let gone = held.due(|| self.clipboard.way());
+        drop(held);
+        let mut others = Vec::new();
+        for (display, verb) in beat.into_iter().chain(gone.verbs) {
+            match display {
+                Some(display) => others.push((display, verb)),
+                None => self.say(verb),
+            }
+        }
+        if gone.dropped {
+            self.notice(ToastLevel::Warn, "client.pasteDropped", "");
+        }
+        others
+    }
+
+    /// Forgets the keys held for a display whose window closed, and lets go of what is down for them.
+    pub fn forget_keys(&self, display: &str) {
+        if self.held_keys.lock().leave(&Some(display.to_owned())) {
+            self.say(encoder::key_release_all());
+        }
+    }
+
+    fn say(&self, verb: String) {
         if let Some(session) = &self.session {
             let _ = session.cmd_tx.try_send(SessionCommand::SendControl(verb));
         }
@@ -1126,8 +1645,9 @@ impl FrontController {
         }
     }
 
-    /// Updates primary display logical geometry and sends a Selkies `r,<w>x<h>` resize request
-    /// when streaming.
+    /// Updates primary display logical geometry and sends a Selkies `r,<w>x<h>` resize request to
+    /// the session. One that still connects gets it too: an address given at the start is dialed
+    /// before there is a window whose size it could open at.
     pub fn on_window_resized(&mut self, logical_w: u32, logical_h: u32, scale_factor: f32) {
         let mut metrics = self.ui.metrics;
         metrics.width = logical_w.max(1);
@@ -1146,7 +1666,8 @@ impl FrontController {
             metrics.scale,
         );
 
-        if self.mode == FrontMode::Streaming {
+        let own_size = self.ui.state.on("manual_resolution");
+        if self.seamless.desktop.is_none() && !own_size {
             let (ew, eh) = self.topology.primary().aligned_stream_size();
             self.send_control(encoder::resize(ew, eh));
         }
@@ -1159,7 +1680,9 @@ impl FrontController {
                 self.vault.prefs.active_shell = shell;
                 let _ = self.vault.save_prefs();
             }
+            UiCommand::SetDisplayMode(DisplayMode::Seamless) => self.start_seamless(),
             UiCommand::SetDisplayMode(mode) => {
+                self.end_seamless();
                 let fs = mode == DisplayMode::Fullscreen;
                 self.grab.set_fullscreen(fs);
                 self.pending_actions.push(WindowAction::SetFullscreen(fs));
@@ -1189,6 +1712,7 @@ impl FrontController {
                     });
                 }
                 StreamKind::Microphone => {
+                    self.microphone_is_the_users();
                     let mic_tx = self.session.as_ref().map(|s| s.mic_tx.clone());
                     self.pending_actions.push(WindowAction::SetMicCapture {
                         enabled,
@@ -1222,10 +1746,12 @@ impl FrontController {
                         self.pending_actions.push(WindowAction::SetGrab(true));
                     }
                     InputOwnership::Hub | InputOwnership::OsdCaptured => {
-                        if self.grab.is_grabbed() {
-                            if let Some(kr) = self.grab.on_focus_lost() {
-                                self.send_control(kr);
-                            }
+                        // The keys of the chord that opened it are down in the session as well.
+                        let grabbed = self.grab.is_grabbed();
+                        if let Some(release) = self.grab.on_focus_lost() {
+                            self.send_control(release);
+                        }
+                        if grabbed {
                             self.pending_actions.push(WindowAction::SetGrab(false));
                         }
                     }
@@ -1237,15 +1763,15 @@ impl FrontController {
                 }
             }
             UiCommand::WmAction(action) => {
-                if let Ok(json) = serde_json::to_string(&action) {
-                    self.send_control(format!("wm,{json}"));
-                }
+                self.send_wm_action(action);
             }
             UiCommand::Disconnect => {
                 self.disconnect();
             }
             UiCommand::MediaControl { action, value } => {
                 let verb = match value {
+                    Some(Value::String(word)) => format!("media,{action},{word}"),
+                    Some(Value::Bool(on)) => format!("media,{action},{}", u8::from(on)),
                     Some(v) => format!("media,{action},{v}"),
                     None => format!("media,{action}"),
                 };
@@ -1253,22 +1779,25 @@ impl FrontController {
             }
             UiCommand::LaunchSecondDisplay { direction } => {
                 let pos = parse_display_position(&direction);
-                if let Some(session) = &self.session {
-                    let mut cfg = session.config.clone();
-                    selkies_client_core::monitors::SECONDARY_DISPLAY_ID
-                        .clone_into(&mut cfg.display_id);
-                    cfg.display_position = Some(pos);
-                    self.pending_actions
-                        .push(WindowAction::LaunchSecondDisplay {
-                            direction: pos,
-                            config: cfg,
-                        });
-                } else {
-                    self.ui.state.push_toast(
-                        ToastLevel::Warn,
-                        "Connect a primary session before launching Display 2",
-                        2800,
-                    );
+                let next = self
+                    .topology
+                    .next_display(&self.server_displays, self.displays_max);
+                match (&self.session, next) {
+                    (Some(session), Some(display_id)) => {
+                        let mut config = session.config.clone();
+                        config.display_id = display_id;
+                        config.display_position = Some(pos);
+                        self.pending_actions
+                            .push(WindowAction::LaunchDisplay(Box::new(config)));
+                    }
+                    (Some(_), None) => {
+                        // The button is off by then; this is a second press on its way.
+                        let most = self.displays_max.to_string();
+                        self.notice(ToastLevel::Warn, "screens.allOpen", &most);
+                    }
+                    (None, _) => {
+                        self.notice(ToastLevel::Warn, "seamless.not_connected", "");
+                    }
                 }
             }
             UiCommand::SetTouchGamepad(open) => {
@@ -1292,23 +1821,54 @@ impl FrontController {
                 }
             }
             UiCommand::DownloadFolder { path } => {
-                self.ui.state.push_toast(
-                    ToastLevel::Info,
-                    format!("Folder archive download requested for {path}"),
-                    2500,
-                );
+                if let Some(session) = &self.session {
+                    let _ = session
+                        .cmd_tx
+                        .try_send(SessionCommand::DownloadFolder(path));
+                }
+            }
+            UiCommand::PageTool(id) => self.use_tool(&id),
+            UiCommand::UsePageNotice(_) | UiCommand::ClosePageNotice(_) => {}
+            UiCommand::Machine(what) => self.send_control(format!("vm,{what}")),
+            UiCommand::CopyText(text) => self.pending_actions.push(WindowAction::CopyText(text)),
+            UiCommand::Diagnostics(what) => self.hand_diagnostics(&what),
+            UiCommand::AnswerFilePrompt { id, answer } => {
+                let prompts = &mut self.ui.state.file_prompts;
+                let asked = prompts.iter().position(|asked| asked.id == id);
+                let asked = asked.map(|at| prompts.remove(at));
+                self.ui.rebuild();
+                self.ui.mark_dirty();
+                match asked {
+                    Some(asked) if answer == "device" => {
+                        self.pending_actions.push(WindowAction::PickFor(asked));
+                    }
+                    _ => self.answer_dialog(&id, Vec::new()),
+                }
+            }
+            UiCommand::HubSaveHost {
+                host,
+                save,
+                connect,
+            } => self.keep_host(&host, save, connect),
+            UiCommand::HubRemoveHost { id } => {
+                if let Err(err) = self.vault.remove_host(&id) {
+                    self.ui
+                        .state
+                        .push_toast(ToastLevel::Error, err.to_string(), 5_000);
+                }
+                self.list_hosts();
             }
             UiCommand::CreateFolder { path } => {
                 if let Some(session) = &self.session {
                     let _ = session.cmd_tx.try_send(SessionCommand::CreateFolder(path));
                 }
             }
-            UiCommand::UploadFile | UiCommand::UploadFileTo { .. } => {
-                self.ui.state.push_toast(
-                    ToastLevel::Info,
-                    "Drag and drop a file onto the window to upload it",
-                    3000,
-                );
+            UiCommand::UploadFile => self.pending_actions.push(WindowAction::PickFiles {
+                folder: self.ui.state.files.cwd.clone(),
+            }),
+            UiCommand::UploadFileTo { directory } => {
+                self.pending_actions
+                    .push(WindowAction::PickFiles { folder: directory });
             }
             UiCommand::AppsAction { op, app, job_id } => {
                 self.handle_apps_action(&op, app.as_deref(), job_id.as_deref());
@@ -1319,33 +1879,40 @@ impl FrontController {
             UiCommand::CopyShareLink { slot } => {
                 if let Some(session) = &self.session {
                     let link = format!("{}#{}", session.config.endpoint, slot);
-                    self.clipboard.on_remote_text(&link, false);
-                    self.ui.state.push_toast(
-                        ToastLevel::Success,
-                        format!("Copied {slot} link to clipboard"),
-                        2200,
-                    );
+                    self.clipboard.put_text(link);
+                    self.notice(ToastLevel::Success, "notifications.copiedTitle", &slot);
                 }
             }
             UiCommand::SelectAudioDevice { kind, device_id } => {
-                self.pending_actions
-                    .push(WindowAction::SelectAudioDevice { kind, device_id });
+                // The host opens the ones that are picked there.
+                let held = &mut self.ui.state.audio_devices;
+                if kind == "input" {
+                    held.selected_input = device_id;
+                } else {
+                    held.selected_output = device_id;
+                }
             }
             UiCommand::CopyClipboardSecret => {
                 if self.clipboard.copy_secret_to_local() {
-                    self.ui.state.push_toast(
-                        ToastLevel::Success,
-                        "Copied secret clipboard entry locally",
-                        2000,
-                    );
+                    let what = self
+                        .ui
+                        .state
+                        .translator()
+                        .t("sections.clipboard.title")
+                        .to_owned();
+                    self.notice(ToastLevel::Success, "notifications.copiedTitle", &what);
                 }
             }
             UiCommand::SetClipboardText(text) => {
-                for verb in self.clipboard.encode_explicit_text(&text) {
-                    self.send_control(verb);
-                }
+                self.clipboard.send_text(&text);
             }
-            UiCommand::SetStatsOverlay { .. } => {}
+            UiCommand::SetStatsOverlay {
+                mode,
+                x_frac,
+                y_frac,
+            } => {
+                self.keep_pick("stats_overlay", json!([mode, x_frac, y_frac]));
+            }
             UiCommand::SaveActivatorPosition {
                 x_frac,
                 y_frac,
@@ -1380,11 +1947,7 @@ impl FrontController {
                         .and_then(|cfg| cfg.open_url.clone());
                     self.spawn_sealskin_launch(client, app_id, open_url);
                 } else {
-                    self.ui.state.push_toast(
-                        ToastLevel::Warn,
-                        "Pair a SealSkin server before launching catalog apps",
-                        3000,
-                    );
+                    self.notice(ToastLevel::Warn, "client.noWorkspace", "");
                 }
             }
             UiCommand::HubAttachSession { session_id } => {
@@ -1410,7 +1973,7 @@ impl FrontController {
                                         .send(SealSkinUpdate::LaunchReady {
                                             app_id: label,
                                             session_id: Some(sid),
-                                            config: cfg,
+                                            config: Box::new(cfg),
                                         })
                                         .await;
                                 }
@@ -1425,18 +1988,10 @@ impl FrontController {
                             }
                         });
                     } else {
-                        self.ui.state.push_toast(
-                            ToastLevel::Warn,
-                            format!("Session {session_id} is no longer listed"),
-                            3000,
-                        );
+                        self.notice(ToastLevel::Warn, "client.nothingFound", "");
                     }
                 } else {
-                    self.ui.state.push_toast(
-                        ToastLevel::Warn,
-                        "Pair a SealSkin server before attaching to sessions",
-                        3000,
-                    );
+                    self.notice(ToastLevel::Warn, "client.noWorkspace", "");
                 }
             }
             UiCommand::HubStopSession { session_id } => {
@@ -1514,28 +2069,533 @@ impl FrontController {
                             let _ = self.vault.upsert_sealskin_profile(record, Some(secret));
                             self.activate_sealskin_profile(profile, auth_kind, None, None);
                         }
-                        Err(err) => {
-                            self.ui.state.push_toast(
-                                ToastLevel::Error,
-                                format!("Pairing target invalid: {err}"),
-                                4000,
-                            );
+                        Err(_) => {
+                            self.notice(ToastLevel::Error, "client.badAddress", "");
                         }
                     }
                 }
-                Err(err) => {
-                    self.ui.state.push_toast(
-                        ToastLevel::Error,
-                        format!("Unable to parse pairing target: {err}"),
-                        4000,
-                    );
+                Err(_) => {
+                    self.notice(ToastLevel::Error, "client.badAddress", "");
                 }
             },
         }
     }
 
+    /// Runs `task` with the session's HTTP client, and takes in what it reports.
+    fn with_http<T>(&self, task: impl FnOnce(SelkiesHttpClient) -> T) -> Option<AbortHandle>
+    where
+        T: Future<Output = Option<SessionUpdate>> + Send + 'static,
+    {
+        let session = self.session.as_ref()?;
+        let http = SelkiesHttpClient::new(&session.config).ok()?;
+        let (tx, task) = (session.update_tx.clone(), task(http));
+        let task = self.runtime.spawn(async move {
+            if let Some(update) = task.await {
+                let _ = tx.send(update).await;
+            }
+        });
+        Some(task.abort_handle())
+    }
+
+    /// Says why the microphone is not heard. One the program may not have is turned off, for its
+    /// user to be asked again as it is turned on.
+    pub(crate) fn say_unheard(&mut self, why: &Unheard) {
+        match why {
+            Unheard::NotAllowed => {
+                self.turn_microphone(false);
+                self.microphone_is_the_users();
+                self.notice(ToastLevel::Error, "client.micNotAllowed", "");
+            }
+            Unheard::NotOpened(reason) => {
+                self.notice(ToastLevel::Error, "client.noMicrophone", reason);
+            }
+        }
+    }
+
+    /// Shows a notice: the string `key` with `about` where it has a place for it, else after it.
+    pub(crate) fn notice(&mut self, level: ToastLevel, key: &str, about: &str) {
+        let words = self.ui.state.translator().t(key);
+        let place = words.find('{').zip(words.rfind('}'));
+        let words = match place {
+            Some((from, to)) => format!("{}{about}{}", &words[..from], &words[to + 1..]),
+            None if about.is_empty() => words.to_owned(),
+            None => format!("{words}: {about}"),
+        };
+        let ttl = if level == ToastLevel::Error {
+            5_000
+        } else {
+            3_000
+        };
+        self.ui.state.push_toast(level, words, ttl);
+        self.ui.mark_dirty();
+    }
+
+    /// Sends files and folders of this device into a folder of the session.
+    pub fn send_files(&self, folder: String, picked: Vec<PathBuf>) {
+        if picked.is_empty() || !self.ui.state.renderable().file_upload {
+            return;
+        }
+        self.with_http(|http| async move {
+            let result = sent::send(&http, &folder, &picked).await;
+            Some(SessionUpdate::FilesSent { folder, result })
+        });
+    }
+
+    /// Hands an application's open dialog the files picked for it, or cancels it with none.
+    pub fn answer_dialog(&self, id: &str, picked: Vec<PathBuf>) {
+        let id = id.to_owned();
+        self.with_http(|http| async move {
+            Some(SessionUpdate::DialogAnswered(
+                sent::answer_open(&http, &id, &picked).await,
+            ))
+        });
+    }
+
+    /// Lets an application save, for its file to be put at `to` once it is written.
+    pub fn accept_save(&self, id: String, to: PathBuf) {
+        self.with_http(|http| async move {
+            Some(match sent::answer(&http, &id, "save").await {
+                Ok(()) => SessionUpdate::SaveChosen { id, to },
+                Err(err) => SessionUpdate::DialogAnswered(Err(err)),
+            })
+        });
+    }
+
+    /// Takes in what the server says of the session in a message of its own.
+    fn hear(&mut self, message: &Value) -> bool {
+        let word = |key: &str| {
+            message
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        match word("type").as_str() {
+            "file_dialog" => {
+                if let Some(asked) = sent::asked(message) {
+                    self.ui.state.file_prompts.push(asked);
+                    return true;
+                }
+                let id = word("id");
+                self.ui.state.file_prompts.retain(|asked| asked.id != id);
+                // An answered dialog is closed before its file is written.
+                if word("event") == "saved"
+                    && let Some(to) = self.saves.remove(&id)
+                {
+                    self.with_http(|http| async move {
+                        Some(SessionUpdate::FileDownloaded(
+                            sent::take_saved(&http, &id, &to).await,
+                        ))
+                    });
+                }
+                true
+            }
+            "print_document" => {
+                let name = word("name");
+                self.with_http(|http| async move {
+                    let mut route = url::Url::parse("http://localhost/api/print").ok()?;
+                    route.path_segments_mut().ok()?.push(&name);
+                    let taken = http.fetch(route.path()).await.map_err(|e| e.to_string());
+                    let kept = taken.and_then(|bytes| {
+                        keep(&downloads(), &name, &bytes).map_err(|e| e.to_string())
+                    });
+                    Some(SessionUpdate::FileDownloaded(kept))
+                });
+                false
+            }
+            "stream_stats" => {
+                self.hear_figures(message);
+                false
+            }
+            "stream_info" => self.hear_stream_info(message),
+            "display_settings" => self.hear_display_settings(message),
+            "clipboard_files" => self.offer_copied_files(copied::copied(message)),
+            "media_player" => {
+                self.ui.state.media_player = player_of(message);
+                let choices = message
+                    .get("players")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten();
+                self.ui.state.media_players = choices
+                    .filter_map(|choice| {
+                        let word = |key: &str| choice.get(key).and_then(Value::as_str);
+                        Some(AudioDeviceEntry {
+                            id: word("id")?.to_owned(),
+                            label: word("name")?.to_owned(),
+                        })
+                    })
+                    .collect();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Offers the files that were copied in the session.
+    fn offer_copied_files(&mut self, files: Vec<CopiedFile>) -> bool {
+        if files.is_empty() || !self.receives_copies() {
+            return false;
+        }
+        match self.copied_files.offer(files) {
+            Ok(Some((id, about))) => self.ask_copied(&about, "files.download", id, "open"),
+            Ok(None) => {}
+            Err(why) => self.notice(ToastLevel::Warn, "client.failed", &why),
+        }
+        true
+    }
+
+    /// Shows the one notice of the files copied in the session, with a button that answers it.
+    fn ask_copied(&mut self, about: &str, button: &str, id: u64, answer: &str) {
+        let words = self.ui.state.translator().t("files.copiedInSession");
+        let (words, value) = (
+            format!("{words}: {about}"),
+            json!({"id": id, "answer": answer}),
+        );
+        let command = UiCommand::SetSetting {
+            key: "copied_files".to_owned(),
+            value,
+        };
+        let toasts = &mut self.ui.state.toasts;
+        let there = |offer: &Option<(String, UiCommand)>| matches!(offer, Some((_, UiCommand::SetSetting { key, .. })) if key == "copied_files");
+        let same = Some((button.to_owned(), command.clone()));
+        // Where only the words are others it stays the same notice, for a click that is under way.
+        if let Some(toast) = toasts.iter_mut().find(|toast| toast.offer == same) {
+            (toast.message, toast.ttl_ms) = (words, 20_000);
+        } else {
+            toasts.retain(|toast| !there(&toast.offer));
+            self.ui.state.push_offer(words, button, command);
+        }
+        self.ui.mark_dirty();
+    }
+
+    /// Takes in the user's answer to the notice of copied files: `open` takes them for this device's
+    /// clipboard, or puts those there that are here; anything else lets them go.
+    fn answer_copied_files(&mut self, value: &Value) {
+        let Some(id) = value.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        let yes = value.get("answer").and_then(Value::as_str) == Some("open");
+        match self.copied_files.answer(id, yes) {
+            Asks::Nothing => {}
+            Asks::Put(files) => self.clipboard.put_files(files, None),
+            Asks::Take(order) => {
+                let since = self.clipboard.changes();
+                let task = self.with_http(|http| async move {
+                    let taken = copied::take_copied(&http, order).await;
+                    Some(SessionUpdate::CopiedFilesTaken { id, taken, since })
+                });
+                if task.is_none() {
+                    self.copied_files.begin();
+                }
+                self.copied_files.begun(task);
+            }
+        }
+        self.tend_copied_files();
+    }
+
+    /// Says how far the copied files are, whether they are on the clipboard, and what else was copied
+    /// meanwhile.
+    fn tend_copied_files(&mut self) {
+        if let Some((id, about)) = self.copied_files.under_way() {
+            self.ask_copied(&about, "files.cancel", id, "stop");
+            return;
+        }
+        if let Some((files, there)) = self.clipboard.files_put() {
+            if there {
+                self.notice(ToastLevel::Success, "client.filesReady", "");
+            } else if let Some((id, about)) = self.copied_files.offer_here(files) {
+                self.ask_copied(&about, "client.filesPut", id, "open");
+            }
+        }
+        if let Some(files) = self.copied_files.next() {
+            self.offer_copied_files(files);
+        }
+    }
+
+    /// Takes in what came of the files the user asked for.
+    fn take_in_copied_files(&mut self, id: u64, taken: Taken, since: u64) {
+        let (ended, again) = self.copied_files.done(id, taken);
+        self.drop_copied_notice();
+        if let Some(folder) = ended.put.first().and_then(|file| file.parent()) {
+            if self.clipboard.has_os_clipboard() {
+                self.clipboard.put_files(ended.put, Some(since));
+            } else {
+                self.tell_kept(folder);
+            }
+        }
+        if let Some((id, about)) = again {
+            self.ask_copied(&about, "files.download", id, "open");
+        }
+        if let Some(why) = ended.missing {
+            self.notice(ToastLevel::Error, "client.failed", &why);
+        }
+    }
+
+    /// Takes the notice of copied files off the screen.
+    fn drop_copied_notice(&mut self) {
+        self.ui.state.toasts.retain(|toast| {
+            !matches!(&toast.offer, Some((_, UiCommand::SetSetting { key, .. })) if key == "copied_files")
+        });
+        self.ui.mark_dirty();
+    }
+
+    /// Keeps a setting the user picked for the next session as well.
+    fn keep_pick(&mut self, key: &str, value: Value) {
+        self.vault.prefs.picks.insert(key.to_owned(), value);
+        let _ = self.vault.save_prefs();
+    }
+
+    /// Shows the hosts the vault has.
+    fn list_hosts(&mut self) {
+        self.ui
+            .state
+            .hub
+            .saved_hosts
+            .clone_from(&self.vault.prefs.saved_hosts);
+        self.ui.mark_dirty();
+    }
+
+    /// Keeps the host that was typed, opens a session on it, or both.
+    fn keep_host(&mut self, typed: &Value, save: bool, connect: bool) {
+        let word = |key: &str| {
+            typed
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let url = word("url");
+        if !url::Url::parse(&url)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        {
+            let message = self.ui.state.translator().t("client.badAddress").to_owned();
+            self.ui.state.push_toast(ToastLevel::Error, message, 5_000);
+            return;
+        }
+        let (id, user) = (word("id"), word("username"));
+        let password = typed
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let known = self
+            .vault
+            .prefs
+            .saved_hosts
+            .iter()
+            .find(|host| host.id == id)
+            .cloned();
+        // A host that is changed without its password typed again keeps the one it has.
+        let auth = if user.is_empty() && password.is_empty() {
+            known
+                .as_ref()
+                .map(|host| self.vault.host_auth(&host.id))
+                .unwrap_or_default()
+        } else {
+            AuthConfig::Basic {
+                username: user,
+                password,
+            }
+        };
+        let transport = known
+            .as_ref()
+            .map_or(self.ui.state.snapshot.transport, |host| host.transport);
+        // The certificate that was trusted was the old address's.
+        let pinned = known
+            .as_ref()
+            .filter(|host| host.url == url)
+            .and_then(|host| host.tls_fingerprint.clone());
+        if save {
+            let id = known
+                .as_ref()
+                .map_or_else(|| self.vault.free_host_id(), |host| host.id.clone());
+            let host = SavedHost {
+                id,
+                name: word("name"),
+                url: url.clone(),
+                transport,
+                tls_fingerprint: pinned.clone(),
+                last_connected_ms: known.and_then(|host| host.last_connected_ms),
+            };
+            if let Err(err) = self.vault.upsert_host(host, Some(auth.clone())) {
+                self.ui
+                    .state
+                    .push_toast(ToastLevel::Error, err.to_string(), 5_000);
+            }
+            self.list_hosts();
+        }
+        if connect {
+            let mut config = ClientConfig::new(url);
+            config.auth = auth;
+            config.transport = transport;
+            config.tls_fingerprint = pinned;
+            self.connect_direct(config);
+        }
+    }
+
+    /// Opens the form of a host with the address `tried` had, for its user name and password.
+    /// What is typed there is kept only when the user says so ([`Self::offer_to_keep_login`]).
+    fn ask_login(&mut self, tried: &ClientConfig) {
+        let user = match &tried.auth {
+            AuthConfig::Basic { username, .. } => username.as_str(),
+            _ => "",
+        };
+        let state = &mut self.ui.state;
+        for (field, text) in [
+            ("host:id", ""),
+            ("host:name", ""),
+            ("host:url", tried.endpoint.as_str()),
+            ("host:user", user),
+            ("host:password", ""),
+        ] {
+            state.set_text(field, text);
+        }
+        state.hub.active_tab = selkies_ui::state::HubTab::PairConnect;
+        self.ui.write_in(if user.is_empty() {
+            "host:user"
+        } else {
+            "host:password"
+        });
+    }
+
+    /// Asks whether to keep the login the session was opened with, where the host is kept without it.
+    fn offer_to_keep_login(&mut self, endpoint: &str) {
+        let auth = self.session.as_ref().map(|session| &session.config.auth);
+        let Some(auth @ AuthConfig::Basic { .. }) = auth else {
+            return;
+        };
+        let hosts = &self.vault.prefs.saved_hosts;
+        let Some(host) = hosts.iter().find(|host| host.url == endpoint) else {
+            return;
+        };
+        if self.vault.host_auth(&host.id) == *auth {
+            return;
+        }
+        let command = UiCommand::SetSetting {
+            key: "keep_login".to_owned(),
+            value: Value::from(host.id.as_str()),
+        };
+        let vars = [("address", shown(endpoint))];
+        let vars = vars.each_ref().map(|(name, text)| (*name, text.as_str()));
+        let words = self.ui.state.translator().t_fmt("client.keepLogin", &vars);
+        self.ui.state.push_offer(words, "client.keep", command);
+    }
+
+    /// Takes back what a session offered, which is gone: to keep its login, or the microphone.
+    fn drop_offers(&mut self) {
+        self.ui.state.toasts.retain(|toast| {
+            !matches!(&toast.offer, Some((_, UiCommand::SetSetting { key, .. }))
+                if key == "keep_login" || key == heard::DEMAND)
+        });
+    }
+
+    /// Keeps the login of the session for the host `id`, as the user agreed to.
+    fn keep_login(&mut self, id: &str) {
+        let Some(opened) = self.session.as_ref().map(|session| &session.config) else {
+            return;
+        };
+        let hosts = &self.vault.prefs.saved_hosts;
+        // The offer may be old, and the id another host's by now
+        let same = |host: &&SavedHost| host.id == id && host.url == opened.endpoint;
+        let host = hosts.iter().find(same).cloned();
+        if let Some((host, auth)) = host.map(|host| (host, opened.auth.clone()))
+            && let Err(err) = self.vault.upsert_host(host, Some(auth))
+        {
+            self.notice(ToastLevel::Error, "client.failed", &err.to_string());
+        }
+    }
+
+    /// Copies the stream's figures and settings, or puts them in a file.
+    fn hand_diagnostics(&mut self, what: &str) {
+        let text = format!("{:#}", self.ui.state.diagnostics());
+        if what == "copy" {
+            self.pending_actions.push(WindowAction::CopyText(text));
+            return;
+        }
+        match keep(&downloads(), "selkies-diagnostics.json", text.as_bytes()) {
+            Ok(path) => self.tell_kept(&path),
+            Err(err) => {
+                let _ = self
+                    .ui
+                    .state
+                    .push_toast(ToastLevel::Error, err.to_string(), 5_000);
+            }
+        }
+    }
+
+    /// Says where a file was put.
+    fn tell_kept(&mut self, path: &Path) {
+        let _ = self
+            .ui
+            .state
+            .push_toast(ToastLevel::Success, path.display().to_string(), 5_000);
+    }
+
+    /// Hands a session the settings the user picked in earlier ones, where the server takes them.
+    fn send_picks(&self) {
+        let settings = &self.ui.state.settings;
+        let mut picks: Map<String, Value> = self
+            .picks_on_the_wire()
+            .into_iter()
+            .filter(|(key, value)| {
+                !FORMAT_SETTINGS.contains(&key.as_str())
+                    && settings.server_setting(key).is_some_and(|held| {
+                        !held.locked && held.accepts(value) && held.value != *value
+                    })
+            })
+            .collect();
+        // Those that decide the format are what the decoders here left of the picks.
+        for key in FORMAT_SETTINGS {
+            let now = self.ui.state.value(key);
+            let differs = |held: &ServerSettingState| held.accepts(&now) && held.value != now;
+            if settings.server_setting(key).is_some_and(differs) {
+                picks.insert(key.to_owned(), now);
+            }
+        }
+        if !picks.is_empty() {
+            self.send_settings(picks);
+        }
+    }
+
     fn handle_setting_command(&mut self, key: &str, value: Value) {
+        if !PASSING.contains(&key) {
+            self.keep_pick(key, value.clone());
+        }
         match key {
+            "color_scheme" => {
+                self.vault.prefs.theme_dark = self.ui.state.theme_dark;
+                let _ = self.vault.save_prefs();
+            }
+            // The server draws the size it is asked for, the window's or the one that was picked.
+            "manual_width" | "manual_height" | "media_keys" => {}
+            "trackpad_mode" => self.show_pointer(self.ui.state.trackpad()),
+            "trackpad_speed" | "touch_scroll" => {}
+            "show_virtual_keyboard" => self.soft_keyboard = !self.soft_keyboard,
+            "manual_resolution" => {
+                let (w, h) = if value == Value::Bool(true) {
+                    let side = |key: &str| self.ui.state.number(key) as u32;
+                    (side("manual_width"), side("manual_height"))
+                } else {
+                    self.topology.primary().aligned_stream_size()
+                };
+                if w > 0 && h > 0 {
+                    self.send_control(encoder::resize(w, h));
+                }
+            }
+            "audio_volume" => {
+                let percent = value.as_f64().unwrap_or(100.0) as f32;
+                self.pending_actions
+                    .push(WindowAction::SetVolume(percent / 100.0));
+            }
+            "audio_muted" => self
+                .pending_actions
+                .push(WindowAction::SetMuted(value == Value::Bool(true))),
+            "gaming_mode" => {
+                let on = value.as_bool().unwrap_or(false);
+                self.pending_actions.push(WindowAction::SetGaming(on));
+            }
             "grab_shortcut" => {
                 if let Some(spec) = value.as_str() {
                     self.set_grab_shortcut_spec(spec);
@@ -1574,18 +2634,33 @@ impl FrontController {
                     if let Some(cfg) = self.sealskin_launch.as_mut() {
                         cfg.launch_app_id = Some(app_id.to_owned());
                     }
-                    self.ui.state.push_toast(
-                        ToastLevel::Info,
-                        format!("SealSkin launch queued for {app_id}"),
-                        2500,
-                    );
+                    self.notice(ToastLevel::Info, "client.connecting", app_id);
+                }
+            }
+            heard::DEMAND => self.grant_demand(),
+            "keep_login" => self.keep_login(value.as_str().unwrap_or_default()),
+            "copied_files" => self.answer_copied_files(&value),
+            "certificate" => match value.as_str() {
+                Some("trust") => self.trust_certificate(),
+                Some("cancel") => self.refuse_certificate(),
+                _ => {}
+            },
+            "link" => self.answer_link(value == "open"),
+            "transport" => {
+                if let Some(choice) = value.as_str().and_then(TransportChoice::parse) {
+                    self.vault.prefs.transport_choice = choice;
+                    let _ = self.vault.save_prefs();
+                    if let Some(session) = &self.session {
+                        let command = SessionCommand::ChooseTransport(choice);
+                        let _ = session.cmd_tx.try_send(command);
+                    }
                 }
             }
             "framerate" => {
                 if let Some(fps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
                     self.send_control(encoder::target_fps(fps));
                 }
-                self.forward_single_setting(key, value);
+                self.send_rate();
             }
             "video_bitrate" => {
                 if let Some(kbps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
@@ -1594,14 +2669,8 @@ impl FrontController {
                 self.forward_single_setting(key, value);
             }
             "audio_bitrate" => {
-                if let Some(kbps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                    self.send_control(encoder::audio_bitrate(kbps));
-                }
-                self.forward_single_setting(key, value);
-            }
-            "encoder" => {
-                if let Some(enc) = value.as_str() {
-                    self.send_control(encoder::encoder_verb(enc));
+                if let Some(bps) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    self.send_control(encoder::audio_bitrate(bps));
                 }
                 self.forward_single_setting(key, value);
             }
@@ -1635,9 +2704,21 @@ impl FrontController {
         }
     }
 
+    /// Has the server draw the pointer into the picture, or not any more. Whoever moves it from
+    /// elsewhere on the glass sees it nowhere else.
+    fn show_pointer(&self, shown: bool) {
+        self.send_control(format!("SET_NATIVE_CURSOR_RENDERING,{}", u8::from(shown)));
+    }
+
+    /// Hands the server a setting of its own, as the user's pick, by which one from beside the
+    /// display's owner counts; one that is this program's alone stays here.
     fn forward_single_setting(&self, key: &str, value: Value) {
+        if self.ui.state.settings.server_setting(key).is_none() {
+            return;
+        }
         let mut map = Map::new();
         map.insert(key.to_owned(), value);
+        map.insert(carrier::PICKED.to_owned(), Value::from(vec![key]));
         self.send_settings(map);
     }
 
@@ -1647,6 +2728,8 @@ impl FrontController {
         let mut needs_redraw = false;
         let mut updates = Vec::new();
         let mut newest_frame: Option<DecodedFrame> = None;
+        self.drop_lost_windows();
+        self.end_chord(Instant::now());
 
         if let Some(session) = self.session.as_mut() {
             newest_frame = session.latest_video.lock().take();
@@ -1657,7 +2740,9 @@ impl FrontController {
 
         if let Some(frame) = newest_frame {
             self.sync_primary_stream_size(frame.width, frame.height);
+            self.stream_shows();
             self.latest_video = Some(frame);
+            self.pictures = self.pictures.wrapping_add(1);
             needs_redraw = true;
         }
 
@@ -1677,6 +2762,9 @@ impl FrontController {
             }
         }
 
+        self.ask_figures();
+        // After all that was heard, as the loop may sleep from here on.
+        needs_redraw |= self.tell_interface();
         needs_redraw
     }
 
@@ -1777,10 +2865,16 @@ impl FrontController {
                 if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
                     ws.connected = false;
                 }
-                self.ui
-                    .state
-                    .push_toast(ToastLevel::Error, format!("SealSkin error: {err}"), 4500);
+                self.notice(ToastLevel::Error, "client.failed", &err);
                 self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::UntrustedCertificate(question) => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.connected = false;
+                    ws.active_launch = None;
+                }
+                self.ask_about(question);
                 true
             }
             SealSkinUpdate::LaunchReady {
@@ -1791,12 +2885,8 @@ impl FrontController {
                 if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
                     ws.active_launch = None;
                 }
-                self.ui.state.push_toast(
-                    ToastLevel::Success,
-                    format!("SealSkin session ready for {app_id}"),
-                    2500,
-                );
-                self.connect_direct(config);
+                self.notice(ToastLevel::Success, "client.connected", &app_id);
+                self.connect_direct(*config);
                 self.active_sealskin_session_id = session_id;
                 true
             }
@@ -1804,38 +2894,26 @@ impl FrontController {
                 if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
                     ws.active_launch = Some(UiLaunchProgress {
                         launch_id: String::new(),
-                        app_name: app_id.clone(),
+                        app_name: app_id,
                         stage: "Failed".to_owned(),
                         pct: 0,
                         error: Some(error.clone()),
                     });
                 }
-                self.ui.state.push_toast(
-                    ToastLevel::Error,
-                    format!("Failed to launch {app_id}: {error}"),
-                    5000,
-                );
+                self.notice(ToastLevel::Error, "client.failed", &error);
                 self.ui.mark_dirty();
                 true
             }
             SealSkinUpdate::SessionStopped { session_id, result } => {
                 match result {
                     Ok(()) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Info,
-                            format!("Stopped session {session_id}"),
-                            2500,
-                        );
+                        self.notice(ToastLevel::Info, "client.disconnected", &session_id);
                         if let Some(client) = self.sealskin_client.clone() {
                             self.spawn_sealskin_refresh(client);
                         }
                     }
                     Err(err) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Error,
-                            format!("Failed to stop {session_id}: {err}"),
-                            4000,
-                        );
+                        self.notice(ToastLevel::Error, "client.failed", &err);
                     }
                 }
                 self.ui.mark_dirty();
@@ -1844,15 +2922,52 @@ impl FrontController {
         }
     }
 
-    /// Polls local clipboard changes and sends any new UTF-8 clipboard text to the remote server.
+    /// Notes whether a window of the session has the focus.
+    pub fn set_focused(&mut self, focused: bool) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.poll_local_clipboard();
+        }
+    }
+
+    /// Tells the clipboard what may cross, and the user what did not.
     pub fn poll_local_clipboard(&mut self) {
-        if self.mode != FrontMode::Streaming {
+        self.tend_copied_files();
+        // The server says what it allows with its settings.
+        if self.ui.state.settings.server_setting("encoder").is_none() {
             return;
         }
-        let verbs = self.clipboard.poll_local_changes();
-        for verb in verbs {
-            self.send_control(verb);
+        self.clipboard.allow(self.clipboard_policy());
+        self.clipboard.shut(!self.receives_copies());
+        let (key, why) = match self.clipboard.take_failure() {
+            None => return,
+            Some(Failure::PictureNotPut(why)) => ("notifications.clipboardImageWriteFailed", why),
+            Some(Failure::NotPut(why)) => ("client.copyNotHere", why),
+            Some(Failure::NotSent(why)) => ("client.copyLost", why),
+        };
+        self.notice(ToastLevel::Warn, key, &why);
+    }
+
+    /// What may cross: what the server allows and the user wants, by itself only while the user is at the
+    /// session.
+    fn clipboard_policy(&self) -> ClipboardPolicy {
+        let settings = &self.ui.state.settings;
+        let streaming = self.mode == FrontMode::Streaming;
+        ClipboardPolicy {
+            send: streaming
+                && consent::COPIES_OUT.granted(settings)
+                && self.ui.state.snapshot.role != SessionRole::Viewer,
+            receive: streaming && self.receives_copies(),
+            seamless: consent::COPIES_BY_THEMSELVES.granted(settings),
+            pictures: consent::COPIED_PICTURES.granted(settings),
+            crlf: settings.policy_flag("clipboard_crlf", false),
+            focused: self.focused,
         }
+    }
+
+    /// Whether what is copied in the session may come here.
+    fn receives_copies(&self) -> bool {
+        consent::COPIES_IN.granted(&self.ui.state.settings)
     }
 
     fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
@@ -1874,11 +2989,7 @@ impl FrontController {
                         });
                     self.ui.state.hub.transition.start_zoom_in(origin, target);
                 }
-                self.ui.state.push_toast(
-                    ToastLevel::Success,
-                    format!("Connected to {endpoint}"),
-                    2500,
-                );
+                self.notice(ToastLevel::Success, "client.connected", &shown(&endpoint));
                 self.ui.mark_dirty();
                 // Record bookmark in vault if not already present.
                 let already_saved = self
@@ -1889,9 +3000,9 @@ impl FrontController {
                     .any(|h| h.url == endpoint);
                 if !already_saved {
                     let host = SavedHost {
-                        id: format!("host-{}", self.vault.prefs.saved_hosts.len() + 1),
+                        id: self.vault.free_host_id(),
                         name: endpoint.clone(),
-                        url: endpoint,
+                        url: endpoint.clone(),
                         transport: self.ui.state.snapshot.transport,
                         tls_fingerprint: None,
                         last_connected_ms: None,
@@ -1903,48 +3014,100 @@ impl FrontController {
                         .saved_hosts
                         .clone_from(&self.vault.prefs.saved_hosts);
                 }
+                self.offer_to_keep_login(&endpoint);
                 true
             }
-            SessionUpdate::ConnectionFailed(err) => {
-                self.session = None;
-                self.mode = FrontMode::Error(err.clone());
+            SessionUpdate::ConnectionFailed(failure) => {
+                self.end_seamless();
+                self.drop_offers();
+                self.ui.state.say_lost(false);
+                let tried = self.session.take().map(|session| session.config);
+                let words = failure.words(self.ui.state.translator());
+                self.mode = FrontMode::Error(words.clone());
                 self.ui.state.snapshot.status = ConnectionStatus::Failed;
                 self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                 self.pending_actions
                     .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
-                self.ui.state.push_toast(
-                    ToastLevel::Error,
-                    format!("Connection failed: {err}"),
-                    5000,
-                );
+                self.ui
+                    .state
+                    .push_toast(ToastLevel::Error, words, FAILURE_STAYS_MS);
+                if let Some(tried) = tried.filter(|_| failure.wants_login) {
+                    self.ask_login(&tried);
+                }
                 self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::UntrustedCertificate(certificate) => {
+                self.end_seamless();
+                self.ui.state.say_lost(false);
+                if let Some(session) = self.session.take() {
+                    self.ask_about(CertificateQuestion {
+                        certificate,
+                        waits: Waiting::Session(Box::new(session.config)),
+                    });
+                }
+                self.ui.state.snapshot.status = ConnectionStatus::Failed;
+                self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                self.pending_actions
+                    .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                 true
             }
             SessionUpdate::ConnectionChanged(status) => {
                 self.ui.state.snapshot.status = status;
+                self.ui
+                    .state
+                    .say_lost(status == ConnectionStatus::Reconnecting);
                 match status {
                     ConnectionStatus::Connected => {
+                        self.met_anew();
+                        self.seamless.lost = None;
                         self.mode = FrontMode::Streaming;
                     }
                     ConnectionStatus::Disconnected => {
+                        self.end_seamless();
                         self.mode = FrontMode::Hub;
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                         self.pending_actions
                             .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                     }
                     ConnectionStatus::Failed => {
+                        self.end_seamless();
                         self.mode = FrontMode::Error("session closed unexpectedly".to_owned());
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                         self.pending_actions
                             .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                     }
-                    ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => {}
+                    ConnectionStatus::Reconnecting => {
+                        self.seamless.lost.get_or_insert_with(Instant::now);
+                    }
+                    ConnectionStatus::Connecting => {}
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::InUse(in_use) => {
+                log::info!(
+                    target: "front",
+                    "the session runs over {:?}; asked for: {}, the server's mode: {}{}",
+                    in_use.wire,
+                    in_use.choice.as_str(),
+                    in_use.mode,
+                    in_use.reason.as_deref().map_or_else(String::new, |why| format!(", why not: {why}")),
+                );
+                self.ui.state.snapshot.transport = carrier::kind(in_use.wire);
+                self.transport_in_use = Some(in_use);
+                // The server tells a connection of the windows, and this may be another one.
+                if self.seamless.wanted {
+                    self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
                 }
                 self.ui.mark_dirty();
                 true
             }
             SessionUpdate::RoleChanged(role) => {
                 self.ui.state.snapshot.role = role;
+                if role != SessionRole::Controller && self.seamless.wanted {
+                    self.refuse_seamless("viewer");
+                }
                 self.ui.mark_dirty();
                 true
             }
@@ -1954,20 +3117,34 @@ impl FrontController {
                 true
             }
             SessionUpdate::ServerSettings(map) => {
+                let first = self.ui.state.settings.server_setting("encoder").is_none();
                 let parsed = parse_server_settings_map(&map);
+                if let Some(most) = parsed.get("max_displays") {
+                    let most = most.value.as_u64().and_then(|n| usize::try_from(n).ok());
+                    self.displays_max = most.unwrap_or(DISPLAYS);
+                }
                 self.ui.state.settings.apply_server_settings(parsed);
+                self.server_said_settings();
+                if first {
+                    self.send_picks();
+                }
                 self.ui.state.apps.command_enabled =
                     self.ui.state.settings.policy_flag("command_enabled", false);
                 self.ui.mark_dirty();
                 true
             }
-            SessionUpdate::StillUpdate(still) => {
-                if let Err(err) = self.still_overlay.apply(&still) {
-                    log::debug!(target: "front", "ignoring still-overlay update error: {err}");
-                    false
-                } else {
-                    true
+            SessionUpdate::Undecodable(format) => {
+                self.stream_refused(format);
+                true
+            }
+            SessionUpdate::Stills(changes) => {
+                for change in &changes {
+                    if let Err(err) = self.still_overlay.change(change) {
+                        log::debug!(target: "front", "a still picture is not shown: {err}");
+                    }
                 }
+                self.pictures = self.pictures.wrapping_add(1);
+                true
             }
             SessionUpdate::AudioPacket(pkt) => {
                 self.pending_actions
@@ -1991,7 +3168,8 @@ impl FrontController {
                     decode_ms: snap.decode_ms,
                     packet_loss_pct: snap.packet_loss_pct,
                     jitter_ms: snap.jitter_ms,
-                    ..TelemetrySample::default()
+                    wire_ms: snap.rtt_ms * 0.5,
+                    ..self.heard.figures
                 });
                 if snap.width > 0 && snap.height > 0 {
                     self.ui.state.stream_info.resolution_label =
@@ -2004,15 +3182,10 @@ impl FrontController {
                     false
                 }
             }
-            SessionUpdate::ClipboardText {
-                text,
-                truncated,
-                secret,
-            } => {
-                self.clipboard.on_remote_text(&text, secret);
-                self.ui.state.clipboard.text = if secret { String::new() } else { text };
-                self.ui.state.clipboard.truncated = truncated;
-                self.ui.state.clipboard.secret = secret;
+            SessionUpdate::Clipboard(shown) => {
+                self.ui.state.clipboard.text = shown.text;
+                self.ui.state.clipboard.truncated = shown.truncated;
+                self.ui.state.clipboard.secret = shown.secret;
                 self.ui.mark_dirty();
                 true
             }
@@ -2071,44 +3244,51 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
-            SessionUpdate::FolderCreated { path, result } => {
+            SessionUpdate::FolderCreated(result) => {
+                if let Err(err) = result {
+                    self.notice(ToastLevel::Error, "client.failed", &err);
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::FilesSent { folder, result } => {
                 match result {
-                    Ok(()) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Success,
-                            format!("Created folder {path}"),
-                            2500,
-                        );
+                    Ok(names) => {
+                        self.notice(ToastLevel::Success, "uploads.uploadSuccessFile", &names);
                     }
                     Err(err) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Error,
-                            format!("Folder creation failed: {err}"),
-                            4000,
-                        );
+                        self.ui.state.push_toast(ToastLevel::Error, err, 5_000);
+                    }
+                }
+                if self.ui.state.modal == ModalKind::Files && self.ui.state.files.cwd == folder {
+                    self.execute_ui_command(UiCommand::BrowseFiles { path: folder });
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::DialogAnswered(result) => {
+                if let Err(err) = result {
+                    self.ui.state.push_toast(ToastLevel::Error, err, 5_000);
+                    self.ui.mark_dirty();
+                }
+                true
+            }
+            SessionUpdate::SaveChosen { id, to } => {
+                self.saves.insert(id, to);
+                false
+            }
+            SessionUpdate::FileDownloaded(result) => {
+                match result {
+                    Ok(path) => self.tell_kept(&path),
+                    Err(err) => {
+                        self.notice(ToastLevel::Error, "client.failed", &err);
                     }
                 }
                 self.ui.mark_dirty();
                 true
             }
-            SessionUpdate::FileDownloaded { path, result } => {
-                match result {
-                    Ok(bytes) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Success,
-                            format!("Downloaded {path} ({bytes} bytes)"),
-                            3000,
-                        );
-                    }
-                    Err(err) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Error,
-                            format!("Download failed: {err}"),
-                            4000,
-                        );
-                    }
-                }
-                self.ui.mark_dirty();
+            SessionUpdate::CopiedFilesTaken { id, taken, since } => {
+                self.take_in_copied_files(id, taken, since);
                 true
             }
             SessionUpdate::AppsCatalogLoaded(result) => {
@@ -2147,11 +3327,7 @@ impl FrontController {
                         self.ui.state.recording.elapsed_secs = status.duration_s.max(0.0) as u32;
                     }
                     Err(err) => {
-                        self.ui.state.push_toast(
-                            ToastLevel::Error,
-                            format!("Recording error: {err}"),
-                            4000,
-                        );
+                        self.notice(ToastLevel::Error, "client.failed", &err);
                     }
                 }
                 self.ui.mark_dirty();
@@ -2228,7 +3404,38 @@ impl FrontController {
 
     /// Handles inbound control-plane text frames including `system,{"action":...}` events for the
     /// in-session Apps panel (`apps_state`, `apps_job`, and `command_error`).
+    /// Say why the window of a display is gone; one the server ended without a word was closed with
+    /// the session.
+    pub fn say_display_ended(&mut self, display_id: &str, why: &str) {
+        if !why.is_empty() {
+            let message = format!("{display_id} closed: {why}");
+            self.ui.state.push_toast(ToastLevel::Warn, message, 4500);
+            self.ui.mark_dirty();
+        }
+    }
+
     fn handle_control_text(&mut self, text: &str) -> bool {
+        if text == "PAGE_VISIBILITY" {
+            self.seen.ask();
+            return false;
+        }
+        if self.hear_word(text) {
+            return true;
+        }
+        if text.starts_with('{') {
+            let heard = serde_json::from_str(text).is_ok_and(|message| self.hear(&message));
+            if heard {
+                self.ui.mark_dirty();
+            }
+            return heard;
+        }
+        if let Some(config) = text.strip_prefix("DISPLAY_CONFIG_UPDATE,") {
+            if let Some(displays) = displays_of(config) {
+                self.server_displays = displays;
+            }
+            self.host = host_displays(config).unwrap_or_default();
+            return false;
+        }
         let action_owned: String;
         let action = if let Some(json_str) = text.strip_prefix("system,") {
             let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(json_str) else {
@@ -2244,6 +3451,17 @@ impl FrontController {
             text
         };
 
+        if let Some(caret) = action.strip_prefix("caret,") {
+            self.session_caret = caret_of(caret);
+            return false;
+        }
+        if let Some(mime) = action.strip_prefix("video_declined,") {
+            self.video_declined(mime);
+            return true;
+        }
+        if let Some(payload) = action.strip_prefix("windows,") {
+            return self.apply_windows_json(payload);
+        }
         if let Some(payload) = action.strip_prefix("apps_state,") {
             return self.apply_apps_state_json(payload);
         }
@@ -2251,16 +3469,131 @@ impl FrontController {
             return self.apply_apps_job_json(payload);
         }
         if let Some(err_msg) = action.strip_prefix("command_error,") {
-            self.ui.state.push_toast(
+            self.notice(
                 ToastLevel::Error,
-                format!("Remote command failed: {}", err_msg.trim()),
-                4500,
+                "notifications.commandFailed",
+                err_msg.trim(),
             );
             self.ui.mark_dirty();
             return true;
         }
         log::debug!(target: "front", "received control text ({} bytes)", text.len());
         false
+    }
+
+    /// Why the session's windows cannot be shown as windows of their own right now, as a key that
+    /// [`seamless_key`] finds the words for; `None` where the user can switch it on.
+    #[must_use]
+    pub fn seamless_refusal(&self) -> Option<&str> {
+        if !self.ui.state.snapshot.capabilities.supports_seamless {
+            return Some("unsupported");
+        }
+        if let Some(reason) = self.seamless.host_refusal {
+            return Some(reason);
+        }
+        if self.session.is_none() {
+            return Some("not_connected");
+        }
+        if self.ui.state.snapshot.role != SessionRole::Controller {
+            return Some("viewer");
+        }
+        self.seamless.server_refusal.as_deref()
+    }
+
+    /// The width and height of the session's picture, which pointer positions count in.
+    #[must_use]
+    pub fn stream_size(&self) -> (i32, i32) {
+        let primary = self.topology.primary();
+        let side = |pixels: u32| i32::try_from(pixels.max(1)).unwrap_or(i32::MAX);
+        (side(primary.physical_width), side(primary.physical_height))
+    }
+
+    /// Asks the server for its windows; the host opens one for each once the first list is here.
+    /// A server that refused before is asked again, since what its session runs can have changed.
+    pub fn start_seamless(&mut self) {
+        self.seamless.server_refusal = None;
+        if let Some(reason) = self.seamless_refusal() {
+            let reason = reason.to_owned();
+            self.refuse_seamless(&reason);
+            return;
+        }
+        self.seamless.wanted = true;
+        self.ui.state.snapshot.display_mode = DisplayMode::Seamless;
+        self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+    }
+
+    /// Goes back to one window for the whole session.
+    pub fn end_seamless(&mut self) {
+        if !std::mem::take(&mut self.seamless.wanted) {
+            return;
+        }
+        self.seamless.desktop = None;
+        self.seamless.revision = self.seamless.revision.wrapping_add(1);
+        if self.ui.state.snapshot.display_mode == DisplayMode::Seamless {
+            self.ui.state.snapshot.display_mode = DisplayMode::Windowed;
+        }
+        self.send_wm_action(WmAction::SetMode(DisplayMode::Windowed));
+        self.ui.mark_dirty();
+    }
+
+    /// Takes the windows of a session that has been out of reach for a while away, so that the
+    /// client's own window says so; they come back with the connection.
+    fn drop_lost_windows(&mut self) {
+        let lost = self
+            .seamless
+            .lost
+            .is_some_and(|since| since.elapsed() >= SEAMLESS_WITHOUT_CONNECTION);
+        if lost && self.seamless.desktop.take().is_some() {
+            self.seamless.revision = self.seamless.revision.wrapping_add(1);
+        }
+    }
+
+    fn refuse_seamless(&mut self, reason: &str) {
+        self.end_seamless();
+        if self.ui.state.snapshot.display_mode == DisplayMode::Seamless {
+            self.ui.state.snapshot.display_mode = DisplayMode::Windowed;
+        }
+        self.notice(ToastLevel::Warn, &seamless_key(reason), "");
+        self.ui.mark_dirty();
+    }
+
+    /// Sends one request to the session's window manager.
+    pub fn send_wm_action(&self, action: WmAction) {
+        if let Ok(json) = serde_json::to_string(&action) {
+            self.send_control(format!("wm,{json}"));
+        }
+    }
+
+    /// Follows the server's window list. A change that never came is made good by asking for the
+    /// whole list again; one that arrives after the mode has ended is dropped.
+    fn apply_windows_json(&mut self, json: &str) -> bool {
+        if !self.seamless.wanted {
+            return false;
+        }
+        let mut desktop = self.seamless.desktop.take().unwrap_or_default();
+        let applied = desktop.apply(json);
+        if desktop.is_known() {
+            self.seamless.desktop = Some(desktop);
+        }
+        match applied {
+            Ok(Applied::Current) => {}
+            Ok(Applied::Lost) => {
+                log::debug!(target: "front", "a change of the window list is missing; asking again");
+                self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+                return false;
+            }
+            Ok(Applied::Unavailable(reason)) => {
+                self.refuse_seamless(&reason);
+                self.seamless.server_refusal = Some(reason);
+                return true;
+            }
+            Err(error) => {
+                log::warn!(target: "front", "window list not understood: {error}");
+                return false;
+            }
+        }
+        self.seamless.revision = self.seamless.revision.wrapping_add(1);
+        true
     }
 
     /// Merges server-reported `apps_state,{installed, jobs}` into [`UiState::apps`].
@@ -2727,7 +4060,7 @@ pub fn parse_remote_cursor_update(payload: &str) -> Result<RemoteCursorUpdate, S
     })
 }
 
-/// Downscales a packed RGBA8/BGRA8 [`DecodedFrame`] into an opaque RGBA8 Hub session thumbnail
+/// Downscales a [`DecodedFrame`] into an opaque RGBA8 Hub session thumbnail
 /// capped at `max_width` pixels while preserving aspect ratio via box filtering.
 fn downscale_frame_for_hub_preview(
     frame: &DecodedFrame,
@@ -2736,25 +4069,9 @@ fn downscale_frame_for_hub_preview(
     if frame.width == 0 || frame.height == 0 || max_width == 0 {
         return None;
     }
-    let swap_rb = match frame.format {
-        PixelFormat::Rgba8 => false,
-        PixelFormat::Bgra8 => true,
-        PixelFormat::Nv12 | PixelFormat::I420 => return None,
-    };
-
     let src_w = usize::try_from(frame.width).ok()?;
     let src_h = usize::try_from(frame.height).ok()?;
-    let stride = usize::try_from(frame.stride).ok()?;
-    let min_row_bytes = src_w.checked_mul(4)?;
-    if stride < min_row_bytes {
-        return None;
-    }
-    let required_bytes = stride
-        .checked_mul(src_h.saturating_sub(1))?
-        .checked_add(min_row_bytes)?;
-    if frame.pixels.len() < required_bytes {
-        return None;
-    }
+    let (pixels, stride) = (frame.pixels(), src_w * 4);
 
     let (dst_w_u32, dst_h_u32) = if frame.width <= max_width {
         (frame.width, frame.height)
@@ -2783,22 +4100,9 @@ fn downscale_frame_for_hub_preview(
                 let row_off = sy * stride;
                 for sx in sx0..sx1 {
                     let off = row_off + sx * 4;
-                    let (r, g, b) = if swap_rb {
-                        (
-                            frame.pixels[off + 2],
-                            frame.pixels[off + 1],
-                            frame.pixels[off],
-                        )
-                    } else {
-                        (
-                            frame.pixels[off],
-                            frame.pixels[off + 1],
-                            frame.pixels[off + 2],
-                        )
-                    };
-                    r_acc += u64::from(r);
-                    g_acc += u64::from(g);
-                    b_acc += u64::from(b);
+                    r_acc += u64::from(pixels[off]);
+                    g_acc += u64::from(pixels[off + 1]);
+                    b_acc += u64::from(pixels[off + 2]);
                     count += 1;
                 }
             }
@@ -3025,207 +4329,84 @@ pub fn parse_display_position(direction: &str) -> DisplayPosition {
     }
 }
 
-/// Dedicated OS thread loop decoding inbound H.264/H.265/VP8/VP9/AV1 frames and JPEG stripes
-/// off the Tokio runtime and overwriting `latest_video` with the newest decoded frame.
-fn run_video_decode_thread(
-    decode_rx: std_mpsc::Receiver<DecodeJob>,
-    latest_video: LatestVideoSlot,
-    stop: Arc<AtomicBool>,
-    pending_keyframe: Arc<Mutex<Option<EncodedVideoFrame>>>,
-    feedback_tx: mpsc::Sender<DecodeFeedback>,
-) {
-    let mut decoder = AutoVideoDecoder::new();
-    let mut last_keyframe_req: Option<Instant> = None;
-    let mut logged_first_frame = false;
-
-    let mut publish_decoded =
-        |decoded: DecodedFrame, frame_id: u16, decode_ms: f32, dec_label: &str, is_hw: bool| {
-            if !logged_first_frame {
-                logged_first_frame = true;
-                log::info!(
-                    target: "decode",
-                    "decoded first video frame {}x{} via {} ({}, {})",
-                    decoded.width,
-                    decoded.height,
-                    dec_label,
-                    if is_hw { "hardware" } else { "software" },
-                    decoded.backend
-                );
-            }
-            *latest_video.lock() = Some(decoded);
-            let _ = feedback_tx.try_send(DecodeFeedback::FrameAck {
-                frame_id,
-                decode_ms,
-            });
-        };
-
-    loop {
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-
-        // Prioritize any replacement keyframe that arrived while the bounded queue was full,
-        // discarding stale pre-keyframe queued jobs first so recovery stays low-latency.
-        let job = if let Some(kf) = pending_keyframe.lock().take() {
-            let mut stopped = false;
-            while let Ok(stale) = decode_rx.try_recv() {
-                if matches!(stale, DecodeJob::Stop) {
-                    stopped = true;
-                    break;
-                }
-            }
-            if stopped || stop.load(Ordering::Acquire) {
-                break;
-            }
-            DecodeJob::VideoFrame(kf)
-        } else {
-            match decode_rx.recv() {
-                Ok(job) => job,
-                Err(_) => break,
-            }
-        };
-
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-
-        match job {
-            DecodeJob::Stop => break,
-            DecodeJob::VideoFrame(frame) => {
-                let frame_id = frame.frame_id;
-                let t0 = Instant::now();
-                match decoder.decode_video(&frame) {
-                    Ok(Some(decoded)) => {
-                        let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        let dec_label = decoder.active_decoder_label();
-                        let is_hw = decoder.is_hardware();
-                        publish_decoded(decoded, frame_id, decode_ms, &dec_label, is_hw);
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        log::debug!(target: "decode", "video frame decode error: {err}");
-                        if last_keyframe_req
-                            .is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_COOLDOWN)
-                        {
-                            last_keyframe_req = Some(Instant::now());
-                            let _ = feedback_tx.try_send(DecodeFeedback::RequestKeyframe);
-                        }
-                    }
-                }
-            }
-            DecodeJob::JpegStripe(stripe) => {
-                let frame_id = stripe.frame_id;
-                let t0 = Instant::now();
-                if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
-                    let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    let dec_label = decoder.active_decoder_label();
-                    let is_hw = decoder.is_hardware();
-                    publish_decoded(decoded, frame_id, decode_ms, &dec_label, is_hw);
-                }
-            }
-        }
-    }
-}
-
-/// Background Tokio task owning `WsTransport`, `SelkiesHttpClient`, and the dedicated OS video
-/// decode thread handle.
+/// Background Tokio task owning the [`Carrier`], `SelkiesHttpClient`, and the picture's decoder.
 async fn run_background_session(
     config: ClientConfig,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     mut mic_rx: mpsc::Receiver<Bytes>,
     update_tx: mpsc::Sender<SessionUpdate>,
     latest_video: LatestVideoSlot,
+    painter: Arc<Painter>,
+    clipboard: ClipboardSession,
 ) {
     let endpoint = config.endpoint.clone();
+    let auth = config.auth.clone();
     let http_client = SelkiesHttpClient::new(&config).ok();
-    let transport = match WsTransport::connect(config).await {
-        Ok(ws) => Arc::new(ws),
+    // Asked since the program began; the first settings are held to the answers.
+    let _ = tokio::task::spawn_blocking(Abilities::ours).await;
+    let transport = match Carrier::connect(config).await {
+        Ok(carrier) => Arc::new(carrier),
         Err(err) => {
-            let _ = update_tx
-                .send(SessionUpdate::ConnectionFailed(err.to_string()))
-                .await;
+            let failed = match err {
+                ClientCoreError::Untrusted(cert) => SessionUpdate::UntrustedCertificate(cert),
+                err => {
+                    let failure = Unopened::new(&err, &endpoint, &auth);
+                    log::warn!(target: "front", "no session at {}: {}", failure.address, failure.reason);
+                    SessionUpdate::ConnectionFailed(failure)
+                }
+            };
+            let _ = update_tx.send(failed).await;
             return;
         }
     };
 
+    let (rx_endpoint, rx_auth) = (endpoint.clone(), auth);
     let _ = update_tx.send(SessionUpdate::Connected { endpoint }).await;
 
-    let (decode_tx, decode_rx) = std_mpsc::sync_channel::<DecodeJob>(VIDEO_DECODE_QUEUE_CAPACITY);
-    let decode_stop = Arc::new(AtomicBool::new(false));
-    let pending_keyframe: Arc<Mutex<Option<EncodedVideoFrame>>> = Arc::new(Mutex::new(None));
-    let (feedback_tx, mut feedback_rx) = mpsc::channel::<DecodeFeedback>(64);
-    let _decode_guard = DecodeThreadGuard {
-        tx: decode_tx.clone(),
-        stop: Arc::clone(&decode_stop),
-    };
-
-    let decode_slot = Arc::clone(&latest_video);
-    let decode_stop_flag = Arc::clone(&decode_stop);
-    let decode_pending_kf = Arc::clone(&pending_keyframe);
-    if let Err(err) = std::thread::Builder::new()
-        .name("selkies-video-decode".to_owned())
-        .spawn(move || {
-            run_video_decode_thread(
-                decode_rx,
-                decode_slot,
-                decode_stop_flag,
-                decode_pending_kf,
-                feedback_tx,
+    let mut first = true;
+    let heard = Arc::clone(&painter);
+    let (pictures, mut told) = Pictures::begin(move |picture| {
+        if std::mem::take(&mut first) {
+            log::info!(
+                target: "decode",
+                "decoded first video frame {}x{} via {}",
+                picture.width, picture.height, picture.backend
             );
-        })
-    {
-        log::error!(target: "decode", "failed to spawn selkies-video-decode thread: {err}");
-    }
+        }
+        painter.prepare(&picture);
+        *latest_video.lock() = Some(picture);
+        painter.wake();
+    });
+
+    let (still_tx, still_painter) = (update_tx.clone(), Arc::clone(&heard));
+    let stills = Stills::begin(move |changes| {
+        let _ = still_tx.blocking_send(SessionUpdate::Stills(changes));
+        still_painter.wake();
+    });
+
+    let copies = tokio::spawn(send_copies(
+        Arc::clone(&transport) as _,
+        clipboard.copies(),
+        clipboard.told(),
+    ));
 
     // Inbound transport event loop: never blocks Tokio workers on video decode.
     let rx_transport = Arc::clone(&transport);
     let rx_updates = update_tx.clone();
-    let rx_decode_tx = decode_tx;
-    let rx_pending_kf = Arc::clone(&pending_keyframe);
     let reader_task = tokio::spawn(async move {
         while let Some(ev) = rx_transport.recv_event().await {
             match ev {
-                TransportEvent::VideoFrame(frame) => {
-                    let is_keyframe = frame.is_keyframe;
-                    match rx_decode_tx.try_send(DecodeJob::VideoFrame(frame)) {
-                        Ok(()) => {}
-                        Err(std_mpsc::TrySendError::Full(DecodeJob::VideoFrame(frame))) => {
-                            if is_keyframe {
-                                *rx_pending_kf.lock() = Some(frame);
-                                // Retry pushing onto the channel in case the decode thread
-                                // drained the queue concurrently while storing `rx_pending_kf`.
-                                if let Some(kf) = rx_pending_kf.lock().take()
-                                    && let Err(std_mpsc::TrySendError::Full(DecodeJob::VideoFrame(
-                                        kf,
-                                    ))) = rx_decode_tx.try_send(DecodeJob::VideoFrame(kf))
-                                {
-                                    *rx_pending_kf.lock() = Some(kf);
-                                }
-                            } else {
-                                log::debug!(
-                                    target: "decode",
-                                    "dropping non-keyframe while video decode queue is full"
-                                );
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-                TransportEvent::JpegStripe(stripe) => {
-                    if let Err(std_mpsc::TrySendError::Full(_)) =
-                        rx_decode_tx.try_send(DecodeJob::JpegStripe(stripe))
-                    {
-                        log::debug!(
-                            target: "decode",
-                            "dropping JPEG stripe while video decode queue is full"
-                        );
-                    }
-                }
+                TransportEvent::VideoFrame(frame) => pictures.frame(frame),
+                TransportEvent::JpegStripe(stripe) => pictures.stripe(stripe),
                 TransportEvent::StillUpdate(still) => {
-                    let _ = rx_updates.try_send(SessionUpdate::StillUpdate(still));
+                    if let Some(change) = stills.take(still) {
+                        let _ = rx_updates.send(SessionUpdate::Stills(vec![change])).await;
+                        heard.wake();
+                    }
                 }
                 TransportEvent::AudioPacket(pkt) => {
                     let _ = rx_updates.try_send(SessionUpdate::AudioPacket(pkt));
+                    heard.wake();
                 }
                 TransportEvent::PacingHint(hint) => {
                     let _ = rx_updates.try_send(SessionUpdate::PacingHint(hint));
@@ -3234,9 +4415,19 @@ async fn run_background_session(
                     let _ = rx_updates.try_send(SessionUpdate::Telemetry(snap));
                 }
                 TransportEvent::ConnectionChanged(status) => {
+                    if status == ConnectionStatus::Connected {
+                        pictures.tell_again();
+                    }
                     let _ = rx_updates
                         .send(SessionUpdate::ConnectionChanged(status))
                         .await;
+                }
+                TransportEvent::UntrustedCertificate(certificate) => {
+                    let untrusted = SessionUpdate::UntrustedCertificate(certificate);
+                    let _ = rx_updates.send(untrusted).await;
+                }
+                TransportEvent::InUse(in_use) => {
+                    let _ = rx_updates.send(SessionUpdate::InUse(in_use)).await;
                 }
                 TransportEvent::RoleChanged(role) => {
                     let _ = rx_updates.send(SessionUpdate::RoleChanged(role)).await;
@@ -3249,16 +4440,9 @@ async fn run_background_session(
                 TransportEvent::ServerSettings(map) => {
                     let _ = rx_updates.send(SessionUpdate::ServerSettings(map)).await;
                 }
-                TransportEvent::ClipboardText {
-                    text,
-                    truncated,
-                    secret,
-                } => {
-                    let _ = rx_updates.try_send(SessionUpdate::ClipboardText {
-                        text,
-                        truncated,
-                        secret,
-                    });
+                TransportEvent::Clipboard(copy) => {
+                    let shown = clipboard.take(copy);
+                    let _ = rx_updates.try_send(SessionUpdate::Clipboard(shown));
                 }
                 TransportEvent::CursorUpdate(cursor) => {
                     let _ = rx_updates.try_send(SessionUpdate::CursorUpdate(cursor));
@@ -3279,6 +4463,18 @@ async fn run_background_session(
                 TransportEvent::ControlText(text) => {
                     let _ = rx_updates.try_send(SessionUpdate::ControlText(text));
                 }
+                TransportEvent::Refused(err) => {
+                    let refused = Unopened::new(&err, &rx_endpoint, &rx_auth);
+                    log::warn!(
+                        target: "front",
+                        "no session at {} any more: {}",
+                        refused.address,
+                        refused.reason
+                    );
+                    let _ = rx_updates
+                        .send(SessionUpdate::ConnectionFailed(refused))
+                        .await;
+                }
                 TransportEvent::Notice(msg) => {
                     let _ = rx_updates.try_send(SessionUpdate::Notice(msg));
                 }
@@ -3297,6 +4493,14 @@ async fn run_background_session(
                     Some(SessionCommand::SendSettings(map)) => {
                         let _ = transport.send_settings(map).await;
                     }
+                    Some(SessionCommand::ChooseTransport(choice)) => {
+                        let (chooser, tx) = (Arc::clone(&transport), update_tx.clone());
+                        tokio::spawn(async move {
+                            if let Err(err) = chooser.choose(choice).await {
+                                let _ = tx.send(SessionUpdate::Notice(err.to_string())).await;
+                            }
+                        });
+                    }
                     Some(SessionCommand::BrowseFiles(path)) => {
                         if let Some(http) = http_client.clone() {
                             let tx = update_tx.clone();
@@ -3311,7 +4515,7 @@ async fn run_background_session(
                             let tx = update_tx.clone();
                             tokio::spawn(async move {
                                 let res = http.mkdir(&path).await.map_err(|e| e.to_string());
-                                let _ = tx.send(SessionUpdate::FolderCreated { path, result: res }).await;
+                                let _ = tx.send(SessionUpdate::FolderCreated(res)).await;
                             });
                         }
                     }
@@ -3319,12 +4523,17 @@ async fn run_background_session(
                         if let Some(http) = http_client.clone() {
                             let tx = update_tx.clone();
                             tokio::spawn(async move {
-                                let res = http
-                                    .download_file(&path)
-                                    .await
-                                    .map(|b| b.len())
-                                    .map_err(|e| e.to_string());
-                                let _ = tx.send(SessionUpdate::FileDownloaded { path, result: res }).await;
+                                let kept = taken::download(&http, Source::File(&path)).await;
+                                let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::DownloadFolder(path)) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let kept = taken::download(&http, Source::Folder(&path)).await;
+                                let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
                             });
                         }
                     }
@@ -3388,13 +4597,18 @@ async fn run_background_session(
                     }
                 }
             }
-            Some(fb) = feedback_rx.recv() => {
-                match fb {
-                    DecodeFeedback::FrameAck { frame_id, decode_ms } => {
+            Some(told) = told.recv() => {
+                match told {
+                    Told::Decoded { frame_id, decode_ms } => {
                         let _ = transport.send_frame_ack(frame_id, decode_ms).await;
                     }
-                    DecodeFeedback::RequestKeyframe => {
-                        let _ = transport.send_control(encoder::request_keyframe()).await;
+                    Told::Undecodable(format) => {
+                        let _ = update_tx.send(SessionUpdate::Undecodable(format)).await;
+                    }
+                    told => {
+                        if let Some(verb) = told.verb() {
+                            let _ = transport.send_control(verb).await;
+                        }
                     }
                 }
             }
@@ -3405,6 +4619,7 @@ async fn run_background_session(
     }
 
     reader_task.abort();
+    copies.abort();
 }
 
 #[cfg(test)]
@@ -3420,10 +4635,10 @@ mod tests {
 
     static NEXT_FRONT_DIR: AtomicU64 = AtomicU64::new(1);
 
-    struct TempDirGuard(PathBuf);
+    pub(super) struct TempDirGuard(pub(super) PathBuf);
 
     impl TempDirGuard {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let n = NEXT_FRONT_DIR.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
                 "selkies-app-front-test-{label}-{}-{n}",
@@ -3499,6 +4714,286 @@ mod tests {
     }
 
     #[test]
+    fn a_link_leads_nowhere_until_its_user_says_so() {
+        let dir = TempDirGuard::new("link");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        let password = AuthConfig::Basic {
+            username: "u".to_owned(),
+            password: "p".to_owned(),
+        };
+        let saved = SavedHost {
+            id: "host-1".to_owned(),
+            name: "desk".to_owned(),
+            url: "https://127.0.0.1:9/seat".to_owned(),
+            transport: TransportKind::WebSockets,
+            tls_fingerprint: None,
+            last_connected_ms: None,
+        };
+        let kept = vault.upsert_host(saved, Some(password.clone()));
+        kept.expect("kept");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let to = |address: &str, auth: AuthConfig| {
+            let mut config = ClientConfig::new(address);
+            config.auth = auth;
+            Linked::Session(Box::new(config))
+        };
+        let answer = |front: &mut FrontController, id: &str| {
+            front.handle_ui_input(&UiInput::Use { id: id.to_owned() });
+            let _ = front.poll_session_events();
+            assert!(front.ui.state.link.is_none());
+        };
+
+        // Another server, another place of a saved one, and one that brings its own sign-in.
+        let token = AuthConfig::Token {
+            token: "t".to_owned(),
+        };
+        for (address, auth, shown) in [
+            (
+                "https://u:p@other.example/?token=x#y",
+                AuthConfig::None,
+                "https://other.example/",
+            ),
+            (
+                "https://127.0.0.1:9/",
+                AuthConfig::None,
+                "https://127.0.0.1:9/",
+            ),
+            (
+                "http://127.0.0.1:9/seat",
+                AuthConfig::None,
+                "http://127.0.0.1:9/seat",
+            ),
+            (
+                "https://127.0.0.1:9/seat",
+                token,
+                "https://127.0.0.1:9/seat",
+            ),
+        ] {
+            front.open_link(to(address, auth));
+            let _ = front.poll_session_events();
+            assert!(front.session.is_none(), "{address}");
+            let asked = front.ui.state.link.clone().expect("a question");
+            assert_eq!(asked.address, shown);
+            assert_eq!(front.vault.prefs.saved_hosts.len(), 1);
+            // Another link takes nothing of it away.
+            front.open_link(to("https://third.example", AuthConfig::None));
+            let _ = front.poll_session_events();
+            assert_eq!(front.ui.state.link.as_ref(), Some(&asked));
+            answer(&mut front, "link:cancel");
+            assert!(front.session.is_none());
+        }
+        let app = SealSkinLaunchConfig {
+            server_url: "https://127.0.0.1:9".to_owned(),
+            launch_app_id: Some("firefox".to_owned()),
+            ..SealSkinLaunchConfig::default()
+        };
+        front.open_link(Linked::SealSkin(app));
+        let _ = front.poll_session_events();
+        let asked = front.ui.state.link.clone().expect("a question");
+        assert_eq!(asked.starts.as_deref(), Some("firefox"));
+        answer(&mut front, "link:cancel");
+        assert!(front.sealskin_client.is_none());
+        assert!(front.vault.prefs.sealskin_profiles.is_empty());
+        assert!(!front.vault.prefs.picks.contains_key("link"));
+
+        front.open_link(to("https://127.0.0.1:9/", AuthConfig::None));
+        let _ = front.poll_session_events();
+        answer(&mut front, "link:open");
+        assert_eq!(front.mode, FrontMode::Connecting);
+        front.disconnect();
+
+        // The saved one itself is opened as from the list.
+        front.open_link(to("https://127.0.0.1:9/seat", AuthConfig::None));
+        let session = front.session.as_ref().expect("a session");
+        assert_eq!(session.config.auth, password);
+        front.disconnect();
+
+        front.open_link(to("file:///etc/passwd", AuthConfig::None));
+        assert!(front.link_question.is_none() && front.session.is_none());
+    }
+
+    #[test]
+    fn a_display_is_added_as_long_as_the_server_has_room() {
+        let dir = TempDirGuard::new("displays");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let add = |front: &mut FrontController, direction: &str| {
+            front.drain_window_actions();
+            front.execute_ui_command(UiCommand::LaunchSecondDisplay {
+                direction: direction.to_owned(),
+            });
+            let mut actions = front.drain_window_actions().into_iter();
+            let config = actions.find_map(|action| match action {
+                WindowAction::LaunchDisplay(config) => Some(*config),
+                _ => None,
+            })?;
+            let size = DisplayGeometry::from_logical(&config.display_id, 800, 600, 1.0);
+            front.topology.attach(size);
+            Some((config.display_id, config.display_position?))
+        };
+        assert_eq!(add(&mut front, "left"), None, "no session yet");
+
+        front.connect_direct(ClientConfig::new("https://127.0.0.1:9"));
+        let second = Some(("display2".to_owned(), DisplayPosition::Left));
+        assert_eq!(add(&mut front, "left"), second);
+        assert_eq!(
+            add(&mut front, "right"),
+            None,
+            "a server that says no number has two"
+        );
+
+        let most = Map::from_iter([("max_displays".to_owned(), json!({ "value": 4 }))]);
+        front.apply_session_update(SessionUpdate::ServerSettings(most));
+        let listed = r#"DISPLAY_CONFIG_UPDATE,{"displays":["primary","display2","display3"]}"#;
+        front.apply_session_update(SessionUpdate::ControlText(listed.to_owned()));
+        let fourth = Some(("display4".to_owned(), DisplayPosition::Up));
+        assert_eq!(add(&mut front, "up"), fourth, "display3 is somebody else's");
+        assert_eq!(add(&mut front, "up"), None);
+
+        front.disconnect();
+        assert!(front.server_displays.is_empty());
+        assert_eq!(front.displays_max, DISPLAYS);
+    }
+
+    #[test]
+    fn a_picked_encoder_is_a_setting_and_no_frame_rate() {
+        let dir = TempDirGuard::new("encoder");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("https://host.example"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::default(),
+        });
+        let server = json!({
+            "encoder": { "value": "h264enc", "allowed": ["h264enc", "vp8enc"] },
+            "audio_bitrate": { "value": 128_000 },
+        });
+        let server = parse_server_settings_map(server.as_object().expect("an object"));
+        front.ui.state.settings.apply_server_settings(server);
+
+        let mut sent = |key: &str, value: Value| {
+            front.execute_ui_command(UiCommand::SetSetting {
+                key: key.to_owned(),
+                value,
+            });
+            std::iter::from_fn(|| cmd_rx.try_recv().ok())
+                .map(|command| match command {
+                    SessionCommand::SendControl(verb) => verb,
+                    SessionCommand::SendSettings(map) => Value::Object(map).to_string(),
+                    _ => "something else".to_owned(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sent("encoder", json!("vp8enc")),
+            [r#"{"encoder":"vp8enc","picked":["encoder"]}"#]
+        );
+        // The server takes the audio's rate in bits per second, by verb and by setting.
+        assert_eq!(
+            sent("audio_bitrate", json!(96_000)),
+            [
+                "ab,96000",
+                r#"{"audio_bitrate":96000,"picked":["audio_bitrate"]}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_certificate_is_trusted_on_the_users_word_alone() {
+        let dir = TempDirGuard::new("certificate");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        // Somebody is there and says nothing, so that a session stays as it begins.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = silent.local_addr().expect("its address").port();
+        let (host, address) = (
+            format!("127.0.0.1:{port}"),
+            format!("https://127.0.0.1:{port}"),
+        );
+        let certificate = UntrustedCertificate {
+            host: "127.0.0.1".to_owned(),
+            port,
+            fingerprint: format!("sha256:{}", "a".repeat(64)),
+            changed: false,
+        };
+        let refused = |front: &mut FrontController| {
+            front.connect_direct(ClientConfig::new(&address));
+            let told = SessionUpdate::UntrustedCertificate(certificate.clone());
+            let (tx, update_rx) = mpsc::channel(4);
+            tx.try_send(told).expect("there is room");
+            front.session.as_mut().expect("a session").update_rx = update_rx;
+            assert!(front.poll_session_events());
+            let asked = front.certificate_question.as_ref().expect("a question");
+            assert_eq!(asked.certificate, certificate);
+            assert!(front.session.is_none());
+            assert_eq!(front.pin_store.get_pin(&host), None, "not yet");
+            // At once: nothing more may come to wake the loop.
+            assert!(front.ui.scene().find("certificate:cancel").is_some());
+        };
+        let press = |front: &mut FrontController, id: &str| {
+            front.handle_ui_input(&UiInput::Use { id: id.to_owned() });
+            // The window may be drawn before the loop comes round.
+            let _ = front.ui.draw_cpu();
+            let _ = front.poll_session_events();
+            assert!(front.ui.changed(), "and drawn without the question");
+            assert!(front.ui.scene().find(id).is_none(), "{id} is answered");
+        };
+
+        refused(&mut front);
+        press(&mut front, "certificate:cancel");
+        assert!(front.certificate_question.is_none() && front.session.is_none());
+        assert_eq!(front.mode, FrontMode::Hub);
+        assert_eq!(front.pin_store.get_pin(&host), None);
+
+        refused(&mut front);
+        press(&mut front, "certificate:trust");
+        assert!(front.certificate_question.is_none());
+        let kept = front.vault.prefs.picks.contains_key("certificate");
+        assert!(!kept, "an answer is no setting");
+        assert_eq!(
+            front.pin_store.get_pin(&host),
+            Some(certificate.fingerprint)
+        );
+        assert_eq!(
+            front.mode,
+            FrontMode::Connecting,
+            "and the session is opened again"
+        );
+
+        // An answer to no question does nothing.
+        front.disconnect();
+        front.trust_certificate();
+        assert!(front.session.is_none());
+    }
+
+    #[test]
     fn front_controller_handles_server_settings_telemetry_and_sealskin_config() {
         let dir = TempDirGuard::new("events");
         let vault = ClientVault::open(&dir.0).expect("open vault");
@@ -3533,12 +5028,63 @@ mod tests {
                 .policy_flag("enable_recording", false)
         );
 
-        assert!(front.apply_session_update(SessionUpdate::ClipboardText {
+        assert!(front.apply_session_update(SessionUpdate::Clipboard(Shown {
             text: "hello remote".to_owned(),
-            truncated: false,
-            secret: false,
-        }));
+            ..Shown::default()
+        })));
         assert_eq!(front.ui.state.clipboard.text, "hello remote");
+
+        // Files copied in the session are offered, each copy by its own number.
+        let copied = |name: &str| {
+            let files = json!([{"path": format!("trip/{name}"), "size_bytes": 1}]);
+            let told = json!({"type": "clipboard_files", "files": files});
+            SessionUpdate::ControlText(told.to_string())
+        };
+        let offered = |front: &FrontController| {
+            let offer = front.ui.state.toasts.last().expect("a notice");
+            let (_, command) = offer.offer.clone().expect("a button");
+            (offer.message.clone(), command)
+        };
+        assert!(front.apply_session_update(copied("a.txt")));
+        let (words, first) = offered(&front);
+        assert!(words.ends_with(": a.txt (1 B)"), "{words}");
+        assert!(front.apply_session_update(copied("b.txt")));
+        let (_, second) = offered(&front);
+        assert_ne!(first, second);
+        let id = |command: &UiCommand| match command {
+            UiCommand::SetSetting { key, value } if key == "copied_files" => value["id"].as_u64(),
+            _ => None,
+        };
+        let (first_id, second_id) = (id(&first).expect("an id"), id(&second).expect("an id"));
+        front.execute_ui_command(first);
+        front.execute_ui_command(second);
+        // There is no session to take them from here.
+        for id in [first_id, second_id] {
+            assert!(matches!(front.copied_files.answer(id, true), Asks::Nothing));
+        }
+        let settings = &mut front.ui.state.settings;
+        settings.set_client_override("clipboard_receive", json!(false), true);
+        assert!(!front.apply_session_update(copied("c.txt")));
+
+        // While they come the notice says how much has, in its place, and ends them.
+        let settings = &mut front.ui.state.settings;
+        settings.set_client_override("clipboard_receive", json!(true), true);
+        assert!(front.apply_session_update(copied("d.txt")));
+        let (_, open) = offered(&front);
+        let id = id(&open).expect("an id");
+        let Asks::Take(_order) = front.copied_files.answer(id, true) else {
+            panic!("it stands");
+        };
+        front.poll_local_clipboard();
+        let (words, stop) = offered(&front);
+        assert!(words.ends_with(": d.txt (1 B): 0 B / 1 B"), "{words}");
+        let notices = front.ui.state.toasts.len();
+        let notice = front.ui.state.toasts.last().expect("a notice").id;
+        front.poll_local_clipboard();
+        assert_eq!(front.ui.state.toasts.len(), notices);
+        assert_eq!(front.ui.state.toasts.last().expect("one").id, notice);
+        front.execute_ui_command(stop);
+        assert_eq!(front.copied_files.under_way(), None);
     }
 
     fn encode_test_png(width: u32, height: u32, color_type: PngColorType, data: &[u8]) -> Vec<u8> {
@@ -3627,6 +5173,206 @@ mod tests {
         assert!(jrgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
+    /// Seamless mode is asked for once it can be had, over again on another connection or where a
+    /// change is missing, and says why where it cannot be.
+    #[test]
+    fn a_refused_login_is_asked_for_and_kept_only_if_the_user_agrees() {
+        const PLACE: &str = "https://host.example:3001";
+        let dir = TempDirGuard::new("login");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let session = |auth: &AuthConfig| {
+            let (cmd_tx, _) = mpsc::channel::<SessionCommand>(16);
+            let (mic_tx, _) = mpsc::channel::<Bytes>(4);
+            let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+            let mut config = ClientConfig::new(PLACE);
+            config.auth = auth.clone();
+            ActiveSession {
+                config,
+                cmd_tx,
+                mic_tx,
+                update_rx,
+                update_tx,
+                latest_video: Arc::new(Mutex::new(None)),
+            }
+        };
+        let login = |password: &str| AuthConfig::Basic {
+            username: "ann".to_owned(),
+            password: password.to_owned(),
+        };
+
+        front.session = Some(session(&login("wrong")));
+        let err = ClientCoreError::Auth("401".to_owned());
+        let failure = Unopened::new(&err, PLACE, &login("wrong"));
+        front.apply_session_update(SessionUpdate::ConnectionFailed(failure));
+        let _ = front.ui.draw_cpu();
+        let state = &front.ui.state;
+        assert!(state.toasts[0].message.contains(PLACE));
+        assert_eq!(state.text("host:url"), PLACE);
+        assert_eq!(state.text("host:user"), "ann");
+        assert_eq!(state.text("host:password"), "");
+        let field = state.editing.as_ref().map(|field| field.id.as_str());
+        assert_eq!(field, Some("host:password"), "and what is missing is typed");
+
+        front.session = Some(session(&login("right")));
+        let endpoint = PLACE.to_owned();
+        front.apply_session_update(SessionUpdate::Connected { endpoint });
+        let id = front.vault.prefs.saved_hosts[0].id.clone();
+        assert_eq!(front.vault.host_auth(&id), AuthConfig::None, "not yet");
+        let mut offers = front.ui.state.toasts.iter().filter_map(|t| t.offer.clone());
+        let (_, command) = offers.next().expect("it is offered");
+        front.execute_ui_command(command);
+        assert_eq!(front.vault.host_auth(&id), login("right"));
+        assert!(!front.vault.prefs.picks.contains_key("keep_login"));
+
+        front.ui.state.toasts.clear();
+        let endpoint = PLACE.to_owned();
+        front.apply_session_update(SessionUpdate::Connected { endpoint });
+        let again = front.ui.state.toasts.iter().any(|t| t.offer.is_some());
+        assert!(!again, "one that is kept is not asked about");
+
+        // The server comes back with another password while the offer stands
+        front.session = Some(session(&login("new")));
+        let endpoint = PLACE.to_owned();
+        front.apply_session_update(SessionUpdate::Connected { endpoint });
+        let offered = |front: &FrontController| {
+            let mut toasts = front.ui.state.toasts.iter();
+            toasts.any(|toast| toast.offer.is_some())
+        };
+        assert!(offered(&front));
+        let failure = Unopened::new(&err, PLACE, &login("new"));
+        front.apply_session_update(SessionUpdate::ConnectionFailed(failure));
+        assert!(!offered(&front), "a refused login is not one to keep");
+    }
+
+    #[test]
+    fn a_window_that_opens_while_the_session_connects_gives_it_its_size() {
+        let dir = TempDirGuard::new("size-while-connecting");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::mobile_native(),
+        )
+        .expect("create front controller");
+        front.on_window_resized(300, 500, 1.0);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::new(Mutex::new(None)),
+        });
+        front.mode = FrontMode::Connecting;
+        front.on_window_resized(412, 915, 2.0);
+        let mut sizes = Vec::new();
+        while let Ok(command) = cmd_rx.try_recv() {
+            if let SessionCommand::SendControl(verb) = command
+                && verb.starts_with("r,")
+            {
+                sizes.push(verb);
+            }
+        }
+        assert_eq!(sizes, ["r,824x1830"]);
+    }
+
+    #[test]
+    fn seamless_mode_follows_the_server_and_says_why_it_cannot() {
+        const FULL: &str =
+            r#"{"kind":"full","frame_seq":1,"size":[1280,720],"windows":[],"drag":null}"#;
+        let dir = TempDirGuard::new("seamless");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        assert_eq!(front.seamless_refusal(), Some("not_connected"));
+        front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Seamless));
+        assert!(!front.seamless.wanted);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::new(Mutex::new(None)),
+        });
+        front.mode = FrontMode::Streaming;
+        let mut asked = move || {
+            let mut verbs = Vec::new();
+            while let Ok(command) = cmd_rx.try_recv() {
+                if let SessionCommand::SendControl(verb) = command
+                    && verb.starts_with("wm,")
+                {
+                    verbs.push(verb);
+                }
+            }
+            verbs
+        };
+        let on = r#"wm,{"action":"set_mode","data":"seamless"}"#;
+        let off = r#"wm,{"action":"set_mode","data":"windowed"}"#;
+        let told = |front: &mut FrontController, json: &str| {
+            let text = serde_json::json!({ "action": format!("windows,{json}") });
+            front.handle_control_text(&format!("system,{text}"));
+        };
+
+        front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Seamless));
+        assert_eq!(asked(), [on]);
+        assert!(
+            front.seamless.desktop.is_none(),
+            "nothing opens before the list"
+        );
+        told(&mut front, FULL);
+        assert!(front.seamless.desktop.is_some());
+        front.apply_session_update(SessionUpdate::InUse(InUse {
+            wire: selkies_client_core::types::Wire::WebSocket,
+            mode: "websockets".to_owned(),
+            choice: TransportChoice::default(),
+            reason: None,
+        }));
+        assert_eq!(asked(), [on]);
+        told(
+            &mut front,
+            r#"{"kind":"delta","frame_seq":9,"upsert":[],"remove":[],"drag":null}"#,
+        );
+        assert_eq!(asked(), [on]);
+        front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Windowed));
+        assert_eq!(asked(), [off]);
+        assert!(front.seamless.desktop.is_none());
+        told(&mut front, FULL);
+        assert!(
+            front.seamless.desktop.is_none(),
+            "a late list opens nothing"
+        );
+
+        front.start_seamless();
+        told(
+            &mut front,
+            r#"{"kind":"unavailable","reason":"no_window_manager"}"#,
+        );
+        assert_eq!(front.seamless_refusal(), Some("no_window_manager"));
+        assert_eq!(front.ui.state.snapshot.display_mode, DisplayMode::Windowed);
+        front.start_seamless();
+        assert!(front.seamless.wanted, "it may be asked for again");
+        front.apply_session_update(SessionUpdate::RoleChanged(SessionRole::Viewer));
+        assert!(!front.seamless.wanted);
+        assert_eq!(front.seamless_refusal(), Some("viewer"));
+    }
+
     #[test]
     fn return_to_hub_keeps_session_alive_and_triggers_zoom_out_and_resume() {
         let dir = TempDirGuard::new("return-hub");
@@ -3641,13 +5387,14 @@ mod tests {
         // Attach a mock active session + latest video frame.
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
-        let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
         let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
             mic_tx,
             update_rx,
+            update_tx,
             latest_video,
         });
         front.active_sealskin_session_id = Some("sess-42".to_owned());
@@ -3660,16 +5407,15 @@ mod tests {
         for px in frame_pixels.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[32, 160, 224, 255]);
         }
-        front.latest_video = Some(DecodedFrame {
-            width: 1920,
-            height: 1080,
-            stride: 1920 * 4,
-            format: PixelFormat::Rgba8,
-            pixels: frame_pixels,
-            frame_id: 7,
-            pts_us: 0,
-            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
-        });
+        front.latest_video = Some(
+            DecodedFrame::new(
+                (1920, 1080),
+                7,
+                selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+                selkies_client_core::decode::Picture::Rgba(frame_pixels),
+            )
+            .expect("a picture"),
+        );
 
         front.return_to_hub();
 
@@ -3739,37 +5485,36 @@ mod tests {
 
         let (cmd_tx, _cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
-        let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
         let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
             mic_tx,
             update_rx,
+            update_tx,
             latest_video: Arc::clone(&latest_video),
         });
 
         // Write an older frame then overwrite with the newest frame to verify latest-slot behavior.
-        *latest_video.lock() = Some(DecodedFrame {
-            width: 640,
-            height: 360,
-            stride: 640 * 4,
-            format: PixelFormat::Rgba8,
-            pixels: vec![0u8; 640 * 360 * 4],
-            frame_id: 1,
-            pts_us: 0,
-            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
-        });
-        *latest_video.lock() = Some(DecodedFrame {
-            width: 1920,
-            height: 1080,
-            stride: 1920 * 4,
-            format: PixelFormat::Rgba8,
-            pixels: vec![0u8; 1920 * 1080 * 4],
-            frame_id: 2,
-            pts_us: 0,
-            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
-        });
+        *latest_video.lock() = Some(
+            DecodedFrame::new(
+                (640, 360),
+                1,
+                selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+                selkies_client_core::decode::Picture::Rgba(vec![0u8; 640 * 360 * 4]),
+            )
+            .expect("a picture"),
+        );
+        *latest_video.lock() = Some(
+            DecodedFrame::new(
+                (1920, 1080),
+                2,
+                selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+                selkies_client_core::decode::Picture::Rgba(vec![0u8; 1920 * 1080 * 4]),
+            )
+            .expect("a picture"),
+        );
 
         assert!(front.poll_session_events());
         assert_eq!(front.latest_video.as_ref().map(|f| f.frame_id), Some(2));
@@ -3979,5 +5724,40 @@ include:
             vec!["fetching vlc".to_owned(), "installed ok".to_owned()]
         );
         assert_eq!(front.ui.state.apps.entries[1].running_job, None);
+    }
+
+    #[test]
+    fn an_applications_question_is_answered_with_the_files_picked_for_it() {
+        let dir = TempDirGuard::new("asked");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let metrics = ViewportPreset::Desktop720p.metrics();
+        let mut front = FrontController::new(vault, metrics, ClientCapabilities::desktop_native())
+            .expect("create front controller");
+        front.mode = FrontMode::Streaming;
+        let id = "0123456789abcdef0123456789abcdef";
+        let ask = json!({"type": "file_dialog", "event": "ask", "mode": "open", "id": id});
+        assert!(front.handle_control_text(&ask.to_string()));
+        front.ui.rebuild();
+
+        front.handle_ui_input(&UiInput::Use {
+            id: "prompt:choose".to_owned(),
+        });
+        let picks = front.drain_window_actions();
+        let picks = picks.iter().filter_map(|action| match action {
+            WindowAction::PickFor(asked) => Some(asked.id.as_str()),
+            _ => None,
+        });
+        assert_eq!(picks.collect::<Vec<_>>(), [id]);
+        assert!(front.ui.scene().find("prompt:choose").is_none(), "it goes");
+
+        // The server closes a dialog once it is answered, and tells of the file after that.
+        front
+            .saves
+            .insert(id.to_owned(), PathBuf::from("report.txt"));
+        for (event, waits) in [("closed", true), ("saved", false)] {
+            let told = json!({"type": "file_dialog", "event": event, "id": id});
+            assert!(front.handle_control_text(&told.to_string()));
+            assert_eq!(front.saves.contains_key(id), waits, "{event}");
+        }
     }
 }

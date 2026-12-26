@@ -1,0 +1,397 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! What hands do in the windows of the displays, before the windows' own handlers see it: fingers on
+//! the picture, the wheel, and a button that is held.
+//!
+//! A finger belongs to what it landed on. On the interface it is the interface's, on the window's bar
+//! it presses what is there, and on the picture it is one of the display's [`Fingers`], wherever it
+//! goes until it lifts. An X server moves the pointer along with the first finger; that is kept from
+//! the session, which would take it for a pointer that holds nothing and end the finger's drag.
+//!
+//! A button pressed on the picture is the session's until it is released, whatever part of the
+//! interface or which display ([`across`]) the pointer is over by then, and a window that loses the
+//! focus lets go of it.
+//!
+//! A pen is what winit makes of it: on Windows a finger, whose pressure a finger may have too, on X11
+//! the pointer, and on Wayland nothing, as winit knows no tablets there.
+
+use std::collections::{HashMap, HashSet};
+
+use selkies_client_core::input::fingers::Point;
+use selkies_client_core::input::{FingerPhase, Fingers, Turn, Way, Wheel};
+
+use super::across::{Pane, across};
+use super::*;
+
+/// The hands in every window.
+#[derive(Debug, Default)]
+pub(super) struct Hands {
+    fingers: HashMap<WindowId, Fingers>,
+    /// The fingers that are not the interface's, by window, until the system says they are gone.
+    landed: HashSet<(WindowId, u64)>,
+    wheels: HashMap<WindowId, Wheel>,
+}
+
+/// A window that shows a display.
+struct View {
+    /// Its size in points, and its scale.
+    size: (f32, f32),
+    scale: f32,
+    /// Where the pointer is, in points, and the buttons it holds in the session.
+    pointer: Point,
+    buttons: u32,
+}
+
+/// What the wheel or the touchpad did.
+pub(crate) const fn turned(delta: MouseScrollDelta, phase: TouchPhase) -> Turn {
+    match (delta, phase) {
+        (_, TouchPhase::Ended | TouchPhase::Cancelled) => Turn::Lift,
+        (MouseScrollDelta::LineDelta(x, y), _) => Turn::Notches(-x, -y),
+        (MouseScrollDelta::PixelDelta(by), _) => Turn::Travel(-(by.x as f32), -(by.y as f32)),
+    }
+}
+
+impl DesktopApp {
+    /// The window `id` as it shows a display; `None` for the primary while it shows no session.
+    fn view(&self, id: WindowId) -> Option<View> {
+        let (window, pointer, buttons) = match (&self.primary, self.secondaries.get(&id)) {
+            (_, Some(sec)) => (&sec.window, sec.pointer_logical, sec.mouse_buttons),
+            (Some(p), None) if p.window.id() == id && self.front.mode == FrontMode::Streaming => {
+                (&p.window, p.pointer_logical, p.mouse_buttons)
+            }
+            _ => return None,
+        };
+        let scale = (window.scale_factor() as f32).max(0.1);
+        let size = surface::size(window);
+        Some(View {
+            size: (size.width as f32 / scale, size.height as f32 / scale),
+            scale,
+            pointer,
+            buttons,
+        })
+    }
+
+    /// The window `window` that shows `display`, as a drag crosses it; `None` where the server has not
+    /// said where the display is.
+    fn pane(&self, window: &Window, display: &str) -> Option<Pane> {
+        let shown = self.front.topology.display(display)?;
+        let place = *self.front.host.places.get(display)?;
+        let corner = window.inner_position().ok();
+        // macOS places windows in points, and winit turns those into pixels by each window's scale.
+        let unit = if corner.is_none() || cfg!(target_os = "macos") {
+            window.scale_factor().max(0.1)
+        } else {
+            1.0
+        };
+        let size = window.inner_size();
+        Some(Pane {
+            at: corner.map(|at| (f64::from(at.x) / unit, f64::from(at.y) / unit)),
+            size: (f64::from(size.width) / unit, f64::from(size.height) / unit),
+            stream: (shown.physical_width, shown.physical_height),
+            place,
+        })
+    }
+
+    /// The pixel, beyond the edges of window `id`'s display, of a drag that is on another display.
+    fn crossed(&self, id: WindowId, view: &View, at: Point) -> Option<(i32, i32)> {
+        let (across_it, down_it) = (0.0..view.size.0, 0.0..view.size.1);
+        if self.secondaries.is_empty() || (across_it.contains(&at.0) && down_it.contains(&at.1)) {
+            return None;
+        }
+        let primary = self.primary.iter();
+        let primary = primary.map(|p| (p.window.id(), &p.window, PRIMARY_DISPLAY_ID));
+        let others = self.secondaries.iter();
+        let others = others.map(|(id, sec)| (*id, &sec.window, sec.id.as_str()));
+        let (mut own, mut panes) = (None, Vec::new());
+        for (window_id, window, display) in primary.chain(others) {
+            match self.pane(window, display) {
+                Some(pane) if window_id == id => own = Some(pane),
+                Some(pane) if window.is_minimized() != Some(true) => panes.push(pane),
+                _ => {}
+            }
+        }
+        let own = own?;
+        // What a point is in the unit the window's size is in.
+        let unit = own.size.0 / f64::from(view.size.0.max(1.0));
+        across(
+            &own,
+            &panes,
+            (f64::from(at.0) * unit, f64::from(at.1) * unit),
+        )
+    }
+
+    /// The pixel of its display a point of window `id` is on, or a neighbor's where a drag left it.
+    fn pixel(&self, id: WindowId, view: &View, at: Point) -> Option<(i32, i32)> {
+        if let Some(on) = self.crossed(id, view, at) {
+            return Some(on);
+        }
+        let display = match self.secondaries.get(&id) {
+            Some(sec) => &sec.id,
+            None => PRIMARY_DISPLAY_ID,
+        };
+        let (width, height) = view.size;
+        let topology = &self.front.topology;
+        let on = topology.map_letterboxed_window_to_stream(display, at.0, at.1, width, height)?;
+        Some((on.stream_x, on.stream_y))
+    }
+
+    /// How many pixels of its display a point of window `id` stands for.
+    fn pixels(&self, id: WindowId, view: &View) -> f32 {
+        let display = match self.secondaries.get(&id) {
+            Some(sec) => &sec.id,
+            None => PRIMARY_DISPLAY_ID,
+        };
+        self.front.topology.display(display).map_or(1.0, |shown| {
+            let across = shown.physical_width as f32 / view.size.0.max(1.0);
+            across.max(shown.physical_height as f32 / view.size.1.max(1.0))
+        })
+    }
+
+    /// What the fingers are to the session: what the user picked, where the program offers it, before
+    /// what the session has.
+    fn way(&self) -> Way {
+        let state = &self.front.ui.state;
+        if state.trackpad() {
+            Way::Trackpad
+        } else if state.device.touch && state.on("touch_scroll") {
+            Way::Scroll
+        } else if self.front.host.touch {
+            Way::Contacts
+        } else {
+            Way::Direct
+        }
+    }
+
+    fn pad_speed(&self) -> f32 {
+        self.front.ui.state.number("trackpad_speed") as f32
+    }
+
+    /// Tell the server on the connection of window `id`'s display.
+    fn say(&self, id: WindowId, verbs: impl IntoIterator<Item = String>) {
+        for verb in verbs {
+            match self.secondaries.get(&id) {
+                Some(sec) => self.front.tell(&sec.id, &sec.display, verb),
+                None => self.front.send_control(verb),
+            }
+        }
+    }
+
+    /// Whether the interface or the window's bar has what is at `at`.
+    fn covered(&self, id: WindowId, at: Point) -> bool {
+        !self.secondaries.contains_key(&id)
+            && self.front.ui.hit_test(at.0, at.1) != HitResult::PassThrough
+    }
+
+    /// The window beside `id` whose drag is under way. An X server tells a window the pointer is dragged
+    /// into of that too, and the session would take it for a pointer that holds nothing.
+    fn holding_beside(&self, id: WindowId) -> Option<WindowId> {
+        let primary = self.primary.iter().map(|p| p.window.id());
+        let mut others = primary.chain(self.secondaries.keys().copied());
+        others.find(|&other| {
+            let fingers = self.hands.fingers.get(&other);
+            other != id
+                && (fingers.is_some_and(Fingers::drags)
+                    || self.view(other).is_some_and(|view| view.buttons != 0))
+        })
+    }
+
+    /// Take `event` where it is of a hand in the session; whether it was.
+    pub(super) fn take_by_hand(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: &WindowEvent,
+    ) -> bool {
+        match event {
+            WindowEvent::Touch(touch) => self.finger(event_loop, id, touch),
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.hands.fingers.get(&id).is_some_and(Fingers::any)
+                    || self.holding_beside(id).is_some()
+                {
+                    return true;
+                }
+                let Some(view) = self.view(id).filter(|view| view.buttons != 0) else {
+                    return false;
+                };
+                let at = position.cast::<f32>();
+                self.hold(id, (at.x / view.scale, at.y / view.scale), view.buttons);
+                true
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                // The one window did not hear that its drag ended.
+                if let Some(other) = self.holding_beside(id) {
+                    self.let_go(other);
+                }
+                let Some(view) = self.view(id).filter(|view| view.buttons != 0) else {
+                    return false;
+                };
+                let button = winit_button_to_wire_bit(*button);
+                let buttons = match state {
+                    ElementState::Pressed => view.buttons | button,
+                    ElementState::Released => view.buttons & !button,
+                };
+                self.hold(id, view.pointer, buttons);
+                true
+            }
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                let view = self.view(id);
+                let Some(view) = view.filter(|view| !self.covered(id, view.pointer)) else {
+                    return false;
+                };
+                let turned = turned(*delta, *phase);
+                let fine = self.front.host.finger_scroll;
+                let wheel = self.hands.wheels.entry(id).or_default();
+                let said = wheel.turn(turned, view.buttons, fine);
+                self.say(id, said);
+                true
+            }
+            WindowEvent::Focused(false) => {
+                self.let_go(id);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The pointer of window `id` is at `at` and holds `buttons`, which are the session's.
+    fn hold(&mut self, id: WindowId, at: Point, buttons: u32) {
+        if let Some(sec) = self.secondaries.get_mut(&id) {
+            (sec.pointer_logical, sec.mouse_buttons) = (at, buttons);
+        } else if let Some(p) = self.primary.as_mut() {
+            (p.pointer_logical, p.mouse_buttons) = (at, buttons);
+        }
+        let on = self.view(id).and_then(|view| self.pixel(id, &view, at));
+        if let Some((x, y)) = on {
+            self.say(id, [encoder::mouse_absolute(x, y, buttons, 0)]);
+        }
+    }
+
+    /// Let go of all that window `id` holds in the session.
+    fn let_go(&mut self, id: WindowId) {
+        if let Some(fingers) = self.hands.fingers.get_mut(&id) {
+            let said = fingers.cancel();
+            self.say(id, said);
+        }
+        if let Some(view) = self.view(id).filter(|view| view.buttons != 0) {
+            self.hold(id, view.pointer, 0);
+        }
+    }
+
+    /// Let go of all that window `id` holds, whose display goes away, or has gone with its connection.
+    /// A server on WebRTC keeps what a display's connection held as long as the primary's is there, so
+    /// the primary's lets go too.
+    pub(super) fn leave(&mut self, id: WindowId) {
+        let fingers = self.hands.fingers.get(&id).is_some_and(Fingers::any);
+        let holds = fingers || self.view(id).is_some_and(|view| view.buttons != 0);
+        self.let_go(id);
+        self.hands.fingers.remove(&id);
+        self.hands.wheels.remove(&id);
+        self.hands.landed.retain(|(window, _)| *window != id);
+        if holds {
+            self.front.send_control(encoder::mouse_relative(0, 0, 0, 0));
+        }
+    }
+
+    /// Take a finger in window `id` that is not the interface's; whether it was not.
+    fn finger(&mut self, event_loop: &ActiveEventLoop, id: WindowId, touch: &Touch) -> bool {
+        let known = (id, touch.id);
+        let Some(view) = self.view(id) else {
+            // The session ended under it.
+            return self.hands.landed.remove(&known) && touch.phase != TouchPhase::Started;
+        };
+        let at = touch.location.cast::<f32>();
+        let at = (at.x / view.scale, at.y / view.scale);
+        let phase = match touch.phase {
+            TouchPhase::Started => FingerPhase::Landed,
+            TouchPhase::Moved => FingerPhase::Moved,
+            TouchPhase::Ended => FingerPhase::Lifted,
+            TouchPhase::Cancelled => FingerPhase::Canceled,
+        };
+        match phase {
+            FingerPhase::Landed if self.covered(id, at) => return false,
+            FingerPhase::Landed => {
+                self.hands.landed.insert(known);
+                if self.press_bar(event_loop, id, at, view.size) {
+                    return true;
+                }
+            }
+            FingerPhase::Moved if self.hands.landed.contains(&known) => {}
+            FingerPhase::Lifted | FingerPhase::Canceled if self.hands.landed.remove(&known) => {}
+            _ => return false,
+        }
+        let mut fingers = self.hands.fingers.remove(&id).unwrap_or_default();
+        let mut said = fingers.set_way(self.way());
+        fingers.set_pad(self.pad_speed(), self.pixels(id, &view));
+        let pixel = |at| self.pixel(id, &view, at);
+        said.extend(fingers.take(Instant::now(), phase, touch.id, at, pixel));
+        self.hands.fingers.insert(id, fingers);
+        self.say(id, said);
+        true
+    }
+
+    /// Do what a finger that landed on the bar of window `id` asks for; whether it was the bar. The
+    /// edges, which are too thin for a finger, are the picture's, and a bar that is hidden comes out
+    /// under the finger and is there for the next.
+    fn press_bar(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        (x, y): Point,
+        (width, height): (f32, f32),
+    ) -> bool {
+        let secondary = self.secondaries.get_mut(&id);
+        let (window, chrome) = match (secondary, self.primary.as_mut()) {
+            (Some(sec), _) => (&sec.window, &mut sec.chrome),
+            (None, Some(p)) => (&p.window, &mut p.chrome),
+            (None, None) => return false,
+        };
+        let hit = chrome.hit_test(x, y, width, height);
+        let on_bar = matches!(hit, ChromeHit::Button(_) | ChromeHit::DragTitleBar);
+        let mut action = ChromeClickAction::None;
+        if on_bar {
+            action = chrome.on_left_press(x, y, width, height, Instant::now());
+            chrome.on_left_release();
+        } else if chrome.on_pointer_move(x, y, width, height) {
+            window.request_redraw();
+        }
+        // The system moves a window with the pointer alone.
+        if on_bar && action != ChromeClickAction::StartDrag {
+            if self.secondaries.contains_key(&id) {
+                self.handle_secondary_chrome(id, action);
+            } else {
+                self.handle_chrome_action(event_loop, action);
+            }
+        }
+        on_bar
+    }
+
+    /// Say what the fingers owe by `now`: the end of a click, a long press, the contacts again.
+    pub(super) fn tick_hands(&mut self, now: Instant) {
+        // Without a picture to hold anything on, what was held is let go of where the pointer is.
+        if self.front.mode != FrontMode::Streaming
+            && let Some(p) = self.primary.as_mut()
+            && std::mem::take(&mut p.mouse_buttons) != 0
+        {
+            self.front.send_control(encoder::mouse_relative(0, 0, 0, 0));
+        }
+        let ids: Vec<_> = self.hands.fingers.keys().copied().collect();
+        for id in ids {
+            if self.view(id).is_none() {
+                self.let_go(id);
+                self.hands.fingers.remove(&id);
+                self.hands.wheels.remove(&id);
+                continue;
+            }
+            let way = self.way();
+            if let Some(fingers) = self.hands.fingers.get_mut(&id) {
+                let mut said = fingers.set_way(way);
+                said.extend(fingers.tick(now));
+                self.say(id, said);
+            }
+        }
+    }
+}

@@ -17,6 +17,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -25,12 +26,17 @@ use selkies_client_core::audio::{
     OPUS_MAX_FRAME_SAMPLES, OPUS_SAMPLE_RATE, OpusAudioDecoder, OpusMicEncoder,
 };
 use selkies_client_core::{AudioPacket, PathPacingHint};
-use selkies_ui::state::{AudioDeviceEntry, AudioDevicesState};
+use selkies_ui::state::AudioDevicesState;
 
 #[cfg(not(target_family = "wasm"))]
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 #[cfg(not(target_family = "wasm"))]
 use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig};
+
+#[cfg(not(target_family = "wasm"))]
+use crate::sound_devices::{Alive, Devices, InUse};
+#[cfg(target_os = "ios")]
+use crate::sound_session::SoundSession;
 
 /// Maximum buffered decoded PCM floats kept in the playback FIFO (~240 ms of 48 kHz stereo).
 const MAX_PLAYBACK_FIFO_SAMPLES: usize = OPUS_FRAME_SAMPLES_20MS * 2 * 12;
@@ -45,6 +51,7 @@ struct PlaybackState {
     last_frame_lr: [f32; 2],
     curr_frame_lr: [f32; 2],
     has_curr_frame: bool,
+    gain: f32,
 }
 
 impl PlaybackState {
@@ -65,6 +72,7 @@ impl PlaybackState {
             last_frame_lr: [0.0; 2],
             curr_frame_lr: [0.0; 2],
             has_curr_frame: false,
+            gain: 1.0,
         }
     }
 
@@ -127,8 +135,8 @@ impl PlaybackState {
         if self.pcm_fifo.len() < 2 {
             self.refill_one_frame();
         }
-        let l = self.pcm_fifo.pop_front().unwrap_or(0.0);
-        let r = self.pcm_fifo.pop_front().unwrap_or(0.0);
+        let l = self.pcm_fifo.pop_front().unwrap_or(0.0) * self.gain;
+        let r = self.pcm_fifo.pop_front().unwrap_or(0.0) * self.gain;
         [l, r]
     }
 
@@ -195,23 +203,43 @@ fn write_frame_to_channels(dst: &mut [f32], lr: [f32; 2]) {
 pub struct AudioEngine {
     playback: Arc<Mutex<PlaybackState>>,
     playback_enabled: Arc<AtomicBool>,
+    volume: f32,
+    muted: bool,
+    #[cfg(target_os = "ios")]
+    session: SoundSession,
     #[cfg(not(target_family = "wasm"))]
-    output_stream: Option<Stream>,
+    devices: Devices,
     #[cfg(not(target_family = "wasm"))]
-    input_stream: Option<Stream>,
+    output: InUse<Stream>,
     #[cfg(not(target_family = "wasm"))]
-    selected_output_id: Option<String>,
-    #[cfg(not(target_family = "wasm"))]
-    selected_input_id: Option<String>,
+    input: InUse<Stream>,
+    /// Why no output is open, until somebody was told ([`Self::take_silence`]).
+    silence: Option<String>,
+    /// Whether that was told since an output was open last.
+    is_silent: bool,
     #[cfg(not(target_family = "wasm"))]
     mic_tx: Option<tokio::sync::mpsc::Sender<Bytes>>,
     mic_enabled: bool,
+    #[cfg(target_os = "android")]
+    may_hear: crate::permission::Permission,
+    /// Why the microphone that is on is not heard, until somebody was told
+    /// ([`Self::take_unheard`]), and whether that was told since it was turned on or heard last.
+    unheard: Option<Unheard>,
+    is_unheard: bool,
+}
+
+/// Why a microphone that is on is not heard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unheard {
+    /// The device's user does not let the program have it.
+    NotAllowed,
+    /// None opened, for this reason.
+    NotOpened(String),
 }
 
 impl std::fmt::Debug for AudioEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioEngine")
-            .field("playback_active", &self.is_output_stream_active())
             .field(
                 "playback_enabled",
                 &self.playback_enabled.load(Ordering::Relaxed),
@@ -228,47 +256,32 @@ impl Default for AudioEngine {
 }
 
 impl AudioEngine {
-    /// Initializes an [`AudioEngine`] and attempts to start the default OS output stream.
-    ///
-    /// Degrades silently to a headless no-op if no audio device is present or stream open fails.
+    /// An engine that looks for devices, and opens none before a session is there ([`Self::tend`]).
+    /// Without one it takes the sound all the same, and [`Self::take_silence`] says why none is heard.
     #[must_use]
     pub fn new() -> Self {
-        let mut engine = Self::new_headless();
-        #[cfg(not(target_family = "wasm"))]
-        engine.open_output_stream(None);
-        engine
-    }
-
-    /// Creates a headless [`AudioEngine`] without opening OS audio devices (useful in unit tests).
-    #[must_use]
-    pub fn new_headless() -> Self {
         Self {
             playback: Arc::new(Mutex::new(PlaybackState::new())),
             playback_enabled: Arc::new(AtomicBool::new(true)),
+            volume: 1.0,
+            muted: false,
+            #[cfg(target_os = "ios")]
+            session: SoundSession::default(),
             #[cfg(not(target_family = "wasm"))]
-            output_stream: None,
+            devices: Devices::begin(),
             #[cfg(not(target_family = "wasm"))]
-            input_stream: None,
+            output: InUse::default(),
             #[cfg(not(target_family = "wasm"))]
-            selected_output_id: None,
-            #[cfg(not(target_family = "wasm"))]
-            selected_input_id: None,
+            input: InUse::default(),
+            silence: None,
+            is_silent: false,
             #[cfg(not(target_family = "wasm"))]
             mic_tx: None,
             mic_enabled: false,
-        }
-    }
-
-    /// Returns `true` when an OS playback stream is actively running.
-    #[must_use]
-    pub const fn is_output_stream_active(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.output_stream.is_some()
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            false
+            #[cfg(target_os = "android")]
+            may_hear: crate::permission::Permission::microphone(),
+            unheard: None,
+            is_unheard: false,
         }
     }
 
@@ -288,6 +301,26 @@ impl AudioEngine {
         if !enabled {
             self.playback.lock().pcm_fifo.clear();
         }
+    }
+
+    /// Sets how loud the session plays, from 0 to 1.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.apply_volume();
+    }
+
+    /// Silences the session, or lets it be heard at the volume it had.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.apply_volume();
+    }
+
+    fn apply_volume(&self) {
+        self.playback.lock().gain = if self.muted { 0.0 } else { self.volume };
     }
 
     /// Resets jitter buffer and Opus decoder state (for example on disconnect or reconnect).
@@ -321,14 +354,12 @@ impl AudioEngine {
         mic_tx: Option<tokio::sync::mpsc::Sender<Bytes>>,
     ) {
         self.mic_enabled = enabled;
+        (self.unheard, self.is_unheard) = (None, false);
         #[cfg(not(target_family = "wasm"))]
         {
-            self.input_stream = None;
+            // The device is opened with the next turn ([`Self::tend`]).
+            self.input.close();
             self.mic_tx = if enabled { mic_tx } else { None };
-            if enabled && let Some(tx) = self.mic_tx.clone() {
-                let id = self.selected_input_id.clone();
-                self.open_input_stream(id.as_deref(), tx);
-            }
         }
         #[cfg(target_family = "wasm")]
         {
@@ -336,73 +367,109 @@ impl AudioEngine {
         }
     }
 
-    /// Selects a specific OS output device by its [`cpal::DeviceId`] string and reopens playback.
-    pub fn select_output_device(&mut self, device_id: &str) {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.selected_output_id = (!device_id.is_empty()).then(|| device_id.to_owned());
-            self.output_stream = None;
-            let id = self.selected_output_id.clone();
-            self.open_output_stream(id.as_deref());
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = device_id;
-        }
+    /// Why the sound of a session is not heard, once for each time that an output was to open and
+    /// none did.
+    pub fn take_silence(&mut self) -> Option<String> {
+        self.silence.take()
     }
 
-    /// Selects a specific OS input device by its [`cpal::DeviceId`] string and reopens mic capture
-    /// if currently active.
-    pub fn select_input_device(&mut self, device_id: &str) {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.selected_input_id = (!device_id.is_empty()).then(|| device_id.to_owned());
-            if self.mic_enabled
-                && let Some(tx) = self.mic_tx.clone()
-            {
-                self.input_stream = None;
-                let id = self.selected_input_id.clone();
-                self.open_input_stream(id.as_deref(), tx);
+    /// Why the microphone is not heard, once for each time that one was to open and none did.
+    pub fn take_unheard(&mut self) -> Option<Unheard> {
+        self.unheard.take()
+    }
+
+    /// Whether the device's user lets the program have the microphone, who is asked where that is
+    /// not known.
+    #[cfg(target_os = "android")]
+    fn may_hear(&mut self, now: Instant) -> bool {
+        let stand = self.may_hear.look(now);
+        if stand == crate::permission::Stand::Refused {
+            self.unheard = Some(Unheard::NotAllowed);
+        }
+        stand == crate::permission::Stand::Given
+    }
+
+    /// Follows the devices: puts those there are into `known`, whose picks are the user's, and
+    /// keeps the ones in use open while `in_session`. Returns whether `known` changed.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn tend(&mut self, in_session: bool, known: &mut AudioDevicesState, now: Instant) -> bool {
+        self.devices.look(in_session);
+        let changed = self.devices.take(known);
+        if !in_session {
+            self.output.close();
+            self.input.close();
+            return changed;
+        }
+        #[cfg(target_os = "ios")]
+        self.session.fit(self.mic_tx.is_some());
+        let mut output = std::mem::take(&mut self.output);
+        // One that is picked and does not open is stood in for by the system's own.
+        let tried = output.tend(&known.outputs, &known.selected_output, now, |id| {
+            let opened = self.output_of(id);
+            if id.is_some() {
+                opened.or_else(|_| self.output_of(None))
+            } else {
+                opened
+            }
+        });
+        self.output = output;
+        match tried {
+            Some(Ok(())) => (self.silence, self.is_silent) = (None, false),
+            Some(Err(reason)) if !self.is_silent => {
+                log::warn!(target: "audio", "no sound output is open: {reason}");
+                (self.silence, self.is_silent) = (Some(reason), true);
+            }
+            _ => {}
+        }
+        #[cfg(target_os = "android")]
+        if self.mic_tx.is_some() && !self.may_hear(now) {
+            return changed;
+        }
+        if let Some(mic) = &self.mic_tx {
+            let picked = &known.selected_input;
+            let tried = self.input.tend(&known.inputs, picked, now, |id| {
+                let opened = input_of(id, mic.clone());
+                if id.is_some() {
+                    opened.or_else(|_| input_of(None, mic.clone()))
+                } else {
+                    opened
+                }
+            });
+            match tried {
+                Some(Ok(())) => (self.unheard, self.is_unheard) = (None, false),
+                Some(Err(reason)) if !self.is_unheard => {
+                    log::warn!(target: "audio", "no microphone is open: {reason}");
+                    (self.unheard, self.is_unheard) = (Some(Unheard::NotOpened(reason)), true);
+                }
+                _ => {}
             }
         }
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = device_id;
-        }
+        changed
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn open_output_stream(&mut self, preferred_id: Option<&str>) {
+    fn output_of(&self, preferred_id: Option<&str>) -> Result<(Stream, Alive), String> {
         let host = cpal::default_host();
         let device = preferred_id
             .and_then(|id| find_device_by_id_str(&host, id))
             .or_else(|| host.default_output_device());
-        let Some(device) = device else {
-            log::debug!(target: "audio", "no OS audio output device available; running silent");
-            return;
-        };
-
-        let (config, sample_format) = match select_output_config(&device) {
-            Some(pair) => pair,
-            None => {
-                log::debug!(target: "audio", "no usable output config on {}", device);
-                return;
-            }
-        };
+        let device = device.ok_or("the system has no device for it")?;
+        let (config, sample_format) =
+            select_output_config(&device).map_err(|err| format!("{device}: {err}"))?;
 
         let rate = config.sample_rate;
         let channels = usize::from(config.channels);
         let playback = Arc::clone(&self.playback);
         let enabled = Arc::clone(&self.playback_enabled);
 
-        let err_fn = |err: cpal::Error| {
-            log::warn!(target: "audio", "output audio stream error: {err}");
-        };
+        let alive = Alive::default();
+        let (turns, err_fn) = (alive.clone(), alive.listener("sound output"));
 
-        let stream_res = match sample_format {
+        let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 config,
                 move |data: &mut [f32], _| {
+                    turns.turn();
                     if !enabled.load(Ordering::Relaxed) {
                         data.fill(0.0);
                         return;
@@ -417,6 +484,7 @@ impl AudioEngine {
                 device.build_output_stream(
                     config,
                     move |data: &mut [i16], _| {
+                        turns.turn();
                         if !enabled.load(Ordering::Relaxed) {
                             data.fill(0);
                             return;
@@ -442,6 +510,7 @@ impl AudioEngine {
                 device.build_output_stream(
                     config,
                     move |data: &mut [u16], _| {
+                        turns.turn();
                         if !enabled.load(Ordering::Relaxed) {
                             data.fill(u16::MAX / 2);
                             return;
@@ -463,168 +532,99 @@ impl AudioEngine {
                     None,
                 )
             }
-            _ => return,
-        };
-
-        match stream_res {
-            Ok(stream) => {
-                if let Err(err) = stream.play() {
-                    log::warn!(target: "audio", "failed to start output audio stream: {err}");
-                } else {
-                    log::debug!(
-                        target: "audio",
-                        "audio output active on {} ({} Hz, {} ch)",
-                        device,
-                        rate,
-                        channels
-                    );
-                    self.output_stream = Some(stream);
-                }
-            }
-            Err(err) => {
-                log::debug!(target: "audio", "could not open output audio stream: {err}");
-            }
+            other => return Err(format!("{device} takes {other} alone")),
         }
-    }
+        .map_err(|err| format!("{device}: {err}"))?;
 
-    #[cfg(not(target_family = "wasm"))]
-    fn open_input_stream(
-        &mut self,
-        preferred_id: Option<&str>,
-        mic_tx: tokio::sync::mpsc::Sender<Bytes>,
-    ) {
-        let host = cpal::default_host();
-        let device = preferred_id
-            .and_then(|id| find_device_by_id_str(&host, id))
-            .or_else(|| host.default_input_device());
-        let Some(device) = device else {
-            log::debug!(target: "audio", "no OS microphone device available");
-            return;
-        };
-
-        let Ok(default_cfg) = device.default_input_config() else {
-            return;
-        };
-        let sample_format = default_cfg.sample_format();
-        let in_rate = default_cfg.sample_rate();
-        let in_channels = usize::from(default_cfg.channels()).max(1);
-        let config: StreamConfig = default_cfg.into();
-
-        let Ok(mut encoder) = OpusMicEncoder::new_48k_mono(OPUS_DEFAULT_MIC_BITRATE) else {
-            return;
-        };
-        let mut mono_48k = Vec::<f32>::with_capacity(OPUS_FRAME_SAMPLES_20MS * 2);
-        let mut phase: f64 = 0.0;
-        let ratio = f64::from(OPUS_SAMPLE_RATE) / f64::from(in_rate.max(1));
-
-        let err_fn = |err: cpal::Error| {
-            log::warn!(target: "audio", "microphone stream error: {err}");
-        };
-
-        let mut push_mono_sample = move |sample: f32| {
-            if in_rate == OPUS_SAMPLE_RATE {
-                mono_48k.push(sample);
-            } else {
-                phase += ratio;
-                while phase >= 1.0 {
-                    mono_48k.push(sample);
-                    phase -= 1.0;
-                }
-            }
-            while mono_48k.len() >= OPUS_FRAME_SAMPLES_20MS {
-                let frame: Vec<f32> = mono_48k.drain(..OPUS_FRAME_SAMPLES_20MS).collect();
-                if let Ok(packet) = encoder.encode_f32_to_bytes(&frame) {
-                    let _ = mic_tx.try_send(packet);
-                }
-            }
-        };
-
-        let stream_res = match sample_format {
-            SampleFormat::F32 => device.build_input_stream(
-                config,
-                move |data: &[f32], _| {
-                    for chunk in data.chunks(in_channels) {
-                        let sum: f32 = chunk.iter().copied().sum();
-                        push_mono_sample(sum / (chunk.len().max(1) as f32));
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::I16 => device.build_input_stream(
-                config,
-                move |data: &[i16], _| {
-                    for chunk in data.chunks(in_channels) {
-                        let sum: f32 = chunk
-                            .iter()
-                            .map(|&s| f32::from(s) / f32::from(i16::MAX))
-                            .sum();
-                        push_mono_sample(sum / (chunk.len().max(1) as f32));
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            _ => return,
-        };
-
-        if let Ok(stream) = stream_res
-            && stream.play().is_ok()
-        {
-            self.input_stream = Some(stream);
-        }
+        stream.play().map_err(|err| format!("{device}: {err}"))?;
+        log::info!(
+            target: "audio",
+            "audio output active on {device} ({rate} Hz, {channels} ch)"
+        );
+        Ok((stream, alive))
     }
 }
 
-/// Enumerates host audio input and output devices for `selkies-ui`'s device selector.
-///
-/// Always succeeds and returns empty lists if the OS audio daemon is unavailable.
-#[must_use]
-pub fn enumerate_audio_devices() -> AudioDevicesState {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let host = cpal::default_host();
-        let mut state = AudioDevicesState::default();
+#[cfg(not(target_family = "wasm"))]
+fn input_of(
+    preferred_id: Option<&str>,
+    mic_tx: tokio::sync::mpsc::Sender<Bytes>,
+) -> Result<(Stream, Alive), String> {
+    let host = cpal::default_host();
+    let device = preferred_id
+        .and_then(|id| find_device_by_id_str(&host, id))
+        .or_else(|| host.default_input_device());
+    let device = device.ok_or("the system has none")?;
+    let named = |err: &dyn std::fmt::Display| format!("{device}: {err}");
 
-        if let Ok(outputs) = host.output_devices() {
-            for dev in outputs {
-                let label = dev.to_string();
-                let id = dev
-                    .id()
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|_| label.clone());
-                state.outputs.push(AudioDeviceEntry { id, label });
+    let default_cfg = device.default_input_config().map_err(|err| named(&err))?;
+    let sample_format = default_cfg.sample_format();
+    let in_rate = default_cfg.sample_rate();
+    let in_channels = usize::from(default_cfg.channels()).max(1);
+    let config: StreamConfig = default_cfg.into();
+
+    let mut encoder =
+        OpusMicEncoder::new_48k_mono(OPUS_DEFAULT_MIC_BITRATE).map_err(|err| named(&err))?;
+    let mut mono_48k = Vec::<f32>::with_capacity(OPUS_FRAME_SAMPLES_20MS * 2);
+    let mut phase: f64 = 0.0;
+    let ratio = f64::from(OPUS_SAMPLE_RATE) / f64::from(in_rate.max(1));
+
+    let alive = Alive::default();
+    let (turns, err_fn) = (alive.clone(), alive.listener("microphone"));
+
+    let mut push_mono_sample = move |sample: f32| {
+        if in_rate == OPUS_SAMPLE_RATE {
+            mono_48k.push(sample);
+        } else {
+            phase += ratio;
+            while phase >= 1.0 {
+                mono_48k.push(sample);
+                phase -= 1.0;
             }
         }
-        if let Some(def) = host.default_output_device() {
-            state.selected_output = def
-                .id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|_| def.to_string());
-        }
-
-        if let Ok(inputs) = host.input_devices() {
-            for dev in inputs {
-                let label = dev.to_string();
-                let id = dev
-                    .id()
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|_| label.clone());
-                state.inputs.push(AudioDeviceEntry { id, label });
+        while mono_48k.len() >= OPUS_FRAME_SAMPLES_20MS {
+            let frame: Vec<f32> = mono_48k.drain(..OPUS_FRAME_SAMPLES_20MS).collect();
+            if let Ok(packet) = encoder.encode_f32_to_bytes(&frame) {
+                let _ = mic_tx.try_send(packet);
             }
         }
-        if let Some(def) = host.default_input_device() {
-            state.selected_input = def
-                .id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|_| def.to_string());
-        }
-        state
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        AudioDevicesState::default()
-    }
+    };
+
+    let stream_res = match sample_format {
+        SampleFormat::F32 => device.build_input_stream(
+            config,
+            move |data: &[f32], _| {
+                turns.turn();
+                for chunk in data.chunks(in_channels) {
+                    let sum: f32 = chunk.iter().copied().sum();
+                    push_mono_sample(sum / (chunk.len().max(1) as f32));
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            config,
+            move |data: &[i16], _| {
+                turns.turn();
+                for chunk in data.chunks(in_channels) {
+                    let sum: f32 = chunk
+                        .iter()
+                        .map(|&s| f32::from(s) / f32::from(i16::MAX))
+                        .sum();
+                    push_mono_sample(sum / (chunk.len().max(1) as f32));
+                }
+            },
+            err_fn,
+            None,
+        ),
+        other => return Err(named(&format!("it gives {other} alone"))),
+    };
+
+    let stream = stream_res.map_err(|err| named(&err))?;
+    stream.play().map_err(|err| named(&err))?;
+    log::info!(target: "audio", "the microphone is {device}");
+    Ok((stream, alive))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -638,7 +638,7 @@ fn find_device_by_id_str(host: &cpal::Host, id_str: &str) -> Option<Device> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn select_output_config(device: &Device) -> Option<(StreamConfig, SampleFormat)> {
+fn select_output_config(device: &Device) -> Result<(StreamConfig, SampleFormat), cpal::Error> {
     // Prefer native 48 kHz stereo f32 when supported by the device.
     if let Ok(configs) = device.supported_output_configs() {
         for range in configs {
@@ -647,7 +647,7 @@ fn select_output_config(device: &Device) -> Option<(StreamConfig, SampleFormat)>
                 && range.contains_rate(OPUS_SAMPLE_RATE)
             {
                 let chosen = range.with_sample_rate(OPUS_SAMPLE_RATE);
-                return Some((
+                return Ok((
                     StreamConfig {
                         channels: chosen.channels(),
                         sample_rate: chosen.sample_rate(),
@@ -659,9 +659,9 @@ fn select_output_config(device: &Device) -> Option<(StreamConfig, SampleFormat)>
         }
     }
 
-    let def = device.default_output_config().ok()?;
+    let def = device.default_output_config()?;
     let fmt = def.sample_format();
-    Some((def.into(), fmt))
+    Ok((def.into(), fmt))
 }
 
 #[cfg(test)]
@@ -673,8 +673,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_output_is_told_once() {
+        let mut engine = AudioEngine::new();
+        assert_eq!(engine.take_silence(), None);
+        engine.silence = Some("no device".to_owned());
+        assert_eq!(engine.take_silence().as_deref(), Some("no device"));
+        assert_eq!(engine.take_silence(), None);
+    }
+
+    #[test]
     fn headless_audio_engine_decodes_opus_packets_and_conceals_underruns() {
-        let engine = AudioEngine::new_headless();
+        let engine = AudioEngine::new();
         let mut enc = OpusMicEncoder::new_48k_stereo(128_000).expect("stereo encoder");
 
         // Push 2 stereo 20 ms 440 Hz packets to satisfy the 40 ms jitter buffer target.

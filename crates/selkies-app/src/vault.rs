@@ -23,11 +23,13 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use aws_lc_rs::rand as lc_rand;
 use parking_lot::RwLock;
 use selkies_client_core::input::{GrabKey, GrabPreset, GrabShortcut};
-use selkies_client_core::{AuthConfig, TlsPinStore};
+use selkies_client_core::{AuthConfig, TlsPinStore, TransportChoice};
 use selkies_ui::contract::UiShellId;
 use selkies_ui::state::{ActivatorEdge, SavedHost, SealSkinAuthKind};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::place::WindowPlace;
 
 /// Default directory leaf appended to `dirs::config_dir()` when no `--data-dir` is given.
 pub const DEFAULT_DATA_DIR_NAME: &str = "selkies-client";
@@ -121,15 +123,27 @@ pub struct ClientPreferences {
     /// User-configurable grab/ungrab + fullscreen-release shortcut specification.
     #[serde(default = "default_grab_shortcut")]
     pub grab_shortcut: String,
+    /// The chords the user added to the key palette.
+    #[serde(default)]
+    pub own_chords: Vec<String>,
     /// User-dragged activator position, if customized.
     #[serde(default)]
     pub activator_pos: Option<ActivatorPosition>,
+    /// Transport the user wants sessions carried by.
+    #[serde(default)]
+    pub transport_choice: TransportChoice,
     /// Saved direct Selkies host bookmarks.
     #[serde(default)]
     pub saved_hosts: Vec<SavedHost>,
     /// Saved SealSkin server profile descriptors.
     #[serde(default)]
     pub sealskin_profiles: Vec<SealSkinProfileRecord>,
+    /// Where the window was left.
+    #[serde(default)]
+    pub window: Option<WindowPlace>,
+    /// The settings the user picked, by key, for the next session as well.
+    #[serde(default)]
+    pub picks: serde_json::Map<String, serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -146,9 +160,13 @@ impl Default for ClientPreferences {
             active_shell: UiShellId::default(),
             theme_dark: true,
             grab_shortcut: default_grab_shortcut(),
+            own_chords: Vec::new(),
             activator_pos: None,
+            transport_choice: TransportChoice::Automatic,
             saved_hosts: Vec::new(),
             sealskin_profiles: Vec::new(),
+            window: None,
+            picks: serde_json::Map::new(),
         }
     }
 }
@@ -351,12 +369,18 @@ impl ClientVault {
         Ok(())
     }
 
-    /// Upserts a direct Selkies host bookmark and optional encrypted [`AuthConfig`].
+    /// Upserts a direct Selkies host bookmark and optional encrypted [`AuthConfig`]. A host that is
+    /// moved to another server without one loses what signed in to the server before.
     pub fn upsert_host(&mut self, host: SavedHost, auth: Option<AuthConfig>) -> VaultResult<()> {
         let id = host.id.clone();
         if let Some(existing) = self.prefs.saved_hosts.iter_mut().find(|h| h.id == id) {
+            if !same_server(&existing.url, &host.url) {
+                self.secrets.host_auth.remove(&id);
+            }
             *existing = host;
         } else {
+            // Whatever the vault has under its id was another host's
+            self.secrets.host_auth.remove(&id);
             self.prefs.saved_hosts.push(host);
         }
         if let Some(creds) = auth {
@@ -367,6 +391,26 @@ impl ClientVault {
             }
         }
         self.save_all()
+    }
+
+    /// An id for a new host, which neither a kept host nor a kept login has.
+    #[must_use]
+    pub fn free_host_id(&self) -> String {
+        let taken = |id: &String| {
+            self.prefs.saved_hosts.iter().any(|host| host.id == *id)
+                || self.secrets.host_auth.contains_key(id)
+        };
+        let mut ids = (1..).map(|n: usize| format!("host-{n}"));
+        ids.find(|id| !taken(id)).unwrap_or_default()
+    }
+
+    /// Forgets a host and what signs in to it.
+    pub fn remove_host(&mut self, host_id: &str) -> VaultResult<()> {
+        self.prefs.saved_hosts.retain(|host| host.id != host_id);
+        self.secrets.host_auth.remove(host_id);
+        // The login first: what fails in between leaves a host without one, and none without a host
+        self.save_secrets()?;
+        self.save_prefs()
     }
 
     /// Returns the stored [`AuthConfig`] for `host_id`, defaulting to [`AuthConfig::None`].
@@ -387,8 +431,12 @@ impl ClientVault {
     ) -> VaultResult<()> {
         let id = profile.id.clone();
         if let Some(existing) = self.prefs.sealskin_profiles.iter_mut().find(|p| p.id == id) {
+            if !same_server(&existing.url, &profile.url) {
+                self.secrets.sealskin_secrets.remove(&id);
+            }
             *existing = profile;
         } else {
+            self.secrets.sealskin_secrets.remove(&id);
             self.prefs.sealskin_profiles.push(profile);
         }
         if let Some(sec) = secret {
@@ -469,6 +517,12 @@ impl FilePinStore {
         atomic_write(&self.path, &bytes, false)?;
         Ok(())
     }
+}
+
+/// Whether two addresses are of one server: its scheme, name, and port.
+fn same_server(one: &str, other: &str) -> bool {
+    let origin = |address: &str| url::Url::parse(address).ok().map(|url| url.origin());
+    one == other || origin(one).zip(origin(other)).is_some_and(|(a, b)| a == b)
 }
 
 impl TlsPinStore for FilePinStore {
@@ -652,6 +706,88 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn host(vault: &ClientVault, url: &str) -> SavedHost {
+        SavedHost {
+            id: vault.free_host_id(),
+            name: url.to_owned(),
+            url: url.to_owned(),
+            transport: TransportKind::WebSockets,
+            tls_fingerprint: None,
+            last_connected_ms: None,
+        }
+    }
+
+    fn login(password: &str) -> AuthConfig {
+        AuthConfig::Basic {
+            username: "ann".to_owned(),
+            password: password.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_new_host_takes_neither_the_place_nor_the_login_of_another() {
+        let dir = TempDirGuard::new("numbers");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        for name in ["one", "two", "three"] {
+            let new = host(&vault, name);
+            vault.upsert_host(new, Some(login(name))).expect("keep");
+        }
+        // As many hosts as the last one's number says, less one
+        vault.remove_host("host-1").expect("remove");
+        let four = host(&vault, "four");
+        let id = four.id.clone();
+        vault.upsert_host(four, None).expect("keep");
+        let urls: Vec<_> = vault.prefs.saved_hosts.iter().map(|h| &h.url).collect();
+        assert_eq!(urls, ["two", "three", "four"]);
+        assert_eq!(vault.host_auth(&id), AuthConfig::None);
+        assert_eq!(vault.host_auth("host-2"), login("two"));
+        assert_eq!(vault.host_auth("host-3"), login("three"));
+    }
+
+    #[test]
+    fn a_host_moved_to_another_server_loses_its_login() {
+        let dir = TempDirGuard::new("moved");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut desk = host(&vault, "https://desk.example");
+        let id = desk.id.clone();
+        vault
+            .upsert_host(desk.clone(), Some(login("desk")))
+            .expect("keep");
+        desk.url = "https://desk.example:443/seat".to_owned();
+        vault.upsert_host(desk.clone(), None).expect("change");
+        assert_eq!(vault.host_auth(&id), login("desk"), "the same server's");
+        desk.url = "http://desk.example".to_owned();
+        vault.upsert_host(desk, None).expect("move");
+        assert_eq!(vault.host_auth(&id), AuthConfig::None);
+    }
+
+    #[test]
+    fn a_removed_host_takes_its_login_with_it() {
+        let dir = TempDirGuard::new("removed");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        let one = host(&vault, "one");
+        vault.upsert_host(one, Some(login("one"))).expect("keep");
+        vault.remove_host("host-1").expect("remove");
+        let vault = ClientVault::open(&dir.0).expect("open it again");
+        assert!(vault.prefs.saved_hosts.is_empty());
+        assert!(vault.secrets.host_auth.is_empty());
+    }
+
+    #[test]
+    fn a_login_left_without_its_host_goes_to_no_new_one() {
+        let dir = TempDirGuard::new("orphan");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        let left = login("left");
+        vault.secrets.host_auth.insert("host-1".to_owned(), left);
+        assert_eq!(vault.free_host_id(), "host-2");
+        let mut new = host(&vault, "new");
+        new.id = "host-1".to_owned();
+        vault.upsert_host(new, None).expect("keep");
+        assert_eq!(vault.host_auth("host-1"), AuthConfig::None);
+        let vault = ClientVault::open(&dir.0).expect("open it again");
+        assert_eq!(vault.host_auth("host-1"), AuthConfig::None);
     }
 
     #[test]

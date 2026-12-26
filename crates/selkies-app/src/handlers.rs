@@ -149,13 +149,20 @@ struct HandoffFilePayload {
     fullscreen: bool,
 }
 
-/// Resolves the target executable path for OS handler entries.
+/// Resolves the target executable path for OS handler entries. A program in an AppImage runs from
+/// a mount that goes with it, so there it is the image's own file, which its runtime names in
+/// `APPIMAGE`.
 #[must_use]
 pub fn resolve_executable_path(override_exe: Option<&Path>) -> PathBuf {
     if let Some(exe) = override_exe {
         return exe.to_path_buf();
     }
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("selkies-client"))
+    let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("selkies-client"));
+    // One started from another program's image inherits the variables of that image
+    match (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")) {
+        (Some(image), Some(mount)) if program.starts_with(&mount) => PathBuf::from(image),
+        _ => program,
+    }
 }
 
 /// Generates a Freedesktop `.desktop` file registering `x-scheme-handler/selkies` and
@@ -526,8 +533,8 @@ fn parse_selkies_scheme(parsed: &Url) -> HandlerResult<HandoffIntent> {
     {
         config.display_id = display;
     }
-    if let Some(pin) = query("pin").or_else(|| query("tls_fingerprint")) {
-        config.tls_fingerprint = Some(pin);
+    if query("pin").or_else(|| query("tls_fingerprint")).is_some() {
+        pin_dropped();
     }
 
     let shell = query("shell").and_then(|s| UiShellId::parse(&s));
@@ -594,7 +601,9 @@ pub fn parse_handoff_file(path: &Path) -> HandlerResult<HandoffIntent> {
     {
         config.display_id = display_id;
     }
-    config.tls_fingerprint = payload.tls_fingerprint;
+    if payload.tls_fingerprint.is_some() {
+        pin_dropped();
+    }
 
     let shell = payload.shell.as_deref().and_then(UiShellId::parse);
     Ok(HandoffIntent::DirectConnect {
@@ -602,6 +611,13 @@ pub fn parse_handoff_file(path: &Path) -> HandlerResult<HandoffIntent> {
         shell,
         fullscreen: payload.fullscreen,
     })
+}
+
+/// Says that a link's or a file's certificate pin counts for nothing. Who made it may be who sits
+/// between here and the server, and the pin would take the place of the question about the
+/// certificate.
+fn pin_dropped() {
+    log::warn!(target: "front", "the certificate pin of a link or file is not used");
 }
 
 fn resolve_linux_apps_dir(override_dir: Option<&Path>) -> HandlerResult<PathBuf> {
@@ -783,6 +799,14 @@ mod tests {
             }
             other => panic!("unexpected intent: {other:?}"),
         }
+
+        let pinned = "a".repeat(64);
+        let url = format!("selkies://connect?url=https%3A%2F%2F10.0.0.5&pin={pinned}");
+        let link = parse_handoff_url(&url).expect("parse pinned url");
+        assert!(matches!(
+            link,
+            HandoffIntent::DirectConnect { config, .. } if config.tls_fingerprint.is_none()
+        ));
 
         let ss = parse_handoff_url(
             "selkies://sealskin?url=https%3A%2F%2Fss.example.com&app=firefox&open_url=https%3A%2F%2Fexample.org",

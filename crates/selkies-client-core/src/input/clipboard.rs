@@ -4,64 +4,172 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Chunked UTF-8 and binary MIME clipboard encoder and receiver for Selkies.
+//! What is copied, on its way between this device and the session.
 //!
-//! Client-to-server transfers use Selkies' single-shot `cw,<b64>` / `cb,<mime>,<b64>` verbs for
-//! small payloads and chunked `cws`/`cwd`/`cwe` (text) or `cbs`/`cbd`/`cbe` (binary) multipart
-//! transfers above [`CLIPBOARD_CHUNK_BYTES`], plus `cr` and `REQUEST_CLIPBOARD` for fetches.
-//! Server-to-client announcements arrive as `clipboard` / `clipboard_binary` or
-//! `clipboard_start` / `clipboard_data` / `clipboard_finish`, optionally preceded by
-//! `clipboard_secret` or `clipboard_reply,<verb>`. All transfers enforce a hard byte ceiling
-//! ([`CLIPBOARD_MAX_BYTES`] = 64 MiB) matching Selkies' server limit.
+//! The server announces a copy as `clipboard,<b64>` or `clipboard_binary,<mime>,<b64>`, and a large
+//! one as `clipboard_start,<mime>,<size>`, `clipboard_data,<b64>` for each part, and
+//! `clipboard_finish`. A `clipboard_secret` ahead of either says that it is one, a
+//! `clipboard_reply,<verb>` that it answers a fetch. [`ClipboardReceiver`] puts them together. A
+//! newer copy cuts an older one short without a word, and what is refused is refused by its size,
+//! before memory is taken for it.
+//!
+//! This device's copies go up as `cw,<b64>` or `cb,<mime>,<b64>`, a large one as `cws`, `cwd`, `cwe`
+//! or `cbs`, `cbd`, `cbe` ([`ClipboardEncoder`]), as [`super::copies`] sends them.
+//!
+//! Formatted text travels with its plain text in one envelope, a JSON object of type to content
+//! ([`FLAVORS_MIME`]).
+
+use std::borrow::Cow;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::types::{ClientCoreError, Result};
 
-/// Maximum byte size permitted for any single or multipart clipboard transfer (64 MiB), matching
-/// Selkies' `MULTIPART_MAX_BYTES`.
+/// The largest copy that crosses in either direction, which is the server's own limit.
 pub const CLIPBOARD_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Raw bytes per multipart clipboard chunk (16,383 bytes, divisible by 3 for padding-free base64),
-/// matching Selkies' `CHUNK_SIZE`.
+/// What a part of a large copy holds: a multiple of three, so that its base64 needs no padding.
 pub const CLIPBOARD_CHUNK_BYTES: usize = (16 * 1024 / 3) * 3;
 
-/// Complete clipboard entry received from or sent to Selkies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The type of the envelope formatted text travels in.
+pub const FLAVORS_MIME: &str = "application/x-selkies-clipboard-flavours";
+
+/// The type of plain text.
+const TEXT_MIME: &str = "text/plain";
+
+/// A copy as it crosses the wire.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClipboardPayload {
-    /// MIME media type (for example `"text/plain"` or `"image/png"`).
+    /// Its type, `text/plain`, a picture's, or [`FLAVORS_MIME`].
     pub mime: String,
-    /// Raw payload bytes.
+    /// Its bytes.
     pub data: Bytes,
-    /// `true` when the sender marked this entry secret (password manager / sensitive copy).
+    /// Whether the application that copied it marked it a secret.
     pub secret: bool,
-    /// Optional requesting verb (for example `"cr"`) when answering an explicit fetch.
+    /// The verb it answers, where it is no news but was asked for.
     pub reply_to: Option<String>,
 }
 
-impl ClipboardPayload {
-    /// Returns the payload as a UTF-8 string slice when `mime` is `"text/plain"` (or starts with
-    /// `"text/"`) and `data` is valid UTF-8.
-    #[must_use]
-    pub fn as_text(&self) -> Option<&str> {
-        if self.mime.starts_with("text/") {
-            std::str::from_utf8(&self.data).ok()
-        } else {
-            None
+impl std::fmt::Debug for ClipboardPayload {
+    /// Shows neither what was copied nor how long a secret is.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.secret {
+            return f.write_str("ClipboardPayload(<hidden>)");
         }
+        let (mime, bytes) = (&self.mime, self.data.len());
+        write!(f, "ClipboardPayload({mime}, {bytes} bytes)")
     }
 }
 
-/// Validates a MIME type token so it cannot inject commas or control characters into CSV verbs.
+/// What a copy is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardContent {
+    /// Plain text.
+    Text(String),
+    /// Markup, and the text under it, which may be empty.
+    Formatted {
+        /// The markup.
+        html: String,
+        /// The text.
+        text: String,
+    },
+    /// A picture in the file format `mime` names.
+    Picture {
+        /// Its type.
+        mime: String,
+        /// The file.
+        data: Bytes,
+    },
+}
+
+/// What is read of the envelope. The rest is passed over without memory for it, since a tree of a
+/// large one's values takes many times its size.
+#[derive(Deserialize)]
+struct Flavors<'a> {
+    #[serde(borrow, default, rename = "text/html")]
+    html: Cow<'a, str>,
+    #[serde(borrow, default, rename = "text/plain")]
+    text: Cow<'a, str>,
+}
+
+impl ClipboardPayload {
+    fn new(mime: &str, data: impl Into<Bytes>) -> Self {
+        Self {
+            mime: mime.to_owned(),
+            data: data.into(),
+            secret: false,
+            reply_to: None,
+        }
+    }
+
+    /// Plain text.
+    #[must_use]
+    pub fn text(text: String) -> Self {
+        Self::new(TEXT_MIME, text)
+    }
+
+    /// Markup with the text under it.
+    #[must_use]
+    pub fn formatted(html: &str, text: &str) -> Self {
+        let mut flavors = json!({ "text/html": html });
+        if !text.is_empty() {
+            flavors[TEXT_MIME] = Value::from(text);
+        }
+        Self::new(FLAVORS_MIME, flavors.to_string())
+    }
+
+    /// A PNG.
+    #[must_use]
+    pub fn png(data: Vec<u8>) -> Self {
+        Self::new("image/png", data)
+    }
+
+    /// Whether it is plain text.
+    #[must_use]
+    pub fn is_text(&self) -> bool {
+        self.mime == TEXT_MIME
+    }
+
+    /// What it is; an error for an envelope that is none, or a type nobody pastes.
+    pub fn content(&self) -> Result<ClipboardContent> {
+        if self.is_text() {
+            let text = String::from_utf8_lossy(&self.data).into_owned();
+            return Ok(ClipboardContent::Text(text));
+        }
+        if self.mime == FLAVORS_MIME {
+            let Flavors { html, text } = serde_json::from_slice(&self.data).map_err(|e| {
+                ClientCoreError::Protocol(format!("formatted text is not read: {e}"))
+            })?;
+            let (html, text) = (html.into_owned(), text.into_owned());
+            return Ok(if html.is_empty() {
+                ClipboardContent::Text(text)
+            } else {
+                ClipboardContent::Formatted { html, text }
+            });
+        }
+        if self.mime.starts_with("image/") {
+            return Ok(ClipboardContent::Picture {
+                mime: self.mime.clone(),
+                data: self.data.clone(),
+            });
+        }
+        Err(ClientCoreError::Protocol(format!(
+            "nothing to paste in {:?}",
+            self.mime
+        )))
+    }
+}
+
+/// Holds a type to what the verbs can carry, which are split at their commas.
 fn validate_mime(mime: &str) -> Result<()> {
-    if mime.is_empty()
-        || mime.len() > 128
-        || mime
-            .bytes()
-            .any(|b| b == b',' || b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    let odd = |b: u8| b == b',' || b.is_ascii_control() || b.is_ascii_whitespace();
+    if mime.is_empty() || mime.len() > 128 || mime.bytes().any(odd) {
         return Err(ClientCoreError::Protocol(format!(
             "invalid clipboard MIME type: {mime:?}"
         )));
@@ -69,10 +177,13 @@ fn validate_mime(mime: &str) -> Result<()> {
     Ok(())
 }
 
-/// Client-to-server clipboard verb encoder supporting single-shot and chunked transfers.
+/// Turns this device's copies into the verbs the server takes.
 #[derive(Clone, Debug)]
 pub struct ClipboardEncoder {
-    next_transfer_id: u64,
+    /// What every transfer's id begins with: the server receives one at a time, whoever sends it, and
+    /// tells the parts of two clients' transfers apart by their ids alone.
+    prefix: u32,
+    next: u64,
     chunk_bytes: usize,
     max_bytes: usize,
 }
@@ -84,106 +195,118 @@ impl Default for ClipboardEncoder {
 }
 
 impl ClipboardEncoder {
-    /// Creates an encoder with custom chunk and ceiling sizes (useful for tests).
+    /// An encoder with parts of at most `chunk_bytes`, for copies of at most `max_bytes`.
     #[must_use]
     pub fn new(chunk_bytes: usize, max_bytes: usize) -> Self {
-        let aligned_chunk = (chunk_bytes.max(3) / 3) * 3;
+        let mut prefix = [0; 4];
+        let _ = aws_lc_rs::rand::fill(&mut prefix);
         Self {
-            next_transfer_id: 1,
-            chunk_bytes: aligned_chunk,
-            max_bytes: max_bytes.max(aligned_chunk),
+            prefix: u32::from_ne_bytes(prefix),
+            next: 1,
+            chunk_bytes: (chunk_bytes.max(3) / 3) * 3,
+            max_bytes,
         }
     }
 
-    /// Encodes a UTF-8 text clipboard write into `cw,...` or `cws`/`cwd`/`cwe` verbs.
-    pub fn encode_text(&mut self, text: &str) -> Result<Vec<String>> {
-        let bytes = text.as_bytes();
-        if bytes.len() > self.max_bytes {
+    /// The verbs that carry `copy`, each made as it is asked for.
+    pub fn verbs(&mut self, copy: &ClipboardPayload) -> Result<Verbs> {
+        validate_mime(&copy.mime)?;
+        let size = copy.data.len();
+        if size > self.max_bytes {
             return Err(ClientCoreError::Protocol(format!(
-                "clipboard text size {} exceeds limit {}",
-                bytes.len(),
+                "a copy of {size} bytes is over the limit of {}",
                 self.max_bytes
             )));
         }
-        if bytes.len() < self.chunk_bytes {
-            return Ok(vec![format!("cw,{}", BASE64.encode(bytes))]);
-        }
-        let id = self.alloc_id();
-        let mut verbs = Vec::with_capacity(bytes.len().div_ceil(self.chunk_bytes) + 2);
-        verbs.push(format!("cws,{id},{}", bytes.len()));
-        for chunk in bytes.chunks(self.chunk_bytes) {
-            verbs.push(format!("cwd,{id},{}", BASE64.encode(chunk)));
-        }
-        verbs.push(format!("cwe,{id}"));
-        Ok(verbs)
+        let id = format!("{:08x}{}", self.prefix, self.next);
+        self.next += 1;
+        Ok(Verbs {
+            copy: copy.clone(),
+            id,
+            chunk_bytes: self.chunk_bytes,
+            next: if size < self.chunk_bytes {
+                Next::Whole
+            } else {
+                Next::Start
+            },
+        })
     }
-
-    /// Encodes a binary MIME clipboard write into `cb,...` or `cbs`/`cbd`/`cbe` verbs.
-    pub fn encode_binary(&mut self, mime: &str, data: &[u8]) -> Result<Vec<String>> {
-        validate_mime(mime)?;
-        if data.len() > self.max_bytes {
-            return Err(ClientCoreError::Protocol(format!(
-                "clipboard binary size {} exceeds limit {}",
-                data.len(),
-                self.max_bytes
-            )));
-        }
-        if data.len() < self.chunk_bytes {
-            return Ok(vec![format!("cb,{mime},{}", BASE64.encode(data))]);
-        }
-        let id = self.alloc_id();
-        let mut verbs = Vec::with_capacity(data.len().div_ceil(self.chunk_bytes) + 2);
-        verbs.push(format!("cbs,{id},{mime},{}", data.len()));
-        for chunk in data.chunks(self.chunk_bytes) {
-            verbs.push(format!("cbd,{id},{}", BASE64.encode(chunk)));
-        }
-        verbs.push(format!("cbe,{id}"));
-        Ok(verbs)
-    }
-
-    /// Formats a clipboard read request (`cr`).
-    #[must_use]
-    pub fn read_request() -> String {
-        "cr".to_owned()
-    }
-
-    /// Formats a shortcut-triggered clipboard fetch (`REQUEST_CLIPBOARD`).
-    #[must_use]
-    pub fn request_clipboard() -> String {
-        "REQUEST_CLIPBOARD".to_owned()
-    }
-
-    fn alloc_id(&mut self) -> String {
-        let id = self.next_transfer_id;
-        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
-        format!("cb{id}")
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActiveKind {
-    ServerMultipart,
-    ClientText,
-    ClientBinary,
 }
 
 #[derive(Debug)]
-struct InFlightTransfer {
-    id: Option<String>,
-    kind: ActiveKind,
-    mime: String,
-    declared_len: usize,
-    buffer: Vec<u8>,
+enum Next {
+    Whole,
+    Start,
+    Part(usize),
+    Nothing,
 }
 
-/// Stateful clipboard wire reassembler handling both server-to-client announcements
-/// (`clipboard*`) and client-dialect verbs (`cw`/`cb`/`cws`/`cwd`/`cwe`/`cbs`/`cbd`/`cbe`).
+/// The verbs that carry one copy.
+#[derive(Debug)]
+pub struct Verbs {
+    copy: ClipboardPayload,
+    id: String,
+    chunk_bytes: usize,
+    next: Next,
+}
+
+impl Iterator for Verbs {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        let (text, id, data) = (self.copy.is_text(), &self.id, &self.copy.data);
+        let mime = &self.copy.mime;
+        let kind = if text { "cw" } else { "cb" };
+        let (verb, next) = match self.next {
+            Next::Nothing => return None,
+            Next::Whole if text => (format!("cw,{}", BASE64.encode(data)), Next::Nothing),
+            Next::Whole => (format!("cb,{mime},{}", BASE64.encode(data)), Next::Nothing),
+            Next::Start if text => (format!("cws,{id},{}", data.len()), Next::Part(0)),
+            Next::Start => (format!("cbs,{id},{mime},{}", data.len()), Next::Part(0)),
+            Next::Part(from) if from < data.len() => {
+                let to = (from + self.chunk_bytes).min(data.len());
+                let part = BASE64.encode(&data[from..to]);
+                (format!("{kind}d,{id},{part}"), Next::Part(to))
+            }
+            Next::Part(_) => (format!("{kind}e,{id}"), Next::Nothing),
+        };
+        self.next = next;
+        Some(verb)
+    }
+}
+
+/// A large copy on its way here.
+#[derive(Debug)]
+struct Arriving {
+    mime: String,
+    size: usize,
+    data: Vec<u8>,
+    secret: bool,
+    reply_to: Option<String>,
+    held: OwnedSemaphorePermit,
+}
+
+/// Bytes that count against what may wait here for as long as somebody has them.
+struct Counted {
+    data: Vec<u8>,
+    _held: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Counted {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Puts the server's copies together.
 #[derive(Debug)]
 pub struct ClipboardReceiver {
     max_bytes: usize,
-    in_flight: Option<InFlightTransfer>,
-    pending_secret: bool,
-    pending_reply_to: Option<String>,
+    /// What may be here at a time, taken by the application or not: twice the largest copy.
+    room: Arc<Semaphore>,
+    arriving: Option<Arriving>,
+    secret: bool,
+    reply_to: Option<String>,
 }
 
 impl Default for ClipboardReceiver {
@@ -193,336 +316,284 @@ impl Default for ClipboardReceiver {
 }
 
 impl ClipboardReceiver {
-    /// Creates a receiver enforcing a `max_bytes` ceiling on every transfer.
+    /// A receiver of copies of at most `max_bytes`.
     #[must_use]
-    pub const fn new(max_bytes: usize) -> Self {
+    pub fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
-            in_flight: None,
-            pending_secret: false,
-            pending_reply_to: None,
+            room: Arc::new(Semaphore::new(2 * max_bytes)),
+            arriving: None,
+            secret: false,
+            reply_to: None,
         }
     }
 
-    /// Aborts any in-progress multipart transfer and clears pending metadata tags.
-    pub fn reset(&mut self) {
-        self.in_flight = None;
-        self.pending_secret = false;
-        self.pending_reply_to = None;
-    }
-
-    /// Returns `true` when a multipart transfer is currently being reassembled.
+    /// Whether a large copy is on its way.
     #[must_use]
     pub const fn in_progress(&self) -> bool {
-        self.in_flight.is_some()
+        self.arriving.is_some()
     }
 
-    /// Feeds one control-plane clipboard verb and returns `Ok(Some(payload))` when a single-shot
-    /// or multipart transfer completes.
-    pub fn feed_verb(&mut self, msg: &str) -> Result<Option<ClipboardPayload>> {
-        let mut parts = msg.splitn(4, ',');
-        let verb = parts.next().unwrap_or("");
+    /// Takes one `clipboard` message, and returns the copy it completes. The parts of a copy that was
+    /// refused, which the server sends to the end, are passed over.
+    pub fn feed_verb(&mut self, message: &str) -> Result<Option<ClipboardPayload>> {
+        let (verb, rest) = message.split_once(',').unwrap_or((message, ""));
         match verb {
             "clipboard_secret" => {
-                self.pending_secret = true;
+                self.secret = true;
                 Ok(None)
             }
             "clipboard_reply" => {
-                let req = parts.next().unwrap_or("").trim();
-                self.pending_reply_to = (!req.is_empty()).then(|| req.to_owned());
+                self.reply_to = Some(rest.to_owned());
                 Ok(None)
             }
-            "clipboard" | "cw" => {
-                let b64 = msg.split_once(',').map_or("", |(_, rest)| rest);
-                let data = self.decode_bounded_b64(b64, self.max_bytes)?;
-                self.in_flight = None;
-                Ok(Some(self.finish_payload("text/plain".to_owned(), data)))
-            }
-            "clipboard_binary" | "cb" => {
-                let mime = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol(format!("{verb}: missing MIME type"))
-                })?;
-                validate_mime(mime)?;
-                let b64 = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol(format!("{verb}: missing base64 payload"))
-                })?;
-                let data = self.decode_bounded_b64(b64, self.max_bytes)?;
-                self.in_flight = None;
-                Ok(Some(self.finish_payload(mime.to_owned(), data)))
+            "clipboard" => self.whole(TEXT_MIME, rest).map(Some),
+            "clipboard_binary" => {
+                let (mime, content) = rest.split_once(',').unwrap_or((rest, ""));
+                self.whole(mime, content).map(Some)
             }
             "clipboard_start" => {
-                let mime = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol("clipboard_start: missing MIME type".to_owned())
-                })?;
-                validate_mime(mime)?;
-                let declared: usize = parts
-                    .next()
-                    .ok_or_else(|| {
-                        ClientCoreError::Protocol("clipboard_start: missing size".to_owned())
-                    })?
-                    .trim()
-                    .parse()
-                    .map_err(|_| {
-                        ClientCoreError::Protocol("clipboard_start: invalid size".to_owned())
-                    })?;
-                self.start_transfer(None, ActiveKind::ServerMultipart, mime, declared)?;
+                let (mime, size) = rest.rsplit_once(',').unwrap_or((rest, ""));
+                self.start(mime, size)?;
                 Ok(None)
             }
             "clipboard_data" => {
-                let b64 = msg.split_once(',').map_or("", |(_, rest)| rest);
-                self.append_chunk(None, ActiveKind::ServerMultipart, b64)?;
-                Ok(None)
-            }
-            "clipboard_finish" => self.complete_transfer(None, ActiveKind::ServerMultipart),
-            "cws" => {
-                let id = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol("cws: missing transfer id".to_owned())
-                })?;
-                let declared: usize = parts
-                    .next()
-                    .ok_or_else(|| ClientCoreError::Protocol("cws: missing size".to_owned()))?
-                    .trim()
-                    .parse()
-                    .map_err(|_| ClientCoreError::Protocol("cws: invalid size".to_owned()))?;
-                self.start_transfer(Some(id), ActiveKind::ClientText, "text/plain", declared)?;
-                Ok(None)
-            }
-            "cbs" => {
-                let id = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol("cbs: missing transfer id".to_owned())
-                })?;
-                let mime = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol("cbs: missing MIME type".to_owned())
-                })?;
-                validate_mime(mime)?;
-                let declared: usize = parts
-                    .next()
-                    .ok_or_else(|| ClientCoreError::Protocol("cbs: missing size".to_owned()))?
-                    .trim()
-                    .parse()
-                    .map_err(|_| ClientCoreError::Protocol("cbs: invalid size".to_owned()))?;
-                self.start_transfer(Some(id), ActiveKind::ClientBinary, mime, declared)?;
-                Ok(None)
-            }
-            "cwd" | "cbd" => {
-                let kind = if verb == "cwd" {
-                    ActiveKind::ClientText
-                } else {
-                    ActiveKind::ClientBinary
+                let Some(mut arriving) = self.arriving.take() else {
+                    return Ok(None);
                 };
-                let id = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol(format!("{verb}: missing transfer id"))
-                })?;
-                let b64 = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol(format!("{verb}: missing base64 chunk"))
-                })?;
-                self.append_chunk(Some(id), kind, b64)?;
+                let left = arriving.size - arriving.data.len();
+                arriving.data.extend_from_slice(&decode(rest, left)?);
+                self.arriving = Some(arriving);
                 Ok(None)
             }
-            "cwe" | "cbe" => {
-                let kind = if verb == "cwe" {
-                    ActiveKind::ClientText
-                } else {
-                    ActiveKind::ClientBinary
+            "clipboard_finish" => {
+                let Some(arrived) = self.arriving.take() else {
+                    return Ok(None);
                 };
-                let id = parts.next().ok_or_else(|| {
-                    ClientCoreError::Protocol(format!("{verb}: missing transfer id"))
-                })?;
-                self.complete_transfer(Some(id), kind)
+                let (size, came) = (arrived.size, arrived.data.len());
+                if came != size {
+                    return Err(ClientCoreError::Protocol(format!(
+                        "{came} bytes came of a copy of {size}"
+                    )));
+                }
+                Ok(Some(ClipboardPayload {
+                    mime: arrived.mime,
+                    data: Bytes::from_owner(Counted {
+                        data: arrived.data,
+                        _held: arrived.held,
+                    }),
+                    secret: arrived.secret,
+                    reply_to: arrived.reply_to,
+                }))
             }
             _ => Err(ClientCoreError::Protocol(format!(
-                "unrecognized clipboard verb: {verb:?}"
+                "no clipboard message: {verb:?}"
             ))),
         }
     }
 
-    fn start_transfer(
-        &mut self,
-        id: Option<&str>,
-        kind: ActiveKind,
-        mime: &str,
-        declared_len: usize,
-    ) -> Result<()> {
-        if declared_len > self.max_bytes {
-            self.in_flight = None;
-            return Err(ClientCoreError::Protocol(format!(
-                "clipboard declared size {declared_len} exceeds ceiling {}",
-                self.max_bytes
-            )));
-        }
-        self.in_flight = Some(InFlightTransfer {
-            id: id.map(str::to_owned),
-            kind,
+    /// Room for `size` bytes, where that many may come and wait here now.
+    fn room(&self, size: usize) -> Result<OwnedSemaphorePermit> {
+        let permits = u32::try_from(size)
+            .ok()
+            .filter(|_| size <= self.max_bytes)
+            .and_then(|size| Arc::clone(&self.room).try_acquire_many_owned(size).ok());
+        permits.ok_or_else(|| {
+            ClientCoreError::Protocol(format!("a copy of {size} bytes is more than fits"))
+        })
+    }
+
+    /// Begins a copy, for which the marks that came ahead of it are, even where it is refused.
+    fn start(&mut self, mime: &str, size: &str) -> Result<()> {
+        self.arriving = None;
+        let (secret, reply_to) = (std::mem::take(&mut self.secret), self.reply_to.take());
+        validate_mime(mime)?;
+        let size = size
+            .parse()
+            .map_err(|_| ClientCoreError::Protocol("a copy without its size".to_owned()))?;
+        let held = self.room(size)?;
+        self.arriving = Some(Arriving {
             mime: mime.to_owned(),
-            declared_len,
-            buffer: Vec::with_capacity(declared_len.min(64 * 1024)),
+            size,
+            data: Vec::with_capacity(size.min(CLIPBOARD_CHUNK_BYTES * 4)),
+            secret,
+            reply_to,
+            held,
         });
         Ok(())
     }
 
-    fn append_chunk(&mut self, id: Option<&str>, kind: ActiveKind, b64: &str) -> Result<()> {
-        let Some(transfer) = self.in_flight.as_mut() else {
-            return Err(ClientCoreError::Protocol(
-                "clipboard data chunk received with no active transfer".to_owned(),
-            ));
-        };
-        if transfer.kind != kind || transfer.id.as_deref() != id {
-            return Err(ClientCoreError::Protocol(
-                "clipboard data chunk does not match active transfer id/kind".to_owned(),
-            ));
-        }
-        let remaining = transfer.declared_len.saturating_sub(transfer.buffer.len());
-        let decoded = match self.decode_bounded_b64(b64, remaining) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.in_flight = None;
-                return Err(err);
-            }
-        };
-        // Re-borrow after decode_bounded_b64 succeeded.
-        if let Some(transfer) = self.in_flight.as_mut() {
-            transfer.buffer.extend_from_slice(&decoded);
-        }
-        Ok(())
-    }
-
-    fn complete_transfer(
-        &mut self,
-        id: Option<&str>,
-        kind: ActiveKind,
-    ) -> Result<Option<ClipboardPayload>> {
-        let matches = self
-            .in_flight
-            .as_ref()
-            .is_some_and(|t| t.kind == kind && t.id.as_deref() == id);
-        if !matches {
-            self.in_flight = None;
-            return Err(ClientCoreError::Protocol(
-                "clipboard end verb does not match active transfer".to_owned(),
-            ));
-        }
-        let Some(transfer) = self.in_flight.take() else {
-            return Ok(None);
-        };
-        if transfer.buffer.len() != transfer.declared_len {
-            return Err(ClientCoreError::Protocol(format!(
-                "clipboard transfer size mismatch: expected {}, received {}",
-                transfer.declared_len,
-                transfer.buffer.len()
-            )));
-        }
-        Ok(Some(self.finish_payload(transfer.mime, transfer.buffer)))
-    }
-
-    fn decode_bounded_b64(&self, b64: &str, max_decoded: usize) -> Result<Vec<u8>> {
-        // Upper bound on base64 decoded bytes: 3 bytes per 4 base64 chars (rounded up).
-        let estimated = b64.len().div_ceil(4).saturating_mul(3);
-        if estimated > max_decoded.saturating_add(3) {
-            return Err(ClientCoreError::Protocol(format!(
-                "base64 clipboard chunk exceeds remaining ceiling {max_decoded}"
-            )));
-        }
-        let bytes = BASE64
-            .decode(b64)
-            .map_err(|e| ClientCoreError::Protocol(format!("invalid clipboard base64: {e}")))?;
-        if bytes.len() > max_decoded {
-            return Err(ClientCoreError::Protocol(format!(
-                "decoded clipboard payload {} exceeds ceiling {max_decoded}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
-    }
-
-    fn finish_payload(&mut self, mime: String, data: Vec<u8>) -> ClipboardPayload {
-        let secret = std::mem::take(&mut self.pending_secret);
-        let reply_to = self.pending_reply_to.take();
-        ClipboardPayload {
-            mime,
-            data: Bytes::from(data),
+    /// A copy in one message.
+    fn whole(&mut self, mime: &str, content: &str) -> Result<ClipboardPayload> {
+        self.arriving = None;
+        let (secret, reply_to) = (std::mem::take(&mut self.secret), self.reply_to.take());
+        validate_mime(mime)?;
+        let held = self.room(content.len() / 4 * 3)?;
+        let data = decode(content, self.max_bytes)?;
+        Ok(ClipboardPayload {
+            mime: mime.to_owned(),
+            data: Bytes::from_owner(Counted { data, _held: held }),
             secret,
             reply_to,
-        }
+        })
     }
+}
+
+/// Decodes base64 of at most `most` bytes, looked at before memory is taken.
+fn decode(content: &str, most: usize) -> Result<Vec<u8>> {
+    let over = || ClientCoreError::Protocol(format!("more than the {most} bytes a copy has left"));
+    if content.len() / 4 * 3 > most.saturating_add(2) {
+        return Err(over());
+    }
+    let data = BASE64
+        .decode(content)
+        .map_err(|e| ClientCoreError::Protocol(format!("a copy that is no base64: {e}")))?;
+    if data.len() > most {
+        return Err(over());
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn small_and_chunked_text_and_binary_clipboard_round_trip() {
-        let mut enc = ClipboardEncoder::new(12, 1024);
-        let mut rx = ClipboardReceiver::new(1024);
-
-        // Small text -> single `cw,` verb.
-        let small = enc.encode_text("hello").expect("encode small text");
-        assert_eq!(small.len(), 1);
-        assert!(small[0].starts_with("cw,"));
-        let decoded = rx.feed_verb(&small[0]).expect("decode small").unwrap();
-        assert_eq!(decoded.as_text(), Some("hello"));
-        assert!(!decoded.secret);
-
-        // Large text -> `cws` / `cwd`... / `cwe`.
-        let long_text = "Selkies native clipboard chunking test! ".repeat(4);
-        let chunks = enc.encode_text(&long_text).expect("encode chunked text");
-        assert!(chunks.len() > 3);
-        assert!(chunks[0].starts_with("cws,"));
-        assert!(chunks.last().unwrap().starts_with("cwe,"));
-
-        let mut received = None;
-        for verb in &chunks {
-            if let Some(payload) = rx.feed_verb(verb).expect("feed text chunk") {
-                received = Some(payload);
-            }
-        }
-        assert_eq!(received.unwrap().as_text(), Some(long_text.as_str()));
-
-        // Chunked binary MIME -> `cbs` / `cbd`... / `cbe`.
-        let png_bytes: Vec<u8> = (0..40u8).collect();
-        let bin_verbs = enc
-            .encode_binary("image/png", &png_bytes)
-            .expect("encode chunked binary");
-        assert!(bin_verbs[0].starts_with("cbs,"));
-        assert!(bin_verbs.last().unwrap().starts_with("cbe,"));
-        let mut bin_out = None;
-        for verb in &bin_verbs {
-            if let Some(payload) = rx.feed_verb(verb).expect("feed bin chunk") {
-                bin_out = Some(payload);
-            }
-        }
-        let bin_out = bin_out.unwrap();
-        assert_eq!(bin_out.mime, "image/png");
-        assert_eq!(bin_out.data.as_ref(), png_bytes.as_slice());
-
-        assert_eq!(ClipboardEncoder::read_request(), "cr");
-        assert_eq!(ClipboardEncoder::request_clipboard(), "REQUEST_CLIPBOARD");
+    fn verbs(encoder: &mut ClipboardEncoder, copy: &ClipboardPayload) -> Vec<String> {
+        encoder.verbs(copy).expect("verbs").collect()
     }
 
     #[test]
-    fn server_clipboard_announcements_and_size_ceilings_are_enforced() {
-        let mut rx = ClipboardReceiver::new(64);
-        assert_eq!(rx.feed_verb("clipboard_reply,cr").unwrap(), None);
-        assert_eq!(rx.feed_verb("clipboard_secret").unwrap(), None);
-        let secret_msg = format!("clipboard,{}", BASE64.encode(b"hunter2"));
-        let payload = rx.feed_verb(&secret_msg).unwrap().unwrap();
-        assert_eq!(payload.as_text(), Some("hunter2"));
-        assert!(payload.secret);
-        assert_eq!(payload.reply_to.as_deref(), Some("cr"));
+    fn a_copy_goes_up_in_the_verbs_the_server_reads() {
+        let mut encoder = ClipboardEncoder::new(12, 1024);
+        let small = verbs(&mut encoder, &ClipboardPayload::text("hello".into()));
+        assert_eq!(small, ["cw,aGVsbG8="]);
+        let small = verbs(&mut encoder, &ClipboardPayload::png(vec![1, 2, 3]));
+        assert_eq!(small, ["cb,image/png,AQID"]);
 
-        // Server multipart with size > ceiling is rejected immediately.
-        assert!(rx.feed_verb("clipboard_start,image/png,100").is_err());
-        assert!(!rx.in_progress());
+        let text = "a text of more than one part";
+        let parts = verbs(&mut encoder, &ClipboardPayload::text(text.into()));
+        let id = parts[0].split(',').nth(1).expect("an id").to_owned();
+        assert_eq!(parts[0], format!("cws,{id},28"));
+        assert_eq!(parts[4], format!("cwe,{id}"));
+        let sent: Vec<u8> = parts[1..4]
+            .iter()
+            .flat_map(|part| {
+                let content = part.strip_prefix(&format!("cwd,{id},")).expect("a part");
+                BASE64.decode(content).expect("base64")
+            })
+            .collect();
+        assert_eq!(sent, text.as_bytes());
 
-        // Server multipart chunk overflow aborts the transfer.
-        rx.feed_verb("clipboard_start,text/plain,4").unwrap();
-        let overflow = format!("clipboard_data,{}", BASE64.encode(b"12345"));
-        assert!(rx.feed_verb(&overflow).is_err());
-        assert!(!rx.in_progress());
+        let parts = verbs(&mut encoder, &ClipboardPayload::png(vec![7; 12]));
+        let other = parts[0].split(',').nth(1).expect("an id").to_owned();
+        assert_ne!(id, other);
+        let part = format!("cbd,{other},{}", BASE64.encode([7; 12]));
+        let whole = [
+            format!("cbs,{other},image/png,12"),
+            part,
+            format!("cbe,{other}"),
+        ];
+        assert_eq!(parts, whole);
 
-        // Encoder also enforces max_bytes ceiling.
-        let mut enc = ClipboardEncoder::new(12, 32);
-        assert!(enc.encode_text(&"x".repeat(33)).is_err());
-        assert!(enc.encode_binary("bad,mime", b"abc").is_err());
+        let large = ClipboardPayload::text("x".repeat(1025));
+        assert!(encoder.verbs(&large).is_err());
+    }
+
+    #[test]
+    fn a_large_copy_is_put_together_from_its_parts() {
+        let mut receiver = ClipboardReceiver::new(64);
+        for part in ["clipboard_start,image/png,5", "clipboard_data,AQID"] {
+            assert_eq!(receiver.feed_verb(part).expect("read"), None);
+        }
+        assert!(receiver.in_progress());
+        assert_eq!(
+            receiver.feed_verb("clipboard_data,BAU=").expect("read"),
+            None
+        );
+        let copy = receiver.feed_verb("clipboard_finish").expect("read");
+        let picture = ClipboardContent::Picture {
+            mime: "image/png".to_owned(),
+            data: Bytes::from_static(&[1, 2, 3, 4, 5]),
+        };
+        assert_eq!(copy.expect("a copy").content().expect("known"), picture);
+    }
+
+    #[test]
+    fn a_mark_is_for_the_copy_behind_it_and_no_other() {
+        let mut receiver = ClipboardReceiver::new(64);
+        let mut feed = |message: &str| receiver.feed_verb(message);
+        assert_eq!(feed("clipboard_reply,cr").expect("read"), None);
+        assert_eq!(feed("clipboard_secret").expect("read"), None);
+        let secret = feed("clipboard,aHVudGVyMg==")
+            .expect("read")
+            .expect("a copy");
+        assert!(secret.secret && secret.reply_to.as_deref() == Some("cr"));
+        assert!(!format!("{secret:?}").contains("text"));
+
+        // Refused for its size: its mark goes with it, and its parts are passed over.
+        assert_eq!(feed("clipboard_secret").expect("read"), None);
+        assert!(feed("clipboard_start,text/plain,65").is_err());
+        assert_eq!(feed("clipboard_data,AQID").expect("read"), None);
+        assert_eq!(feed("clipboard_finish").expect("read"), None);
+        let next = feed("clipboard,aGk=").expect("read").expect("a copy");
+        assert!(!next.secret);
+    }
+
+    #[test]
+    fn a_newer_copy_ends_the_one_on_its_way() {
+        let mut receiver = ClipboardReceiver::new(64);
+        for part in ["clipboard_start,image/png,9", "clipboard_data,AQID"] {
+            receiver.feed_verb(part).expect("read");
+        }
+        let newer = receiver.feed_verb("clipboard,aGk=").expect("read");
+        assert!(newer.is_some_and(|copy| copy.is_text()));
+        assert!(!receiver.in_progress());
+    }
+
+    #[test]
+    fn a_server_that_lies_about_a_size_gets_nothing_in() {
+        let mut receiver = ClipboardReceiver::new(64);
+        receiver
+            .feed_verb("clipboard_start,text/plain,4")
+            .expect("read");
+        assert!(receiver.feed_verb("clipboard_data,MTIzNDU=").is_err());
+        assert!(!receiver.in_progress());
+        receiver
+            .feed_verb("clipboard_start,text/plain,4")
+            .expect("read");
+        receiver.feed_verb("clipboard_data,MTIz").expect("read");
+        assert!(receiver.feed_verb("clipboard_finish").is_err());
+        for odd in [
+            "clipboard_start,a b,4",
+            "clipboard_start,x",
+            "clipboard_binary,,",
+        ] {
+            assert!(receiver.feed_verb(odd).is_err(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn copies_nobody_takes_do_not_pile_up() {
+        let mut receiver = ClipboardReceiver::new(6);
+        let two: Vec<_> = (0..2)
+            .map(|_| receiver.feed_verb("clipboard,MTIzNDU2").expect("read"))
+            .collect();
+        assert!(receiver.feed_verb("clipboard,MTIzNDU2").is_err());
+        drop(two);
+        assert!(receiver.feed_verb("clipboard,MTIzNDU2").is_ok());
+    }
+
+    #[test]
+    fn formatted_text_travels_with_its_plain_text() {
+        let copy = ClipboardPayload::formatted("<b>one</b>", "one");
+        let content = ClipboardContent::Formatted {
+            html: "<b>one</b>".to_owned(),
+            text: "one".to_owned(),
+        };
+        assert_eq!(copy.content().expect("known"), content);
+        let broken = ClipboardPayload::new(FLAVORS_MIME, "{");
+        assert!(broken.content().is_err());
+        let odd = ClipboardPayload::new("application/x-sh", "echo");
+        assert!(odd.content().is_err());
     }
 }

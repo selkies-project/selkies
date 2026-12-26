@@ -484,6 +484,20 @@ impl std::fmt::Debug for SealSkinClient {
     }
 }
 
+/// An HTTP client that takes the certificates `profile` trusts for `host_key`.
+fn https_client(
+    profile: &ServerProfile,
+    host_key: &str,
+) -> Result<Client<HttpsConnector<HttpConnector>, Full<Bytes>>> {
+    let tls_config = build_rustls_client_config(&profile.effective_tls_policy(), host_key)?;
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config((*tls_config).clone())
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new()).build(connector))
+}
+
 impl SealSkinClient {
     /// Creates a new [`SealSkinClient`] from `profile` using an ephemeral in-memory E2EE v2
     /// downgrade pin store.
@@ -498,14 +512,7 @@ impl SealSkinClient {
         pin_store: Arc<dyn E2eeV2PinStore>,
     ) -> Result<Self> {
         let (base_url, base_prefix, host_key) = parse_base_url(&profile.url, profile.api_port)?;
-        let tls_policy = profile.effective_tls_policy();
-        let tls_config = build_rustls_client_config(&tls_policy, &host_key)?;
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config((*tls_config).clone())
-            .https_or_http()
-            .enable_http1()
-            .build();
-        let http = Client::builder(TokioExecutor::new()).build(connector);
+        let http = https_client(&profile, &host_key)?;
 
         Ok(Self {
             http,
@@ -632,7 +639,14 @@ impl SealSkinClient {
                 SealSkinError::Http(format!("failed building session auth request: {e}"))
             })?;
 
-        let response = self.http.request(req).await.map_err(|e| {
+        // Its certificate is one of its own address, which is seldom the API's.
+        let host = parsed.host_str().unwrap_or_default();
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let http = https_client(&self.profile, &format!("{host}:{port}"))?;
+        let response = http.request(req).await.map_err(|e| {
+            if let Some(untrusted) = SealSkinError::of_certificate(&e) {
+                return untrusted;
+            }
             SealSkinError::Http(format!(
                 "failed exchanging SealSkin session access_token at {}: {e}",
                 parsed.path()
@@ -1283,6 +1297,9 @@ impl SealSkinClient {
             .map_err(|e| SealSkinError::Http(format!("failed building HTTP request: {e}")))?;
 
         let response = self.http.request(request).await.map_err(|err| {
+            if let Some(untrusted) = SealSkinError::of_certificate(&err) {
+                return untrusted;
+            }
             let diag = format!("{err:?}");
             if diag.contains("TLS")
                 || diag.contains("TOFU")
@@ -1354,32 +1371,27 @@ struct RawHttpResponse {
     content_type: Option<String>,
 }
 
-/// Opens an AES-256-GCM [`Envelope`] when the server returned an encrypted JSON object, or passes
-/// plaintext responses through cleanly.
+/// Opens the AES-256-GCM [`Envelope`] a server's JSON comes in, or passes on what is no JSON: a
+/// picture, which a server does not seal.
+///
+/// # Errors
+///
+/// JSON outside an envelope. The envelope is there for a connection somebody else can read and write,
+/// who could otherwise answer in the server's place and name the session to go to.
 fn unwrap_e2ee_response(
     session: &E2eeSession,
     body: &Bytes,
     content_type: Option<&str>,
     expect_json: bool,
 ) -> Result<Bytes> {
-    if body.is_empty() {
+    let is_json_ct = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
+    if body.is_empty() || !(expect_json || is_json_ct) {
         return Ok(body.clone());
     }
-    let is_json_ct = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
-    if (expect_json || is_json_ct)
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
-        && let Some(obj) = val.as_object()
-        && obj.len() == 2
-        && obj.get("iv").is_some_and(serde_json::Value::is_string)
-        && obj
-            .get("ciphertext")
-            .is_some_and(serde_json::Value::is_string)
-    {
-        let env: Envelope = serde_json::from_value(val)?;
-        let opened = session.open(&env)?;
-        return Ok(Bytes::from(opened));
-    }
-    Ok(body.clone())
+    let envelope: Envelope = serde_json::from_slice(body).map_err(|_| {
+        SealSkinError::Crypto("the server's answer is not encrypted; it is not used".to_owned())
+    })?;
+    Ok(Bytes::from(session.open(&envelope)?))
 }
 
 /// Normalizes a SealSkin base URL into `(origin_url, base_prefix, "host:port")`.
@@ -1575,6 +1587,31 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn an_answer_that_is_not_sealed_is_refused_where_the_session_is() {
+        let session = E2eeSession::new("s", [7; 32]);
+        let json = Some("application/json");
+        let said = br#"{"session_id":"x","status":"ready","url":"https://elsewhere.example/"}"#;
+        let sealed = session.seal(said).expect("sealed");
+        let sealed = Bytes::from(serde_json::to_vec(&sealed).expect("an envelope"));
+        let opened = unwrap_e2ee_response(&session, &sealed, json, true).expect("opened");
+        assert_eq!(opened.as_ref(), said);
+
+        let plain = Bytes::from_static(said);
+        assert!(unwrap_e2ee_response(&session, &plain, json, true).is_err());
+        assert!(unwrap_e2ee_response(&session, &plain, Some("text/plain"), true).is_err());
+        assert!(unwrap_e2ee_response(&session, &plain, json, false).is_err());
+        let other = E2eeSession::new("s", [8; 32]);
+        assert!(unwrap_e2ee_response(&other, &sealed, json, true).is_err());
+
+        // A picture comes as it is, and so does an answer without a body.
+        let picture = Bytes::from_static(b"\x89PNG");
+        let png = Some("image/png");
+        let passed = unwrap_e2ee_response(&session, &picture, png, false).expect("passed");
+        assert_eq!(passed, picture);
+        assert!(unwrap_e2ee_response(&session, &Bytes::new(), None, true).is_ok());
+    }
 
     #[test]
     fn validate_path_segment_rejects_traversal_and_separators() {

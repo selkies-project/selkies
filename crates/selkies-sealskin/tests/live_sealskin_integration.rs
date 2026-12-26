@@ -201,7 +201,8 @@ async fn live_sealskin_app_key_catalog_launch_handoff_and_stream_decode() {
                 }
                 TransportEvent::JpegStripe(stripe) => {
                     let fid = stripe.frame_id;
-                    if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
+                    let drawn = decoder.draw_jpeg_stripe(&stripe);
+                    if let Ok(decoded) = drawn.and_then(|()| decoder.jpeg_picture()) {
                         let _ = ws.send_frame_ack(fid, 1.0).await;
                         decoded_count += 1;
                         if decoded_count >= 5 {

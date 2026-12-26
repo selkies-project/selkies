@@ -1,0 +1,329 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Follows the sound's devices: which there are, and whether the ones in use still work.
+//!
+//! No system tells this in one way, so a thread looks for them every other second while a session
+//! is on. A device that goes, by its own word or by standing still, is left for the system's own,
+//! and one the user picked is taken again once it is back ([`InUse`]).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait as _, HostTrait as _};
+use cpal::{Device, ErrorKind};
+use parking_lot::Mutex;
+use selkies_ui::state::{AudioDeviceEntry, AudioDevicesState};
+
+/// How often the devices are looked for.
+const LOOK: Duration = Duration::from_secs(2);
+/// How long after a device was opened or did not open one is tried again.
+const AGAIN: Duration = Duration::from_secs(1);
+/// How long a device may take nothing before it is held to be gone: not every one says so.
+const STILL: Duration = Duration::from_secs(2);
+
+/// What an open device's own thread says of it: that it is lost, and how often it had its turn.
+#[derive(Clone, Default)]
+pub struct Alive {
+    lost: Arc<AtomicBool>,
+    turns: Arc<AtomicU32>,
+}
+
+impl Alive {
+    /// The device took or gave sound.
+    pub fn turn(&self) {
+        self.turns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn lose(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+    }
+
+    /// What hears the errors of the device, of the `kind` that is named.
+    pub fn listener(&self, kind: &'static str) -> impl FnMut(cpal::Error) + Send + 'static {
+        let alive = self.clone();
+        move |err| {
+            let is_gone = matches!(
+                err.kind(),
+                ErrorKind::DeviceNotAvailable
+                    | ErrorKind::StreamInvalidated
+                    | ErrorKind::HostUnavailable
+                    | ErrorKind::PermissionDenied
+                    | ErrorKind::BackendError
+            );
+            if is_gone {
+                log::warn!(target: "audio", "the {kind} is lost: {err}");
+                alive.lose();
+            } else {
+                log::debug!(target: "audio", "the {kind} says: {err}");
+            }
+        }
+    }
+}
+
+/// The device in use, `S` being what holds it open.
+pub struct InUse<S> {
+    open: Option<Open<S>>,
+    /// When one is tried again.
+    again: Option<Instant>,
+}
+
+struct Open<S> {
+    _stream: S,
+    alive: Alive,
+    /// The turns it had when that was looked at last, and since when they are as many.
+    seen: (u32, Instant),
+    /// The device that was asked for, or none for the system's own.
+    asked: Option<String>,
+}
+
+impl<S> Default for InUse<S> {
+    fn default() -> Self {
+        Self {
+            open: None,
+            again: None,
+        }
+    }
+}
+
+impl<S> Open<S> {
+    fn works(&mut self, now: Instant) -> bool {
+        let turns = self.alive.turns.load(Ordering::Relaxed);
+        if turns != self.seen.0 {
+            self.seen = (turns, now);
+        } else if now.saturating_duration_since(self.seen.1) > STILL {
+            self.alive.lose();
+        }
+        !self.alive.lost.load(Ordering::Relaxed)
+    }
+}
+
+impl<S> InUse<S> {
+    /// Lets go of the device; the next one may be opened at once.
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Keeps the device the user `picked` open, or the system's own where that is not among those
+    /// `there`. `open` is given the one to open, or none for the system's own. Returns what it
+    /// said where it was called.
+    pub fn tend(
+        &mut self,
+        there: &[AudioDeviceEntry],
+        picked: &str,
+        now: Instant,
+        open: impl FnOnce(Option<&str>) -> Result<(S, Alive), String>,
+    ) -> Option<Result<(), String>> {
+        let is_there = there.iter().any(|device| device.id == picked);
+        let wanted = is_there.then(|| picked.to_owned());
+        let works = self.open.as_mut().is_some_and(|open| open.works(now));
+        let is_right = self.open.as_ref().is_some_and(|open| open.asked == wanted);
+        if works && is_right {
+            return None;
+        }
+        // One that works is changed for another at once, one that does not is not tried all the time.
+        if !works && self.again.is_some_and(|again| now < again) {
+            return None;
+        }
+        self.again = Some(now + AGAIN);
+        self.open = None;
+        Some(open(wanted.as_deref()).map(|(stream, alive)| {
+            self.open = Some(Open {
+                _stream: stream,
+                alive,
+                seen: (0, now),
+                asked: wanted,
+            });
+        }))
+    }
+}
+
+/// The outputs and the microphones there are.
+type There = [Vec<AudioDeviceEntry>; 2];
+
+/// Looks for the devices on a thread of its own, as a system may take long to say. The thread ends
+/// as this is dropped.
+pub struct Devices {
+    found: Arc<Found>,
+    thread: Option<std::thread::Thread>,
+}
+
+#[derive(Default)]
+struct Found {
+    /// What there is, where it is not what there was.
+    changed: Mutex<Option<There>>,
+    looks: AtomicBool,
+    done: AtomicBool,
+}
+
+impl Devices {
+    /// Looks once, and then as [`Self::look`] says.
+    #[must_use]
+    pub fn begin() -> Self {
+        let found = Arc::new(Found::default());
+        let finds = Arc::clone(&found);
+        let thread = std::thread::Builder::new()
+            .name("selkies-sound-devices".to_owned())
+            .spawn(move || finds.watch());
+        let thread = thread
+            .inspect_err(|err| log::warn!(target: "audio", "no thread looks for devices: {err}"));
+        Self {
+            found,
+            thread: thread.ok().map(|thread| thread.thread().clone()),
+        }
+    }
+
+    /// Goes on looking, or waits until that is wanted again.
+    pub fn look(&self, looks: bool) {
+        if self.found.looks.swap(looks, Ordering::Relaxed) != looks {
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = &self.thread {
+            thread.unpark();
+        }
+    }
+
+    /// Puts the devices into `known` where they changed, and returns whether they did.
+    pub fn take(&self, known: &mut AudioDevicesState) -> bool {
+        let Some([outputs, inputs]) = self.found.changed.lock().take() else {
+            return false;
+        };
+        (known.outputs, known.inputs) = (outputs, inputs);
+        true
+    }
+}
+
+impl Drop for Devices {
+    fn drop(&mut self) {
+        self.found.done.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+}
+
+impl Found {
+    fn watch(&self) {
+        let mut last = None;
+        while !self.done.load(Ordering::Relaxed) {
+            let now = there_now();
+            if last.as_ref() != Some(&now) {
+                let [outputs, inputs] = [now[0].len(), now[1].len()];
+                log::debug!(target: "audio", "there are {outputs} outputs and {inputs} microphones");
+                *self.changed.lock() = Some(now.clone());
+                last = Some(now);
+            }
+            if self.looks.load(Ordering::Relaxed) {
+                std::thread::park_timeout(LOOK);
+            } else {
+                std::thread::park();
+            }
+        }
+    }
+}
+
+fn there_now() -> There {
+    let host = cpal::default_host();
+    let entry = |device: Device| {
+        let label = device.to_string();
+        let id = device
+            .id()
+            .map_or_else(|_| label.clone(), |id| id.to_string());
+        AudioDeviceEntry { id, label }
+    };
+    let outputs = host.output_devices().map(|all| all.map(entry).collect());
+    let inputs = host.input_devices().map(|all| all.map(entry).collect());
+    [outputs.unwrap_or_default(), inputs.unwrap_or_default()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Devices that open or not, and what was asked of them.
+    #[derive(Default)]
+    struct Bench {
+        device: InUse<()>,
+        asked: Vec<Option<String>>,
+        alive: Alive,
+        fails: bool,
+    }
+
+    impl Bench {
+        fn tend(&mut self, there: &[&str], picked: &str, now: Instant) {
+            let there: Vec<_> = there
+                .iter()
+                .map(|id| AudioDeviceEntry {
+                    id: (*id).to_owned(),
+                    label: String::new(),
+                })
+                .collect();
+            let (asked, alive, fails) = (&mut self.asked, &mut self.alive, self.fails);
+            self.device.tend(&there, picked, now, |id| {
+                asked.push(id.map(str::to_owned));
+                *alive = Alive::default();
+                if fails {
+                    return Err("busy".to_owned());
+                }
+                Ok(((), alive.clone()))
+            });
+        }
+
+        fn asked(&mut self) -> Vec<Option<String>> {
+            std::mem::take(&mut self.asked)
+        }
+    }
+
+    fn at(begun: Instant, ms: u64) -> Instant {
+        begun + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn a_picked_device_that_goes_is_left_and_taken_again_once_it_is_back() {
+        let (mut bench, now) = (Bench::default(), Instant::now());
+        bench.tend(&["a", "b"], "", now);
+        assert_eq!(bench.asked(), [None], "the system's own");
+        bench.alive.turn();
+        bench.tend(&["a", "b"], "b", at(now, 10));
+        assert_eq!(bench.asked(), [Some("b".to_owned())], "at once");
+        bench.alive.turn();
+        bench.tend(&["a"], "b", at(now, 500));
+        assert_eq!(bench.asked(), [None], "it was pulled out");
+        bench.alive.turn();
+        bench.tend(&["a"], "b", at(now, 900));
+        assert!(bench.asked().is_empty());
+        bench.alive.turn();
+        bench.tend(&["a", "b"], "b", at(now, 1300));
+        assert_eq!(bench.asked(), [Some("b".to_owned())]);
+    }
+
+    #[test]
+    fn a_device_that_is_lost_or_stands_still_is_opened_anew_but_not_all_the_time() {
+        let (mut bench, now) = (Bench::default(), Instant::now());
+        bench.tend(&[], "", now);
+        for ms in (0..6000).step_by(100) {
+            bench.alive.turn();
+            bench.tend(&[], "", at(now, ms));
+        }
+        assert_eq!(bench.asked().len(), 1, "it works");
+        bench.alive.lose();
+        bench.tend(&[], "", at(now, 6000));
+        assert_eq!(bench.asked().len(), 1, "it said that it is lost");
+        for ms in (6100..8000).step_by(100) {
+            bench.tend(&[], "", at(now, ms));
+        }
+        assert!(bench.asked().is_empty(), "it may take a while to begin");
+        bench.tend(&[], "", at(now, 8100));
+        assert_eq!(bench.asked().len(), 1, "it said nothing");
+        bench.fails = true;
+        for ms in (10_200..15_200).step_by(100) {
+            bench.tend(&[], "", at(now, ms));
+        }
+        assert_eq!(bench.asked().len(), 5, "once a second");
+    }
+}

@@ -1,0 +1,73 @@
+--- a/src/event_loop.rs
++++ b/src/event_loop.rs
+@@ -115,7 +115,8 @@
+     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
+         let _span = tracing::debug_span!("winit::EventLoopBuilder::build").entered();
+ 
+-        if EVENT_LOOP_CREATED.swap(true, Ordering::Relaxed) {
++        // Selkies: Android makes an activity anew in the same process, and each has its own loop
++        if cfg!(not(android_platform)) && EVENT_LOOP_CREATED.swap(true, Ordering::Relaxed) {
+             return Err(EventLoopError::RecreationAttempt);
+         }
+ 
+--- a/src/platform_impl/android/mod.rs
++++ b/src/platform_impl/android/mod.rs
+@@ -287,9 +287,8 @@
+                     warn!("TODO: forward onStop notification to application");
+                 },
+                 MainEvent::Destroy => {
+-                    // XXX: maybe exit mainloop to drop things before being
+-                    // killed by the OS?
+-                    warn!("TODO: forward onDestroy notification to application");
++                    // Selkies: the system's thread waits in onDestroy until android_main returns
++                    self.window_target.p.exit();
+                 },
+                 MainEvent::InsetsChanged { .. } => {
+                     // XXX: how to forward this state to applications?
+--- a/src/platform_impl/linux/wayland/state.rs
++++ b/src/platform_impl/linux/wayland/state.rs
+@@ -10,6 +10,7 @@
+ use sctk::reexports::client::protocol::wl_output::WlOutput;
+ use sctk::reexports::client::protocol::wl_surface::WlSurface;
+ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
++use sctk::reexports::csd_frame::WindowState as XdgWindowState;
+ 
+ use sctk::compositor::{CompositorHandler, CompositorState};
+ use sctk::output::{OutputHandler, OutputState};
+@@ -23,6 +24,7 @@
+ use sctk::shm::{Shm, ShmHandler};
+ use sctk::subcompositor::SubcompositorState;
+ 
++use crate::event::WindowEvent;
+ use crate::platform_impl::wayland::event_loop::sink::EventSink;
+ use crate::platform_impl::wayland::output::MonitorHandle;
+ use crate::platform_impl::wayland::seat::{
+@@ -283,14 +285,25 @@
+         };
+ 
+         // Populate the configure to the window.
+-        self.window_compositor_updates[pos].resized |= self
++        let mut state = self
+             .windows
+             .get_mut()
+             .get_mut(&window_id)
+             .expect("got configure for dead window.")
+             .lock()
+-            .unwrap()
+-            .configure(configure, &self.shm, &self.subcompositor_state);
++            .unwrap();
++        // Selkies: the compositor says when nobody can see the window
++        let suspended = configure.state.contains(XdgWindowState::SUSPENDED);
++        let was = state
++            .last_configure
++            .as_ref()
++            .is_some_and(|last| last.state.contains(XdgWindowState::SUSPENDED));
++        self.window_compositor_updates[pos].resized |=
++            state.configure(configure, &self.shm, &self.subcompositor_state);
++        drop(state);
++        if suspended != was {
++            self.events_sink.push_window_event(WindowEvent::Occluded(suspended), window_id);
++        }
+ 
+         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
+         // users, since it can break a lot of things, thus it'll ask users to redraw instead.

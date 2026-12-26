@@ -19,7 +19,7 @@
 //! - `0x06`: Client-to-server webcam uplink `[0x06, codec, flags, payload...]`.
 //! - `0x07`: Server path-probe padding, dropped unread.
 //! - `0x08`: Lossless still-screen PNG tile, clear, or reset update matching Selkies
-//!   `still_message`.
+//!   `still_message`, or a part of one ([`crate::stills::Joiner`]).
 //! - `0x09`: Piece of a larger binary message (`PIECE_FIRST`, `PIECE_LAST`, `PIECE_STARVES`,
 //!   `PIECE_NARROWED`), reassembled up to [`MAX_REASSEMBLED_BYTES`].
 //!
@@ -28,8 +28,6 @@
 
 use std::io::{Read, Write};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -108,6 +106,10 @@ pub const STILL_KIND_CLEAR: u8 = 1;
 pub const STILL_KIND_RESET: u8 = 2;
 /// Still-screen `0x08` kind byte for a tile followed by more tiles in the same refresh.
 pub const STILL_KIND_TILE_MORE: u8 = 3;
+/// Still update kind of a part of a message, for a client that joins them.
+pub const STILL_KIND_PART: u8 = 4;
+/// Still update kind that ends a refresh whose last tile was not sent.
+pub const STILL_KIND_END: u8 = 5;
 
 /// Decodes the authoritative Selkies/pixelflux 4-bit codec nibble from a `0x04` header
 /// (`data[1] >> 4`).
@@ -710,6 +712,13 @@ pub fn parse_still_update(frame: &Bytes) -> Result<StillTileUpdate> {
 #[must_use]
 pub fn encode_still_update(update: &StillTileUpdate) -> Bytes {
     match update {
+        StillTileUpdate::End { stamp } => {
+            let mut buf = BytesMut::with_capacity(6);
+            buf.put_u8(OPCODE_STILL);
+            buf.put_u8(STILL_KIND_END);
+            buf.put_u32(*stamp);
+            buf.freeze()
+        }
         StillTileUpdate::Tile {
             stamp,
             frame_width,
@@ -1021,17 +1030,8 @@ pub enum ServerControlAction {
     },
     /// Server cursor image or visibility payload (`cursor,...`).
     CursorUpdate(String),
-    /// Server marked the next clipboard payload as secret (`clipboard_secret`).
-    ClipboardSecret,
-    /// Server clipboard text update.
-    ClipboardText {
-        /// Decoded clipboard text.
-        text: String,
-        /// Whether the server truncated the clipboard preview.
-        truncated: bool,
-        /// Whether the clipboard entry is marked secret.
-        secret: bool,
-    },
+    /// The message is one of the clipboard's, for a [`crate::input::ClipboardReceiver`].
+    Clipboard,
     /// Server requested gamepad rumble haptics (`0.0..=1.0`).
     GamepadRumble {
         /// Zero-based gamepad slot index.
@@ -1065,8 +1065,8 @@ pub enum ServerControlAction {
 ///
 /// Recognizes both Selkies' wire verbs (`_gz,1`, `_ping,<n>`, `_pong,<n>`, `_sent,<n>`, `ping`,
 /// `pong`, `AUTH_SUCCESS,{...}`, `ROLE_UPDATE,{...}`, `MK_ACCESS,0|1`, `cursor,{...}`,
-/// `clipboard,<b64>`, `clipboard_secret`, `system,{"action":"rumble,..."}`, `KILL ...`) and
-/// structured JSON messages (`server_settings`, `role`, `viewer_grants`, `cursor`, `clipboard`,
+/// `clipboard,<b64>` and the rest of the clipboard's, `system,{"action":"rumble,..."}`, `KILL ...`) and
+/// structured JSON messages (`server_settings`, `role`, `viewer_grants`, `cursor`,
 /// `rumble`, `ping`, `stream_resolution`). Unrecognized messages fall through to
 /// [`ServerControlAction::ControlText`].
 #[must_use]
@@ -1136,15 +1136,8 @@ pub fn parse_server_control(text: &str) -> ServerControlAction {
     if let Some(payload) = text.strip_prefix("cursor,") {
         return ServerControlAction::CursorUpdate(payload.to_owned());
     }
-    if text == "clipboard_secret" {
-        return ServerControlAction::ClipboardSecret;
-    }
-    if let Some(payload) = text.strip_prefix("clipboard,") {
-        return ServerControlAction::ClipboardText {
-            text: decode_clipboard_payload(payload),
-            truncated: false,
-            secret: false,
-        };
+    if text.starts_with("clipboard,") || text.starts_with("clipboard_") {
+        return ServerControlAction::Clipboard;
     }
     if let Some(rest) = text.strip_prefix("rumble,")
         && let Some(action) = parse_rumble_csv(rest)
@@ -1189,20 +1182,6 @@ pub fn parse_server_control(text: &str) -> ServerControlAction {
             }
             "cursor" => {
                 return ServerControlAction::CursorUpdate(text.to_owned());
-            }
-            "clipboard" => {
-                if let Some(clip_text) = map.get("text").and_then(Value::as_str) {
-                    let truncated = map
-                        .get("truncated")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let secret = map.get("secret").and_then(Value::as_bool).unwrap_or(false);
-                    return ServerControlAction::ClipboardText {
-                        text: clip_text.to_owned(),
-                        truncated,
-                        secret,
-                    };
-                }
             }
             "rumble" => {
                 if let Some(action) = parse_rumble_json(&map) {
@@ -1288,18 +1267,6 @@ fn parse_viewer_grants_map(map: &Map<String, Value>, fallback: &str) -> ServerCo
     } else {
         ServerControlAction::ControlText(fallback.to_owned())
     }
-}
-
-fn decode_clipboard_payload(payload: &str) -> String {
-    if payload.is_empty() {
-        return String::new();
-    }
-    if let Ok(decoded) = BASE64_STANDARD.decode(payload.as_bytes())
-        && let Ok(text) = String::from_utf8(decoded)
-    {
-        return text;
-    }
-    payload.to_owned()
 }
 
 fn clamp_rumble_motor(value: f64) -> f32 {
@@ -1800,26 +1767,13 @@ mod tests {
             ServerControlAction::CursorUpdate(r#"{"visible":true}"#.to_owned())
         );
 
-        // Clipboard (base64 Selkies wire & JSON)
-        let b64 = BASE64_STANDARD.encode("hello selkies");
-        assert_eq!(
-            parse_server_control(&format!("clipboard,{b64}")),
-            ServerControlAction::ClipboardText {
-                text: "hello selkies".to_owned(),
-                truncated: false,
-                secret: false,
-            }
-        );
-        assert_eq!(
-            parse_server_control(
-                r#"{"type":"clipboard","text":"secret-val","truncated":true,"secret":true}"#
-            ),
-            ServerControlAction::ClipboardText {
-                text: "secret-val".to_owned(),
-                truncated: true,
-                secret: true,
-            }
-        );
+        // Clipboard, whose messages its receiver reads
+        for message in ["clipboard,aGk=", "clipboard_secret", "clipboard_data,aGk="] {
+            assert_eq!(
+                parse_server_control(message),
+                ServerControlAction::Clipboard
+            );
+        }
 
         // Rumble (Selkies system action, direct CSV, and JSON)
         assert_eq!(

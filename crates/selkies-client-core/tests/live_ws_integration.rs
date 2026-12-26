@@ -158,10 +158,11 @@ async fn live_ws_tofu_streams_and_decodes_real_h264_jpeg_still_and_audio() {
             }
             TransportEvent::VideoFrame(vf) => {
                 let start = std::time::Instant::now();
-                if let Ok(Some(mut frame)) = decoder.decode_video(&vf) {
-                    let _ = still.composite_onto(&mut frame.pixels, frame.width, frame.height);
+                if let Ok(Some(frame)) = decoder.decode_video(&vf) {
+                    let mut pixels = frame.pixels().to_vec();
+                    let _ = still.composite_onto(&mut pixels, frame.width, frame.height);
                     assert!(frame.width > 0 && frame.height > 0);
-                    assert!(frame.pixels.iter().any(|&b| b != 0));
+                    assert!(pixels.iter().any(|&b| b != 0));
                     let decode_ms = start.elapsed().as_secs_f32() * 1000.0;
                     let _ = transport.send_frame_ack(vf.frame_id, decode_ms).await;
                     if !decoded_h264 {
@@ -184,9 +185,12 @@ async fn live_ws_tofu_streams_and_decodes_real_h264_jpeg_still_and_audio() {
                 }
             }
             TransportEvent::JpegStripe(js) => {
-                if let Ok(frame) = decoder.decode_jpeg_stripe(&js) {
+                if let Ok(frame) = decoder
+                    .draw_jpeg_stripe(&js)
+                    .and_then(|()| decoder.jpeg_picture())
+                {
                     assert!(frame.width > 0 && frame.height > 0);
-                    assert!(frame.pixels.iter().any(|&b| b != 0));
+                    assert!(frame.pixels().iter().any(|&b| b != 0));
                     if !decoded_jpeg {
                         decoded_jpeg = true;
                         eprintln!(

@@ -17,10 +17,92 @@ use std::io::Cursor;
 use png::{ColorType, Decoder, Limits, Transformations};
 
 use crate::decode::frame::{MAX_DECODED_DIMENSION, checked_rgba_buffer_len, validate_dimensions};
+use crate::stills::StillChange;
 use crate::types::{ClientCoreError, Result, StillTileUpdate};
 
 /// Maximum memory budget allocated by `png::Decoder` for a single still tile (64 MiB).
 const MAX_PNG_DECODE_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
+/// A tile's pixels, and where in the frame they go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawnTile {
+    stamp: u32,
+    frame: (u32, u32),
+    at: (u32, u32),
+    size: (u32, u32),
+    pixels: Vec<u8>,
+}
+
+impl DrawnTile {
+    /// Decodes a tile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientCoreError::Codec`] for one whose picture is broken or does not fit the
+    /// frame, or an update that is no tile.
+    pub fn decode(update: &StillTileUpdate) -> Result<Self> {
+        let StillTileUpdate::Tile {
+            stamp,
+            frame_width,
+            frame_height,
+            rect,
+            png,
+            ..
+        } = update
+        else {
+            return Err(ClientCoreError::Codec("no tile".to_owned()));
+        };
+        let width = u32::from(*frame_width);
+        let height = u32::from(*frame_height);
+        validate_dimensions(width, height)?;
+        if png.is_empty() {
+            return Err(ClientCoreError::Codec(
+                "empty PNG still tile payload".to_owned(),
+            ));
+        }
+
+        let rx = u32::from(rect[0]);
+        let ry = u32::from(rect[1]);
+        let rw = u32::from(rect[2]);
+        let rh = u32::from(rect[3]);
+        if rx >= width || ry >= height {
+            return Err(ClientCoreError::Codec(format!(
+                "still tile origin ({rx}, {ry}) is outside {width}x{height} frame"
+            )));
+        }
+        if rw > 0 && rx.checked_add(rw).is_none_or(|end| end > width) {
+            return Err(ClientCoreError::Codec(format!(
+                "still tile rect [{rx}, {ry}, {rw}, {rh}] exceeds frame width {width}"
+            )));
+        }
+        if rh > 0 && ry.checked_add(rh).is_none_or(|end| end > height) {
+            return Err(ClientCoreError::Codec(format!(
+                "still tile rect [{rx}, {ry}, {rw}, {rh}] exceeds frame height {height}"
+            )));
+        }
+
+        let (tile_w, tile_h, tile_rgba) = decode_png_rgba8(png)?;
+        if rx.checked_add(tile_w).is_none_or(|end| end > width)
+            || ry.checked_add(tile_h).is_none_or(|end| end > height)
+        {
+            return Err(ClientCoreError::Codec(format!(
+                "decoded PNG tile {tile_w}x{tile_h} at ({rx}, {ry}) exceeds {width}x{height} frame"
+            )));
+        }
+        if (rw > 0 && tile_w != rw) || (rh > 0 && tile_h != rh) {
+            return Err(ClientCoreError::Codec(format!(
+                "decoded PNG tile {tile_w}x{tile_h} disagrees with header rect {rw}x{rh}"
+            )));
+        }
+        Ok(Self {
+            stamp: *stamp,
+            frame: (width, height),
+            at: (rx, ry),
+            size: (tile_w, tile_h),
+            pixels: tile_rgba,
+        })
+    }
+}
 
 /// Maintains the lossless RGBA8 still-screen overlay and active-pixel mask for one display stream.
 ///
@@ -135,66 +217,32 @@ impl StillOverlayCompositor {
                 self.last_stamp = *stamp;
                 Ok(())
             }
-            StillTileUpdate::Tile {
-                stamp,
-                frame_width,
-                frame_height,
-                rect,
-                png,
-                ..
-            } => {
-                let width = u32::from(*frame_width);
-                let height = u32::from(*frame_height);
-                validate_dimensions(width, height)?;
-                if png.is_empty() {
-                    return Err(ClientCoreError::Codec(
-                        "empty PNG still tile payload".to_owned(),
-                    ));
-                }
-
-                let rx = u32::from(rect[0]);
-                let ry = u32::from(rect[1]);
-                let rw = u32::from(rect[2]);
-                let rh = u32::from(rect[3]);
-                if rx >= width || ry >= height {
-                    return Err(ClientCoreError::Codec(format!(
-                        "still tile origin ({rx}, {ry}) is outside {width}x{height} frame"
-                    )));
-                }
-                if rw > 0 && rx.checked_add(rw).is_none_or(|end| end > width) {
-                    return Err(ClientCoreError::Codec(format!(
-                        "still tile rect [{rx}, {ry}, {rw}, {rh}] exceeds frame width {width}"
-                    )));
-                }
-                if rh > 0 && ry.checked_add(rh).is_none_or(|end| end > height) {
-                    return Err(ClientCoreError::Codec(format!(
-                        "still tile rect [{rx}, {ry}, {rw}, {rh}] exceeds frame height {height}"
-                    )));
-                }
-
-                let (tile_w, tile_h, tile_rgba) = decode_png_rgba8(png)?;
-                if rx.checked_add(tile_w).is_none_or(|end| end > width)
-                    || ry.checked_add(tile_h).is_none_or(|end| end > height)
-                {
-                    return Err(ClientCoreError::Codec(format!(
-                        "decoded PNG tile {tile_w}x{tile_h} at ({rx}, {ry}) exceeds {width}x{height} frame"
-                    )));
-                }
-                if (rw > 0 && tile_w != rw) || (rh > 0 && tile_h != rh) {
-                    return Err(ClientCoreError::Codec(format!(
-                        "decoded PNG tile {tile_w}x{tile_h} disagrees with header rect {rw}x{rh}"
-                    )));
-                }
-
-                if self.width != width || self.height != height {
-                    self.reset_canvas(width, height)?;
-                }
-
-                self.blit_tile(rx, ry, tile_w, tile_h, &tile_rgba);
-                self.last_stamp = *stamp;
-                Ok(())
-            }
+            StillTileUpdate::End { .. } => Ok(()),
+            StillTileUpdate::Tile { .. } => self.draw(&DrawnTile::decode(update)?),
         }
+    }
+
+    /// Does one thing to the still picture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientCoreError::Codec`] where the frame is of no size a picture has.
+    pub fn change(&mut self, change: &StillChange) -> Result<()> {
+        match change {
+            StillChange::Tile(tile) => self.draw(tile),
+            StillChange::Without(update) => self.apply(update),
+        }
+    }
+
+    /// Lays a tile over the picture.
+    fn draw(&mut self, tile: &DrawnTile) -> Result<()> {
+        if (self.width, self.height) != tile.frame {
+            self.reset_canvas(tile.frame.0, tile.frame.1)?;
+        }
+        let ((x, y), (width, height)) = (tile.at, tile.size);
+        self.blit_tile(x, y, width, height, &tile.pixels);
+        self.last_stamp = tile.stamp;
+        Ok(())
     }
 
     fn clear_rect(&mut self, rect: [u16; 4]) {

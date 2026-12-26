@@ -7,13 +7,17 @@
 //! Keyboard, pointer, configurable grab shortcut, gamepad, and clipboard state engines.
 
 pub mod clipboard;
+pub mod copies;
 pub mod encoder;
+pub mod fingers;
 pub mod gamepad;
 pub mod grab;
+pub mod keyboard;
+pub mod wheel;
 
 pub use clipboard::{
-    CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardEncoder, ClipboardPayload,
-    ClipboardReceiver,
+    CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardContent, ClipboardEncoder,
+    ClipboardPayload, ClipboardReceiver,
 };
 pub use encoder::{
     MOUSE_BUTTON_ERASER, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_PRIMARY, MOUSE_BUTTON_SCROLL_DOWN,
@@ -21,6 +25,7 @@ pub use encoder::{
     MOUSE_BUTTON_SECONDARY, PEN_FLAG_CONTACT, PEN_FLAG_ERASER, PEN_FLAG_OUT_OF_RANGE,
     PenSampleInput, RateControlMode,
 };
+pub use fingers::{FingerPhase, Fingers, Way};
 pub use gamepad::{
     DEFAULT_CHANGE_EPSILON, DEFAULT_STICK_DEADZONE, GamepadSnapshot, GamepadStateTracker,
     MAX_GAMEPAD_SLOTS, MAX_RUMBLE_DURATION_MS, RumbleCommand, STANDARD_AXIS_COUNT,
@@ -30,3 +35,4 @@ pub use grab::{
     GrabAction, GrabController, GrabKey, GrabKeyEvent, GrabPreset, GrabShortcut, KeyTransition,
     ModifierMask,
 };
+pub use wheel::{Turn, Wheel};

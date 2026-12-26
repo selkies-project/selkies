@@ -427,6 +427,11 @@ impl GrabController {
         self.modifier_chord_armed = false;
     }
 
+    /// Takes or gives up the grab without its shortcut.
+    pub const fn set_grabbed(&mut self, grabbed: bool) {
+        self.grabbed = grabbed;
+    }
+
     /// Returns `true` when input is currently grabbed by the remote session.
     #[must_use]
     pub const fn is_grabbed(&self) -> bool {

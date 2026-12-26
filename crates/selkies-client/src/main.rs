@@ -12,6 +12,10 @@
 //! `--open-file`, registers or removes opt-in OS URL/MIME handlers via `--register-handlers` /
 //! `--unregister-handlers`, and preserves the headless NDJSON `--agent` UI automation loop.
 
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod console;
+
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,7 +26,8 @@ use selkies_app::handlers::{
     HandlerOptions, HandoffIntent, parse_handoff_file, parse_handoff_url, register_handlers,
     unregister_handlers,
 };
-use selkies_client_core::{AuthConfig, ClientConfig};
+use selkies_client_core::decode::Abilities;
+use selkies_client_core::{AuthConfig, ClientConfig, TransportChoice};
 use selkies_sealskin::ServerProfile;
 use selkies_ui::agent::{dispatch_line, format_reply_line};
 use selkies_ui::contract::{UI_ABI_VERSION, UiShellId};
@@ -34,9 +39,12 @@ struct LaunchArgs {
     data_dir: Option<PathBuf>,
     direct_connect: Option<ClientConfig>,
     sealskin: Option<SealSkinLaunchConfig>,
+    /// Whether where to connect comes from a link or a file, not from who started the program.
+    linked: bool,
     shell: Option<UiShellId>,
     fullscreen: bool,
     grab_shortcut: Option<String>,
+    seamless: bool,
 }
 
 /// Parsed CLI invocation intent for `selkies-client`.
@@ -44,6 +52,7 @@ struct LaunchArgs {
 enum CliAction {
     PrintHelp,
     PrintVersion,
+    PrintDecoders,
     RunAgent,
     RegisterHandlers {
         dry_run: bool,
@@ -69,6 +78,7 @@ fn usage_text() -> String {
          \x20 {name} --register-handlers [--dry-run]       Opt-in OS selkies:// handler registration\n\
          \x20 {name} --unregister-handlers [--dry-run]     Remove OS selkies:// handler registration\n\
          \x20 {name} --agent                               Headless NDJSON UI audit loop\n\
+         \x20 {name} --decoders                            What this device decodes, and how\n\
          \x20 {name} --help | --version\n\
          \n\
          Options:\n\
@@ -76,12 +86,16 @@ fn usage_text() -> String {
          \x20 --password <pass>         HTTP Basic password for --connect\n\
          \x20 --token <tok>             Session token for --connect\n\
          \x20 --display <id>            Target display ID (default: primary)\n\
-         \x20 --pin <sha256:...>        Pin exact server TLS certificate SHA-256 fingerprint\n\
+         \x20 --transport <automatic|webtransport|webrtc|websockets>\n\
+         \x20                           Transport wanted for --connect (default: the server's)\n\
+         \x20 --fingerprint <sha256:...> (or --pin)\n\
+         \x20                           Trust the server's certificate with this SHA-256 fingerprint alone\n\
          \x20 --app-key <key>           SealSkin Application Key for --sealskin\n\
          \x20 --key-file <path>         SealSkin Key-File E2EE v2 path for --sealskin\n\
          \x20 --launch <app_id>         SealSkin app ID to launch immediately\n\
          \x20 --shell <tactile|aura|vector01|pulse>\n\
          \x20 --fullscreen              Start directly in borderless fullscreen\n\
+         \x20 --seamless                Show the session's windows as windows of this desktop\n\
          \x20 --grab-shortcut <spec>    Keyboard grab/fullscreen release chord (default: Ctrl+Alt+G)\n\
          \x20 --data-dir <dir>          Override encrypted vault and preferences directory",
         name = info.name,
@@ -127,11 +141,13 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
     let mut token: Option<String> = None;
     let mut display_id: Option<String> = None;
     let mut tls_pin: Option<String> = None;
+    let mut transport: Option<TransportChoice> = None;
     let mut app_key: Option<String> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut launch_app: Option<String> = None;
     let mut shell: Option<UiShellId> = None;
     let mut fullscreen = false;
+    let mut seamless = false;
     let mut grab_shortcut: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut register = false;
@@ -142,11 +158,13 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         match arg {
             "-h" | "--help" => return Ok(CliAction::PrintHelp),
             "-V" | "--version" => return Ok(CliAction::PrintVersion),
+            "--decoders" => return Ok(CliAction::PrintDecoders),
             "--agent" => return Ok(CliAction::RunAgent),
             "--register-handlers" => register = true,
             "--unregister-handlers" => unregister = true,
             "--dry-run" => dry_run = true,
             "--fullscreen" => fullscreen = true,
+            "--seamless" => seamless = true,
             "--connect" => {
                 let val = next_value(&mut args, "--connect")?;
                 connect_url = Some(val);
@@ -157,6 +175,11 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
             }
             "--open-url" => {
                 let val = next_value(&mut args, "--open-url")?;
+                // A system puts a link's text in the command line, where a quote in it could end
+                // the argument and begin others.
+                if val.starts_with("selkies:") && args.next().is_some() {
+                    return Err("nothing may follow the link of --open-url".to_owned());
+                }
                 open_url = Some(val);
             }
             "--open-file" => {
@@ -179,7 +202,13 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
                 }
                 display_id = Some(val);
             }
-            "--pin" => {
+            "--transport" => {
+                let val = next_value(&mut args, "--transport")?;
+                let choice = TransportChoice::parse(&val);
+                transport =
+                    Some(choice.ok_or_else(|| format!("invalid --transport value: {val:?}"))?);
+            }
+            "--pin" | "--fingerprint" => {
                 tls_pin = Some(next_value(&mut args, "--pin")?);
             }
             "--app-key" => {
@@ -227,6 +256,12 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
             applications_dir: data_dir,
         });
     }
+
+    if open_file.is_some() && (connect_url.is_some() || sealskin_url.is_some()) {
+        return Err("--open-file cannot be combined with --connect or --sealskin".to_owned());
+    }
+    let linked = connect_url.is_none() && sealskin_url.is_none();
+    let linked = linked && (open_file.is_some() || open_url.is_some());
 
     let mut direct_connect: Option<ClientConfig> = None;
     let mut sealskin: Option<SealSkinLaunchConfig> = None;
@@ -326,6 +361,10 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         }
     }
 
+    if let (Some(cfg), Some(choice)) = (direct_connect.as_mut(), transport) {
+        cfg.transport_choice = choice;
+    }
+
     if let Some(url) = sealskin_url {
         let profile = ServerProfile::new("CLI", url);
         sealskin = Some(SealSkinLaunchConfig {
@@ -341,9 +380,11 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         data_dir,
         direct_connect,
         sealskin,
+        linked,
         shell,
         fullscreen,
         grab_shortcut,
+        seamless,
     })))
 }
 
@@ -355,11 +396,12 @@ fn next_value<'a>(args: &mut impl Iterator<Item = &'a str>, flag: &str) -> Resul
 }
 
 fn main() -> ExitCode {
+    console::attach();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match parse_cli(args.iter().map(String::as_str)) {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("{err}");
+            console::fail(&err);
             return ExitCode::FAILURE;
         }
     };
@@ -371,6 +413,10 @@ fn main() -> ExitCode {
         }
         CliAction::PrintVersion => {
             println!("{}", version_text());
+            ExitCode::SUCCESS
+        }
+        CliAction::PrintDecoders => {
+            print!("{}", Abilities::ours().table());
             ExitCode::SUCCESS
         }
         CliAction::RunAgent => {
@@ -429,40 +475,29 @@ fn main() -> ExitCode {
                 data_dir,
                 direct_connect,
                 sealskin,
+                linked,
                 shell,
                 fullscreen,
                 grab_shortcut,
+                seamless,
             } = *launch;
-            #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
-            {
-                let cfg = selkies_app::desktop::DesktopLaunchConfig {
-                    data_dir,
-                    direct_connect,
-                    sealskin,
-                    shell,
-                    fullscreen,
-                    grab_shortcut,
-                };
-                match selkies_app::desktop::run_desktop_app(cfg) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(err) => {
-                        eprintln!("selkies-client error: {err}");
-                        ExitCode::FAILURE
-                    }
+            console::start_log(&selkies_app::vault::resolve_data_dir(data_dir.as_deref()));
+            let cfg = selkies_app::desktop::DesktopLaunchConfig {
+                data_dir,
+                direct_connect,
+                sealskin,
+                linked,
+                shell,
+                fullscreen,
+                grab_shortcut,
+                seamless,
+            };
+            match selkies_app::desktop::run_desktop_app(cfg) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    console::fail(&format!("selkies-client error: {err}"));
+                    ExitCode::FAILURE
                 }
-            }
-            #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
-            {
-                let _ = (
-                    data_dir,
-                    direct_connect,
-                    sealskin,
-                    shell,
-                    fullscreen,
-                    grab_shortcut,
-                );
-                eprintln!("desktop window runner is unavailable on mobile/wasm targets");
-                ExitCode::FAILURE
             }
         }
     }
@@ -485,6 +520,10 @@ mod tests {
         assert_eq!(
             parse_cli(["--agent"].into_iter()).expect("agent"),
             CliAction::RunAgent
+        );
+        assert_eq!(
+            parse_cli(["--decoders"].into_iter()).expect("decoders"),
+            CliAction::PrintDecoders
         );
         assert!(usage_text().contains("Usage:"));
         assert!(version_text().starts_with("selkies-client "));
@@ -514,6 +553,7 @@ mod tests {
                 "--shell",
                 "aura",
                 "--fullscreen",
+                "--seamless",
                 "--grab-shortcut",
                 "Right Ctrl",
                 "--data-dir",
@@ -524,6 +564,7 @@ mod tests {
         .expect("parse --connect");
         match direct {
             CliAction::LaunchDesktop(args) => {
+                assert!(!args.linked, "who started the program said where to");
                 let cfg = args.direct_connect.expect("direct config");
                 assert_eq!(cfg.endpoint, "https://10.0.0.5:3001");
                 assert_eq!(
@@ -535,6 +576,7 @@ mod tests {
                 );
                 assert_eq!(args.shell, Some(UiShellId::Aura));
                 assert!(args.fullscreen);
+                assert!(args.seamless);
                 assert_eq!(args.grab_shortcut.as_deref(), Some("Right Ctrl"));
                 assert_eq!(args.data_dir, Some(PathBuf::from("/tmp/selkies-test")));
             }
@@ -581,6 +623,10 @@ mod tests {
 
     #[test]
     fn cli_parses_open_url_handoff_intent() {
+        let link = "selkies://10.0.0.8:3001";
+        let injected = ["--open-url", link, "--data-dir", "elsewhere"];
+        assert!(parse_cli(injected.into_iter()).is_err());
+        assert!(parse_cli(["--data-dir", "own", "--open-url", link].into_iter()).is_ok());
         let action = parse_cli(
             [
                 "--open-url",
@@ -591,6 +637,7 @@ mod tests {
         .expect("parse --open-url");
         match action {
             CliAction::LaunchDesktop(args) => {
+                assert!(args.linked);
                 let cfg = args.direct_connect.expect("direct config");
                 assert_eq!(cfg.endpoint, "https://10.0.0.8:3001");
                 assert_eq!(

@@ -28,10 +28,10 @@ pub const MOUSE_BUTTON_PRIMARY: u32 = 1 << 0;
 pub const MOUSE_BUTTON_MIDDLE: u32 = 1 << 1;
 /// Wire button mask bit for the secondary (right) mouse button.
 pub const MOUSE_BUTTON_SECONDARY: u32 = 1 << 2;
-/// Wire button mask bit for vertical scroll up (with magnitude > 0) or browser back (magnitude == 0).
-pub const MOUSE_BUTTON_SCROLL_UP: u32 = 1 << 3;
-/// Wire button mask bit for vertical scroll down (with magnitude > 0) or browser forward (magnitude == 0).
-pub const MOUSE_BUTTON_SCROLL_DOWN: u32 = 1 << 4;
+/// Wire button mask bit for vertical scroll down (with magnitude > 0) or browser back (magnitude == 0).
+pub const MOUSE_BUTTON_SCROLL_DOWN: u32 = 1 << 3;
+/// Wire button mask bit for vertical scroll up (with magnitude > 0) or browser forward (magnitude == 0).
+pub const MOUSE_BUTTON_SCROLL_UP: u32 = 1 << 4;
 /// Wire button mask bit for pen eraser contact.
 pub const MOUSE_BUTTON_ERASER: u32 = 1 << 5;
 /// Wire button mask bit for horizontal scroll left.
@@ -261,22 +261,16 @@ pub fn video_bitrate(kbps: u32) -> String {
     format!("vb,{kbps}")
 }
 
-/// Formats a target audio bitrate change (`ab,<kbps>`).
+/// Formats a target audio bitrate change (`ab,<bps>`).
 #[must_use]
-pub fn audio_bitrate(kbps: u32) -> String {
-    format!("ab,{kbps}")
+pub fn audio_bitrate(bps: u32) -> String {
+    format!("ab,{bps}")
 }
 
 /// Formats a target stream framerate update (`_arg_fps,<fps>`).
 #[must_use]
 pub fn target_fps(fps: u32) -> String {
     format!("_arg_fps,{fps}")
-}
-
-/// Formats an encoder selection or client frame-rate metric verb (`_f,<value>`).
-#[must_use]
-pub fn encoder_verb(encoder: &str) -> String {
-    format!("_f,{encoder}")
 }
 
 /// Formats a client measured frame-rate report (`_f,<fps>`).
@@ -354,9 +348,8 @@ mod tests {
         assert_eq!(scaling_ratio(1.5), "s,1.5");
         assert_eq!(scaling_ratio(2.0), "s,2");
         assert_eq!(video_bitrate(8000), "vb,8000");
-        assert_eq!(audio_bitrate(128), "ab,128");
+        assert_eq!(audio_bitrate(128_000), "ab,128000");
         assert_eq!(target_fps(60), "_arg_fps,60");
-        assert_eq!(encoder_verb("h264enc"), "_f,h264enc");
         assert_eq!(client_fps(59), "_f,59");
         assert_eq!(rate_control_mode(RateControlMode::Cbr), "_rc,cbr");
         assert_eq!(rate_control_mode(RateControlMode::Crf), "_rc,crf");

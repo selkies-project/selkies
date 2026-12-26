@@ -9,30 +9,82 @@
 //!
 //! Combines the encrypted local configuration and credential vault ([`vault`]), strictly opt-in OS
 //! URL/MIME handler registration and handoff parsing ([`handlers`]), borderless desktop floating
-//! chrome and zero-allocation CPU compositor ([`chrome`]), hardware-accelerated OpenGL / OpenGL ES
-//! GPU presentation (`gpu_gl` on Linux/Windows/BSD desktop targets), cross-platform audio playback
+//! chrome and zero-allocation CPU compositor ([`chrome`]), drawing with the graphics card (`gpu`,
+//! with OpenGL or, on Apple's systems, Metal), cross-platform audio playback
 //! and microphone uplink ([`audio_io`]), gamepad polling and rumble ([`gamepad_io`]), OS clipboard
 //! synchronization ([`clipboard_io`]), platform-agnostic session orchestration ([`front`]),
-//! multi-window desktop `winit` hosting with OpenGL GPU acceleration and automatic `softbuffer`
-//! fallback (`desktop`), and mobile host helpers ([`mobile`]).
+//! multi-window desktop `winit` hosting that draws with the graphics card and falls back to
+//! `softbuffer` (`desktop`), and mobile host helpers ([`mobile`]).
 
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+mod aids;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[path = "aids_phone.rs"]
+mod aids;
 pub mod audio_io;
+#[cfg(not(target_family = "wasm"))]
+mod awake;
 pub mod chrome;
 pub mod clipboard_io;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+pub mod clipboard_local;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod clipboard_phone;
+#[cfg(all(
+    unix,
+    not(any(target_os = "android", target_os = "ios", target_os = "macos"))
+))]
+mod clipboard_x11;
+#[cfg(target_os = "linux")]
+mod compositor;
+pub mod consent;
+mod copied;
+#[cfg(not(target_family = "wasm"))]
 pub mod desktop;
+mod failure;
 pub mod front;
 pub mod gamepad_io;
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "macos",
-    target_family = "wasm"
-)))]
+#[cfg(not(target_family = "wasm"))]
+pub mod gpu;
+#[cfg(not(any(target_os = "ios", target_os = "macos", target_family = "wasm")))]
 pub mod gpu_gl;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub mod gpu_metal;
 pub mod handlers;
+#[cfg(not(target_family = "wasm"))]
+mod hold;
+pub mod keep;
+#[cfg(not(target_family = "wasm"))]
+pub mod keys;
 pub mod mobile;
+#[cfg(target_os = "linux")]
+mod motion_x11;
+#[cfg(not(target_family = "wasm"))]
+pub mod painter;
+#[cfg(any(target_os = "android", test))]
+mod permission;
+pub mod picture;
+#[cfg(not(target_family = "wasm"))]
+pub mod place;
+#[cfg(not(target_family = "wasm"))]
+pub mod seamless;
+pub mod sent;
+#[cfg(not(target_family = "wasm"))]
+mod soft_keys;
+#[cfg(not(target_family = "wasm"))]
+mod sound_devices;
+#[cfg(target_os = "ios")]
+mod sound_session;
+#[cfg(not(target_family = "wasm"))]
+pub mod surface;
+#[cfg(not(target_family = "wasm"))]
+pub mod system_type;
+pub mod taken;
 pub mod vault;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+mod voice;
+#[cfg(target_os = "android")]
+mod writing;
 
 pub use selkies_ui::contract::{ClientCapabilities, ShellPolicy};
 

@@ -18,17 +18,17 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::decode::VideoDecoder;
+use crate::decode::color::{PlaneBuffer, PlaneLayout, Planes};
 use crate::decode::frame::{
-    DecodedFrame, DecoderBackend, MAX_DECODED_DIMENSION, MAX_ENCODED_PAYLOAD_BYTES, PixelFormat,
-    checked_rgba_buffer_len, i420_to_rgba8, validate_dimensions,
+    DecodedFrame, DecoderBackend, MAX_DECODED_DIMENSION, MAX_ENCODED_PAYLOAD_BYTES, Picture,
+    checked_rgba_buffer_len, validate_dimensions,
 };
 use crate::types::{ClientCoreError, EncodedJpegStripe, EncodedVideoFrame, Result, VideoCodec};
 
 /// Permissive BSD-2-Clause software H.264 decoder powered by Cisco OpenH264.
 ///
 /// Decodes H.264 Annex-B access units (including combined SPS/PPS + IDR keyframes as well as
-/// standalone NAL units and P-frames) into I420 and converts them to RGBA8 through the SIMD
-/// [`i420_to_rgba8`] pipeline.
+/// standalone NAL units and P-frames).
 pub struct OpenH264Decoder {
     decoder: Decoder,
 }
@@ -95,37 +95,24 @@ impl VideoDecoder for OpenH264Decoder {
             .map_err(|_| ClientCoreError::Codec("OpenH264 height exceeds u32".to_owned()))?;
         validate_dimensions(width, height)?;
 
-        let (y_stride_usize, u_stride_usize, v_stride_usize) = yuv.strides();
-        let y_stride = u32::try_from(y_stride_usize)
-            .map_err(|_| ClientCoreError::Codec("OpenH264 Y stride exceeds u32".to_owned()))?;
-        let u_stride = u32::try_from(u_stride_usize)
-            .map_err(|_| ClientCoreError::Codec("OpenH264 U stride exceeds u32".to_owned()))?;
-        let v_stride = u32::try_from(v_stride_usize)
-            .map_err(|_| ClientCoreError::Codec("OpenH264 V stride exceeds u32".to_owned()))?;
-
-        let pixels = i420_to_rgba8(
-            yuv.y(),
-            y_stride,
-            yuv.u(),
-            u_stride,
-            yuv.v(),
-            v_stride,
+        let (y_stride, u_stride, v_stride) = yuv.strides();
+        let planes = PlaneBuffer::copy(&Planes {
             width,
             height,
-        )?;
-        let (stride, _) = checked_rgba_buffer_len(width, height)?;
-        let pts_us = yuv.timestamp().as_millis().saturating_mul(1000);
-
-        Ok(Some(DecodedFrame {
-            width,
-            height,
-            stride,
-            format: PixelFormat::Rgba8,
-            pixels,
-            frame_id: frame.frame_id,
-            pts_us,
-            backend: DecoderBackend::SoftwareOpenH264,
-        }))
+            layout: PlaneLayout::default(),
+            planes: [
+                (yuv.y(), y_stride),
+                (yuv.u(), u_stride),
+                (yuv.v(), v_stride),
+            ],
+        })?;
+        DecodedFrame::new(
+            (width, height),
+            frame.frame_id,
+            DecoderBackend::SoftwareOpenH264,
+            Picture::Planes(Box::new(planes)),
+        )
+        .map(Some)
     }
 
     fn backend(&self) -> DecoderBackend {
@@ -187,13 +174,13 @@ impl JpegStripeAssembler {
     }
 
     /// Decodes one [`EncodedJpegStripe`] and blits it onto the persistent RGBA8 canvas at
-    /// `stripe.stripe_y`, returning the updated full-frame [`DecodedFrame`].
+    /// `stripe.stripe_y`; [`Self::picture`] is the frame its stripes make.
     ///
     /// # Errors
     ///
     /// Returns [`ClientCoreError::Codec`] if the payload is empty, corrupt, truncated, or if
     /// `stripe_y + stripe_height` exceeds [`MAX_DECODED_DIMENSION`].
-    pub fn decode_stripe(&mut self, stripe: &EncodedJpegStripe) -> Result<DecodedFrame> {
+    pub fn draw_stripe(&mut self, stripe: &EncodedJpegStripe) -> Result<()> {
         if stripe.payload.is_empty() {
             return Err(ClientCoreError::Codec(
                 "empty JPEG stripe payload".to_owned(),
@@ -270,18 +257,21 @@ impl JpegStripeAssembler {
 
         self.canvas[dst_start..dst_end].copy_from_slice(&stripe_pixels);
         self.last_frame_id = stripe.frame_id;
+        Ok(())
+    }
 
-        let (canvas_stride, _) = checked_rgba_buffer_len(self.width, self.height)?;
-        Ok(DecodedFrame {
-            width: self.width,
-            height: self.height,
-            stride: canvas_stride,
-            format: PixelFormat::Rgba8,
-            pixels: self.canvas.clone(),
-            frame_id: stripe.frame_id,
-            pts_us: 0,
-            backend: DecoderBackend::SoftwareJpeg,
-        })
+    /// The canvas as the stripes so far left it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientCoreError::Codec`] where none has come yet.
+    pub fn picture(&self) -> Result<DecodedFrame> {
+        DecodedFrame::new(
+            (self.width, self.height),
+            self.last_frame_id,
+            DecoderBackend::SoftwareJpeg,
+            Picture::Rgba(self.canvas.clone()),
+        )
     }
 }
 
@@ -298,7 +288,8 @@ impl VideoDecoder for JpegStripeAssembler {
             stripe_y: frame.stripe_y,
             payload: frame.payload.clone(),
         };
-        self.decode_stripe(&stripe).map(Some)
+        self.draw_stripe(&stripe)?;
+        self.picture().map(Some)
     }
 
     fn backend(&self) -> DecoderBackend {
@@ -507,9 +498,7 @@ mod tests {
             .expect("expected RGBA8 output for IDR");
         assert_eq!(decoded0.width, 64);
         assert_eq!(decoded0.height, 48);
-        assert_eq!(decoded0.stride, 64 * 4);
-        assert_eq!(decoded0.format, PixelFormat::Rgba8);
-        assert_eq!(decoded0.pixels.len(), 64 * 48 * 4);
+        assert_eq!(decoded0.pixels().len(), 64 * 48 * 4);
         assert_eq!(decoded0.frame_id, 1);
         assert_eq!(decoded0.backend, DecoderBackend::SoftwareOpenH264);
 
@@ -541,39 +530,40 @@ mod tests {
 
         // Top stripe: 32x16 red (Y=76, Cb=85, Cr=255) at stripe_y=0.
         let top_jpeg = encode_solid_jpeg(32, 16, 76, 85, 255);
-        let first = assembler
-            .decode_stripe(&EncodedJpegStripe {
+        assembler
+            .draw_stripe(&EncodedJpegStripe {
                 frame_id: 10,
                 stripe_y: 0,
                 payload: top_jpeg,
             })
             .expect("decode top stripe");
+        let first = assembler.picture().expect("a picture");
         assert_eq!(first.width, 32);
         assert_eq!(first.height, 16);
         assert_eq!(first.backend, DecoderBackend::SoftwareJpeg);
 
         // Bottom stripe: 32x16 blue (Y=29, Cb=255, Cr=107) at stripe_y=16.
         let bottom_jpeg = encode_solid_jpeg(32, 16, 29, 255, 107);
-        let full = assembler
-            .decode_stripe(&EncodedJpegStripe {
+        assembler
+            .draw_stripe(&EncodedJpegStripe {
                 frame_id: 10,
                 stripe_y: 16,
                 payload: bottom_jpeg,
             })
             .expect("decode bottom stripe");
+        let full = assembler.picture().expect("a picture");
         assert_eq!(full.width, 32);
         assert_eq!(full.height, 32);
-        assert_eq!(full.stride, 32 * 4);
-        assert_eq!(full.pixels.len(), 32 * 32 * 4);
+        assert_eq!(full.pixels().len(), 32 * 32 * 4);
 
         // Verify top stripe rows (0..16) remain strongly red.
-        let top_px = &full.pixels[(8 * 32 + 16) * 4..(8 * 32 + 16) * 4 + 4];
+        let top_px = &full.pixels()[(8 * 32 + 16) * 4..(8 * 32 + 16) * 4 + 4];
         assert!(top_px[0] > 200, "top R should be high: {top_px:?}");
         assert!(top_px[2] < 40, "top B should be low: {top_px:?}");
         assert_eq!(top_px[3], 255);
 
         // Verify bottom stripe rows (16..32) are strongly blue.
-        let bot_px = &full.pixels[(24 * 32 + 16) * 4..(24 * 32 + 16) * 4 + 4];
+        let bot_px = &full.pixels()[(24 * 32 + 16) * 4..(24 * 32 + 16) * 4 + 4];
         assert!(bot_px[0] < 40, "bottom R should be low: {bot_px:?}");
         assert!(bot_px[2] > 200, "bottom B should be high: {bot_px:?}");
         assert_eq!(bot_px[3], 255);
@@ -619,7 +609,7 @@ mod tests {
 
         let mut jpeg = JpegStripeAssembler::new();
         assert!(
-            jpeg.decode_stripe(&EncodedJpegStripe {
+            jpeg.draw_stripe(&EncodedJpegStripe {
                 frame_id: 1,
                 stripe_y: 0,
                 payload: Bytes::new(),
@@ -627,7 +617,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            jpeg.decode_stripe(&EncodedJpegStripe {
+            jpeg.draw_stripe(&EncodedJpegStripe {
                 frame_id: 1,
                 stripe_y: 0,
                 payload: Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00]),
@@ -638,7 +628,7 @@ mod tests {
         // Valid JPEG placed at an out-of-bounds stripe_y must fail cleanly.
         let valid_stripe = encode_solid_jpeg(16, 16, 128, 128, 128);
         assert!(
-            jpeg.decode_stripe(&EncodedJpegStripe {
+            jpeg.draw_stripe(&EncodedJpegStripe {
                 frame_id: 2,
                 stripe_y: u16::try_from(MAX_DECODED_DIMENSION).expect("max dim"),
                 payload: valid_stripe,
@@ -651,25 +641,27 @@ mod tests {
     fn jpeg_stripe_assembler_resizes_canvas_cleanly_on_width_change_and_reset() {
         let mut assembler = JpegStripeAssembler::new();
         let wide = encode_solid_jpeg(32, 16, 200, 128, 128);
-        let d1 = assembler
-            .decode_stripe(&EncodedJpegStripe {
+        assembler
+            .draw_stripe(&EncodedJpegStripe {
                 frame_id: 1,
                 stripe_y: 0,
                 payload: wide,
             })
             .expect("wide stripe");
+        let d1 = assembler.picture().expect("a picture");
         assert_eq!((d1.width, d1.height), (32, 16));
 
         let narrow = encode_solid_jpeg(16, 8, 50, 128, 128);
-        let d2 = assembler
-            .decode_stripe(&EncodedJpegStripe {
+        assembler
+            .draw_stripe(&EncodedJpegStripe {
                 frame_id: 2,
                 stripe_y: 0,
                 payload: narrow,
             })
             .expect("narrow stripe");
+        let d2 = assembler.picture().expect("a picture");
         assert_eq!((d2.width, d2.height), (16, 8));
-        assert_eq!(d2.pixels.len(), 16 * 8 * 4);
+        assert_eq!(d2.pixels().len(), 16 * 8 * 4);
 
         assembler.reset();
         assert_eq!(assembler.dimensions(), (0, 0));
@@ -704,6 +696,6 @@ mod tests {
         }
         let decoded = produced.expect("IDR NAL unit must yield a decoded RGBA8 frame");
         assert_eq!((decoded.width, decoded.height), (64, 48));
-        assert_eq!(decoded.pixels.len(), 64 * 48 * 4);
+        assert_eq!(decoded.pixels().len(), 64 * 48 * 4);
     }
 }

@@ -10,7 +10,7 @@
 //! `https://` -> `wss://`, appending `/websockets` when the path does not already end with
 //! `/websockets` or `/ws`), attaches Basic or Token authentication credentials, configures
 //! `rustls` through [`crate::tls::build_rustls_client_config`] for `wss://` endpoints,
-//! negotiates Selkies wire capabilities (`_gz,1`, `_ping,1`, `_frag,1`, `_still,1`, `_pad,1`),
+//! negotiates Selkies wire capabilities (`_gz,1`, `_ping,1`, `_frag,1`, `_stillparts,1`, `_still,1`, `_pad,1`),
 //! sends the initial `SETTINGS,{...}` handshake payload followed by `START_VIDEO` and
 //! `START_AUDIO`, and spawns bounded background reader and writer tasks.
 
@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use log::{debug, warn};
@@ -30,20 +29,26 @@ use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
 use serde_json::{Map, Value};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_websockets::{
-    ClientBuilder, CloseCode, Connector, Limits, MaybeTlsStream, Message, WebSocketStream,
-};
+use tokio_websockets::{ClientBuilder, CloseCode, Connector, Limits, Message};
 use url::Url;
 
+use crate::input::clipboard::ClipboardReceiver;
+use crate::link::{Incoming, LastByte, Link, LinkIn, LinkOut, Noted, Socket};
+use crate::monitors::PRIMARY_DISPLAY_ID;
+use crate::stills::Joiner;
 use crate::tls::build_rustls_client_config;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
-use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent};
+use crate::types::{
+    AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent, Unreached,
+    UntrustedCertificate,
+};
 use crate::ws::protocol::{
-    AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_PADDING, OPCODE_PIECE, ParsedBinaryFrame,
-    PieceReassembler, ServerControlAction, encode_gzip_control_frame, encode_mic_opus_frame,
-    encode_webcam_frame, parse_binary_frame, parse_server_control, should_gzip_control,
+    AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_JPEG, OPCODE_PADDING, OPCODE_PIECE, OPCODE_STILL,
+    OPCODE_VIDEO, ParsedBinaryFrame, PieceReassembler, ServerControlAction,
+    encode_gzip_control_frame, encode_mic_opus_frame, encode_webcam_frame, parse_binary_frame,
+    parse_server_control, should_gzip_control,
 };
 use crate::ws::telemetry::TelemetryTracker;
 
@@ -70,6 +75,12 @@ const AUTO_ACK_GRACE_PERIOD: Duration = Duration::from_millis(25);
 /// Liveness heartbeat interval for repeating the latest acknowledged frame ID on an idle,
 /// damage-gated stream.
 const ACK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long nothing may come over a WebSocket before the server is pinged, and before the path
+/// counts as silent. A still desktop says nothing for longer than either. A segment lost on a bad
+/// path holds up all that is behind it for some seconds, and that is no lost connection.
+const QUIET: Duration = Duration::from_secs(3);
+const SILENT: Duration = Duration::from_secs(8);
 
 /// Selkies WebSocket subprotocol advertised during upgrade.
 const SELKIES_SUBPROTOCOL: &str = "selkies";
@@ -191,6 +202,9 @@ pub fn build_initial_settings(config: &ClientConfig) -> Map<String, Value> {
         map.insert("video_bitrate".to_owned(), Value::from(bitrate));
     }
     map.insert("audioRedundancy".to_owned(), Value::Bool(true));
+    if !config.client_id.is_empty() {
+        map.insert("tabId".to_owned(), Value::String(config.client_id.clone()));
+    }
     map
 }
 
@@ -203,8 +217,45 @@ enum OutboundCommand {
     RawText(String),
     /// Pre-framed binary uplink payload (`0x02` mic, `0x06` webcam).
     Binary(Bytes),
+    /// A WebSocket ping, which the server's end answers by itself.
+    Ping,
     /// Graceful WebSocket close frame.
     Close,
+}
+
+/// Notices the silence of a link that does not notice it itself.
+struct SignOfLife {
+    last: Arc<LastByte>,
+    /// The least that `last` counts as.
+    given: Instant,
+    looked: Instant,
+    silence: watch::Sender<bool>,
+}
+
+impl SignOfLife {
+    fn new(last: Arc<LastByte>, silence: watch::Sender<bool>) -> Self {
+        let now = Instant::now();
+        Self {
+            last,
+            given: now,
+            looked: now,
+            silence,
+        }
+    }
+
+    /// Says whether the path is silent, and returns whether the server is to be pinged.
+    fn look(&mut self, now: Instant) -> bool {
+        // Not looked at for a while, the machine having slept: the server gets its time anew.
+        if now - self.looked > QUIET {
+            self.given = now;
+        }
+        self.looked = now;
+        let quiet = now.saturating_duration_since(self.last.when().max(self.given));
+        let silent = quiet >= SILENT;
+        self.silence
+            .send_if_modified(|said| std::mem::replace(said, silent) != silent);
+        quiet >= QUIET
+    }
 }
 
 /// Tracks the latest received and acknowledged video/JPEG frame IDs for immediate receipt ACKs
@@ -319,6 +370,37 @@ fn format_frame_ack(frame_id: u16, held_ms: f32, sent_ms: f64, received_bytes: u
     format!("CLIENT_FRAME_ACK {frame_id} {clamped_held:.1} {sent_ms:.1} {received_bytes}")
 }
 
+/// How a session ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Ending {
+    /// Without a word: the network, or a server that died.
+    #[default]
+    Broken,
+    /// With the server's close.
+    Closed { code: u16, reason: String },
+    /// With the server's `KILL`, which says why.
+    Killed(String),
+}
+
+impl Ending {
+    /// Why there is no coming back, where there is none: the session was taken elsewhere or refused.
+    #[must_use]
+    pub fn for_good(&self) -> Option<String> {
+        match self {
+            Self::Killed(reason) => Some(reason.clone()),
+            Self::Closed { code, reason } => {
+                let taken = reason.to_ascii_lowercase().contains("superseded");
+                (*code == 4001 || taken).then(|| reason.clone())
+            }
+            Self::Broken => None,
+        }
+    }
+}
+
+/// The number of the ping by whose echo a session knows that all before it was read; no other ping
+/// has it.
+const DRAIN_PING: u64 = 9_007_199_254_740_991;
+
 /// Shared synchronization and telemetry state accessed by the handle and background tasks.
 struct SessionShared {
     status: RwLock<ConnectionStatus>,
@@ -327,6 +409,12 @@ struct SessionShared {
     telemetry: Mutex<TelemetryTracker>,
     viewer_grants: Mutex<ViewerGrants>,
     frame_ack: Mutex<FrameAckState>,
+    /// The still tile whose parts come.
+    still_parts: Mutex<Joiner>,
+    /// Whether the link says when a frame arrived whole, which is then what is acknowledged.
+    tells_arrivals: bool,
+    ending: Mutex<Ending>,
+    drained: Notify,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -353,6 +441,7 @@ pub struct WsTransport {
     outbound_tx: mpsc::Sender<OutboundCommand>,
     event_rx: AsyncMutex<mpsc::Receiver<TransportEvent>>,
     tasks: AsyncMutex<Option<TaskHandles>>,
+    silent: Option<watch::Receiver<bool>>,
 }
 
 impl WsTransport {
@@ -367,98 +456,56 @@ impl WsTransport {
             )));
         }
 
-        let normalized = normalize_ws_endpoint(&config.endpoint, &config.auth)?;
-        let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
+        let (socket, last) = open_socket(&config, SOCKET_ROUTE).await?;
+        Self::over(Link::socket(socket, last), &config).await
+    }
 
-        let connector = if normalized.is_tls {
-            let policy = config.effective_tls_policy();
-            let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
-            Some(Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg)))
-        } else {
-            None
-        };
-
-        let mut builder = ClientBuilder::new()
-            .uri(&normalized.uri)
-            .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
-            .limits(limits)
-            .add_header(
-                SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static(SELKIES_SUBPROTOCOL),
-            )
-            .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
-
-        match &config.auth {
-            AuthConfig::None => {}
-            AuthConfig::Basic { username, password } => {
-                let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                let header_val =
-                    HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid Basic auth header value: {e}"))
-                    })?;
-                builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
-                    ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
-                })?;
-            }
-            AuthConfig::Token { token } => {
-                if !token.is_empty() {
-                    let header_val = HeaderValue::from_str(token).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid session token header value: {e}"))
-                    })?;
-                    builder = builder
-                        .add_header(HeaderName::from_static(SELKIES_TOKEN_HEADER), header_val)
-                        .map_err(|e| {
-                            ClientCoreError::Transport(format!(
-                                "failed to set {SELKIES_TOKEN_HEADER}: {e}"
-                            ))
-                        })?;
-                }
-            }
-            AuthConfig::Cookie { cookie } => {
-                if !cookie.is_empty() {
-                    let header_val = HeaderValue::from_str(cookie).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
-                    })?;
-                    builder = builder.add_header(COOKIE, header_val).map_err(|e| {
-                        ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
-                    })?;
-                }
-            }
-        }
-
-        if let Some(ref tls_connector) = connector {
-            builder = builder.connector(tls_connector);
-        }
-
-        let (mut ws_stream, _response) = builder.connect().await.map_err(map_ws_connect_error)?;
+    /// Starts a session on an open `link`: capability negotiation, initial `SETTINGS`,
+    /// `START_VIDEO` and `START_AUDIO`, and the background reader/writer tasks.
+    pub async fn over(link: Link, config: &ClientConfig) -> Result<Self> {
+        let Link {
+            out: mut ws_sink,
+            incoming: ws_reader,
+            tells_arrivals,
+            silent,
+            last,
+        } = link;
 
         // Negotiate wire capabilities immediately after upgrade.
-        for cap in ["_gz,1", "_ping,1", "_frag,1", "_still,1", "_pad,1"] {
-            ws_stream
+        for cap in [
+            "_gz,1",
+            "_ping,1",
+            "_frag,1",
+            "_stillparts,1",
+            "_still,1",
+            "_pad,1",
+        ] {
+            ws_sink
                 .send(Message::text(cap))
                 .await
                 .map_err(|e| ClientCoreError::Transport(format!("capability send failed: {e}")))?;
         }
 
         // Send initial SETTINGS,{...} payload.
-        let initial_settings = build_initial_settings(&config);
+        let initial_settings = build_initial_settings(config);
         let settings_json = serde_json::to_string(&Value::Object(initial_settings))
             .map_err(|e| ClientCoreError::Protocol(format!("serialize initial SETTINGS: {e}")))?;
-        ws_stream
+        ws_sink
             .send(Message::text(format!("SETTINGS,{settings_json}")))
             .await
             .map_err(|e| {
                 ClientCoreError::Transport(format!("initial SETTINGS send failed: {e}"))
             })?;
 
-        // Immediately request video and audio pipelines just like the web client does on ready.
-        for verb in ["START_VIDEO", "START_AUDIO"] {
-            ws_stream.send(Message::text(verb)).await.map_err(|e| {
+        // Immediately request video and audio pipelines just like the web client does on ready. The
+        // sound is the primary's: the server has one switch for it over a WebSocket.
+        let sound = (config.display_id == PRIMARY_DISPLAY_ID).then_some("START_AUDIO");
+        for verb in std::iter::once("START_VIDEO").chain(sound) {
+            ws_sink.send(Message::text(verb)).await.map_err(|e| {
                 ClientCoreError::Transport(format!("initial {verb} send failed: {e}"))
             })?;
         }
 
-        let (ws_sink, ws_reader) = ws_stream.split();
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -470,6 +517,10 @@ impl WsTransport {
             telemetry: Mutex::new(TelemetryTracker::new()),
             viewer_grants: Mutex::new(ViewerGrants::default()),
             frame_ack: Mutex::new(FrameAckState::default()),
+            still_parts: Mutex::default(),
+            tells_arrivals,
+            ending: Mutex::default(),
+            drained: Notify::new(),
             shutdown_tx,
         });
 
@@ -477,6 +528,13 @@ impl WsTransport {
             ConnectionStatus::Connected,
         ));
 
+        let (life, silent) = match last {
+            Some(last) => {
+                let (silence, silent) = watch::channel(false);
+                (Some(SignOfLife::new(last, silence)), Some(silent))
+            }
+            None => (None, silent),
+        };
         let writer = tokio::spawn(run_writer_task(
             ws_sink,
             outbound_rx,
@@ -485,6 +543,7 @@ impl WsTransport {
         ));
         let reader = tokio::spawn(run_reader_task(
             ws_reader,
+            life,
             event_tx,
             outbound_tx.clone(),
             shutdown_rx,
@@ -496,7 +555,20 @@ impl WsTransport {
             outbound_tx,
             event_rx: AsyncMutex::new(event_rx),
             tasks: AsyncMutex::new(Some(TaskHandles { reader, writer })),
+            silent,
         })
+    }
+
+    /// How the session ended, once it has.
+    #[must_use]
+    pub fn ending(&self) -> Ending {
+        self.shared.ending.lock().clone()
+    }
+
+    /// Whether the path has gone silent, on a link that finds that out.
+    #[must_use]
+    pub fn silent(&self) -> Option<watch::Receiver<bool>> {
+        self.silent.clone()
     }
 
     /// Returns whether the server acknowledged `_gz,1` for outbound control compression.
@@ -628,6 +700,22 @@ impl NativeTransport for WsTransport {
         })
     }
 
+    fn drained(&self, most: Duration) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let echoed = self.shared.drained.notified();
+            let mut shutdown = self.shared.shutdown_tx.subscribe();
+            let ping = OutboundCommand::RawText(format!("_sent,{DRAIN_PING}"));
+            if *shutdown.borrow_and_update() || self.outbound_tx.send(ping).await.is_err() {
+                return false;
+            }
+            tokio::select! {
+                () = echoed => true,
+                _ = shutdown.changed() => false,
+                () = tokio::time::sleep(most) => false,
+            }
+        })
+    }
+
     fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.shared.set_status(ConnectionStatus::Disconnected);
@@ -650,8 +738,142 @@ impl NativeTransport for WsTransport {
     }
 }
 
+/// Where a WebSockets session's socket is.
+const SOCKET_ROUTE: &str = "/api/websockets";
+
+/// Opens a WebSocket to `route` of the server `config` names, with its credentials and its TLS trust.
+pub(crate) async fn open_socket(
+    config: &ClientConfig,
+    route: &str,
+) -> Result<(Socket, Arc<LastByte>)> {
+    let mut normalized = normalize_ws_endpoint(&config.endpoint, &config.auth)?;
+    if route != SOCKET_ROUTE {
+        normalized.uri = normalized.uri.replacen(SOCKET_ROUTE, route, 1);
+    }
+    let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
+
+    let connector = if normalized.is_tls {
+        let policy = config.effective_tls_policy();
+        let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
+        Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg))
+    } else {
+        Connector::Plain
+    };
+
+    let mut builder = ClientBuilder::new()
+        .uri(&normalized.uri)
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
+        .limits(limits)
+        .add_header(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(SELKIES_SUBPROTOCOL),
+        )
+        .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
+
+    match &config.auth {
+        AuthConfig::None => {}
+        AuthConfig::Basic { username, password } => {
+            let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
+            let header_val = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
+                ClientCoreError::Auth(format!("invalid Basic auth header value: {e}"))
+            })?;
+            builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
+                ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
+            })?;
+        }
+        AuthConfig::Token { token } => {
+            if !token.is_empty() {
+                let header_val = HeaderValue::from_str(token).map_err(|e| {
+                    ClientCoreError::Auth(format!("invalid session token header value: {e}"))
+                })?;
+                builder = builder
+                    .add_header(HeaderName::from_static(SELKIES_TOKEN_HEADER), header_val)
+                    .map_err(|e| {
+                        ClientCoreError::Transport(format!(
+                            "failed to set {SELKIES_TOKEN_HEADER}: {e}"
+                        ))
+                    })?;
+            }
+        }
+        AuthConfig::Cookie { cookie } => {
+            if !cookie.is_empty() {
+                let header_val = HeaderValue::from_str(cookie).map_err(|e| {
+                    ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
+                })?;
+                builder = builder.add_header(COOKIE, header_val).map_err(|e| {
+                    ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
+                })?;
+            }
+        }
+    }
+
+    let failed = |err| map_ws_connect_error(err, &normalized.uri);
+    let (host, port) = host_and_port(&normalized.uri)?;
+    let places: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| failed(tokio_websockets::Error::CannotResolveHost))?
+        .collect();
+    let stream = TcpStream::connect(places.as_slice()).await;
+    let stream = stream.map_err(|err| failed(err.into()))?;
+    // A key or a motion of the pointer goes out at once, not once the server has answered the last
+    let _ = stream.set_nodelay(true);
+    let stream = Noted::new(stream);
+    let last = stream.last();
+    let stream = connector.wrap(&host, stream).await.map_err(failed)?;
+    let (socket, _response) = builder.connect_on(stream).await.map_err(failed)?;
+    Ok((socket, last))
+}
+
+/// Where a WebSocket's address leads, an IPv6 address without its brackets.
+fn host_and_port(uri: &str) -> Result<(String, u16)> {
+    let invalid = || ClientCoreError::InvalidUrl(format!("no host in {uri:?}"));
+    let url = url::Url::parse(uri).map_err(|_| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().ok_or_else(invalid)?;
+    Ok((host.to_owned(), port))
+}
+
+/// What an error in opening a socket to `uri` says of the address, if anything.
+fn why_unreached(err: &tokio_websockets::Error, uri: &str) -> Option<Unreached> {
+    use std::io::ErrorKind;
+
+    use tokio_websockets::Error;
+    use tokio_websockets::upgrade::Error as Upgrade;
+
+    let tls = |err: &rustls::Error| {
+        matches!(err, rustls::Error::InvalidMessage(_)).then_some(Unreached::SpeaksNoTls)
+    };
+    match err {
+        Error::CannotResolveHost => Some(Unreached::NameNotFound),
+        Error::Upgrade(Upgrade::DidNotSwitchProtocols(401 | 403 | 500..)) => None,
+        Error::Upgrade(Upgrade::Parsing(_)) => Some(Unreached::SpeaksNoHttp),
+        Error::Upgrade(_) => Some(Unreached::NotSelkies),
+        Error::Rustls(err) => tls(err),
+        Error::Io(err) => match err.kind() {
+            ErrorKind::ConnectionRefused => Some(Unreached::Refused),
+            ErrorKind::TimedOut | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+                Some(Unreached::NoAnswer)
+            }
+            // Many a port for HTTPS hangs up on a request in the clear, with no word
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset if uri.starts_with("ws://") => {
+                Some(Unreached::SpeaksNoHttp)
+            }
+            _ => err.get_ref()?.downcast_ref().and_then(tls),
+        },
+        _ => None,
+    }
+}
+
 /// Maps `tokio-websockets` connection errors into typed [`ClientCoreError`] variants.
-fn map_ws_connect_error(err: tokio_websockets::Error) -> ClientCoreError {
+fn map_ws_connect_error(err: tokio_websockets::Error, uri: &str) -> ClientCoreError {
+    if let Some(untrusted) = UntrustedCertificate::behind(&err) {
+        return untrusted.into();
+    }
+    if let Some(why) = why_unreached(&err, uri) {
+        let detail = err.to_string();
+        return ClientCoreError::Unreached { why, detail };
+    }
     match err {
         tokio_websockets::Error::Rustls(e) => ClientCoreError::Tls(e.to_string()),
         tokio_websockets::Error::InvalidDNSName(e) => ClientCoreError::Tls(e.to_string()),
@@ -674,8 +896,17 @@ fn map_ws_connect_error(err: tokio_websockets::Error) -> ClientCoreError {
     }
 }
 
+/// Tells the server that the client goes, and closes the link where that still went out: one that
+/// has failed takes nothing after.
+async fn goodbye(ws_sink: &mut LinkOut) {
+    let goes = Message::close(Some(CloseCode::NORMAL_CLOSURE), "client closing");
+    if ws_sink.send(goes).await.is_ok() {
+        let _ = ws_sink.close().await;
+    }
+}
+
 async fn run_writer_task(
-    mut ws_sink: SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+    mut ws_sink: LinkOut,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
     shared: Arc<SessionShared>,
@@ -711,14 +942,9 @@ async fn run_writer_task(
             }
             OutboundCommand::RawText(text) => Message::text(text),
             OutboundCommand::Binary(bytes) => Message::binary(bytes),
+            OutboundCommand::Ping => Message::ping(Bytes::new()),
             OutboundCommand::Close => {
-                let _ = ws_sink
-                    .send(Message::close(
-                        Some(CloseCode::NORMAL_CLOSURE),
-                        "client closing",
-                    ))
-                    .await;
-                let _ = ws_sink.close().await;
+                goodbye(&mut ws_sink).await;
                 break;
             }
         };
@@ -732,7 +958,8 @@ async fn run_writer_task(
 }
 
 async fn run_reader_task(
-    mut ws_reader: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    mut ws_reader: LinkIn,
+    mut life: Option<SignOfLife>,
     event_tx: mpsc::Sender<TransportEvent>,
     outbound_tx: mpsc::Sender<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -740,7 +967,7 @@ async fn run_reader_task(
 ) {
     let mut audio_red = AudioRedExtractor::new();
     let mut piece_reassembler = PieceReassembler::new();
-    let mut next_clipboard_secret = false;
+    let mut clipboard = ClipboardReceiver::default();
     let mut telemetry_tick = tokio::time::interval(TELEMETRY_PUBLISH_INTERVAL);
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick so snapshots publish on steady intervals.
@@ -763,6 +990,9 @@ async fn run_reader_task(
             _ = telemetry_tick.tick() => {
                 let snap = shared.telemetry.lock().snapshot();
                 let _ = event_tx.try_send(TransportEvent::Telemetry(snap));
+                if life.as_mut().is_some_and(|life| life.look(Instant::now())) {
+                    let _ = outbound_tx.try_send(OutboundCommand::Ping);
+                }
             }
             _ = auto_ack_tick.tick() => {
                 if let Some((frame_id, held_ms)) =
@@ -778,8 +1008,21 @@ async fn run_reader_task(
             }
             frame = ws_reader.next() => {
                 match frame {
-                    Some(Ok(msg)) => {
+                    Some(Ok(Incoming::Arrived { data, newest })) => {
+                        shared
+                            .received_binary_bytes
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        if newest {
+                            ack_arrival(&data, &shared, &outbound_tx);
+                        }
+                    }
+                    Some(Ok(Incoming::Message(msg))) => {
                         if msg.is_close() {
+                            let said = msg.as_close().map(|(code, reason)| Ending::Closed {
+                                code: code.into(),
+                                reason: reason.to_owned(),
+                            });
+                            *shared.ending.lock() = said.unwrap_or_default();
                             terminal_status = ConnectionStatus::Disconnected;
                             break;
                         }
@@ -800,7 +1043,7 @@ async fn run_reader_task(
                                 &shared,
                                 &event_tx,
                                 &outbound_tx,
-                                &mut next_clipboard_secret,
+                                &mut clipboard,
                             )
                             .await;
                             if !keep_open {
@@ -810,9 +1053,11 @@ async fn run_reader_task(
                             }
                         } else if msg.is_binary() {
                             let bytes = Bytes::from(msg.into_payload());
-                            shared
-                                .received_binary_bytes
-                                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            if !shared.tells_arrivals {
+                                shared
+                                    .received_binary_bytes
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
                             if bytes.first().copied() == Some(OPCODE_PADDING) {
                                 continue;
                             }
@@ -856,7 +1101,7 @@ async fn run_reader_task(
                                 &event_tx,
                                 &outbound_tx,
                                 &mut audio_red,
-                                &mut next_clipboard_secret,
+                                &mut clipboard,
                             )
                             .await;
                             if !keep_open {
@@ -908,15 +1153,56 @@ fn try_send_media_event(
     }
 }
 
+/// Acknowledges a video frame as it is received, which the server times its path by.
+fn ack_receipt(frame_id: u16, shared: &SessionShared, outbound_tx: &mpsc::Sender<OutboundCommand>) {
+    let now = Instant::now();
+    shared.frame_ack.lock().note_received(frame_id, now);
+    let received = shared.received_binary_bytes.load(Ordering::Relaxed);
+    let ack = format_frame_ack(frame_id, 0.0, wall_clock_ms(), received);
+    if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_ok() {
+        shared.frame_ack.lock().note_receipt_acked(frame_id, now);
+    }
+}
+
+/// Acknowledges the newest message to arrive, ahead of its turn, where it is a picture.
+fn ack_arrival(data: &[u8], shared: &SessionShared, outbound_tx: &mpsc::Sender<OutboundCommand>) {
+    match data {
+        [OPCODE_VIDEO, _, high, low, ..] => {
+            ack_receipt(u16::from_be_bytes([*high, *low]), shared, outbound_tx);
+        }
+        [OPCODE_JPEG, _, high, low, ..] => {
+            let frame_id = u16::from_be_bytes([*high, *low]);
+            let now = Instant::now();
+            shared.frame_ack.lock().note_received(frame_id, now);
+        }
+        _ => {}
+    }
+}
+
 async fn dispatch_binary_frame(
     frame: Bytes,
     shared: &Arc<SessionShared>,
     event_tx: &mpsc::Sender<TransportEvent>,
     outbound_tx: &mpsc::Sender<OutboundCommand>,
     audio_red: &mut AudioRedExtractor,
-    next_clipboard_secret: &mut bool,
+    clipboard: &mut ClipboardReceiver,
 ) -> bool {
     let raw_len = frame.len();
+    if frame.first() == Some(&OPCODE_STILL) {
+        let taken = shared.still_parts.lock().take(&frame);
+        return match taken {
+            // One left out would leave a stale part of the picture standing.
+            Ok(Some(update)) => {
+                let event = TransportEvent::StillUpdate(update);
+                event_tx.send(event).await.is_ok()
+            }
+            Ok(None) => true,
+            Err(e) => {
+                warn!("ws-client dropping a malformed still update: {e}");
+                true
+            }
+        };
+    }
     match parse_binary_frame(frame, audio_red) {
         Ok(ParsedBinaryFrame::Audio(packets)) => {
             if !packets.is_empty() {
@@ -931,10 +1217,10 @@ async fn dispatch_binary_frame(
             true
         }
         Ok(ParsedBinaryFrame::JpegStripe(stripe)) => {
-            shared
-                .frame_ack
-                .lock()
-                .note_received(stripe.frame_id, Instant::now());
+            if !shared.tells_arrivals {
+                let now = Instant::now();
+                shared.frame_ack.lock().note_received(stripe.frame_id, now);
+            }
             shared
                 .telemetry
                 .lock()
@@ -942,32 +1228,23 @@ async fn dispatch_binary_frame(
             try_send_media_event(event_tx, TransportEvent::JpegStripe(stripe), "jpeg stripe")
         }
         Ok(ParsedBinaryFrame::VideoFrame(video)) => {
-            let now = Instant::now();
             let frame_id = video.frame_id;
-            let received = shared.received_binary_bytes.load(Ordering::Relaxed);
-            shared.frame_ack.lock().note_received(frame_id, now);
             shared.telemetry.lock().note_video_frame(
                 frame_id,
                 raw_len,
                 Some(u32::from(video.width)),
                 Some(u32::from(video.height)),
             );
-            let sent_ms = wall_clock_ms();
-            let ack = format_frame_ack(frame_id, 0.0, sent_ms, received);
-            if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_ok() {
-                shared.frame_ack.lock().note_receipt_acked(frame_id, now);
+            if !shared.tells_arrivals {
+                ack_receipt(frame_id, shared, outbound_tx);
             }
             try_send_media_event(event_tx, TransportEvent::VideoFrame(video), "video frame")
         }
         Ok(ParsedBinaryFrame::GzipControl(text)) => {
-            handle_control_text(&text, shared, event_tx, outbound_tx, next_clipboard_secret).await
+            handle_control_text(&text, shared, event_tx, outbound_tx, clipboard).await
         }
-        Ok(ParsedBinaryFrame::Still(update)) => try_send_media_event(
-            event_tx,
-            TransportEvent::StillUpdate(update),
-            "still update",
-        ),
-        Ok(ParsedBinaryFrame::Padding(_))
+        Ok(ParsedBinaryFrame::Still(_))
+        | Ok(ParsedBinaryFrame::Padding(_))
         | Ok(ParsedBinaryFrame::MicOpus(_))
         | Ok(ParsedBinaryFrame::Webcam { .. })
         | Ok(ParsedBinaryFrame::Piece(_)) => true,
@@ -983,7 +1260,7 @@ async fn handle_control_text(
     shared: &Arc<SessionShared>,
     event_tx: &mpsc::Sender<TransportEvent>,
     outbound_tx: &mpsc::Sender<OutboundCommand>,
-    next_clipboard_secret: &mut bool,
+    clipboard: &mut ClipboardReceiver,
 ) -> bool {
     match parse_server_control(text) {
         ServerControlAction::EnableGzipTx => {
@@ -997,6 +1274,10 @@ async fn handle_control_text(
             {
                 let _ = outbound_tx.send(OutboundCommand::RawText(reply)).await;
             }
+            true
+        }
+        ServerControlAction::SentEcho(DRAIN_PING) => {
+            shared.drained.notify_waiters();
             true
         }
         ServerControlAction::SentEcho(seq) => {
@@ -1057,25 +1338,14 @@ async fn handle_control_text(
             .send(TransportEvent::CursorUpdate(payload))
             .await
             .is_ok(),
-        ServerControlAction::ClipboardSecret => {
-            *next_clipboard_secret = true;
-            true
-        }
-        ServerControlAction::ClipboardText {
-            text,
-            truncated,
-            secret,
-        } => {
-            let is_secret = secret || std::mem::take(next_clipboard_secret);
-            event_tx
-                .send(TransportEvent::ClipboardText {
-                    text,
-                    truncated,
-                    secret: is_secret,
-                })
-                .await
-                .is_ok()
-        }
+        ServerControlAction::Clipboard => match clipboard.feed_verb(text) {
+            Ok(Some(copy)) => event_tx.send(TransportEvent::Clipboard(copy)).await.is_ok(),
+            Ok(None) => true,
+            Err(e) => {
+                warn!("ws-client drops what was copied: {e}");
+                true
+            }
+        },
         ServerControlAction::GamepadRumble {
             slot,
             strong,
@@ -1100,6 +1370,7 @@ async fn handle_control_text(
                 .is_ok()
         }
         ServerControlAction::ServerKill(reason) => {
+            *shared.ending.lock() = Ending::Killed(reason.clone());
             let _ = event_tx.send(TransportEvent::Notice(reason)).await;
             false
         }
@@ -1125,14 +1396,18 @@ async fn handle_control_text(
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use selkies_ui::contract::SessionRole;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
     use tokio_websockets::ServerBuilder;
 
     use super::*;
+    use crate::link::LinkError;
     use crate::tls::{aws_lc_provider, sha256_fingerprint};
     use crate::types::{
         DisplayPosition, EncodedVideoFrame, MemoryPinStore, PathPacingHint, StillTileUpdate,
@@ -1263,8 +1538,8 @@ mod tests {
             assert_eq!(req.uri().path(), "/api/websockets");
 
             let mut received_texts = Vec::new();
-            // Read capability verbs + initial SETTINGS + START_VIDEO + START_AUDIO (8 text frames).
-            for _ in 0..8 {
+            // Read capability verbs + initial SETTINGS + START_VIDEO + START_AUDIO (9 text frames).
+            for _ in 0..9 {
                 let msg = ws
                     .next()
                     .await
@@ -1551,19 +1826,26 @@ mod tests {
 
         let server_seen = server_task.await.expect("server task finished cleanly");
         assert_eq!(
-            &server_seen[..5],
-            ["_gz,1", "_ping,1", "_frag,1", "_still,1", "_pad,1"]
+            &server_seen[..6],
+            [
+                "_gz,1",
+                "_ping,1",
+                "_frag,1",
+                "_stillparts,1",
+                "_still,1",
+                "_pad,1"
+            ]
         );
-        assert!(server_seen[5].starts_with("SETTINGS,{"));
-        assert_eq!(server_seen[6], "START_VIDEO");
-        assert_eq!(server_seen[7], "START_AUDIO");
-        assert!(server_seen[8].starts_with("CLIENT_FRAME_ACK 42 0.0 "));
-        let ack_parts: Vec<&str> = server_seen[8].split(' ').collect();
+        assert!(server_seen[6].starts_with("SETTINGS,{"));
+        assert_eq!(server_seen[7], "START_VIDEO");
+        assert_eq!(server_seen[8], "START_AUDIO");
+        assert!(server_seen[9].starts_with("CLIENT_FRAME_ACK 42 0.0 "));
+        let ack_parts: Vec<&str> = server_seen[9].split(' ').collect();
         assert_eq!(
             ack_parts.len(),
             5,
             "unexpected ack shape: {}",
-            server_seen[8]
+            server_seen[9]
         );
         let sent_ms: f64 = ack_parts[3].parse().expect("parse sent_ms");
         assert!(
@@ -1572,7 +1854,7 @@ mod tests {
         );
         let received: u64 = ack_parts[4].parse().expect("parse received bytes");
         assert!(received > 0, "received binary byte count must be positive");
-        assert_eq!(server_seen[9], large_ctrl);
+        assert_eq!(server_seen[10], large_ctrl);
     }
 
     #[test]
@@ -1634,6 +1916,121 @@ mod tests {
         assert!(format_frame_ack(7, f32::NAN, now_ms, 0).starts_with("CLIENT_FRAME_ACK 7 0.0 "));
     }
 
+    #[test]
+    fn a_socket_is_silent_when_no_byte_comes_and_speaks_again() {
+        let (silence, silent) = watch::channel(false);
+        let start = Instant::now();
+        let last = Arc::new(LastByte::new(start));
+        let mut life = SignOfLife::new(Arc::clone(&last), silence);
+        (life.given, life.looked) = (start, start);
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        assert!(!life.look(at(1)) && !life.look(at(2)), "a still desktop");
+        assert!(life.look(at(3)), "is asked whether it is there");
+        last.note(at(4));
+        assert!(!life.look(at(5)) && !*silent.borrow());
+        for second in 6..12 {
+            life.look(at(second));
+            assert!(!*silent.borrow(), "{second} s");
+        }
+        assert!(life.look(at(12)) && *silent.borrow(), "8 s after the last");
+        last.note(at(13));
+        assert!(!life.look(at(13)) && !*silent.borrow());
+        // The machine slept for an hour: nothing is wrong with the path yet
+        assert!(!life.look(at(3_600)) && !*silent.borrow());
+    }
+
+    /// Opens a session on a server that greets it and then does `then` with its connection.
+    async fn beside<F>(then: impl FnOnce(TcpStream) -> F) -> (WsTransport, F::Output)
+    where
+        F: Future,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let greet = async {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let (_, ws) = ServerBuilder::new().accept(tcp).await.expect("greet");
+            ws.into_inner()
+        };
+        let config = ClientConfig::new(format!("http://{addr}"));
+        let (transport, tcp) = tokio::join!(WsTransport::connect(config), greet);
+        let done = then(tcp).await;
+        (transport.expect("connect"), done)
+    }
+
+    #[tokio::test]
+    async fn a_message_that_takes_long_is_no_silence_and_a_halted_server_is() {
+        // 4,000 bytes in one message, 100 of them each 300 ms: 12 s
+        let slow = beside(|mut tcp| async move {
+            let mut message = vec![0x82, 126, 0x0F, 0xA0];
+            message.resize(4 + 4_000, 0);
+            for piece in message.chunks(100) {
+                tcp.write_all(piece).await.expect("write");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            tcp
+        });
+        let halted = beside(|tcp| async move {
+            tokio::time::sleep(SILENT + Duration::from_secs(2)).await;
+            tcp
+        });
+        let ((slow, _slow), (halted, _halted)) = tokio::join!(slow, halted);
+        let said = |session: &WsTransport| {
+            let mut silent = session.silent().expect("a session that notices");
+            let changed = silent.has_changed().expect("it lives");
+            (changed, *silent.borrow_and_update())
+        };
+        assert_eq!(said(&slow), (false, false), "never a word of it");
+        assert_eq!(said(&halted), (true, true));
+    }
+
+    /// What a client is told that opens `scheme` on a port where each connection gets `answer`, or
+    /// on one nothing listens on.
+    async fn unreached(scheme: &str, answer: Option<&'static [u8]>) -> ClientCoreError {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        if let Some(answer) = answer {
+            tokio::spawn(async move {
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut asked = [0; 4096];
+                    let _ = tcp.read(&mut asked).await;
+                    let _ = tcp.write_all(answer).await;
+                }
+            });
+        } else {
+            drop(listener);
+        }
+        let config = ClientConfig::new(format!("{scheme}://{addr}"));
+        let opened = WsTransport::connect(config).await;
+        opened.err().expect("no session there")
+    }
+
+    #[tokio::test]
+    async fn what_is_wrong_with_an_address_is_told_apart() {
+        const PAGE: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        const LOGIN: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        // A TLS alert, as a port for HTTPS answers a request in the clear
+        const ALERT: &[u8] = &[0x15, 3, 1, 0, 2, 2, 70];
+        for (scheme, answer, expected) in [
+            ("http", None, Unreached::Refused),
+            ("http", Some(PAGE), Unreached::NotSelkies),
+            ("http", Some(ALERT), Unreached::SpeaksNoHttp),
+            ("http", Some(b""), Unreached::SpeaksNoHttp),
+            ("https", Some(PAGE), Unreached::SpeaksNoTls),
+        ] {
+            match unreached(scheme, answer).await {
+                ClientCoreError::Unreached { why, .. } => assert_eq!(why, expected),
+                other => panic!("{expected:?} came as {other:?}"),
+            }
+        }
+        let refused = unreached("http", Some(LOGIN)).await;
+        assert!(matches!(refused, ClientCoreError::Auth(_)), "{refused:?}");
+        let unknown = tokio_websockets::Error::CannotResolveHost;
+        assert_eq!(
+            why_unreached(&unknown, "ws://host"),
+            Some(Unreached::NameNotFound)
+        );
+    }
+
     #[tokio::test]
     async fn unacked_video_frame_triggers_automatic_frame_ack_with_wall_clock_ms() {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1649,12 +2046,12 @@ mod tests {
                 .expect("accept ws handshake");
 
             let mut handshake = Vec::new();
-            for _ in 0..8 {
+            for _ in 0..9 {
                 let msg = ws.next().await.expect("handshake msg").expect("ok");
                 handshake.push(msg.as_text().expect("text").to_owned());
             }
-            assert_eq!(handshake[6], "START_VIDEO");
-            assert_eq!(handshake[7], "START_AUDIO");
+            assert_eq!(handshake[7], "START_VIDEO");
+            assert_eq!(handshake[8], "START_AUDIO");
 
             let padding = encode_padding_frame(64);
             let padding_len = padding.len() as u64;
@@ -1758,7 +2155,7 @@ mod tests {
                 .await
                 .expect("accept ws handshake");
 
-            for _ in 0..8 {
+            for _ in 0..9 {
                 let _ = ws.next().await.expect("handshake msg").expect("ok");
             }
 
@@ -1855,7 +2252,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wss_tofu_loopback_pins_first_cert_accepts_repeat_and_rejects_substituted_cert() {
+    async fn wss_opens_to_a_trusted_certificate_alone() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind tls loopback");
@@ -1866,18 +2263,18 @@ mod tests {
         assert_ne!(fp_a, fp_b);
 
         let server_task = tokio::spawn(async move {
-            // Accept connection 1 (cert A), connection 2 (cert A), and connection 3 (cert B).
-            for (idx, acceptor) in [acceptor_a.clone(), acceptor_a, acceptor_b]
+            // Cert A before anybody trusts it, twice after, and then cert B.
+            let trusted = acceptor_a.clone();
+            for (idx, acceptor) in [acceptor_a.clone(), trusted, acceptor_a, acceptor_b]
                 .into_iter()
                 .enumerate()
             {
                 let (tcp, _) = listener.accept().await.expect("accept tls tcp");
                 let tls_res = acceptor.accept(tcp).await;
-                if idx == 2 {
-                    // Client must reject substituted self-signed cert B during TLS handshake.
+                if matches!(idx, 0 | 3) {
                     assert!(
                         tls_res.is_err(),
-                        "server should observe TLS alert on cert B"
+                        "the client ends the handshake, its token unsent"
                     );
                     continue;
                 }
@@ -1896,12 +2293,12 @@ mod tests {
 
                 // Read capabilities + initial SETTINGS + START_VIDEO + START_AUDIO.
                 let mut handshake = Vec::with_capacity(8);
-                for _ in 0..8 {
+                for _ in 0..9 {
                     let msg = ws.next().await.expect("handshake frame").expect("ok");
                     handshake.push(msg.as_text().expect("text frame").to_owned());
                 }
-                assert_eq!(handshake[6], "START_VIDEO");
-                assert_eq!(handshake[7], "START_AUDIO");
+                assert_eq!(handshake[7], "START_VIDEO");
+                assert_eq!(handshake[8], "START_AUDIO");
                 ws.send(Message::text("MODE websockets"))
                     .await
                     .expect("send MODE");
@@ -1947,10 +2344,17 @@ mod tests {
             cfg
         };
 
-        // 1. First connection trusts and pins cert A.
+        // 1. Nobody has trusted cert A yet, and then somebody has.
+        let refused = WsTransport::connect(make_config()).await.err();
+        let Some(ClientCoreError::Untrusted(new)) = refused else {
+            panic!("a new certificate is asked about, not {refused:?}");
+        };
+        assert_eq!((&new.fingerprint, new.changed), (&fp_a, false));
+        assert_eq!(pin_store.get_pin(&addr.to_string()), None);
+        pin_store.set_pin(&new.host_key(), new.fingerprint);
         let t1 = WsTransport::connect(make_config())
             .await
-            .expect("first TOFU connect must succeed and pin cert A");
+            .expect("a trusted certificate");
         assert_eq!(pin_store.get_pin(&addr.to_string()), Some(fp_a.clone()));
         let mut got_mode = false;
         let mut got_video = false;
@@ -1981,11 +2385,43 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(err, ClientCoreError::Tls(_)),
-            "expected ClientCoreError::Tls, got {err:?}"
+            matches!(&err, ClientCoreError::Untrusted(cert) if cert.changed),
+            "expected a changed certificate, got {err:?}"
         );
         assert_eq!(pin_store.get_pin(&addr.to_string()), Some(fp_a));
 
         server_task.await.expect("tls server finished cleanly");
+    }
+
+    /// A link whose connection is gone.
+    struct Gone;
+
+    type Sent = std::result::Result<(), ()>;
+
+    impl futures_util::Sink<Message> for Gone {
+        type Error = ();
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Sent> {
+            Poll::Ready(Err(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Sent {
+            Err(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Sent> {
+            Poll::Ready(Err(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Sent> {
+            Poll::Ready(Err(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_goodbye_on_a_link_that_is_gone_is_harmless() {
+        // Made as a WebSocket's link is, which panics at a second error.
+        let mut link: LinkOut = Box::pin(Gone.sink_map_err(|()| LinkError::Closed));
+        goodbye(&mut link).await;
     }
 }

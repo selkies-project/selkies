@@ -7,8 +7,10 @@
 //! Authenticated Selkies REST API client sharing the core TOFU TLS configuration.
 
 pub mod api;
+pub mod download;
 
 pub use api::{
     BrowseEntry, BrowseResponse, RecordingStatus, SELKIES_TOKEN_HEADER, SelkiesHttpClient,
     ServerStatus, UPLOAD_PATH_HEADER,
 };
+pub use download::{Download, Source};
