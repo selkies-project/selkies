@@ -318,6 +318,8 @@ pub fn fit_primary(width: i32, height: i32, fps: Option<f64>) -> Option<(i32, i3
     if !available() {
         return None;
     }
+    // Before the state, as a change of the displays that comes to ask for a size has it already.
+    let _turn = win32_display::KEEPER.lock();
     let mut state = STATE.lock();
     let mut session = match state.session.take() {
         Some(session) => Ok(session),

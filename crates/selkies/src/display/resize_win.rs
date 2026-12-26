@@ -97,6 +97,7 @@ pub async fn ensure_mode(res_str: &str, refresh: Option<f64>) -> bool {
 pub async fn refresh_output_mode(refresh: Option<f64>) {
     let result = tokio::task::spawn_blocking(move || {
         if let Some(hz) = refresh {
+            let _turn = super::win32_display::KEEPER.lock();
             let outputs = super::win32_display::outputs();
             let own =
                 |output: &&super::win32_display::Output| super::sudovda_device::owns(&output.name);
@@ -139,6 +140,7 @@ pub async fn resize_display(
     let res_str = res_str.to_string();
     tokio::task::spawn_blocking(move || {
         let (w, h) = super::win32_display::parse_res(&res_str)?;
+        let _turn = super::win32_display::KEEPER.lock();
         if let Some(size) = super::sudovda_device::fit_primary(w, h, refresh) {
             return Some(size);
         }
