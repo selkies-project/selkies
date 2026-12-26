@@ -42,6 +42,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_websockets::{CloseCode, Message};
 
+use super::awaited::{Awaited, Due};
 use super::messages::{self, picture, said, samples, sound, verbs};
 use super::signaling::{Signal, Signaling};
 use crate::decode::{Abilities, StreamFormat};
@@ -295,6 +296,7 @@ pub(super) struct Peer {
     /// The bytes of the camera since its way was last looked at.
     filmed: usize,
     hears: bool,
+    awaited: Awaited,
 }
 
 impl Peer {
@@ -410,6 +412,7 @@ impl Peer {
             frames: 0,
             filmed: 0,
             hears: config.display_id == PRIMARY_DISPLAY_ID,
+            awaited: Awaited::default(),
         };
         peer.tracks(&session);
         for candidate in negotiated.candidates {
@@ -584,6 +587,17 @@ impl Peer {
                 _ = look.tick() => {
                     let quiet = self.transport.peer_heard_at().elapsed() >= SILENT;
                     self.ends.silence.send_if_modified(|said| std::mem::replace(said, quiet) != quiet);
+                    match self.awaited.look(Instant::now()) {
+                        Due::Nothing => {}
+                        Due::Ask => {
+                            log::info!("no picture came; it is asked for again");
+                            self.say("START_VIDEO".to_owned());
+                        }
+                        Due::Replace => {
+                            log::warn!("no picture came over WebRTC; the session is opened again");
+                            return Ending::Broken;
+                        }
+                    }
                     if report_at.elapsed().as_secs_f64() >= REPORT_S {
                         report_at = Instant::now();
                         self.report();
@@ -691,6 +705,7 @@ impl Peer {
             Track::Sound if !self.hears => return,
             Track::Sound => sound(frame),
             Track::Picture => {
+                self.awaited.done();
                 self.frames = self.frames.wrapping_add(1);
                 picture(frame, self.frames)
             }
@@ -875,6 +890,12 @@ impl Peer {
             );
             return;
         }
+        if let Some(away) = messages::machine_away(&text) {
+            self.awaited.away(away, Instant::now());
+        }
+        if text.contains("video_declined,") {
+            self.awaited.decline();
+        }
         for verb in verbs(&text) {
             self.hand(Message::text(verb));
         }
@@ -900,6 +921,8 @@ impl Peer {
                     match verb.as_str() {
                         "STOP_AUDIO" => self.hears = false,
                         "START_AUDIO" => self.hears = true,
+                        "START_VIDEO" => self.awaited.ask(Instant::now()),
+                        "STOP_VIDEO" => self.awaited.done(),
                         _ => {}
                     }
                     self.say(verb);

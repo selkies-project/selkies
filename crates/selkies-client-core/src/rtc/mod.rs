@@ -13,6 +13,7 @@
 //! server may send at are RTP's own business (`selkies-rtc`'s receivers: NACK, a key frame asked for
 //! where a loss was not mended, and transport-wide feedback).
 
+mod awaited;
 pub mod messages;
 pub mod signaling;
 

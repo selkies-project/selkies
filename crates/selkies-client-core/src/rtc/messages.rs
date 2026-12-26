@@ -115,6 +115,20 @@ pub fn verbs(message: &str) -> Vec<String> {
     out
 }
 
+/// Whether the settings a message tells name a trouble of the machine whose picture the session
+/// shows; `None` for a message that tells none.
+pub fn machine_away(message: &str) -> Option<bool> {
+    if !message.contains("server_settings") {
+        return None;
+    }
+    let message: Value = serde_json::from_str(message).ok()?;
+    if message.get("type").and_then(Value::as_str) != Some("server_settings") {
+        return None;
+    }
+    let trouble = message.pointer("/data/machine_trouble/value");
+    Some(trouble.is_some_and(Value::is_string))
+}
+
 /// What the data channel is told in place of a verb, which is mostly the verb itself.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Said {
@@ -332,6 +346,20 @@ mod tests {
         for bad in [&[][..], &[0x80], &[0x80, 0, 0, 1], &[0xff; 40]] {
             assert!(sound(&received(Codec::Red, bad)).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_settings_say_whether_the_machine_shown_is_away() {
+        let said = |data: Value| {
+            machine_away(&json!({"type": "server_settings", "data": data}).to_string())
+        };
+        assert_eq!(
+            said(json!({"machine_trouble": {"value": "away"}})),
+            Some(true)
+        );
+        assert_eq!(said(json!({"framerate": {"value": 60}})), Some(false));
+        let other = json!({"type": "clipboard-msg", "data": {"content": "server_settings"}});
+        assert_eq!(machine_away(&other.to_string()), None);
     }
 
     #[test]
