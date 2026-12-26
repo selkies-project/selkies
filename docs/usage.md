@@ -185,7 +185,7 @@ A caller drives the desktop with the session user's full authority, so these rou
 Both send a local device into the session, are off by default, and need a secure context (HTTPS, or `localhost`) before the browser hands the device over. Each is toggled from the side menu while the session runs.
 
 - **Microphone** (`--microphone-enabled` / `SELKIES_MICROPHONE_ENABLED`) publishes the browser's microphone as an ordinary PulseAudio source in the session, so applications record it like any capture device. It rides the audio path, so `--audio-enabled=false` disables it as well.
-- **Webcam** (`--webcam-enabled` / `SELKIES_WEBCAM_ENABLED`) publishes the browser's camera as a V4L2 capture device. How applications reach it, and what each of its sinks needs, is in [V4L2 Interposer](components/v4l2-interposer.md).
+- **Webcam** (`--webcam-enabled` / `SELKIES_WEBCAM_ENABLED`) publishes the browser's camera as a V4L2 capture device, or on Windows 11 as [a camera of the computer](windows.md#webcam). How applications reach it, and what each of its sinks needs, is in [V4L2 Interposer](components/v4l2-interposer.md).
 
 ## Media Player
 
