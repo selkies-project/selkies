@@ -9,8 +9,7 @@
  *
  * AudioFrameProcessor is the source the WebSockets core hands `addModule`,
  * run under a stand-in AudioWorkletProcessor, so priming, an underrun
- * re-priming with a deeper reserve where the packet that ended it was late and
- * with the same one where sound was lost before it, the server's quiet
+ * re-priming with a deeper reserve where a packet ended it, the server's quiet
  * mark playing a sound shorter than the priming depth at once and making the
  * silence after it no underrun (also when the mark trails the queue running
  * dry), the standing-depth trim, the clean-stretch decay, the drop-oldest
@@ -67,13 +66,12 @@ interface Processor {
   frameSamples: number;
   underrunPending: boolean;
   underrunSamples: number;
-  suspect: number;
   priming: boolean;
   senderQuiet: boolean;
   path: string;
   audioBufferQueue: Float32Array[];
   droppedSamples: number;
-  STEP: number;
+  DEEPEN: number;
   CLEAN_MIN: number;
   cleanNeeded: number;
   RESERVE_MIN: number;
@@ -123,18 +121,13 @@ out.onePacketHolds = silent(run());
 feed(0.5);
 out.minTargetPlays = !silent(run());
 
-// Drain to a mid-stream underrun: output re-primes with the reserve as it was
-// until the packets after it tell whether it was late, and a second underrun
-// before they do deepens the reserve by how late the two were.
+// Drain to a mid-stream underrun: the packet that ends it deepens the reserve
+// before output re-primes, by the least step while the page loads.
 for (let i = 0; i < 30; i++) run();
 out.underrunSilent = silent(run());
 out.judgedOnArrival = (p.reserve === p.RESERVE_MIN && p.underrunPending);
 feed(0.25);
-out.firstUnderrunJudged = (p.reserve === p.RESERVE_MIN && p.suspect >= 2 * p.STEP && p.underrunSamples === p.suspect);
-feed(0.25);
-for (let i = 0; i < 30; i++) run();
-feed(0.25);
-out.deepened = (p.reserve === p.RESERVE_MIN + 2 * p.STEP && p.suspect === 0);
+out.deepened = (p.reserve === p.RESERVE_MIN + p.DEEPEN && !p.underrunPending && p.underrunSamples > 2 * p.DEEPEN);
 feed(0.25);
 out.reprimeHolds = silent(run());
 feed(0.25);
@@ -187,7 +180,7 @@ out.endingFrameEndsPendingAsSilence = (!p.underrunPending && p.senderQuiet && p.
 for (let v = 1; v <= 8; v++) feed(v / 10);
 const before = p.audioBufferQueue.length;
 const underBefore = p.underrunSamples;
-for (let i = 0; i < 9200; i++) {
+for (let i = 0; i < 2 * p.cleanNeeded + 1200; i++) {
   run();
   if (i % 15 === 3 || i % 15 === 7 || i % 15 === 11 || i % 15 === 14) feed(0.9);
 }
@@ -268,10 +261,9 @@ out.sized10ms = sized(480) === '10,10,50';
 out.sized2_5ms = sized(120) === '2.5,2.5,50';
 out.sized60ms = sized(2880) === '10,10,60';
 
-// What an underrun says of the path is told by the packets after it. Sound the
-// sender lost moves them all, so a loss that runs the queue dry deepens no
-// reserve and adds no delay; one late packet leaves them on time,
-// and deepens it. The quiet mark coming first settles it as a late one.
+// Sound the sender lost runs the queue dry as a late packet does, and deepens
+// the reserve as one does, by how long it was dry and twice the least step at
+// the most, but holds no more of the sound there is.
 let lossStats: string;
 {
   const steady = (seconds: number, delay: (packet: number) => number): { q: Processor; held: number } => {
@@ -290,15 +282,10 @@ let lossStats: string;
   const clean = steady(60, () => 0);
   out.neverShrinksUnderTheLeast = clean.q.reserve === clean.q.RESERVE_MIN && clean.held > clean.q.RESERVE_MIN - 128 && clean.q.underrunSamples === 0;
   const lossy = steady(60, (n) => 256 * Math.floor(n / 500));
-  out.lostSoundKeepsReserve = lossy.q.underrunSamples > 0 && lossy.q.reserve <= lossy.q.RESERVE_MIN && lossy.q.cleanNeeded === lossy.q.CLEAN_MIN;
   out.lostSoundAddsNoDelay = lossy.held <= clean.held + 256;
   const late = steady(20, (n) => (n === 1800 ? 1200 : 0));
-  out.latePacketDeepens = late.q.underrunSamples > 0 && late.q.reserve > late.q.RESERVE_MIN && late.q.cleanNeeded === 2 * late.q.CLEAN_MIN;
+  out.latePacketDeepens = late.q.underrunSamples > 0 && late.q.reserve === late.q.RESERVE_MIN + late.q.underrunSamples && late.q.cleanNeeded === 2 * late.q.CLEAN_MIN;
   lossStats = `clean=${clean.q.reserve}/${clean.held} lossy=${lossy.q.reserve}/${lossy.held} late=${late.q.reserve}`;
-  const marked = steady(18.1, (n) => (n === 1800 ? 1200 : 0)).q;
-  const suspected = marked.suspect > 0 && marked.reserve === marked.RESERVE_MIN;
-  post(marked, { quiet: true });
-  out.markSettlesItAsLate = suspected && marked.suspect === 0 && marked.reserve > marked.RESERVE_MIN;
 }
 
 // The peak the page is told: a sound on one channel alone counts, once.
@@ -360,7 +347,7 @@ let seamStats: string;
 }
 
 for (const [name, ok] of Object.entries(out)) {
-  check(name, ok, name === 'trimmed' ? trimStats : name === 'seamsStepSmall' ? seamStats : name === 'lostSoundKeepsReserve' ? lossStats : '');
+  check(name, ok, name === 'trimmed' ? trimStats : name === 'seamsStepSmall' ? seamStats : name === 'latePacketDeepens' ? lossStats : '');
 }
 console.log(`[audio-worklet] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

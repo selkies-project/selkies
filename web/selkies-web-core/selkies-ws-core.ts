@@ -8732,7 +8732,7 @@ class WorkerWebSocket {
                 // Adaptive jitter buffer, counted in samples per channel. The
                 // reserve is what is still to play when a packet arrives that
                 // came on time: output starts late enough to leave it, a
-                // mid-stream underrun that a late delivery caused deepens it,
+                // mid-stream underrun that a packet ends deepens it,
                 // and a clean stretch takes back what no arrival of it needed --
                 // so steady latency sits at the least reserve (RESERVE_MIN) where
                 // packets come on time, and a jittery path (a stall upstream,
@@ -8765,15 +8765,14 @@ class WorkerWebSocket {
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
                 // Calls a stretch must stay clean for its reserve to shrink:
-                // doubled by every underrun, so a path with a rare late packet
-                // is probed ever more rarely, not once per stretch.
-                this.CLEAN_MIN = 2000;
-                this.CLEAN_MAX = 64000;
+                // twice as many after an underrun, so a path with a rare late
+                // packet is probed more rarely.
+                this.CLEAN_MIN = 6000;
+                this.CLEAN_MAX = 12000;
                 this.cleanNeeded = this.CLEAN_MIN;
-                // The first calls that play are the page loading: what runs dry
-                // among them is no measure of the path, so it doubles nothing,
-                // and a short clean stretch takes the reserve it bought back.
-                this.settling = 5000;
+                // The first calls that play are the page loading: how long the
+                // queue is dry among them is no measure of the path.
+                this.settling = 1000;
                 // The server says when its silence gate closes (a bare quiet
                 // mark): what is queued then plays out at once, however short,
                 // instead of waiting for packets that are not coming, and
@@ -8787,15 +8786,6 @@ class WorkerWebSocket {
                 this.senderQuiet = false;
                 this.underrunPending = false;
                 this.pendingUnderrunSamples = 0;
-                // Samples of the underrun being judged: sound the sender never
-                // captured, or the client's output skipping ahead, moves every
-                // arrival after it as well and a deeper reserve would only add
-                // delay, while a late packet leaves those after it on time.
-                this.suspect = 0;
-                // What a packet on time would find left, as output last started:
-                // the reserve and up to a call more. Over that a packet came early,
-                // as they do behind a late one, and the reserve alone is counted.
-                this.primedAt = 0;
 
                 // Concealment counters, in samples: zero-filled output on
                 // underrun, and what was cut from the queue.
@@ -8816,7 +8806,7 @@ class WorkerWebSocket {
                         this.pendingUnderrunSamples = 0;
                         this.senderQuiet = true;
                     } else {
-                        if (this.underrunPending) this._judge();
+                        if (this.underrunPending) this._deepen();
                         // An arrival after the sender's pause says nothing of the delivery.
                         else if (!this.senderQuiet && !this.priming) {
                             this.trimMargin = Math.min(this.trimMargin, this.held);
@@ -8839,7 +8829,6 @@ class WorkerWebSocket {
                         this.senderQuiet = true;
                         this.underrunPending = false;
                         this.pendingUnderrunSamples = 0;
-                        if (this.suspect > 0) this._deepen();
                     }
                 };
                 this.port.onmessage = (event) => {
@@ -8893,8 +8882,6 @@ class WorkerWebSocket {
                         return true;
                     }
                     this.priming = false;
-                    this.primedAt = covered - this.frameSamples;
-                    if (this.primedAt > this.reserve + samplesPerBuffer) this.primedAt = this.reserve;
                     this.fadeIn = this.FADE;
                     this.fadeOut = 0;
                 }
@@ -8941,27 +8928,20 @@ class WorkerWebSocket {
                 // the reserve is a standing delay, cut in one seam. It takes a
                 // step of it, since arrivals land anywhere between two calls.
                 if (++this.trimCount >= 250) {
-                    if (this.suspect > 0 && this.trimMargin !== Infinity) {
-                        // The packets since came back ahead of the one that ended
-                        // the underrun: it was late, and not the sound shorter.
-                        if (this.trimMargin - this.primedAt >= this.FADE) this._deepen();
-                        this.suspect = 0;
-                    }
                     const over = this.trimMargin - this.reserve;
                     if (over !== Infinity && over >= this.STEP) this._cut(over);
                     this._restartTrim();
                 }
                 // A clean stretch on a starved path is shorter: the deeper
                 // reserve it bought is held only while it keeps proving needed.
-                if (++this.cleanCount >= (this.path === 'starved' || this.settling > 0 ? 750 : this.cleanNeeded)) {
-                    // Shrinks only over proven slack: every arrival must have
-                    // left it spare, else a smaller reserve is a periodic
-                    // audible probe rather than a reclaim.
+                if (++this.cleanCount >= (this.path === 'starved' ? 750 : this.cleanNeeded)) {
+                    // Shrinks only over proven slack, by all of it in one seam:
+                    // every arrival must have left it spare, else a smaller
+                    // reserve is a periodic audible probe rather than a reclaim.
                     const spare = Math.min(this.cleanMargin, this.reserve) - this.RESERVE_MIN;
                     if (spare >= this.FADE) {
-                        const step = Math.min(spare, this.STEP);
-                        this.reserve -= step;
-                        this._cut(step);
+                        this.reserve -= spare;
+                        this._cut(spare);
                         this._restartTrim();
                     }
                     this.cleanCount = 0;
@@ -9032,34 +9012,22 @@ class WorkerWebSocket {
             }
 
             /**
-             * Deepens the reserve after an underrun a late packet ended, by how
-             * late the packet was, a step at the least and two at the most: one
-             * long stall is no measure of the path.
+             * Deepens the reserve after an underrun that a packet ended: by how
+             * late that packet was, DEEPEN at the least and twice that at the
+             * most: one long stall is no measure of the path. While the page
+             * loads it deepens by the least. It does not wait to see whether the
+             * packet was late or the client's clock runs fast: refilled no deeper,
+             * a queue that drifts dry is dry again within seconds.
              */
             _deepen() {
-                const late = Math.min(Math.max(this.suspect, this.STEP), 2 * this.STEP);
-                this.reserve = Math.min(this.reserve + late, this._ceiling());
-                this.suspect = 0;
-                if (this.settling === 0) this.cleanNeeded = Math.min(2 * this.cleanNeeded, this.CLEAN_MAX);
-                this.cleanCount = 0;
-                this.cleanMargin = Infinity;
-            }
-
-            /**
-             * Takes an underrun that a packet ended: output primes again with the
-             * reserve as it is, and the trim window after it tells whether the
-             * packet was late. A second one within that window, or one on a
-             * starved path, deepens the reserve at once.
-             */
-            _judge() {
-                const again = this.suspect > 0;
-                this.suspect += this.pendingUnderrunSamples;
+                const most = this.settling > 0 ? this.DEEPEN : 2 * this.DEEPEN;
+                this.reserve = Math.min(this.reserve + Math.min(Math.max(this.pendingUnderrunSamples, this.DEEPEN), most), this._ceiling());
                 this.underrunSamples += this.pendingUnderrunSamples;
                 this.underrunPending = false;
                 this.pendingUnderrunSamples = 0;
+                if (this.settling === 0) this.cleanNeeded = Math.min(2 * this.cleanNeeded, this.CLEAN_MAX);
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
-                if (again || this.path === 'starved') this._deepen();
             }
 
             /** Starts a trim window anew. */
@@ -9095,6 +9063,7 @@ class WorkerWebSocket {
                 if (!(frames > 0) || frames === this.frameSamples) return;
                 this.frameSamples = frames;
                 this.HEADROOM = Math.round(sampleRate * 0.02);
+                this.DEEPEN = Math.max(Math.min(frames, 2 * this.STEP), this.STEP);
                 this.RESERVE_MIN = Math.max(Math.min(frames, Math.round(sampleRate * 0.01)), this.pickedReserve);
                 this.RESERVE_MAX = this.pickedReserve + Math.max(Math.round(sampleRate * 0.05), frames);
                 this.RESERVE_STARVED = Math.round(sampleRate * (${AUDIO_STARVED_CEILING_MS} - 20) / 1000);
@@ -9120,7 +9089,6 @@ class WorkerWebSocket {
                     this.fadeOut = this.FADE;
                 }
                 this._restartTrim();
-                this.suspect = 0;
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
             }
@@ -9155,7 +9123,6 @@ class WorkerWebSocket {
                 this.reserve = Math.min(this.reserve, reserve, this.RESERVE_MAX);
                 this._cut(this.held - this.reserve - this.frameSamples - (path === 'wide' ? 0 : this.HEADROOM));
                 this._restartTrim();
-                this.suspect = 0;
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
                 this.cleanNeeded = this.CLEAN_MIN;

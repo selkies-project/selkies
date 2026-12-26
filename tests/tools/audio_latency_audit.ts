@@ -14,8 +14,8 @@
  * at every frame duration and wherever the arrivals fall between the quanta, and
  * never less however long the path stays steady; on a jittery one the jitter
  * more; and what a stall adds is given back once the path is steady again, with
- * nothing concealed on the way. The playback
- * context is asked for the smallest buffer the browser has where low latency is
+ * nothing concealed on the way. A client whose sound clock runs fast hears a gap
+ * a minute at the most. The playback context is asked for the smallest buffer the browser has where low latency is
  * on, and the pipeline is rebuilt where the settings that come after it was built
  * ask for another latency or another channel count.
  *
@@ -81,9 +81,10 @@ interface Heard {
  * @param late Samples packet `i` is late by; packets keep their order, as on a TCP stream.
  * @param reserveMs The reserve the user picked, 0 for none.
  * @param picks Reserves picked while it plays, each `at` a second of the stream.
+ * @param block Samples the output device asks for at once, which the quanta that fill them are run for.
  */
 function play(frame: number, seconds: number, phase: number, late: (i: number) => number, reserveMs = 0,
-              picks: { at: number; reserveMs: number }[] = []): { heard: Heard[]; concealed: (from: number) => number } {
+              picks: { at: number; reserveMs: number }[] = [], block = QUANTUM): { heard: Heard[]; concealed: (from: number) => number; gaps: number } {
   const processor = new Cls({ processorOptions: { channels: 1, reserveMs } });
   const count = Math.floor(seconds * RATE / frame);
   const heard: Heard[] = [];
@@ -92,7 +93,7 @@ function play(frame: number, seconds: number, phase: number, late: (i: number) =
   const waiting = [...picks];
   for (let t = 0; t < seconds * RATE; t += QUANTUM) {
     if (waiting.length > 0 && t >= waiting[0].at * RATE) processor.port.onmessage?.({ data: { reserveMs: waiting.shift()!.reserveMs } });
-    while (next < count && arrival <= t) {
+    while (next < count && arrival <= t - t % block) {
       const packet = new Float32Array(frame);
       packet[MARK_AT] = next * MARK_STEP + 1;
       processor.enqueue(packet.buffer);
@@ -111,7 +112,7 @@ function play(frame: number, seconds: number, phase: number, late: (i: number) =
       before = processor.underrunSamples;
     }
   }
-  return { heard, concealed: (from) => underruns.reduce((sum, u) => sum + (u.at >= from ? u.samples : 0), 0) };
+  return { heard, concealed: (from) => underruns.reduce((sum, u) => sum + (u.at >= from ? u.samples : 0), 0), gaps: underruns.length };
 }
 
 /** The greatest delay of the packets due from `from` to `to`, in seconds of the stream. */
@@ -149,7 +150,7 @@ for (const stall of [30, 60, 90]) {
   const late = (i: number): number => (i >= first && i < 200 ? (200 - i) * 480 : 0);
   const runs = PHASES.map((phase) => play(480, 62, phase, late));
   const delays = [worstOf(runs, 15, 17), worstOf(runs, 58, 61)];
-  const limits = [ms(2 * 480 + 2 * QUANTUM), ms(480 + 2 * QUANTUM)];
+  const limits = [ms(3 * 480 + 2 * QUANTUM), ms(480 + 2 * QUANTUM)];
   check(`the delay a ${stall} ms stall adds is given back`, delays.every((d, i) => d <= limits[i]),
         `${delays.map((d) => d.toFixed(1)).join(' then ')} ms of ${limits.map((l) => l.toFixed(1)).join(' then ')}`);
   const concealed = Math.max(...runs.map((r) => r.concealed(2.1)));
@@ -187,11 +188,19 @@ for (const reserve of [20, 40, 80, 160]) {
 for (const frame of [120, 480]) {
   // Three packets on their own are 12 to 24 ms late while the page loads.
   const at = [0.6, 1.2, 1.8].map((s) => Math.round(s * RATE / frame));
-  const runs = PHASES.map((phase) => play(frame, 14, phase, (i) => (at.includes(i) ? (at.indexOf(i) + 2) * 288 : 0)));
+  const runs = PHASES.map((phase) => play(frame, 72, phase, (i) => (at.includes(i) ? (at.indexOf(i) + 2) * 288 : 0)));
   // Under 2 ms left over is not worth a seam.
-  const delay = worstOf(runs, 11, 13), limit = ms(480 + 2 * QUANTUM) + 2;
-  check(`what late packets of ${ms(frame)} ms add while the page loads is given back within ten seconds`, delay <= limit,
+  const delay = worstOf(runs, 67, 71), limit = ms(480 + 2 * QUANTUM) + 2;
+  check(`what late packets of ${ms(frame)} ms add while the page loads is given back after two clean stretches`, delay <= limit,
         `${delay.toFixed(1)} ms of ${limit.toFixed(1)}`);
+}
+
+{
+  // The client's sound clock runs 100 ppm fast, so the queue drifts dry: refilled no deeper, it would again within
+  // seconds where the device asks for 512 samples at once, as Chromium's does on Linux.
+  const frame = 480, seconds = 240;
+  const gaps = PHASES.map((phase) => play(frame, seconds, phase, (i) => i * frame / 1e4, 0, [], 512).gaps);
+  check('a client whose sound clock runs fast hears a gap a minute at the most', Math.max(...gaps) <= seconds / 60, `${gaps.join(' ')} in ${seconds / 60} minutes`);
 }
 
 for (const [smallest, hint] of [[true, 0], [false, 'interactive']] as const) {
