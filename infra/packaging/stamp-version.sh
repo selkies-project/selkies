@@ -35,7 +35,7 @@ stamp_manifest() {
 }
 
 stamp_lock() {
-    rewrite "$1" "/^name = \"$2\"$/{n;s|^version = .*|version = \"${CRATE_VERSION}\"|}"
+    rewrite "$1" "/^name = \"$2\"$/{n;s|^version = .*|version = \"${CRATE_VERSION}\"|;}"
     grep -A1 "^name = \"$2\"$" "$1" | grep -q "^version = \"${CRATE_VERSION}\"$" || {
         echo "stamp-version.sh: $2 in $1 does not read ${CRATE_VERSION}" >&2
         exit 1
