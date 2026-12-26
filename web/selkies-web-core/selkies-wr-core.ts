@@ -3045,6 +3045,25 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		statsTimer = setTimeout(tick, 1000);
 	}
 
+	/** The received sound's energy and length when `peakPlayed` last read them. */
+	let soundRead = { energy: 0, seconds: 0 };
+
+	/**
+	 * The peak of the sound played since the last call, for `onPageLeave`, as
+	 * the root mean square of its moments' peaks: the receiver sums their squares
+	 * over time, so no sound between two calls is missed. A connection replaced
+	 * meanwhile counts from zero again and gives its first figure at the next call.
+	 * @returns The peak, 1 being full scale; 0 while the video element that carries the sound is paused or muted.
+	 */
+	async function peakPlayed(): Promise<number> {
+		const stats = await webrtc?.getConnectionStats().catch((): null => null);
+		const { totalAudioEnergy: energy = 0, totalSamplesDuration: seconds = 0 } = stats?.reports.audioRTP ?? {};
+		const last = soundRead;
+		soundRead = { energy, seconds };
+		if (!videoElement || videoElement.paused || videoElement.muted || seconds <= last.seconds) return 0;
+		return Math.sqrt((energy - last.energy) / (seconds - last.seconds));
+	}
+
 	/** Reads the peer connection now, for a dashboard that just opened its stats. */
 	function tickStatsNow(): void {
 		if (statsTick === null) return;
@@ -3453,9 +3472,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				if (pcRecoveryTimer !== null) clearTimeout(pcRecoveryTimer);
 				stopWebcamCapture();
 				fileUploader.leave();
+				mediaPlayer.disconnected();
 				void releaseWakeLock();
 				webrtc?.close();
-			});
+			}, { peak: peakPlayed, busy: (): boolean => isMicrophoneActive || fileUploader.busy() });
 			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
 			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
 			webrtc.ondatachannelclose = (): void => {

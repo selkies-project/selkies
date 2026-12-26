@@ -576,6 +576,11 @@ export function randomId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Whether this page is an app on an iPhone's or iPad's Home Screen, which Safari's apps on a Mac, without a touch screen, are not. */
+export function homeScreenApp(): boolean {
+  return Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
+}
+
 /**
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
@@ -590,8 +595,7 @@ export function randomId(): string {
 export function pageTabId(): string | null {
   const key = 'selkies_tab_id';
   try {
-    const homeScreenApp = Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
-    const store = homeScreenApp ? window.localStorage : window.sessionStorage;
+    const store = homeScreenApp() ? window.localStorage : window.sessionStorage;
     let id = store.getItem(key);
     if (!id) {
       id = randomId();
