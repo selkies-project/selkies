@@ -153,6 +153,15 @@ impl Places {
             slot.wanted = None;
         }
         self.away = true;
+        self.ask_anew(now);
+    }
+
+    /// The driver was gone. The one that comes is asked for each slot anew, in a while: what the one
+    /// before refused says nothing of it.
+    fn ask_anew(&mut self, now: Instant) {
+        for slot in &mut self.slots {
+            (slot.refusals, slot.again) = (0, None);
+        }
         self.not_before = Some(now + AGAIN);
     }
 
@@ -217,11 +226,7 @@ impl Places {
             one.wanted = None;
         }
         if away {
-            // The driver that comes is asked anew, for each.
-            for slot in &mut self.slots {
-                (slot.refusals, slot.again) = (0, None);
-            }
-            self.not_before = Some(now + AGAIN);
+            self.ask_anew(now);
             return !known;
         }
         one.refusals = one.refusals.saturating_add(1);
@@ -554,6 +559,26 @@ mod tests {
         assert_eq!(stage.told, []);
         stage.pass(AGAIN);
         assert_eq!(stage.told.len(), 2, "{:?}", stage.told);
+    }
+
+    /// The one it was refused by has gone, and another has come.
+    #[test]
+    fn a_refusal_of_the_driver_before_is_no_turn() {
+        let mut stage = Stage::new();
+        stage.refused.insert(0);
+        for slot in [0, 1, 2] {
+            stage.places.enter(slot, Kind::Xbox);
+        }
+        stage.pass(PATIENCE * AGAIN);
+        assert_eq!(stage.xinput, [Some(1), Some(2), None, None]);
+        stage.lose(&[2, 1]);
+        stage.refused.clear();
+        stage.refused.insert(0);
+        stage.pass(AGAIN + AGAIN / 2);
+        assert_eq!(stage.xinput, [None; 4], "slot 0 goes first again");
+        stage.refused.clear();
+        stage.pass(AGAIN);
+        assert_eq!(stage.xinput, [Some(0), Some(1), Some(2), None]);
     }
 
     #[test]
