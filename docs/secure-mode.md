@@ -43,7 +43,7 @@ The static web client (`/`, its scripts and assets) is served without credential
 | `/api/session` | session or master token (either header); a `POST` is refused to viewer tokens (403), and to controller tokens where `--session-switch` is off |
 | `/api/upload` | session or master token; viewer tokens are refused (403) |
 | `/api/files/...` (listing and downloads) | session or master token; viewer tokens are refused (403) |
-| `/api/file-manager/browse` and `/api/file-manager/zip` (the Wish file manager's listing and folder archives) | session or master token; viewer tokens are refused (403), and an archive to another site's page as well |
+| `/api/file-manager/browse` and `/api/file-manager/zip` (the dashboard's file manager: its listing and folder archives) | session or master token; viewer tokens are refused (403), and an archive to another site's page as well |
 | `POST /api/file-manager/mkdir` (a new folder) | session or master token; viewer tokens and another site's page are refused (403) |
 | `/api/print/<name>` (a printed document) | session or master token; viewer tokens and another site's page are refused (403) |
 | `/api/sessions` and `/api/screenshot` | session or master token |
