@@ -235,6 +235,8 @@ pub enum WindowAction {
     UpdateGrabShortcutLabel(String),
     /// Open a window for the display beside the primary this configuration names.
     LaunchDisplay(Box<ClientConfig>),
+    /// Bring the window that shows this display to the front.
+    ShowDisplay(String),
     /// Push an inbound Opus audio packet to [`crate::audio_io::AudioEngine`].
     PushAudioPacket(AudioPacket),
     /// Deliver a congestion/starvation hint to [`crate::audio_io::AudioEngine`].
@@ -5470,6 +5472,67 @@ mod tests {
             HubTransitionKind::ZoomIn
         );
         assert!(front.has_active_session());
+    }
+
+    #[test]
+    fn a_windows_hosts_monitors_are_shown_and_opened_by_their_numbers() {
+        let dir = TempDirGuard::new("monitors");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let metrics = ViewportPreset::Desktop720p.metrics();
+        let native = ClientCapabilities::desktop_native();
+        let mut front = FrontController::new(vault, metrics, native).expect("a front");
+        let (cmd_tx, _commands) = mpsc::channel::<SessionCommand>(4);
+        let (mic_tx, _mic) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::new(Mutex::new(None)),
+        });
+        let say = |front: &mut FrontController, key: &str, value: Value| {
+            let said = selkies_ui::settings::ServerSettingState {
+                value,
+                ..Default::default()
+            };
+            front.ui.state.settings.set_server_setting(key, said);
+        };
+        let shown = |front: &FrontController| {
+            let tools = front.tools().into_iter();
+            let monitors = tools.filter(|tool| tool.card == "displays");
+            monitors
+                .map(|tool| (tool.name, tool.on == Some(true)))
+                .collect::<Vec<_>>()
+        };
+        say(&mut front, "second_screen", json!(true));
+        say(&mut front, "display_count", json!(3));
+        // Elsewhere a display is made as it is asked for.
+        say(&mut front, "server_os", json!("linux"));
+        assert_eq!(shown(&front), []);
+        say(&mut front, "server_os", json!("windows"));
+        let one = |number: u8, on| (format!("Display {number}"), on);
+        assert_eq!(shown(&front), [one(1, true), one(2, false), one(3, false)]);
+
+        front.pending_actions.clear();
+        front.use_tool("display:display3");
+        front.use_tool("display:primary");
+        front.use_tool("display:display4");
+        let actions = std::mem::take(&mut front.pending_actions);
+        let [
+            WindowAction::LaunchDisplay(config),
+            WindowAction::ShowDisplay(first),
+        ] = &actions[..]
+        else {
+            panic!("one is opened, one is shown, and one there is not");
+        };
+        assert_eq!(
+            (config.display_id.as_str(), first.as_str()),
+            ("display3", "primary")
+        );
+        front.ui.state.snapshot.role = SessionRole::Viewer;
+        assert_eq!(shown(&front), []);
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub const PRIMARY_DISPLAY_ID: &str = "primary";
 pub const DISPLAYS: usize = 2;
 
 /// The most displays taken from a server's word.
-const DISPLAYS_MAX: usize = 16;
+pub const DISPLAYS_MAX: usize = 16;
 
 /// Standard 1.0x desktop DPI baseline used by Selkies (`96` DPI).
 pub const BASE_DPI: u32 = 96;

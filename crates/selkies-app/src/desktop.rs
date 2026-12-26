@@ -868,6 +868,16 @@ impl DesktopApp {
                         p.window.request_redraw();
                     }
                 }
+                WindowAction::ShowDisplay(id) => {
+                    let beside = self.secondaries.values().find(|sec| sec.id == id);
+                    let window = match (beside, &self.primary) {
+                        (Some(sec), _) => &sec.window,
+                        (None, Some(p)) => &p.window,
+                        (None, None) => continue,
+                    };
+                    window.set_minimized(false);
+                    window.focus_window();
+                }
                 WindowAction::LaunchDisplay(config) => {
                     self.open_display(event_loop, *config);
                 }

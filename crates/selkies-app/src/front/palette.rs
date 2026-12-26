@@ -4,16 +4,19 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The key palette of the program: chords it plays in the session, the user's own among them.
+//! What the program itself can do beside the session: play chords in it, the user's own among them,
+//! and show one more of the monitors its host has.
 
 use std::time::{Duration, Instant};
 
 use selkies_client_core::input::keyboard::{Down, Keyboard, Press, System};
+use selkies_client_core::monitors::{DISPLAYS_MAX, PRIMARY_DISPLAY_ID};
 use selkies_ui::chord::{CHORDS, Chord, KEYS, Key, OWN_MAX};
 use selkies_ui::contract::SessionRole;
 use selkies_ui::state::PageTool;
+use serde_json::Value;
 
-use super::FrontController;
+use super::{DisplayPosition, FrontController, WindowAction};
 
 /// How long a chord is held, as the page holds it.
 const HELD: Duration = Duration::from_millis(50);
@@ -47,8 +50,44 @@ fn verbs(chord: &Chord) -> (Vec<String>, Vec<String>) {
 }
 
 impl FrontController {
-    /// What the palette offers now.
+    /// What there is of it now.
     pub(super) fn tools(&self) -> Vec<PageTool> {
+        [self.monitors(), self.chords()].concat()
+    }
+
+    /// The monitors of a Windows host, each of which is a display. Elsewhere displays are made as
+    /// they are asked for.
+    fn monitors(&self) -> Vec<PageTool> {
+        let state = &self.ui.state;
+        let said = |key: &str| state.settings.server_setting(key).map(|said| &said.value);
+        let windows = said("server_os").and_then(Value::as_str) == Some("windows");
+        let count = said("display_count").and_then(Value::as_u64).unwrap_or(2);
+        let may = state.snapshot.role != SessionRole::Viewer && !state.is_phone();
+        let more = state.renderable().second_screen && count > 1;
+        if self.session.is_none() || !may || !windows || !more {
+            return Vec::new();
+        }
+        let words = state.translator();
+        (1..=count.min(DISPLAYS_MAX as u64))
+            .map(|number| {
+                let id = match number {
+                    1 => PRIMARY_DISPLAY_ID.to_owned(),
+                    _ => format!("display{number}"),
+                };
+                let n = number.to_string();
+                PageTool {
+                    card: "displays".to_owned(),
+                    name: words.t_fmt("sections.screen.displayButton", &[("n", &n)]),
+                    on: Some(self.topology.display(&id).is_some()),
+                    id: format!("display:{id}"),
+                    own: false,
+                }
+            })
+            .collect()
+    }
+
+    /// The chords of the palette.
+    fn chords(&self) -> Vec<PageTool> {
         let state = &self.ui.state;
         let types = state.snapshot.role != SessionRole::Viewer;
         if self.session.is_none() || !types || !state.renderable().soft_buttons {
@@ -76,8 +115,12 @@ impl FrontController {
             .collect()
     }
 
-    /// Play a chord, or add or take away one of the user's own.
+    /// Show a monitor, play a chord, or add or take away one of the user's own.
     pub(super) fn use_tool(&mut self, id: &str) {
+        if let Some(display) = id.strip_prefix("display:") {
+            self.show_monitor(display);
+            return;
+        }
         let Some(what) = id.strip_prefix("chord:") else {
             return;
         };
@@ -99,6 +142,26 @@ impl FrontController {
         if let Err(error) = self.vault.save_prefs() {
             log::warn!(target: "desktop", "the chords are not kept: {error}");
         }
+    }
+
+    /// Bring the window of `display` to the front, or open one.
+    fn show_monitor(&mut self, display: &str) {
+        let offered = self.monitors();
+        let id = format!("display:{display}");
+        let Some(tool) = offered.into_iter().find(|tool| tool.id == id) else {
+            return;
+        };
+        let action = match (&self.session, tool.on) {
+            (_, Some(true)) => WindowAction::ShowDisplay(display.to_owned()),
+            (Some(session), _) => {
+                let mut config = session.config.clone();
+                display.clone_into(&mut config.display_id);
+                config.display_position = Some(DisplayPosition::Right);
+                WindowAction::LaunchDisplay(Box::new(config))
+            }
+            (None, _) => return,
+        };
+        self.pending_actions.push(action);
     }
 
     fn play(&mut self, chord: &Chord, now: Instant) {
