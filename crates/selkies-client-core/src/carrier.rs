@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 
 use crate::http::SelkiesHttpClient;
 use crate::input::encoder;
+use crate::link::Link;
 use crate::room;
 use crate::rtc;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
@@ -288,8 +289,8 @@ impl Opener {
         self.begun.lock().is_some_and(|at| at.elapsed() < OURS)
     }
 
-    async fn socket(&self, outcome: Outcome) -> Result<Open> {
-        let link = WsTransport::link(&self.config).await?;
+    /// The session over a WebSocket that is open.
+    async fn speak(&self, link: Link, outcome: Outcome) -> Result<Open> {
         *self.begun.lock() = Some(Instant::now());
         let sockets = Arc::new(WsTransport::over(link, &self.config).await?);
         Ok(Open {
@@ -349,7 +350,18 @@ impl Opener {
                 (None, why) => outcome = why,
             }
         }
-        self.socket(outcome).await
+        let link = WsTransport::link(&self.config).await?;
+        // The server is reached now: the network came back between the two, and may carry a session.
+        if outcome == Outcome::Unreached
+            && let Some(http) = &self.http
+        {
+            let (session, why) = wt::open(http, &self.config.endpoint, false).await;
+            if let Some(session) = session {
+                return self.over(session).await;
+            }
+            outcome = why;
+        }
+        self.speak(link, outcome).await
     }
 }
 
@@ -1414,7 +1426,7 @@ mod tests {
             http: None,
             begun: Arc::default(),
         };
-        let (open, peer) = tokio::join!(opener.socket(Outcome::None), accepting);
+        let (open, peer) = tokio::join!(opener.sockets(false), accepting);
         (open.unwrap(), peer)
     }
 
@@ -1520,6 +1532,38 @@ mod tests {
                 assert!(!changed || !ready, "nothing was lost");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_reached_again_is_asked_for_a_session_again() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ClientConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+        let serving = tokio::spawn(async move {
+            // The network is away for the first question, and there from then on.
+            drop(listener.accept().await.unwrap());
+            let (stream, _) = listener.accept().await.unwrap();
+            let server = tokio_websockets::ServerBuilder::new();
+            let (_, socket) = server.accept(stream).await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = vec![0; 4096];
+            let read = stream.read(&mut asked).await.unwrap();
+            let none = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(none.as_bytes()).await.unwrap();
+            asked.truncate(read);
+            (String::from_utf8(asked).unwrap(), socket)
+        });
+        let opener = Opener {
+            http: SelkiesHttpClient::new(&config).ok(),
+            config,
+            begun: Arc::default(),
+        };
+        let open = tokio::time::timeout(OPENING, opener.sockets(true)).await;
+        let open = open.expect("in time").unwrap();
+        assert_eq!(open.wire, Wire::WebSocket);
+        assert!(open.outcome == Outcome::None, "as it said the second time");
+        let (asked, _socket) = serving.await.unwrap();
+        assert!(asked.contains("/api/webtransport"), "{asked}");
     }
 
     #[tokio::test]
