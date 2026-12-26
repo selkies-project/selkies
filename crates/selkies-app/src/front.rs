@@ -100,7 +100,7 @@ use crate::consent;
 use crate::copied::{self, Asks, CopiedFile, Copies, Taken};
 use crate::failure::{Unopened, shown};
 use crate::keep::{clear_downloads, downloads, keep};
-use crate::painter::Painter;
+use crate::painter::{LatestPicture, Painter};
 use crate::place::WindowPlace;
 use crate::printing::{NotTaken, Printing};
 use crate::sent;
@@ -539,17 +539,13 @@ enum SealSkinUpdate {
     },
 }
 
-/// Shared latest-decoded-frame slot overwritten by the decoder's thread ([`Pictures`]) and
-/// swapped out by [`FrontController::poll_session_events`].
-type LatestVideoSlot = Arc<Mutex<Option<DecodedFrame>>>;
-
 /// Active background streaming session channels and latest decoded video slot.
 struct ActiveSession {
     config: ClientConfig,
     cmd_tx: mpsc::Sender<SessionCommand>,
     mic_tx: mpsc::Sender<Bytes>,
     update_rx: mpsc::Receiver<SessionUpdate>,
-    latest_video: LatestVideoSlot,
+    latest_video: LatestPicture,
     /// Where a task of this program's reports to, as the session's own does.
     update_tx: Tells<SessionUpdate>,
 }
@@ -571,7 +567,8 @@ pub struct FrontController {
     /// Where those displays are, and what input the session takes.
     pub(crate) host: HostDisplays,
     /// Lossless `0x08` PNG still-screen overlay compositor.
-    pub still_overlay: StillOverlayCompositor,
+    /// Shared with the thread that draws while it brings the still picture to the graphics card.
+    pub still_overlay: Arc<StillOverlayCompositor>,
     /// Bidirectional clipboard bridge with echo suppression.
     pub clipboard: ClipboardBridge,
     /// Multi-slot virtual gamepad state tracker.
@@ -581,7 +578,10 @@ pub struct FrontController {
     /// Persistent TOFU SHA-256 TLS pin store shared by WebSockets and HTTP clients.
     pub pin_store: Arc<FilePinStore>,
     /// Latest decoded RGBA8 video frame ready for compositing.
-    pub latest_video: Option<DecodedFrame>,
+    /// The newest picture, while this thread has a use for it ([`Painter::takes_pictures`]).
+    pub latest_video: Option<Arc<DecodedFrame>>,
+    /// The picture that was counted last.
+    counted: u64,
     /// Counts the pictures and still tiles shown, so that a host sees a new one.
     pub pictures: u64,
     /// Whether anybody can see the primary's picture, as its server knows it.
@@ -874,12 +874,13 @@ impl FrontController {
             server_displays: Vec::new(),
             host: HostDisplays::default(),
             displays_max: DISPLAYS,
-            still_overlay: StillOverlayCompositor::new(),
+            still_overlay: Arc::default(),
             clipboard: ClipboardBridge::new(),
             gamepad_tracker: GamepadStateTracker::default(),
             vault,
             pin_store,
             latest_video: None,
+            counted: 0,
             pictures: 0,
             seen: Seen::default(),
             heard: heard::Heard::default(),
@@ -1267,9 +1268,9 @@ impl FrontController {
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| self.ui.state.hub.transition.session_id_or_app_id.clone());
         if !active_session_id.is_empty()
-            && let Some(frame) = self.latest_video.as_ref()
+            && let Some(frame) = self.newest_picture()
             && let Some((w, h, rgba)) =
-                downscale_frame_for_hub_preview(frame, MAX_HUB_PREVIEW_WIDTH)
+                downscale_frame_for_hub_preview(&frame, MAX_HUB_PREVIEW_WIDTH)
         {
             self.ui
                 .state
@@ -1462,7 +1463,7 @@ impl FrontController {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(256);
         let (mic_tx, mic_rx) = mpsc::channel::<Bytes>(64);
         let (update_tx, update_rx) = tells::channel::<SessionUpdate>(512, &self.painter);
-        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
+        let latest_video: LatestPicture = Arc::new(Mutex::new(None));
 
         let session_config = config.clone();
         let own_tx = update_tx.clone();
@@ -1654,7 +1655,7 @@ impl FrontController {
         self.end_seamless();
         self.active_sealskin_session_id = None;
         self.latest_video = None;
-        self.still_overlay.clear();
+        self.still_overlay = Arc::default();
         self.server_displays.clear();
         self.host = HostDisplays::default();
         self.displays_max = DISPLAYS;
@@ -2866,35 +2867,57 @@ impl FrontController {
         self.send_settings(map);
     }
 
+    /// Where the session's newest picture is.
+    pub fn pictures(&self) -> Option<LatestPicture> {
+        let session = self.session.as_ref()?;
+        Some(Arc::clone(&session.latest_video))
+    }
+
+    /// The session's newest picture, whichever thread has it.
+    pub fn newest_picture(&self) -> Option<Arc<DecodedFrame>> {
+        let kept = self.latest_video.clone();
+        kept.or_else(|| self.pictures()?.lock().clone())
+    }
+
     /// Drains inbound decoded video frames and transport/HTTP updates from the background session,
     /// returning `true` if visuals changed and the host should redraw.
     pub fn poll_session_events(&mut self) -> bool {
         let mut needs_redraw = false;
         let mut updates = Vec::new();
-        let mut newest_frame: Option<DecodedFrame> = None;
+        let mut newest = None;
         self.drop_lost_windows();
         self.end_chord(Instant::now());
 
         if let Some(session) = self.session.as_mut() {
             self.backlog.lock().go(&session.cmd_tx);
-            newest_frame = session.latest_video.lock().take();
+            newest.clone_from(&session.latest_video.lock());
             while let Ok(update) = session.update_rx.try_recv() {
                 updates.push(update);
             }
         }
 
-        if let Some(frame) = newest_frame {
+        let takes = self.painter.takes_pictures();
+        if let Some(frame) = &newest
+            && self.counted != frame.serial()
+        {
+            self.counted = frame.serial();
             self.sync_primary_stream_size(frame.width, frame.height);
             self.stream_shows();
-            self.latest_video = Some(frame);
             self.pictures = self.pictures.wrapping_add(1);
-            needs_redraw = true;
+            needs_redraw |= takes;
         }
 
         for update in updates {
             if self.apply_session_update(update) {
                 needs_redraw = true;
             }
+        }
+
+        // The session's own windows are cut out of the picture from their first turn on.
+        if !takes && self.seamless.desktop.is_none() {
+            self.latest_video = None;
+        } else if newest.is_some() {
+            self.latest_video = newest;
         }
 
         let mut ss_updates = Vec::new();
@@ -2910,6 +2933,8 @@ impl FrontController {
         self.ask_figures();
         self.tend_pointer(Instant::now());
         needs_redraw |= self.tend_capture();
+        let awaits = self.settling.is_some() || self.seen.has_stopped();
+        self.painter.await_picture(awaits);
         // After all that was heard, as the loop may sleep from here on.
         needs_redraw |= self.tell_interface();
         needs_redraw
@@ -3305,8 +3330,9 @@ impl FrontController {
                 true
             }
             SessionUpdate::Stills(changes) => {
+                let still = Arc::make_mut(&mut self.still_overlay);
                 for change in &changes {
-                    if let Err(err) = self.still_overlay.change(change) {
+                    if let Err(err) = still.change(change) {
                         log::debug!(target: "front", "a still picture is not shown: {err}");
                     }
                 }
@@ -4541,7 +4567,7 @@ async fn run_background_session(
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     mut mic_rx: mpsc::Receiver<Bytes>,
     update_tx: Tells<SessionUpdate>,
-    latest_video: LatestVideoSlot,
+    latest_video: LatestPicture,
     painter: Arc<Painter>,
     clipboard: ClipboardSession,
 ) {
@@ -4572,7 +4598,7 @@ async fn run_background_session(
     let _ = update_tx.send(carried).await;
     let _ = update_tx.send(SessionUpdate::Connected { endpoint }).await;
 
-    let mut first = true;
+    let (mut first, mut size) = (true, (0, 0));
     let (pictures, mut told) = Pictures::begin(move |picture| {
         if std::mem::take(&mut first) {
             log::info!(
@@ -4582,8 +4608,11 @@ async fn run_background_session(
             );
         }
         painter.prepare(&picture);
-        *latest_video.lock() = Some(picture);
-        painter.wake();
+        let other = std::mem::replace(&mut size, (picture.width, picture.height))
+            != (picture.width, picture.height);
+        let old = latest_video.lock().replace(Arc::new(picture));
+        drop(old);
+        painter.show(other);
     });
 
     let still_tx = update_tx.clone();
@@ -5987,7 +6016,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
         let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &front.painter);
-        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
+        let latest_video: LatestPicture = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
@@ -6013,7 +6042,8 @@ mod tests {
                 selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
                 selkies_client_core::decode::Picture::Rgba(frame_pixels),
             )
-            .expect("a picture"),
+            .expect("a picture")
+            .into(),
         );
 
         front.return_to_hub();
@@ -6146,7 +6176,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
         let (update_tx, update_rx) = tells::channel::<SessionUpdate>(4, &front.painter);
-        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
+        let latest_video: LatestPicture = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
@@ -6164,7 +6194,8 @@ mod tests {
                 selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
                 selkies_client_core::decode::Picture::Rgba(vec![0u8; 640 * 360 * 4]),
             )
-            .expect("a picture"),
+            .expect("a picture")
+            .into(),
         );
         *latest_video.lock() = Some(
             DecodedFrame::new(
@@ -6173,11 +6204,23 @@ mod tests {
                 selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
                 selkies_client_core::decode::Picture::Rgba(vec![0u8; 1920 * 1080 * 4]),
             )
-            .expect("a picture"),
+            .expect("a picture")
+            .into(),
         );
 
         assert!(front.poll_session_events());
         assert_eq!(front.latest_video.as_ref().map(|f| f.frame_id), Some(2));
+        assert!(!front.poll_session_events(), "it was shown");
+
+        // Another thread draws, and the pictures are this one's only for the session's own windows.
+        front.painter.drawn_by(Some(Box::new(|| {})));
+        front.poll_session_events();
+        assert!(front.latest_video.is_none());
+        assert_eq!(front.newest_picture().map(|f| f.frame_id), Some(2));
+        front.seamless.desktop = Some(RemoteDesktop::default());
+        front.poll_session_events();
+        assert_eq!(front.latest_video.as_ref().map(|f| f.frame_id), Some(2));
+        front.seamless.desktop = None;
         assert_eq!(front.topology.primary().physical_width, 1920);
         assert_eq!(front.topology.primary().physical_height, 1080);
 

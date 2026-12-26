@@ -4,24 +4,37 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! What the threads that take in the stream know of the one that draws it: how to wake it, and
-//! where it wants its pictures.
+//! What the threads that take in the stream know of those that show it: how to wake them, and where
+//! they want their pictures.
+//!
+//! The window's thread draws where nobody else does. Where a thread of its own draws
+//! ([`Painter::drawn_by`]), a picture wakes that one, and the window's only where it has a use for it.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use selkies_client_core::decode::DecodedFrame;
+
+/// Where the decoder leaves its newest picture. An older one is let go of at once.
+pub type LatestPicture = Arc<Mutex<Option<Arc<DecodedFrame>>>>;
+
+type Shower = Box<dyn Fn() + Send + Sync>;
 
 /// The time between two pictures of an animation. Nothing holds the drawing to the display's
 /// refresh, as the stream's own pictures are shown at once.
 const STEP: Duration = Duration::from_millis(8);
 
-/// The side of the drawing thread that the others see.
+/// The side of the window's thread, and of the one that draws, that the others see.
 #[derive(Default)]
 pub struct Painter {
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// What tells the thread that draws of a picture, where it is not the window's.
+    shower: Mutex<Option<Shower>>,
     in_memory: AtomicBool,
+    /// Whether the window's thread waits for a picture.
+    awaits: AtomicBool,
     /// Whether it was woken and has not looked since.
     woken: AtomicBool,
 }
@@ -35,7 +48,7 @@ impl std::fmt::Debug for Painter {
 }
 
 impl Painter {
-    /// Says how the drawing thread is woken, which sleeps while nothing happens.
+    /// Says how the window's thread is woken, which sleeps while nothing happens.
     pub fn wake_by(&self, wake: impl Fn() + Send + Sync + 'static) {
         let _ = self.wake.set(Box::new(wake));
     }
@@ -45,7 +58,32 @@ impl Painter {
         self.in_memory.store(in_memory, Ordering::Relaxed);
     }
 
-    /// Has the drawing thread look at what came. It looks at all of it, so that it is woken once for
+    /// Says how the thread that draws is told of a picture, or that the window's draws itself.
+    pub fn drawn_by(&self, shower: Option<Shower>) {
+        *self.shower.lock() = shower;
+    }
+
+    /// Whether the window's thread has the pictures: it draws them itself, or needs their pixels.
+    pub fn takes_pictures(&self) -> bool {
+        self.in_memory.load(Ordering::Relaxed) || self.shower.lock().is_none()
+    }
+
+    /// Says whether the window's thread wants to know of the next picture that comes.
+    pub fn await_picture(&self, awaits: bool) {
+        self.awaits.store(awaits, Ordering::Relaxed);
+    }
+
+    /// Has a picture shown that came. `other` is whether it is of another size than the last.
+    pub fn show(&self, other: bool) {
+        if let Some(show) = self.shower.lock().as_ref() {
+            show();
+        }
+        if other || self.awaits.load(Ordering::Relaxed) || self.takes_pictures() {
+            self.wake();
+        }
+    }
+
+    /// Has the window's thread look at what came. It looks at all of it, so that it is woken once for
     /// a heap.
     pub fn wake(&self) {
         if let Some(wake) = self.wake.get()
@@ -55,12 +93,12 @@ impl Painter {
         }
     }
 
-    /// The drawing thread looks now: what comes from here on wakes it again.
+    /// The window's thread looks now: what comes from here on wakes it again.
     pub fn looks(&self) {
         self.woken.store(false, Ordering::Release);
     }
 
-    /// Brings a picture to where it is drawn from, while the drawing thread does something else.
+    /// Brings a picture to where it is drawn from, while the window's thread does something else.
     pub fn prepare(&self, picture: &DecodedFrame) {
         if self.in_memory.load(Ordering::Relaxed) {
             picture.pixels();
@@ -92,7 +130,6 @@ impl Steps {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
@@ -107,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn the_drawing_thread_is_woken_once_it_said_how() {
+    fn the_window_is_woken_once_it_said_how() {
         let (painter, woken) = (Painter::default(), Arc::new(AtomicUsize::new(0)));
         painter.wake();
         let count = Arc::clone(&woken);
@@ -120,5 +157,33 @@ mod tests {
         painter.looks();
         painter.wake();
         assert_eq!(woken.load(Ordering::Relaxed), 2);
+    }
+    #[test]
+    fn a_picture_wakes_the_window_only_where_it_has_a_use_for_it() {
+        let painter = Painter::default();
+        let (woken, shown) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (wakes, shows) = (Arc::clone(&woken), Arc::clone(&shown));
+        painter.wake_by(move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        });
+        let count = |other: bool| {
+            painter.looks();
+            let before = woken.load(Ordering::Relaxed);
+            painter.show(other);
+            woken.load(Ordering::Relaxed) - before
+        };
+        assert_eq!(count(false), 1);
+
+        painter.drawn_by(Some(Box::new(move || {
+            shows.fetch_add(1, Ordering::Relaxed);
+        })));
+        assert_eq!(count(false), 0);
+        assert_eq!(count(true), 1);
+        painter.await_picture(true);
+        assert_eq!(count(false), 1);
+        painter.await_picture(false);
+        painter.draw_from_memory(true);
+        assert_eq!(count(false), 1);
+        assert_eq!(shown.load(Ordering::Relaxed), 4);
     }
 }

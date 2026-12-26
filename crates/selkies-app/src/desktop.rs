@@ -67,6 +67,8 @@ use winit::window::{
 use crate::aids::{MediaKeys, Picker, Voice, Wanted, Wishes};
 use crate::audio_io::AudioEngine;
 use crate::awake::Awake;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::canvas::{Canvas, Small};
 use crate::chrome::{
     ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge, RgbaImageRef,
     composite_frame,
@@ -76,7 +78,7 @@ use crate::front::{
     SealSkinLaunchConfig, Seen, WindowAction, draw_over, rate_of,
 };
 use crate::gamepad_io::Gamepads;
-use crate::gpu::{PresentFrame, Presenter, VideoSource, VideoZoomState};
+use crate::gpu::{PresentFrame, Presenter, StillSource, VideoSource, VideoZoomState};
 use crate::hold::Hold;
 use crate::keys::{Does, Keys};
 use crate::painter::Steps;
@@ -87,6 +89,8 @@ use crate::surface;
 use crate::vault::{ClientVault, resolve_data_dir};
 
 mod across;
+#[cfg(any(windows, target_os = "linux"))]
+mod apart;
 mod beside;
 mod due;
 mod gaming;
@@ -149,6 +153,9 @@ pub struct DesktopLaunchConfig {
 
 /// Active presentation backend for the primary desktop window.
 enum WindowRenderer {
+    /// The graphics card, on a thread of its own.
+    #[cfg(any(windows, target_os = "linux"))]
+    Canvas(Canvas<Presenter>),
     /// Hardware-accelerated OpenGL / OpenGL ES presentation (`glutin` + `glow`).
     Card(Box<Presenter>),
     /// Pure-CPU `softbuffer` presentation fallback.
@@ -216,10 +223,7 @@ struct PrimaryWindow {
 impl PrimaryWindow {
     /// Returns `true` when this window is driven by the hardware OpenGL presenter.
     const fn is_gpu(&self) -> bool {
-        match self.renderer {
-            WindowRenderer::Card(_) => true,
-            WindowRenderer::Softbuffer(_) => false,
-        }
+        !matches!(self.renderer, WindowRenderer::Softbuffer(_))
     }
 
     fn apply_icon_cursor(&mut self, icon: CursorIcon) {
@@ -993,6 +997,12 @@ impl DesktopApp {
         (Some(window), Some(WindowRenderer::Softbuffer(surface)))
     }
 
+    /// Lets go of the primary window and of all that draws to it.
+    fn leave_primary(&mut self) {
+        self.front.painter.drawn_by(None);
+        self.primary = None;
+    }
+
     /// Keeps where the window is for the next start, as it is about to go or to be left.
     fn keep_place(&mut self) {
         let Some(p) = self.primary.as_ref() else {
@@ -1149,11 +1159,20 @@ impl DesktopApp {
         });
 
         match &mut primary.renderer {
+            #[cfg(any(windows, target_os = "linux"))]
+            WindowRenderer::Canvas(canvas) => {
+                let bar = chrome_ref.is_some().then(|| Small {
+                    pixels: std::mem::take(&mut primary.chrome_rgba),
+                    width: cw,
+                    height: ch,
+                });
+                apart::hand(canvas, &mut self.front, size, video_zoom, bar);
+            }
             WindowRenderer::Card(card) => {
                 if self.front.ui.changed() || primary.cached_ui_frame.is_none() {
                     primary.cached_ui_frame = Some(self.front.ui.draw_gpu());
                 }
-                let live = self.front.latest_video.as_ref().map(VideoSource::Frame);
+                let live = self.front.latest_video.as_deref().map(VideoSource::Frame);
                 let video = if self.front.mode == FrontMode::Streaming || video_zoom.is_some() {
                     live.or_else(|| {
                         video_zoom.as_ref()?;
@@ -1171,7 +1190,7 @@ impl DesktopApp {
                 };
                 let still_ref = (self.front.mode == FrontMode::Streaming
                     || (video_zoom.is_some() && self.front.latest_video.is_some()))
-                .then_some(&self.front.still_overlay);
+                .then(|| StillSource::New(&self.front.still_overlay));
                 let pointer = self.front.pointer_drawn();
                 let drawn = primary.cached_ui_frame.as_mut().zip(pointer.as_ref()).map(
                     |(frame, (image, place))| {
@@ -1229,7 +1248,7 @@ impl DesktopApp {
                     })
                     .flatten();
                 let still_ref =
-                    (self.front.mode == FrontMode::Streaming).then_some(&self.front.still_overlay);
+                    (self.front.mode == FrontMode::Streaming).then_some(&*self.front.still_overlay);
                 let Ok(mut buffer) = surface.buffer_mut() else {
                     return;
                 };
@@ -1272,6 +1291,9 @@ impl DesktopApp {
             height: ch,
         });
         let surface = match &mut sec.renderer {
+            // Only the primary window is drawn by a thread of its own.
+            #[cfg(any(windows, target_os = "linux"))]
+            WindowRenderer::Canvas(_) => return,
             WindowRenderer::Card(card) => {
                 let drawn = card.present(PresentFrame {
                     fb_width: size.width,
@@ -1279,7 +1301,7 @@ impl DesktopApp {
                     logical_width: size.width,
                     logical_height: size.height,
                     video: sec.latest_video.as_ref().map(VideoSource::Frame),
-                    still_overlay: Some(&sec.still_overlay),
+                    still_overlay: Some(StillSource::New(&sec.still_overlay)),
                     ui_frame: None,
                     chrome_rgba: chrome_ref,
                     video_zoom: None,
@@ -1326,6 +1348,10 @@ impl DesktopApp {
             WindowEvent::Occluded(covered) => {
                 if let Some(p) = self.primary.as_mut() {
                     p.covered = covered;
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if let WindowRenderer::Canvas(canvas) = &p.renderer {
+                        canvas.cover(covered);
+                    }
                 }
                 self.looked = None;
                 if covered && cfg!(target_os = "ios") {
@@ -2179,6 +2205,8 @@ impl ApplicationHandler for DesktopApp {
         let attrs = opened_at(attrs, place::first(kept.as_ref(), &areas)).with_maximized(maximized);
 
         let (window, renderer) = self.create_window_and_renderer(event_loop, attrs);
+        #[cfg(any(windows, target_os = "linux"))]
+        let renderer = renderer.and_then(|renderer| self.draw_apart(renderer));
         let Some((window, renderer)) = window.zip(renderer) else {
             self.windowless = true;
             event_loop.exit();
@@ -2252,7 +2280,7 @@ impl ApplicationHandler for DesktopApp {
             return;
         }
         self.put_away();
-        self.primary = None;
+        self.leave_primary();
         self.softbuffer_ctx = None;
     }
 
@@ -2316,6 +2344,12 @@ impl ApplicationHandler for DesktopApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.keep_place();
         self.hands.pens.close();
+        // The window may take its time to go, and shows nothing more meanwhile.
+        if self.front.has_camera() {
+            self.front.turn_camera(false);
+        }
+        // While the system's connection stands, over which the window is drawn.
+        self.leave_primary();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -2404,6 +2438,8 @@ impl ApplicationHandler for DesktopApp {
         self.tend_clipboard(now);
 
         self.process_window_actions(event_loop);
+        #[cfg(any(windows, target_os = "linux"))]
+        self.guard_camera(now);
         if let Some(p) = &mut self.primary
             && p.chrome.camera != self.front.has_camera()
         {
@@ -2513,7 +2549,7 @@ fn run(
 
 /// Puts the pointer's `image` at `place` under all of the interface in `frame`, as its first command;
 /// `known` is the picture the graphics card has.
-fn lay_pointer(
+pub(crate) fn lay_pointer(
     frame: &mut UiFrame,
     image: &Arc<CursorImage>,
     place: [f32; 4],

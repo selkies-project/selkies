@@ -465,6 +465,15 @@ pub enum VideoSource<'a> {
     Preview(RgbaImageRef<'a>),
 }
 
+/// The still picture over the session's.
+#[derive(Clone, Copy, Debug)]
+pub enum StillSource<'a> {
+    /// As it is now, which goes to the graphics card where it changed.
+    New(&'a StillOverlayCompositor),
+    /// The one that is on the graphics card.
+    Kept,
+}
+
 /// All inputs submitted to [`Presenter`] for one hardware-accelerated composition pass.
 #[derive(Clone, Copy, Debug)]
 pub struct PresentFrame<'a> {
@@ -479,7 +488,7 @@ pub struct PresentFrame<'a> {
     /// The session's picture, if there is one.
     pub video: Option<VideoSource<'a>>,
     /// Optional lossless PNG still-screen overlay compositor.
-    pub still_overlay: Option<&'a StillOverlayCompositor>,
+    pub still_overlay: Option<StillSource<'a>>,
     /// Optional GPU UI display list produced by `SelkiesUi::draw_gpu()`.
     pub ui_frame: Option<&'a UiFrame>,
     /// Optional straight-RGBA8 top-edge hover chrome bar drawn at physical `(0, 0)`.

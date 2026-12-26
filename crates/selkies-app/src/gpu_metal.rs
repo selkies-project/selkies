@@ -35,15 +35,15 @@ use objc2_quartz_core::{CAMetalDrawable as _, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use selkies_client_core::decode::color::{Depth, PlaneLayout, Planes};
 use selkies_client_core::decode::hardware::CardPicture;
-use selkies_client_core::decode::{DecodedFrame, Picture, StillOverlayCompositor};
+use selkies_client_core::decode::{DecodedFrame, Picture};
 use selkies_client_core::monitors::ViewportRect;
 use selkies_ui::batch::{UiFrame, UiInstance, UiTextureFormat, UiTextureId, UiTextureUpload};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
 use crate::gpu::{
-    CANVAS_CLEAR_RGBA, LoweredUiFrame, PresentFrame, QuadDrawStyle, UI_INSTANCE_BYTES, VideoSource,
-    VideoZoomState, compute_cover_uv, env_disables_gl, has_rgba_bytes, levels,
+    CANVAS_CLEAR_RGBA, LoweredUiFrame, PresentFrame, QuadDrawStyle, StillSource, UI_INSTANCE_BYTES,
+    VideoSource, VideoZoomState, compute_cover_uv, env_disables_gl, has_rgba_bytes, levels,
     logical_clip_to_gl_scissor, lower_over,
 };
 
@@ -478,9 +478,11 @@ impl Drawing {
     }
 
     /// Brings the still picture's texture up to date; returns whether there is one to show.
-    fn take_still(&mut self, still: Option<&StillOverlayCompositor>) -> bool {
-        let Some(still) = still.filter(|still| still.has_active_overlay()) else {
-            return false;
+    fn take_still(&mut self, still: Option<StillSource<'_>>) -> bool {
+        let still = match still {
+            Some(StillSource::New(still)) if still.has_active_overlay() => still,
+            Some(StillSource::Kept) => return self.still.is_some(),
+            _ => return false,
         };
         let (width, height) = still.dimensions();
         if width == 0 || height == 0 {

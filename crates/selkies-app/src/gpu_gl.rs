@@ -55,16 +55,19 @@ use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{ApiPreference, DisplayBuilder};
 use raw_window_handle::HasWindowHandle;
-use selkies_client_core::decode::StillOverlayCompositor;
+#[cfg(any(windows, target_os = "linux"))]
+use raw_window_handle::RawWindowHandle;
 use selkies_client_core::monitors::ViewportRect;
 use selkies_ui::batch::{UiFrame, UiInstance, UiTextureFormat, UiTextureId, UiTextureUpload};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+#[cfg(any(windows, target_os = "linux"))]
+use crate::canvas::Draws;
 use crate::chrome::RgbaImageRef;
 use crate::gpu::{
-    CANVAS_CLEAR_RGBA, LoweredUiFrame, PresentFrame, QuadDrawStyle, UI_INSTANCE_BYTES, VideoSource,
-    VideoZoomState, ZoomedCard, compute_cover_uv, env_disables_gl, has_rgba_bytes,
+    CANVAS_CLEAR_RGBA, LoweredUiFrame, PresentFrame, QuadDrawStyle, StillSource, UI_INSTANCE_BYTES,
+    VideoSource, VideoZoomState, ZoomedCard, compute_cover_uv, env_disables_gl, has_rgba_bytes,
     logical_clip_to_gl_scissor, lower_over,
 };
 use video::Video;
@@ -802,7 +805,7 @@ impl GlPresenter {
         &mut self,
         zoom: VideoZoomState,
         has_video: bool,
-        still_overlay: Option<&StillOverlayCompositor>,
+        still_overlay: Option<StillSource<'_>>,
         logical_size: (u32, u32),
         fb_size: (u32, u32),
     ) {
@@ -910,12 +913,11 @@ impl GlPresenter {
     ///
     /// # Safety
     /// The OpenGL context owned by `self` must be current on the calling thread.
-    unsafe fn prepare_still_texture(
-        &mut self,
-        still_overlay: Option<&StillOverlayCompositor>,
-    ) -> bool {
-        let Some(still) = still_overlay else {
-            return false;
+    unsafe fn prepare_still_texture(&mut self, still_overlay: Option<StillSource<'_>>) -> bool {
+        let still = match still_overlay {
+            Some(StillSource::New(still)) => still,
+            Some(StillSource::Kept) => return self.still_last_stamp.is_some(),
+            None => return false,
         };
         if !still.has_active_overlay() {
             return false;
@@ -962,7 +964,7 @@ impl GlPresenter {
     unsafe fn draw_video_and_still(
         &mut self,
         has_video: bool,
-        still_overlay: Option<&StillOverlayCompositor>,
+        still_overlay: Option<StillSource<'_>>,
         fb_width: u32,
         fb_height: u32,
     ) {
@@ -1022,7 +1024,9 @@ impl GlPresenter {
             );
             self.draw_textured_quad(
                 self.chrome_tex,
-                [0.0, 0.0, chrome.width as f32, chrome.height as f32],
+                // The window may have changed since the bar was made for its width, and what is at
+                // the bar's end is to stay in sight.
+                [0.0, 0.0, fb_width as f32, chrome.height as f32],
                 fb_width,
                 fb_height,
                 false,
@@ -1457,6 +1461,42 @@ impl GlPresenter {
                     }
                 }
             }
+        }
+    }
+}
+
+// SAFETY: a context that is current nowhere may be made so on any thread, with its surface and with
+// what was made in it, and the window may be asked its size from every one. The device context of
+// Windows is taken back by the thread that got it, which `canvas` sees to.
+#[cfg(any(windows, target_os = "linux"))]
+unsafe impl Draws for GlPresenter {
+    fn size(&self) -> Option<(u32, u32)> {
+        // X11's server is asked, whose answer wakes the window's thread besides.
+        let asks = self.window.window_handle().is_ok_and(|window| {
+            matches!(
+                window.as_raw(),
+                RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+            )
+        });
+        (!asks).then(|| crate::surface::size(&self.window).into())
+    }
+
+    fn take_textures(&mut self, interface: &UiFrame) -> Result<(), String> {
+        self.ensure_current()?;
+        // SAFETY: the context is current on this thread.
+        unsafe { self.apply_ui_texture_ops(interface) };
+        Ok(())
+    }
+
+    fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String> {
+        Self::present(self, frame)
+    }
+
+    fn leave_thread(&self) {
+        if self.context.is_current()
+            && let Err(why) = self.context.make_not_current_in_place()
+        {
+            log::warn!(target: "desktop", "OpenGL does not leave its thread: {why}");
         }
     }
 }

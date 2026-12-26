@@ -211,7 +211,7 @@ impl FrontController {
 
     /// The size of the picture, which is the display's.
     fn picture_size(&self) -> (u32, u32) {
-        let shown = self.latest_video.as_ref();
+        let shown = self.newest_picture();
         shown.map_or((0, 0), |frame| (frame.width, frame.height))
     }
 
