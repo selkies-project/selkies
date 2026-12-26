@@ -21,10 +21,10 @@ use windows::Win32::Media::MediaFoundation::{
     IMFSample, IMFShutdown, IMFShutdown_Impl, IMFTransform, IMFTransform_Impl,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput, METransformNeedInput,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateEventQueue,
-    MFSHUTDOWN_COMPLETED, MFSHUTDOWN_STATUS, MFT_INPUT_STREAM_INFO, MFT_MESSAGE_TYPE,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_TRANSFORM_ASYNC_UNLOCK, MFSHUTDOWN_COMPLETED, MFSHUTDOWN_STATUS,
+    MFT_INPUT_STREAM_INFO, MFT_MESSAGE_TYPE, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_Quality,
 };
 use windows::Win32::System::Com::IStream;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -38,6 +38,7 @@ use super::transform::{Stream, Transform};
 use crate::CaptureSettings;
 use crate::capturer::fit::Size;
 use crate::encoders::codec::{Codec, FRAME_DELTA, FRAME_KEY};
+use crate::encoders::driver_library;
 use crate::encoders::sps::fixtures::VCE_SPS;
 
 const PPS: &[u8] = &[0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80];
@@ -447,13 +448,28 @@ fn picture() -> IMFMediaBuffer {
     buffer
 }
 
+/// A queue of Media Foundation's, looked up as [`Library`] does: a Windows without it, or a server
+/// without the feature, starts the other tests.
+fn event_queue() -> IMFMediaEventQueue {
+    let library = driver_library("mfplat.dll").unwrap();
+    let mut queue = std::ptr::null_mut();
+    // SAFETY: the signature is the system header's, and the call writes one reference, taken here.
+    unsafe {
+        let create: libloading::Symbol<
+            unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> HRESULT,
+        > = library.get(b"MFCreateEventQueue\0").unwrap();
+        create(&mut queue).unwrap();
+        IMFMediaEventQueue::from_raw(queue)
+    }
+}
+
 /// An encoder of that manner and what it is told.
 fn encoder(manner: Manner) -> (IMFTransform, Arc<Mutex<State>>) {
     let library = Library::get().unwrap();
     let state = Arc::<Mutex<State>>::default();
     let made = StandIn {
         library,
-        queue: unsafe { MFCreateEventQueue() }.unwrap(),
+        queue: event_queue(),
         attributes: library.media_type().unwrap().cast().unwrap(),
         manner,
         state: state.clone(),
