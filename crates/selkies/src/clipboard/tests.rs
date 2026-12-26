@@ -496,7 +496,11 @@ impl CompositorClipboard for FakeCompositor {
         if let Some(e) = self.watch_error.lock().clone() {
             return Err(e);
         }
-        self.watches.lock().push((display.to_string(), watch));
+        self.watches
+            .lock()
+            .push((display.to_string(), watch.clone()));
+        // The selection there is comes first, as from the real one.
+        watch.mimes(self.clipboard_types_app(display)?);
         Ok(())
     }
 
@@ -1597,6 +1601,58 @@ async fn a_secret_is_marked_ahead_of_its_frames_and_never_announced_to_a_viewer(
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_told_from_the_sessions_clipboard_repeated() {
+    let _serial = SERIAL.lock().await;
+    let host = controller();
+    let comp = FakeCompositor::new();
+    let held = || text_entries(&[("text/plain", b"held")]);
+    comp.copy(held());
+    let h = wayland_handler(host.clone(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        host.verbs(1),
+        vec!["clipboard"],
+        "what was there as the client came is no copy"
+    );
+    for content in [&b"held"[..], b"held", b"other"] {
+        host.clear();
+        comp.copy(text_entries(&[("text/plain", content)]));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(host.verbs(1), vec!["clipboard_copied", "clipboard"]);
+    }
+    stop_monitor(&h, task).await;
+    host.clear();
+    h.send(Payload::text("other"), None, Some(1)).await;
+    assert_eq!(
+        host.verbs(1),
+        vec!["clipboard"],
+        "nor is the answer to a Ctrl+C"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_finding_the_clipboard_as_it_was_reports_no_copy() {
+    let _serial = SERIAL.lock().await;
+    let host = controller();
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"held")]);
+    let h = nested_handler(host.clone(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    let watch = watch_armed(&comp, 1).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(host.verbs(1), vec!["clipboard"]);
+    host.clear();
+    watch.mimes(vec!["text/plain".into()]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        host.verbs(1),
+        vec!["clipboard_copied", "clipboard"],
+        "the same copied again is a copy"
+    );
+    stop_monitor(&h, task).await;
+}
+
 // --- supersede ------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1878,6 +1934,10 @@ async fn a_nested_compositor_without_data_control_is_polled_and_said_once() {
         .expect("data-control present: watch armed");
     assert_eq!(comp.watches.lock().len(), 1);
     let watch = comp.watches.lock()[0].1.clone();
+    assert!(
+        queue.recv(Duration::from_secs(1)).await.is_some(),
+        "the selection there is comes first"
+    );
     std::thread::spawn(move || watch.mimes(vec!["text/plain".into()]));
     let got = queue.recv(Duration::from_secs(1)).await;
     assert_eq!(

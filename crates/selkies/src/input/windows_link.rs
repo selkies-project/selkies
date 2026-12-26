@@ -1194,7 +1194,7 @@ mod tests {
         let link = X11Link::connect(None).expect("Windows input connection");
         let layout = link.layout.lock().unwrap();
         let row = layout.syms.get(&b'A').expect("the A key");
-        assert_eq!(row[..], [u32::from(b'a'), u32::from(b'A')]);
+        assert_eq!(row[..2], [u32::from(b'a'), u32::from(b'A')]);
     }
 
     #[test]

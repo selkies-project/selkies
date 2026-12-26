@@ -43,6 +43,7 @@ function Assert-Gone {
     Assert (-not (Test-Path $camera)) 'the class of the camera is gone'
     Assert ($null -eq (Get-Printer Selkies -ErrorAction SilentlyContinue)) 'no printer is left'
     Assert (@(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -Like '*\Selkies\print\*').Count -eq 0) 'no port is left'
+    Assert (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies')) 'no source of events is left'
     Assert (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Selkies password.lnk'))) 'no shortcut is left'
 }
 
@@ -86,6 +87,10 @@ Assert-Fields "$folder\selkies-camera.dll"
 $made = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('95F8F9F6-9056-4F2E-9038-F9480ABCF663', $true))
 Assert ($null -ne $made) 'COM makes the camera out of it'
 [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($made)
+# A password among the arguments is refused, which the event log keeps
+& "$folder\selkies.exe" service install --basic-auth-password=secret
+$entry = Get-WinEvent -LogName Application -MaxEvents 50 | Where-Object ProviderName -eq 'Selkies' | Select-Object -First 1
+Assert ($entry.Message -like 'The service was not installed: *') "the Event Viewer has the text of an entry: $($entry.Message)"
 $rules = Get-Rules
 Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
 Assert ($service.PathName -match ' --public --enable-https ') 'the service beside them answers other computers, over HTTPS'

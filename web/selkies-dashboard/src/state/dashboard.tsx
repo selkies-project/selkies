@@ -236,8 +236,8 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [currentDisplayId, setCurrentDisplayId] = React.useState<string>(initialDisplayId);
   const [secondaryDisplay, setSecondaryDisplay] = React.useState<boolean>(isSecondaryDisplay);
   const [displays, setDisplays] = React.useState<readonly string[]>(getLastDisplays);
-  /** When each display's window was opened, for one whose page the server has not named yet. */
-  const openedDisplays = React.useRef(new Map<string, number>());
+  /** When each display's window was opened, for one whose page the server has not named yet, and on which of the user's screens. */
+  const openedDisplays = React.useRef(new Map<string, { at: number; screen: ScreenDetailed | null }>());
   const windowsHost = renderable.secondScreenDuplicate;
   const canAddScreen = renderable.secondScreen && (windowsHost || freeDisplayId(displays, displayLimit(serverSettings)) !== null);
   const [gridView, setGridView] = React.useState(gridAsked);
@@ -545,7 +545,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
    */
   const launchWindow = React.useCallback((direction: string, screen: ScreenDetailed | null = null) => {
     const now = Date.now();
-    const opening = [...openedDisplays.current].filter(([, at]) => now - at < DISPLAY_OPENING_MS).map(([id]) => id);
+    const opening = [...openedDisplays.current].filter(([, { at }]) => now - at < DISPLAY_OPENING_MS).map(([id]) => id);
     const free = direction === "duplicate" ? null : freeDisplayId([...displays, ...opening], displayLimit(serverSettings));
     if (free === null && !windowsHost) return false;
     const added = free ?? "display2";
@@ -559,7 +559,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       console.warn("The display's window was blocked; leaving the placement arrows up.");
       return false;
     }
-    openedDisplays.current.set(added, now);
+    openedDisplays.current.set(added, { at: now, screen });
     ownTabId(opened);
     try { opened.opener = null; } catch { /* already navigated away */ }
     setPlacements(null);
@@ -640,7 +640,8 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
 
   /**
    * Adds a display. With the Window Management API a single adjacent
-   * screen is used directly; anything else offers the placement arrows. Asking
+   * screen that no display's window was opened on yet is used directly;
+   * anything else offers the placement arrows. Asking
    * beats guessing: the API answers nothing without the window-management
    * permission, and a display silently opened to the right of a monitor that
    * sits above or left of this one is what the arrows exist to avoid.
@@ -653,7 +654,11 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     try {
       const details = await window.getScreenDetails();
       const current = details.currentScreen;
-      const others = details.screens.filter((s: ScreenDetailed) => s !== current);
+      const now = Date.now();
+      const taken = [...openedDisplays.current].filter(([id, { at }]) => displays.includes(id) || now - at < DISPLAY_OPENING_MS)
+        .map(([, { screen }]) => screen);
+      const others = details.screens.filter((s: ScreenDetailed) => s !== current
+        && !taken.some((screen) => screen?.left === s.left && screen.top === s.top));
       if (others.length === 0) {
         setPlacements(ANY_SIDE);
         return;
@@ -676,7 +681,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
       if (errorName(err) !== "NotAllowedError") console.error("Error with Window Management API:", err);
       setPlacements(ANY_SIDE);
     }
-  }, [launchWindow]);
+  }, [displays, launchWindow]);
 
   const state: DashboardState = {
     serverSettings,

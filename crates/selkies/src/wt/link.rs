@@ -821,17 +821,23 @@ async fn run_reader(
     conn.closed().await;
 }
 
-/// The data plane's ends of `session`, once the page opened its control stream.
-pub async fn open(session: Session, path: Arc<Path>) -> Result<(Out, In, PathLink), LinkError> {
+/// The data plane's ends of `session`, once the page opened its control stream, and whether it
+/// tried the path before that.
+pub async fn open(
+    session: Session,
+    path: Arc<Path>,
+) -> Result<(Out, In, PathLink, bool), LinkError> {
     let conn = session.conn.clone();
     let here = datagram(&session.prefixes().datagram, &[OPCODE_HERE]);
     // A page may try the path before it takes the session: its pings are answered, and nothing
     // else is known of it until its control stream comes.
+    let mut tried = false;
     let (control, mut recv) = loop {
         tokio::select! {
             stream = conn.accept_bi() => break stream?,
             got = conn.read_datagram() => {
                 if got?.ends_with(&[OPCODE_HERE]) {
+                    tried = true;
                     let _ = conn.send_datagram(here.clone());
                 }
             }
@@ -900,7 +906,7 @@ pub async fn open(session: Session, path: Arc<Path>) -> Result<(Out, In, PathLin
     let messages = futures::stream::poll_fn(move |cx| {
         rx.poll_recv(cx).map(|got| got.map(|(message, _)| message))
     });
-    Ok((Box::pin(out), Box::pin(messages), PathLink { lane }))
+    Ok((Box::pin(out), Box::pin(messages), PathLink { lane }, tried))
 }
 
 /// End the connection, unless it ended already: what ended it first says whether the page left.

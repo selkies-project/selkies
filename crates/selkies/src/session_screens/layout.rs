@@ -11,7 +11,10 @@
 //! moves before it grows. A secondary whose rectangle shrinks at its origin (a page whose density
 //! changed, a smaller browser window) leaves the primary's new offset inside its old rectangle, so
 //! it gives that room up before the primary moves, and the capture start that follows grows it
-//! into the room the move left. A secondary that moves is a destroy and recreate. The session
+//! into the room the move left. A screen that moves keeps its windows and its capture: each goes
+//! once nothing stands where it is to be ([`move_outputs`]), and one that waits for the room a
+//! shrinking primary leaves goes after the primary's capture took its size. Only one still in the
+//! way then is destroyed and recreated. The session
 //! compositor keeps one screen per laid-out display: the ones whose displays left are retired
 //! with their capture outputs, and each new display's is grown right before the output that adopts
 //! its host window, then given the display's own DPI, what the session leaves being that output's
@@ -19,21 +22,21 @@
 //! output they came from, and each fresh screen is grown right before its own output, so the
 //! newest-parked fallback claims the window just added, never a waiting leftover.
 //!
-//! WebSockets applies a whole layout around the primary's capture start ([`before_primary`],
-//! [`after_primary`]); WebRTC places one secondary ahead of its pipeline ([`apply_extension`],
-//! [`retire_outputs`]).
+//! Both transports apply a whole layout in two halves, [`before_primary`] and [`after_primary`]:
+//! WebSockets around the primary's capture start, WebRTC ahead of the secondaries' pipelines.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use log::{error, info, warn};
+use log::{error, info};
 
 use super::SessionScreens;
 use crate::core::PRIMARY_DISPLAY;
-use crate::display::wayland::{SecondaryAction, secondary_action};
-use crate::display::{Layouts, WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
+use crate::display::wayland::Outputs;
+use crate::display::{
+    Layout, Layouts, WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id,
+};
 use crate::ws::host::{DroppedDisplay, LayoutOutcome};
 
 /// What a display whose screen is refused is told.
@@ -46,18 +49,56 @@ fn dpi_scale(dpi: &str) -> f64 {
     dpi.trim().parse::<f64>().map_or(1.0, |dpi| dpi / 96.0)
 }
 
-/// The primary's capture, for a secondary dropping into room a shrinking primary frees.
-#[async_trait]
-pub trait PrimaryCapture: Send + Sync {
-    /// Have the live capture take this rectangle, if it holds another, and tell the pages what
-    /// the compositor realized.
-    async fn fit(&self, x: i32, y: i32, width: i32, height: i32);
+/// Move the outputs of `targets` that stand elsewhere, each once no other stands where it is to
+/// be, so that a row of displays shifts from its far end. `stand` holds the live outputs'
+/// rectangles and follows the moves. Returns those that did not get there, whose place another
+/// output holds or the compositor refused.
+async fn move_outputs(
+    outputs: &WaylandOutputs,
+    stand: &mut BTreeMap<u32, Layout>,
+    targets: &BTreeMap<u32, (i32, i32)>,
+) -> Vec<u32> {
+    let moved = |id: &u32, stand: &BTreeMap<u32, Layout>| {
+        let ((x, y), at) = (*targets.get(id)?, *stand.get(id)?);
+        ((at.x, at.y) != (x, y)).then_some(Layout { x, y, ..at })
+    };
+    let mut waiting: Vec<u32> = targets.keys().copied().collect();
+    waiting.retain(|id| moved(id, stand).is_some());
+    let mut refused = Vec::new();
+    while let Some(at) = waiting.iter().position(|id| {
+        moved(id, stand).is_some_and(|to| {
+            let mut others = stand.iter().filter(|(other, _)| *other != id);
+            !others.any(|(_, other)| other.overlaps(&to))
+        })
+    }) {
+        let id = waiting.remove(at);
+        let (x, y) = targets[&id];
+        if outputs.move_output(id, x, y).await {
+            stand.entry(id).and_modify(|at| (at.x, at.y) = (x, y));
+        } else {
+            refused.push(id);
+        }
+    }
+    waiting.extend(refused);
+    waiting
+}
+
+/// The outputs that hold room of the layout, by id: every live one but the view the primary's
+/// capture binds to, which goes where its screen does.
+fn standing(existing: &Outputs) -> BTreeMap<u32, Layout> {
+    let screens = existing.values().filter(|d| d.0 != wayland_output_id(None));
+    screens
+        .map(|d| (d.0, Layout::new(d.1, d.2, d.3, d.4)))
+        .collect()
 }
 
 /// The first half of a whole-layout apply, before the primary's capture start: destroy what no
-/// display wants, shrink or recreate the secondaries, move the primary (recreating what blocks it,
-/// and re-anchoring at the origin without its secondaries where nothing frees it), grow its screen
-/// to hold its rectangle at `primary_scale`, and retire the session screens of displays that left.
+/// display wants, shrink the secondaries that give room up, move the primary and the secondaries
+/// (recreating what is in the primary's way, and re-anchoring it at the origin without its
+/// secondaries where nothing frees its place), grow its screen to hold its rectangle at
+/// `primary_scale`, and retire the session screens of displays that left. A secondary that has to
+/// wait for the primary to shrink stays where it is for [`after_primary`].
+///
 /// `keep` names the live captures that follow the layout; those whose output went away are in the
 /// outcome's `restart`.
 pub async fn before_primary(
@@ -84,63 +125,77 @@ pub async fn before_primary(
             outputs.destroy_output(oid).await;
         }
     }
-    let mut present: HashSet<u32> = existing.keys().copied().collect();
+    let mut stand = standing(&existing);
+    stand.retain(|oid, _| {
+        *oid == WAYLAND_SCREEN_OUTPUT_ID || wanted.iter().any(|(id, _)| id == oid)
+    });
+    let mut targets = BTreeMap::new();
+    let mut recreate = Vec::new();
     for (oid, did) in &wanted {
         let (Some(layout), Some(desc)) = (layouts.get(did).copied(), existing.get(oid)) else {
             continue;
         };
-        let recreate = match secondary_action(desc, &layout) {
-            SecondaryAction::Keep => None,
-            SecondaryAction::Recreate(why) => Some(why),
-            SecondaryAction::Shrink => (!outputs.shrink_output(desc, layout.w, layout.h).await)
-                .then(|| format!("cannot shrink to {}x{}", layout.w, layout.h)),
-        };
-        if let Some(why) = recreate {
-            info!(target: "display", "Wayland output {oid} {why}; recreating it.");
-            outputs.destroy_output(*oid).await;
-            present.remove(oid);
-            if keep.contains(did) {
+        targets.insert(*oid, (layout.x, layout.y));
+        let shrinks = desc.3 > layout.w || desc.4 > layout.h;
+        if !shrinks {
+            continue;
+        }
+        if outputs.shrink_output(desc, layout.w, layout.h).await {
+            stand.entry(*oid).and_modify(|at| {
+                (at.w, at.h) = (at.w.min(layout.w), at.h.min(layout.h));
+            });
+        } else {
+            info!(target: "display", "Wayland output {oid} cannot shrink to {}x{}; recreating it.", layout.w, layout.h);
+            recreate.push(*oid);
+        }
+    }
+    let target = layouts.get(PRIMARY_DISPLAY).copied().unwrap_or_default();
+    let screen = stand.get(&WAYLAND_SCREEN_OUTPUT_ID).copied();
+    targets.insert(WAYLAND_SCREEN_OUTPUT_ID, (target.x, target.y));
+    let grows = screen.is_some_and(|at| target.w > at.w || target.h > at.h);
+    let mut left = Vec::new();
+    // First with what cannot shrink gone, then with what still waits where the primary needs the
+    // room, then with every secondary out of the primary's way.
+    for round in 0..3 {
+        for oid in recreate.drain(..) {
+            if stand.remove(&oid).is_none() {
+                continue;
+            }
+            outputs.destroy_output(oid).await;
+            let did = wanted.iter().find(|(id, _)| *id == oid);
+            if let Some((_, did)) = did.filter(|(_, did)| keep.contains(did)) {
                 outcome.restart.push(did.clone());
             }
         }
-    }
-    let target = layouts
-        .get(PRIMARY_DISPLAY)
-        .map(|p| (p.x, p.y))
-        .unwrap_or((0, 0));
-    let current = existing
-        .get(&WAYLAND_SCREEN_OUTPUT_ID)
-        .map(|d| (d.1, d.2))
-        .unwrap_or((0, 0));
-    if target != current {
-        let mut moved = outputs.reposition_primary(target.0, target.1).await;
-        if !moved && wanted.iter().any(|(oid, _)| present.contains(oid)) {
-            for (oid, did) in &wanted {
-                if present.remove(oid) {
-                    info!(target: "display", "Wayland output {oid} blocks the primary's move; recreating it.");
-                    outputs.destroy_output(*oid).await;
-                    if keep.contains(did) {
-                        outcome.restart.push(did.clone());
-                    }
-                }
-            }
-            moved = outputs.reposition_primary(target.0, target.1).await;
+        left = move_outputs(outputs, &mut stand, &targets).await;
+        let stuck = left.contains(&WAYLAND_SCREEN_OUTPUT_ID);
+        if !stuck && (!grows || left.is_empty()) {
+            break;
         }
-        if !moved {
-            outputs.reposition_primary(0, 0).await;
-            if let Some(primary) = layouts.get_mut(PRIMARY_DISPLAY) {
-                primary.x = 0;
-                primary.y = 0;
-            }
-            outcome.reanchored = true;
-            for (_, did) in &wanted {
-                layouts.remove(did);
-                outcome.dropped.push(DroppedDisplay {
-                    display_id: did.clone(),
-                    reason: "The compositor cannot move the primary output for this arrangement."
-                        .into(),
-                });
-            }
+        let secondary = |oid: &u32| *oid != WAYLAND_SCREEN_OUTPUT_ID;
+        recreate = left.iter().copied().filter(secondary).collect();
+        if stuck && (round == 1 || recreate.is_empty()) {
+            recreate = stand.keys().copied().filter(secondary).collect();
+        }
+        if recreate.is_empty() {
+            break;
+        }
+        info!(target: "display", "Wayland outputs {recreate:?} are in the primary's way; recreating them.");
+    }
+    if left.contains(&WAYLAND_SCREEN_OUTPUT_ID) {
+        outputs.reposition_primary(0, 0).await;
+        if let Some(primary) = layouts.get_mut(PRIMARY_DISPLAY) {
+            primary.x = 0;
+            primary.y = 0;
+        }
+        outcome.reanchored = true;
+        for (_, did) in &wanted {
+            layouts.remove(did);
+            outcome.dropped.push(DroppedDisplay {
+                display_id: did.clone(),
+                reason: "The compositor cannot move the primary output for this arrangement."
+                    .into(),
+            });
         }
     }
     if let Some(primary) = layouts.get(PRIMARY_DISPLAY) {
@@ -160,12 +215,13 @@ pub async fn before_primary(
     outcome
 }
 
-/// The second half, once the primary's capture start sized its screen: give every laid-out
-/// secondary its session screen and its capture output, at its rectangle and at the scale the
-/// session left for it, by `dpis` (display to DPI). A display either compositor refuses is dropped
-/// from `layouts` with that reason, and the primary returns to the origin where the arrangement
-/// was built around it, which its capture follows live. The scale of each output created is in
-/// the outcome's `scales`.
+/// The second half, once the primary's capture start sized its screen: move the secondaries that
+/// waited for it, and give every other laid-out one its session screen and its capture output, at
+/// its rectangle and at the scale the session left for it, by `dpis` (display to DPI). One that
+/// cannot move is recreated, and named in the outcome's `restart`. A display either compositor
+/// refuses is dropped from `layouts` with that reason, and the primary returns to the origin where
+/// the arrangement was built around it, which its capture follows live. The scale of each output
+/// created is in the outcome's `scales`.
 pub async fn after_primary(
     outputs: &WaylandOutputs,
     screens: Option<&Arc<SessionScreens>>,
@@ -196,9 +252,21 @@ pub async fn after_primary(
     if wanted.is_empty() {
         return outcome;
     }
-    let existing = outputs.list().await;
+    let mut existing = outputs.list().await;
     let mut ordered: Vec<(u32, String)> = wanted.into_iter().collect();
     ordered.sort();
+    let placed = ordered.iter().filter_map(|(oid, did)| {
+        let layout = layouts.get(did)?;
+        Some((*oid, (layout.x, layout.y)))
+    });
+    let targets: BTreeMap<u32, (i32, i32)> = placed.collect();
+    for oid in move_outputs(outputs, &mut standing(&existing), &targets).await {
+        info!(target: "display", "Wayland output {oid} cannot move to its place; recreating it.");
+        outputs.destroy_output(oid).await;
+        existing.remove(&oid);
+        let did = ordered.iter().find(|(id, _)| *id == oid);
+        outcome.restart.extend(did.map(|(_, did)| did.clone()));
+    }
     let mut created_any = false;
     for (oid, did) in ordered {
         if existing.contains_key(&oid) {
@@ -251,110 +319,4 @@ pub async fn after_primary(
         screens.resync();
     }
     outcome
-}
-
-/// Retire every secondary's capture output and session screen except `keep`'s: the kept
-/// secondary's while it is being placed, only the primary's on teardown, where a removed screen's
-/// windows return to the primary. The primary's screen and its view always persist.
-pub async fn retire_outputs(
-    outputs: &WaylandOutputs,
-    screens: Option<&Arc<SessionScreens>>,
-    keep: Option<&str>,
-) {
-    let kept: Vec<&str> = keep.into_iter().collect();
-    outputs.destroy_secondary_outputs(&kept).await;
-    if let Some(screens) = screens {
-        let attached: Vec<String> = kept.iter().map(|d| d.to_string()).collect();
-        screens.ensure_screens(&attached).await;
-        screens.resync();
-    }
-}
-
-/// Realize the extended layout for `did` as compositor screens, before its pipeline binds a
-/// capture: the Wayland counterpart of `apply_extended_layout`, for a transport that places a
-/// secondary at a time. The primary moves to its layout offset; a secondary that moves is
-/// destroyed before it, so the rectangles never overlap; one that keeps its origin but shrinks
-/// gives the room up in place ahead of the move and grows into the room the move leaves on the
-/// restart that follows; one the compositor still finds in the primary's way is recreated. A
-/// secondary dropping into the room a shrinking primary frees waits for the primary's capture to
-/// take the new rectangle and its screen to give the room up, since the compositor refuses both
-/// an output overlapping the primary's rectangle and a screen too small for the live view.
-///
-/// Returns `Err` with why the display's screen is not in place, which the caller drops the display
-/// with: the session compositor refused it a screen, or the capture compositor cannot create its
-/// output or move the primary.
-pub async fn apply_extension(
-    outputs: &WaylandOutputs,
-    screens: Option<&Arc<SessionScreens>>,
-    did: &str,
-    layouts: &Layouts,
-    dpi: &str,
-    primary: &dyn PrimaryCapture,
-) -> Result<(), String> {
-    let Some(rect) = layouts.get(did).copied() else {
-        return Err(OUTPUT_REFUSED.into());
-    };
-    let oid = wayland_output_id(Some(did));
-    let listed = outputs.list().await;
-    retire_outputs(outputs, screens, Some(did)).await;
-    let mut existing = listed.get(&oid).copied();
-    if let Some(desc) = existing {
-        if (desc.1, desc.2) != (rect.x, rect.y) {
-            info!(target: "display", "Wayland output {oid} moves to +{}+{}; recreating it.", rect.x, rect.y);
-            outputs.destroy_output(oid).await;
-            existing = None;
-        } else if !outputs.shrink_output(&desc, rect.w, rect.h).await {
-            info!(target: "display", "Wayland output {oid} cannot shrink to {}x{}; recreating it.", rect.w, rect.h);
-            outputs.destroy_output(oid).await;
-            existing = None;
-        }
-    }
-    let target = layouts.get(PRIMARY_DISPLAY).copied();
-    let origin = target.map_or((0, 0), |p| (p.x, p.y));
-    let screen = listed.get(&WAYLAND_SCREEN_OUTPUT_ID).copied();
-    if origin != screen.map_or((0, 0), |s| (s.1, s.2)) {
-        let mut moved = outputs.reposition_primary(origin.0, origin.1).await;
-        if !moved && existing.is_some() {
-            info!(target: "display", "Wayland output {oid} blocks the primary's move; recreating it.");
-            outputs.destroy_output(oid).await;
-            existing = None;
-            moved = outputs.reposition_primary(origin.0, origin.1).await;
-        }
-        if !moved {
-            return Err(OUTPUT_REFUSED.into());
-        }
-    }
-    if existing.is_some() {
-        return Ok(());
-    }
-    if let (Some(p), Some(screen)) = (target, screen)
-        && p.w > 0
-        && p.h > 0
-        && (p.w < screen.3 || p.h < screen.4)
-    {
-        primary.fit(p.x, p.y, p.w, p.h).await;
-        if !outputs.size_screen(p.w, p.h, screen.5, false).await {
-            warn!(target: "display", "Wayland screen shrink to {}x{} refused.", p.w, p.h);
-        }
-    }
-    let mut scale = dpi_scale(dpi);
-    if let Some(screens) = screens {
-        if !screens
-            .ensure_screen(did, Some((rect.w, rect.h)), scale)
-            .await
-        {
-            return Err(SCREEN_REFUSED.into());
-        }
-        scale = screens.realize_dpi(dpi, did, Some((rect.w, rect.h))).await;
-    }
-    if !outputs
-        .create_output(did, rect.x, rect.y, rect.w, rect.h, scale)
-        .await
-    {
-        return Err(OUTPUT_REFUSED.into());
-    }
-    if let Some(screens) = screens {
-        screens.resync();
-    }
-    Ok(())
 }

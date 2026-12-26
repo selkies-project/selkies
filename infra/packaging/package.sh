@@ -123,6 +123,8 @@ EOF
     rpm)
         command -v rpmbuild > /dev/null || retry dnf install -y rpm-build
         mkdir -p "${WORK}/rpmbuild/SPECS"
+        # The C runtime by its library: the package is libgcc on Fedora and
+        # libgcc_s1 on openSUSE
         cat > "${WORK}/rpmbuild/SPECS/selkies.spec" <<EOF
 Name: selkies
 Version: $(tilde_version "${VERSION}")
@@ -130,7 +132,7 @@ Release: 1
 Summary: ${SUMMARY}
 License: MPL-2.0
 URL: ${URL}
-Requires: glibc >= ${GLIBC}, libgcc
+Requires: glibc >= ${GLIBC}, libgcc_s.so.1()(64bit)
 Recommends: mesa-libgbm, mesa-libEGL
 AutoReqProv: no
 ${RPM_PAYLOAD}

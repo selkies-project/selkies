@@ -747,12 +747,13 @@ impl WebRtcService {
             return true;
         };
         let (w, h, region) = pipeline.geometry();
-        // A Wayland restart is a full capture reconfigure: skip it when the region is unchanged and
-        // the capture is verifiably live.
-        let unchanged = wayland
-            && (w, h) == (s.w, s.h)
-            && region == Some((s.x, s.y))
-            && self.wayland_capture_live(did, &pipeline).await;
+        // A Wayland restart is a full capture reconfigure: skip it when the size is unchanged and
+        // the capture is verifiably live, since a live one went along where its output moved.
+        let unchanged =
+            wayland && (w, h) == (s.w, s.h) && self.wayland_capture_live(did, &pipeline).await;
+        if unchanged && region != Some((s.x, s.y)) {
+            pipeline.set_geometry(s.w, s.h, Some((s.x, s.y)));
+        }
         if !unchanged {
             pipeline.update_capture_region(s.x, s.y, s.w, s.h).await;
             if wayland {
