@@ -220,6 +220,15 @@ impl SelkiesHttpClient {
             .await
     }
 
+    /// Fetches the STUN and TURN servers of `GET /api/turn`, credentials and all, as the server wrote
+    /// them.
+    pub async fn rtc_config(&self) -> Result<Bytes> {
+        let url = self.api_url("/api/turn")?;
+        let most = MAX_JSON_RESPONSE_BYTES;
+        self.send_bytes(Method::GET, &url, None, Bytes::new(), &[], most)
+            .await
+    }
+
     /// Switches the server, and with it every client, to another streaming mode with
     /// `POST /api/switch`.
     pub async fn switch_mode(&self, mode: &str) -> Result<()> {

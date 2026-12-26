@@ -15,7 +15,7 @@ The unified client initiative adds six crates under `crates/` alongside the exis
 | --- | --- | --- |
 | `crates/selkies-ui` | Platform-agnostic UI contracts (`contract`), file-driven preset catalog (`presets`), GPU display-list ABI (`batch`), and pure-Rust UI shells (`Tactile`, `Aura`, `Vector01`, `Pulse`) | All (native + `wasm32`) |
 | `crates/selkies-ui-wasm` | Opt-in WebAssembly ABI bridge (`cdylib`, `rlib`) exposing `selkies-ui` and WebGL 2 instanced rendering to `web/selkies-web-core` | `wasm32-unknown-unknown` |
-| `crates/selkies-client-core` | Shared native streaming core: WebSockets and `selkies-rtc` WebRTC transports, signaling, media decode pipeline, input routing, settings resolution, and Seamless window reconciliation | Linux, Windows, macOS, Android, iOS |
+| `crates/selkies-client-core` | Shared native streaming core: WebSockets, WebTransport (`selkies-wt`), and WebRTC (`selkies-rtc`) transports, signaling, media decode pipeline, input routing, settings resolution, and Seamless window reconciliation | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-sealskin` | Sealskin server discovery, connection profiles, pairing/QR metadata, and launcher session state | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-app` | Native client application shell hosting `selkies-ui`, GPU presentation (OpenGL / Metal), input ownership, and chromeless Seamless window hosting on desktop | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-client` | Standalone native client executable wiring `selkies-app`, `selkies-client-core`, `selkies-sealskin`, and `selkies-ui` | Linux, Windows, macOS |
@@ -24,6 +24,7 @@ Server isolation is enforced at the dependency graph boundary:
 
 - `crates/selkies`, `crates/pixelflux`, `crates/pcmflux`, `crates/selkies-rtc`, `crates/selkies-wm`, `crates/selkies-desktop`, and `crates/selkies-draw` do not depend on `selkies-ui`, `selkies-ui-wasm`, `selkies-client-core`, `selkies-sealskin`, `selkies-app`, or `selkies-client`.
 - `default-members` in the workspace `Cargo.toml` remains `["crates/selkies", "crates/selkies-rtc", "crates/selkies-desktop"]`, keeping the server executable headless-first with zero client windowing, GPU UI shader, or mobile SDK dependencies in its build graph or container images.
+- `crates/selkies-wt`, the wire of a WebTransport session, links neither, and the server and `selkies-client-core` both use it, as they both use `selkies-rtc`.
 - `crates/selkies-ui` depends only on `std`, `serde`, and `serde_json` at the contract, preset, and batch layer so it compiles cleanly on `wasm32` and every native target without system graphics headers.
 
 ## Web Coexistence and Shell Policy
@@ -46,6 +47,15 @@ All native clients share `selkies-client-core` and `selkies-ui`, differing only 
 | Android, iOS (`selkies-app` + `selkies-client-core` mobile hosts) | `ClientCapabilities::mobile_native()` | `false` | `false` | `true` | `true` |
 
 Mobile clients omit Seamless mode completely (`supports_seamless == false`) and gate display mode transitions through `ClientCapabilities::allows_display_mode`. Input ownership transitions cleanly across `Hub`, `Streaming`, `GamingLock`, and `OsdCaptured` so touch overlays, connection hubs, and relative gaming pointer locks never fight over events.
+
+## Native Client Transports
+
+A native client streams over whichever transport the server is in the mode of, as a page does:
+
+- **One session, three links.** [`ws::session`](../../crates/selkies-client-core/src/ws/session.rs) reads and writes the messages of the WebSockets session, and a [`Link`](../../crates/selkies-client-core/src/link.rs) carries them: a WebSocket, a WebTransport session ([`wt`](../../crates/selkies-client-core/src/wt/mod.rs)), or a peer connection ([`rtc`](../../crates/selkies-client-core/src/rtc/mod.rs)), whose tracks and data channel are read as the messages a WebSocket would have brought.
+- **One connection to the application.** [`Carrier`](../../crates/selkies-client-core/src/carrier.rs) follows the server's mode, falls back to the WebSocket where the network carries no UDP and tries WebTransport again beside it, and opens a lost connection again with what the application had set.
+- **The user's choice** is the setting `transport` (`automatic`, `webtransport`, `webrtc`, `websockets`), or `--transport` on the command line. WebSockets in the webtransport mode is the client's own choice; any other mode the server is asked to switch to, which moves every client.
+- **Certificates.** A certificate the system's roots accept for the address passes. Any other ends the connection before anything is sent, and is trusted by its user alone, from the fingerprint shown; `--fingerprint` names it on the command line.
 
 ## File-Driven Quality Presets
 

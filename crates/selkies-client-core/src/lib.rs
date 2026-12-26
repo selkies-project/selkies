@@ -6,8 +6,10 @@
 
 //! Transport-agnostic native Selkies streaming client core.
 //!
-//! Houses the [`transport::NativeTransport`] abstraction, the full Selkies WebSockets client
-//! ([`ws`]), shared Trust-On-First-Use SHA-256 TLS pinning ([`tls`]), cross-platform hardware and
+//! Houses the [`transport::NativeTransport`] abstraction, the Selkies session ([`ws`])
+//! over a WebSocket, a WebTransport session ([`wt`]) or a WebRTC peer connection ([`rtc`]), the
+//! [`carrier`] that follows the server between them, TLS trust by the system's roots or by the
+//! user's own word ([`tls`]), cross-platform hardware and
 //! software video decoding + still-screen compositing ([`decode`]), Opus audio playback and
 //! microphone encoding ([`audio`]), input/grab/gamepad/clipboard state machines ([`input`]),
 //! dual-monitor topology ([`monitors`]), and authenticated Selkies REST APIs ([`http`]).
@@ -19,6 +21,7 @@ pub mod http;
 pub mod input;
 pub mod link;
 pub mod monitors;
+pub mod rtc;
 pub mod tls;
 pub mod transport;
 pub mod types;

@@ -4,8 +4,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! What carries the messages of a WebSockets session: a WebSocket, or a WebTransport session
-//! ([`crate::wt`]), which brings the same messages over QUIC. [`crate::ws::session`] runs on either.
+//! What carries the messages of a WebSockets session: a WebSocket, a WebTransport session
+//! ([`crate::wt`]), which brings the same messages over QUIC, or a WebRTC peer connection
+//! ([`crate::rtc`]), whose tracks and data channel are read as them. [`crate::ws::session`] runs on
+//! each.
 
 use std::pin::Pin;
 
