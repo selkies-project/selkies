@@ -11,6 +11,9 @@
 //! steady-state loop fairly selects socket readability, display batches, clipboard updates,
 //! staged input, and shutdown. No branch is biased, so pointer storms cannot starve frames and
 //! frame bursts cannot starve keyboard or pointer delivery.
+//!
+//! A compositor that does not read for a while is waited for: until it took what it was sent, no
+//! more frames are taken from their queue, which keeps the newest of each console.
 
 mod buffer;
 mod clipboard;
@@ -134,7 +137,8 @@ async fn run_session(
         .try_clone_to_owned()
         .map_err(|error| format!("duplicate Wayland socket descriptor: {error}"))?;
     // SAFETY: `fd` is exclusively owned and remains open for the entire lifetime of `async_fd`.
-    let async_fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+    let both = Interest::READABLE | Interest::WRITABLE;
+    let async_fd = unsafe { AsyncFd::register_with_interest(fd, both) }
         .map_err(|error| format!("register Wayland socket with Tokio: {error}"))?;
 
     loop {
@@ -144,9 +148,11 @@ async fn run_session(
         if state.closed || *shutdown.borrow() {
             return Ok(());
         }
-        connection
-            .flush()
-            .map_err(|error| format!("flush Wayland requests: {error}"))?;
+        let sent = match connection.flush() {
+            Ok(()) => true,
+            Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(error) => return Err(format!("flush Wayland requests: {error}")),
+        };
         state.flush_input();
         let held_until = state.input_outbox.held_until().unwrap_or_else(Instant::now);
         let Some(read_guard) = connection.prepare_read() else {
@@ -164,7 +170,12 @@ async fn run_session(
                     Err(error) => return Err(format!("read Wayland socket: {error}")),
                 }
             }
-            event = display.recv() => {
+            writable = async_fd.writable(), if !sent => {
+                drop(read_guard);
+                // Forgotten ahead of the next try, which finds out anew.
+                writable.map_err(|error| format!("wait for Wayland socket: {error}"))?.clear_ready();
+            }
+            event = display.recv(), if sent => {
                 drop(read_guard);
                 let Some(first) = event else { return Ok(()); };
                 state.handle_display(first, &queue);
@@ -172,18 +183,12 @@ async fn run_session(
                     state.handle_display(event, &queue);
                 }
                 state.flush_damage(&queue);
-                connection.flush().map_err(|error| format!("flush scanout commit: {error}"))?;
             }
-            clip = recv_optional(&mut clipboard_from_qemu), if clipboard_from_qemu.is_some() => {
+            clip = recv_optional(&mut clipboard_from_qemu), if sent && clipboard_from_qemu.is_some() => {
                 drop(read_guard);
                 match clip {
-                    Some(event) => {
-                        state.clipboard.apply_from_qemu(event, &queue);
-                        connection.flush().map_err(|error| format!("flush clipboard request: {error}"))?;
-                    }
-                    None => {
-                        clipboard_from_qemu = None;
-                    }
+                    Some(event) => state.clipboard.apply_from_qemu(event, &queue),
+                    None => clipboard_from_qemu = None,
                 }
             }
             changed = changed(&mut densities), if densities.is_some() => {
