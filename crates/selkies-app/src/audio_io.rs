@@ -699,7 +699,8 @@ mod tests {
             engine.push_packet(AudioPacket {
                 quiet: false,
                 timestamp: Some(((idx + 1) * OPUS_FRAME_SAMPLES_20MS) as u32),
-                opus,
+                pcm: false,
+                data: opus,
             });
         }
 

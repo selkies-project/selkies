@@ -371,6 +371,11 @@ pub struct ClientConfig {
     /// Runtime TLS verification policy (skipped during JSON serialization).
     #[serde(skip)]
     pub tls_policy: TlsPolicy,
+    /// Whether the client plays samples that are not coded, which the server is told before
+    /// anything else of the sound. It sends them only while every connection says so, that of a
+    /// second display too.
+    #[serde(skip)]
+    pub plays_pcm: bool,
 }
 
 fn default_display_id() -> String {
@@ -429,6 +434,7 @@ impl ClientConfig {
             video_bitrate_kbps: None,
             tls_fingerprint: None,
             tls_policy: TlsPolicy::SystemRoots,
+            plays_pcm: false,
         }
     }
 
@@ -615,15 +621,17 @@ pub enum StillTileUpdate {
     },
 }
 
-/// Encoded Opus audio packet delivered by `0x01` wire messages (after optional RED extraction).
+/// Audio packet delivered by `0x01` wire messages (after optional RED extraction).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioPacket {
     /// `true` when the server flagged the audio stream as quiet/silent (`0x80`).
     pub quiet: bool,
     /// Optional 32-bit RTP/stream timestamp when carried in a RED header.
     pub timestamp: Option<u32>,
-    /// Raw Opus packet bytes (empty when `quiet` signals silence-only).
-    pub opus: Bytes,
+    /// Whether `data` is not coded, but interleaved samples as little-endian `f32`.
+    pub pcm: bool,
+    /// An Opus packet, or samples (empty when `quiet` signals silence-only).
+    pub data: Bytes,
 }
 
 /// Path congestion hint carried in `0x09` piece reassembly flags.
@@ -662,7 +670,7 @@ pub enum TransportEvent {
     JpegStripe(EncodedJpegStripe),
     /// Lossless still-screen PNG overlay update (`0x08`).
     StillUpdate(StillTileUpdate),
-    /// Audio Opus packet (`0x01`) ready for jitter buffer / Opus decoding.
+    /// Audio packet (`0x01`), an Opus one or samples.
     AudioPacket(AudioPacket),
     /// Path congestion / audio-starvation hint from `0x09` fragmentation flags.
     PacingHint(PathPacingHint),

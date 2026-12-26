@@ -204,8 +204,8 @@ async fn live_ws_tofu_streams_and_decodes_real_h264_jpeg_still_and_audio() {
                 let _ = still.apply(&upd);
             }
             TransportEvent::AudioPacket(pkt) => {
-                if !pkt.opus.is_empty()
-                    && let Ok(samples) = opus_dec.decode_f32(&pkt.opus, &mut pcm_buf)
+                if !pkt.data.is_empty()
+                    && let Ok(samples) = opus_dec.decode_f32(&pkt.data, &mut pcm_buf)
                     && samples > 0
                 {
                     decoded_audio_packets += 1;

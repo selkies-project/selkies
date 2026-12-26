@@ -143,7 +143,7 @@ pub fn said(verb: String) -> Said {
     let name = verb.split([',', ' ']).next().unwrap_or_default();
     match name {
         "CLIENT_FRAME_ACK" | "LOST_FRAME" | "DECODE_PACE" | "_ping" | "_pong" | "_frag"
-        | "_pad" => Said::Nothing,
+        | "_pad" | "_audio" => Said::Nothing,
         "REQUEST_KEYFRAME" => Said::Keyframe,
         _ => Said::Verb(verb),
     }
@@ -327,7 +327,7 @@ mod tests {
             }
         };
         let plain = read(&received(Codec::Opus, &[0xf8, 1, 2])).expect("read");
-        assert_eq!(plain[0].opus, [0xf8, 1, 2][..]);
+        assert_eq!(plain[0].data, [0xf8, 1, 2][..]);
         // One redundant block of two bytes, 960 samples before the primary's three.
         let red = [
             0x80 | 111,
@@ -342,7 +342,7 @@ mod tests {
             7,
         ];
         let red = read(&received(Codec::Red, &red)).expect("read");
-        assert_eq!(red.last().expect("a primary").opus, [7, 7, 7][..]);
+        assert_eq!(red.last().expect("a primary").data, [7, 7, 7][..]);
         for bad in [&[][..], &[0x80], &[0x80, 0, 0, 1], &[0xff; 40]] {
             assert!(sound(&received(Codec::Red, bad)).is_none(), "{bad:?}");
         }

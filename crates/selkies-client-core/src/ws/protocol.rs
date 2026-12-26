@@ -9,7 +9,7 @@
 //! pure server control-text parsing.
 //!
 //! Every binary WebSocket frame is discriminated by its leading opcode byte:
-//! - `0x01`: Opus audio (plain `[0x01, flags] + opus` or RED `[0x01, flags, pts32, ...]`),
+//! - `0x01`: Audio (plain `[0x01, flags] + opus`, RED `[0x01, flags, pts32, ...]`, or samples),
 //!   with `AUDIO_QUIET = 0x80` marking silence-gate transitions.
 //! - `0x02`: Client-to-server microphone Opus packet `[0x02, opus...]`.
 //! - `0x03`: Striped JPEG `[0x03, flags, frame_id_be16, stripe_y_be16, jpeg...]`.
@@ -61,6 +61,9 @@ pub const OPCODE_PIECE: u8 = 0x09;
 
 /// Flag bit in byte 1 of an `0x01` audio frame indicating the server's silence gate closed.
 pub const AUDIO_QUIET: u8 = 0x80;
+
+/// `0x01` flag bit: the message holds samples (interleaved little-endian `f32`), not Opus.
+pub const AUDIO_PCM: u8 = 0x40;
 
 /// Video frame kind in the low nibble of `0x04` byte 1: predicted delta frame.
 pub const FRAME_DELTA: u8 = 0x00;
@@ -181,9 +184,9 @@ impl AudioRedExtractor {
 
     /// Extracts ordered [`AudioPacket`]s from one complete `0x01` binary frame.
     ///
-    /// - `[0x01, AUDIO_QUIET]` alone emits one silence marker packet (`quiet: true`, empty `opus`)
+    /// - `[0x01, AUDIO_QUIET]` alone emits one silence marker packet (`quiet: true`, empty `data`)
     ///   without resetting the RED anchor.
-    /// - `n_red == 0` emits the raw Opus payload and clears the RED anchor.
+    /// - `AUDIO_PCM` or `n_red == 0` emits the payload as it is and clears the RED anchor.
     /// - `n_red > 0` parses the 32-bit PTS, `n_red` 4-byte redundant block headers, and the
     ///   1-byte primary header, anchoring on the primary block on the first RED packet and
     ///   emitting only blocks strictly newer than `last_audio_ts` thereafter.
@@ -208,19 +211,25 @@ impl AudioRedExtractor {
                 return Ok(vec![AudioPacket {
                     quiet: true,
                     timestamp: None,
-                    opus: Bytes::new(),
+                    pcm: false,
+                    data: Bytes::new(),
                 }]);
             }
             return Ok(Vec::new());
         }
 
-        let n_red = usize::from(flags & !AUDIO_QUIET);
+        let n_red = if flags & AUDIO_PCM != 0 {
+            0
+        } else {
+            usize::from(flags & !AUDIO_QUIET)
+        };
         if n_red == 0 {
             self.last_audio_ts = None;
             return Ok(vec![AudioPacket {
                 quiet,
                 timestamp: None,
-                opus: frame.slice(2..),
+                pcm: flags & AUDIO_PCM != 0,
+                data: frame.slice(2..),
             }]);
         }
 
@@ -307,10 +316,11 @@ impl AudioRedExtractor {
         let packets = selected
             .into_iter()
             .enumerate()
-            .map(|(idx, (ts, opus))| AudioPacket {
+            .map(|(idx, (ts, data))| AudioPacket {
                 quiet: quiet && idx == last_idx,
                 timestamp: Some(ts),
-                opus,
+                pcm: false,
+                data,
             })
             .collect();
         Ok(packets)
@@ -1328,7 +1338,8 @@ mod tests {
             vec![AudioPacket {
                 quiet: false,
                 timestamp: None,
-                opus: Bytes::from_static(&[0xFC, 0x01, 0x02, 0x03]),
+                pcm: false,
+                data: Bytes::from_static(&[0xFC, 0x01, 0x02, 0x03]),
             }]
         );
 
@@ -1342,7 +1353,8 @@ mod tests {
             vec![AudioPacket {
                 quiet: true,
                 timestamp: None,
-                opus: Bytes::new(),
+                pcm: false,
+                data: Bytes::new(),
             }]
         );
 
@@ -1352,7 +1364,13 @@ mod tests {
             .expect("quiet tail parses");
         assert_eq!(packets.len(), 1);
         assert!(packets[0].quiet);
-        assert_eq!(&packets[0].opus[..], &[0xAA, 0xBB]);
+        assert_eq!(&packets[0].data[..], &[0xAA, 0xBB]);
+
+        // Samples as they are, whose bit counts no redundant blocks.
+        let samples = Bytes::from_static(&[OPCODE_AUDIO, AUDIO_PCM | AUDIO_QUIET, 0, 0, 0, 0x3F]);
+        let packets = extractor.extract(&samples).expect("samples parse");
+        assert!(packets[0].pcm && packets[0].quiet);
+        assert_eq!(&packets[0].data[..], &[0, 0, 0, 0x3F]);
     }
 
     #[test]
@@ -1368,7 +1386,8 @@ mod tests {
             vec![AudioPacket {
                 quiet: false,
                 timestamp: Some(1920),
-                opus: Bytes::from_static(b"p1"),
+                pcm: false,
+                data: Bytes::from_static(b"p1"),
             }]
         );
         assert_eq!(extractor.last_timestamp(), Some(1920));
@@ -1388,17 +1407,20 @@ mod tests {
                 AudioPacket {
                     quiet: false,
                     timestamp: Some(2880),
-                    opus: Bytes::from_static(b"p2_rec"),
+                    pcm: false,
+                    data: Bytes::from_static(b"p2_rec"),
                 },
                 AudioPacket {
                     quiet: false,
                     timestamp: Some(3840),
-                    opus: Bytes::from_static(b"p3_rec"),
+                    pcm: false,
+                    data: Bytes::from_static(b"p3_rec"),
                 },
                 AudioPacket {
                     quiet: true,
                     timestamp: Some(4800),
-                    opus: Bytes::from_static(b"p4_pri"),
+                    pcm: false,
+                    data: Bytes::from_static(b"p4_pri"),
                 },
             ]
         );

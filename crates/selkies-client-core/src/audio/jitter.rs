@@ -233,10 +233,16 @@ impl AudioJitterBuffer {
     /// Handles bare `quiet` silence markers (`opus.is_empty()`), trailing quiet tail frames,
     /// serial-number timestamp deduplication for RED recovery, and bounded overflow trimming.
     pub fn push_packet(&mut self, packet: AudioPacket) {
-        if packet.quiet && packet.opus.is_empty() {
+        if packet.quiet && packet.data.is_empty() {
             // Bare `[0x01, WS_QUIET]`: drain everything already queued without stalling for
             // target fill, and stop cleanly at silence once drained.
             self.draining_quiet = true;
+            return;
+        }
+
+        // Samples that are not coded are nothing for the decoder these packets go to.
+        if packet.pcm {
+            self.draining_quiet |= packet.quiet;
             return;
         }
 
@@ -251,13 +257,13 @@ impl AudioJitterBuffer {
             self.last_timestamp = Some(ts);
         }
 
-        if packet.opus.is_empty() {
+        if packet.data.is_empty() {
             return;
         }
 
         self.draining_quiet = packet.quiet;
         self.queue.push_back(QueuedFrame {
-            opus: packet.opus,
+            opus: packet.data,
             quiet_tail: packet.quiet,
         });
 
@@ -336,7 +342,8 @@ mod tests {
         AudioPacket {
             quiet,
             timestamp: ts,
-            opus: Bytes::from(vec![id; 16]),
+            pcm: false,
+            data: Bytes::from(vec![id; 16]),
         }
     }
 
@@ -398,13 +405,26 @@ mod tests {
         jb.push_packet(AudioPacket {
             quiet: true,
             timestamp: None,
-            opus: Bytes::new(),
+            pcm: false,
+            data: Bytes::new(),
         });
 
         assert_eq!(jb.pop_frame(), JitterPop::Packet(Bytes::from(vec![10; 16])));
         assert_eq!(jb.pop_frame(), JitterPop::Silence);
         assert_eq!(jb.stats().underruns, 0);
         assert!(!jb.stats().playing);
+    }
+
+    #[test]
+    fn samples_that_are_not_coded_are_not_taken_for_opus() {
+        let mut jb = AudioJitterBuffer::default();
+        jb.push_packet(AudioPacket {
+            pcm: true,
+            ..pkt(1, None, false)
+        });
+        assert_eq!(jb.queued_frames(), 0);
+        jb.push_packet(pkt(2, None, false));
+        assert_eq!(jb.queued_frames(), 1);
     }
 
     #[test]

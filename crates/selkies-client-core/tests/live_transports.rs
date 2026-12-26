@@ -324,9 +324,9 @@ impl Watched {
                     Err(_) => seen.failed += 1,
                 }
             }
-            TransportEvent::AudioPacket(packet) if !packet.opus.is_empty() => {
+            TransportEvent::AudioPacket(packet) if !packet.data.is_empty() => {
                 let mut pcm = vec![0.0; 5760 * 2];
-                if let Ok(samples) = self.audio.decode_f32(&packet.opus, &mut pcm) {
+                if let Ok(samples) = self.audio.decode_f32(&packet.data, &mut pcm) {
                     seen.sounds += 1;
                     let loud = pcm[..samples * 2]
                         .iter()
