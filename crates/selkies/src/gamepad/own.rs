@@ -21,7 +21,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use selkies_pads::device::{self, Until};
 use selkies_pads::{
@@ -38,11 +38,13 @@ use super::vigem;
 const ANSWER: Duration = Duration::from_secs(2);
 /// How long a gamepad the driver ended waits before it is plugged in again, and again after that.
 const AGAIN_MS: u32 = 3000;
+/// How long it waits for the turn of a lower slot, and again after that.
+const TURN_MS: u32 = 20;
 /// The one slot a gamepad uses of its handle's.
 const SLOT: u8 = 0;
 
 /// The session's gamepads the driver ended.
-static ENDED: Ended<Arc<Shared>> = Ended(Mutex::new(BTreeMap::new()));
+static ENDED: Ended = Ended(Mutex::new(BTreeMap::new()));
 
 /// Whether the driver is installed and running.
 pub(super) fn installed() -> bool {
@@ -93,50 +95,58 @@ impl Controller {
     }
 }
 
-/// Gamepads the driver ended, by their slots, until they are plugged in again.
-struct Ended<T>(Mutex<BTreeMap<usize, T>>);
+/// The slots whose gamepad the driver ended, until it is plugged in again, and when the driver last
+/// refused it.
+struct Ended(Mutex<BTreeMap<usize, Option<Instant>>>);
 
-impl<T> Ended<T> {
-    /// Wait until `gamepad`, which is the one of slot `index`, is plugged in again; false where
-    /// `end` is signaled first.
+impl Ended {
+    /// Try every `again_ms` to `plug` the gamepad of slot `index` in, where the driver is `there`;
+    /// false where `end` is signaled before that worked.
     ///
-    /// The thread of each waits here, and the first that has waited `wait_ms` plugs all of them in
-    /// where the driver is `there`, in the order of their slots: Windows numbers controllers as they
-    /// come, and a game takes the first. One that is refused holds up none after it and is tried
-    /// again the next time.
-    fn wait_for(
+    /// Windows numbers controllers as they come, and a game takes the first, so each gamepad lets
+    /// those of the lower slots try first. One that is refused has had its turn and holds up none.
+    fn plug_in_turn(
         &self,
         index: usize,
-        gamepad: T,
         end: &OwnedHandle,
-        wait_ms: u32,
+        again_ms: u32,
         there: impl Fn() -> bool,
-        plug: impl Fn(&T) -> Result<(), String>,
+        plug: impl Fn() -> Result<(), String>,
     ) -> bool {
-        self.lock().insert(index, gamepad);
-        loop {
+        self.lock().insert(index, None);
+        let mut wait_ms = again_ms;
+        let back = loop {
             // SAFETY: the event is open until the gamepad is gone, which waits for this thread.
             let waited = unsafe { WaitForSingleObject(HANDLE(end.as_raw_handle()), wait_ms) };
-            let mut ended = self.lock();
             if waited == WAIT_OBJECT_0 {
-                ended.remove(&index);
-                return false;
+                break false;
             }
-            // Asked once for all, or the second could find a driver that was not there for the first.
-            if ended.contains_key(&index) && there() {
-                ended.retain(|_, gamepad| {
-                    plug(gamepad)
-                        .inspect_err(|error| log::debug!(target: "gamepad", "{error}"))
-                        .is_err()
-                });
+            wait_ms = again_ms;
+            if !there() {
+                continue;
             }
-            if !ended.contains_key(&index) {
-                return true;
+            if !self.is_next(index) {
+                wait_ms = TURN_MS;
+                continue;
             }
-        }
+            match plug() {
+                Ok(()) => break true,
+                Err(error) => log::debug!(target: "gamepad", "{error}"),
+            }
+            self.lock().insert(index, Some(Instant::now()));
+        };
+        self.lock().remove(&index);
+        back
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<usize, T>> {
+    /// Whether every lower slot was refused after slot `index` last was.
+    fn is_next(&self, index: usize) -> bool {
+        let ended = self.lock();
+        let refused = ended.get(&index).copied().flatten();
+        ended.range(..index).all(|(_, lower)| *lower > refused)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<usize, Option<Instant>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -244,18 +254,11 @@ impl Shared {
     }
 
     /// Relay what games set until `end`, and plug the gamepad in again whenever the driver ended it.
-    fn serve(self: &Arc<Self>, end: &OwnedHandle, outputs: &Outputs) {
+    fn serve(&self, end: &OwnedHandle, outputs: &Outputs) {
         while self.listen(end, outputs) {
             self.let_go();
             log::warn!(target: "gamepad", "Selkies' gamepad driver ended a gamepad; it is plugged in again once that works");
-            if !ENDED.wait_for(
-                self.index,
-                self.clone(),
-                end,
-                AGAIN_MS,
-                installed,
-                |ended| ended.plug(),
-            ) {
+            if !ENDED.plug_in_turn(self.index, end, AGAIN_MS, installed, || self.plug()) {
                 return;
             }
             log::info!(target: "gamepad", "A gamepad is back");
@@ -345,47 +348,146 @@ fn controls(now: &State) -> xbox::Controls {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
     use super::*;
 
-    /// The driver ends all four at once, and their threads hear of it in any order. That of slot 2
-    /// is refused every time.
+    /// The event that ends a gamepad.
+    struct End(OwnedHandle);
+
+    impl End {
+        fn new() -> Self {
+            // SAFETY: the event is this value's alone from here on.
+            Self(unsafe {
+                OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0)
+            })
+        }
+
+        fn signal(&self) {
+            // SAFETY: the event is open.
+            unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) }.unwrap();
+        }
+    }
+
+    /// Wait until `count` slots of `ended` wait; false where that takes too long.
+    fn wait_for(ended: &Ended, count: usize) -> bool {
+        let by = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < by {
+            if ended.0.try_lock().is_ok_and(|slots| slots.len() == count) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// The driver ends all four, and the lower a slot, the later its thread hears of it and the less
+    /// often it tries. Slot 2 is refused until the others are back.
     #[test]
     fn gamepads_come_back_in_the_order_of_their_slots_past_one_that_does_not() {
         let ended = Ended(Mutex::new(BTreeMap::new()));
+        let (there, end) = (AtomicBool::new(false), End::new());
         let plugged = Mutex::new(Vec::new());
-        // SAFETY: the event is this value's alone from here on.
-        let end = unsafe {
-            OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0)
-        };
-        let wait = |index: usize| {
-            ended.wait_for(
+        let back = |index: usize| {
+            let again_ms = [40, 30, 20, 5][index];
+            ended.plug_in_turn(
                 index,
-                index,
-                &end,
-                200,
-                || true,
-                |index| {
-                    if *index == 2 {
+                &end.0,
+                again_ms,
+                || there.load(Ordering::SeqCst),
+                || {
+                    let mut plugged = plugged.lock().unwrap();
+                    if index == 2 && plugged.len() < 3 {
                         return Err("refused".to_string());
                     }
-                    plugged.lock().unwrap().push(*index);
+                    plugged.push(index);
                     Ok(())
                 },
             )
         };
-        std::thread::scope(|scope| {
-            let threads = [3, 2, 1, 0].map(|index| {
-                let thread = scope.spawn(move || wait(index));
-                std::thread::sleep(Duration::from_millis(20));
-                thread
+        let (heard, all) = std::thread::scope(|scope| {
+            let heard = [3, 2, 1, 0].into_iter().zip(1..).all(|(index, count)| {
+                let back = &back;
+                scope.spawn(move || back(index));
+                wait_for(&ended, count)
             });
-            let [third, refused, first, zeroth] = threads;
-            assert!([third, first, zeroth].map(|thread| thread.join().unwrap()) == [true; 3]);
-            // SAFETY: the event is open.
-            unsafe { SetEvent(HANDLE(end.as_raw_handle())) }.unwrap();
-            assert!(!refused.join().unwrap());
+            there.store(true, Ordering::SeqCst);
+            let all = wait_for(&ended, 0);
+            end.signal();
+            (heard, all)
         });
-        assert_eq!(*plugged.lock().unwrap(), [0, 1, 3]);
-        assert!(ended.lock().is_empty());
+        assert!(heard, "all four wait");
+        assert!(all, "all four are back");
+        assert_eq!(*plugged.lock().unwrap(), [0, 1, 3, 2]);
+    }
+
+    /// The driver takes its time over slot 0, and slot 1 is closed meanwhile.
+    #[test]
+    fn a_gamepad_that_is_closed_waits_for_no_other() {
+        let ended = Ended(Mutex::new(BTreeMap::new()));
+        let (first, second) = (End::new(), End::new());
+        let (asked, is_asked) = mpsc::channel();
+        let (answer, is_answered) = mpsc::channel();
+        let (closed, is_closed) = mpsc::channel();
+        let (closed_first, back) = std::thread::scope(|scope| {
+            let ended = &ended;
+            let slow = scope.spawn(|| {
+                ended.plug_in_turn(
+                    0,
+                    &first.0,
+                    1,
+                    || true,
+                    move || {
+                        asked.send(()).unwrap();
+                        is_answered.recv().map_err(|error| error.to_string())
+                    },
+                )
+            });
+            is_asked.recv().unwrap();
+            let second = &second;
+            scope.spawn(move || {
+                let back = ended.plug_in_turn(1, &second.0, 1, || true, || Ok(()));
+                closed.send(back).unwrap();
+            });
+            wait_for(ended, 2);
+            second.signal();
+            let closed_first = is_closed.recv_timeout(Duration::from_secs(20));
+            answer.send(()).unwrap();
+            (closed_first, slow.join().unwrap())
+        });
+        assert_eq!(
+            closed_first,
+            Ok(false),
+            "slot 1 is through, and not plugged in"
+        );
+        assert!(back, "slot 0 is back");
+    }
+
+    /// Slot 0 tries only in an hour, and slot 1 waits for it.
+    #[test]
+    fn a_gamepad_that_is_closed_gives_up_its_turn() {
+        const HOUR_MS: u32 = 3_600_000;
+        let ended = Ended(Mutex::new(BTreeMap::new()));
+        let (first, second) = (End::new(), End::new());
+        let plugged = AtomicBool::new(false);
+        let plug = || {
+            plugged.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let (early, back) = std::thread::scope(|scope| {
+            let closed = scope.spawn(|| ended.plug_in_turn(0, &first.0, HOUR_MS, || true, plug));
+            wait_for(&ended, 1);
+            let waiting = scope.spawn(|| ended.plug_in_turn(1, &second.0, 1, || true, plug));
+            wait_for(&ended, 2);
+            std::thread::sleep(Duration::from_millis(3 * u64::from(TURN_MS)));
+            let early = plugged.load(Ordering::SeqCst);
+            first.signal();
+            wait_for(&ended, 0);
+            second.signal();
+            (early, [closed.join().unwrap(), waiting.join().unwrap()])
+        });
+        assert!(!early, "slot 1 lets slot 0 go first");
+        assert_eq!(back, [false, true]);
     }
 }
