@@ -473,12 +473,13 @@ impl WsService {
     /// costs a key frame, which at its coarsest takes the path longer than the next run lasts
     /// (62 KB, 100 ms through 5 Mbit/s at 2560x1600), so the stream would be key frames alone,
     /// at the rate they cross. x264 reopens on its next frame, which the key frame the
-    /// page joins on shares, or which ends the run; whether it reopens is returned. A hardware
-    /// session restarts its capture for pages (`reconcile_reference_frames`); for a paced path
-    /// only x264 deepens. A depth taken for pages stays when the display is down to one page
-    /// again, until its capture next starts or an x264 session next resizes
-    /// (`settle_depth_on_resize`); one taken for a paced path goes back once the path stays on
-    /// time (`settle_paced_depth`).
+    /// page joins on shares, or which ends the run; whether the encoder took the setting is
+    /// returned. VA-API's H.264 and H.265 reopen so for pages, where the capture goes on beside
+    /// them; for a paced path only x264 deepens. No other hardware session is held to the setting
+    /// (`pixelflux::encoders::FrameEncoder::deepen_references`). A depth taken for pages stays when
+    /// the display is down to one page again, until its capture next starts or an x264 session
+    /// next resizes (`settle_depth_on_resize`); one taken for a paced path goes back once the path
+    /// stays on time (`settle_paced_depth`).
     fn deepen_references(&self, display_id: &str, paced: bool) -> bool {
         if !paced && self.pages_streaming(display_id) < 2 {
             return false;
@@ -488,7 +489,7 @@ impl WsService {
         if paced && !self.encodes_with(display_id, "x264") {
             return false;
         }
-        let software = {
+        let settings = {
             let mut st = self.st.lock();
             let Some(instance) = st.instances.get_mut(display_id) else {
                 return false;
@@ -496,33 +497,20 @@ impl WsService {
             if instance.settings.video_reference_frames != 1 {
                 return false;
             }
-            let settings = &mut instance.settings;
-            let software = settings.use_cpu || settings.encode_node_index == -1;
-            if software {
-                settings.video_reference_frames = 0;
-            }
+            instance.settings.video_reference_frames = 0;
+            let settings = instance.settings.clone();
             if let Some(d) = st.displays.get_mut(display_id) {
                 d.deepened = true;
                 d.deepened_for_path = paced.then(now);
             }
-            software
+            settings
         };
         if paced {
             info!(target: "ws", "Display '{display_id}' was left frames on its page's paced path; its encoder keeps its own reference depth.");
         } else {
             info!(target: "ws", "Display '{display_id}' streams to two pages or more; its encoder keeps its own reference depth.");
         }
-        if !software {
-            self.schedule_reference_reconcile(display_id);
-            return false;
-        }
-        let settings = self
-            .st
-            .lock()
-            .instances
-            .get(display_id)
-            .map(|i| i.settings.clone());
-        let (Some(capture), Some(settings)) = (self.capture_of(display_id), settings) else {
+        let Some(capture) = self.capture_of(display_id) else {
             return false;
         };
         match capture.update_tunables(&settings) {

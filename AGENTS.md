@@ -532,8 +532,8 @@ Each is documented in full where named; read that before changing the subsystem.
   predicted past. A WebSockets stream that one page streams keeps one reference frame (`video_reference_frames`, the
   WebSockets server's `capture_settings`) on every encoder but NVENC: every client decodes against the whole buffer on
   every frame, and TCP loses nothing, so there x264 and VA-API's H.264 and H.265 answer a drop with the key frame.
-  Once two pages or more stream the display, the encoder takes its own depth (`deepen_references`: x264 reopens in
-  place on the key frame the joining page starts from, a hardware session restarts its capture) and keeps it until its
+  Once two pages or more stream the display, the encoder takes its own depth (`deepen_references`: x264 and VA-API
+  reopen in place on the key frame the joining page starts from) and keeps it until its
   capture next starts, or x264's next resize, so a page beside the owner that its link leaves frames is predicted
   past, as NVENC and the encoders that keep a buffer of their own (libvpx, SVT-AV1 at a constant rate from 4.2,
   VA-API's VP8 and VP9, and its AV1 where the driver takes the session's picture headers) predict past it. x264 also

@@ -1389,6 +1389,18 @@ impl FrameEncoder {
         }
     }
 
+    /// Keep as many reference frames as `settings` ask for where that is more than the session
+    /// opened with. VA-API's H.264 and H.265 do, on a key frame (`VaapiEncoder::deepen_references`);
+    /// NVENC keeps what it opened with, and no other session is held to `video_reference_frames`.
+    pub fn deepen_references(&mut self, settings: &CaptureSettings) {
+        #[cfg(target_os = "linux")]
+        if let FrameEncoder::Vaapi(enc) = self {
+            enc.deepen_references(settings);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = settings;
+    }
+
     /// Encode one packed host frame (`stride` bytes per row; `rgba` names R,G,B,A byte order,
     /// otherwise B,G,R,A) at quantizer `qp`, as a key frame when `force_idr`.
     pub fn encode_host(

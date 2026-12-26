@@ -2651,9 +2651,13 @@ impl X11Pipeline {
     }
 
     /// Apply live per-frame tunables (quality, paint-over, streaming mode, keyframe
-    /// cadence); every encoder re-reads them from the settings on the next process().
+    /// cadence); every encoder re-reads them from the settings on the next process(), but for a
+    /// hardware session's reference depth (`FrameEncoder::deepen_references`).
     pub fn update_tunables(&mut self, t: &crate::LiveTunables) {
         t.apply_to(&mut self.settings);
+        if let Some(enc) = self.hw.as_mut() {
+            enc.deepen_references(&self.settings);
+        }
     }
 
     /// Encode one host-ARGB frame and return the encoded stripes.
