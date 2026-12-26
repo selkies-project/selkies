@@ -57,6 +57,7 @@ glow = "0.16"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }
+libc = "0.2"
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 ndk = { version = "0.9.0", features = ["rwh_06", "audio", "api-level-28"] }
 rqrr = { version = "0.10", default-features = false }

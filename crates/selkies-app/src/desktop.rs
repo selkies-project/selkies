@@ -2092,14 +2092,25 @@ pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> 
 }
 
 /// Runs the same host in Android's `NativeActivity`, its state in the folder the system gives the
-/// application.
+/// application, connected to the address `adb` names, if any.
 #[cfg(target_os = "android")]
 pub fn run_android_app(app: AndroidApp) -> Result<(), DesktopError> {
     use winit::platform::android::EventLoopBuilderExtAndroid as _;
-    let config = DesktopLaunchConfig {
-        data_dir: Some(crate::mobile::android_host_config(&app).data_dir),
-        ..DesktopLaunchConfig::default()
-    };
+    let host = crate::mobile::android_host_config(&app);
+    let mut config = DesktopLaunchConfig::default();
+    if let Some(crate::handlers::HandoffIntent::DirectConnect {
+        config: direct,
+        shell,
+        fullscreen,
+    }) = host.initial_intent()
+    {
+        config.direct_connect = Some(direct);
+        config.shell = shell;
+        config.fullscreen = fullscreen;
+    } else if host.initial_handoff_url.is_some() {
+        log::warn!(target: "desktop", "the address to open names no Selkies server");
+    }
+    config.data_dir = Some(host.data_dir);
     let mut builder = EventLoop::builder();
     builder.with_android_app(app);
     run(builder, config)
