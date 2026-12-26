@@ -54,9 +54,12 @@ as_root() {
 
 format() {
     # shellcheck source=/dev/null
-    id="$(. /etc/os-release 2> /dev/null && printf '%s' "${ID:-}")" || id=""
-    if [ -e /run/ostree-booted ] || [ "${id}" = steamos ]; then
+    id="$(. /etc/os-release 2> /dev/null && printf '%s' "${ID:-} ${ID_LIKE:-}")" || id=""
+    if [ -e /run/ostree-booted ] || [ "${id%% *}" = steamos ]; then
         echo appimage
+    # Such a system may have apt as well, and no package of its own in it
+    elif has rpm && case " ${id} " in *" fedora "* | *" rhel "* | *" suse "*) true ;; *) false ;; esac; then
+        echo rpm
     elif has apt-get; then
         echo deb
     elif has dnf || has yum || has zypper; then
@@ -72,6 +75,7 @@ format() {
 
 # A release named in SELKIES_VERSION may be older than the installed one, or, as the
 # pre-releases all have one package version, look the same: it replaces it all the same.
+# yum also fails where it is to install what is there.
 install_package() {
     case "$1" in
         deb)
@@ -80,7 +84,7 @@ install_package() {
             ;;
         rpm)
             verb=install
-            if [ -n "${SELKIES_VERSION:-}" ] && rpm -q "$(rpm -qp "$2" 2> /dev/null)" > /dev/null 2>&1; then
+            if rpm -q "$(rpm -qp "$2" 2> /dev/null)" > /dev/null 2>&1; then
                 verb=reinstall
             fi
             if has dnf; then
