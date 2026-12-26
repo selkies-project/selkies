@@ -46,6 +46,14 @@ pub const KEYS: [(&str, &str); 24] = [
     ("Del", "Del"),
 ];
 
+/// The modifiers a phone's keyboard lacks, which are held until they are pressed again: as they are
+/// shown, and their places.
+pub const MODIFIERS: [(&str, &str); 3] = [
+    ("CTRL", "ControlLeft"),
+    ("ALT", "AltLeft"),
+    ("WIN", "MetaLeft"),
+];
+
 /// A key of a chord: its name here, and what a browser calls it and its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {

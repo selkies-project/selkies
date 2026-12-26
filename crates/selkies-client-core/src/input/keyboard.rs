@@ -435,6 +435,38 @@ impl Keyboard {
         }
     }
 
+    /// Whether a button of the interface holds the modifier of this place.
+    #[must_use]
+    pub fn is_soft(&self, code: &str) -> bool {
+        self.held.iter().any(|(at, _)| is_soft(at, code))
+    }
+
+    /// Holds a modifier ([`SOFT`]) until this is asked for again, as a button of the interface does
+    /// for a keyboard that has no such key.
+    pub fn toggle_soft(&mut self, code: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.is_soft(code) {
+            self.let_go(&format!("{SOFTLY}{code}"), &mut out);
+        } else if let Some((_, keysym)) = SOFT.iter().find(|(at, _)| *at == code) {
+            if !self.holds(&[*keysym]) {
+                out.push(press_of(*keysym));
+            }
+            self.held.push((format!("{SOFTLY}{code}"), *keysym));
+        }
+        out
+    }
+
+    /// Lets go of what buttons of the interface hold.
+    pub fn let_go_soft(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (code, _) in SOFT {
+            if self.is_soft(code) {
+                out.extend(self.toggle_soft(code));
+            }
+        }
+        out
+    }
+
     /// Lets go of all that is Control to the session, for a click that is to come without it.
     pub fn let_go_control(&mut self) -> Vec<String> {
         let control = [key::Control_L, key::Control_R];
@@ -534,6 +566,10 @@ impl Keyboard {
         {
             press.key = wrote;
         }
+        // What is held by a button of the interface is held for this key too.
+        press.down.ctrl |= self.is_soft("ControlLeft");
+        press.down.alt |= self.is_soft("AltLeft");
+        press.down.meta |= self.is_soft("MetaLeft");
         let press = &press;
         let Press { code, key, .. } = *press;
         // The lock stays here: letters go out as the ones they are.
@@ -746,7 +782,13 @@ impl Keyboard {
     /// takes one of several characters beyond Latin whole, and others as the keys they are.
     #[must_use]
     pub fn commit(&self, text: &str) -> Vec<String> {
-        let typed: Vec<char> = text.chars().filter(|ch| !ch.is_control()).collect();
+        let mut typed: Vec<char> = text.chars().filter(|ch| !ch.is_control()).collect();
+        // A phone's keyboard begins with a capital, and Ctrl+Shift+C is not what was meant.
+        if let [one] = &mut typed[..]
+            && SOFT.iter().any(|(code, _)| self.is_soft(code))
+        {
+            one.make_ascii_lowercase();
+        }
         let modified = self.holds(&CONTROLS) || self.holds(&ALTS) || self.holds(&METAS);
         let wide = typed.iter().any(|ch| keysym_of(*ch) >= 0x0100_0000);
         if typed.len() >= 2 && wide && !modified {
@@ -765,6 +807,20 @@ impl Keyboard {
         self.composing = false;
         self.beaten = None;
     }
+}
+
+/// The modifiers a button of the interface can hold, by their places.
+pub const SOFT: [(&str, u32); 3] = [
+    ("ControlLeft", key::Control_L),
+    ("AltLeft", key::Alt_L),
+    ("MetaLeft", key::Super_L),
+];
+
+/// What comes before the place of a key that is held by such a button.
+const SOFTLY: &str = "soft:";
+
+fn is_soft(at: &str, code: &str) -> bool {
+    at.strip_prefix(SOFTLY) == Some(code)
 }
 
 /// Whether a place is a letter's or a digit's.
@@ -995,6 +1051,44 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    #[test]
+    fn a_soft_modifier_is_held_for_keys_and_texts_until_it_is_pressed_again() {
+        let mut keyboard = Keyboard::new(Linux);
+        let control = [press_of(key::Control_L)];
+        assert_eq!(keyboard.toggle_soft("ControlLeft"), control);
+        assert!(keyboard.is_soft("ControlLeft") && !keyboard.is_soft("AltLeft"));
+        // The system knows of no Control, and the key does not let go of it.
+        let c = Press {
+            code: "KeyC",
+            key: "c",
+            plain: Some('c'),
+            ..Press::default()
+        };
+        assert_eq!(keyboard.press(&c), ["kd,99"]);
+        assert_eq!(keyboard.release("KeyC", Down::default()), ["ku,99"]);
+        // Another layout's key is the shortcut's at its place, as with a Control of its own.
+        let c = Press {
+            key: "с",
+            plain: Some('с'),
+            ..c
+        };
+        assert_eq!(keyboard.press(&c), ["kd,99"]);
+        assert_eq!(keyboard.release("KeyC", Down::default()), ["ku,99"]);
+        // A phone writes, with a capital at first.
+        assert_eq!(keyboard.commit("V"), ["kd,118", "ku,118"]);
+        // It is said to be held as long as it is, or the server lets go of it.
+        let now = Instant::now();
+        assert_eq!(keyboard.beat(now), None);
+        assert_eq!(keyboard.beat(now + BEAT).as_deref(), Some("kh,65507"));
+
+        assert_eq!(keyboard.toggle_soft("AltLeft"), [press_of(key::Alt_L)]);
+        let both = [release_of(key::Control_L), release_of(key::Alt_L)];
+        assert_eq!(keyboard.let_go_soft(), both);
+        assert!(!keyboard.is_holding());
+        assert_eq!(keyboard.commit("V"), ["kd,86", "ku,86"]);
+        assert!(keyboard.toggle_soft("KeyC").is_empty());
     }
 
     #[test]

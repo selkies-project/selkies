@@ -681,6 +681,7 @@ impl DesktopApp {
         self.hold
             .follow(window.filter(|_| self.front.grab.is_grabbed()));
         self.keys.set_hidden_meta(self.hold.hides_meta());
+        self.front.soft_held = self.keys.soft().collect();
         if let Some(beat) = self.keys.beat(now) {
             match focused {
                 Some(sec) => {
@@ -883,6 +884,10 @@ impl DesktopApp {
                         p.chrome.grab_shortcut_label = label;
                         p.window.request_redraw();
                     }
+                }
+                WindowAction::HoldKey(code) => {
+                    let said = self.keys.toggle_soft(&code);
+                    self.say_all(said);
                 }
                 WindowAction::OpenPage(page) => {
                     if let Err(error) = webbrowser::open(&page) {
@@ -1451,6 +1456,8 @@ impl DesktopApp {
                     self.front.ui.state.covered = true;
                     self.front.ui.mark_dirty();
                 }
+                let said = self.keys.let_go_soft();
+                self.say_all(said);
                 self.keys.clear();
                 if let Some(kr) = self.front.grab.on_focus_lost() {
                     self.front.send_control(kr);

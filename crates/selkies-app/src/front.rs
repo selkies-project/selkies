@@ -249,6 +249,8 @@ pub enum WindowAction {
     LaunchDisplay(Box<ClientConfig>),
     /// Show a page in the user's browser.
     OpenPage(String),
+    /// Hold the modifier of this place, or let go of it.
+    HoldKey(String),
     /// Bring the window that shows this display to the front.
     ShowDisplay(String),
     /// Enable or mute local audio playback.
@@ -618,6 +620,8 @@ pub struct FrontController {
     interface_open: bool,
     /// The page of the server's assistant, where it has one a browser can open.
     assistant: Option<String>,
+    /// The places of the modifiers the palette holds.
+    pub(crate) soft_held: Vec<&'static str>,
     /// When the chord of the palette that is held is let go of, and by what.
     chord_end: Option<(Instant, Vec<String>)>,
     /// Whether a window of the session has the focus.
@@ -902,6 +906,7 @@ impl FrontController {
             soft_keyboard: false,
             interface_open: false,
             chord_end: None,
+            soft_held: Vec::new(),
             assistant: None,
             focused: false,
             held_keys: Mutex::default(),

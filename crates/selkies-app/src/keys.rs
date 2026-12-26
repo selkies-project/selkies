@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use selkies_client_core::input::keyboard::{Down, Habits, Keyboard, Press, Side, System};
+use selkies_client_core::input::keyboard::{Down, Habits, Keyboard, Press, SOFT, Side, System};
 use selkies_client_core::input::{
     GrabAction, GrabController, GrabKey, GrabKeyEvent, KeyTransition, ModifierMask,
 };
@@ -264,6 +264,22 @@ impl Keys {
     /// Says which keys are held, where that is due.
     pub fn beat(&mut self, now: Instant) -> Option<String> {
         self.board.beat(now)
+    }
+
+    /// Holds a modifier for the interface, or lets go of it.
+    pub fn toggle_soft(&mut self, code: &str) -> Vec<String> {
+        self.board.toggle_soft(code)
+    }
+
+    /// Lets go of what the interface holds.
+    pub fn let_go_soft(&mut self) -> Vec<String> {
+        self.board.let_go_soft()
+    }
+
+    /// The places of the modifiers the interface holds.
+    pub fn soft(&self) -> impl Iterator<Item = &'static str> {
+        let places = SOFT.iter().map(|(code, _)| *code);
+        places.filter(|code| self.board.is_soft(code))
     }
 
     /// Lets go of Control for a click that is to come without it.

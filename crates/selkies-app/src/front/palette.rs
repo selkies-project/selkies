@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use selkies_client_core::input::keyboard::{Down, Keyboard, Press, System};
 use selkies_client_core::monitors::{DISPLAYS_MAX, PRIMARY_DISPLAY_ID};
-use selkies_ui::chord::{CHORDS, Chord, KEYS, Key, OWN_MAX};
+use selkies_ui::chord::{CHORDS, Chord, KEYS, Key, MODIFIERS, OWN_MAX};
 use selkies_ui::contract::SessionRole;
 use selkies_ui::state::{PageTool, ToastLevel};
 use serde_json::Value;
@@ -21,8 +21,9 @@ use super::{DisplayPosition, FrontController, WindowAction};
 /// How long a chord is held, as the page holds it.
 const HELD: Duration = Duration::from_millis(50);
 
-/// What presses `chord`, and what lets go of it, in the reverse order.
-fn verbs(chord: &Chord) -> (Vec<String>, Vec<String>) {
+/// What presses `chord` where the modifiers at `held` are down already, and what lets go of it, in the
+/// reverse order.
+fn verbs(chord: &Chord, held: &[&str]) -> (Vec<String>, Vec<String>) {
     // The names are a browser's already, and no system's habits are to change them.
     let mut keyboard = Keyboard::new(System::Linux);
     let mut down = Down::default();
@@ -41,7 +42,9 @@ fn verbs(chord: &Chord) -> (Vec<String>, Vec<String>) {
             ..Press::default()
         })
     };
-    let mut pressed: Vec<String> = chord.modifiers.iter().flat_map(&mut press).collect();
+    let modifiers = chord.modifiers.iter();
+    let modifiers = modifiers.filter(|key| !held.contains(&key.code.as_str()));
+    let mut pressed: Vec<String> = modifiers.flat_map(&mut press).collect();
     pressed.extend(press(&chord.key));
     let let_go = pressed.iter().rev();
     let let_go = let_go.filter_map(|verb| verb.strip_prefix("kd,"));
@@ -117,8 +120,17 @@ impl FrontController {
         };
         let chord = |name: &str, own| tool(format!("chord:{name}"), name, own);
         // A phone's keyboard has none of these.
-        let keys = KEYS.iter().filter(|_| state.is_phone());
-        keys.map(|(name, key)| tool(format!("chord:{key}"), name, false))
+        let phone = state.is_phone();
+        let modifiers = MODIFIERS.iter().filter(|_| phone);
+        let held = |code: &&str| Some(self.soft_held.contains(code));
+        let modifiers = modifiers.map(|(name, code)| PageTool {
+            on: held(code),
+            ..tool(format!("hold:{code}"), name, false)
+        });
+        let keys = KEYS.iter().filter(|_| phone);
+        let keys = keys.map(|(name, key)| tool(format!("chord:{key}"), name, false));
+        modifiers
+            .chain(keys)
             .chain(CHORDS.iter().map(|name| chord(name, false)))
             .chain(
                 self.vault
@@ -134,6 +146,11 @@ impl FrontController {
     pub(super) fn use_tool(&mut self, id: &str) {
         if let Some(display) = id.strip_prefix("display:") {
             self.show_monitor(display);
+            return;
+        }
+        if let Some(code) = id.strip_prefix("hold:") {
+            let action = WindowAction::HoldKey(code.to_owned());
+            self.pending_actions.push(action);
             return;
         }
         if id == "pelorus:open" {
@@ -192,7 +209,7 @@ impl FrontController {
 
     fn play(&mut self, chord: &Chord, now: Instant) {
         self.let_go_chord();
-        let (pressed, let_go) = verbs(chord);
+        let (pressed, let_go) = verbs(chord, &self.soft_held);
         for verb in pressed {
             self.send_control(verb);
         }
@@ -225,7 +242,7 @@ mod tests {
     #[test]
     fn a_chord_is_pressed_in_its_order_and_let_go_in_reverse() {
         let played = |text: &str| {
-            let (pressed, let_go) = verbs(&Chord::parse(text).expect("a chord"));
+            let (pressed, let_go) = verbs(&Chord::parse(text).expect("a chord"), &[]);
             [pressed, let_go].concat().join(" ")
         };
         assert_eq!(played("Alt+Tab"), "kd,65513 kd,65289 ku,65289 ku,65513");
@@ -240,5 +257,10 @@ mod tests {
         assert_eq!(played("Win+D"), "kd,65515 kd,100 ku,100 ku,65515");
         assert_eq!(played("Alt+F4"), "kd,65513 kd,65473 ku,65473 ku,65513");
         assert_eq!(played("Up"), "kd,65362 ku,65362");
+        // A modifier that is held already stays so.
+        let chord = Chord::parse("Ctrl+Alt+Del").expect("a chord");
+        let (pressed, let_go) = verbs(&chord, &["ControlLeft"]);
+        assert_eq!(pressed, ["kd,65513", "kd,65535"]);
+        assert_eq!(let_go, ["ku,65535", "ku,65513"]);
     }
 }
