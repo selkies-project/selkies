@@ -49,10 +49,10 @@ import "./sidebar.css";
 /** Height of the handle in pixels, which its drag keeps inside the window. */
 const HANDLE_HEIGHT = 60;
 
-/** One tile of the stream row: a stream's toggle, named by the stream, as its state is told by `aria-pressed`; what a press does is its hover text. */
-function Tile({ active, label, title, onClick, children }: { active: boolean; label: string; title: string; onClick: () => void; children: React.ReactNode }) {
+/** One tile of the stream row: a stream's toggle, named by the stream, as its state is told by `aria-pressed`; what a press does, or why there is none, is its hover text. */
+function Tile({ active, disabled, label, title, onClick, children }: { active: boolean; disabled?: boolean; label: string; title: string; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button type="button" className="action-button" aria-pressed={active} aria-label={label} title={title} onClick={onClick}>
+    <button type="button" className="action-button" aria-pressed={active} disabled={disabled} aria-label={label} title={title} onClick={onClick}>
       {children}
     </button>
   );
@@ -219,11 +219,14 @@ export default function SidebarLayout() {
 
         {actions.streams.length > 0 && (
           <div className="sidebar-action-buttons">
-            {actions.streams.map((stream) => (
-              <Tile key={stream.id} active={stream.on(d)} label={t(stream.input ? "topMenu.gamepadInput" : stream.label)} title={t(stream.on(d) ? stream.disable : stream.enable)} onClick={() => stream.toggle(d)}>
-                <stream.icon />
-              </Tile>
-            ))}
+            {actions.streams.map((stream) => {
+              const missing = stream.missing?.(d.renderable) ?? null;
+              return (
+                <Tile key={stream.id} active={stream.on(d)} disabled={missing !== null} label={t(missing ?? (stream.input ? "topMenu.gamepadInput" : stream.label))} title={t(missing ?? (stream.on(d) ? stream.disable : stream.enable))} onClick={() => stream.toggle(d)}>
+                  <stream.icon />
+                </Tile>
+              );
+            })}
           </div>
         )}
 

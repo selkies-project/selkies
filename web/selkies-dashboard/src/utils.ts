@@ -253,6 +253,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.shortcuts = shown('ui_sidebar_show_shortcuts');
   // A host without a gamepad driver says so, and only then: its pads would do nothing.
   r.hostGamepads = s.gamepads_available?.value !== false;
+  // A Windows host without Selkies' camera says so: the webcam would reach no application.
+  r.hostWebcam = s.webcam_available?.value !== false;
   // Hides the gamepad preview only, never the gamepad input toggle.
   r.gamepads = shown('ui_sidebar_show_gamepads');
   r.chrome = shown('ui_show_sidebar');
@@ -314,7 +316,7 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.microphoneToggle = isSettingRenderable(s.microphone_enabled);
   r.audioInputDevice = r.microphoneToggle || s.microphone_enabled?.value === true;
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
-  r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle;
+  r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle && r.hostWebcam;
   r.gamepadToggle = isSettingRenderable(s.gamepad_enabled) && r.hostGamepads;
 
   r.enableRateControl = shown('enable_rate_control');

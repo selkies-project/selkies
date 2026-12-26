@@ -141,10 +141,10 @@ export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec;
 
 
 /** One stream switch of the overflow menu: its icon and name before the switch. */
-function StreamSwitch({ checked, onToggle, label, children }: { checked: boolean; onToggle: () => void; label: string; children: React.ReactNode }) {
+function StreamSwitch({ checked, onToggle, label, missing, children }: { checked: boolean; onToggle: () => void; label: string; missing: string | null; children: React.ReactNode }) {
   return (
-    <MenuCheckboxItem variant="switch" checked={checked} onCheckedChange={onToggle} title={label}>
-      <span className="flex min-w-0 items-center gap-2">{children}<Clip>{label}</Clip></span>
+    <MenuCheckboxItem variant="switch" checked={checked} disabled={missing !== null} onCheckedChange={onToggle} title={missing ?? label}>
+      <span className="flex min-w-0 items-center gap-2">{children}<Clip>{missing ?? label}</Clip></span>
     </MenuCheckboxItem>
   );
 }
@@ -191,9 +191,10 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
       <MenuPopup align="start" side={side} sideOffset={15}>
         {streams.length > 0 && (
           <>
-            {streams.map((stream) => (
-              <StreamSwitch key={stream.id} checked={stream.on(d)} onToggle={() => stream.toggle(d)} label={t(stream.label)}><stream.icon /></StreamSwitch>
-            ))}
+            {streams.map((stream) => {
+              const missing = stream.missing?.(r) ?? null;
+              return <StreamSwitch key={stream.id} checked={stream.on(d)} onToggle={() => stream.toggle(d)} label={t(stream.label)} missing={missing && t(missing)}><stream.icon /></StreamSwitch>;
+            })}
             <MenuSeparator />
           </>
         )}

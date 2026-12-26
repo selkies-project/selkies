@@ -628,6 +628,34 @@ async function clipboardImageCheck(page: Page, res: Checks, dashboard: string): 
 const hidePad = (page: Page): Promise<void> => post(page, { type: 'TOUCH_GAMEPAD_VISIBILITY', payload: { visible: false, targetDivId: 'touch-gamepad-host' } });
 
 /**
+ * A host without a camera for its applications (`webcam_available`, which only a Windows one says)
+ * keeps the webcam's switch, disabled, and the switch says why. The settings come back after it.
+ */
+async function hostWithoutWebcamCheck(page: Page, res: Checks, dashboard: string): Promise<void> {
+    const told = { type: 'serverSettings', payload: await ev<Record<string, unknown>>(page, 'window.__serverSettings') };
+    await post(page, { ...told, payload: { ...told.payload, webcam_enabled: { value: true, locked: false }, webcam_available: { value: false } } });
+    await sleep(500);
+    const missing = 'Webcam not available on this host';
+    let disabled: boolean;
+    if (dashboard === 'default') {
+        const wasOpen = await sidebarIsOpen(page);
+        if (!wasOpen) await toggleDashboard(page, 600);
+        disabled = await page.locator(`.sidebar-action-buttons button[aria-label="${missing}"]`).isDisabled({ timeout: 3000 }).catch(() => false);
+        if (!wasOpen) await toggleDashboard(page, 600);
+    } else {
+        const menu = await barTool(page, 'button[aria-label="Menu"]');
+        await menu?.click();
+        await sleep(600);
+        disabled = (await page.locator(`[role="menuitemcheckbox"][title="${missing}"]`).getAttribute('aria-disabled', { timeout: 3000 }).catch(() => null)) === 'true';
+        await page.keyboard.press('Escape');
+        await sleep(300);
+    }
+    res.check(`${dashboard}: a host without a camera keeps the webcam's switch disabled, and says why`, disabled, disabled);
+    await post(page, told);
+    await sleep(500);
+}
+
+/**
  * A host without a gamepad driver (`gamepads_available` in the server's settings, which only a
  * Windows one says) is said to have none where the pads are set up, and the switches and the touch
  * gamepad, which would do nothing, are gone. The settings the page holds come back after it.
@@ -908,6 +936,7 @@ async function dashBlock(host: Host, dashboard: string): Promise<Checks> {
         }
         await touchGamepadLayerCheck(page, res, dashboard);
         await hostWithoutGamepadsCheck(page, res, dashboard);
+        await hostWithoutWebcamCheck(page, res, dashboard);
         await resizeCheck(page, res, dashboard);
         await clipboardImageCheck(page, res, dashboard);
 

@@ -533,6 +533,7 @@ html[data-translucency="3"] .stream-strip { background: rgba(0, 0, 0, 0.35); }
 /* Everything that acts on a click shows the hand, a disabled control the refusal. */
 .sidebar button, .sidebar [role="switch"], .sidebar select, .sidebar input[type="range"], .sidebar a { cursor: pointer; }
 .sidebar button:disabled, .sidebar [role="switch"][data-disabled], .sidebar select:disabled, .sidebar input[type="range"]:disabled { cursor: not-allowed; }
+.sidebar .action-button:disabled { opacity: 0.5; }
 /* Buttons: outline ones as classic's full-width secondary button, filled ones in the accent. */
 .sidebar [data-slot="button"]:not(.action-button):not(.mobile-key-button):not(.key-palette-toggle):not(.header-action-button):not(.stream-copy):not(.copy-button) {
   padding-inline: 12px;
