@@ -39,6 +39,8 @@ Video is H.264, H.265, VP8, VP9, or AV1, chosen from the dashboard, encoded on t
 
 [**Usage**](usage.md)
 
+[**Native client**](client.md) (experimental)
+
 [**Settings Reference**](settings.md)
 
 [**Troubleshooting and FAQs**](faq.md)

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  infra/client/ios.sh writes the version. The bundle takes no address scheme and no file type.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>org.selkies.client</string>
+  <key>CFBundleName</key>
+  <string>Selkies</string>
+  <key>CFBundleDisplayName</key>
+  <string>Selkies Client</string>
+  <key>CFBundleExecutable</key>
+  <string>selkies-client</string>
+  <key>CFBundleIconFiles</key>
+  <array>
+    <string>icon-120.png</string>
+    <string>icon-152.png</string>
+    <string>icon-180.png</string>
+  </array>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@NUMBERS@</string>
+  <key>CFBundleVersion</key>
+  <string>@NUMBERS@</string>
+  <key>CFBundleSupportedPlatforms</key>
+  <array>
+    <string>iPhoneSimulator</string>
+  </array>
+  <key>MinimumOSVersion</key>
+  <string>15.0</string>
+  <key>LSRequiresIPhoneOS</key>
+  <true/>
+  <key>UIDeviceFamily</key>
+  <array>
+    <integer>1</integer>
+    <integer>2</integer>
+  </array>
+  <key>UILaunchScreen</key>
+  <dict/>
+  <key>UISupportedInterfaceOrientations</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>The desktop you open hears your microphone when you turn it on there.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Selkies Client connects to the desktops on your network that you open.</string>
+</dict>
+</plist>
