@@ -21,6 +21,7 @@ client = []
 dll = []
 
 [target.'cfg(windows)'.dependencies]
+log = "0.4"
 selkies-winsec = { path = "../selkies-winsec" }
 # The names the `windows` crate's interface macros write
 windows-core = "0.62"

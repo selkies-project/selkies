@@ -185,7 +185,7 @@ The camera is there while a page sends its webcam, and goes 10 seconds after the
 
 `--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
 
-Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open.
+Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open. After an upgrade the camera can stay black, since that service goes on with the library it has loaded: restart the computer.
 
 The page shows the webcam's switch disabled, as not available on this host, on Windows 10, on an edition without the media features, and where the installer did not bring the camera, as with a server that runs from the single file alone. The log says which.
 

@@ -482,11 +482,11 @@ impl Pump {
     }
 }
 
-/// The first pipe of `server` that is there, its owner's, and free, told the secret.
+/// The first pipe of `server` that is there, its owner's, and free, told which camera this is.
 fn connect(server: &Server, by: Instant) -> Option<Connection> {
     server.pipes.iter().find_map(|path| {
         let pipe = pipe::connect(path, &[&server.owner], Instant::now()).ok()?;
-        pipe.write(server.secret.as_bytes(), by).ok()?;
+        pipe.write(&server.hello, by).ok()?;
         Some(pipe)
     })
 }

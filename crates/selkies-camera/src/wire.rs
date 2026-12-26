@@ -6,14 +6,14 @@
 
 //! What the server and the library say to each other.
 //!
-//! The camera carries five attributes, by which the library finds the server: [`VERSION_KEY`],
-//! [`PIPE_KEY`], [`OWNER_KEY`], [`SECRET_KEY`], and [`SIZE_KEY`].
+//! The camera carries four attributes, by which the library finds the server: [`VERSION_KEY`],
+//! [`PIPE_KEY`], [`OWNER_KEY`], and [`SIZE_KEY`].
 //!
-//! The library speaks first and once, with the [secret](SECRET_KEY). Whoever is on the machine can
-//! list the names of its pipes and make a camera of this class, and then it is the service that
-//! connects for them; so a name alone gets no picture, and only the camera of the server's own
-//! making knows the secret. From then on the server sends: each message of the pipe is one picture,
-//! a header of [`HEADER`] bytes and the picture as NV12.
+//! The library speaks first and once: [`hello`], with the symbolic link of the camera Windows loaded
+//! it for. Windows gives every camera a link of its own, sets it itself, and hands it to the
+//! library, so the server knows by it whether this is the camera it made, and serves no other
+//! ([`is_from`]). From then on the server sends: each message of the pipe is one picture, a header of
+//! [`HEADER`] bytes and the picture as NV12.
 //!
 //! | Bytes | |
 //! | --- | --- |
@@ -27,7 +27,7 @@
 use crate::picture::Size;
 
 /// The version of the attributes and the messages. A library of another one shows black.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// What a message begins with: `SKCM`.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"SKCM");
 /// The bytes in front of a picture.
@@ -42,44 +42,58 @@ pub const OWNER_KEY: u128 = 0x9445a380_0615_4a27_a4ad_db4603422003;
 /// The attribute with the size: the width in the upper half of a 64-bit number.
 pub const SIZE_KEY: u128 = 0x9445a380_0615_4a27_a4ad_db4603422004;
 
-/// The attribute with what the library has to say to be sent a picture, [`SECRET`] digits.
-pub const SECRET_KEY: u128 = 0x9445a380_0615_4a27_a4ad_db4603422005;
-
 /// The characters of a pipe's name.
 pub const NAME: usize = 32;
-/// The characters of the secret.
-pub const SECRET: usize = 64;
+/// The most characters of a camera's symbolic link. Windows' own have about 160.
+pub const LINK: usize = 512;
+/// The most bytes of a [`hello`].
+pub const HELLO: usize = 8 + LINK;
 /// The pipes of one server, numbered from 0: each has one client, and Windows may run a second
 /// source of a camera before it has let go of the first.
 pub const PIPES: usize = 4;
 
-/// Whether `text` is `length` lower-case hexadecimal digits.
-fn is_hex(text: &str, length: usize) -> bool {
-    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// The path of pipe `number` of `name`, which is [`NAME`] lower-case hexadecimal digits and nothing
 /// else: a name from elsewhere can lead to no file, no other pipe, and no other machine.
 pub fn pipe_path(name: &str, number: usize) -> Option<String> {
-    (is_hex(name, NAME) && number < PIPES)
-        .then(|| format!(r"\\.\pipe\selkies-camera-{name}-{number}"))
+    let plain = name.len() == NAME && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (plain && number < PIPES).then(|| format!(r"\\.\pipe\selkies-camera-{name}-{number}"))
 }
 
-/// Whether `text` has the form of a [secret](SECRET_KEY).
-pub fn is_secret(text: &str) -> bool {
-    is_hex(text, SECRET)
+/// The device in a symbolic link, `\\?\bus#device#instance#{class}\reference`: what stands in front
+/// of the class. `None` for what is no link: longer than [`LINK`], or with a character that is not
+/// printed or is a space.
+fn device(link: &str) -> Option<&str> {
+    let printed = link.len() <= LINK && link.bytes().all(|b| b.is_ascii_graphic());
+    let (device, _class) = link.rsplit_once("#{").filter(|_| printed)?;
+    let name = device.strip_prefix(r"\\?\")?;
+    (!name.is_empty()).then_some(device)
 }
 
-/// Whether `said` is `secret`, in a time that does not tell how much of it is right.
-pub fn knows(said: &[u8], secret: &str) -> bool {
-    let differs = |(a, b): (&u8, u8)| a ^ b;
-    said.len() == secret.len()
+/// Whether `text` has the form of a device's symbolic link.
+pub fn is_link(text: &str) -> bool {
+    device(text).is_some()
+}
+
+/// What the library of the camera `link` says first, or `None` where that is no link.
+pub fn hello(link: &str) -> Option<Vec<u8>> {
+    is_link(link).then(|| {
+        let numbers = [MAGIC, VERSION].map(u32::to_le_bytes);
+        [numbers.as_flattened(), link.as_bytes()].concat()
+    })
+}
+
+/// Whether `message` is the [`hello`] of the camera `link`: of the same device, whose name is the same
+/// in either letter case. A camera has a link for each class programs look for cameras by, and they
+/// differ in the class alone.
+pub fn is_from(message: &[u8], link: &str) -> bool {
+    let Some((numbers, said)) = message.split_at_checked(8) else {
+        return false;
+    };
+    let said = std::str::from_utf8(said).ok().and_then(device);
+    numbers == [MAGIC, VERSION].map(u32::to_le_bytes).as_flattened()
         && said
-            .iter()
-            .zip(secret.bytes())
-            .map(differs)
-            .fold(0, |a, b| a | b)
-            == 0
+            .zip(device(link))
+            .is_some_and(|(said, own)| said.eq_ignore_ascii_case(own))
 }
 
 /// Whether `text` has the form of an account's SID.
@@ -152,13 +166,70 @@ mod tests {
         }
     }
 
+    const LINK_A: &str =
+        r"\\?\SWD#VCAMDEVAPI#0A1B#{e5323777-f976-4f5b-9b55-b94699c46e44}\{FCEBBA03}";
+
     #[test]
-    fn a_secret_is_known_whole_or_not_at_all() {
-        let secret = "5a".repeat(SECRET / 2);
-        assert!(is_secret(&secret) && !is_secret(&secret[1..]) && !is_secret(&"Z".repeat(SECRET)));
-        assert!(knows(secret.as_bytes(), &secret));
-        for wrong in ["", "5a", &"5a".repeat(33), &format!("{}b", &secret[..63])] {
-            assert!(!knows(wrong.as_bytes(), &secret), "{wrong}");
+    fn a_library_is_known_by_the_link_of_its_camera() {
+        let said = hello(LINK_A).unwrap();
+        assert!(said.len() <= HELLO);
+        assert!(is_from(&said, LINK_A));
+        assert!(
+            is_from(&said, &LINK_A.to_lowercase()),
+            "in either letter case"
+        );
+        let legacy = LINK_A.replace("e5323777-f976-4f5b", "65e8773d-8f56-11d0");
+        assert!(is_from(&said, &legacy), "by another class");
+        let other = LINK_A.replace("0A1B", "0A1C");
+        let shorter = LINK_A.replace("0A1B", "0A1");
+        let more = LINK_A.replace("0A1B#", "0A1B#{0A1C}#");
+        for other in [&other, &shorter, &more, ""] {
+            assert!(!is_from(&said, other), "{other}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_hello_is_from_nobody() {
+        let said = hello(LINK_A).unwrap();
+        let class = 8 + LINK_A.find("#{").unwrap() + 2;
+        for length in 0..class {
+            assert!(!is_from(&said[..length], LINK_A), "{length} bytes");
+        }
+        assert!(!is_from(&[&said[..], &[0xff]].concat(), LINK_A));
+        assert!(
+            !is_from(&[&said[..], &[b'0'; LINK]].concat(), LINK_A),
+            "too long"
+        );
+        for byte in 0..8 {
+            let mut wrong = said.clone();
+            wrong[byte] ^= 1;
+            assert!(!is_from(&wrong, LINK_A), "byte {byte}");
+        }
+    }
+
+    #[test]
+    fn a_link_is_of_a_device_printed_and_bounded() {
+        let longest = format!(r"\\?\{}#{{", "a".repeat(LINK - 6));
+        assert_eq!(hello(&longest).unwrap().len(), HELLO);
+        let long = format!("{longest}a");
+        let said = hello(LINK_A).unwrap();
+        let of = |name: &str| format!(r"\\?\{name}#{{c}}");
+        assert!(is_link(&of("a")));
+        let (space, nul, letter, none) = (of("a b"), of("a\0"), of("\u{e9}"), of(""));
+        let more: [&str; 8] = [
+            &space,
+            &nul,
+            &letter,
+            &none,
+            &long,
+            "",
+            r"\\?\a",
+            r"\\.\a#{c}",
+        ];
+        for text in more {
+            assert_eq!(hello(text), None, "{text:?}");
+            assert!(!is_from(&[], text));
+            assert!(!is_from(&said, text), "{text:?}");
         }
     }
 

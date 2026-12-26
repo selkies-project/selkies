@@ -4319,6 +4319,7 @@ dependencies = [
 name = "selkies-camera"
 version = "0.0.0"
 dependencies = [
+ "log",
  "selkies-winsec",
  "windows",
  "windows-core",

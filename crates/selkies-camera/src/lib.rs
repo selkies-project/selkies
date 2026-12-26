@@ -19,7 +19,8 @@
 //!
 //! The server tells the library the pipe's name, its own account, and the size of a picture in
 //! attributes it sets on the camera ([`wire`]). The library puts the name into a path of this
-//! machine's pipes itself and refuses a pipe that another account made.
+//! machine's pipes itself, refuses a pipe that another account made, and says which camera it is of.
+//! The server serves the library of its own camera and no other.
 //!
 //! What both sides must agree on, and every check of what crosses the border, is in [`wire`] and
 //! [`picture`], which are the same code on both ends and are tested on every system.

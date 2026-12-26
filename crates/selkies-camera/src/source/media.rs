@@ -27,7 +27,6 @@ use windows::core::{GUID, HRESULT, IUnknown, IUnknownImpl, Ref, Result, implemen
 use super::stream::{Stream, StreamParts};
 use super::{Free, Settings, hand, lock};
 use crate::library::{self, Library};
-use crate::wire;
 
 /// What a source has until it is shut down.
 struct Open {
@@ -55,10 +54,6 @@ impl Source {
         // SAFETY: calls on objects of the system, whose references they take themselves.
         unsafe {
             attributes.CopyAllItems(&own)?;
-            // Applications can read these, and what leads to the server is not theirs to know.
-            for key in [wire::PIPE_KEY, wire::OWNER_KEY, wire::SECRET_KEY] {
-                let _ = own.DeleteItem(&GUID::from_u128(key));
-            }
             // Without it a program that asks for profiles finds none and takes the stream as it is.
             if let Ok(profiles) = library::profiles() {
                 own.SetUnknown(&MF_DEVICEMFT_SENSORPROFILE_COLLECTION, &profiles)?;

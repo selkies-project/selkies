@@ -7,18 +7,22 @@
 //! The two ends together: the source made in this process as the Frame Server makes it, fed through
 //! the pipe, and the whole camera where this Windows has the service.
 
+use std::io::ErrorKind::NotFound;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use selkies_winsec::acl;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use selkies_winsec::pipe::connect;
+use windows::Win32::Foundation::{E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaSourceEx, IMFMediaStream, IMFSample,
-    IMFSourceReader, MEMediaSample, MENewStream, MESourceStarted, MESourceStopped, MEStreamStarted,
+    IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaStream, IMFSample, IMFSourceReader,
+    MEMediaSample, MENewStream, MESourceStarted, MESourceStopped, MEStreamStarted,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_E_INVALIDREQUEST, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_SHUTDOWN, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-    MFVideoPrimaries_SMPTE170M, MFVideoTransferMatrix_BT601,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_INVALIDREQUEST,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_SHUTDOWN, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MFVideoPrimaries_SMPTE170M,
+    MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -30,7 +34,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PWSTR, s, w};
 
-use crate::client::{Camera, Missing, available};
+use crate::client::{Camera, Feed, Missing, available};
 use crate::library::{Library, Out, function, made, system};
 use crate::picture::{self, Format, Size};
 use crate::source::Activate;
@@ -49,19 +53,49 @@ fn ready() -> bool {
     ready.is_ok()
 }
 
-/// A camera whose reader is this process, and the class as it was told of it.
+/// A link as Windows gives one.
+const LINK: &str = r"\\?\SWD#VCAMDEVAPI#6FCF0A#{e5323777-f976-4f5b-9b55-b94699c46e44}\{FCEBBA03-9D13-4C13-9940-CC84FCD132D1}";
+
+/// Give `activate` the link `link`, as the service does.
+fn name(activate: &IMFActivate, link: &str) {
+    let key = &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK;
+    // SAFETY: a call on an object of this test, which copies the text.
+    unsafe { activate.SetString(key, &HSTRING::from(link)).unwrap() };
+}
+
+/// A camera whose reader is this process, and the class as the service was told of it.
 fn camera(size: Size) -> (Camera, IMFActivate) {
+    let (told, camera) = camera_after(size, |_| Ok(LINK.to_string()));
+    let activate = told.recv().unwrap().0;
+    (camera.join().unwrap().unwrap(), activate)
+}
+
+/// An object any thread may call.
+struct Shared(IMFActivate);
+
+// SAFETY: the class of this crate, whose attributes are the system's free-threaded store.
+unsafe impl Send for Shared {}
+
+type Making = std::thread::JoinHandle<Result<Camera, String>>;
+
+/// The class as the service has it, handed over while the camera is still being made, and the
+/// camera, which knows its link once `link` returns.
+fn camera_after(
+    size: Size,
+    link: impl FnOnce(&Feed) -> windows::core::Result<String> + Send + 'static,
+) -> (mpsc::Receiver<Shared>, Making) {
     let (tell, told) = mpsc::channel();
     let me = acl::current_user().unwrap();
-    let camera = Camera::over(size, me, move |feed| {
-        let activate: IMFActivate = Activate::new()?.into();
-        feed.describe(&activate.cast::<IMFAttributes>()?)?;
-        tell.send(activate.into_raw() as usize).unwrap();
-        Ok(())
+    let making = std::thread::spawn(move || {
+        Camera::over(size, me, PATIENCE, move |feed| {
+            let activate: IMFActivate = Activate::new()?.into();
+            feed.describe(&activate.cast::<IMFAttributes>()?)?;
+            name(&activate, LINK);
+            tell.send(Shared(activate)).unwrap();
+            Ok(((), link(feed)?))
+        })
     });
-    let raw = told.recv().unwrap() as *mut _;
-    // SAFETY: the reference the other thread gave up, of an object any thread may call.
-    (camera.unwrap(), unsafe { IMFActivate::from_raw(raw) })
+    (told, making)
 }
 
 /// The next event of `from`, which has to be `kind` and come in time.
@@ -282,49 +316,175 @@ fn each_type_names_the_matrix_and_the_primaries_of_its_colors() {
     }
 }
 
-/// Another user can list the pipes and make a camera of the class with a pipe's name, its owner, and
-/// its size; without the secret it is black, is not counted as a reader, and does not keep the
-/// camera's own library out.
+/// A copy of `activate` whose camera has the link `link`, or none.
+fn copy(activate: &IMFActivate, link: Option<&str>) -> IMFActivate {
+    let copy: IMFActivate = Activate::new().unwrap().into();
+    // SAFETY: calls on objects of this test.
+    unsafe {
+        activate.CopyAllItems(&copy).unwrap();
+        copy.DeleteItem(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
+            .unwrap();
+    }
+    if let Some(link) = link {
+        name(&copy, link);
+    }
+    copy
+}
+
 #[test]
-fn a_camera_without_the_secret_gets_no_picture() {
+fn only_the_servers_own_camera_is_served() {
     if !ready() {
         return;
     }
     let size = Size::new(64, 48).unwrap();
     let (camera, activate) = camera(size);
-    let thief: IMFActivate = Activate::new().unwrap().into();
+    let picture = pattern(size, 6);
+    let other = LINK.replace("6FCF0A", "6FCF0B");
+    let long = format!("{LINK}{}", "0".repeat(wire::LINK));
+    for link in [Some(other.as_str()), None, Some("6FCF0A"), Some(&long)] {
+        let started = start(&copy(&activate, link), Format::Nv12);
+        for _ in 0..10 {
+            camera.publish(&picture);
+            assert_eq!(started.next(), picture::black(size), "{link:?}");
+            assert!(!camera.is_read(), "{link:?}");
+        }
+        // SAFETY: a call on an object of this test.
+        unsafe { started.source.Shutdown().unwrap() };
+    }
+    let old = copy(&activate, Some(LINK));
     // SAFETY: calls on objects of this test.
     unsafe {
-        activate.CopyAllItems(&thief).unwrap();
-        let guess = HSTRING::from("0".repeat(wire::SECRET));
-        thief
-            .SetString(&GUID::from_u128(wire::SECRET_KEY), &guess)
-            .unwrap();
-    }
-    let thief = start(&thief, Format::Nv12);
-    let picture = pattern(size, 6);
-    for _ in 0..20 {
+        let key = GUID::from_u128(wire::VERSION_KEY);
+        old.SetUINT32(&key, wire::VERSION - 1).unwrap();
+        let old = start(&old, Format::Nv12);
         camera.publish(&picture);
-        assert_eq!(thief.next(), picture::black(size));
-        assert!(!camera.is_read());
+        assert_eq!(old.next(), picture::black(size), "another version");
+        old.source.Shutdown().unwrap();
     }
+    let legacy = LINK.replace("e5323777-f976-4f5b", "65e8773d-8f56-11d0");
+    for link in [LINK, &LINK.to_lowercase(), &legacy] {
+        let own = start(&copy(&activate, Some(link)), Format::Nv12);
+        own.until(&picture, || camera.publish(&picture));
+        // SAFETY: as above.
+        unsafe { own.source.Shutdown().unwrap() };
+    }
+}
+
+/// The service may load the library and start it before the server is told its camera's link.
+#[test]
+fn a_library_that_comes_early_is_served_once_the_link_is_known() {
+    if !ready() {
+        return;
+    }
+    let size = Size::new(64, 48).unwrap();
+    let (go, wait) = mpsc::channel::<()>();
+    let early = pattern(size, 9);
+    let (told, making) = camera_after(size, move |feed| {
+        feed.shared.publish(&early);
+        wait.recv().unwrap();
+        Ok(LINK.to_string())
+    });
+    let activate = told.recv().unwrap().0;
     let own = start(&activate, Format::Nv12);
-    // SAFETY: calls on an object of this test.
-    unsafe {
-        let source: IMFMediaSourceEx = own.source.cast().unwrap();
-        let told = source.GetSourceAttributes().unwrap();
-        assert!(told.GetUINT64(&GUID::from_u128(wire::SIZE_KEY)).is_ok());
-        for key in [wire::PIPE_KEY, wire::OWNER_KEY, wire::SECRET_KEY] {
-            assert!(told.GetItemType(&GUID::from_u128(key)).is_err());
-        }
+    let other = LINK.replace("6FCF0A", "6FCF0B");
+    let other = start(&copy(&activate, Some(&other)), Format::Nv12);
+    for _ in 0..5 {
+        assert_eq!(own.next(), picture::black(size));
+        assert_eq!(other.next(), picture::black(size));
     }
+    go.send(()).unwrap();
+    let camera = making.join().unwrap().unwrap();
+    let picture = pattern(size, 7);
     own.until(&picture, || camera.publish(&picture));
     camera.publish(&picture);
-    assert_eq!(thief.next(), picture::black(size));
-    // SAFETY: as above.
+    assert_eq!(other.next(), picture::black(size));
+    for started in [own, other] {
+        // SAFETY: a call on an object of this test.
+        unsafe { started.source.Shutdown().unwrap() };
+    }
+}
+
+#[test]
+fn a_library_that_comes_early_gets_nothing_where_the_link_never_comes() {
+    if !ready() {
+        return;
+    }
+    let size = Size::new(64, 48).unwrap();
+    let (go, wait) = mpsc::channel::<()>();
+    let picture = pattern(size, 9);
+    let (told, making) = camera_after(size, move |feed| {
+        for _ in 0..10 {
+            feed.shared.publish(&picture);
+            let _ = wait.recv_timeout(Duration::from_millis(100));
+        }
+        Err(E_UNEXPECTED.into())
+    });
+    let activate = told.recv().unwrap().0;
+    let early = start(&activate, Format::Nv12);
+    while !making.is_finished() {
+        assert_eq!(early.next(), picture::black(size));
+    }
+    drop(go);
+    assert!(making.join().unwrap().is_err());
+    let (mut name, mut length) = ([0; 64], 0);
+    // SAFETY: a call on an object of this test, which writes into the two.
     unsafe {
-        thief.source.Shutdown().unwrap();
-        own.source.Shutdown().unwrap();
+        let key = GUID::from_u128(wire::PIPE_KEY);
+        activate
+            .GetString(&key, &mut name, Some(&mut length))
+            .unwrap();
+    }
+    let name = String::from_utf16(&name[..length as usize]).unwrap();
+    for number in 0..wire::PIPES {
+        let path = wire::pipe_path(&name, number).unwrap();
+        let by = Instant::now() + PATIENCE;
+        while !matches!(connect(&path, &[], Instant::now()), Err(e) if e.kind() == NotFound) {
+            assert!(Instant::now() < by, "pipe {number} is still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    for _ in 0..5 {
+        assert_eq!(early.next(), picture::black(size));
+    }
+    // SAFETY: a call on an object of this test.
+    unsafe { early.source.Shutdown().unwrap() };
+}
+
+/// Whether `gone` hears of the end of what is sent there, in time.
+fn ends(gone: &mpsc::Receiver<()>) -> bool {
+    gone.recv_timeout(PATIENCE) == Err(mpsc::RecvTimeoutError::Disconnected)
+}
+
+/// Windows may answer after the caller has given the camera up. It is taken out then, and the caller
+/// was not held.
+#[test]
+fn a_camera_made_too_late_is_taken_out_again() {
+    if !ready() {
+        return;
+    }
+    let size = Size::new(64, 48).unwrap();
+    let me = acl::current_user().unwrap();
+    let (go, wait) = mpsc::channel::<()>();
+    let (alive, gone) = mpsc::channel::<()>();
+    let limit = Duration::from_millis(100);
+    let asked = Instant::now();
+    let late = Camera::over(size, me.clone(), limit, move |_| {
+        let _ = wait.recv();
+        Ok((alive, LINK.to_string()))
+    });
+    assert!(late.is_err());
+    assert!((limit..PATIENCE).contains(&asked.elapsed()));
+    assert!(gone.try_recv() == Err(mpsc::TryRecvError::Empty));
+    drop(go);
+    assert!(ends(&gone), "the late camera stays");
+    // The answer and the end of the wait at the same moment, whichever is first
+    for turn in 0..100 {
+        let (alive, gone) = mpsc::channel::<()>();
+        let limit = Duration::from_micros(turn * 40);
+        drop(Camera::over(size, me.clone(), limit, move |_| {
+            Ok((alive, LINK.to_string()))
+        }));
+        assert!(ends(&gone), "the camera of turn {turn} stays");
     }
 }
 
