@@ -5,14 +5,15 @@ description: The drivers that virtual monitors, sound, gamepads, and printing ne
 
 # Windows drivers
 
-The server installs no driver. Each driver below goes on the machine that hosts the session, and only for the feature it serves. Download it from its own project, and check that it is signed: none of them needs test signing or Secure Boot turned off.
+The server installs no driver. Each driver below goes on the machine that hosts the session, and only for the feature it serves. Download it from its own project, and check that it is signed: none of them needs test signing or Secure Boot turned off. One needs a certificate that you would have to trust for the whole computer, and we do not advise that; see [SudoVDA](#sudovda).
 
 | Feature | Driver |
 | --- | --- |
 | Gamepads | None the server uses by itself; see [Gamepads](#gamepads) |
 | Sound on a host without sound hardware | A virtual sound device, such as [VB-CABLE](https://vb-audio.com/Cable/) |
-| A virtual monitor of the page's exact size | [SudoVDA](https://github.com/SudoMaker/SudoVDA) |
 | Virtual monitors of the sizes in a list | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) |
+| A virtual monitor whose size you choose in Windows | [usbmmidd](#usbmmidd) |
+| A virtual monitor of the page's exact size | [SudoVDA](#sudovda), which we do not advise |
 | Printing | A printer that writes PDF files into a directory |
 
 ## Gamepads
@@ -33,17 +34,13 @@ The voice is never sent back to those who listen. From Windows build 20348 on, w
 
 ## Virtual monitors
 
-A host without a monitor needs one to capture, and a virtual one can take the size of the browser window. The server drives the monitors of two drivers, and only captures those of others.
+A host without a monitor needs one to capture, and a virtual one can take the size of the browser window. The server drives the monitors of the Virtual Display Driver and of SudoVDA, and only captures those of others.
 
-### SudoVDA
-
-SudoVDA makes a monitor of any size for a program that asks, and any account may. With it installed, the first page to connect gets one of its own size, which is the primary display for as long as a client streams. Another size of the page is another monitor: the new one takes the primary display over before the old one goes, and the windows move with it, so the picture stops for a moment. A second display is one of the host's other monitors, as without the driver.
-
-The driver removes the monitor by itself a few seconds after a server that crashed, unless its `watchdog` setting is 0 or another program keeps it awake; the server then removes it as it next starts. Monitors other programs made are left alone. Where the driver makes none, the log says why, and the displays are used as they are without it.
+A dummy plug in an HDMI or DisplayPort output of the graphics card needs no driver. It is a physical monitor to Windows and to the server, so a page never changes its mode. Selkies has not been tried with one.
 
 ### Virtual Display Driver
 
-The server knows its monitors by the hardware ID `Root\MttVDD`. Where both drivers are installed, SudoVDA's monitor is the primary display.
+The server knows its monitors by the hardware ID `Root\MttVDD`. Where SudoVDA is installed too, its monitor is the primary display.
 
 The driver reads its settings from `vdd_settings.xml` in the folder its registry value `VDDPATH` under `HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver` names, `C:\VirtualDisplayDriver` without one, and Selkies reads and writes them there. **Manage displays** in the dashboard changes the number of monitors and the list of modes there. A version whose settings have an `<edid_integration>` section can take its modes from the EDID profile in `EDID\monitor_profile.xml` instead. Rewriting the settings and restarting the driver need a server that runs as administrator.
 
@@ -58,6 +55,29 @@ icacls C:\VirtualDisplayDriver\* /reset /T
 The driver itself reads the folder as LocalService, which that leaves it; it writes no log there then.
 
 `selkies-display-agent` makes a virtual monitor the primary display and puts the layout back afterwards. The server does this itself where it may. Where it may not, run `selkies-display-agent serve` as administrator in the same session, and the server asks it over a named pipe. The pipe takes commands from SYSTEM and one account alone, the agent's own unless `--user` names the server's, as it has to where another account is the administrator. `status`, `use-virtual`, and `restore` do each step by hand. The saved layout is in `%LOCALAPPDATA%\Selkies` of the account that saved it. One that a server left behind, because it crashed or Windows ended it, is put back when the next server starts.
+
+### usbmmidd
+
+[usbmmidd](https://www.amyuni.com/downloads/usbmmidd_v2.zip) by Amyuni Technologies is signed by Microsoft, so Windows installs it without a question. In a prompt started as administrator, in the folder of the unpacked archive:
+
+```
+deviceinstaller64 install usbmmidd.inf usbmmidd
+deviceinstaller64 enableidd 1
+```
+
+The monitor starts at 1024x768. Choose another size, up to 3840x2160, in Windows' display settings: a page never changes it. A restart takes the monitor away until the second command is run again.
+
+Before you install it, know that it dates from 2021, that its instructions say "Windows 10 Only!", and that its license has you accept an advertisement page. It was tried on Windows 11 version 26H2 with Secure Boot on: the monitor streamed, and no advertisement came up in half an hour.
+
+To remove it, run `deviceinstaller64 enableidd 0`, `deviceinstaller64 stop usbmmidd`, and `deviceinstaller64 remove usbmmidd`. The driver package stays: `pnputil /enum-drivers` lists it with the original name `usbmmidd.inf`, and `pnputil /delete-driver <published name> /uninstall` deletes it.
+
+### SudoVDA
+
+We do not advise installing [SudoVDA](https://github.com/SudoMaker/SudoVDA). It is signed with a certificate of its author's own, and Windows refuses the driver until that certificate is a trusted root of the whole computer. Whoever holds its key can then sign programs and drivers that the computer trusts, for every user of it, and removing the driver leaves the certificate there. The project offers the source alone; the built driver comes inside [Apollo](https://github.com/ClassicOldSong/Apollo), by the same author.
+
+SudoVDA makes a monitor of any size for a program that asks, and any account may. With it installed, the first page to connect gets one of its own size, which is the primary display for as long as a client streams. Another size of the page is another monitor: the new one takes the primary display over before the old one goes, and the windows move with it, so the picture stops for a moment. A second display is one of the host's other monitors, as without the driver.
+
+The driver removes the monitor by itself a few seconds after a server that crashed, unless its `watchdog` setting is 0 or another program keeps it awake; the server then removes it as it next starts. Monitors other programs made are left alone. Where the driver makes none, the log says why, and the displays are used as they are without it.
 
 ## Printing
 
