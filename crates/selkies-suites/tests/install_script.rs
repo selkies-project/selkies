@@ -128,6 +128,17 @@ fn the_installer_takes_the_release_it_is_told() {
         ok && installed.as_deref().ok() == Some("1253b04 selkies-0.0.0.dev0-x86_64.AppImage"),
         format!("{installed:?} {text}"),
     );
+    program(
+        &root.join("bin/install"),
+        r#"for a; do to=$a; done; printf x > "$to"; exit 1"#,
+    );
+    let (text, ok, _) = install(&root, None, "appimage");
+    let kept = std::fs::read_to_string(root.join("home/.local/bin/selkies"));
+    checks.check(
+        "a full disk leaves the AppImage that is there",
+        !ok && kept.as_deref().ok() == Some("1253b04 selkies-0.0.0.dev0-x86_64.AppImage"),
+        format!("{kept:?} {text}"),
+    );
     let (text, ok, calls) = install(&root, Some("1253b04"), "rpm");
     checks.check(
         "a release without the format is refused in words",

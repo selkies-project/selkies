@@ -101,7 +101,12 @@ install_package() {
         arch) as_root pacman -U --noconfirm "$2" ;;
         appimage)
             mkdir -p "${HOME}/.local/bin"
-            install -m 755 "$2" "${HOME}/.local/bin/selkies"
+            # Whole beside the old one first, which a full disk then leaves as it was
+            new="${HOME}/.local/bin/.selkies.new"
+            if ! install -m 755 "$2" "${new}" || ! mv -f "${new}" "${HOME}/.local/bin/selkies"; then
+                rm -f "${new}"
+                die "could not write ${HOME}/.local/bin/selkies"
+            fi
             ;;
     esac
 }
