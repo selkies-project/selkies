@@ -348,6 +348,8 @@ fn caps_locked() -> bool {
 #[derive(Clone, Default)]
 struct Layout {
     tag: usize,
+    /// It has AltGr: the right Alt key is a Control and an Alt, held for a character.
+    altgr: bool,
     syms: HashMap<u8, Vec<u32>>,
     aliases: HashMap<u32, u8>,
     native: std::collections::HashSet<u8>,
@@ -381,14 +383,14 @@ fn register_named(layout: &mut Layout, keysym: u32, code: u8) {
         .or_insert_with(|| vec![keysym, keysym]);
 }
 
-/// What the key `vk` types under a layout, with Shift where `shift` and without Caps Lock, which a
+/// What the key `vk` types under a layout, with the keys `held` and without Caps Lock, which a
 /// keyboard reset turns off: `ToUnicodeEx`'s count and the first character. The call leaves the
 /// keyboard's state as it is, a dead key's too.
-fn typed(vk: u8, shift: bool, hkl: HKL) -> (i32, u16) {
+fn typed(vk: u8, held: &[VIRTUAL_KEY], hkl: HKL) -> (i32, u16) {
     const KEEP_STATE: u32 = 4;
     let mut state = [0u8; 256];
-    if shift {
-        state[VK_SHIFT.0 as usize] = 0x80;
+    for key in held {
+        state[key.0 as usize] = 0x80;
     }
     let mut text = [0u16; 4];
     // SAFETY: the state and the text are arrays of the sizes the calls are told.
@@ -413,9 +415,11 @@ fn read_layout(tag: usize) -> Layout {
     let hkl = HKL(tag as *mut std::ffi::c_void);
     let mut result = Layout {
         tag,
+        altgr: windows_keys::has_altgr(|vk| typed(vk, &[VK_CONTROL, VK_MENU], hkl)),
         ..Default::default()
     };
-    for (vk, characters) in windows_keys::read_characters(|vk, shift| typed(vk, shift, hkl)) {
+    let characters = |vk, shift| typed(vk, &[VK_SHIFT][..usize::from(shift)], hkl);
+    for (vk, characters) in windows_keys::read_characters(characters) {
         result.syms.insert(vk, characters);
         result.native.insert(vk);
     }
@@ -775,7 +779,9 @@ impl XLink for X11Link {
     }
 
     /// Press or release a key. One the layout lacks is typed whole as it is pressed, or in a
-    /// shortcut is the key its Latin letter or digit names, held as any other.
+    /// shortcut is the key its Latin letter or digit names, held as any other. AltGr is no key of a
+    /// layout without it: it would be an Alt, which opens the window's menu as it is let go for the
+    /// character, and the menu takes the character.
     fn fake_key(&self, keycode: u8, down: bool) {
         let mut pressed = self.pressed.lock().unwrap_or_else(|e| e.into_inner());
         if !down && let Some(key) = pressed.remove(&keycode) {
@@ -789,7 +795,9 @@ impl XLink for X11Link {
         let layout = self.layout.lock().unwrap_or_else(|e| e.into_inner());
         let symbols = layout.syms.get(&keycode).cloned().unwrap_or_default();
         let keysym = symbols.first().copied().unwrap_or(0);
-        let code = if layout.native.contains(&keycode) {
+        let code = if keycode == windows_keys::ALTGR && !layout.altgr {
+            None
+        } else if layout.native.contains(&keycode) {
             Some(keycode)
         } else {
             overlay_codepoint(keysym)
@@ -1030,14 +1038,23 @@ mod tests {
             .to_vec()
     }
 
-    /// `(virtual key, extended, down)` of the one key event queued.
-    fn queued_key(link: &X11Link) -> (u8, bool, bool) {
-        match queued(link)[..] {
-            [
+    /// `(virtual key, extended, down)` of the key events queued, which are all.
+    fn queued_keys(link: &X11Link) -> Vec<(u8, bool, bool)> {
+        queued(link)
+            .into_iter()
+            .map(|event| match event {
                 Event::Key {
                     vk, extended, down, ..
-                },
-            ] => (vk, extended, down),
+                } => (vk, extended, down),
+                other => panic!("a key event, not {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The one of [`queued_keys`].
+    fn queued_key(link: &X11Link) -> (u8, bool, bool) {
+        match queued_keys(link)[..] {
+            [key] => key,
             ref other => panic!("one key event, not {other:?}"),
         }
     }
@@ -1061,6 +1078,27 @@ mod tests {
                 link.fake_key(code, down);
                 assert_eq!(queued_key(&link), (vk, extended, down), "{keysym:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn altgr_is_pressed_where_the_layout_has_it_and_alt_everywhere() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        for (keysym, altgr, presses) in [
+            (0xfe03, true, true),
+            (0xfe03, false, false),
+            (0xff7e, true, true),
+            (0xff7e, false, false),
+            (0xffea, true, true),
+            (0xffea, false, true),
+        ] {
+            link.layout.lock().unwrap().altgr = altgr;
+            let code = link.keysym_to_keycode(keysym);
+            link.fake_key(code, true);
+            link.fake_key(code, false);
+            let expected = [true, false].map(|down| (0xa5, true, down));
+            let expected = if presses { &expected[..] } else { &[] };
+            assert_eq!(queued_keys(&link), expected, "{keysym:#x}, AltGr {altgr}");
         }
     }
 
