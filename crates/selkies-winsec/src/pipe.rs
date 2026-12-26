@@ -38,7 +38,7 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::HSTRING;
 
-use crate::acl::{self, Descriptor, Intruder, SYSTEM};
+use crate::acl::{self, ADMINISTRATORS, Descriptor, Intruder, SYSTEM};
 use crate::os_error;
 
 /// The room for messages in the pipe's buffers. A longer one is written as the other end reads it.
@@ -173,9 +173,26 @@ impl Listener {
     /// # Errors
     /// `PermissionDenied` where another program has a pipe of that name.
     pub fn bind(name: &str, user: &str) -> io::Result<Self> {
-        let me = acl::current_user()?;
+        Self::owned(name, user, &acl::current_user()?)
+    }
+
+    /// [`Listener::bind`] for a program an administrator runs for another account: the
+    /// Administrators own the pipe where this process has their rights, whom that account's
+    /// [`connect`] trusts, as it does not this one.
+    ///
+    /// # Errors
+    /// As [`Listener::bind`].
+    pub fn bind_as_administrator(name: &str, user: &str) -> io::Result<Self> {
+        if acl::is_elevated()? {
+            Self::owned(name, user, ADMINISTRATORS)
+        } else {
+            Self::bind(name, user)
+        }
+    }
+
+    fn owned(name: &str, user: &str, owner: &str) -> io::Result<Self> {
         let own = Descriptor::parse(&format!(
-            "O:{me}D:P(A;;{CLIENT:#x};;;{SYSTEM})(A;;{CLIENT:#x};;;{user})"
+            "O:{owner}D:P(A;;{CLIENT:#x};;;{SYSTEM})(A;;{CLIENT:#x};;;{user})"
         ))?;
         let attributes = own.attributes();
         // SAFETY: the name and the descriptor outlive the call; the handle is the file's to close.
@@ -407,6 +424,18 @@ mod tests {
         let long = connect(&name, &[], soon()).unwrap();
         long.write(&[b'a'; 17], soon()).unwrap();
         assert_eq!(server.join().unwrap(), ["TimedOut", "InvalidData"]);
+    }
+
+    #[test]
+    fn a_pipe_for_another_account_is_owned_by_whom_that_account_trusts() {
+        let name = named("administrator");
+        let me = acl::current_user().unwrap();
+        let listener = Listener::bind_as_administrator(&name, &me).unwrap();
+        let owner = Descriptor::of_pipe(listener.0.raw()).unwrap().owner();
+        let elevated = acl::is_elevated().unwrap();
+        let expected = if elevated { ADMINISTRATORS } else { &me };
+        assert_eq!(owner.as_deref(), Some(expected));
+        connect(&name, &[], soon()).unwrap();
     }
 
     #[test]
