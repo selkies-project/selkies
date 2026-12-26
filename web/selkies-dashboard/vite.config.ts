@@ -11,7 +11,7 @@ import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
 import { minify } from "html-minifier-next"
 import { defineConfig, loadEnv, type ConfigEnv, type Plugin } from "vite"
-import { reloadOnLostFile } from "../selkies-web-core/lib/page-reload.ts"
+import { pageReload } from "../selkies-web-core/lib/page-reload.ts"
 
 // The build's statistics go to Codecov's bundle analysis where CI hands it the
 // upload token. The plugin is typed for Rollup, whose hooks Vite's bundler runs as they are:
@@ -59,19 +59,6 @@ function monitorsPage(): Plugin {
       const own = page.replace("src/main.tsx", "src/monitors.tsx");
       if (own === page) throw new Error("index.html loads no src/main.tsx");
       return own;
-    },
-  }
-}
-
-// The script that loads a page again when it lost a file, inline in each page's
-// head: a `pre` hook's tags stand ahead of the files Vite adds there
-function pageReload(): Plugin {
-  return {
-    name: "selkies-page-reload",
-    apply: "build",
-    transformIndexHtml: {
-      order: "pre",
-      handler: () => [{ tag: "script", children: `(${reloadOnLostFile.toString()})()`, injectTo: "head" }],
     },
   }
 }

@@ -151,7 +151,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Screen | Any monitor of the host, one stream each |
 | Encoders | NVENC on NVIDIA; H.264, H.265, and AV1 through Media Foundation where the driver of an AMD, Intel, or Qualcomm GPU brings an encoder of them; the software encoders of the build elsewhere |
 | Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
-| Desktop audio | What every playback device plays, or the one alone that `--audio-device-name` names by its endpoint ID |
+| Desktop audio | What every playback device plays (before Windows 11 and with surround sound the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
 | Microphone | Played into a virtual cable, which applications record |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |

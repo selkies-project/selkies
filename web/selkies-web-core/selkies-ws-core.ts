@@ -550,6 +550,9 @@ function playbackPaused(): boolean {
 let audioWorkletNode: AudioWorkletNode | null;
 let audioGainNode: GainNode;
 let currentVolume = 1.0;
+/** The highest sample played, after the volume, since `onPageLeave` last took it, and what waits for the worklet's next report of it. */
+let peakPlayed = 0;
+let peakReported: (() => void) | null = null;
 let audioWorkletProcessorPort: MessagePort | null;
 window.currentAudioBufferSize = 0;
 /**
@@ -8329,6 +8332,8 @@ class WorkerWebSocket {
                 // Output RMS accumulator (channel 0), reported with each stats reply.
                 this._levelAcc = 0;
                 this._levelCount = 0;
+                // The highest sample of any channel, reported and started over likewise.
+                this._peak = 0;
 
                 this.enqueue = (buffer, ending) => {
                     const pcmData = new Float32Array(buffer);
@@ -8377,13 +8382,16 @@ class WorkerWebSocket {
                         const level = this._levelCount > 0 ? Math.sqrt(this._levelAcc / this._levelCount) : 0;
                         this._levelAcc = 0;
                         this._levelCount = 0;
+                        const peak = this._peak;
+                        this._peak = 0;
                         this.port.postMessage({
                             type: 'audioBufferSize',
                             size: this.audioBufferQueue.length,
                             durationMs: bufferMillis,
                             underrunSamples: this.underrunSamples,
                             droppedOldest: this.droppedOldest,
-                            level: level
+                            level: level,
+                            peak: peak
                         });
                     }
                 };
@@ -8444,6 +8452,7 @@ class WorkerWebSocket {
                         const v = offset < data.length ? data[offset++] * gain : output[0][sampleIndex];
                         output[c][sampleIndex] = v;
                         this.lastOut[c] = v;
+                        if (Math.abs(v) > this._peak) this._peak = Math.abs(v);
                     }
                     const s0 = output[0][sampleIndex];
                     this._levelAcc += s0 * s0;
@@ -8617,7 +8626,7 @@ class WorkerWebSocket {
       });
       audioWorkletProcessorPort = audioWorkletNode.port;
       wireDecoderToWorklet();
-      audioWorkletProcessorPort.onmessage = (event: MessageEvent<{ type: string; size: number; durationMs: number; underrunSamples?: number; droppedOldest?: number; level?: number }>): void => {
+      audioWorkletProcessorPort.onmessage = (event: MessageEvent<{ type: string; size: number; durationMs: number; underrunSamples?: number; droppedOldest?: number; level?: number; peak: number }>): void => {
         if (event.data.type === 'audioBufferSize') {
             window.currentAudioBufferSize = event.data.size;
             window.currentAudioBufferDuration = event.data.durationMs;
@@ -8631,6 +8640,8 @@ class WorkerWebSocket {
               // Output RMS as a 0 to 100 level for the dashboards' audio meter.
               window.currentAudioLevel = Math.min(100, Math.round(event.data.level * 141));
             }
+            peakPlayed = Math.max(peakPlayed, event.data.peak * audioGainNode.gain.value);
+            peakReported?.();
         }
       };
       audioGainNode = audioContext.createGain();
@@ -11746,6 +11757,7 @@ function cleanup(): void {
     window.selkiesTransport = null;
     videoDivertOn = false;
   }
+  mediaPlayer.disconnected();
   if (audioContext) {
     if (audioContext.state !== 'closed') audioContext.close().catch((e: unknown): void => console.error('Cleanup error:', e));
     audioContext = null;
@@ -12030,6 +12042,19 @@ function pinJpegEncoder(): void {
     storeFallbackEncoder('jpeg', 'no WebCodecs VideoDecoder');
 }
 
-onPageLeave(cleanup);
+onPageLeave(cleanup, {
+    peak: async (): Promise<number> => {
+        // The metrics' last report is a second old or more in a hidden page.
+        await new Promise<void>((resolve) => {
+            peakReported = resolve;
+            setTimeout(resolve, METRICS_INTERVAL_MS);
+            audioWorkletProcessorPort?.postMessage({ type: 'getBufferSize' });
+        });
+        const peak = peakPlayed;
+        peakPlayed = 0;
+        return peak;
+    },
+    busy: (): boolean => isMicrophoneActive || fileUploader.busy(),
+});
 window.webrtcInput = null;
 }

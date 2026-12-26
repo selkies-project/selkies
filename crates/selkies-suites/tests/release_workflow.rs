@@ -376,6 +376,10 @@ const SUMS: &str = "SHA256SUMS";
 
 /// The file names the collect step leaves for the release, given `names`, each file holding its
 /// own name, and the SHA-256 sums it lists, by name; the step's error where it failed.
+///
+/// The step notes a release without the Windows files in the job's summary, and gets a file of its
+/// own for that: outside a CI runner there is no summary to write to, and on one the notes would go
+/// into that of the job running this test.
 fn released(
     step: &str,
     names: &[String],
@@ -390,6 +394,7 @@ fn released(
         .args(["-e", "-c", step])
         .current_dir(&work)
         .env("VERSION", VERSION)
+        .env("GITHUB_STEP_SUMMARY", work.join("summary.md"))
         .output()
         .map_err(|e| e.to_string())?;
     if !ran.status.success() {

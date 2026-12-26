@@ -275,6 +275,13 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     Suite {
+        path: "e2e/silent_app.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &["websockets", "webtransport", "webrtc", "others"],
+        name: None,
+    },
+    Suite {
         path: "e2e/decode_pace.spec.ts",
         tier: "e2e",
         timeout: 300,

@@ -84,12 +84,13 @@ $inf = Join-Path $Out 'selkies-pads.inf'
 Copy-Item (Join-Path $here 'selkies-pads.inf') $inf
 Invoke-Tool (Get-Kit "bin\$sdk\x64\stampinf.exe") @('-f', $inf, '-a', 'amd64', '-d', '*', '-v', ($numbers -join '.'))
 Invoke-Tool (Get-Kit "Tools\$sdk\x64\infverif.exe") @('/v', '/w', $inf)
-# The catalog names the Windows versions it is for, those of the INF. The tool takes a folder of the
+# The catalog names the Windows versions it is for, those of the INF that every release of this kit
+# knows: 25H2, which later ones do, is 24H2 (GE) to a driver. The tool takes a folder of the
 # package's files and nothing else.
 $package = Join-Path $work 'package'
 New-Item -ItemType Directory -Force $package | Out-Null
 Copy-Item $inf, (Join-Path $Out 'selkies-pads.dll') $package
 Invoke-Tool (Get-Kit "bin\$sdk\x86\Inf2Cat.exe") @("/driver:$package",
-    '/os:10_CO_X64,10_NI_X64,10_GE_X64,10_25H2_X64,Server2025_X64', '/uselocaltime')
+    '/os:10_CO_X64,10_NI_X64,10_GE_X64,Server2025_X64', '/uselocaltime')
 Copy-Item (Join-Path $package 'selkies-pads.cat') $Out
 Get-ChildItem $Out -File | Format-Table Name, Length
