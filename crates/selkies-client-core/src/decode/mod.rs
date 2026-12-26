@@ -171,6 +171,8 @@ pub struct AutoVideoDecoder {
     strikes: u32,
     /// Key frames in a row that no rung showed.
     refused: u32,
+    /// What the decoder that was left last said.
+    fault: Option<String>,
     /// Why each rung did not take the last key frame, down to the one that did.
     refusals: Vec<String>,
     /// Whether the last picture was a JPEG.
@@ -187,6 +189,8 @@ impl std::fmt::Debug for AutoVideoDecoder {
                 &self.active.as_ref().map(|active| active.key.format),
             )
             .field("backend", &self.backend())
+            .field("fault", &self.fault)
+            .field("refusals", &self.refusals)
             .finish()
     }
 }
@@ -213,6 +217,7 @@ impl AutoVideoDecoder {
             left: None,
             strikes: 0,
             refused: 0,
+            fault: None,
             refusals: Vec::new(),
             jpeg: false,
             jpeg_assembler: JpegStripeAssembler::new(),
@@ -336,6 +341,7 @@ impl AutoVideoDecoder {
         } else {
             self.strikes + 1
         };
+        self.fault = Some(format!("{}: {err}", active.decoder.decoder_label()));
         let below = self.strikes >= STRIKES && active.tier + 1 < self.ladder.len();
         log::warn!(
             target: "decode",
@@ -384,8 +390,10 @@ impl VideoDecoder for AutoVideoDecoder {
         }
         // The system's decoders are opened for one size, on the processor too; the others follow.
         let is_for_one = |active: &Active| {
-            matches!(self.ladder.get(active.tier), Some(Tier::Hardware(_)))
-                || active.decoder.is_hardware()
+            matches!(
+                self.ladder.get(active.tier),
+                Some(Tier::Hardware(_) | Tier::System)
+            ) || active.decoder.is_hardware()
         };
         let fits = |active: &Active| {
             key.map_or(active.key.format.codec == frame.codec, |key| {
@@ -551,8 +559,7 @@ mod tests {
     /// Each rung that is there by itself, with sizes as a phone's window goes through them.
     #[test]
     fn a_picture_of_another_size_is_shown_without_a_failure() {
-        // Windows' decoder on the processor takes 2304 rows at most
-        let sizes = [(1280, 800), (1078, 2158), (540, 800), (320, 240)];
+        let sizes = [(1280, 800), (1078, 2398), (540, 800), (320, 240)];
         let streams = sizes.map(|(width, height)| {
             let payloads = encode_h264_test_sequence(width.into(), height.into(), 200, 200, 200, 4);
             (width, height, payloads)
@@ -575,11 +582,11 @@ mod tests {
                 let shown = match decoder.decode_video(&first) {
                     Ok(shown) => shown,
                     Err(_) if held.is_empty() => break,
-                    Err(err) => panic!("{rung:?} at {width}x{height}: {err}"),
+                    Err(err) => panic!("{rung:?} at {width}x{height}: {err}; {decoder:?}"),
                 };
                 assert!(
                     decoder.left.is_none(),
-                    "{rung:?} failed at {width}x{height}"
+                    "{rung:?} failed at {width}x{height}: {decoder:?}"
                 );
                 let shown = shown.unwrap_or_else(|| {
                     assert!(!matches!(rung, Tier::Hardware(_)), "{rung:?} holds it back");
@@ -627,7 +634,13 @@ mod tests {
             (payload, key)
         });
         // Whether each kind of rung is given the frame of another size.
-        for (rung, follows) in [(Tier::Hardware(Way::Only), 0), (Tier::Ffmpeg, 1)] {
+        let rungs = [
+            (Tier::Hardware(Way::Only), 0),
+            (Tier::System, 0),
+            (Tier::Ffmpeg, 1),
+            (Tier::BuiltIn, 1),
+        ];
+        for (rung, follows) in rungs {
             let count = std::sync::Arc::new(Mutex::new(0));
             let mut decoder = AutoVideoDecoder::on(vec![rung]);
             decoder.active = Some(Active {
