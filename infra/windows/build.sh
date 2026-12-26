@@ -87,7 +87,7 @@ SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3d
 check_imports() {
     imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
     [ -n "${imports}" ] || { echo "build.sh: $1 imports nothing" >&2; exit 1; }
-    if echo "${imports}" | grep -viE "^(api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll\$"; then
+    if echo "${imports}" | grep -viE "^((api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll|winspool\.drv)\$"; then
         echo "build.sh: $1 needs the libraries above, which are not known to be in every Windows 10" >&2
         exit 1
     fi
