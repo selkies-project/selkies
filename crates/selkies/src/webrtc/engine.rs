@@ -1090,7 +1090,7 @@ impl RtcEngine {
             mic.stop();
         }
         if let Some(webcam) = entry.webcam.take() {
-            webcam.close();
+            webcam.close(peer_id);
         }
         let host = self.host();
         host.demand_sync();

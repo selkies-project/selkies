@@ -531,7 +531,7 @@ impl Webcam for FakeWebcam {
     fn uplink_allowed(&self, is_viewer: bool, collaborator: bool) -> bool {
         !is_viewer || collaborator
     }
-    async fn push(&self, _message: Bytes) -> Option<bool> {
+    async fn push(&self, _page: &str, _message: Bytes) -> Option<bool> {
         Some(true)
     }
     async fn demand_sync(&self, _port: Arc<dyn DemandTransport>) {}

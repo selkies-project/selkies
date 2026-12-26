@@ -259,13 +259,17 @@ impl Webcam for SharedWebcam {
         webcam_uplink_allowed(role)
     }
 
-    async fn push(&self, message: Bytes) -> Option<bool> {
+    async fn push(&self, page: &str, message: Bytes) -> Option<bool> {
         let frame = WebcamFrame::parse(&message)?;
         let camera = shared_webcam();
+        if !camera.takes(page) {
+            return None;
+        }
         if camera.needs_ensure(Some(frame.codec)) {
             camera.ensure(Some(frame.codec)).await?;
         }
         let flags = camera.push(
+            page,
             frame.payload,
             frame.codec,
             frame.keyframe,
@@ -273,6 +277,10 @@ impl Webcam for SharedWebcam {
             frame.flip,
         );
         Some(crate::webcam::VirtualWebcam::keyframe_wanted(flags))
+    }
+
+    fn page_left(&self, page: &str) {
+        shared_webcam().page_left(page);
     }
 
     async fn demand_sync(&self, port: Arc<dyn DemandTransport>) {
