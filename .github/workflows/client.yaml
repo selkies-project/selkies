@@ -197,7 +197,7 @@ jobs:
           retention-days: 14
 
   windows:
-    name: Windows program
+    name: Windows program and installer
     needs: changes
     if: needs.changes.outputs.client == 'true'
     # The release windows.yaml builds the server's on
@@ -211,25 +211,41 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake nasm jq
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake nasm jq msitools wixl
           pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
           scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal --target x86_64-pc-windows-gnu
           rustup default "${pin}"
       - name: Build the program
         env:
           SELKIES_CLIENT: "1"
+        run: infra/windows/build.sh out
+      - name: Pack the installer
+        # And one of a later version around the same program, to upgrade to
         run: |
-          infra/windows/build.sh out
-          rm out/favicon.ico
+          infra/windows/msi.sh out "${SELKIES_VERSION}"
+          mkdir -p media later
+          mv out/*.msi media/
+          infra/windows/msi.sh out 255.0.0
+          mv out/*.msi later/
+          cp out/selkies-client.exe "media/selkies-client-${SELKIES_VERSION}-x86_64.exe"
+          ls -la media/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-windows-x86_64
-          path: out/*
+          path: media/*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-later-windows-installer
+          path: later/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
 
   windows-check:
-    name: Start the Windows program
+    name: Start, install, upgrade, and remove
     needs: windows
     runs-on: windows-latest
     timeout-minutes: 15
@@ -241,10 +257,14 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: client-windows-x86_64
-          path: client
-      - name: Start it
+          path: media
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: client-later-windows-installer
+          path: later
+      - name: Start the program, then install, upgrade, and remove it
         shell: pwsh
-        run: scripts/ci/verify-client.ps1 client/selkies-client.exe windows.png
+        run: scripts/ci/verify-client.ps1 media later windows.png
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
