@@ -27,6 +27,8 @@
   Everything else is the installer's own tables, which it can roll back: StopServices
   ends the service before a file is touched, and DeleteServices removes it with the
   product, but not with the old product of an upgrade.
+  That runs no program, so where the Event Viewer finds the text of the service's
+  entries is in these tables too, as `service install` writes it.
 
   The gamepad driver is a feature of its own as well, only in an installer that is given
   one, which no release is (crates/selkies-pads/README.md): msi.sh cuts out what lies
@@ -105,6 +107,8 @@
         <Directory Id="InstallFolder" Name="Selkies">
           <Component Id="Server" Guid="a27828bb-a006-46a9-a595-61f4fb55ebbe" Win64="yes">
             <File Id="selkies.exe" Name="selkies.exe" Source="$(var.Files)/selkies.exe" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies" Name="EventMessageFile" Type="string" Value="[#selkies.exe]" />
+            <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies" Name="TypesSupported" Type="integer" Value="7" />
             <ServiceControl Id="Service" Name="Selkies" Stop="both" Remove="uninstall" Wait="yes" />
           </Component>
           <Component Id="DisplayAgent" Guid="ce3b6950-3179-45f1-a314-e67081b23784" Win64="yes">

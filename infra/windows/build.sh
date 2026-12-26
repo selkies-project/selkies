@@ -92,12 +92,13 @@ check_imports() {
         exit 1
     fi
 }
-# Compile the fields of the file $1, which is $2, for the linker to put into it
+# Compile the fields of the file $1, which is $2, for the linker to put into it, with the resources $3
 resources() {
-    file="$1" what="$2" name="${1%.*}" type=1
+    file="$1" what="$2" more="${3:-}" name="${1%.*}" type=1
     [ "${file}" = "${name}.exe" ] || type=2
     cat > "${BUILD}/${name}.rc" << EOF
 1 ICON "${REPO}/docs/assets/logo/favicon.ico"
+${more}
 1 VERSIONINFO FILEVERSION ${NUMBERS} PRODUCTVERSION ${NUMBERS} FILEOS 0x40004 FILETYPE ${type}
 BEGIN
   BLOCK "StringFileInfo"
@@ -152,16 +153,22 @@ if [ -n "${SELKIES_TESTS:-}" ]; then
     exit
 fi
 
+# What the service writes to the event log: one message that is the text of the entry
+# (crates/selkies/src/commands/service/source.rs), with the bit of a program's own messages
+printf 'MessageId=1\nLanguage=English\n%%1\n.\n' > "${BUILD}/events.mc"
+"${CROSS}-windmc" --customflag --headerdir="${BUILD}" --rcdir="${BUILD}" "${BUILD}/events.mc"
+
 for program in selkies selkies-display-agent; do
-    features=""
+    features="" messages=""
     case "${program}" in
         selkies)
             what="Selkies, streams this desktop to a web browser"
+            messages="1 MESSAGETABLE \"${BUILD}/MSG00001.bin\""
             [ -z "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ] || features="--features gamepad-driver"
             ;;
         *) what="Selkies display agent" ;;
     esac
-    resources "${program}.exe" "${what}"
+    resources "${program}.exe" "${what}" "${messages}"
     # shellcheck disable=SC2086  # a list
     [ -z "${SELKIES_LINT:-}" ] ||
         cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" ${features} --all-targets -- -D warnings

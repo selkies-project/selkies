@@ -97,6 +97,7 @@ use crate::settings::{SECRET_FILES, Settings, refuse_open_args, scan_args};
 mod attention;
 mod forget;
 mod password;
+mod source;
 
 /// The service's name, for the service control manager and the event log.
 const NAME: PCWSTR = w!("Selkies");
@@ -344,6 +345,8 @@ fn install(args: &[String]) -> Result<String, String> {
             let _ = DeleteService(service.0);
             return Err(configured(error));
         }
+        // Without it the entries still say it all, among other words.
+        let _ = source::register(&program);
         StartServiceW(service.0, None).map_err(|error| explain("starting the service", error))?;
     }
     Ok("installed and started; the server runs in the session of whoever is signed in".to_string())
@@ -421,6 +424,7 @@ fn uninstall() -> Result<String, String> {
         }
         DeleteService(service.0).map_err(failed)?;
     }
+    source::forget();
     Ok("removed".to_string())
 }
 
@@ -1023,7 +1027,7 @@ fn note(kind: REPORT_EVENT_TYPE, text: &str) {
             log,
             kind,
             0,
-            1,
+            source::MESSAGE,
             None,
             0,
             Some(&[PCWSTR(text.as_ptr())]),
