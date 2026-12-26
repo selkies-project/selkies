@@ -116,8 +116,8 @@ async function typingCut(s: Session, label: string, engine: Engine, serverSide =
     res.check(`${label}: playback keeps its context`, state.acs === contexts, [contexts, state.acs]);
     const silence = longestSilence(state.levels, cutAt);
     res.check(`${label}: playback runs on through the cut`, silence < silenceMs, `${silence.toFixed(0)} ms silent`);
-    res.check(`${label}: the server restarts nothing of its audio capture`, !log.includes('RED gate changed') && !log.includes('Stopping pcmflux'),
-        log.split('\n').filter((l) => l.includes('RED gate') || l.includes('Stopping pcmflux')).slice(0, 2));
+    res.check(`${label}: the server restarts nothing of its audio capture`, !log.includes('Audio coding changed') && !log.includes('Stopping pcmflux'),
+        log.split('\n').filter((l) => l.includes('Audio coding changed') || l.includes('Stopping pcmflux')).slice(0, 2));
     if (serverSide) {
         res.check(`${label}: the server sees a cut, and the page reclaims its display in the grace`,
             log.includes('code 1006') && log.includes('claimed by a new connection'), '');
