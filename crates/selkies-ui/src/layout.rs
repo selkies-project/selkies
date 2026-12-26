@@ -103,10 +103,24 @@ pub fn contains(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect[0] && y >= rect[1] && x < rect[0] + rect[2] && y < rect[1] + rect[3]
 }
 
+/// How far around the handle a press still reaches it, in logical pixels.
+const HANDLE_ROOM: f32 = 10.0;
+
 impl Placed {
     /// Whether a point is on it where it shows.
     pub fn is_at(&self, x: f32, y: f32) -> bool {
-        contains(self.rect, x, y) && self.clip.is_none_or(|clip| contains(clip, x, y))
+        let [left, top, w, h] = self.rect;
+        // The handle is drawn slim, and has room around it for a hand.
+        let room = if matches!(self.node.what, What::Handle { .. }) {
+            HANDLE_ROOM
+        } else {
+            0.0
+        };
+        contains(
+            [left - room, top - room, w + room * 2.0, h + room * 2.0],
+            x,
+            y,
+        ) && self.clip.is_none_or(|clip| contains(clip, x, y))
     }
 }
 

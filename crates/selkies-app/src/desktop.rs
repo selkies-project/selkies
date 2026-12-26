@@ -1301,10 +1301,20 @@ impl DesktopApp {
             meta: grab_mods.meta,
         };
 
+        // The interface's own chords open it over the session, which otherwise has every key.
+        let own = ui_mods.ctrl
+            && ui_mods.shift
+            && !ui_mods.alt
+            && matches!(
+                event.physical_key,
+                PhysicalKey::Code(WinitKeyCode::KeyM | WinitKeyCode::KeyP)
+            );
+
         // 1. In Streaming mode, GrabController always runs first so the user's grab/fullscreen
         // escape chord (default Ctrl+Alt+G) is guaranteed to work even during full keyboard grab.
         if self.front.mode == FrontMode::Streaming
             && !self.front.ui.wants_keyboard_capture()
+            && !(own && event.state == ElementState::Pressed)
             && let Some((grab_key, keysym)) = map_winit_key_to_grab_and_keysym(event)
         {
             let transition = match event.state {

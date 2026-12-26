@@ -1261,10 +1261,12 @@ impl FrontController {
                         self.pending_actions.push(WindowAction::SetGrab(true));
                     }
                     InputOwnership::Hub | InputOwnership::OsdCaptured => {
-                        if self.grab.is_grabbed() {
-                            if let Some(kr) = self.grab.on_focus_lost() {
-                                self.send_control(kr);
-                            }
+                        // The keys of the chord that opened it are down in the session as well.
+                        let grabbed = self.grab.is_grabbed();
+                        if let Some(release) = self.grab.on_focus_lost() {
+                            self.send_control(release);
+                        }
+                        if grabbed {
                             self.pending_actions.push(WindowAction::SetGrab(false));
                         }
                     }
