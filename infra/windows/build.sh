@@ -24,9 +24,9 @@
 #   SELKIES_LINT       set, runs clippy over each program first
 #   SELKIES_CLIENT     set, makes the native client, selkies-client.exe, in place of
 #                      the server's programs, and takes no web client and no codecs
-#   SELKIES_TESTS      set, makes the unit tests of the server, of pixelflux, and of
-#                      the camera in place of the programs, a *-tests.exe each, and
-#                      the camera's library (scripts/ci/windows-tests.ps1)
+#   SELKIES_TESTS      set, makes the unit tests of the server, pixelflux, pelorus,
+#                      and the camera in place of the programs, a *-tests.exe each,
+#                      and the camera's library (scripts/ci/windows-tests.ps1)
 set -eu
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
@@ -91,7 +91,7 @@ SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3d
 check_imports() {
     imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
     [ -n "${imports}" ] || { echo "build.sh: $1 imports nothing" >&2; exit 1; }
-    if echo "${imports}" | grep -viE "^(api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll\$"; then
+    if echo "${imports}" | grep -viE "^((api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll|winspool\.drv)\$"; then
         echo "build.sh: $1 needs the libraries above, which are not known to be in every Windows 10" >&2
         exit 1
     fi
@@ -147,8 +147,8 @@ build_camera() {
 if [ -n "${SELKIES_TESTS:-}" ]; then
     # Unoptimized, as tests are elsewhere, and without what a debugger reads
     export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
-    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p selkies-camera --features selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
-    for name in selkies pixelflux selkies_camera; do
+    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p pelorus -p selkies-camera --features selkies/gamepad-driver,selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
+    for name in selkies pixelflux pelorus selkies_camera; do
         made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
         cp "${made}" "${OUT}/${name}-tests.exe"
         check_imports "${OUT}/${name}-tests.exe"

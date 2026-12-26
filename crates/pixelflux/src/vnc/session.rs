@@ -30,7 +30,7 @@ use super::handshake::{self, Credentials, Demand, Failure};
 use super::message::{self, After, Event, Reader};
 use super::transport::{Both, Incoming, Outgoing, Target};
 use super::writer::{self, Outbound, Peer};
-use super::{Controls, cursor};
+use super::{Controls, Trouble, cursor};
 
 /// The first wait before connecting again, doubled by each failure.
 pub const MIN_BACKOFF: Duration = Duration::from_millis(500);
@@ -60,12 +60,14 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 if from.encrypted() && (demand.is_none() || weak) {
                     demand = Some(Demand::Before);
                 }
+                cursor::arrow(controls);
                 println!(
                     "[VNC] Capturing {target} ({name:?}), {}x{}",
                     fb.width(),
                     fb.height()
                 );
                 controls.set_error(None);
+                controls.set_trouble(None);
                 // Open before the start is told, so what its caller sends at once is taken. The
                 // encodings go first, with a request for every pixel.
                 controls.outbox.open();
@@ -83,11 +85,12 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
         }
         let why = format!("VNC server {target}: {}", failure.reason());
         let over = match failure {
-            Failure::Refused(_) => true,
-            Failure::TurnedAway(_) => !established,
             Failure::Lost(_) | Failure::Anonymous => false,
+            Failure::TurnedAway(_) => !established,
+            _ => true,
         };
         if over {
+            controls.set_trouble(Some(Trouble::from(&failure)));
             eprintln!("[VNC] capture error: {why}");
             controls.fail(why.clone());
             let _ = started.send(Err(why));
@@ -101,6 +104,7 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
             backoff.as_secs_f64()
         );
         controls.set_error(Some(why));
+        controls.set_trouble(Some(Trouble::Away));
         let _ = started.send(Ok(()));
         controls.rest(backoff);
         backoff = (backoff * 2).min(MAX_BACKOFF);

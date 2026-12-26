@@ -296,7 +296,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/decode_pace.spec.ts",
         tier: "e2e",
         timeout: 300,
-        selectors: &["chromium", "firefox", "webkit", "backlog"],
+        selectors: &["chromium", "firefox", "webkit", "backlog", "handover"],
         name: None,
     },
     Suite {
@@ -609,6 +609,22 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     suite("e2e/cross_transition.spec.ts", "e2e", 900),
+    Suite {
+        path: "e2e/several_displays.spec.ts",
+        tier: "e2e",
+        timeout: 1200,
+        selectors: &[
+            "websockets-x11",
+            "webrtc-x11",
+            "webtransport-x11",
+            "websockets-wl",
+            "webrtc-wl",
+            "webtransport-wl",
+            "secure-websockets",
+            "secure-webrtc",
+        ],
+        name: None,
+    },
     Suite {
         path: "e2e/two_displays.spec.ts",
         tier: "e2e",

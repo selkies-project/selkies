@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
 
+use crate::agent::protocol::{Copied, Kind};
+
 /// Pixman's 32-bit little-endian xRGB format code used by QEMU.
 pub const PIXMAN_X8R8G8B8: u32 = 0x2002_0888;
 /// Pixman's 32-bit little-endian ARGB format code used by QEMU.
@@ -34,7 +36,7 @@ pub const PIXMAN_R8G8B8A8: u32 = 0x2005_8888;
 
 /// Largest display side accepted from a peer.
 pub const MAX_DISPLAY_SIDE: u32 = 16_384;
-/// Maximum UTF-8 clipboard payload bridged in either direction (4 MiB).
+/// The most text QEMU's own clipboard carries in either direction (4 MiB).
 pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 /// UTF-8 plain text MIME type used by QEMU `org.qemu.Display1.Clipboard` and Wayland.
 pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
@@ -74,13 +76,44 @@ pub enum TouchKind {
     Cancel = 3,
 }
 
-/// A bidirectional clipboard update between Wayland and QEMU `org.qemu.Display1.Clipboard`.
+/// A clipboard update between Wayland and the guest, either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardEvent {
     /// Set the selection's UTF-8 text content.
     SetText { selection: u32, text: String },
+    /// Set the selection to a picture, which the guest's agent alone carries.
+    SetPicture { selection: u32, picture: Copied },
     /// Clear ownership of the selection.
     Clear { selection: u32 },
+}
+
+impl ClipboardEvent {
+    /// The update that gives `selection` what was copied, or clears it.
+    pub fn of(selection: u32, copied: Option<Copied>) -> Self {
+        match copied {
+            Some(copied) if copied.kind != Kind::Text => Self::SetPicture {
+                selection,
+                picture: copied,
+            },
+            Some(copied) => match String::from_utf8(copied.data.into()) {
+                Ok(text) => Self::SetText { selection, text },
+                Err(_) => Self::Clear { selection },
+            },
+            None => Self::Clear { selection },
+        }
+    }
+
+    /// Its selection, and what the selection has after it.
+    pub fn into_copied(self) -> (u32, Option<Copied>) {
+        match self {
+            Self::SetText { selection, text } => {
+                let (kind, data) = (Kind::Text, text.into());
+                (selection, Some(Copied { kind, data }))
+            }
+            Self::SetPicture { selection, picture } => (selection, Some(picture)),
+            Self::Clear { selection } => (selection, None),
+        }
+    }
 }
 
 /// A display or cursor transition produced by a QEMU listener.

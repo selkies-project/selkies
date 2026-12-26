@@ -102,7 +102,7 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Display",
-        lead: "Resolution, scaling, the color scheme, cursors, and the second display.",
+        lead: "Resolution, scaling, the color scheme, cursors, and more displays than one.",
         names: &[
             "enable_resize",
             "manual_resolution",
@@ -114,6 +114,7 @@ const SECTIONS: &[Section] = &[
             "color_scheme",
             "use_css_scaling",
             "second_screen",
+            "max_displays",
             "enable_cursors",
             "cursor_size",
             "use_browser_cursors",

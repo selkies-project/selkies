@@ -132,7 +132,11 @@ fn heard(driver: &File, game: impl FnOnce()) -> Output {
 
 fn run(words: &[&str]) {
     let words: Vec<String> = words.iter().map(ToString::to_string).collect();
-    assert_eq!(command::main(&words, "selkies pads"), 0, "{words:?}");
+    assert_eq!(
+        command::main(&words, "selkies pads", || false),
+        0,
+        "{words:?}"
+    );
 }
 
 #[test]

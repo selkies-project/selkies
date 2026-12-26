@@ -19,6 +19,7 @@
 import { join } from 'node:path';
 import vm from 'node:vm';
 
+import { freeDisplayId } from '../../web/selkies-web-core/lib/util.ts';
 import * as held from '../../web/selkies-web-core/lib/held-settings.ts';
 import { CORE, WEB, declaration, literal, readSource } from './core_source.ts';
 
@@ -192,6 +193,11 @@ function soundOnPrimary(onStart: boolean, toggled: string[]): boolean {
 check('a page that goes to the primary plays the sound', soundOnPrimary(true, []));
 check('not where the session starts without it', !soundOnPrimary(false, []));
 check('unless its user had turned it on', soundOnPrimary(false, ['audio']));
+
+check('a session of one display takes the second next', freeDisplayId(['primary'], 4) === 'display2', freeDisplayId(['primary'], 4));
+check('a number left free is taken before a new one', freeDisplayId(['primary', 'display3'], 4) === 'display2');
+check('the third display follows the second', freeDisplayId(['primary', 'display2'], 4) === 'display3');
+check('a full session takes none', freeDisplayId(['primary', 'display4', 'display2', 'display3'], 4) === null && freeDisplayId(['primary'], 1) === null);
 
 console.log(`\n[display-link] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);

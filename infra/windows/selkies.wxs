@@ -52,6 +52,10 @@
   not as SYSTEM, which would follow a link of any user's. Other users run that
   command themselves; the docs say so.
 
+  It takes the printer of `selkies printer install` as well, whoever it is for. No choice
+  makes one: a printer is one user's, and an installer that runs as SYSTEM, or was let
+  through by another account, does not know whose.
+
   No password is a property here, since the installer's log holds every property.
   The last dialog and the Start menu run `selkies service password` as the user.
 
@@ -200,6 +204,9 @@
     <CustomAction Id="ForgetUser" FileKey="selkies.exe" ExeCommand="service forget"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
 
+    <CustomAction Id="RemovePrinter" FileKey="selkies.exe" ExeCommand="printer uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
     <!-- gamepads -->
     <CustomAction Id="RemovePads" FileKey="selkies.exe" ExeCommand="pads uninstall"
                   Execute="deferred" Impersonate="no" Return="ignore" />
@@ -219,6 +226,7 @@
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
       <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
+      <Custom Action="RemovePrinter" Sequence="3497">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- gamepads -->

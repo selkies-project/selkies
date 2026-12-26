@@ -29,8 +29,9 @@
 //! outright would otherwise leave the scheduler holding the socket and the program for the
 //! next start to trip over.
 //!
-//! On Windows a virtual printer the user has writes into the spool, which is looked at in turns
-//! ([`super::spool`]), and no queue of Selkies' own runs.
+//! On Windows a printer on the driver Windows brings writes into the spool, which is looked at in
+//! turns ([`super::spool`]). An administrator makes it once (`selkies printer install`), and no
+//! scheduler of Selkies' own runs.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

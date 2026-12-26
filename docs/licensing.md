@@ -59,7 +59,7 @@ dependency of the workspace's crates, by what it does:
 | `selkies-wm` | MPL-2.0 | weak copyleft | the window manager and desktop session `--wm` and `--desktop` run, in this repository under `crates/selkies-wm` |  |
 | `selkies-draw` | MPL-2.0 | weak copyleft | the desktop entries the window manager's menus launch, in this repository under `crates/selkies-draw` |  |
 | `selkies-qemu` | MPL-2.0 | weak copyleft | the QEMU display client `selkies qemu` runs, in this repository under `crates/selkies-qemu` |  |
-| `pelorus` | MPL-2.0 | weak copyleft | the desktop described as text for `--pelorus`, over the accessibility bus, in this repository under `crates/pelorus` |  |
+| `pelorus` | MPL-2.0 | weak copyleft | the desktop described as text for `--pelorus`, over the accessibility API, in this repository under `crates/pelorus` |  |
 | `rtc-crypto`, `rtc-dtls`, `rtc-ice`, `rtc-mdns`, `rtc-sctp`, `rtc-sdp`, `rtc-shared`, `rtc-srtp`, `rtc-stun`, `rtc-turn`, `sansio` | Apache-2.0 OR MIT | permissive | the [webrtc-rs](https://github.com/webrtc-rs/rtc) protocol crates `selkies-rtc` is built over | `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` vendored (below) |
 | `tokio`, `tokio-util`, `futures`, `async-trait`, `bytes` | MIT; Apache-2.0 OR MIT | permissive | async runtime |  |
 | `axum`, `matchit`, `tokio-websockets`, `hyper`, `hyper-util`, `tower`, `tower-http`, `http`, `http-body-util` | MIT; BSD-3-Clause AND MIT; Apache-2.0 OR MIT | permissive | HTTP and WebSocket server |  |

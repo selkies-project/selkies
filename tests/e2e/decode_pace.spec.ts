@@ -14,6 +14,7 @@
  * inherit the pace or erase the previous codec's entry; a fast device stores
  * nothing; and when a previously slow device keeps up, `DecodePace` lifts
  * upward after `LIFT_S` (20 s) instead of staying stuck for the session.
+ * A page whose video worker gave up decoding keeps the pace, and lifts it too.
  * Until a pace is learned, a key frame that finds the page's decoder behind is
  * decoded in place of its backlog, rather than shown once that has gone by.
  * @module
@@ -39,16 +40,24 @@ const RESTORED_LOG = 'capturing at the chosen ';
  * chunk takes at least `slowMs` ms while reporting the queued chunks in
  * `decodeQueueSize`. Reads `localStorage.getItem('__slow_decode_ms')` at load
  * time so the suite can toggle slow vs. fast decoding across reloads.
+ * @param failMs Where set, only a worker's decoder is slow, and it fails after
+ *     that many ms.
  * @returns Classic init script source.
  */
-function slowDecoderShimJs(): string {
+function slowDecoderShimJs(failMs = 0): string {
     return `
     (() => {
       const slowMs = Number(localStorage.getItem('__slow_decode_ms') || 0);
       if (!(slowMs > 0)) return;
-      function installSlowDecoder(scope, ms) {
+      function installSlowDecoder(scope, ms, failMs) {
         const Real = scope.VideoDecoder;
         if (!Real) return;
+        if (failMs) scope.VideoDecoder = class extends Real {
+          constructor(init) {
+            super(init);
+            setTimeout(() => { if (this.state === 'configured') init.error(new DOMException('Decode error', 'EncodingError')); }, failMs);
+          }
+        };
         const proto = Real.prototype;
         const origDecode = proto.decode;
         const origReset = proto.reset;
@@ -94,8 +103,8 @@ function slowDecoderShimJs(): string {
           });
         }
       }
-      installSlowDecoder(window, slowMs);
-      const workerPrelude = '(' + installSlowDecoder.toString() + ')(self, ' + String(slowMs) + ');\\n';
+      if (!${failMs}) installSlowDecoder(window, slowMs, 0);
+      const workerPrelude = '(' + installSlowDecoder.toString() + ')(self, ' + String(slowMs) + ', ${failMs});\\n';
       const origCreate = URL.createObjectURL.bind(URL);
       URL.createObjectURL = function(obj) {
         if (obj instanceof Blob && obj.type === 'text/javascript') {
@@ -164,6 +173,48 @@ test('backlog', async () => {
             const keys = Array.isArray(behind) ? behind.map(Number) : [];
             res.check('key frames come to a decoder that is behind', keys.length > 1, seen);
             res.check('and each is decoded in place of what waited ahead of it', Number(resets) > 0 && keys.every((queued) => queued <= 6), seen);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
+
+/** Whether `done` held within `seconds`. */
+async function until(done: () => Promise<boolean>, seconds: number): Promise<boolean> {
+    for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(250)) if (await done()) return true;
+    return false;
+}
+
+test('handover', async () => {
+    const res = new Checks('decode-pace-handover');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        const { url } = await host.start({ label: 'handover', mode: 'websockets', env: TURBO });
+        const browser = await launchBrowser('firefox');
+        try {
+            const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+            await context.addInitScript("localStorage.setItem('__slow_decode_ms', '40')");
+            await context.addInitScript(slowDecoderShimJs(12_000));
+            const page = await context.newPage();
+            const paces: number[] = [];
+            page.on('console', (msg: ConsoleMessage) => {
+                const m = /the decoder keeps up with (\d+) fps; asking for that/.exec(msg.text());
+                if (m) paces.push(Number(m[1]));
+            });
+            await page.goto(url, { waitUntil: 'load' });
+            res.check('video flowing', await waitWsVideo(page, 30));
+            const divert = async (): Promise<boolean> => (await within(page.evaluate('window.videoDivertOn'))) === true;
+            res.check('the video worker decodes', await until(divert, 10));
+            res.check('the page takes the stream over from it', await until(async () => !(await divert()), 20));
+            const learned = paces.at(-1) ?? 0;
+            res.check('the worker had asked for a pace', learned >= 10 && learned < 60, paces);
+            // Twenty seconds keeping up in a row lift it, and a page held up for one starts them over, or lowers it first.
+            const asked = paces.length;
+            const lifted = (): boolean => paces.some((pace, i) => i >= asked && pace > (paces[i - 1] ?? pace));
+            res.check('and the page, whose decoder keeps up, lifts it', await until(() => Promise.resolve(lifted()), 60), paces);
         } finally {
             await browser.close();
         }

@@ -1304,7 +1304,7 @@ async function secondScreenBlock(host: Host, dashboard: string): Promise<Checks>
             await sleep(8000);
             let opened: boolean;
             if (dashboard !== 'default') {
-                opened = await barOpenMenuItem(page, 'Add a second screen');
+                opened = await barOpenMenuItem(page, 'Add a screen');
             } else {
                 opened = await openScreenSettings(page, dashboard);
                 await ev(page, "(() => { const add = [...document.querySelectorAll('button')].find(b => /add screen/i.test(b.textContent)); if (add) add.click(); })()");
@@ -1390,12 +1390,16 @@ async function secondScreenAutoBlock(host: Host, dashboard: string): Promise<Che
             ctx.on('page', (pg) => opened.push(pg));
             // Clicked through the browser, not evaluate(): opening a window
             // needs the transient activation only a real gesture carries.
-            if (dashboard !== 'default') {
-                await barOpenMenuItem(page, 'Add a second screen');
-            } else {
-                await openScreenSettings(page, dashboard);
-                await page.getByRole('button', { name: /add screen/i }).first().click();
-            }
+            const add = async (): Promise<void> => {
+                await page.bringToFront();
+                if (dashboard !== 'default') {
+                    await barOpenMenuItem(page, 'Add a screen');
+                } else {
+                    await openScreenSettings(page, dashboard);
+                    await page.getByRole('button', { name: /add screen/i }).first().click();
+                }
+            };
+            await add();
             await sleep(4000);
             const arrows = await ev<number>(page, `${ARROWS}.length`);
             res.check('it places the display without asking which side', arrows === 0 && opened.length === 1, `${arrows} arrows, ${opened.length} window(s)`);
@@ -1405,6 +1409,21 @@ async function secondScreenAutoBlock(host: Host, dashboard: string): Promise<Che
                 await sleep(8000);
                 const status: unknown = JSON.parse((await curl(url, '/api/status'))[1] || '{}');
                 res.check('and the server takes the second display', await waitSecondDisplay(host), String(status !== null && typeof status === 'object' ? Reflect.get(status, 'current_mode') : null));
+                for (const next of ['display3', 'display4']) {
+                    await add();
+                    await sleep(1500);
+                    const last = opened.at(-1)?.url() ?? '';
+                    res.check(`pressed again it opens ${next}`, last.endsWith(`#${next}-right`), last.slice(-24));
+                    res.check(`which the server takes`, await host.saw(`Capture started for '${next}'`, 20));
+                    await sleep(1000);
+                }
+                await page.bringToFront();
+                if (dashboard === 'default') {
+                    await openScreenSettings(page, dashboard);
+                    res.check('a full session offers no more', await page.getByRole('button', { name: /add screen/i }).count() === 0);
+                } else {
+                    res.check('a full session offers no more', !await barOpenMenuItem(page, 'Add a screen'));
+                }
             }
         } finally {
             await ctx.close();
@@ -3329,7 +3348,7 @@ async function secondScreenKeysBlock(host: Host): Promise<Checks> {
     // Asked from the edge button's fan, which stays open under them.
     await tapped(host, 'second-screen-fan', 'edge', async (page) => {
         await ev(page, 'window.open = () => null');
-        await barOpenMenuItem(page, 'Add a second screen');
+        await barOpenMenuItem(page, 'Add a screen');
         const arrows = page.locator('.screen-placement-overlay button');
         await arrows.first().waitFor({ timeout: 5000 });
         await page.keyboard.press('Escape');

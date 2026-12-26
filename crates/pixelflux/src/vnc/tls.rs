@@ -335,7 +335,7 @@ pub fn wrap(
             let _ = tls.write_tls(&mut to);
             return Err(match e {
                 Error::InvalidCertificate(CertificateError::Other(OtherError(why))) => {
-                    Failure::Refused(why.to_string())
+                    Failure::Certificate(why.to_string())
                 }
                 e => Failure::Lost(format!("TLS handshake: {e}")),
             });

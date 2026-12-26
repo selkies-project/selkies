@@ -13,6 +13,7 @@ on:
       - "crates/selkies/src/commands/pads.rs"
       - "crates/selkies/src/gamepad/own.rs"
       - "crates/selkies/src/gamepad/pad_win.rs"
+      - "crates/selkies/src/gamepad/places.rs"
       - "infra/windows/**"
       - ".github/workflows/gamepad-driver.yaml"
   workflow_dispatch:

@@ -4,7 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! A virtual monitor of the page's exact size, from SudoVDA where the user installed it.
+//! A virtual monitor of the page's exact size, from SudoVDA where the user installed it, and one
+//! beside it for a second page where the host has no other.
 //!
 //! The driver makes a monitor of any size and rate for a program that asks over its device
 //! interface, which every account may open. What goes over it is laid out here: the numbers and the
@@ -149,20 +150,30 @@ pub trait Host {
     fn promote(&mut self, name: &str, over_own: bool) -> Result<(), String>;
 }
 
-/// The monitor this server has.
+/// A monitor this server has.
 #[derive(Default)]
 pub struct Own {
+    /// It stands beside the primary display and never takes that place; where is the layout's to say.
+    beside: bool,
     /// Its slot, the name of its display, and the rate it was made with, the highest it has.
     monitor: Option<(Slot, String, u32)>,
 }
 
 impl Own {
+    /// The one of a second page.
+    pub fn beside() -> Self {
+        Self {
+            beside: true,
+            monitor: None,
+        }
+    }
+
     /// The name of the monitor's display.
     pub fn name(&self) -> Option<&str> {
         self.monitor.as_ref().map(|(_, name, _)| name.as_str())
     }
 
-    /// Have the primary display show `mode` on a monitor of this server's: the one there is, where
+    /// Have the page's display show `mode` on a monitor of this server's: the one there is, where
     /// it offers the size at that rate, or a new one in its place. Its size, which is the one
     /// before where no new one came to be.
     ///
@@ -174,7 +185,7 @@ impl Own {
         let fast = matches!(&self.monitor, Some((.., rate)) if *rate >= mode.rate);
         if let (Some(size), Some(name)) = (shown.filter(|_| fast), self.name()) {
             let fits = size == wanted || host.set(name, mode);
-            if fits && host.promote(name, false).is_ok() {
+            if fits && (self.beside || host.promote(name, false).is_ok()) {
                 return Ok(wanted);
             }
         }
@@ -185,7 +196,7 @@ impl Own {
     }
 
     /// Put a new monitor in the place of the one there is, which goes only once the new one is the
-    /// primary display.
+    /// primary display, or there.
     fn replace(&mut self, host: &mut impl Host, mode: Mode) -> Result<(u32, u32), String> {
         let stands = self.name().is_some_and(|name| host.size(name).is_some());
         if !stands {
@@ -196,7 +207,9 @@ impl Own {
             if host.size(&name) != Some((mode.width, mode.height)) {
                 host.set(&name, mode);
             }
-            host.promote(&name, stands)?;
+            if !self.beside {
+                host.promote(&name, stands)?;
+            }
             let size = host.size(&name).ok_or("the monitor is gone again")?;
             Ok((name, size))
         });
@@ -333,6 +346,30 @@ mod tests {
         assert_eq!(own.name(), Some("D1"));
         assert_eq!(own.fit(&mut host, PAGE), Ok((1366, 1024)));
         assert!(host.did().is_empty(), "a size it offers is a mode of it");
+    }
+
+    #[test]
+    fn a_second_pages_monitor_never_takes_the_primarys_place() {
+        let mut host = Fake::default();
+        let (mut own, mut second) = (Own::default(), Own::beside());
+        own.fit(&mut host, PAGE).unwrap();
+        host.did();
+        let wider = Mode {
+            width: 1500,
+            ..PAGE
+        };
+        assert_eq!(second.fit(&mut host, wider), Ok((1500, 1024)));
+        assert_eq!(host.did(), ["add 1"]);
+        let taller = Mode {
+            height: 1200,
+            ..PAGE
+        };
+        assert_eq!(second.fit(&mut host, taller), Ok((1366, 1200)));
+        assert_eq!(host.did(), ["add 2", "remove 1"]);
+        assert_eq!((host.primary.as_str(), own.name()), ("D0", Some("D0")));
+        second.remove(&mut host);
+        assert_eq!(host.did(), ["remove 2"]);
+        assert_eq!(host.shown.len(), 1, "the primary's stays");
     }
 
     #[test]

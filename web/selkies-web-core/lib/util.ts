@@ -524,6 +524,19 @@ export function isDisplayId(value: string): boolean {
 }
 
 /**
+ * The display a page adds next: the lowest number the session has none of.
+ * @param taken The ids of the displays the session has.
+ * @param limit How many it may have, the primary counted.
+ * @returns The id, or null where the session is full.
+ */
+export function freeDisplayId(taken: readonly string[], limit: number): string | null {
+  for (let number = 2; number <= limit; number++) {
+    if (!taken.includes(`display${number}`)) return `display${number}`;
+  }
+  return null;
+}
+
+/**
  * Parses the numeric display index of a display id: `primary` is 1, `displayN` is N.
  * @param displayId A display id.
  * @returns The one-based display number, or null where the id is not one.

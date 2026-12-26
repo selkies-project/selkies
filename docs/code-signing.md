@@ -1,0 +1,23 @@
+---
+title: Code signing policy
+description: Who may sign the Windows files of Selkies, with whose certificate, and what the program sends where.
+---
+
+Windows releases use the [SignPath Foundation](https://signpath.org) for code signing: free code signing provided by [SignPath.io](https://signpath.io), certificate by SignPath Foundation. The project is applying for it, and the Windows files are **not signed until it is accepted**; a release says so once its files are. Until then, [check where a file comes from](windows.md#download-and-install) with `gh attestation verify`.
+
+The Windows program and its installer are built from the tagged source by the project's public [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). Each release is then approved for signing by hand.
+
+## Roles
+
+- Committers and reviewers: the [members of the organization](https://github.com/orgs/selkies-project/people). One of them reviews every change from anybody else before it is merged.
+- Approvers: the [owners of the organization](https://github.com/orgs/selkies-project/people?query=role%3Aowner).
+
+GitHub requires a second factor of every member.
+
+## Privacy
+
+Selkies has no telemetry and does not look for updates. It streams your desktop, its sound, and what you type only to the browsers that sign in to your own server, and sends nothing to the project.
+
+In the WebRTC mode, which is not the default, your server and the browser ask public STUN servers of Google and Cloudflare under which network address they are seen. These learn that address and nothing else from Selkies ([Google's policy](https://policies.google.com/privacy), [Cloudflare's policy](https://www.cloudflare.com/privacypolicy/)). A [configuration of your own](firewall.md) names other servers in their place. Every other service, such as a TURN server, a webhook, or another machine over VNC, is contacted only where you set it up.
+
+What Selkies changes on a computer, and how to remove it, is in the [Windows guide](windows.md#what-it-changes-on-the-computer).
