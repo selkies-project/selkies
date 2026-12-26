@@ -18,20 +18,27 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::net::SocketAddr;
+use std::f32::consts::TAU;
+use std::io::BufRead as _;
+use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use selkies_client_core::audio::OpusAudioDecoder;
+use selkies_client_core::audio::{OpusAudioDecoder, OpusMicEncoder};
 use selkies_client_core::carrier::Carrier;
 use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder};
 use selkies_client_core::input::encoder::{key_down, key_up, mouse_absolute};
-use selkies_client_core::{ClientConfig, NativeTransport, TransportChoice, TransportEvent, Wire};
+use selkies_client_core::tls::sha256_fingerprint;
+use selkies_client_core::{
+    AuthConfig, ClientConfig, ClientCoreError, MemoryPinStore, NativeTransport, TlsPinStore,
+    TlsPolicy, TransportChoice, TransportEvent, Wire,
+};
 use selkies_ui::contract::ConnectionStatus;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -61,6 +68,10 @@ struct Network {
     /// Counted up as every connection over TCP is cut; none is taken while `tcp_gone`.
     cuts: AtomicU64,
     tcp_gone: AtomicBool,
+    /// The ports datagrams are taken from, where not all are.
+    from: OnceLock<RangeInclusive<u16>>,
+    /// What the clients sent over TCP, each connection's first bytes.
+    sent: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Network {
@@ -87,44 +98,53 @@ impl Network {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front = listener.local_addr().unwrap();
         let udp = Arc::new(UdpSocket::bind(front).await.unwrap());
-        let of_tcp = Arc::clone(&self);
+        tokio::spawn(Arc::clone(&self).carry_datagrams(udp, server));
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                if of_tcp.tcp_gone.load(Ordering::Relaxed) {
+                if self.tcp_gone.load(Ordering::Relaxed) {
                     continue;
                 }
-                tokio::spawn(Arc::clone(&of_tcp).carry(client, server));
-            }
-        });
-        tokio::spawn(async move {
-            let mut ways = HashMap::<SocketAddr, Arc<UdpSocket>>::new();
-            let mut state = 0x9E37_79B9_7F4A_7C15u64;
-            let mut packet = vec![0; 65_536];
-            while let Ok((len, client)) = udp.recv_from(&mut packet).await {
-                if let Entry::Vacant(new) = ways.entry(client) {
-                    let way = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-                    way.connect(server).await.unwrap();
-                    new.insert(Arc::clone(&way));
-                    let (udp, network) = (Arc::clone(&udp), Arc::clone(&self));
-                    tokio::spawn(async move {
-                        let mut state = 0xD1B5_4A32_D192_ED03u64;
-                        let mut packet = vec![0; 65_536];
-                        loop {
-                            let Ok(len) = way.recv(&mut packet).await else {
-                                continue;
-                            };
-                            if !network.drops(&mut state) {
-                                let _ = udp.send_to(&packet[..len], client).await;
-                            }
-                        }
-                    });
-                }
-                if !self.drops(&mut state) {
-                    let _ = ways[&client].send(&packet[..len]).await;
-                }
+                tokio::spawn(Arc::clone(&self).carry(client, server));
             }
         });
         front
+    }
+
+    /// Carry what comes to `udp` to `server`, and its answers back.
+    async fn carry_datagrams(self: Arc<Self>, udp: Arc<UdpSocket>, server: SocketAddr) {
+        let mut ways = HashMap::<SocketAddr, Arc<UdpSocket>>::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut packet = vec![0; 65_536];
+        while let Ok((len, client)) = udp.recv_from(&mut packet).await {
+            if self
+                .from
+                .get()
+                .is_some_and(|ports| !ports.contains(&client.port()))
+            {
+                continue;
+            }
+            if let Entry::Vacant(new) = ways.entry(client) {
+                let way = Arc::new(UdpSocket::bind((server.ip(), 0)).await.unwrap());
+                way.connect(server).await.unwrap();
+                new.insert(Arc::clone(&way));
+                let (udp, network) = (Arc::clone(&udp), Arc::clone(&self));
+                tokio::spawn(async move {
+                    let mut state = 0xD1B5_4A32_D192_ED03u64;
+                    let mut packet = vec![0; 65_536];
+                    loop {
+                        let Ok(len) = way.recv(&mut packet).await else {
+                            continue;
+                        };
+                        if !network.drops(&mut state) {
+                            let _ = udp.send_to(&packet[..len], client).await;
+                        }
+                    }
+                });
+            }
+            if !self.drops(&mut state) {
+                let _ = ways[&client].send(&packet[..len]).await;
+            }
+        }
     }
 
     async fn carry(self: Arc<Self>, mut client: TcpStream, server: SocketAddr) {
@@ -134,14 +154,26 @@ impl Network {
         let _ = client.set_nodelay(true);
         let _ = server.set_nodelay(true);
         let cuts = self.cuts.load(Ordering::Relaxed);
+        let number = {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(Vec::new());
+            sent.len() - 1
+        };
         let (mut up, mut down) = (vec![0; 65_536], vec![0; 65_536]);
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         while self.cuts.load(Ordering::Relaxed) == cuts {
             tokio::select! {
-                got = client.read(&mut up) => match got {
-                    Ok(len) if len > 0 && server.write_all(&up[..len]).await.is_ok() => {}
-                    _ => return,
-                },
+                got = client.read(&mut up) => {
+                    let Ok(len @ 1..) = got else { return };
+                    {
+                        let sent = &mut self.sent.lock().unwrap()[number];
+                        let room = 4096usize.saturating_sub(sent.len()).min(len);
+                        sent.extend_from_slice(&up[..room]);
+                    }
+                    if server.write_all(&up[..len]).await.is_err() {
+                        return;
+                    }
+                }
                 got = server.read(&mut down) => match got {
                     Ok(len) if len > 0 && client.write_all(&down[..len]).await.is_ok() => {}
                     _ => return,
@@ -271,6 +303,10 @@ impl Watched {
     /// Pictures and sound come, keys arrive in the order they were typed, and the clipboard goes both
     /// ways.
     async fn works(&mut self, desk: &mut Desk, word: &str) {
+        // The server's sound begins a little after its picture.
+        self.seen.sounds = 0;
+        let sound = self.until(5 * S, |w| w.seen.sounds > 0).await;
+        assert!(sound.is_some(), "{word}: no sound");
         let seen = self.watch(Duration::from_secs(2)).await;
         eprintln!(
             "  {word}: {} pictures ({} failed), longest gap {:?}, {} sounds, loudest {:.2}",
@@ -311,6 +347,62 @@ impl Watched {
     }
 }
 
+impl Watched {
+    /// The microphone and the camera: what is spoken here is recorded there, and a camera's pictures
+    /// open one there.
+    async fn sends(&mut self, desk: &Desk, word: &str) {
+        let mut encoder = OpusMicEncoder::new(48_000, 1, 32_000).expect("an Opus encoder");
+        let mut camera = openh264::encoder::Encoder::new().expect("an H.264 encoder");
+        let recorded = desk.folder.join(format!("{word}.raw"));
+        let mut recorder = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        for packet in 0..150u32 {
+            tick.tick().await;
+            let pcm: Vec<f32> = (0..960)
+                .map(|i| (((packet * 960 + i) as f32) * 440.0 * TAU / 48_000.0).sin() * 0.5)
+                .collect();
+            let opus = encoder.encode_f32_to_bytes(&pcm).expect("a packet");
+            self.client.send_mic_opus(opus).await.expect("sent");
+            if packet % 2 == 0 {
+                let grey = vec![(packet % 200) as u8; 320 * 240 * 3 / 2];
+                let picture = openh264::formats::YUVBuffer::from_vec(grey, 320, 240);
+                let coded = camera.encode(&picture).expect("a picture").to_vec();
+                let flags = u8::from(packet == 0);
+                let sent = self.client.send_webcam_frame(1, flags, coded.into());
+                sent.await.expect("sent");
+            }
+            // The microphone there is made with the first packet.
+            if packet == 50 {
+                let file = format!("--device=SelkiesVirtualMic {}", recorded.display());
+                let command = format!("exec parec --format=s16le --rate=48000 --channels=1 {file}");
+                recorder = Some(run("sh", &["-c", &command]));
+            }
+            self.until(Duration::ZERO, |_| false).await;
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(1), self.client.recv_event()).await
+            {
+                self.take(event).await;
+            }
+        }
+        drop(recorder);
+        let heard = std::fs::read(&recorded).unwrap_or_default();
+        let heard: Vec<i16> = heard
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| i16::from_le_bytes(*sample))
+            .collect();
+        let loud = heard.iter().filter(|s| s.unsigned_abs() > 4000).count();
+        eprintln!(
+            "  {word}: {} samples recorded, {loud} of them loud",
+            heard.len()
+        );
+        assert!(loud > 24_000, "{word}: the microphone is not heard");
+        let camera = desk.said.lock().unwrap().contains("Virtual webcam serving");
+        assert!(camera, "{word}: no camera");
+    }
+}
+
 fn copy(text: &str) {
     let command = format!("printf %s '{text}' | xclip -selection clipboard -i");
     let mut shell = Command::new("sh");
@@ -332,13 +424,53 @@ fn pasted() -> String {
 struct Desk {
     network: Arc<Network>,
     config: ClientConfig,
+    folder: PathBuf,
     typed: PathBuf,
     words: String,
+    /// What the server logged.
+    said: Arc<Mutex<String>>,
     _running: Vec<Running>,
 }
 
+/// An address of this machine's that is not the loopback's; nothing is sent to find it.
+fn own_address() -> IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("192.0.2.1:9").expect("a network");
+    socket.local_addr().unwrap().ip()
+}
+
+/// A port nobody has.
+fn free_port() -> u16 {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.local_addr().unwrap().port()
+}
+
+/// The address the media of a WebRTC session is told to go to, where the network stands.
+const MEDIA: &str = "127.0.0.2";
+
 impl Desk {
     async fn new(mode: &str) -> Desk {
+        Self::with(mode, &[]).await
+    }
+
+    /// A desk that streams over WebRTC through the network: the one address it names is the
+    /// network's, and it answers there without seeking another way to the client.
+    async fn of_webrtc(settings: &[&str]) -> Desk {
+        let port = free_port();
+        let (port_arg, address) = (
+            format!("--webrtc-udp-mux-port={port}"),
+            format!("--webrtc-public-ip={MEDIA}"),
+        );
+        let mut all = vec![&port_arg[..], &address, "--webrtc-ice-lite=true"];
+        all.extend(settings);
+        let desk = Self::with("webrtc", &all).await;
+        let front = Arc::new(UdpSocket::bind((MEDIA, port)).await.unwrap());
+        let server = SocketAddr::new(own_address(), port);
+        tokio::spawn(Arc::clone(&desk.network).carry_datagrams(front, server));
+        desk
+    }
+
+    async fn with(mode: &str, settings: &[&str]) -> Desk {
         let _ = env_logger();
         let server = std::env::var("SELKIES_TEST_SERVER").expect("SELKIES_TEST_SERVER");
         let folder = std::env::temp_dir().join(format!("live-{mode}-{}", std::process::id()));
@@ -366,13 +498,26 @@ impl Desk {
             .unwrap()
             .port();
         let (port_arg, mode_arg) = (format!("--port={port}"), format!("--mode={mode}"));
-        let args = [
+        let mut args = vec![
             "--addr=127.0.0.1",
             &port_arg,
             &mode_arg,
             "--enable-basic-auth=false",
         ];
-        running.push(run(&server, &args));
+        args.extend(settings);
+        let mut command = Command::new(&server);
+        command.args(&args).stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("a server");
+        let said = Arc::new(Mutex::new(String::new()));
+        let (log, saying) = (child.stderr.take().expect("a log"), Arc::clone(&said));
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(log).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                saying.lock().unwrap().push_str(&(line + "\n"));
+            }
+        });
+        running.push(Running(child));
         let at = SocketAddr::from(([127, 0, 0, 1], port));
         for _ in 0..200 {
             if TcpStream::connect(at).await.is_ok() {
@@ -389,8 +534,10 @@ impl Desk {
         Desk {
             network,
             config,
+            folder,
             typed,
             words: String::new(),
+            said,
             _running: running,
         }
     }
@@ -469,6 +616,7 @@ async fn over_the_websocket() {
     client.works(&mut desk, "socket").await;
     comes_back(&mut desk, &mut client, Wire::WebSocket).await;
     client.works(&mut desk, "socketagain").await;
+    client.sends(&desk, "socketup").await;
     client.client.close().await.unwrap();
 }
 
@@ -479,6 +627,7 @@ async fn over_webtransport() {
     let mut client = desk.client().await;
     client.on(Wire::WebTransport, S).await;
     client.works(&mut desk, "session").await;
+    client.sends(&desk, "sessionup").await;
 
     desk.network.loses.store(30, Ordering::Relaxed);
     client.works(&mut desk, "lossy").await;
@@ -514,4 +663,167 @@ async fn over_webtransport() {
     comes_back(&mut desk, &mut client, wire).await;
     client.works(&mut desk, "again").await;
     client.client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn over_webrtc() {
+    let mut desk = Desk::of_webrtc(&[]).await;
+    let mut client = desk.client().await;
+    client.on(Wire::WebRtc, S).await;
+    client.works(&mut desk, "peer").await;
+    client.sends(&desk, "peerup").await;
+
+    desk.network.loses.store(30, Ordering::Relaxed);
+    client.works(&mut desk, "lossy").await;
+    desk.network.loses.store(0, Ordering::Relaxed);
+
+    // The signaling alone is cut, which the picture does not notice.
+    client.seen = Seen::default();
+    desk.network.cuts.fetch_add(1, Ordering::Relaxed);
+    client.until(3 * S, |_| false).await;
+    assert_eq!(client.seen.statuses, [], "nothing was lost");
+    assert!(client.seen.gap < S, "a gap of {:?}", client.seen.gap);
+
+    comes_back(&mut desk, &mut client, Wire::WebRtc).await;
+    client.works(&mut desk, "again").await;
+
+    // The whole server goes over to WebSockets and back, and the client with it.
+    client
+        .client
+        .choose(TransportChoice::WebSockets)
+        .await
+        .unwrap();
+    let took = client.on(Wire::WebSocket, 15 * S).await;
+    eprintln!("  on the WebSocket after {took:?}");
+    client.works(&mut desk, "socket").await;
+    client.client.choose(TransportChoice::WebRtc).await.unwrap();
+    let took = client.on(Wire::WebRtc, 15 * S).await;
+    eprintln!("  on WebRTC after {took:?}");
+    client.works(&mut desk, "peeragain").await;
+    client.client.close().await.unwrap();
+}
+
+/// The network carries media for a relay alone, which `turnserver` is.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server, a sound server and turnserver"]
+async fn over_webrtc_through_a_relay() {
+    let port = free_port();
+    let _relay = run(
+        "turnserver",
+        &[
+            "-n",
+            "--listening-ip=127.0.0.1",
+            "--relay-ip=127.0.0.1",
+            &format!("--listening-port={port}"),
+            "--min-port=20000",
+            "--max-port=20100",
+            "--realm=test",
+            "--use-auth-secret",
+            "--static-auth-secret=of-the-test",
+            "--allow-loopback-peers",
+            "--no-cli",
+            "--no-tls",
+            "--no-dtls",
+            "--log-file=stdout",
+        ],
+    );
+    let mut desk = Desk::of_webrtc(&[
+        "--turn-host=127.0.0.1",
+        &format!("--turn-port={port}"),
+        "--turn-shared-secret=of-the-test",
+    ])
+    .await;
+    desk.network.from.set(20000..=20100).unwrap();
+    let mut client = desk.client().await;
+    client.on(Wire::WebRtc, S).await;
+    client.works(&mut desk, "relayed").await;
+    client.client.close().await.unwrap();
+}
+
+/// A server with a certificate of its own is sent nothing until its user has trusted that, and then
+/// it is as any other.
+async fn behind_its_own_certificate(mode: &str, wire: Wire) {
+    // Made here: the one a server takes by itself may be among the roots of the machine it is on.
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).expect("made");
+    let folder =
+        std::env::temp_dir().join(format!("live-certificate-{mode}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (cert, key) = (folder.join("cert.pem"), folder.join("key.pem"));
+    std::fs::write(&cert, made.cert.pem()).unwrap();
+    std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+    let settings = [
+        "--enable-https=true",
+        &format!("--https-cert={}", cert.display()),
+        &format!("--https-key={}", key.display()),
+    ];
+    let mut desk = match wire {
+        Wire::WebRtc => Desk::of_webrtc(&settings).await,
+        _ => Desk::with(mode, &settings).await,
+    };
+    desk.config.endpoint = desk.config.endpoint.replacen("http:", "https:", 1);
+    desk.config.auth = AuthConfig::Token {
+        token: "a-token-nobody-else-may-see".to_owned(),
+    };
+    let store = Arc::new(MemoryPinStore::new());
+    desk.config.tls_policy = TlsPolicy::Tofu {
+        store: Arc::clone(&store) as Arc<dyn TlsPinStore>,
+    };
+    let refused = Carrier::connect(desk.config.clone()).await.err();
+    let Some(ClientCoreError::Untrusted(certificate)) = refused else {
+        panic!("the certificate was taken unasked, or not for itself: {refused:?}");
+    };
+    eprintln!("  refused: {certificate:?}");
+    assert!(!certificate.changed);
+    assert_eq!(certificate.fingerprint, sha256_fingerprint(made.cert.der()));
+    assert_eq!(
+        store.get_pin(&certificate.host_key()),
+        None,
+        "nothing is trusted by asking"
+    );
+    // What it still says as it ends the handshake is on its way.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client_sent_a_hello_alone(&desk.network.sent.lock().unwrap());
+
+    // Trusted as the command line does it.
+    desk.config.auth = AuthConfig::None;
+    desk.config.tls_policy = TlsPolicy::SystemRoots;
+    desk.config.tls_fingerprint = Some(certificate.fingerprint);
+    let mut client = desk.client().await;
+    client.on(wire, S).await;
+    client.works(&mut desk, "trusted").await;
+    client.client.close().await.unwrap();
+}
+
+/// Of each connection, one TLS record of the handshake in the clear, the hello, and after it no more
+/// than the alert that ends it.
+fn client_sent_a_hello_alone(connections: &[Vec<u8>]) {
+    let connections: Vec<_> = connections.iter().filter(|sent| !sent.is_empty()).collect();
+    assert!(!connections.is_empty());
+    for sent in connections {
+        assert_eq!((sent[0], sent[5]), (22, 1), "a client's hello");
+        let hello = 5 + usize::from(u16::from_be_bytes([sent[3], sent[4]]));
+        let after = sent.len() - hello;
+        eprintln!("  sent a hello of {hello} bytes and {after} bytes after it");
+        // A change of cipher, six bytes, and an alert, sealed or not.
+        assert!(after <= 6 + 24, "{after} bytes after the hello");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn its_own_certificate_websocket() {
+    behind_its_own_certificate("websockets", Wire::WebSocket).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn its_own_certificate_webtransport() {
+    behind_its_own_certificate("webtransport", Wire::WebTransport).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn its_own_certificate_webrtc() {
+    behind_its_own_certificate("webrtc", Wire::WebRtc).await;
 }

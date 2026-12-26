@@ -29,6 +29,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::http::SelkiesHttpClient;
+use crate::rtc;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
 use crate::types::{
     ClientConfig, ClientCoreError, InUse, Result, TransportChoice, TransportEvent, Wire,
@@ -266,6 +267,18 @@ impl Opener {
         }
     }
 
+    /// The session over WebRTC, which has the time of its own for its relays.
+    async fn rtc(&self) -> Result<Open> {
+        let link = rtc::link(&self.config, self.http.as_ref()).await?;
+        let sockets = Arc::new(WsTransport::over(link, &self.config).await?);
+        Ok(Open {
+            session: Arc::clone(&sockets) as Arc<dyn NativeTransport>,
+            sockets: Some(sockets),
+            wire: Wire::WebRtc,
+            outcome: Outcome::None,
+        })
+    }
+
     /// The WebSockets session on whichever link carries it, a WebTransport session if `asks`.
     async fn sockets(&self, asks: bool) -> Result<Open> {
         let mut outcome = Outcome::None;
@@ -405,9 +418,7 @@ async fn server_mode(http: Option<&SelkiesHttpClient>) -> Result<Option<String>>
 /// Open a connection in `mode`.
 async fn open(opener: &Opener, mode: &str, asks: bool) -> Result<Open> {
     if mode == "webrtc" {
-        return Err(ClientCoreError::Unsupported(
-            "the server streams over WebRTC, which this client does not yet".to_owned(),
-        ));
+        return opener.rtc().await;
     }
     let opening = tokio::time::timeout(OPENING, opener.sockets(asks && mode == "webtransport"));
     let late = |_| ClientCoreError::Transport("the server did not answer in time".to_owned());
@@ -585,6 +596,14 @@ impl Supervisor {
                 Some(command) => self.command(command).await,
             },
             silent = silence(&mut self.current.silent) => {
+                // A peer connection has no other beside it: it is opened anew.
+                if self.current.open.wire == Wire::WebRtc {
+                    if silent {
+                        info!("The WebRTC session went silent; opening it again.");
+                        return Next::Lost;
+                    }
+                    return Next::Go;
+                }
                 self.drop_beside();
                 if silent {
                     info!("The WebTransport session went silent; opening another connection beside it.");
