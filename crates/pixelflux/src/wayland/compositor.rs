@@ -138,6 +138,11 @@ pub enum ThreadCommand {
         on: bool,
         reply: std::sync::mpsc::Sender<bool>,
     },
+    /// Tell the window policy whether a client shows the windows apart ([`wm::Event::ShownApart`]).
+    ShownApart {
+        on: bool,
+        reply: std::sync::mpsc::Sender<bool>,
+    },
     SetCursorCallback(Option<Arc<dyn crate::sink::CursorSink>>),
     SetClipboardCallback(Arc<dyn crate::sink::ClipboardSink>),
     /// Install the window policy that manages the compositor's windows from here on.
@@ -705,6 +710,21 @@ impl Compositor {
             reply: reply_tx,
         })
         .map_err(|e| Error::Compositor(format!("Failed to send a desktop mode request: {e}")))?;
+        Ok(reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false))
+    }
+
+    /// Tell the installed window policy whether a client shows each window as one of its own
+    /// ([`wm::Event::ShownApart`]). False with no policy installed or where the compositor does
+    /// not answer.
+    pub fn shown_apart(&self, on: bool) -> Result<bool, Error> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.send(ThreadCommand::ShownApart {
+            on,
+            reply: reply_tx,
+        })
+        .map_err(|e| Error::Compositor(format!("Failed to tell how the windows are shown: {e}")))?;
         Ok(reply_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap_or(false))
@@ -1304,6 +1324,12 @@ pub fn window_request(id: wm::WindowId, request: wm::Request) -> bool {
 /// application alone; false where no compositor runs or none has a policy.
 pub fn desktop_mode(on: bool) -> bool {
     running_compositor().is_some_and(|be| be.desktop_mode(on).unwrap_or(false))
+}
+
+/// Tell the window policy installed on the running compositor whether a client shows each
+/// window as one of its own; false where no compositor runs or none has a policy.
+pub fn shown_apart(on: bool) -> bool {
+    running_compositor().is_some_and(|be| be.shown_apart(on).unwrap_or(false))
 }
 
 /// The variable naming the Xwayland a caller ships, found ahead of the host's

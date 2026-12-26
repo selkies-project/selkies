@@ -97,7 +97,8 @@ const ICONS: [&str; 2] = [
 const ICON_SIZE: u32 = 256;
 
 /// The plated app icons, by side.
-const PLATED: [(u32, &str); 3] = [
+const PLATED: [(u32, &str); 4] = [
+    (128, "crates/selkies-app/assets/icon.png"),
     (192, "docs/assets/logo/icon-192x192.png"),
     (512, "docs/assets/logo/icon-512x512.png"),
     (512, "web/selkies-dashboard/public/icon-512.png"),

@@ -173,7 +173,8 @@ pub use stream_info::{StreamInfo, StreamStats};
 pub use wayland::compositor::{
     Compositor, OutputDesc, ThreadCommand, WaylandGpuProbe, WindowDesc, XWAYLAND_VAR, desktop_mode,
     desktop_view, ensure_compositor, ensure_wayland_display, install_window_policy,
-    probe_wayland_gpu, running_compositor, start_xwayland, wayland_display_name, window_request,
+    probe_wayland_gpu, running_compositor, shown_apart, start_xwayland, wayland_display_name,
+    window_request,
 };
 
 #[cfg(windows)]

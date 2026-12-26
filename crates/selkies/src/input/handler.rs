@@ -430,6 +430,7 @@ pub struct Dispatcher {
     wl_keymap_owner_lock: tokio::sync::Mutex<()>,
     wl_typer_lock: tokio::sync::Mutex<()>,
     apps: Arc<AppsRunner>,
+    pub(crate) windows: crate::seamless::Feed,
     me: Weak<Dispatcher>,
 }
 
@@ -464,6 +465,7 @@ impl Dispatcher {
             wl_keymap_owner_lock: tokio::sync::Mutex::new(()),
             wl_typer_lock: tokio::sync::Mutex::new(()),
             apps,
+            windows: crate::seamless::Feed::new(Arc::new(crate::seamless::SessionDesktop)),
             me: me.clone(),
         })
     }
