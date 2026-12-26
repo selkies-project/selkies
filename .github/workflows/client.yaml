@@ -9,8 +9,9 @@ name: Native client
 # - `linux`, `windows`, and `android` build the programs people start, each
 #   through the script that is run by hand too (infra/client,
 #   infra/windows/build.sh with SELKIES_CLIENT), and prove them on a machine
-#   without the build's tools or an emulator. Each keeps its programs in an
-#   artifact `client-<system>` of the run, and a picture of the window.
+#   without the build's tools or an emulator. `android` holds a session with
+#   the newest pre-release's server too. Each keeps its programs in an artifact
+#   `client-<system>` of the run, and a picture of the window.
 #
 # The client is experimental: neither a pre-release nor a release takes anything
 # from here. The artifacts' names keep clear of the patterns those collect their
@@ -106,11 +107,26 @@ jobs:
           echo "${ANDROID_HOME}/platform-tools" >> "${GITHUB_PATH}"
       - name: Start the program on it
         run: scripts/ci/verify-client-android.sh out/*.apk android.png
+      - name: Get a server for a session
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb libx11-dev
+          scripts/ci/client-test-server.sh "${RUNNER_TEMP}/server"
+      - name: Hold a session with it
+        timeout-minutes: 10
+        env:
+          SELKIES_SESSION_PENDING: tap text
+        run: scripts/ci/verify-client-session.sh "${RUNNER_TEMP}/server/server/bin/selkies" session android
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: client-android-picture
-          path: android.png
+          path: |
+            android.png
+            session/*.png
+            session/*.log
           if-no-files-found: ignore
           retention-days: 14
 

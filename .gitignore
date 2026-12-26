@@ -18,6 +18,7 @@ tests/tools/*.so
 tests/tools/uinput_abi_truth
 tests/tools/uinput_create_consume
 tests/tools/v4l2probe
+tests/tools/x11_fields
 tests/tools/gamepad/jsread
 tests/tools/gamepad/sdlenum
 tests/tools/gamepad/sdlread

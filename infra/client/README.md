@@ -12,6 +12,8 @@ The native client is `crates/selkies-client`. It is experimental: `client.yaml` 
 
 `SELKIES_VERSION` stamps the version and `SELKIES_CARGO_PROFILE=iterate` builds faster, for a try. Each program is proved by the script of its system under `scripts/ci/verify-client*`.
 
+`scripts/ci/verify-client-session.sh` holds a session: a server on the same machine shows four colored fields, and the client has to show them in their places and bring a tap and typed text to them. It drives the package on an Android device or emulator that `adb` reaches, or the program for Linux. On Android the client opens the address that `adb shell setprop debug.selkies.open <address>` names, as `--open-url` does elsewhere. The system lets no application set that property.
+
 None of them takes an address scheme or a file type: `selkies-client --register-handlers` does, when a user runs it, and the Windows installer where its box is ticked. On macOS a bundle can only declare them in its `Info.plist`, which the system acts on without asking, so there they are left out.
 
 ## Signing
