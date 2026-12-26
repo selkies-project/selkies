@@ -30,6 +30,8 @@ pub struct Cadence {
     pace: FramePace,
     /// A change landed that no frame has carried yet.
     pending: bool,
+    /// The source was asked for a change since the last frame.
+    asked: bool,
     /// Until when the pending change waits for the next frame of a source drawing at the cadence
     /// (`FramePace::merge_until`).
     held: Option<Instant>,
@@ -40,6 +42,7 @@ impl Default for Cadence {
         Self {
             pace: FramePace::windowed(),
             pending: false,
+            asked: false,
             held: None,
         }
     }
@@ -56,14 +59,18 @@ impl Cadence {
     }
 
     /// What a capture whose frames last `period` does at `now`.
+    ///
+    /// The timer codes the picture there is only after the source was asked for a newer one since
+    /// the last frame. An encoder that takes longer than a period leaves no time to wait between
+    /// two frames, and the stream would repeat one picture for as long as the screen moves.
     pub fn next(&mut self, period: Duration, now: Instant) -> Step {
         let due = self.pace.next_due(period, now);
         if !self.pending {
-            return if now >= due {
-                Step::Code(TickTrigger::Timer)
-            } else {
-                Step::Wait(due)
-            };
+            if now >= due && self.asked {
+                return Step::Code(TickTrigger::Timer);
+            }
+            self.asked = true;
+            return Step::Wait(due.max(now));
         }
         let pull = self
             .pace
@@ -89,6 +96,7 @@ impl Cadence {
     pub fn coded(&mut self, trigger: TickTrigger, period: Duration, now: Instant, sent: bool) {
         self.pace.record_tick(trigger, period, now, sent);
         self.pending = false;
+        self.asked = false;
         self.held = None;
     }
 }
@@ -155,9 +163,16 @@ mod tests {
     use super::*;
 
     /// A screen refreshing `refresh` times a second that changes on `changes` refreshes and then
-    /// stands still, captured at `fps`: the numbers of the changes its frames showed, and how long
-    /// after the last change the frame showing it came.
-    fn run(refresh: f64, fps: f64, changes: u32, phase: f64) -> (Vec<u32>, Option<Duration>) {
+    /// stands still, captured at `fps` with an encoder that takes `coding` periods a frame: the
+    /// numbers of the changes its frames showed, and how long after the last change the frame
+    /// showing it came. Only a wait learns that the screen changed, as with a real source.
+    fn run(
+        refresh: f64,
+        fps: f64,
+        coding: f64,
+        changes: u32,
+        phase: f64,
+    ) -> (Vec<u32>, Option<Duration>) {
         let start = Instant::now();
         let period = Duration::from_secs_f64(1.0 / fps);
         let at = |n: u32| start + Duration::from_secs_f64((f64::from(n) + phase) / refresh);
@@ -166,13 +181,6 @@ mod tests {
         let end = at(changes) + period * 8;
         let mut last = None;
         while now < end {
-            while landed < changes && at(landed) <= now {
-                landed += 1;
-                if cadence.held.is_some() {
-                    cadence.held = Some(now);
-                }
-                cadence.pending = true;
-            }
             match cadence.next(period, now) {
                 Step::Code(trigger) => {
                     if trigger == TickTrigger::HostFrame {
@@ -182,11 +190,19 @@ mod tests {
                         }
                     }
                     cadence.coded(trigger, period, now, trigger == TickTrigger::HostFrame);
+                    now += period.mul_f64(coding);
                 }
-                Step::Wait(until) => {
-                    let next = if landed < changes { at(landed) } else { until };
-                    now = until.min(next).max(now + Duration::from_micros(1));
+                Step::Wait(until) if landed < changes && at(landed) <= until => {
+                    now = now.max(at(landed));
+                    while landed < changes && at(landed) <= now {
+                        landed += 1;
+                    }
+                    if cadence.held.is_some() {
+                        cadence.held = Some(now);
+                    }
+                    cadence.pending = true;
                 }
+                Step::Wait(until) => now = until.max(now + Duration::from_micros(1)),
             }
         }
         (seen, last)
@@ -208,7 +224,7 @@ mod tests {
         ] {
             for changes in 1..200 {
                 for phase in [0.0, 0.3, 0.77] {
-                    let (seen, last) = run(refresh, fps, changes, phase);
+                    let (seen, last) = run(refresh, fps, 0.0, changes, phase);
                     let late = last.unwrap_or_else(|| {
                         panic!("{refresh} Hz at {fps} fps: {changes} changes, coded {seen:?}")
                     });
@@ -227,11 +243,26 @@ mod tests {
     fn a_faster_screen_is_coded_at_the_streams_rate() {
         for (refresh, fps) in [(60.0, 30.0), (144.0, 60.0), (240.0, 60.0)] {
             let seconds = 5.0;
-            let (seen, _) = run(refresh, fps, (refresh * seconds) as u32, 0.1);
+            let (seen, _) = run(refresh, fps, 0.0, (refresh * seconds) as u32, 0.1);
             let rate = seen.len() as f64 / seconds;
             assert!(
                 rate <= fps * 1.05 + 1.0 && rate >= fps * 0.9,
                 "{refresh} Hz at {fps} fps coded {rate} a second"
+            );
+        }
+    }
+
+    /// An encoder that takes longer than a period leaves no time to wait between two frames, and
+    /// each of them still shows a new picture while the screen moves.
+    #[test]
+    fn a_slow_encoder_codes_a_moving_screen() {
+        for coding in [1.1, 1.6, 2.5, 4.0] {
+            let (seen, _) = run(60.0, 60.0, coding, 600, 0.1);
+            let most = 600.0 / coding;
+            assert!(
+                seen.len() as f64 >= most * 0.9,
+                "at {coding} periods a frame {} of {most:.0} frames showed a new picture",
+                seen.len()
             );
         }
     }
