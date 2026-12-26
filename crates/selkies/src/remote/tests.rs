@@ -10,7 +10,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -22,7 +22,7 @@ use pixelflux::{CaptureSettings, ScreenCapture};
 
 use super::display::RemoteDisplay;
 use super::link::RemoteLink;
-use super::{Machine, ONE_DISPLAY};
+use super::{FIRST_UPDATE, Machine, ONE_DISPLAY};
 use crate::clipboard::{Clipboard, CompositorClipboard, Payload, Policy};
 use crate::core::PRIMARY_DISPLAY;
 use crate::display::capture::{DisplayCapture as CaptureParams, populate_capture_settings};
@@ -513,7 +513,9 @@ async fn a_page_that_was_there_first_shows_the_machine_once_it_is_up() {
     );
     let _page = rig.owner("tab").await;
     rig.service.handle_resize("800x600", PRIMARY_DISPLAY).await;
-    assert_eq!(machine.size(), None);
+    let asked = Instant::now();
+    assert_eq!(machine.shown_size(), None);
+    assert!(asked.elapsed() < FIRST_UPDATE, "its size is not waited for");
     start();
     shown(&machine, (800, 600)).await;
     assert_eq!(peer.hears(), [Said::Size(800, 600)]);

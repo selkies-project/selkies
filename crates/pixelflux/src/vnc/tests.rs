@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Password;
+use super::session::MIN_BACKOFF;
 use crate::sink::{CursorImage, Frame};
 use crate::{CaptureSettings, Error, ScreenCapture};
 
@@ -286,6 +287,17 @@ fn a_lost_server_is_connected_to_again_and_its_picture_kept_meanwhile() {
     capture.stop_capture().unwrap();
 }
 
+/// Watch `listener` for twice the wait before a second attempt, which fails the test as it comes.
+fn nobody_connects(listener: &TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    let until = Instant::now() + 2 * MIN_BACKOFF;
+    while Instant::now() < until {
+        let kind = listener.accept().map_err(|e| e.kind());
+        assert!(matches!(kind, Err(ErrorKind::WouldBlock)), "{kind:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_refused_password_fails_the_start_with_the_reason_and_is_not_tried_again() {
     let (listener, mut settings) = listen("tcp");
@@ -303,13 +315,7 @@ fn a_refused_password_fails_the_start_with_the_reason_and_is_not_tried_again() {
     assert!(error.contains("refused the password: wrong"), "{error}");
     assert!(!error.contains("hunter2"));
     assert!(!capture.is_capturing());
-    listener.set_nonblocking(true).unwrap();
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock,
-        "no second attempt"
-    );
+    nobody_connects(&listener);
 }
 
 /// Such a server may be holding the address off for passwords it refused.
@@ -326,13 +332,7 @@ fn a_server_that_turns_the_first_connection_away_is_not_tried_again() {
         "{error}"
     );
     assert!(!capture.is_capturing());
-    listener.set_nonblocking(true).unwrap();
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock,
-        "no second attempt"
-    );
+    nobody_connects(&listener);
 }
 
 /// What a client's `public` value and the server's own `secret` agree on, as long as `prime`.

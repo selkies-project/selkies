@@ -38,7 +38,8 @@ mod opcode {
 }
 
 /// Ask the server at `authority` to turn the connection into a WebSocket at `path`, and check
-/// that it did.
+/// that it did. A bridge that forbids it has refused the settings; any other answer may be for a
+/// machine that is not up yet.
 pub fn upgrade(
     stream: &mut (impl BufRead + Write),
     authority: &str,
@@ -76,7 +77,6 @@ pub fn upgrade(
             "the bridge answered {:?} in place of a WebSocket; check the URL's path",
             super::wire::printable(status)
         );
-        // Any other answer may be for a machine that is not up yet.
         return Err(match code {
             Some("401" | "403") => Failure::Refused(why),
             _ => Failure::Lost(why),

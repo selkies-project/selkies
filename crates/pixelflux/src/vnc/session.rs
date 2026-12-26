@@ -33,7 +33,7 @@ use super::writer::{self, Outbound, Peer};
 use super::{Controls, cursor};
 
 /// The first wait before connecting again, doubled by each failure.
-const MIN_BACKOFF: Duration = Duration::from_millis(500);
+pub const MIN_BACKOFF: Duration = Duration::from_millis(500);
 /// The longest wait before connecting again.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How long a connection has to hold for the wait to start over.
@@ -70,10 +70,7 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 // encodings go first, with a request for every pixel.
                 controls.outbox.open();
                 controls.outbox.push(Outbound::Encodings);
-                // A server that was away has the size it starts with, not the one asked for.
-                if let Some((width, height)) = controls.wanted_size() {
-                    controls.outbox.push(Outbound::Size { width, height });
-                }
+                controls.ask_size(None);
                 let _ = started.send(Ok(()));
                 established = true;
                 Failure::Lost(serve(controls, from, to, fb))

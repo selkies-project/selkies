@@ -212,8 +212,13 @@ impl Controls {
         *lock(&self.error) = why;
     }
 
-    fn wanted_size(&self) -> Option<(u16, u16)> {
-        *lock(&self.wanted_size)
+    /// Ask the server for a framebuffer of `size`, or without one for the size last asked for,
+    /// which a server that was away does not have. It is kept and queued under one lock, so the
+    /// size asked for last is also the last to go out. Whether it was queued.
+    fn ask_size(&self, size: Option<(u16, u16)>) -> bool {
+        let mut wanted = lock(&self.wanted_size);
+        *wanted = size.or(*wanted);
+        wanted.is_some_and(|(width, height)| self.outbox.push(Outbound::Size { width, height }))
     }
 
     /// Wait `time`, or until the capture stops.
@@ -525,11 +530,7 @@ impl Remote {
     /// Ask the server for a framebuffer of this size, and again on each connection made later. It
     /// may refuse, and one that changes sizes for nobody is not asked; the picture says what it is.
     pub fn resize(&self, width: u16, height: u16) -> bool {
-        if width == 0 || height == 0 {
-            return false;
-        }
-        *lock(&self.0.wanted_size) = Some((width, height));
-        self.0.outbox.push(Outbound::Size { width, height })
+        width > 0 && height > 0 && self.0.ask_size(Some((width, height)))
     }
 
     /// The picture's size, None before the first update.

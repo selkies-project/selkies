@@ -459,9 +459,9 @@ fn security_name(number: u8) -> String {
     format!("{name} ({number})")
 }
 
-/// Read the result of the security handshake.
+/// Read the result of the security handshake. A server that hangs up over a login may well have
+/// refused it.
 fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), Failure> {
-    // A server that hangs up over a login may well have refused it.
     let status = wire::u32(stream).map_err(|why| match proof {
         Proof::None => Failure::Lost(why),
         _ => Failure::TurnedAway(format!("{why} in place of an answer to the login")),
