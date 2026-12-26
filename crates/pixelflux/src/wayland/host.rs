@@ -5117,6 +5117,8 @@ mod tests {
     }
 
     use super::*;
+    use smithay::backend::allocator::dmabuf::DmabufFlags;
+    use smithay::backend::allocator::{Fourcc, Modifier};
 
     /// A session of one captured output, 4x4, whose consumer asked for dmabufs, as its capture
     /// thread sees it: what the thread is told, and the queue of the frames it sends.
@@ -5170,12 +5172,22 @@ mod tests {
         (session, told, sink, host)
     }
 
-    /// A 4x4 frame in `slot`: a software one, or one the shm path cannot read.
+    /// A 4x4 frame in `slot`: a software one, or a dmabuf, for which `/dev/null` stands in.
     fn host_frame(slot: usize, software: bool) -> HostFrame {
+        let dmabuf = || {
+            let mut builder = Dmabuf::builder(
+                (4, 4),
+                Fourcc::Xrgb8888,
+                Modifier::Linear,
+                DmabufFlags::empty(),
+            );
+            builder.add_plane(OwnedFd::from(File::open("/dev/null").unwrap()), 0, 16);
+            builder.build().unwrap()
+        };
         HostFrame {
             generation: 1,
             slot,
-            dmabuf: None,
+            dmabuf: (!software).then(dmabuf),
             cpu: software.then(|| HostCpuFrame {
                 map: Arc::new([0u8; 64]),
                 offset: 0,
@@ -5239,6 +5251,7 @@ mod tests {
             (0, true, Some(DmabufReader::Any), None),
             (1, false, None, None),
             (0, true, None, Some(0)),
+            (1, false, Some(DmabufReader::Any), Some(1)),
         ] {
             session.retain_frame(0, host_frame(slot, software));
             start(zero_copy);
