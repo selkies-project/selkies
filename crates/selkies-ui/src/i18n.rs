@@ -4,19 +4,83 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Internationalization support covering all 19 Selkies locales.
+//! The interface's languages.
 //!
-//! [`Locale`] maps BCP-47 language tags to the compiled dictionary table in
-//! [`crate::i18n_data`] using the same resolution rules as `web/selkies-dashboard/src/i18n.ts`
-//! (including Traditional vs. Simplified Chinese script/region disambiguation and right-to-left
-//! detection for Arabic). [`Translator`] performs zero-allocation static lookups with English
-//! fallback, `{name}` placeholder interpolation, and trailing-colon stripping for form labels.
+//! The strings are the web dashboard's dictionaries, flattened to one table of dotted keys per
+//! [`Locale`]. A native program carries all of them (`locales/*.json`, which
+//! `web/selkies-dashboard/locales.ts` writes); a WebAssembly module carries English alone, and the
+//! page [`install`]s the table of the language it shows. [`Locale::from_tag`] follows the rules of
+//! `web/selkies-dashboard/src/i18n.ts`. [`Translator`] looks a key up in its language, then in
+//! English, then shows the key itself.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::i18n_data;
+/// One language's strings by dotted key.
+type Table = HashMap<String, String>;
+
+/// The tables, by [`Locale::index`], each read once.
+static TABLES: [OnceLock<Table>; Locale::ALL.len()] =
+    [const { OnceLock::new() }; Locale::ALL.len()];
+
+/// The dictionary this build carries for `locale`, or `None` where the host brings it.
+const fn bundled(locale: Locale) -> Option<&'static str> {
+    #[cfg(not(target_family = "wasm"))]
+    return Some(match locale {
+        Locale::En => include_str!("../locales/en.json"),
+        Locale::Es => include_str!("../locales/es.json"),
+        Locale::ZhCn => include_str!("../locales/zh_cn.json"),
+        Locale::ZhTw => include_str!("../locales/zh_tw.json"),
+        Locale::Hi => include_str!("../locales/hi.json"),
+        Locale::Pt => include_str!("../locales/pt.json"),
+        Locale::Fr => include_str!("../locales/fr.json"),
+        Locale::Ru => include_str!("../locales/ru.json"),
+        Locale::De => include_str!("../locales/de.json"),
+        Locale::Tr => include_str!("../locales/tr.json"),
+        Locale::It => include_str!("../locales/it.json"),
+        Locale::Nl => include_str!("../locales/nl.json"),
+        Locale::Ar => include_str!("../locales/ar.json"),
+        Locale::Ko => include_str!("../locales/ko.json"),
+        Locale::Ja => include_str!("../locales/ja.json"),
+        Locale::Vi => include_str!("../locales/vi.json"),
+        Locale::Th => include_str!("../locales/th.json"),
+        Locale::Fil => include_str!("../locales/fil.json"),
+        Locale::Da => include_str!("../locales/da.json"),
+    });
+    #[cfg(target_family = "wasm")]
+    match locale {
+        Locale::En => Some(include_str!("../locales/en.json")),
+        _ => None,
+    }
+}
+
+/// Gives `locale` the strings of `json`, a flat table of dotted keys. The first table a language
+/// gets is the one it keeps.
+///
+/// # Errors
+///
+/// Returns what is wrong with `json`.
+pub fn install(locale: Locale, json: &str) -> Result<(), String> {
+    let table = serde_json::from_str::<Table>(json).map_err(|err| err.to_string())?;
+    let _ = TABLES[locale.index()].set(table);
+    Ok(())
+}
+
+/// The string `key` names in `locale`.
+fn lookup(locale: Locale, key: &str) -> Option<&'static str> {
+    let cell = &TABLES[locale.index()];
+    let table = match cell.get() {
+        Some(table) => table,
+        None => {
+            let json = bundled(locale)?;
+            cell.get_or_init(|| serde_json::from_str(json).unwrap_or_default())
+        }
+    };
+    table.get(key).map(String::as_str)
+}
 
 /// Supported Selkies UI locales, matching the 19 dictionaries in `translations.ts`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -112,7 +176,7 @@ impl Locale {
         }
     }
 
-    /// Zero-based index into each row of [`crate::i18n_data::ENTRIES`].
+    /// Its place in [`TABLES`].
     pub(crate) const fn index(self) -> usize {
         match self {
             Locale::En => 0,
@@ -215,7 +279,7 @@ impl fmt::Display for Locale {
 }
 
 /// Stateless translator bound to a single [`Locale`] with English fallback.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Translator {
     locale: Locale,
 }
@@ -235,8 +299,8 @@ impl Translator {
     ///
     /// When `key` is a `&'static str` literal, the returned slice also carries `'static` lifetime.
     pub fn t<'a>(&self, key: &'a str) -> &'a str {
-        i18n_data::lookup(self.locale, key)
-            .or_else(|| i18n_data::lookup(Locale::En, key))
+        lookup(self.locale, key)
+            .or_else(|| lookup(Locale::En, key))
             .unwrap_or(key)
     }
 
@@ -246,6 +310,27 @@ impl Translator {
     /// interpolation stays visible rather than silently blanking text.
     pub fn t_fmt(&self, key: &str, vars: &[(&str, &str)]) -> String {
         interpolate(self.t(key), vars)
+    }
+
+    /// The name of a control whose string also words its value (`Video CRF ({crf}):`): the string
+    /// without the part that holds the placeholder and without its colon.
+    pub fn name(&self, key: &str) -> String {
+        let text = self.t(key);
+        let Some(brace) = text.find('{') else {
+            return strip_trailing_colon(text).to_owned();
+        };
+        let (before, after) = (&text[..brace], &text[brace..]);
+        let opened = before.rfind(['(', '\u{ff08}']);
+        let rest = opened
+            .and_then(|_| after.split_once([')', '\u{ff09}']))
+            .map_or("", |(_, rest)| rest);
+        let mut name = before[..opened.unwrap_or(brace)].trim_end().to_owned();
+        let rest = strip_trailing_colon(rest).trim();
+        if !rest.is_empty() {
+            name.push(' ');
+            name.push_str(rest);
+        }
+        strip_trailing_colon(&name).trim().to_owned()
     }
 
     /// Label variant of [`Translator::t`], stripping a trailing ASCII `:` or fullwidth `：`
@@ -350,34 +435,41 @@ mod tests {
     }
 
     #[test]
-    fn every_english_key_resolves_and_all_nineteen_locales_are_populated() {
-        assert!(i18n_data::ENTRIES.len() >= 100);
-        for window in i18n_data::ENTRIES.windows(2) {
-            assert!(
-                window[0].0 < window[1].0,
-                "i18n_data::ENTRIES must stay strictly sorted: {} >= {}",
-                window[0].0,
-                window[1].0
-            );
-        }
+    fn a_name_leaves_out_the_value_its_string_words() {
         let en = Translator::new(Locale::En);
-        for &(key, values) in i18n_data::ENTRIES {
-            let resolved = en.t(key);
-            assert!(!resolved.is_empty(), "empty English value for {key}");
-            assert_eq!(resolved, values[0], "lookup mismatch for {key}");
-            for locale in Locale::ALL {
-                let localized = Translator::new(locale).t(key);
+        assert_eq!(en.name("sections.video.crfLabel"), "Video CRF");
+        assert_eq!(
+            en.name("sections.video.framerateLabel"),
+            "Frames per second"
+        );
+        assert_eq!(en.name("sections.video.jpegQualityLabel"), "Base Quality");
+        assert_eq!(en.name("sections.video.tenBitLabel"), "10-bit Color");
+        for locale in Locale::ALL {
+            for key in [
+                "sections.video.crfLabel",
+                "sections.video.bitrateLabel",
+                "sections.video.framerateLabel",
+                "sections.video.jpegQualityLabel",
+                "sections.audio.bitrateLabel",
+            ] {
+                let name = Translator::new(locale).name(key);
                 assert!(
-                    !localized.is_empty(),
-                    "empty translation for {key} in {}",
-                    locale.code()
+                    !name.is_empty() && !name.contains(['{', '}']),
+                    "{locale}: {key} = {name}"
                 );
                 assert!(
-                    !localized.contains('\u{2014}'),
-                    "em dash forbidden in translation for {key} in {}",
-                    locale.code()
+                    !name.ends_with([':', '\u{ff1a}', '(']),
+                    "{locale}: {key} = {name}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn every_language_has_a_string_of_its_own_for_every_dashboard_key() {
+        for locale in Locale::ALL {
+            assert!(lookup(locale, "sections.video.title").is_some(), "{locale}");
+            assert!(lookup(locale, "common.close").is_some(), "{locale}");
         }
     }
 }

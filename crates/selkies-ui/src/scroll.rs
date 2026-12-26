@@ -480,11 +480,11 @@ mod tests {
         edge.apply_touch_delta(18.0, 116);
         edge.release(120);
         assert!(edge.overscroll.velocity > 0.0);
-        let mut te = 120_u64;
+        let mut end = 120_u64;
         let mut saw_bounce = false;
         for _ in 0..80 {
-            te += 16;
-            edge.tick(16, te, true);
+            end += 16;
+            edge.tick(16, end, true);
             if edge.overscroll.offset > 0.0 {
                 saw_bounce = true;
             }

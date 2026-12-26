@@ -421,11 +421,6 @@ impl DisplayMetrics {
         [left, top, w, h]
     }
 
-    /// Returns `true` for narrow phone-class widths (`< 640` logical pixels).
-    pub const fn is_compact(&self) -> bool {
-        self.width < 640
-    }
-
     /// Returns `true` for phone and small mobile viewports (coarse touch devices narrower than
     /// tablet class, or any portrait/short viewport where stacked scrollable layouts are required).
     pub const fn is_mobile(&self) -> bool {
@@ -435,21 +430,6 @@ impl DisplayMetrics {
     /// Returns `true` when the viewport is taller than it is wide.
     pub const fn is_portrait(&self) -> bool {
         self.height > self.width
-    }
-
-    /// Returns `true` for landscape phones (`width >= height`, `height < 520`, and touch/mobile).
-    pub const fn is_phone_landscape(&self) -> bool {
-        self.is_mobile() && !self.is_portrait() && self.height < 520
-    }
-
-    /// Returns `true` for tablet and small landscape widths (`640..1024` logical pixels).
-    pub const fn is_medium(&self) -> bool {
-        self.width >= 640 && self.width < 1024
-    }
-
-    /// Returns `true` for desktop and handheld wide viewports (`>= 1024` logical pixels).
-    pub const fn is_wide(&self) -> bool {
-        self.width >= 1024
     }
 }
 
@@ -530,6 +510,36 @@ pub enum UiInput {
         /// Gesture end point `(x, y)`.
         to: (f32, f32),
     },
+    /// What an input method is composing now, or nothing once it is done.
+    Compose(String),
+    /// The whole of a field, as the element that is written in over it has it.
+    EditField {
+        /// The field's id.
+        id: String,
+        /// Its text.
+        text: String,
+        /// Where the caret is, in bytes.
+        caret: usize,
+        /// Where the selection started, in bytes.
+        anchor: usize,
+    },
+    /// Uses a control by its id, as a screen reader does.
+    Use {
+        /// The control's id.
+        id: String,
+    },
+    /// Moves a slider by its id to `at`, from 0 to 1.
+    SlideTo {
+        /// The slider's id.
+        id: String,
+        /// Where to.
+        at: f32,
+    },
+    /// Gives a control the focus by its id.
+    FocusOn {
+        /// The control's id.
+        id: String,
+    },
     /// Gamepad button press event.
     PadPress(PadButton),
     /// Host viewport metrics changed (resize, orientation change, or theme polarity update).
@@ -545,13 +555,19 @@ impl UiInput {
             | Self::PointerDown { .. }
             | Self::PointerUp { .. }
             | Self::Scroll { .. } => Some(InputSource::Mouse),
-            Self::KeyPress { .. } | Self::TextInput(_) => Some(InputSource::Keyboard),
+            Self::KeyPress { .. } | Self::TextInput(_) | Self::Compose(_) => {
+                Some(InputSource::Keyboard)
+            }
             Self::TouchTap { .. }
             | Self::TouchDown { .. }
             | Self::ScrollEnd { .. }
             | Self::TouchSwipe { .. } => Some(InputSource::Touch),
             Self::PadPress(_) => Some(InputSource::Gamepad),
-            Self::Resize(_) => None,
+            Self::Resize(_)
+            | Self::EditField { .. }
+            | Self::Use { .. }
+            | Self::SlideTo { .. }
+            | Self::FocusOn { .. } => None,
         }
     }
 }
@@ -746,19 +762,16 @@ mod tests {
         assert!(portrait.touch);
         assert_eq!(portrait.insets, [48.0, 0.0, 34.0, 0.0]);
         assert_eq!(portrait.safe_rect(), [0.0, 48.0, 390.0, 762.0]);
-        assert!(portrait.is_compact());
 
         let landscape = DisplayMetrics::preset(ViewportPreset::MobileLandscape);
         assert_eq!((landscape.width, landscape.height), (844, 390));
         assert!(landscape.touch);
         assert_eq!(landscape.insets, [0.0, 44.0, 21.0, 44.0]);
         assert_eq!(landscape.safe_rect(), [44.0, 0.0, 756.0, 369.0]);
-        assert!(landscape.is_medium());
 
         let desktop = DisplayMetrics::preset(ViewportPreset::Desktop1080p);
         assert_eq!((desktop.width, desktop.height), (1920, 1080));
         assert!(!desktop.touch);
-        assert!(desktop.is_wide());
     }
 
     #[test]

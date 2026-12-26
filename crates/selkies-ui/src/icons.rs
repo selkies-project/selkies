@@ -47,6 +47,18 @@ pub mod ui {
     pub const SKIP_FWD: &str = "\u{E5A6}";
     /// Close / dismiss cross icon (`x`).
     pub const CLOSE: &str = "\u{E4F6}";
+    /// A minus.
+    pub const MINUS: &str = "\u{E32A}";
+    /// An arrow into a tray.
+    pub const DOWNLOAD: &str = "\u{E20C}";
+    /// An arrow out of a tray.
+    pub const UPLOAD: &str = "\u{E4C0}";
+    /// A sheet of paper.
+    pub const FILE: &str = "\u{E230}";
+    /// A pencil.
+    pub const PENCIL: &str = "\u{E3B4}";
+    /// A bin.
+    pub const TRASH: &str = "\u{E4A6}";
     /// Checkmark icon (`check`).
     pub const CHECK: &str = "\u{E182}";
     /// Circled checkmark icon (`check-circle`).
@@ -259,7 +271,8 @@ pub mod prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::font::{Face, has_glyph, rasterize_char};
+    use crate::bundled::Bundled;
+    use crate::font::{Face, mark, rasterize};
 
     #[test]
     fn every_phosphor_ui_icon_exists_and_rasterizes_non_empty() {
@@ -269,11 +282,11 @@ mod tests {
             let ch = chars.next().expect("non-empty icon string");
             assert!(chars.next().is_none(), "ui::{name} must be a single char");
             assert!(
-                has_glyph(Face::Icons, ch),
-                "ui::{name} (U+{:04X}) missing from Phosphor.ttf",
+                Bundled::default().has(Face::Icons, ch),
+                "ui::{name} (U+{:04X}) is not in Phosphor.ttf (assets/fonts/README.md)",
                 u32::from(ch)
             );
-            let bmp = rasterize_char(Face::Icons, 24.0, ch);
+            let bmp = rasterize(Face::Icons, 24.0, &mark(glyph_str));
             assert!(
                 bmp.width > 0 && bmp.height > 0 && bmp.alpha.iter().any(|&a| a > 0),
                 "ui::{name} (U+{:04X}) rasterized empty bitmap",
@@ -293,11 +306,11 @@ mod tests {
                 "prompt::{name} must be a single char"
             );
             assert!(
-                has_glyph(Face::Prompts, ch),
-                "prompt::{name} (U+{:04X}) missing from PromptFont.ttf",
+                Bundled::default().has(Face::Prompts, ch),
+                "prompt::{name} (U+{:04X}) is not in PromptFont.ttf (assets/fonts/README.md)",
                 u32::from(ch)
             );
-            let bmp = rasterize_char(Face::Prompts, 24.0, ch);
+            let bmp = rasterize(Face::Prompts, 24.0, &mark(glyph_str));
             assert!(
                 bmp.width > 0 && bmp.height > 0 && bmp.alpha.iter().any(|&a| a > 0),
                 "prompt::{name} (U+{:04X}) rasterized empty bitmap",

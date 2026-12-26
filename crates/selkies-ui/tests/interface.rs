@@ -1,0 +1,709 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The interface as a user meets it, in every look, at the sizes of the devices it runs on.
+
+use std::collections::BTreeSet;
+
+use selkies_ui::contract::{
+    ClientCapabilities, ConnectionStatus, SessionRole, UiCommand, UiShellId,
+};
+use selkies_ui::i18n::Locale;
+use selkies_ui::input::{DisplayMetrics, KeyCode, Modifiers, MouseButton, UiInput, ViewportPreset};
+use selkies_ui::inspect::LayoutLintKind;
+use selkies_ui::layout::{Ground, Placed};
+use selkies_ui::panels::View;
+use selkies_ui::runtime::{HitResult, SelkiesUi};
+use selkies_ui::settings::ServerSettingState;
+use selkies_ui::state::{CertificateAsk, FileEntry, LinkAsk, PageTool, Unfinished};
+use serde_json::{Value, json};
+
+const LOOKS: [UiShellId; 4] = UiShellId::ALL;
+const LEFT: MouseButton = MouseButton::Left;
+
+/// An open interface in a look on a window.
+fn open(look: UiShellId, metrics: DisplayMetrics) -> SelkiesUi {
+    let mut ui = SelkiesUi::demo_web();
+    ui.state.active_shell = look;
+    let _ = ui.handle_input(&UiInput::Resize(metrics));
+    ui
+}
+
+/// The same with one of its views in front.
+fn open_at(look: UiShellId, metrics: DisplayMetrics, view: usize) -> SelkiesUi {
+    let mut ui = open(look, metrics);
+    ui.state.active_tab = view;
+    ui.state.drawer_open = true;
+    ui.rebuild();
+    ui
+}
+
+fn key(ui: &mut SelkiesUi, key: KeyCode) -> Vec<UiCommand> {
+    ui.handle_input(&UiInput::KeyPress {
+        key,
+        mods: Modifiers::NONE,
+    })
+}
+
+fn center(item: &Placed) -> (f32, f32) {
+    (
+        item.rect[0] + item.rect[2] * 0.5,
+        item.rect[1] + item.rect[3] * 0.5,
+    )
+}
+
+/// Presses the control with this id where it is on the screen.
+fn press(ui: &mut SelkiesUi, id: &str) -> Vec<UiCommand> {
+    let (x, y) = center(ui.scene().find(id).unwrap_or_else(|| panic!("no {id}")));
+    let hit = ui.scene().control_at(x, y).map(|item| item.node.id.clone());
+    assert_eq!(hit.as_deref(), Some(id), "a press in the middle reaches it");
+    let mut out = ui.handle_input(&UiInput::PointerDown { x, y, button: LEFT });
+    out.extend(ui.handle_input(&UiInput::PointerUp { x, y, button: LEFT }));
+    out
+}
+
+/// The value a setting is given among `commands`.
+fn set(commands: &[UiCommand], wanted: &str) -> Option<Value> {
+    commands.iter().find_map(|command| match command {
+        UiCommand::SetSetting { key, value } if key == wanted => Some(value.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn every_view_of_every_look_fits_every_device_and_reads_well() {
+    let mut wrong = Vec::new();
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            for dark in [true, false] {
+                for view in 0..=View::ALL.len() {
+                    // One past the last is the overview some looks open on.
+                    let mut ui = open_at(look, preset.metrics(), view % View::ALL.len());
+                    ui.state.drawer_open = view < View::ALL.len();
+                    ui.state.theme_dark = dark;
+                    let place = format!("{look} {} dark={dark} view={view}", preset.as_str());
+                    // What scrolls is cut at the edge of its region on purpose.
+                    let cut = [LayoutLintKind::FocusOccluded, LayoutLintKind::TextClipped];
+                    let found = ui.inspect().lints();
+                    let found = found.into_iter().filter(|lint| !cut.contains(&lint.kind));
+                    wrong.extend(
+                        found.map(|lint| format!("{place}: {:?} {}", lint.kind, lint.detail)),
+                    );
+                    let [_, _, w, h] = ui.metrics.viewport_rect();
+                    for part in &ui.scene().parts {
+                        let [x, y, pw, ph] = part.rect;
+                        let inside =
+                            x >= -0.5 && y >= -0.5 && x + pw <= w + 0.5 && y + ph <= h + 0.5;
+                        assert!(inside, "{place}: {} is off the window", part.id);
+                    }
+                }
+            }
+        }
+    }
+    let some: Vec<&String> = wrong.iter().take(20).collect();
+    assert!(wrong.is_empty(), "{} findings: {some:#?}", wrong.len());
+}
+
+#[test]
+fn no_control_lies_over_its_neighbor_and_no_id_is_used_twice() {
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            for view in 0..View::ALL.len() {
+                let ui = open_at(look, preset.metrics(), view);
+                let place = format!("{look} {} view={view}", preset.as_str());
+                let mut ids = BTreeSet::new();
+                for item in ui.scene().items() {
+                    let id = item.node.id.as_str();
+                    assert!(ids.insert(id), "{place}: {id} is there twice");
+                }
+                for part in &ui.scene().parts {
+                    let controls: Vec<&Placed> = part
+                        .items
+                        .iter()
+                        .filter(|item| item.node.is_control())
+                        .collect();
+                    for (at, a) in controls.iter().enumerate() {
+                        for b in &controls[at + 1..] {
+                            let along = |i: usize| {
+                                a.rect[i] + a.rect[i + 2] <= b.rect[i] + 0.5
+                                    || b.rect[i] + b.rect[i + 2] <= a.rect[i] + 0.5
+                            };
+                            let apart =
+                                a.clip != b.clip || a.depth != b.depth || along(0) || along(1);
+                            assert!(apart, "{place}: {} lies over {}", a.node.id, b.node.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_keyboard_alone_reaches_every_control_and_brings_it_into_sight() {
+    for look in LOOKS {
+        for view in 0..View::ALL.len() {
+            let mut ui = open_at(look, ViewportPreset::Desktop720p.metrics(), view);
+            let all = ui.reachable().len();
+            let mut met = BTreeSet::new();
+            for _ in 0..all {
+                let _ = key(&mut ui, KeyCode::Tab);
+                let id = ui.focused_id.clone().expect("something has the focus");
+                let item = ui.scene().find(&id).expect("it is on the screen");
+                if let Some([_, top, _, high]) = item.clip {
+                    let (_, y) = center(item);
+                    let seen = y >= top && y <= top + high;
+                    assert!(seen, "{look} view {view}: {id} has the focus out of sight");
+                }
+                met.insert(id);
+            }
+            assert_eq!(met.len(), all, "{look} view {view}");
+        }
+    }
+}
+
+#[test]
+fn a_dialog_and_a_list_take_the_focus_and_give_it_back() {
+    let mut ui = open_at(
+        UiShellId::Tactile,
+        ViewportPreset::Desktop1080p.metrics(),
+        1,
+    );
+    let _ = press(&mut ui, "modal:palette");
+    assert_eq!(ui.focused_id.as_deref(), Some("find"));
+    let _ = key(&mut ui, KeyCode::Escape);
+    assert_eq!(ui.focused_id.as_deref(), Some("modal:palette"));
+
+    let _ = press(&mut ui, "list:scaling_dpi");
+    assert_eq!(ui.focused_id.as_deref(), Some("set:scaling_dpi:96"));
+    let _ = key(&mut ui, KeyCode::ArrowDown);
+    let out = key(&mut ui, KeyCode::Enter);
+    assert_eq!(set(&out, "scaling_dpi"), Some(json!(120)));
+    assert_eq!(ui.focused_id.as_deref(), Some("list:scaling_dpi"));
+}
+
+#[test]
+fn a_control_that_is_found_by_its_name_is_the_control_itself() {
+    let mut ui = open(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    let _ = press(&mut ui, "modal:palette");
+    for letter in "turbo".chars() {
+        let _ = key(&mut ui, KeyCode::Char(letter));
+    }
+    let out = press(&mut ui, "set:video_streaming_mode");
+    assert_eq!(set(&out, "video_streaming_mode"), Some(json!(true)));
+}
+
+#[test]
+fn the_rate_control_in_use_decides_which_slider_shows() {
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+    assert!(ui.scene().find("set:video_bitrate").is_some());
+    assert!(ui.scene().find("set:video_crf").is_none());
+    let out = press(&mut ui, "set:rate_control_mode:crf");
+    assert_eq!(set(&out, "rate_control_mode"), Some(json!("crf")));
+    assert!(ui.scene().find("set:video_bitrate").is_none());
+    assert!(ui.scene().find("set:video_crf").is_some());
+}
+
+#[test]
+fn what_the_server_locks_is_not_offered_and_cannot_be_set() {
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+    let held = ServerSettingState {
+        value: json!(30),
+        locked: true,
+        ..Default::default()
+    };
+    ui.state.settings.set_server_setting("framerate", held);
+    ui.rebuild();
+    assert!(ui.scene().find("set:framerate").is_none());
+    assert!(ui.state.set("framerate", json!(60)).is_empty());
+    assert!((ui.state.number("framerate") - 30.0).abs() < 0.1);
+}
+
+#[test]
+fn a_slider_follows_the_pointer_and_the_arrow_keys_by_its_stops() {
+    let mut ui = open(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    let (x, y) = center(ui.scene().find("set:audio_volume").expect("the volume"));
+    let out = ui.handle_input(&UiInput::PointerDown { x, y, button: LEFT });
+    let half = set(&out, "audio_volume").and_then(|v| v.as_u64());
+    assert!(half.is_some_and(|v| (45..=55).contains(&v)), "{half:?}");
+    let out = ui.handle_input(&UiInput::PointerMove { x: 0.0, y });
+    assert_eq!(set(&out, "audio_volume"), Some(json!(0)));
+    let _ = ui.handle_input(&UiInput::PointerUp {
+        x: 0.0,
+        y,
+        button: LEFT,
+    });
+    let out = key(&mut ui, KeyCode::ArrowRight);
+    assert_eq!(set(&out, "audio_volume"), Some(json!(1)));
+}
+
+#[test]
+fn the_chords_that_are_listed_are_those_the_device_has() {
+    let listed = |browser: bool, capabilities: ClientCapabilities| {
+        let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+        ui.state.device.browser = browser;
+        ui.state.snapshot.capabilities = capabilities;
+        let mut found = Vec::new();
+        for view in 0..View::ALL.len() {
+            ui.state.active_tab = view;
+            ui.rebuild();
+            let items = ui.scene().parts.iter().flat_map(|part| &part.items);
+            found.extend(items.filter_map(|item| {
+                let id = item.node.id.as_str();
+                let chord = id.strip_prefix("line:sections.shortcuts.");
+                chord
+                    .or((id == "set:keyboard_shortcuts").then_some("switch"))
+                    .map(str::to_owned)
+            }));
+        }
+        found.sort();
+        found.dedup();
+        found
+    };
+    let desktop = [
+        "fullscreen",
+        "gamingMode",
+        "openMenu",
+        "pointerLock",
+        "switch",
+    ];
+    assert_eq!(listed(false, ClientCapabilities::desktop_native()), desktop);
+    let phone = ClientCapabilities {
+        is_mobile: true,
+        ..ClientCapabilities::desktop_native()
+    };
+    assert_eq!(listed(false, phone), ["openMenu"]);
+    let page = listed(true, SelkiesUi::demo_web().state.snapshot.capabilities);
+    assert!(page.contains(&"toggleGamepad".to_owned()) && page.len() == 6);
+}
+
+#[test]
+fn a_chord_of_ones_own_is_written_added_and_taken_away() {
+    let chord = |name: &str, own| PageTool {
+        card: "keys".to_owned(),
+        id: format!("chord:{name}"),
+        name: name.to_owned(),
+        on: None,
+        own,
+    };
+    let input = View::ALL.iter().position(|view| *view == View::Input);
+    let input = input.expect("the view of the input");
+    for look in LOOKS {
+        let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), input);
+        assert!(ui.scene().find("chord:add").is_none());
+        ui.state.page_tools = vec![chord("Alt+Tab", false), chord("Win+D", true)];
+        ui.rebuild();
+        let tool = |id: &str| vec![UiCommand::PageTool(id.to_owned())];
+        assert_eq!(press(&mut ui, "tool:chord:Alt+Tab"), tool("chord:Alt+Tab"));
+        assert!(ui.scene().find("tool:chord:Alt+Tab:remove").is_none());
+        let away = press(&mut ui, "tool:chord:Win+D:remove");
+        assert_eq!(away, tool("chord:remove:Win+D"));
+
+        ui.state.set_text("chord:new", "ctrl+what");
+        ui.rebuild();
+        assert_eq!(press(&mut ui, "chord:add"), []);
+        ui.rebuild();
+        assert!(ui.scene().find("chord:refused").is_some());
+        ui.state.set_text("chord:new", "ctrl+shift+t");
+        ui.rebuild();
+        assert!(ui.scene().find("chord:refused").is_none());
+        assert_eq!(press(&mut ui, "chord:add"), tool("chord:add:Ctrl+Shift+T"));
+        assert_eq!(ui.state.text("chord:new"), "");
+    }
+}
+
+#[test]
+fn a_viewer_is_offered_nothing_it_may_not_do() {
+    let own = [
+        "tab:",
+        "stats_overlay",
+        "set:stats_overlay",
+        "set:translucency",
+        "shell:",
+        "theme:",
+        "activator",
+        "close_dashboard",
+        "mode:",
+        "modal:diagnostics",
+        "drawer:toggle",
+    ];
+    for look in LOOKS {
+        for view in 0..View::ALL.len() {
+            let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), view);
+            ui.state.snapshot.role = SessionRole::Viewer;
+            ui.rebuild();
+            for item in ui.scene().items().filter(|item| item.node.is_control()) {
+                let id = item.node.id.as_str();
+                let its = own.iter().any(|name| id.starts_with(name));
+                assert!(its, "{look}: a viewer is offered {id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_language_written_from_the_right_has_the_whole_interface_turned_over() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let mut ui = open(UiShellId::Pulse, metrics);
+    let left = ui.scene().find("tab:0").expect("a tab").rect;
+    ui.state.locale = Locale::Ar;
+    let _ = ui.state.set("audio_volume", json!(50));
+    ui.rebuild();
+    let turned = ui.scene().find("tab:0").expect("a tab").rect;
+    assert!((metrics.width as f32 - left[0] - left[2] - turned[0]).abs() < 1.0);
+    // The far end of a slider is at the left.
+    let volume = ui
+        .scene()
+        .find("set:audio_volume")
+        .expect("the volume")
+        .rect;
+    let (x, y) = (volume[0] + 2.0, volume[1] + volume[3] - 8.0);
+    let out = ui.handle_input(&UiInput::PointerDown { x, y, button: LEFT });
+    assert_eq!(set(&out, "audio_volume"), Some(json!(100)));
+}
+
+#[test]
+fn the_stream_between_the_parts_of_a_look_with_wings_stays_the_sessions() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    for (look, between) in [
+        (UiShellId::Tactile, HitResult::BackdropDismiss),
+        (UiShellId::Aura, HitResult::BackdropDismiss),
+        (UiShellId::Vector01, HitResult::PassThrough),
+        (UiShellId::Pulse, HitResult::PassThrough),
+    ] {
+        let ui = open(look, metrics);
+        assert_eq!(ui.hit_test(450.0, 85.0), between, "{look}");
+    }
+}
+
+#[test]
+fn nothing_is_drawn_and_nobody_is_woken_while_nothing_changes() {
+    for look in LOOKS {
+        for is_open in [true, false] {
+            let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+            ui.state.dashboard_open = is_open;
+            let _ = ui.tick(16, false);
+            let _ = ui.draw_gpu();
+            for _ in 0..600 {
+                assert!(!ui.tick(16, true), "{look} open={is_open} asks to be drawn");
+                assert_eq!(ui.next_wake_ms(), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_servers_text_is_shown_and_never_obeyed() {
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+    let _ = press(&mut ui, "files:open");
+    let hostile = "set:encoder:jpeg\u{202e}gpj.exe\n";
+    ui.state.files.loading = false;
+    ui.state.files.entries = vec![FileEntry {
+        name: hostile.to_owned(),
+        path: hostile.to_owned(),
+        is_dir: false,
+        size: Some(1),
+        mtime: String::new(),
+    }];
+    ui.rebuild();
+    let id = format!("file:{hostile}");
+    let shown = &ui.scene().find(&id).expect("the file").node.name;
+    assert!(!shown.contains(['\u{202e}', '\n']), "{shown:?}");
+    let path = hostile.to_owned();
+    assert_eq!(press(&mut ui, &id), vec![UiCommand::DownloadFile { path }]);
+}
+
+#[test]
+fn every_word_on_the_screen_is_in_the_dictionary() {
+    for look in LOOKS {
+        for view in 0..View::ALL.len() {
+            let ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), view);
+            for item in ui.scene().items() {
+                for words in [&item.node.name, &item.node.hint] {
+                    // A key that has no string shows as itself.
+                    let is_key = words.contains('.')
+                        && !words.contains([' ', '/'])
+                        && words.starts_with(char::is_lowercase);
+                    assert!(!is_key, "{look}: no string for {words}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_screen_reader_is_told_the_name_of_all_that_can_be_used() {
+    for look in LOOKS {
+        for view in 0..View::ALL.len() {
+            let ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), view);
+            let said = ui.words().said;
+            for node in &said {
+                let told = !node.usable || !node.name.trim().is_empty();
+                assert!(told, "{look} view {view}: {} has no name", node.id);
+            }
+            for item in ui.scene().open().filter(|item| item.node.is_control()) {
+                let id = &item.node.id;
+                assert!(
+                    said.iter().any(|node| node.id == *id),
+                    "{look}: {id} is not told of"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn more_contrast_leaves_no_text_soft_and_nothing_to_see_through() {
+    for look in LOOKS {
+        for dark in [true, false] {
+            let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+            ui.state.theme_dark = dark;
+            ui.state.more_contrast = true;
+            ui.rebuild();
+            let place = format!("{look} dark={dark}");
+            let wrong = ui.inspect().lints();
+            let soft = wrong
+                .iter()
+                .find(|lint| lint.kind == LayoutLintKind::LowContrast);
+            assert!(soft.is_none(), "{place}: {soft:?}");
+            let picture = ui.draw_cpu();
+            for part in &ui.scene().parts {
+                if part.ground == Ground::Panel {
+                    let [x, y, w, h] = part.rect;
+                    let (x, y) = (x + w * 0.5, y + h - 6.0);
+                    let ink = picture.pixel(x as u32, y as u32).expect("on the window");
+                    assert_eq!(ink.a, 255, "{place}: {}", part.id);
+                }
+            }
+        }
+    }
+}
+
+/// An interface that asks about a certificate.
+fn asked(look: UiShellId, metrics: DisplayMetrics, changed: bool) -> SelkiesUi {
+    let mut ui = open(look, metrics);
+    ui.state.certificate = Some(CertificateAsk {
+        address: "desk.example:8443".to_owned(),
+        fingerprint: format!("sha256:{}", "0a1b2c3d".repeat(8)),
+        changed,
+        sure: false,
+    });
+    ui.rebuild();
+    ui
+}
+
+/// The answers to the question among the commands.
+fn answers(commands: &[UiCommand]) -> Vec<Value> {
+    set(commands, "certificate").into_iter().collect()
+}
+
+#[test]
+fn a_certificate_is_asked_about_whole_on_every_device_and_refused_by_default() {
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            for changed in [false, true] {
+                let place = format!("{look} {} changed={changed}", preset.as_str());
+                let mut ui = asked(look, preset.metrics(), changed);
+                let shown: String = (0..4)
+                    .filter_map(|line| ui.scene().find(&format!("certificate:line:{line}")))
+                    .map(|item| item.node.name.replace(':', ""))
+                    .collect();
+                assert_eq!(shown, "0A1B2C3D".repeat(8), "{place}");
+                let cut = [LayoutLintKind::FocusOccluded];
+                let found = ui.inspect().lints();
+                let found = found.iter().find(|lint| !cut.contains(&lint.kind));
+                assert!(found.is_none(), "{place}: {found:?}");
+
+                assert_eq!(
+                    ui.focused_id.as_deref(),
+                    Some("certificate:cancel"),
+                    "{place}"
+                );
+                for refuse in [KeyCode::Enter, KeyCode::Space, KeyCode::Escape] {
+                    assert_eq!(answers(&key(&mut ui, refuse)), [json!("cancel")], "{place}");
+                }
+                assert_eq!(answers(&press(&mut ui, "modal:close")), [json!("cancel")]);
+                // What is under it can neither be pressed nor reached.
+                let under = ui
+                    .scene()
+                    .open()
+                    .find(|item| item.node.id.starts_with("tab:"));
+                assert!(under.is_none(), "{place}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_link_is_asked_about_whole_on_every_device_and_left_by_default() {
+    let answers =
+        |commands: &[UiCommand]| -> Vec<Value> { set(commands, "link").into_iter().collect() };
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let place = format!("{look} {}", preset.as_str());
+            let mut ui = open(look, preset.metrics());
+            ui.state.link = Some(LinkAsk {
+                address: "https://desk.example:8443/seat".to_owned(),
+                signs_in: true,
+                starts: Some("firefox".to_owned()),
+            });
+            ui.rebuild();
+            for (id, says) in [
+                ("link:address", "https://desk.example:8443/seat"),
+                ("link:app", "firefox"),
+            ] {
+                let shown = ui.scene().find(id).map(|item| item.node.name.clone());
+                assert_eq!(shown.as_deref(), Some(says), "{place}");
+            }
+            let cut = [LayoutLintKind::FocusOccluded];
+            let found = ui.inspect().lints();
+            let found = found.iter().find(|lint| !cut.contains(&lint.kind));
+            assert!(found.is_none(), "{place}: {found:?}");
+
+            assert_eq!(ui.focused_id.as_deref(), Some("link:cancel"), "{place}");
+            for refuse in [KeyCode::Enter, KeyCode::Space, KeyCode::Escape] {
+                assert_eq!(answers(&key(&mut ui, refuse)), [json!("cancel")], "{place}");
+            }
+            assert_eq!(answers(&press(&mut ui, "modal:close")), [json!("cancel")]);
+            assert_eq!(answers(&press(&mut ui, "link:open")), [json!("open")]);
+        }
+    }
+}
+
+#[test]
+fn a_changed_certificate_is_trusted_only_after_a_second_step() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let mut ui = asked(UiShellId::Aura, metrics, false);
+    assert_eq!(
+        answers(&press(&mut ui, "certificate:trust")),
+        [json!("trust")]
+    );
+
+    let mut ui = asked(UiShellId::Aura, metrics, true);
+    let trust = |ui: &mut SelkiesUi| {
+        let id = "certificate:trust".to_owned();
+        answers(&ui.handle_input(&UiInput::Use { id }))
+    };
+    assert!(trust(&mut ui).is_empty(), "not at once");
+    let _ = press(&mut ui, "certificate:sure");
+    assert_eq!(trust(&mut ui), [json!("trust")]);
+}
+
+#[test]
+fn a_window_without_a_title_bar_is_moved_and_closed_from_the_hub_under_a_dialog_too() {
+    for look in LOOKS {
+        for (width, height) in [(1280, 720), (640, 480), (320, 240)] {
+            let metrics = DisplayMetrics {
+                width,
+                height,
+                ..ViewportPreset::Desktop720p.metrics()
+            };
+            let mut ui = asked(look, metrics, false);
+            ui.state.snapshot.capabilities = ClientCapabilities::desktop_native();
+            ui.state.snapshot.status = ConnectionStatus::Disconnected;
+            ui.rebuild();
+            let header = ui.scene().parts.iter().flat_map(|part| &part.items);
+            let mut header = header.filter(|item| item.node.id == "hub_header");
+            let [x, y, _, height] = header.next().expect("a header").rect;
+            let at = (x + 2.0, y + height / 2.0);
+            let down = |ui: &mut SelkiesUi| {
+                ui.handle_input(&UiInput::PointerDown {
+                    x: at.0,
+                    y: at.1,
+                    button: MouseButton::Left,
+                })
+            };
+            // In the smallest window the dialog has all the room.
+            if width >= 640 {
+                assert_eq!(down(&mut ui), [UiCommand::WindowStartDrag], "{look}");
+            }
+            assert!(ui.state.certificate.is_some(), "it is still asked about");
+
+            ui.state.certificate = None;
+            ui.rebuild();
+            for (id, does) in [
+                ("hub:win_min", UiCommand::WindowMinimize),
+                ("hub:win_max", UiCommand::WindowToggleMaximize),
+                ("hub:win_close", UiCommand::WindowClose),
+            ] {
+                let button = ui.scene().find(id).expect("a button").rect;
+                assert!(button[0] >= 0.0 && button[0] + button[2] <= metrics.width as f32);
+                assert_eq!(press(&mut ui, id), [does], "{look}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_control_that_is_off_says_why_as_it_is_pointed_at_or_pressed() {
+    let mut seen = 0;
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let mut ui = open(look, preset.metrics());
+            ui.state.snapshot.capabilities.supports_seamless = true;
+            ui.state.seamless_refusal = Some("too_many_clients".to_owned());
+            ui.rebuild();
+            let place = format!("{look} {}", preset.as_str());
+            let Some(chip) = ui.scene().find("mode:seamless") else {
+                continue;
+            };
+            assert!(chip.node.disabled, "{place}");
+            let (reason, [x, y, w, h]) = (chip.node.hint.clone(), chip.rect);
+            let (x, y) = (x + w / 2.0, y + h / 2.0);
+            let under = ui.scene().control_at(x, y);
+            if under.is_none_or(|item| item.node.id != "mode:seamless") {
+                continue; // It is scrolled out of sight.
+            }
+            seen += 1;
+            let said = |ui: &SelkiesUi| ui.scene().find("why").map(|item| item.node.name.clone());
+            assert_eq!(said(&ui), None, "{place}");
+            let _ = ui.handle_input(&UiInput::PointerMove { x, y });
+            ui.rebuild();
+            assert_eq!(said(&ui).as_ref(), Some(&reason), "{place}");
+            let lints = ui.inspect().lints();
+            assert!(lints.is_empty(), "{place}: {lints:?}");
+            let _ = ui.handle_input(&UiInput::PointerMove { x: 1.0, y: 1.0 });
+            ui.rebuild();
+            assert_eq!(said(&ui), None, "{place}");
+            let button = MouseButton::Left;
+            let _ = ui.handle_input(&UiInput::PointerDown { x, y, button });
+            ui.rebuild();
+            assert_eq!(said(&ui).as_ref(), Some(&reason), "{place}");
+        }
+    }
+    assert!(seen >= LOOKS.len() * 2, "{seen}");
+}
+
+#[test]
+fn unfinished_text_stands_at_the_sessions_caret_whole_on_every_device() {
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let metrics = preset.metrics();
+            let mut ui = open(look, metrics);
+            ui.state.dashboard_open = false;
+            let (w, h) = (metrics.width as f32, metrics.height as f32);
+            for at in [[w * 0.4, h * 0.4], [w - 2.0, h - 2.0], [-50.0, 0.0]] {
+                ui.state.unfinished = Some(Unfinished {
+                    text: "きょうはいいてんき".to_owned(),
+                    at,
+                    line: 24.0,
+                    told: true,
+                });
+                ui.rebuild();
+                let parts = &ui.scene().parts;
+                let part = parts.iter().find(|part| part.id == "unfinished");
+                let [x, y, pw, ph] = part.expect("a box").rect;
+                let place = format!("{look} {} {at:?}: {x} {y} {pw} {ph}", preset.as_str());
+                assert!(
+                    x >= 0.0 && y >= 0.0 && x + pw <= w && y + ph <= h,
+                    "{place}"
+                );
+                let lints = ui.inspect().lints();
+                assert!(lints.is_empty(), "{place}: {lints:?}");
+            }
+        }
+    }
+}
