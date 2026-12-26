@@ -30,7 +30,11 @@ import { t, tl } from "@/i18n";
 /** Enlarges a native range on coarse pointers, where a finger is the thumb. */
 const TOUCH_RANGE = "pointer-coarse:h-8";
 
-/** The stream's format: transport, encoders, and the color switches. */
+/**
+ * The stream's format: transport, encoders, and the color switches. The note on
+ * the transport describes the picker, and a screen reader says it as it changes,
+ * which it does not of a region that comes up with its text.
+ */
 export function FormatSettings() {
   const s = useSettings();
   return (
@@ -38,14 +42,16 @@ export function FormatSettings() {
       {s.show.streamMode && (
         <Field htmlFor="streamModeSelect" label={t('streamingModeTitle')}>
           <NativeSelect id="streamModeSelect" value={s.streamMode} onValueChange={s.setStreamMode}
-            options={s.streamModeOptions} />
+            options={s.streamModeOptions} aria-describedby={s.webTransportMissing !== null ? "streamModeNote" : undefined} />
         </Field>
       )}
-      {s.webTransportMissing !== null && (
-        <p id="streamModeNote" role="status" className="text-xs text-muted-foreground">
-          {t(`streamingModes.missing.${s.webTransportMissing}`)}
-        </p>
-      )}
+      <div role="status" className="contents">
+        {s.webTransportMissing !== null && (
+          <p id="streamModeNote" className="text-xs text-muted-foreground">
+            {t(`streamingModes.missing.${s.webTransportMissing}`)}
+          </p>
+        )}
+      </div>
       {s.show.encoder && (
         <Field htmlFor="encoderSelect" label={tl('sections.video.encoderLabel')}>
           <NativeSelect id="encoderSelect" value={s.encoder} onValueChange={s.setEncoder}

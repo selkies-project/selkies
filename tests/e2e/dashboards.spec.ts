@@ -2799,6 +2799,13 @@ async function saidBlock(host: Host, mode: 'websockets' | 'webrtc'): Promise<Che
             const poor = await told(() => ev(page, `(() => { Object.defineProperty(window.stream_client ??= {}, 'connection', { configurable: true, get: () => 'poor', set: () => undefined });
                 window.dispatchEvent(new Event('selkies-stream-stats')); })()`));
             res.check('a connection that turns poor is said', poor.includes('Poor connection'), [poor, await ev(page, 'window.__missed')]);
+            await sidebarSection(page, 'Video Settings');
+            const picker = page.locator('#streamModeSelect');
+            const carried = "This page runs over the WebSocket: the network lets no WebTransport (UDP) through.";
+            const noted = await told(() => post(page, { type: 'streamTransport', mode: 'webtransport', reason: 'network' }));
+            res.check('why the stream is not over WebTransport is said once, and described with the picker', noted.join() === carried
+                && await picker.evaluate((select) => document.getElementById(select.getAttribute('aria-describedby') ?? '')?.textContent) === carried, [noted, await ev(page, 'window.__missed')]);
+            await post(page, { type: 'streamTransport', mode });
             await standInFolders(page);
             const manager = await openFileManager(page);
             const denied = await told(() => manager.getByRole('button', { name: 'locked' }).first().click());
