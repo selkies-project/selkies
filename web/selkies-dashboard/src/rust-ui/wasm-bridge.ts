@@ -132,6 +132,8 @@ export type WasmUiInput =
   | { kind: 'pointer_down'; x: number; y: number; button: WasmMouseButton }
   | { kind: 'pointer_up'; x: number; y: number; button: WasmMouseButton }
   | { kind: 'scroll'; x: number; y: number; dx: number; dy: number }
+  | { kind: 'scroll_end'; x: number; y: number }
+  | { kind: 'touch_down'; x: number; y: number }
   | { kind: 'key_press'; key: WasmKeyCode; mods: WasmModifiers }
   | { kind: 'text_input'; text: string }
   | { kind: 'touch_tap'; x: number; y: number }
@@ -146,6 +148,7 @@ export interface WasmInitConfig {
   width: number;
   height: number;
   scale: number;
+  insets?: [number, number, number, number];
   touch: boolean;
   dark: boolean;
   presets_json: string | null;
@@ -352,9 +355,10 @@ type WasmFn0Void = () => void;
 type WasmFn1 = (a: number) => number;
 type WasmFn2 = (a: number, b: number) => number;
 type WasmFn2Void = (a: number, b: number) => void;
+type WasmFn4Void = (a: number, b: number, c: number, d: number) => void;
 type WasmFn5Void = (a: number, b: number, c: number, d: number, e: number) => void;
 type WasmFn6 = (a: number, b: number, c: number, d: number, e: number, f: number) => number;
-type AnyWasmFn = WasmFn0 | WasmFn0Void | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn5Void | WasmFn6;
+type AnyWasmFn = WasmFn0 | WasmFn0Void | WasmFn1 | WasmFn2 | WasmFn2Void | WasmFn4Void | WasmFn5Void | WasmFn6;
 
 interface WasmUiExports {
   memory: WebAssembly.Memory;
@@ -362,6 +366,7 @@ interface WasmUiExports {
   selkies_ui_alloc: WasmFn1;
   selkies_ui_dealloc: WasmFn2Void;
   selkies_ui_init: WasmFn2;
+  selkies_ui_set_insets: WasmFn4Void;
   selkies_ui_resize: WasmFn5Void;
   selkies_ui_push_event: WasmFn2;
   selkies_ui_input: WasmFn2;
@@ -372,6 +377,7 @@ interface WasmUiExports {
   selkies_ui_cursor: WasmFn0;
   selkies_ui_stats_active: WasmFn0;
   selkies_ui_media_panel_open: WasmFn0;
+  selkies_ui_wants_text_input: WasmFn0;
   selkies_ui_take_commands: WasmFn0;
   selkies_ui_draw_gpu: WasmFn0;
   selkies_ui_upload_icon: WasmFn6;
@@ -423,6 +429,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_alloc: requireExport<WasmFn1>(exports, 'selkies_ui_alloc', 1),
     selkies_ui_dealloc: requireExport<WasmFn2Void>(exports, 'selkies_ui_dealloc', 2),
     selkies_ui_init: requireExport<WasmFn2>(exports, 'selkies_ui_init', 2),
+    selkies_ui_set_insets: requireExport<WasmFn4Void>(exports, 'selkies_ui_set_insets', 4),
     selkies_ui_resize: requireExport<WasmFn5Void>(exports, 'selkies_ui_resize', 5),
     selkies_ui_push_event: requireExport<WasmFn2>(exports, 'selkies_ui_push_event', 2),
     selkies_ui_input: requireExport<WasmFn2>(exports, 'selkies_ui_input', 2),
@@ -433,6 +440,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_cursor: requireExport<WasmFn0>(exports, 'selkies_ui_cursor', 0),
     selkies_ui_stats_active: requireExport<WasmFn0>(exports, 'selkies_ui_stats_active', 0),
     selkies_ui_media_panel_open: requireExport<WasmFn0>(exports, 'selkies_ui_media_panel_open', 0),
+    selkies_ui_wants_text_input: requireExport<WasmFn0>(exports, 'selkies_ui_wants_text_input', 0),
     selkies_ui_take_commands: requireExport<WasmFn0>(exports, 'selkies_ui_take_commands', 0),
     selkies_ui_draw_gpu: requireExport<WasmFn0>(exports, 'selkies_ui_draw_gpu', 0),
     selkies_ui_upload_icon: requireExport<WasmFn6>(exports, 'selkies_ui_upload_icon', 6),
@@ -646,6 +654,17 @@ export class WasmUiBridge {
   }
 
   /**
+   * Updates logical safe-area insets `[top, right, bottom, left]` in CSS pixels.
+   * @param top Top safe-area inset in CSS pixels.
+   * @param right Right safe-area inset in CSS pixels.
+   * @param bottom Bottom safe-area inset in CSS pixels.
+   * @param left Left safe-area inset in CSS pixels.
+   */
+  setInsets(top: number, right: number, bottom: number, left: number): void {
+    this.api.selkies_ui_set_insets(top, right, bottom, left);
+  }
+
+  /**
    * Updates viewport size, scale factor, touch modality, and dark-mode preference.
    * @param w Logical viewport width in CSS pixels.
    * @param h Logical viewport height in CSS pixels.
@@ -748,6 +767,15 @@ export class WasmUiBridge {
    */
   mediaPanelOpen(): boolean {
     return this.api.selkies_ui_media_panel_open() !== 0;
+  }
+
+  /**
+   * Synchronously reports whether an editable text field is currently focused so
+   * touch browsers can summon the mobile software keyboard.
+   * @returns True when text input is active.
+   */
+  wantsTextInput(): boolean {
+    return this.api.selkies_ui_wants_text_input() !== 0;
   }
 
   /**

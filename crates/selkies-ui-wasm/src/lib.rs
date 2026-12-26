@@ -64,6 +64,9 @@ pub struct InitConfig {
     pub height: u32,
     /// Backing device pixel ratio (`>= 1.0`).
     pub scale: f32,
+    /// Optional safe-area insets `[top, right, bottom, left]` in logical CSS pixels.
+    #[serde(default)]
+    pub insets: [f32; 4],
     /// `true` when the primary input device is coarse touch.
     pub touch: bool,
     /// `true` when dark appearance is active.
@@ -407,6 +410,8 @@ enum WasmInput {
     PointerDown { x: f32, y: f32, button: MouseButton },
     PointerUp { x: f32, y: f32, button: MouseButton },
     Scroll { x: f32, y: f32, dx: f32, dy: f32 },
+    ScrollEnd { x: f32, y: f32 },
+    TouchDown { x: f32, y: f32 },
     KeyPress { key: KeyCode, mods: Modifiers },
     TextInput { text: String },
     TouchTap { x: f32, y: f32 },
@@ -422,6 +427,8 @@ impl From<WasmInput> for UiInput {
             WasmInput::PointerDown { x, y, button } => Self::PointerDown { x, y, button },
             WasmInput::PointerUp { x, y, button } => Self::PointerUp { x, y, button },
             WasmInput::Scroll { x, y, dx, dy } => Self::Scroll { x, y, dx, dy },
+            WasmInput::ScrollEnd { x, y } => Self::ScrollEnd { x, y },
+            WasmInput::TouchDown { x, y } => Self::TouchDown { x, y },
             WasmInput::KeyPress { key, mods } => Self::KeyPress { key, mods },
             WasmInput::TextInput { text } => Self::TextInput(text),
             WasmInput::TouchTap { x, y } => Self::TouchTap { x, y },
@@ -500,11 +507,17 @@ impl WasmUi {
         state.is_secondary_display = is_secondary;
         state.pelorus_enabled = config.pelorus.unwrap_or(false);
 
+        let mut sanitized_insets = config.insets;
+        for inset in &mut sanitized_insets {
+            if !inset.is_finite() || *inset < 0.0 {
+                *inset = 0.0;
+            }
+        }
         let metrics = DisplayMetrics {
             width: config.width.max(1),
             height: config.height.max(1),
             scale: sanitize_scale(config.scale),
-            insets: [0.0; 4],
+            insets: sanitized_insets,
             touch: config.touch,
             dark_mode: config.dark,
         };
@@ -1043,6 +1056,31 @@ pub unsafe extern "C" fn selkies_ui_init(ptr: *const u8, len: usize) -> u32 {
     })
 }
 
+/// Updates logical safe-area insets `[top, right, bottom, left]` in CSS pixels.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_set_insets(top: f32, right: f32, bottom: f32, left: f32) {
+    let sanitize = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let next = [
+        sanitize(top),
+        sanitize(right),
+        sanitize(bottom),
+        sanitize(left),
+    ];
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(wasm_ui) = guard.as_mut() else {
+            return;
+        };
+        if wasm_ui.ui.metrics.insets != next {
+            let mut metrics = wasm_ui.ui.metrics;
+            metrics.insets = next;
+            let _ = wasm_ui.ui.handle_input(&UiInput::Resize(metrics));
+        }
+    });
+}
+
 /// Updates logical viewport dimensions, pixel scale, touch flag, and dark-mode polarity.
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_resize(w: u32, h: u32, scale: f32, touch: u32, dark: u32) {
@@ -1235,6 +1273,21 @@ pub extern "C" fn selkies_ui_stats_active() -> u32 {
             return 0;
         };
         u32::from(wasm_ui.ui.stats_active())
+    })
+}
+
+/// Returns `1` when an editable text field (such as a search bar or folder prompt) is active so
+/// mobile browser hosts can summon the virtual keyboard, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_wants_text_input() -> u32 {
+    STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_ref() else {
+            return 0;
+        };
+        u32::from(wasm_ui.ui.wants_text_input())
     })
 }
 

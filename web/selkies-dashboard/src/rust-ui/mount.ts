@@ -184,12 +184,49 @@ function padButtonFallbackKey(
   }
 }
 
+/** Reads CSS safe-area inset custom properties (`--sat/--sar/--sab/--sal`) in CSS pixels. */
+function readSafeInsets(): [number, number, number, number] {
+  const style = getComputedStyle(document.documentElement);
+  const px = (prop: string): number => {
+    const val = Number.parseFloat(style.getPropertyValue(prop));
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  };
+  return [px('--sat'), px('--sar'), px('--sab'), px('--sal')];
+}
+
+/** Measures the true visible viewport box, respecting mobile `visualViewport` browser bars. */
+function readVisualViewportBox(): {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+} {
+  const vv = window.visualViewport;
+  if (vv && Number.isFinite(vv.width) && vv.width > 0 && Number.isFinite(vv.height) && vv.height > 0) {
+    return {
+      left: Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0,
+      top: Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0,
+      width: Math.max(1, Math.round(vv.width)),
+      height: Math.max(1, Math.round(vv.height)),
+    };
+  }
+  const docW = document.documentElement.clientWidth || window.innerWidth;
+  const docH = document.documentElement.clientHeight || window.innerHeight;
+  return {
+    left: 0,
+    top: 0,
+    width: Math.max(1, Math.round(docW)),
+    height: Math.max(1, Math.round(docH)),
+  };
+}
+
 /**
  * Mounts the pure-Rust WebAssembly UI overlay into `dashboardRoot`.
  * @param dashboardRoot `#dashboard-root` container created by `main.tsx`.
  * @returns Handle whose `dispose()` removes the overlay and all listeners.
  */
 export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRustUi> {
+  const initialBox = readVisualViewportBox();
   const canvas = document.createElement('canvas');
   canvas.id = 'selkies-rust-ui-canvas';
   canvas.className = 'allow-native-input';
@@ -197,9 +234,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   canvas.setAttribute('aria-label', 'Selkies UI Overlay');
   Object.assign(canvas.style, {
     position: 'fixed',
-    inset: '0',
-    width: '100vw',
-    height: '100vh',
+    left: `${initialBox.left}px`,
+    top: `${initialBox.top}px`,
+    width: `${initialBox.width}px`,
+    height: `${initialBox.height}px`,
     zIndex: '2050',
     pointerEvents: 'none',
     touchAction: 'none',
@@ -208,6 +246,27 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     display: 'block',
   });
   dashboardRoot.appendChild(canvas);
+
+  // Off-screen text proxy used only on touch devices when a pure-Rust search/input field is focused.
+  const mobileTextProxy = document.createElement('input');
+  mobileTextProxy.type = 'text';
+  mobileTextProxy.className = 'allow-native-input';
+  mobileTextProxy.autocomplete = 'off';
+  mobileTextProxy.autocapitalize = 'off';
+  mobileTextProxy.spellcheck = false;
+  mobileTextProxy.setAttribute('aria-hidden', 'true');
+  mobileTextProxy.tabIndex = -1;
+  Object.assign(mobileTextProxy.style, {
+    position: 'fixed',
+    left: '-9999px',
+    top: '0',
+    width: '1px',
+    height: '1px',
+    opacity: '0',
+    pointerEvents: 'none',
+    fontSize: '16px',
+  });
+  dashboardRoot.appendChild(mobileTextProxy);
 
   let coreBridge: CoreBridge | null = null;
   let gpuPicture: InterfacePicture | null = null;
@@ -241,9 +300,16 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   const allowedShells = resolveAllowedShells();
   const initialShell = resolveRustShell(window.__SELKIES_UI_RUST_SHELL__, allowedShells);
   const initialTransport = resolveInitialTransport();
-  const initialWidth = Math.max(1, Math.round(window.innerWidth));
-  const initialHeight = Math.max(1, Math.round(window.innerHeight));
+  const initialVp = readVisualViewportBox();
+  const initialWidth = initialVp.width;
+  const initialHeight = initialVp.height;
   const initialScale = Math.max(1, window.devicePixelRatio || 1);
+  const initialInsets = readSafeInsets();
+
+  canvas.style.left = `${initialVp.left}px`;
+  canvas.style.top = `${initialVp.top}px`;
+  canvas.style.width = `${initialWidth}px`;
+  canvas.style.height = `${initialHeight}px`;
 
   if (gpuPicture) {
     gpuPicture.resize(initialWidth, initialHeight, initialScale);
@@ -258,6 +324,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     width: initialWidth,
     height: initialHeight,
     scale: initialScale,
+    insets: initialInsets,
     touch: touchActive,
     dark: darkActive,
     presets_json: presetsJson,
@@ -265,6 +332,35 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     is_secondary_display: isSecondaryDisplay,
     pelorus: window.__SELKIES_PELORUS__ === true,
   });
+
+  /** Converts viewport client coordinates into canvas-local logical CSS coordinates. */
+  const canvasCoords = (clientX: number, clientY: number): [number, number] => {
+    const rect = canvas.getBoundingClientRect();
+    return [clientX - rect.left, clientY - rect.top];
+  };
+
+  /** Focuses or blurs the hidden mobile text input proxy to summon/dismiss the soft keyboard. */
+  const syncMobileKeyboard = (): void => {
+    if (!touchActive) return;
+    if (bridge.wantsTextInput()) {
+      if (document.activeElement !== mobileTextProxy) {
+        mobileTextProxy.value = '';
+        mobileTextProxy.focus({ preventScroll: true });
+      }
+    } else if (document.activeElement === mobileTextProxy) {
+      mobileTextProxy.blur();
+    }
+  };
+
+  const onMobileTextInput = (): void => {
+    const text = mobileTextProxy.value;
+    if (!text) return;
+    mobileTextProxy.value = '';
+    if (bridge.wantsTextInput()) {
+      coreBridge?.dispatchInput({ kind: 'text_input', text });
+    }
+  };
+  mobileTextProxy.addEventListener('input', onMobileTextInput);
 
   // Manage body cursor override strictly while hovering or dragging overlay controls.
   let appliedCursor = '';
@@ -449,14 +545,21 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   const syncViewport = (): void => {
     if (disposed) return;
     try {
-      const w = Math.max(1, Math.round(window.innerWidth));
-      const h = Math.max(1, Math.round(window.innerHeight));
+      const box = readVisualViewportBox();
+      const w = box.width;
+      const h = box.height;
       const scale = Math.max(1, window.devicePixelRatio || 1);
+      const insets = readSafeInsets();
+      canvas.style.left = `${box.left}px`;
+      canvas.style.top = `${box.top}px`;
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
       if (gpuPicture) {
         gpuPicture.resize(w, h, scale);
       } else if (cpuPicture) {
         cpuPicture.resize(w, h);
       }
+      bridge.setInsets(insets[0], insets[1], insets[2], insets[3]);
       bridge.resize(w, h, scale, touchActive, darkActive);
       coreBridge?.scheduleFrame();
     } catch (err) {
@@ -487,6 +590,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   const resizeObserver = new ResizeObserver(syncViewport);
   resizeObserver.observe(document.documentElement);
   window.addEventListener('resize', syncViewport);
+  window.addEventListener('orientationchange', syncViewport);
+  window.visualViewport?.addEventListener('resize', syncViewport);
+  window.visualViewport?.addEventListener('scroll', syncViewport);
 
   // Track devicePixelRatio transitions across monitors.
   let dprMql: MediaQueryList | null = null;
@@ -550,29 +656,31 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     }, 50);
   };
 
-  // Single-finger touch tap, drag, and swipe recognizer for mobile/tablet overlays.
+  // Single-finger touch tap, direct 1:1 handle/slider drag, and kinetic velocity drag-scroll recognizer.
+  const TOUCH_SCROLL_SLOP_PX = 8;
   let touchStart: {
     id: number;
-    x: number;
-    y: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
     captured: boolean;
-    pointerDownSent: boolean;
-    dragging: boolean;
+    hitKind: number;
+    mode: 'pending' | 'drag' | 'scroll';
   } | null = null;
 
   const onPointerDown = (event: PointerEvent): void => {
+    const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (!touchActive) {
         touchActive = true;
         syncViewport();
       }
-      if (bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH) {
+      if (bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
         event.stopImmediatePropagation();
       }
       return;
     }
-    const x = event.clientX;
-    const y = event.clientY;
     const ownsDrag = activePointerId === event.pointerId;
     const hit = bridge.hitTest(x, y);
 
@@ -613,14 +721,13 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onPointerMove = (event: PointerEvent): void => {
+    const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
-      if (touchStart?.captured || bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH) {
+      if (touchStart?.captured || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
         event.stopImmediatePropagation();
       }
       return;
     }
-    const x = event.clientX;
-    const y = event.clientY;
     const ownsDrag = activePointerId === event.pointerId;
     const hit = bridge.hitTest(x, y);
 
@@ -645,20 +752,20 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
 
   const onPointerRawUpdate = (event: Event): void => {
     if (!(event instanceof PointerEvent)) return;
-    if (activePointerId !== null || bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH) {
+    const [x, y] = canvasCoords(event.clientX, event.clientY);
+    if (activePointerId !== null || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
       event.stopImmediatePropagation();
     }
   };
 
   const onPointerUp = (event: PointerEvent): void => {
+    const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
-      if (touchStart?.captured || bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH) {
+      if (touchStart?.captured || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
         event.stopImmediatePropagation();
       }
       return;
     }
-    const x = event.clientX;
-    const y = event.clientY;
     const ownsDrag = activePointerId === event.pointerId;
     if (ownsDrag) activePointerId = null;
     const hit = bridge.hitTest(x, y);
@@ -680,9 +787,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onPointerCancel = (event: PointerEvent): void => {
+    const [x, y] = canvasCoords(event.clientX, event.clientY);
     const ownsDrag = activePointerId === event.pointerId;
     if (ownsDrag) activePointerId = null;
-    const hit = bridge.hitTest(event.clientX, event.clientY);
+    const hit = bridge.hitTest(x, y);
     if (!ownsDrag && hit === HIT_PASS_THROUGH) {
       syncCursor(false);
       return;
@@ -691,18 +799,19 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     event.preventDefault();
     coreBridge?.dispatchInput({
       kind: 'pointer_up',
-      x: event.clientX,
-      y: event.clientY,
+      x,
+      y,
       button: mouseButtonOf(event.button),
     });
     syncCursor(false);
   };
 
   const onMouseEvent = (event: MouseEvent): void => {
+    const [x, y] = canvasCoords(event.clientX, event.clientY);
     const overUi =
       activePointerId !== null ||
       suppressMouseSequence ||
-      bridge.hitTest(event.clientX, event.clientY) !== HIT_PASS_THROUGH;
+      bridge.hitTest(x, y) !== HIT_PASS_THROUGH;
     if (overUi) {
       event.stopImmediatePropagation();
       event.preventDefault();
@@ -715,8 +824,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onWheel = (event: WheelEvent): void => {
-    const x = event.clientX;
-    const y = event.clientY;
+    const [x, y] = canvasCoords(event.clientX, event.clientY);
     const hit = bridge.hitTest(x, y);
     if (hit === HIT_PASS_THROUGH && activePointerId === null) return;
     event.stopImmediatePropagation();
@@ -741,34 +849,51 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       if (touchStart?.captured) {
         event.stopImmediatePropagation();
         event.preventDefault();
+        if (touchStart.mode === 'scroll') {
+          coreBridge?.dispatchInput({ kind: 'scroll_end', x: touchStart.lastX, y: touchStart.lastY });
+        } else if (touchStart.mode === 'drag') {
+          coreBridge?.dispatchInput({ kind: 'pointer_up', x: -1, y: -1, button: 'left' });
+        }
       }
       touchStart = null;
       return;
     }
     const t = event.touches[0];
-    const x = t.clientX;
-    const y = t.clientY;
+    const [x, y] = canvasCoords(t.clientX, t.clientY);
     const hit = bridge.hitTest(x, y);
     const captured = hit !== HIT_PASS_THROUGH;
-    const edgeSwipeCandidate = !captured && y <= 64;
-    if (!captured && !edgeSwipeCandidate) {
+    if (!captured) {
       touchStart = null;
       return;
     }
-    let pointerDownSent = false;
-    let dragging = false;
-    if (captured) {
-      armMouseSuppression();
-      event.stopImmediatePropagation();
-      event.preventDefault();
-      if (hit === HIT_UI_CONTROL) {
+
+    armMouseSuppression();
+    event.stopImmediatePropagation();
+    event.preventDefault();
+
+    let mode: 'pending' | 'drag' | 'scroll' = 'pending';
+    if (hit === HIT_UI_CONTROL) {
+      // Probe cursor hint at touch origin to distinguish direct-drag handles/sliders from scrollable content.
+      coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+      const cur = bridge.cursor();
+      if (cur === CURSOR_GRAB || cur === CURSOR_GRABBING || cur === CURSOR_EW_RESIZE) {
+        mode = 'drag';
         coreBridge?.dispatchInput({ kind: 'pointer_down', x, y, button: 'left' });
-        pointerDownSent = true;
-        const cur = bridge.cursor();
-        dragging = cur === CURSOR_GRABBING || cur === CURSOR_EW_RESIZE;
+      } else {
+        coreBridge?.dispatchInput({ kind: 'touch_down', x, y });
       }
     }
-    touchStart = { id: t.identifier, x, y, captured, pointerDownSent, dragging };
+
+    touchStart = {
+      id: t.identifier,
+      startX: x,
+      startY: y,
+      lastX: x,
+      lastY: y,
+      captured,
+      hitKind: hit,
+      mode,
+    };
   };
 
   const onTouchMove = (event: TouchEvent): void => {
@@ -782,16 +907,28 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       }
     }
     if (!moved) return;
+    const [x, y] = canvasCoords(moved.clientX, moved.clientY);
+
     if (touchStart.captured) {
       event.stopImmediatePropagation();
       event.preventDefault();
-      if (touchStart.dragging) {
-        coreBridge?.dispatchInput({
-          kind: 'pointer_move',
-          x: moved.clientX,
-          y: moved.clientY,
-        });
+      if (touchStart.mode === 'drag') {
+        coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+      } else if (touchStart.mode === 'scroll') {
+        const dx = touchStart.lastX - x;
+        const dy = touchStart.lastY - y;
+        coreBridge?.dispatchInput({ kind: 'scroll', x, y, dx, dy });
+      } else if (touchStart.hitKind === HIT_UI_CONTROL) {
+        const dist = Math.hypot(x - touchStart.startX, y - touchStart.startY);
+        if (dist >= TOUCH_SCROLL_SLOP_PX) {
+          touchStart.mode = 'scroll';
+          const dx = touchStart.startX - x;
+          const dy = touchStart.startY - y;
+          coreBridge?.dispatchInput({ kind: 'scroll', x, y, dx, dy });
+        }
       }
+      touchStart.lastX = x;
+      touchStart.lastY = y;
     }
   };
 
@@ -807,58 +944,23 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     }
     if (!ended) return;
 
+    const [x, y] = canvasCoords(ended.clientX, ended.clientY);
     const start = touchStart;
     touchStart = null;
-    if (start.dragging) {
-      event.stopImmediatePropagation();
-      event.preventDefault();
-      coreBridge?.dispatchInput({
-        kind: 'pointer_up',
-        x: ended.clientX,
-        y: ended.clientY,
-        button: 'left',
-      });
-      shortenMouseSuppression();
-      return;
-    }
+    if (!start.captured) return;
 
-    const dx = ended.clientX - start.x;
-    const dy = ended.clientY - start.y;
-    const dist = Math.hypot(dx, dy);
+    event.stopImmediatePropagation();
+    event.preventDefault();
 
-    if (dist >= 40) {
-      if (start.captured || (start.y <= 64 && dy > 40)) {
-        event.stopImmediatePropagation();
-        event.preventDefault();
-        if (start.pointerDownSent) {
-          coreBridge?.dispatchInput({ kind: 'pointer_up', x: -1, y: -1, button: 'left' });
-        }
-        coreBridge?.dispatchInput({
-          kind: 'touch_swipe',
-          from: [start.x, start.y],
-          to: [ended.clientX, ended.clientY],
-        });
-        shortenMouseSuppression();
-      }
-    } else if (start.captured) {
-      event.stopImmediatePropagation();
-      event.preventDefault();
-      if (start.pointerDownSent) {
-        coreBridge?.dispatchInput({
-          kind: 'pointer_up',
-          x: ended.clientX,
-          y: ended.clientY,
-          button: 'left',
-        });
-      } else {
-        coreBridge?.dispatchInput({
-          kind: 'touch_tap',
-          x: ended.clientX,
-          y: ended.clientY,
-        });
-      }
-      shortenMouseSuppression();
+    if (start.mode === 'drag') {
+      coreBridge?.dispatchInput({ kind: 'pointer_up', x, y, button: 'left' });
+    } else if (start.mode === 'scroll') {
+      coreBridge?.dispatchInput({ kind: 'scroll_end', x, y });
+    } else {
+      coreBridge?.dispatchInput({ kind: 'touch_tap', x, y });
+      syncMobileKeyboard();
     }
+    shortenMouseSuppression();
   };
 
   const onTouchCancel = (event: TouchEvent): void => {
@@ -866,8 +968,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     touchStart = null;
     if (start?.captured) {
       event.stopImmediatePropagation();
-      if (start.pointerDownSent) {
+      if (start.mode === 'drag') {
         coreBridge?.dispatchInput({ kind: 'pointer_up', x: -1, y: -1, button: 'left' });
+      } else if (start.mode === 'scroll') {
+        coreBridge?.dispatchInput({ kind: 'scroll_end', x: start.lastX, y: start.lastY });
       }
       shortenMouseSuppression();
     }
@@ -962,6 +1066,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       resizeObserver.disconnect();
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+      window.visualViewport?.removeEventListener('resize', syncViewport);
+      window.visualViewport?.removeEventListener('scroll', syncViewport);
+      mobileTextProxy.removeEventListener('input', onMobileTextInput);
       window.removeEventListener('gamepadconnected', onGamepadConnected);
       window.removeEventListener('gamepaddisconnected', onGamepadDisconnected);
       dprMql?.removeEventListener('change', onDprChange);
@@ -986,6 +1094,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       coreBridge?.dispose();
       gpuPicture?.dispose();
       cpuPicture?.dispose();
+      mobileTextProxy.remove();
       canvas.remove();
     },
   };

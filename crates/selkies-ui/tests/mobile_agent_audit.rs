@@ -1,0 +1,525 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Multi-resolution, all-inputs agentic verification suite modeled on the EmuForge `--agent`
+//! harness.
+//!
+//! Drives [`SelkiesUi`] exclusively through its public [`AgentHost`] / NDJSON protocol across all
+//! four shells (`TACTILE`, `AURA`, `VECTOR-01`, `PULSE`), Dark and Light themes, real mobile
+//! portrait/landscape phone resolutions with safe-area insets and HiDPI densities, and all four
+//! input modalities (touch tap/drag/kinetic fling/bounce, mouse, keyboard, and gamepad).
+
+use selkies_ui::agent::{AgentHost, AgentReply, dispatch_line};
+use selkies_ui::batch::UiTextureUpload;
+use selkies_ui::contract::UiShellId;
+use selkies_ui::input::{DisplayMetrics, KeyCode, Modifiers, PadButton, UiInput};
+use selkies_ui::runtime::SelkiesUi;
+use selkies_ui::state::{AppEntry, FileEntry, ModalKind};
+
+/// Representative mobile, tablet, and desktop viewport matrix with realistic DPRs and insets.
+const VIEWPORTS: &[(&str, DisplayMetrics)] = &[
+    (
+        "compact_android_portrait",
+        DisplayMetrics {
+            width: 360,
+            height: 740,
+            scale: 3.0,
+            insets: [32.0, 0.0, 24.0, 0.0],
+            touch: true,
+            dark_mode: true,
+        },
+    ),
+    (
+        "iphone_portrait",
+        DisplayMetrics {
+            width: 390,
+            height: 844,
+            scale: 3.0,
+            insets: [48.0, 0.0, 34.0, 0.0],
+            touch: true,
+            dark_mode: true,
+        },
+    ),
+    (
+        "pixel_android_portrait_browser",
+        DisplayMetrics {
+            width: 412,
+            height: 830,
+            scale: 2.625,
+            insets: [0.0, 0.0, 0.0, 0.0],
+            touch: true,
+            dark_mode: true,
+        },
+    ),
+    (
+        "pixel_android_portrait_pwa",
+        DisplayMetrics {
+            width: 412,
+            height: 915,
+            scale: 2.625,
+            insets: [36.0, 0.0, 28.0, 0.0],
+            touch: true,
+            dark_mode: true,
+        },
+    ),
+    (
+        "iphone_landscape",
+        DisplayMetrics {
+            width: 844,
+            height: 390,
+            scale: 3.0,
+            insets: [0.0, 44.0, 21.0, 44.0],
+            touch: true,
+            dark_mode: true,
+        },
+    ),
+    (
+        "pixel_android_landscape",
+        DisplayMetrics {
+            width: 915,
+            height: 412,
+            scale: 2.625,
+            insets: [0.0, 36.0, 24.0, 36.0],
+            touch: true,
+            dark_mode: true,
+        },
+    ),
+    (
+        "tablet_1024",
+        DisplayMetrics {
+            width: 1024,
+            height: 768,
+            scale: 2.0,
+            insets: [0.0, 0.0, 0.0, 0.0],
+            touch: true,
+            dark_mode: true,
+        },
+    ),
+    (
+        "desktop_720p",
+        DisplayMetrics {
+            width: 1280,
+            height: 720,
+            scale: 1.0,
+            insets: [0.0, 0.0, 0.0, 0.0],
+            touch: false,
+            dark_mode: true,
+        },
+    ),
+    (
+        "desktop_1080p",
+        DisplayMetrics {
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            insets: [0.0, 0.0, 0.0, 0.0],
+            touch: false,
+            dark_mode: true,
+        },
+    ),
+];
+
+fn make_seeded_mobile_ui() -> SelkiesUi {
+    let mut ui = SelkiesUi::demo_web();
+    ui.state.apps.command_enabled = true;
+    ui.state.apps.entries = (0..48)
+        .map(|i| AppEntry {
+            name: format!("app-{i}"),
+            full_name: format!("App {i}"),
+            description: format!("Sample application number {i} for scrolling and touch audit"),
+            category: match i % 4 {
+                0 => "Development",
+                1 => "Creative",
+                2 => "Network",
+                _ => "Utility",
+            }
+            .to_owned(),
+            icon: String::new(),
+            icon_tex_id: None,
+            installed: i % 5 == 0,
+            running_job: None,
+        })
+        .collect();
+    "/home/kasm-user".clone_into(&mut ui.state.files.cwd);
+    ui.state.files.entries = (0..32)
+        .map(|i| FileEntry {
+            name: if i < 6 {
+                format!("folder-{i}")
+            } else {
+                format!("document-{i}.txt")
+            },
+            path: format!("/home/kasm-user/item-{i}"),
+            is_dir: i < 6,
+            size: if i < 6 {
+                None
+            } else {
+                Some(4096 * (i as u64 + 1))
+            },
+            mtime: "2026-12-25 19:00".to_owned(),
+        })
+        .collect();
+    ui
+}
+
+#[test]
+fn minimized_activator_is_onscreen_inside_safe_area_and_opens_dashboard_on_tap() {
+    for &shell in &UiShellId::ALL {
+        for &(vp_name, base_metrics) in VIEWPORTS {
+            for dark in [true, false] {
+                let mut ui = make_seeded_mobile_ui();
+                let mut metrics = base_metrics;
+                metrics.dark_mode = dark;
+                ui.state.theme_dark = dark;
+                ui.state.dashboard_open = false;
+                ui.state.motion.open_spring.snap(0.0);
+                let _ = ui.switch_shell(shell);
+                let _ = ui.resize(metrics);
+
+                let tree = ui.inspect();
+                let lints = tree.lints();
+                assert!(
+                    lints.is_empty(),
+                    "{shell:?} {vp_name} dark={dark} minimized lints: {lints:?}"
+                );
+
+                let act = tree
+                    .find_id("activator")
+                    .unwrap_or_else(|| panic!("{shell:?} {vp_name}: missing minimized activator"));
+                let safe = metrics.safe_rect();
+                assert!(
+                    act.rect[0] >= safe[0] - 0.5
+                        && act.rect[1] >= safe[1] - 0.5
+                        && act.rect[0] + act.rect[2] <= safe[0] + safe[2] + 0.5
+                        && act.rect[1] + act.rect[3] <= safe[1] + safe[3] + 0.5,
+                    "{shell:?} {vp_name}: activator {:?} outside safe_rect {:?}",
+                    act.rect,
+                    safe
+                );
+                if metrics.touch {
+                    assert!(
+                        act.rect[2] >= 44.0 && act.rect[3] >= 44.0,
+                        "{shell:?} {vp_name}: touch activator {:?} too small",
+                        act.rect
+                    );
+                }
+
+                // Tapping the activator opens the dashboard cleanly.
+                let cx = act.rect[0] + act.rect[2] * 0.5;
+                let cy = act.rect[1] + act.rect[3] * 0.5;
+                let _ = ui.send_input(UiInput::TouchTap { x: cx, y: cy });
+                let _ = ui.settle();
+                assert!(
+                    ui.state.dashboard_open,
+                    "{shell:?} {vp_name}: tapping activator at ({cx:.1}, {cy:.1}) did not open dashboard"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn all_shells_all_tabs_have_zero_lints_and_kinetic_scroll_with_bounce_across_resolutions() {
+    for &shell in &UiShellId::ALL {
+        for &(vp_name, base_metrics) in VIEWPORTS {
+            for dark in [true, false] {
+                let mut ui = make_seeded_mobile_ui();
+                let mut metrics = base_metrics;
+                metrics.dark_mode = dark;
+                ui.state.theme_dark = dark;
+                ui.state.dashboard_open = true;
+                ui.state.motion.open_spring.snap(1.0);
+                let _ = ui.switch_shell(shell);
+                let _ = ui.resize(metrics);
+
+                let tab_count = if shell == UiShellId::Aura { 1 } else { 5 };
+                for tab in 0..tab_count {
+                    ui.state.active_tab = tab;
+                    ui.state.shell_scroll.reset();
+                    let tree = ui.inspect();
+                    let lints = tree.lints();
+                    assert!(
+                        lints.is_empty(),
+                        "{shell:?} tab={tab} {vp_name} dark={dark} lints: {lints:?}"
+                    );
+                }
+
+                // Verify touch drag-scroll + kinetic fling + rubber-band bounce on mobile viewports.
+                if metrics.is_mobile() {
+                    ui.state.active_tab = 0;
+                    ui.state.shell_scroll.reset();
+                    let tree = ui.inspect();
+                    let area = tree.scroll_area("shell").unwrap_or_else(|| {
+                        panic!("{shell:?} {vp_name}: expected registered 'shell' scroll area")
+                    });
+                    let sx = area.viewport[0] + area.viewport[2] * 0.5;
+                    let sy = area.viewport[1] + area.viewport[3] * 0.5;
+
+                    // 1. Pull past top edge -> negative rubber-band overscroll -> release springs back.
+                    let _ = ui.send_input(UiInput::TouchDown { x: sx, y: sy });
+                    let _ = ui.send_input(UiInput::Scroll {
+                        x: sx,
+                        y: sy,
+                        dx: 0.0,
+                        dy: -60.0,
+                    });
+                    assert!(
+                        ui.state.shell_scroll.overscroll.offset < 0.0,
+                        "{shell:?} {vp_name}: pulling past top must produce rubber-band bounce"
+                    );
+                    let _ = ui.send_input(UiInput::ScrollEnd { x: sx, y: sy });
+                    let _ = ui.settle();
+                    assert_eq!(
+                        ui.state.shell_scroll.overscroll.offset, 0.0,
+                        "{shell:?} {vp_name}: bounce must settle cleanly to 0"
+                    );
+                    assert!(!ui.state.shell_scroll.is_animating());
+
+                    // 2. When content overflows viewport, a quick flick coasts kinetically and settles.
+                    if area.max_scroll() > 40.0 {
+                        let _ = ui.send_input(UiInput::TouchDown { x: sx, y: sy });
+                        for _ in 0..3 {
+                            let _ = ui.tick_agent(16, true);
+                            let _ = ui.send_input(UiInput::Scroll {
+                                x: sx,
+                                y: sy,
+                                dx: 0.0,
+                                dy: 30.0,
+                            });
+                        }
+                        let pos_on_release = ui.state.shell_scroll.pos;
+                        let _ = ui.send_input(UiInput::ScrollEnd { x: sx, y: sy });
+                        assert!(
+                            ui.state.shell_scroll.is_animating(),
+                            "{shell:?} {vp_name}: fast flick should launch kinetic coast"
+                        );
+                        let _ = ui.settle();
+                        assert!(
+                            ui.state.shell_scroll.pos >= pos_on_release,
+                            "{shell:?} {vp_name}: coast should advance or clamp at end"
+                        );
+                        assert!(!ui.state.shell_scroll.is_animating());
+                        let scrolled_tree = ui.inspect();
+                        let scrolled_lints = scrolled_tree.lints();
+                        assert!(
+                            scrolled_lints.is_empty(),
+                            "{shell:?} {vp_name} scrolled lints: {scrolled_lints:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn all_input_modalities_and_pure_rust_apps_files_modals_work_end_to_end_via_agent_protocol() {
+    let mut ui = make_seeded_mobile_ui();
+    ui.state.dashboard_open = false;
+    ui.state.motion.open_spring.snap(0.0);
+
+    // 1. Mobile portrait resize + hello via NDJSON protocol.
+    let hello = dispatch_line(&mut ui, r#"{"cmd":"hello"}"#);
+    assert!(matches!(hello, AgentReply::Hello { .. }));
+    let resize = dispatch_line(
+        &mut ui,
+        r#"{"cmd":"resize","width":412,"height":915,"scale":2.625,"insets":[36.0,0.0,28.0,0.0],"touch":true,"dark_mode":true}"#,
+    );
+    assert!(matches!(resize, AgentReply::Action { ok: true, .. }));
+
+    // 2. Touch tap activator to open dashboard.
+    let act_ref = ui
+        .inspect()
+        .find_id("activator")
+        .expect("activator present")
+        .ref_id
+        .clone();
+    let tap_reply = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"tap_ref","ref":"{act_ref}"}}"#),
+    );
+    assert!(matches!(tap_reply, AgentReply::Action { ok: true, .. }));
+    let _ = dispatch_line(&mut ui, r#"{"cmd":"settle"}"#);
+    assert!(ui.state.dashboard_open);
+
+    // 3. Open pure-Rust Apps modal via touch tap, scroll/fling through 48 apps, search text, close.
+    let apps_ref = ui
+        .inspect()
+        .find_id("apps:open")
+        .expect("apps button visible")
+        .ref_id
+        .clone();
+    let _ = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"tap_ref","ref":"{apps_ref}"}}"#),
+    );
+    let _ = dispatch_line(&mut ui, r#"{"cmd":"settle"}"#);
+    assert_eq!(ui.state.modal, ModalKind::Apps);
+
+    let apps_tree = ui.inspect();
+    assert!(
+        apps_tree.lints().is_empty(),
+        "Apps modal mobile portrait lints: {:?}",
+        apps_tree.lints()
+    );
+    let apps_area = apps_tree
+        .scroll_area("apps")
+        .expect("apps scroll area registered");
+    assert!(apps_area.max_scroll() > 0.0);
+
+    let ax = apps_area.viewport[0] + apps_area.viewport[2] * 0.5;
+    let ay = apps_area.viewport[1] + apps_area.viewport[3] * 0.5;
+    let _ = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"touch_down","x":{ax},"y":{ay}}}"#),
+    );
+    for _ in 0..3 {
+        let _ = dispatch_line(&mut ui, r#"{"cmd":"tick","dt_ms":16,"gpu":true}"#);
+        let _ = dispatch_line(
+            &mut ui,
+            &format!(r#"{{"cmd":"scroll","x":{ax},"y":{ay},"dx":0.0,"dy":32.0}}"#),
+        );
+    }
+    let _ = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"scroll_end","x":{ax},"y":{ay}}}"#),
+    );
+    let _ = dispatch_line(&mut ui, r#"{"cmd":"settle"}"#);
+    assert!(ui.state.apps_scroll.pos > 0.0);
+
+    // Tap search bar -> triggers mobile text input flag -> TypeText filters catalog.
+    let search_ref = ui
+        .inspect()
+        .find_id("apps:search")
+        .expect("apps search bar")
+        .ref_id
+        .clone();
+    let _ = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"tap_ref","ref":"{search_ref}"}}"#),
+    );
+    assert!(ui.wants_text_input());
+    let _ = dispatch_line(&mut ui, r#"{"cmd":"type_text","text":"App 1"}"#);
+    assert_eq!(ui.state.apps.search_query, "App 1");
+
+    // Keyboard Escape closes modal cleanly.
+    let _ = ui.send_input(UiInput::KeyPress {
+        key: KeyCode::Escape,
+        mods: Modifiers::NONE,
+    });
+    assert_eq!(ui.state.modal, ModalKind::None);
+
+    // 4. Open pure-Rust Files modal on mobile landscape, verify 0 lints and kinetic scroll.
+    let _ = dispatch_line(
+        &mut ui,
+        r#"{"cmd":"resize","width":915,"height":412,"scale":2.625,"insets":[0.0,36.0,24.0,36.0],"touch":true,"dark_mode":true}"#,
+    );
+    let files_ref = ui
+        .inspect()
+        .find_id("files:open")
+        .expect("files button visible on landscape")
+        .ref_id
+        .clone();
+    let _ = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"tap_ref","ref":"{files_ref}"}}"#),
+    );
+    // Simulate host delivering the browse response for the seeded 32 entries.
+    ui.state.files.loading = false;
+    let _ = dispatch_line(&mut ui, r#"{"cmd":"settle"}"#);
+    assert_eq!(ui.state.modal, ModalKind::Files);
+    let files_tree = ui.inspect();
+    assert!(
+        files_tree.lints().is_empty(),
+        "Files modal mobile landscape lints: {:?}",
+        files_tree.lints()
+    );
+    let files_area = files_tree
+        .scroll_area("files")
+        .expect("files scroll area registered");
+    assert!(files_area.max_scroll() > 0.0);
+
+    // Touch drag-scroll + kinetic fling inside Files modal.
+    let fx = files_area.viewport[0] + files_area.viewport[2] * 0.5;
+    let fy = files_area.viewport[1] + files_area.viewport[3] * 0.5;
+    let _ = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"touch_down","x":{fx},"y":{fy}}}"#),
+    );
+    for _ in 0..3 {
+        let _ = dispatch_line(&mut ui, r#"{"cmd":"tick","dt_ms":16,"gpu":true}"#);
+        let _ = dispatch_line(
+            &mut ui,
+            &format!(r#"{{"cmd":"scroll","x":{fx},"y":{fy},"dx":0.0,"dy":28.0}}"#),
+        );
+    }
+    let _ = dispatch_line(
+        &mut ui,
+        &format!(r#"{{"cmd":"scroll_end","x":{fx},"y":{fy}}}"#),
+    );
+    let _ = dispatch_line(&mut ui, r#"{"cmd":"settle"}"#);
+    assert!(ui.state.files_scroll.pos > 0.0);
+
+    // 5. Gamepad navigation closes modal and switches tabs cleanly.
+    let _ = ui.send_input(UiInput::PadPress(PadButton::East));
+    assert_eq!(ui.state.modal, ModalKind::None);
+    let tab_before = ui.state.active_tab;
+    let _ = ui.send_input(UiInput::PadPress(PadButton::R1));
+    assert_ne!(ui.state.active_tab, tab_before);
+}
+
+#[test]
+fn hidpi_gpu_glyphs_rasterize_at_physical_device_pixel_density() {
+    let mut ui_1x = SelkiesUi::demo_web();
+    ui_1x.state.dashboard_open = true;
+    ui_1x.state.motion.open_spring.snap(1.0);
+    selkies_ui::font::invalidate_gpu_atlas();
+    let _ = ui_1x.resize(DisplayMetrics {
+        width: 390,
+        height: 844,
+        scale: 1.0,
+        insets: [48.0, 0.0, 34.0, 0.0],
+        touch: true,
+        dark_mode: true,
+    });
+    let frame_1x = ui_1x.draw_gpu();
+    let max_glyph_h_1x = frame_1x
+        .uploads
+        .iter()
+        .filter_map(|u| match u {
+            UiTextureUpload::SubRect { height, .. } => Some(*height),
+            UiTextureUpload::Full { .. } => None,
+        })
+        .max()
+        .unwrap_or(0);
+
+    let mut ui_3x = SelkiesUi::demo_web();
+    ui_3x.state.dashboard_open = true;
+    ui_3x.state.motion.open_spring.snap(1.0);
+    selkies_ui::font::invalidate_gpu_atlas();
+    let _ = ui_3x.resize(DisplayMetrics {
+        width: 390,
+        height: 844,
+        scale: 3.0,
+        insets: [48.0, 0.0, 34.0, 0.0],
+        touch: true,
+        dark_mode: true,
+    });
+    let frame_3x = ui_3x.draw_gpu();
+    let max_glyph_h_3x = frame_3x
+        .uploads
+        .iter()
+        .filter_map(|u| match u {
+            UiTextureUpload::SubRect { height, .. } => Some(*height),
+            UiTextureUpload::Full { .. } => None,
+        })
+        .max()
+        .unwrap_or(0);
+
+    assert!(
+        max_glyph_h_1x > 0 && max_glyph_h_3x >= max_glyph_h_1x * 2,
+        "3x DPR GPU glyphs must rasterize at physical density (1x max_h={max_glyph_h_1x}, 3x max_h={max_glyph_h_3x})"
+    );
+}
