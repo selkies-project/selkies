@@ -238,8 +238,8 @@ starting the server via `selkies qemu --print-selkies-env`:
     `--microphone` is requested.
   - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
     device of the guest's [camera](#webcam).
-  - Hides clipboard automatically when `--no-clipboard` is passed, or when QEMU
-    has neither device of the [guest's agent](#guest-agent). Pictures
+  - Hides clipboard automatically when `--no-clipboard` is passed, or, with
+    `--qmp`, when QEMU has neither device of the [guest's agent](#guest-agent). Pictures
     (`SELKIES_ENABLE_BINARY_CLIPBOARD`) are locked off without the `dbus` one.
   - Turns uploads on (`SELKIES_FILE_TRANSFERS=upload`) in integrated mode with
     the `dbus` device of the guest's agent.
@@ -313,7 +313,9 @@ selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --au
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
 for a direct P2P listener address, or `--dbus-fd N` when a launcher (such as
-`virDomainOpenGraphicsFD`) passes an already-connected socket descriptor.
+`virDomainOpenGraphicsFD`) passes an already-connected socket descriptor. Such a
+descriptor serves one connection, so QEMU is not probed over it, and uploads,
+pictures in the clipboard, and the webcam stay off.
 
 ### Mode 3: Attach to an external Wayland compositor (`--attach`)
 
@@ -323,9 +325,15 @@ another Wayland compositor for debugging), use `--print-selkies-env` and
 
 ```sh
 eval "$(selkies qemu --print-selkies-env --qmp /run/user/$UID/qemu-qmp.sock --wait)"
-selkies --wayland &
-selkies qemu --attach --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
+selkies --wayland --wayland-socket-index 7 --basic-auth-password=mypasswd &
+until [ -S "$XDG_RUNTIME_DIR/wayland-7" ]; do sleep 0.2; done
+selkies qemu --wayland-display wayland-7 --qmp /run/user/$UID/qemu-qmp.sock --wait \
+  --audio-sink output
 ```
+
+The socket is named on both sides, since the server takes the first free one
+from `wayland-1` on and `--attach` alone looks for `wayland-0`, which on a
+desktop is the desktop's own.
 
 Run `selkies qemu --help` for every option and environment variable.
 
