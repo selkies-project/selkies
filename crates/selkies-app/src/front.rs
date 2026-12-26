@@ -43,6 +43,7 @@ use selkies_client_core::input::{
 use selkies_client_core::monitors::{
     DISPLAYS, DisplayGeometry, MonitorTopology, PRIMARY_DISPLAY_ID, displays_of,
 };
+use selkies_client_core::seamless::{Applied, RemoteDesktop};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
     AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, EncodedJpegStripe,
@@ -57,7 +58,7 @@ use selkies_sealskin::{
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
     SessionSnapshot, ShellPolicy, StreamKind, TelemetrySnapshot, TransportKind, UI_ABI_VERSION,
-    UiCommand, UiShellId, ViewerGrants,
+    UiCommand, UiShellId, ViewerGrants, WmAction,
 };
 use selkies_ui::input::{DisplayMetrics, UiInput};
 use selkies_ui::runtime::SelkiesUi;
@@ -82,6 +83,43 @@ use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
     parse_grab_shortcut,
 };
+
+/// What a host that cannot place its windows on its user's desktop says of seamless mode.
+pub const NO_PLACES: &str = "no_window_places";
+
+/// Seamless mode as the session and the host stand: what a switch for it shows, and the session's
+/// windows while it is on.
+#[derive(Debug, Default)]
+pub struct Seamless {
+    /// Whether the user wants the session's windows as windows of their own.
+    pub wanted: bool,
+    /// The session's windows, once the server has told of them; `None` while the mode is off.
+    pub desktop: Option<RemoteDesktop>,
+    /// Counts the lists applied, so that the host sees a change.
+    pub revision: u64,
+    /// The host's reason why it cannot, a key as the server's are.
+    pub host_refusal: Option<&'static str>,
+    /// The reason the server gave last.
+    server_refusal: Option<String>,
+}
+
+/// A refusal's key in words.
+#[must_use]
+pub fn seamless_reason(key: &str) -> &'static str {
+    match key {
+        NO_PLACES => {
+            "On a Wayland desktop the client has to be started with --seamless for this mode"
+        }
+        "not_connected" => "No session is connected",
+        "viewer" => "Only the session's controller can show its windows",
+        "no_window_manager" => {
+            "This session runs a desktop of its own, not Selkies' window manager"
+        }
+        "secondary_display" => "Only the first display's windows can be shown",
+        "too_many_clients" => "Too many clients show this session's windows already",
+        _ => "This session cannot show its windows as windows of their own",
+    }
+}
 
 /// Interval between background live session screenshot refreshes while the Hub is visible.
 const HUB_PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -430,6 +468,10 @@ pub struct FrontController {
     pub pin_store: Arc<FilePinStore>,
     /// Latest decoded RGBA8 video frame ready for compositing.
     pub latest_video: Option<DecodedFrame>,
+    /// Counts the pictures and still tiles shown, so that a host sees a new one.
+    pub pictures: u64,
+    /// Seamless mode.
+    pub seamless: Seamless,
     /// Pending SealSkin launch configuration when started via `--sealskin` or handoff.
     pub sealskin_launch: Option<SealSkinLaunchConfig>,
     /// The certificate its user is asked about, and what waits for the answer.
@@ -586,6 +628,8 @@ impl FrontController {
             vault,
             pin_store,
             latest_video: None,
+            pictures: 0,
+            seamless: Seamless::default(),
             sealskin_launch: None,
             certificate_question: None,
             transport_in_use: None,
@@ -1202,6 +1246,7 @@ impl FrontController {
         if let Some(session) = self.session.take() {
             let _ = session.cmd_tx.try_send(SessionCommand::Disconnect);
         }
+        self.end_seamless();
         self.active_sealskin_session_id = None;
         self.latest_video = None;
         self.still_overlay.clear();
@@ -1270,7 +1315,7 @@ impl FrontController {
             metrics.scale,
         );
 
-        if self.mode == FrontMode::Streaming {
+        if self.mode == FrontMode::Streaming && self.seamless.desktop.is_none() {
             let (ew, eh) = self.topology.primary().aligned_stream_size();
             self.send_control(encoder::resize(ew, eh));
         }
@@ -1283,7 +1328,9 @@ impl FrontController {
                 self.vault.prefs.active_shell = shell;
                 let _ = self.vault.save_prefs();
             }
+            UiCommand::SetDisplayMode(DisplayMode::Seamless) => self.start_seamless(),
             UiCommand::SetDisplayMode(mode) => {
+                self.end_seamless();
                 let fs = mode == DisplayMode::Fullscreen;
                 self.grab.set_fullscreen(fs);
                 self.pending_actions.push(WindowAction::SetFullscreen(fs));
@@ -1361,9 +1408,7 @@ impl FrontController {
                 }
             }
             UiCommand::WmAction(action) => {
-                if let Ok(json) = serde_json::to_string(&action) {
-                    self.send_control(format!("wm,{json}"));
-                }
+                self.send_wm_action(action);
             }
             UiCommand::Disconnect => {
                 self.disconnect();
@@ -1994,6 +2039,7 @@ impl FrontController {
         if let Some(frame) = newest_frame {
             self.sync_primary_stream_size(frame.width, frame.height);
             self.latest_video = Some(frame);
+            self.pictures = self.pictures.wrapping_add(1);
             needs_redraw = true;
         }
 
@@ -2250,6 +2296,7 @@ impl FrontController {
                 true
             }
             SessionUpdate::ConnectionFailed(err) => {
+                self.end_seamless();
                 self.session = None;
                 self.mode = FrontMode::Error(err.clone());
                 self.ui.state.snapshot.status = ConnectionStatus::Failed;
@@ -2284,12 +2331,14 @@ impl FrontController {
                         self.mode = FrontMode::Streaming;
                     }
                     ConnectionStatus::Disconnected => {
+                        self.end_seamless();
                         self.mode = FrontMode::Hub;
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                         self.pending_actions
                             .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                     }
                     ConnectionStatus::Failed => {
+                        self.end_seamless();
                         self.mode = FrontMode::Error("session closed unexpectedly".to_owned());
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                         self.pending_actions
@@ -2308,6 +2357,9 @@ impl FrontController {
             }
             SessionUpdate::RoleChanged(role) => {
                 self.ui.state.snapshot.role = role;
+                if role != SessionRole::Controller && self.seamless.wanted {
+                    self.refuse_seamless("viewer");
+                }
                 self.ui.mark_dirty();
                 true
             }
@@ -2337,6 +2389,7 @@ impl FrontController {
                     log::debug!(target: "front", "ignoring still-overlay update error: {err}");
                     false
                 } else {
+                    self.pictures = self.pictures.wrapping_add(1);
                     true
                 }
             }
@@ -2625,6 +2678,9 @@ impl FrontController {
             text
         };
 
+        if let Some(payload) = action.strip_prefix("windows,") {
+            return self.apply_windows_json(payload);
+        }
         if let Some(payload) = action.strip_prefix("apps_state,") {
             return self.apply_apps_state_json(payload);
         }
@@ -2642,6 +2698,111 @@ impl FrontController {
         }
         log::debug!(target: "front", "received control text ({} bytes)", text.len());
         false
+    }
+
+    /// Why the session's windows cannot be shown as windows of their own right now, as a key that
+    /// [`seamless_reason`] puts in words; `None` where the user can switch it on.
+    #[must_use]
+    pub fn seamless_refusal(&self) -> Option<&str> {
+        if !self.ui.state.snapshot.capabilities.supports_seamless {
+            return Some("unsupported");
+        }
+        if let Some(reason) = self.seamless.host_refusal {
+            return Some(reason);
+        }
+        if self.session.is_none() {
+            return Some("not_connected");
+        }
+        if self.ui.state.snapshot.role != SessionRole::Controller {
+            return Some("viewer");
+        }
+        self.seamless.server_refusal.as_deref()
+    }
+
+    /// The width and height of the session's picture, which pointer positions count in.
+    #[must_use]
+    pub fn stream_size(&self) -> (i32, i32) {
+        let primary = self.topology.primary();
+        let side = |pixels: u32| i32::try_from(pixels.max(1)).unwrap_or(i32::MAX);
+        (side(primary.physical_width), side(primary.physical_height))
+    }
+
+    /// Asks the server for its windows; the host opens one for each once the first list is here.
+    /// A server that refused before is asked again, since what its session runs can have changed.
+    pub fn start_seamless(&mut self) {
+        self.seamless.server_refusal = None;
+        if let Some(reason) = self.seamless_refusal() {
+            let reason = reason.to_owned();
+            self.refuse_seamless(&reason);
+            return;
+        }
+        self.seamless.wanted = true;
+        self.ui.state.snapshot.display_mode = DisplayMode::Seamless;
+        self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+    }
+
+    /// Goes back to one window for the whole session.
+    pub fn end_seamless(&mut self) {
+        if !std::mem::take(&mut self.seamless.wanted) {
+            return;
+        }
+        self.seamless.desktop = None;
+        self.seamless.revision = self.seamless.revision.wrapping_add(1);
+        if self.ui.state.snapshot.display_mode == DisplayMode::Seamless {
+            self.ui.state.snapshot.display_mode = DisplayMode::Windowed;
+        }
+        self.send_wm_action(WmAction::SetMode(DisplayMode::Windowed));
+        self.ui.mark_dirty();
+    }
+
+    fn refuse_seamless(&mut self, reason: &str) {
+        self.end_seamless();
+        if self.ui.state.snapshot.display_mode == DisplayMode::Seamless {
+            self.ui.state.snapshot.display_mode = DisplayMode::Windowed;
+        }
+        self.ui
+            .state
+            .push_toast(ToastLevel::Warn, seamless_reason(reason).to_owned(), 6000);
+        self.ui.mark_dirty();
+    }
+
+    /// Sends one request to the session's window manager.
+    pub fn send_wm_action(&self, action: WmAction) {
+        if let Ok(json) = serde_json::to_string(&action) {
+            self.send_control(format!("wm,{json}"));
+        }
+    }
+
+    /// Follows the server's window list. A change that never came is made good by asking for the
+    /// whole list again; one that arrives after the mode has ended is dropped.
+    fn apply_windows_json(&mut self, json: &str) -> bool {
+        if !self.seamless.wanted {
+            return false;
+        }
+        let mut desktop = self.seamless.desktop.take().unwrap_or_default();
+        let applied = desktop.apply(json);
+        if desktop.is_known() {
+            self.seamless.desktop = Some(desktop);
+        }
+        match applied {
+            Ok(Applied::Current) => {}
+            Ok(Applied::Lost) => {
+                log::debug!(target: "front", "a change of the window list is missing; asking again");
+                self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+                return false;
+            }
+            Ok(Applied::Unavailable(reason)) => {
+                self.refuse_seamless(&reason);
+                self.seamless.server_refusal = Some(reason);
+                return true;
+            }
+            Err(error) => {
+                log::warn!(target: "front", "window list not understood: {error}");
+                return false;
+            }
+        }
+        self.seamless.revision = self.seamless.revision.wrapping_add(1);
+        true
     }
 
     /// Merges server-reported `apps_state,{installed, jobs}` into [`UiState::apps`].

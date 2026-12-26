@@ -24,6 +24,7 @@ pub mod input;
 pub mod link;
 pub mod monitors;
 pub mod rtc;
+pub mod seamless;
 pub mod tls;
 pub mod transport;
 pub mod types;

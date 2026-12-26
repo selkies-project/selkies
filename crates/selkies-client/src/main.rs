@@ -41,6 +41,7 @@ struct LaunchArgs {
     shell: Option<UiShellId>,
     fullscreen: bool,
     grab_shortcut: Option<String>,
+    seamless: bool,
 }
 
 /// Parsed CLI invocation intent for `selkies-client`.
@@ -89,6 +90,7 @@ fn usage_text() -> String {
          \x20 --launch <app_id>         SealSkin app ID to launch immediately\n\
          \x20 --shell <tactile|aura|vector01|pulse>\n\
          \x20 --fullscreen              Start directly in borderless fullscreen\n\
+         \x20 --seamless                Show the session's windows as windows of this desktop\n\
          \x20 --grab-shortcut <spec>    Keyboard grab/fullscreen release chord (default: Ctrl+Alt+G)\n\
          \x20 --data-dir <dir>          Override encrypted vault and preferences directory",
         name = info.name,
@@ -140,6 +142,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
     let mut launch_app: Option<String> = None;
     let mut shell: Option<UiShellId> = None;
     let mut fullscreen = false;
+    let mut seamless = false;
     let mut grab_shortcut: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut register = false;
@@ -155,6 +158,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
             "--unregister-handlers" => unregister = true,
             "--dry-run" => dry_run = true,
             "--fullscreen" => fullscreen = true,
+            "--seamless" => seamless = true,
             "--connect" => {
                 let val = next_value(&mut args, "--connect")?;
                 connect_url = Some(val);
@@ -362,6 +366,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         shell,
         fullscreen,
         grab_shortcut,
+        seamless,
     })))
 }
 
@@ -451,6 +456,7 @@ fn main() -> ExitCode {
                 shell,
                 fullscreen,
                 grab_shortcut,
+                seamless,
             } = *launch;
             #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
             {
@@ -461,6 +467,7 @@ fn main() -> ExitCode {
                     shell,
                     fullscreen,
                     grab_shortcut,
+                    seamless,
                 };
                 match selkies_app::desktop::run_desktop_app(cfg) {
                     Ok(()) => ExitCode::SUCCESS,
@@ -479,6 +486,7 @@ fn main() -> ExitCode {
                     shell,
                     fullscreen,
                     grab_shortcut,
+                    seamless,
                 );
                 eprintln!("desktop window runner is unavailable on mobile/wasm targets");
                 ExitCode::FAILURE
@@ -533,6 +541,7 @@ mod tests {
                 "--shell",
                 "aura",
                 "--fullscreen",
+                "--seamless",
                 "--grab-shortcut",
                 "Right Ctrl",
                 "--data-dir",
@@ -554,6 +563,7 @@ mod tests {
                 );
                 assert_eq!(args.shell, Some(UiShellId::Aura));
                 assert!(args.fullscreen);
+                assert!(args.seamless);
                 assert_eq!(args.grab_shortcut.as_deref(), Some("Right Ctrl"));
                 assert_eq!(args.data_dir, Some(PathBuf::from("/tmp/selkies-test")));
             }

@@ -75,7 +75,7 @@ use winit::event::{
     DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton as WinitMouseButton,
     MouseScrollDelta, Touch, TouchPhase, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{
     CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
@@ -88,7 +88,7 @@ use crate::chrome::{
     composite_frame,
 };
 use crate::front::{
-    FrontController, FrontMode, RemoteCursorUpdate, SealSkinLaunchConfig, WindowAction,
+    FrontController, FrontMode, NO_PLACES, RemoteCursorUpdate, SealSkinLaunchConfig, WindowAction,
 };
 use crate::gamepad_io::GamepadEngine;
 #[cfg(not(any(
@@ -98,6 +98,7 @@ use crate::gamepad_io::GamepadEngine;
     target_family = "wasm"
 )))]
 use crate::gpu_gl::{GlPresentFrame, GlPresenter, VideoZoomState};
+use crate::seamless::SeamlessHost;
 use crate::vault::{ClientVault, resolve_data_dir};
 
 /// Default logical width of the primary desktop window.
@@ -142,6 +143,8 @@ pub struct DesktopLaunchConfig {
     pub fullscreen: bool,
     /// Optional grab shortcut override (`--grab-shortcut`).
     pub grab_shortcut: Option<String>,
+    /// Show the session's windows as windows of their own once connected (`--seamless`).
+    pub seamless: bool,
 }
 
 /// Active presentation backend for the primary desktop window.
@@ -317,6 +320,10 @@ struct DesktopApp {
     last_tick: Instant,
     last_clipboard_poll: Instant,
     prev_mode: FrontMode,
+    /// The session's windows as local ones, while seamless mode is on.
+    seamless: Option<SeamlessHost>,
+    /// Whether the controls were open, which in seamless mode brings this window back.
+    controls_open: bool,
 }
 
 impl DesktopApp {
@@ -364,6 +371,8 @@ impl DesktopApp {
             last_tick: Instant::now(),
             last_clipboard_poll: Instant::now(),
             prev_mode,
+            seamless: None,
+            controls_open: false,
         })
     }
 
@@ -399,6 +408,59 @@ impl DesktopApp {
         }
     }
 
+    /// Opens, follows, and ends the session's own windows as the controller has them.
+    fn sync_seamless(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(primary) = self.primary.as_ref() else {
+            return;
+        };
+        let window = Arc::clone(&primary.window);
+        if self.front.seamless.desktop.is_none() {
+            if let Some(host) = self.seamless.take() {
+                host.end(&window);
+                let size = window.inner_size();
+                self.handle_primary_event(event_loop, WindowEvent::Resized(size));
+            }
+            return;
+        }
+        if self.seamless.is_none() {
+            match SeamlessHost::new(&window, &self.front) {
+                Ok(host) => self.seamless = Some(host),
+                Err(error) => {
+                    log::warn!(target: "desktop", "seamless mode has nothing to draw with: {error}");
+                    self.front.end_seamless();
+                    return;
+                }
+            }
+        }
+        if let Some(host) = self.seamless.as_mut() {
+            host.update(event_loop, &mut self.front);
+        }
+        self.sync_seamless_cursor();
+        let open = self.front.ui.state.dashboard_open;
+        if open && !self.controls_open {
+            window.set_minimized(false);
+            window.focus_window();
+        }
+        self.controls_open = open;
+    }
+
+    /// Gives the session's pointer to its own windows that do not have it yet.
+    fn sync_seamless_cursor(&mut self) {
+        if let (Some(host), Some(primary)) = (self.seamless.as_mut(), self.primary.as_ref()) {
+            host.set_cursor(|window| match &primary.active_remote_cursor {
+                ActiveRemoteCursor::Hidden => window.set_cursor_visible(false),
+                ActiveRemoteCursor::Default => {
+                    window.set_cursor_visible(true);
+                    window.set_cursor(CursorIcon::Default);
+                }
+                ActiveRemoteCursor::Custom { cursor, .. } => {
+                    window.set_cursor_visible(true);
+                    window.set_cursor(cursor.clone());
+                }
+            });
+        }
+    }
+
     fn process_window_actions(&mut self, event_loop: &ActiveEventLoop) {
         let actions = self.front.drain_window_actions();
         for action in actions {
@@ -429,6 +491,9 @@ impl DesktopApp {
                     }
                 }
                 WindowAction::SetRemoteCursor(update) => {
+                    if let Some(host) = self.seamless.as_mut() {
+                        host.cursor_changed();
+                    }
                     if let Some(p) = self.primary.as_mut() {
                         match update {
                             RemoteCursorUpdate::Default => {
@@ -1602,6 +1667,9 @@ impl ApplicationHandler for DesktopApp {
         if self.primary.is_some() {
             return;
         }
+        if !places_windows(event_loop) {
+            self.front.seamless.host_refusal = Some(NO_PLACES);
+        }
         let attrs = window_identity(Window::default_attributes())
             .with_title(self.front.stream_title())
             .with_decorations(false)
@@ -1675,6 +1743,16 @@ impl ApplicationHandler for DesktopApp {
             self.handle_primary_event(event_loop, event);
         } else if self.secondaries.contains_key(&window_id) {
             self.handle_secondary_event(window_id, event);
+        } else if let Some(host) = self.seamless.as_mut().filter(|h| h.owns(window_id)) {
+            match event {
+                WindowEvent::KeyboardInput { event, .. } => self.handle_primary_key_event(&event),
+                WindowEvent::ModifiersChanged(mods) => {
+                    if let Some(p) = self.primary.as_mut() {
+                        p.modifiers = mods.state();
+                    }
+                }
+                event => host.event(window_id, &event, &mut self.front),
+            }
         }
         self.process_window_actions(event_loop);
     }
@@ -1748,6 +1826,9 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             self.prev_mode = self.front.mode.clone();
+            if streaming && self.launch.seamless {
+                self.front.start_seamless();
+            }
             self.sync_primary_cursor();
             primary_dirty = true;
         }
@@ -1773,6 +1854,7 @@ impl ApplicationHandler for DesktopApp {
         }
 
         self.process_window_actions(event_loop);
+        self.sync_seamless(event_loop);
 
         if primary_dirty || self.front.ui.changed() {
             self.sync_primary_cursor();
@@ -1803,7 +1885,13 @@ impl ApplicationHandler for DesktopApp {
 
 /// Launches the native borderless multi-window desktop Selkies client.
 pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> {
-    let event_loop = EventLoop::new().map_err(|e| DesktopError::EventLoop(e.to_string()))?;
+    let mut builder = EventLoop::builder();
+    if config.seamless {
+        prefer_places(&mut builder);
+    }
+    let event_loop = builder
+        .build()
+        .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
     let mut app = DesktopApp::new(config)?;
     event_loop
         .run_app(&mut app)
@@ -1840,6 +1928,33 @@ const fn wheel_pixels(delta: MouseScrollDelta) -> (f32, f32) {
         MouseScrollDelta::PixelDelta(pos) => (-(pos.x as f32), -(pos.y as f32)),
     }
 }
+
+/// Whether a program may say where on the desktop its windows stand, which seamless mode needs:
+/// everywhere but in a Wayland client.
+#[cfg(target_os = "linux")]
+fn places_windows(event_loop: &ActiveEventLoop) -> bool {
+    use winit::platform::x11::ActiveEventLoopExtX11;
+    event_loop.is_x11()
+}
+
+/// See the Linux form.
+#[cfg(not(target_os = "linux"))]
+fn places_windows(_event_loop: &ActiveEventLoop) -> bool {
+    true
+}
+
+/// On a Wayland desktop with an X server beside it, takes the X server, where windows have places.
+#[cfg(target_os = "linux")]
+fn prefer_places(builder: &mut EventLoopBuilder<()>) {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
+        builder.with_x11();
+    }
+}
+
+/// See the Linux form.
+#[cfg(not(target_os = "linux"))]
+fn prefer_places(_builder: &mut EventLoopBuilder<()>) {}
 
 fn apply_cursor_grab(window: &Window, grabbed: bool, current: &mut bool) {
     if grabbed == *current {

@@ -33,6 +33,8 @@ pub mod gpu_gl;
 pub mod handlers;
 pub mod keep;
 pub mod mobile;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+pub mod seamless;
 pub mod vault;
 
 pub use selkies_ui::contract::{ClientCapabilities, ShellPolicy};
