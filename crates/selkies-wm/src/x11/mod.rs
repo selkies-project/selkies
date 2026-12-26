@@ -59,8 +59,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use pixelflux::wm::{
-    Command, DesktopView, Event, Extents, Frame, KeyEvent, Modifiers, OutputInfo, PointerEvent, PointerKind,
-    Rect, Request, ResizeEdge, Size, SizeHints, States, Transform, Under, Verdict, WindowId, WindowPolicy,
+    Command, DesktopView, Event, Extents, Frame, KeyEvent, Modifiers, OutputInfo, POPUP_IDS, PointerEvent,
+    PointerKind, PopupView, Rect, Request, ResizeEdge, Size, SizeHints, States, Transform, Under, Verdict,
+    WindowId, WindowPolicy, WindowType,
 };
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
@@ -284,6 +285,15 @@ struct Client {
     net_states: Vec<xproto::Atom>,
 }
 
+/// A mapped override-redirect window, which the manager leaves alone and only describes.
+struct Popup {
+    window: Window,
+    /// In the server's pixels.
+    pixels: Rect,
+    window_type: WindowType,
+    parent: Option<WindowId>,
+}
+
 /// The handle the server keeps: stopping it ends the manager's thread.
 pub struct ManagerHandle {
     running: Arc<AtomicBool>,
@@ -416,6 +426,9 @@ pub struct Manager {
     /// Whether the pointer is grabbed for a move or resize a client asked for through
     /// `_NET_WM_MOVERESIZE`, where no frame press holds it; released with the engine's grab.
     moveresize_grab: bool,
+    /// The mapped override-redirect windows of other clients, in the order they were mapped,
+    /// which is the order they lie in as long as none restacks itself.
+    popups: Vec<Popup>,
     /// What other threads ask ([`Remote`]) and the pipe that wakes the loop for them; absent
     /// until [`spawn`] hands them over.
     queries: Option<(mpsc::Receiver<Ask>, UnixStream)>,
@@ -705,6 +718,7 @@ impl Manager {
             last_time: x11rb::CURRENT_TIME,
             event_time: x11rb::CURRENT_TIME,
             deferred: VecDeque::new(),
+            popups: Vec::new(),
             focus_time: x11rb::CURRENT_TIME,
             focus: None,
             focus_handoff: None,
@@ -939,7 +953,9 @@ impl Manager {
         for ask in asked {
             match ask {
                 Ask::View(reply) => {
-                    let _ = reply.send(self.engine.view());
+                    let mut view = self.engine.view();
+                    view.popups = self.popup_views();
+                    let _ = reply.send(view);
                 }
                 Ask::Request(id, request, reply) => {
                     let managed = self.by_id.contains_key(&id);
@@ -1265,6 +1281,9 @@ impl Manager {
                 continue;
             };
             if attributes.override_redirect || attributes.class == WindowClass::INPUT_ONLY {
+                if attributes.override_redirect && attributes.map_state == xproto::MapState::VIEWABLE {
+                    self.popup_mapped(window);
+                }
                 continue;
             }
             if attributes.map_state != xproto::MapState::VIEWABLE {
@@ -1281,6 +1300,64 @@ impl Manager {
             self.manage(window);
         }
         let _ = self.conn.flush();
+    }
+
+    /// Remember an override-redirect window another client mapped, for the view. The manager's
+    /// own frames and overlays carry the flag too and are left out, as is a window that only
+    /// takes input. One that names no parent belongs to the focused window, whose click or key
+    /// opened it.
+    fn popup_mapped(&mut self, window: Window) {
+        if self.popups.iter().any(|p| p.window == window)
+            || window == self.check_window
+            || self.client_of_window(window).is_some()
+            || self.overlays.values().any(|o| o.window == window)
+        {
+            return;
+        }
+        let (Ok(geometry), Ok(attributes)) = (
+            self.conn.get_geometry(window),
+            self.conn.get_window_attributes(window),
+        ) else {
+            return;
+        };
+        let (Ok(geometry), Ok(attributes)) = (geometry.reply(), attributes.reply()) else {
+            return;
+        };
+        if attributes.class == WindowClass::INPUT_ONLY {
+            return;
+        }
+        let border = 2 * i32::from(geometry.border_width);
+        let props = self.props();
+        let transient = props.transient_for(window);
+        let window_type = props.window_type(window, transient.is_some());
+        self.popups.push(Popup {
+            window,
+            pixels: Rect::new(
+                i32::from(geometry.x),
+                i32::from(geometry.y),
+                i32::from(geometry.width) + border,
+                i32::from(geometry.height) + border,
+            ),
+            window_type,
+            parent: transient
+                .and_then(|p| self.client_of_window(p))
+                .and_then(|p| self.id_of(p))
+                .or(self.focus),
+        });
+    }
+
+    /// The popups as the view describes them; a window's X id, which the protocol keeps below
+    /// 2^29, tells one from another.
+    fn popup_views(&self) -> Vec<PopupView> {
+        self.popups
+            .iter()
+            .map(|popup| PopupView {
+                id: POPUP_IDS | popup.window,
+                window_type: popup.window_type,
+                rect: self.to_logical(popup.pixels),
+                parent: popup.parent,
+            })
+            .collect()
     }
 
     fn id_of(&self, window: Window) -> Option<WindowId> {
@@ -2181,7 +2258,21 @@ impl Manager {
                     self.manage(e.window);
                 }
             }
+            XEvent::MapNotify(e) if e.override_redirect && e.event == self.root => {
+                self.popup_mapped(e.window)
+            }
+            XEvent::ConfigureNotify(e) if e.event == self.root => {
+                if let Some(popup) = self.popups.iter_mut().find(|p| p.window == e.window) {
+                    popup.pixels = Rect::new(
+                        i32::from(e.x),
+                        i32::from(e.y),
+                        i32::from(e.width) + 2 * i32::from(e.border_width),
+                        i32::from(e.height) + 2 * i32::from(e.border_width),
+                    );
+                }
+            }
             XEvent::UnmapNotify(e) => {
+                self.popups.retain(|p| p.window != e.window);
                 // One unmap reaches the manager twice, from the client's own StructureNotify and
                 // from its parent's SubstructureNotify; only the client's copy, or the synthetic
                 // one the ICCCM has a withdrawing client send to the root, is counted.
@@ -2203,6 +2294,7 @@ impl Manager {
                 self.dispatch(Event::Removed { id });
             }
             XEvent::DestroyNotify(e) => {
+                self.popups.retain(|p| p.window != e.window);
                 if let Some(id) = self.id_of(e.window) {
                     let mapped = self.clients[&e.window].mapped;
                     if mapped {

@@ -38,9 +38,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pixelflux::wm::{
-    Command, DesktopView, Event, Extents, Frame, KeyEvent, MenuEntryKind, MenuEntryView, MenuView, Modifiers,
-    OutputId, OutputInfo, PointerEvent, PointerKind, Rect, Request, ResizeEdge, Size, States, Transform,
-    Under, Verdict, WindowId, WindowInfo, WindowPolicy, WindowType, WindowView,
+    Command, DesktopView, DragView, Event, Extents, Frame, KeyEvent, MenuEntryKind, MenuEntryView, MenuView,
+    Modifiers, OutputId, OutputInfo, PointerEvent, PointerKind, Rect, Request, ResizeEdge, Size, States,
+    Transform, Under, Verdict, WindowId, WindowInfo, WindowPolicy, WindowType, WindowView,
 };
 
 use self::effects::{EffectKind, Effects};
@@ -5320,6 +5320,14 @@ impl WindowPolicy for Engine {
             desktop_count: self.desktop_count,
             current_desktop: self.current_desktop,
             menus: self.menu.as_ref().map(menu_views).unwrap_or_default(),
+            popups: Vec::new(),
+            drag: self.grab.as_ref().map(|grab| DragView {
+                window: grab.window,
+                edge: match grab.kind {
+                    GrabKind::Move => ResizeEdge::None,
+                    GrabKind::Resize(edge) => edge,
+                },
+            }),
         }
     }
 }
