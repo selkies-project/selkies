@@ -3065,6 +3065,7 @@ impl FrontController {
             self.counted = frame.serial();
             self.sync_primary_stream_size(frame.width, frame.height);
             self.stream_shows();
+            self.note_decoder(frame.backend);
             self.pictures = self.pictures.wrapping_add(1);
             needs_redraw |= takes;
         }

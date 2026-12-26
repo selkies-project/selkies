@@ -66,6 +66,21 @@ impl DecoderBackend {
         )
     }
 
+    /// What it is called by those who make it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::HardwareVaapi => "VA-API",
+            Self::HardwareNvdec => "NVDEC",
+            Self::HardwareVideoToolbox | Self::VideoToolbox => "VideoToolbox",
+            Self::HardwareMediaFoundation | Self::MediaFoundation => "Media Foundation",
+            Self::HardwareMediaCodec => "MediaCodec",
+            Self::FfmpegDynamic => "FFmpeg",
+            Self::SoftwareOpenH264 => "OpenH264",
+            Self::SoftwareJpeg => "JPEG",
+        }
+    }
+
     /// Returns a concise, stable human-readable identifier for logs and telemetry.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

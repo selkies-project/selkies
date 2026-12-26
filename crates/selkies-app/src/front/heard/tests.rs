@@ -205,3 +205,18 @@ fn a_server_gets_the_microphone_from_its_user_alone() {
     assert!(desk.microphone().is_empty());
     assert!(desk.front.vault.prefs.picks.is_empty());
 }
+
+#[test]
+fn the_decoder_stands_beside_the_encoder() {
+    use selkies_client_core::decode::DecoderBackend;
+    let mut desk = Desk::new("decoder");
+    desk.hear(r#"{"type":"stream_info","info":{"encoder":"NVENC","hardware":true}}"#);
+    desk.front.note_decoder(DecoderBackend::HardwareNvdec);
+    let shown = &desk.front.ui.state.stream_info;
+    assert_eq!(shown.encoder_name, "NVENC");
+    assert!(shown.decoder_name == "NVDEC" && shown.hardware_decode);
+    // A decoder that gave up hands over to another one.
+    desk.front.note_decoder(DecoderBackend::SoftwareOpenH264);
+    let shown = &desk.front.ui.state.stream_info;
+    assert!(shown.decoder_name == "OpenH264" && !shown.hardware_decode);
+}

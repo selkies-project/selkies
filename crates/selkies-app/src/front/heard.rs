@@ -17,6 +17,7 @@
 //! nothing of this device's by itself ([`crate::consent`]), so the user is asked, once for a session;
 //! after a yes the microphone is on while a program listens. A user who uses the switch has decided.
 
+use selkies_client_core::decode::DecoderBackend;
 use selkies_ui::contract::{ConnectionStatus, StreamKind, UiCommand};
 use selkies_ui::panels::View;
 use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample};
@@ -195,6 +196,17 @@ impl FrontController {
             self.ui.state.settings.hold(key, value.clone());
         }
         true
+    }
+
+    /// What decodes the picture here, which stands beside what encodes it.
+    pub(super) fn note_decoder(&mut self, decoder: DecoderBackend) {
+        let shown = &mut self.ui.state.stream_info;
+        if shown.decoder_name == decoder.name() && shown.hardware_decode == decoder.is_hardware() {
+            return;
+        }
+        decoder.name().clone_into(&mut shown.decoder_name);
+        shown.hardware_decode = decoder.is_hardware();
+        self.ui.mark_dirty();
     }
 
     /// Another connection, whose server has said nothing yet.
