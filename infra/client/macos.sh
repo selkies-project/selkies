@@ -31,10 +31,9 @@ rm -rf "${SRC}" "${WORK}/image"
 mkdir -p "${SRC}" "${WORK}/image"
 cp -a Cargo.toml Cargo.lock crates "${SRC}/"
 sh infra/packaging/stamp-version.sh "${SRC}" "${VERSION}"
-for arch in aarch64 x86_64; do
-    CARGO_TARGET_DIR="${WORK}/target" cargo build --profile "${PROFILE}" --locked -p selkies-client \
-        --target "${arch}-apple-darwin" --manifest-path "${SRC}/Cargo.toml"
-done
+# In one call, so that the two links, which take one processor each, run side by side
+CARGO_TARGET_DIR="${WORK}/target" cargo build --profile "${PROFILE}" --locked -p selkies-client \
+    --target aarch64-apple-darwin --target x86_64-apple-darwin --manifest-path "${SRC}/Cargo.toml"
 
 APP="${WORK}/image/Selkies Client.app"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
