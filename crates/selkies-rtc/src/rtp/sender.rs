@@ -1597,7 +1597,8 @@ impl RtpSender {
 
     /// Resend the last packet of the newest frame while the peer has not acknowledged it. Where
     /// the wire lost it, nothing says so before the screen changes again: the peer finds no gap to
-    /// NACK, and shows the change only for the key frame it asks for next.
+    /// NACK, and shows the change only for the key frame it asks for next. No NACK asked for it, so
+    /// it leaves the reserve of the budget to those that do (`FEC_RESERVE`).
     fn resend_end(&mut self, transport: &mut dyn SenderTransport, now: f64) {
         if self
             .frame_on_wire()
@@ -1609,8 +1610,10 @@ impl RtpSender {
         if !self.history.abandoned(seq)
             && let Some(packet) = self.history.get(seq).cloned()
             && self.fec.room(packet.payload.len(), true, now)
+            && self.retransmit(packet, transport, now)
         {
-            self.retransmit(packet, transport, now);
+            let delay = transport.send_delay();
+            self.history.repaired(seq, now + delay);
         }
     }
 

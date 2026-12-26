@@ -2352,6 +2352,11 @@ fn a_crossed_request_sends_the_end_of_an_unacknowledged_frame_again() {
     assert!(!s.pli());
     let again: Vec<_> = s.0.tr.rtp[sent.len()..].iter().map(number).collect();
     assert_eq!(again, [number(&sent[sent.len() - 1])]);
+    let last = u16::from_be_bytes(again[0]);
+    assert!(
+        !s.0.s.history.unrepaired(last, s.0.clock + 0.07, 0.1),
+        "a NACK within a round trip of it does not say that it was lost too"
+    );
 
     s.0.s.frame_handed = Some(40);
     s.0.s.frame_left = Some((40, s.0.clock));
