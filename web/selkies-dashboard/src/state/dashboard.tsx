@@ -37,6 +37,7 @@ import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPr
   displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
   setPageDisplayId, storedBool, type Renderable, type ServerSettings, storeItem } from "@/utils";
 import { getStorageAppName, isDisplayId } from "../../../selkies-web-core/lib/util.ts";
+import { dropKept, keepForReload, keptForReload } from "../../../selkies-web-core/lib/page-storage.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
 import { errorName, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 import { NO_GRANTS, isViewerGrants, type ViewerGrants } from "../../../selkies-web-core/lib/viewer-grants.ts";
@@ -213,6 +214,12 @@ function sendKeyEvent(type: string, key: string, code: string, state: Partial<He
   }));
 }
 
+/** Marks a page that goes to the primary display to open the grid there. */
+const GRID_ASKED_KEY = `${getStorageAppName()}_grid_asked`;
+/** Whether this load is that page. */
+const gridAsked = !isSecondaryDisplay && keptForReload("sessionStorage", GRID_ASKED_KEY) !== null;
+dropKept("sessionStorage", GRID_ASKED_KEY);
+
 /** Every side, with no screen to place the window on: what the arrows offer when nothing can be measured. */
 const ANY_SIDE: Placements = { up: null, down: null, left: null, right: null };
 
@@ -223,7 +230,8 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [isViewer, setIsViewer] = React.useState<boolean>(isViewerUrlMode);
   const [currentDisplayId, setCurrentDisplayId] = React.useState<string>(initialDisplayId);
   const [secondaryDisplay, setSecondaryDisplay] = React.useState<boolean>(isSecondaryDisplay);
-  const [gridView, setGridView] = React.useState(false);
+  const [gridView, setGridView] = React.useState(gridAsked);
+  // Asked for on another display's page; kept for the page's next load too, which is how the WebRTC client goes to the primary.
   const pendingGridView = React.useRef(false);
   // The grid goes with what it shows: the other displays, or this page's control of them.
   if (gridView && serverSettings && (isViewer || !renderable.secondScreen || hostDisplayCount(serverSettings) < 2)) setGridView(false);
@@ -350,6 +358,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         case "displayChanged":
           if (typeof message.displayId === "string" && isDisplayId(message.displayId)) {
             setPageDisplayId(message.displayId);
+            dropKept("sessionStorage", GRID_ASKED_KEY);
             setCurrentDisplayId(message.displayId);
             const targetSecondary = message.displayId !== "primary";
             setSecondaryDisplay(targetSecondary);
@@ -597,6 +606,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     }
     if (secondaryDisplay) {
       pendingGridView.current = true;
+      keepForReload("sessionStorage", GRID_ASKED_KEY, "true");
       post({ type: "switchDisplay", displayId: "primary" });
       return;
     }

@@ -172,8 +172,33 @@ async function fanMenuBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The grid asked for from another display, which over WebRTC a load of the page lies between. */
+async function gridReloadBlock(host: Host): Promise<Checks> {
+    const res = new Checks('host-monitors-grid-webrtc');
+    const { browser, page } = await open(host, { label: 'monitors-grid-webrtc', mode: 'webrtc' });
+    try {
+        await pickDisplay(page, 'Display 2');
+        await sleep(4000);
+        await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
+        const at = await page.locator('.display-switch-trigger').innerText();
+        await pickDisplay(page, 'grid');
+        await sleep(4000);
+        await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
+        const up = await page.locator('.display-grid').waitFor({ timeout: 20_000 }).then(() => true, () => false);
+        res.check('the grid comes up once the page is back on the first display', at.includes('2') && up, [at, up]);
+        await page.reload({ waitUntil: 'load' });
+        await sleep(1000);
+        res.check('and only that once', await page.locator('.display-grid').count() === 0);
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     grid: async (h) => [await gridBlock(h)],
+    'webrtc-grid': async (h) => [await gridReloadBlock(h)],
     manager: async (h) => [await managerBlock(h)],
     'fan-menu': async (h) => [await fanMenuBlock(h)],
 };
