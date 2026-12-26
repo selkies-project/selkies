@@ -30,7 +30,7 @@ use xkbcommon::xkb;
 use super::keysyms::{
     KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R, character_to_layout_keysym,
     cyrillic_to_qwerty, dead_key_keysyms, hangul_to_qwerty, keysym_to_character,
-    overlay_bind_keysym, universal_text_keysym,
+    overlay_bind_keysym, spacing_accent_keysyms, universal_text_keysym,
 };
 use super::seat::WaylandSeat;
 use pixelflux::wayland::keymap::SeatKeymap;
@@ -323,7 +323,7 @@ impl WaylandKeymapOwner {
 
     /// Whether the base keymap carries this keysym on some key and level, so it can be
     /// injected without an overlay bind; on a host, also where a dead key and a key after it
-    /// spell it ([`Self::spelled`]).
+    /// spell it.
     pub fn resolves(&self, keysym: u32) -> bool {
         self.map.contains_key(&keysym) || (self.host && !self.spelled(keysym).is_empty())
     }
@@ -341,16 +341,35 @@ impl WaylandKeymapOwner {
         self.resolves(keysym) || (self.us.is_some() && !self.physical_places(keysym).is_empty())
     }
 
+    /// Whether the keys of a host spell all of `text`: each character with a key of its own or
+    /// a dead key and the key after it.
+    pub fn spells(&self, text: &str) -> bool {
+        self.host && text.chars().all(|ch| self.resolves(self.text_keysym(ch)))
+    }
+
+    /// The keysym to type `ch` by: its layout's own where the layout has it, else the universal
+    /// one an overlay bind carries, 0 for a character no key types.
+    fn text_keysym(&self, ch: char) -> u32 {
+        let own = character_to_layout_keysym(ch);
+        if self.map.contains_key(&own) {
+            own
+        } else {
+            universal_text_keysym(ch).unwrap_or(0)
+        }
+    }
+
     /// Whether the keymap is a host's that keys pass through to, where nothing is bound.
     pub fn on_host(&self) -> bool {
         self.host
     }
 
     /// The dead key and the key after it that spell `keysym` on this layout, as its user types
-    /// a `^` or a `ê` the layout has no key for; empty where it has neither.
+    /// a `^` or a `ê` the layout has no key for, and a `´` with its dead key twice; empty where
+    /// it has neither.
     fn spelled(&self, keysym: u32) -> Vec<Placement> {
+        let has = |k: u32| self.map.contains_key(&k);
         keysym_to_character(keysym)
-            .and_then(|ch| dead_key_keysyms(ch, |k| self.map.contains_key(&k)))
+            .and_then(|ch| dead_key_keysyms(ch, has).or_else(|| spacing_accent_keysyms(ch, has)))
             .map(|pair| {
                 pair.iter()
                     .filter_map(|k| self.map.get(k).copied())
@@ -588,21 +607,23 @@ impl WaylandKeymapOwner {
     /// lifted around the whole run so the taps land on their resolved levels.
     ///
     /// Returns false, having typed nothing, when a character cannot be bound at all (every
-    /// overlay keycode is held down, which only the first run can meet); true once the full
-    /// text is injected.
+    /// overlay keycode is held down, which only the first run can meet, or the keymap is a
+    /// host's, whose keys do not spell it: [`Self::spells`]); true once the full text is
+    /// injected.
     pub fn type_text(&mut self, text: &str, neutralize: bool) -> Result<bool, String> {
-        if self.us.is_some() {
+        if self.host && !self.spells(text) {
+            return Ok(false);
+        }
+        if self.host || self.us.is_some() {
             let places: Vec<Placement> = text
                 .chars()
-                .filter_map(|ch| {
-                    let own = character_to_layout_keysym(ch);
-                    if self.map.contains_key(&own) {
-                        Some(own)
-                    } else {
-                        universal_text_keysym(ch)
-                    }
+                .map(|ch| self.text_keysym(ch))
+                .filter(|keysym| *keysym != 0)
+                .flat_map(|keysym| match self.map.get(&keysym) {
+                    Some(place) => vec![*place],
+                    None if self.us.is_some() => self.physical_places(keysym),
+                    None => self.spelled(keysym),
                 })
-                .flat_map(|keysym| self.physical_places(keysym))
                 .collect();
             self.tap_places(&places, neutralize)?;
             return Ok(true);
@@ -1089,7 +1110,7 @@ pub(crate) mod testing {
         fn type_text_host(&self, text: String) -> Result<(), Error> {
             match self.host_text.lock().unwrap().as_mut() {
                 Some(typed) => {
-                    typed.push(text);
+                    typed.extend(Some(text).filter(|text| !text.is_empty()));
                     Ok(())
                 }
                 None => Err(Error::Unavailable("no host capture".into())),

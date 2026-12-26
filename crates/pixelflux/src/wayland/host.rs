@@ -2149,11 +2149,10 @@ impl HostSession {
         });
     }
 
-    /// Type `text` as keys over the live EIS keyboard, binding what the host's layout lacks; on
-    /// a session of Mutter's own without `SetKeymap` (46 to 49) only a text whose every
-    /// character has a key or a dead key of the layout, typed with them. False otherwise or
-    /// where the EIS session has just ended, so the caller types it another way; a Mutter
-    /// without `SetKeymap` says so once a session, as a warning.
+    /// Type `text` as keys over the live EIS keyboard, binding what the host's layout lacks;
+    /// false where the host cannot have its keymap set or the EIS session has just ended, so
+    /// the caller types it another way. A Mutter without `SetKeymap` says so once a session,
+    /// as a warning; an empty text asks whether it has one, and says nothing.
     pub fn type_text(&self, text: &str) -> bool {
         let Some(live) = self.portal_ei() else {
             return false;
@@ -2162,10 +2161,7 @@ impl HostSession {
         if ei.types_text() {
             return ei.type_text(text);
         }
-        if live.session.on_mutter() {
-            if ei.types_on_its_keys(text) {
-                return ei.type_text(text);
-            }
+        if live.session.on_mutter() && !text.is_empty() {
             ei.note_unbindable(text.chars().count());
         }
         false
@@ -3480,7 +3476,7 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
     let setter = session
         .keymap_setter()
         .map(|k| Box::new(k) as Box<dyn KeymapSetter>);
-    match EiInjector::spawn(fd, setter, session.mutter_own()) {
+    match EiInjector::spawn(fd, setter) {
         Ok(ei) => Some(ei),
         Err(e) => {
             eprintln!(

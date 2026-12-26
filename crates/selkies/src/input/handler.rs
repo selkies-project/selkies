@@ -957,9 +957,8 @@ impl Dispatcher {
     /// paste. Never through the keymap overlay. On a host capture whose host lets its
     /// keymap be set (Mutter's `SetKeymap`), the batch goes to the host whole after the
     /// virtual keyboard, typed as keys over its own keymap with spare keys bound to what its
-    /// layout lacks ([`Self::host_type_text`]); on a session of Mutter's own without it, only
-    /// a batch its layout spells all of with its own keys and dead keys, and none while a
-    /// modifier is held.
+    /// layout lacks ([`Self::host_type_text`]); one without it gets a
+    /// batch its layout spells all of on those keys ([`Self::type_with_host_keys`]).
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
@@ -968,6 +967,9 @@ impl Dispatcher {
         match self.wl_type_text(&text).await {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
+        }
+        if self.type_with_host_keys(&text).await {
+            return;
         }
         match self.host_type_text(&text).await {
             Ok(()) => return,
@@ -1991,6 +1993,33 @@ impl Dispatcher {
             }
         }
         stretches
+    }
+
+    /// Type `text` with the keys and dead keys of the host's own layout, all of it or none;
+    /// whether it was. For a host that neither has its keymap set nor takes keysyms of text
+    /// (Mutter before 50, a portal's session), and none under a held Ctrl, Alt or Super, which
+    /// would make shortcuts of it.
+    async fn type_with_host_keys(&self, text: &str) -> bool {
+        if !self.keys_on_host().await {
+            return false;
+        }
+        let spelled = {
+            let st = self.state.lock();
+            !st.action_held() && st.wl_keymap_owner.as_ref().is_some_and(|o| o.spells(text))
+        };
+        if !spelled || self.host_type_text("").await.is_ok() || self.fake_input_ready().await {
+            return false;
+        }
+        let mut st = self.state.lock();
+        st.wl_keymap_owner
+            .as_mut()
+            .is_some_and(|owner| match owner.type_text(text, true) {
+                Ok(typed) => typed,
+                Err(e) => {
+                    debug!(target: "input", "text not typed with the host's keys: {e}");
+                    false
+                }
+            })
     }
 
     /// Whether KWin's fake input types keysyms right now: an empty batch through it, which

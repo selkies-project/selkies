@@ -27,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 use xkbcommon::xkb;
 
 use super::keysym_names::KEYSYM_NAMES;
-pub use pixelflux::dead_keys::dead_key_keysyms;
+pub use pixelflux::dead_keys::{dead_key_keysyms, spacing_accent_keysyms};
 
 #[cfg(not(target_os = "linux"))]
 include!(concat!(env!("OUT_DIR"), "/legacy-keymap.rs"));

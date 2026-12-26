@@ -66,6 +66,11 @@ impl WaylandKeymapOwner {
         false
     }
 
+    /// No keymap was built, so nothing is spelled with its keys.
+    pub fn spells(&self, _text: &str) -> bool {
+        false
+    }
+
     /// No keymap was built, so no keys pass through one to a host.
     pub fn on_host(&self) -> bool {
         false

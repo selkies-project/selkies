@@ -3054,6 +3054,73 @@ async fn on_a_host_an_accented_letters_key_goes_up_again() {
     }
 }
 
+/// The accent a dead key shows before its letter is typed on a host as that dead key twice, so
+/// the BackSpace the client sends next takes the accent and not the letter before it, and the
+/// letter after it is spelled with the same dead key.
+#[tokio::test]
+async fn on_a_host_the_preview_of_a_dead_key_is_typed_and_taken_back() {
+    let seat = Arc::new(FakeSeat::host("de"));
+    let (h, _) = wayland(seat.clone(), true);
+    h.start_tasks();
+    for message in [
+        "kd,180", "ku,180", "kd,65288", "ku,65288", "kd,233", "ku,233",
+    ] {
+        send(&h, &[message], A).await;
+    }
+    assert_eq!(
+        seat_presses(&seat),
+        [21, 21, 22, 21, 26],
+        "the acute twice, BackSpace, the acute and e"
+    );
+    h.disconnect().await;
+}
+
+/// Text for a host that neither has its keymap set nor takes keysyms is typed on its layout's
+/// keys where they spell all of it, a held Shift lifted around it, and goes on to the ways
+/// after that where they do not or a Ctrl is held.
+#[tokio::test]
+async fn text_a_hosts_layout_spells_is_typed_on_its_keys_where_nothing_else_takes_it() {
+    let seat = Arc::new(FakeSeat::host("de"));
+    *seat.typer_unavailable.lock().unwrap() = true;
+    let (h, _) = wayland(seat.clone(), true);
+    h.start_tasks();
+    let send_text = |text: &'static str| {
+        let (h, seat) = (h.clone(), seat.clone());
+        async move {
+            seat.clear();
+            send(&h, &[&format!("co,end,{text}")], A).await;
+        }
+    };
+    let typed = |text: &'static str, events: usize| {
+        let (sent, seat) = (send_text(text), seat.clone());
+        async move {
+            sent.await;
+            until(|| seat.injected().len() >= events).await;
+            seat_presses(&seat)
+        }
+    };
+    let left = |text: &'static str| {
+        let (sent, seat) = (send_text(text), seat.clone());
+        async move {
+            sent.await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            seat_presses(&seat)
+        }
+    };
+    assert_eq!(typed("aé", 6).await, [38, 21, 26]);
+    send(&h, &[&format!("kd,{SHIFT_L}")], A).await;
+    assert_eq!(
+        typed("a", 4).await,
+        [38, 50],
+        "Shift lifted, and pressed again"
+    );
+    send(&h, &[&format!("ku,{SHIFT_L}")], A).await;
+    assert_eq!(left("a無").await, [0u32; 0], "all of a text or none of it");
+    *seat.fake_input.lock().unwrap() = Some(Vec::new());
+    assert_eq!(left("aé").await, [0u32; 0], "the fake input takes it");
+    h.disconnect().await;
+}
+
 /// With physical keys on, keys passing to a host are placed in the host's own keymap, with
 /// nothing bound there: `!` is the French key left of the right Shift, never Shift and the key
 /// that has it on the seat's US keymap.

@@ -62,7 +62,7 @@ pub fn dead_key_keysyms(ch: char, resolves: impl Fn(u32) -> bool) -> Option<[u32
 /// Compose table has it. A browser on a layout with dead keys sends such an accent as the preview
 /// of the dead key pressed, then a BackSpace, which takes the character before it where the accent
 /// is not typed. None where `resolves` misses the dead key, or `ch` is no spacing accent.
-pub(crate) fn spacing_accent_keysyms(ch: char, resolves: impl Fn(u32) -> bool) -> Option<[u32; 2]> {
+pub fn spacing_accent_keysyms(ch: char, resolves: impl Fn(u32) -> bool) -> Option<[u32; 2]> {
     let dead = match ch {
         '´' => 0xFE51,
         '¨' => 0xFE57,
