@@ -22,6 +22,13 @@ Before interacting with the client via `postMessage`, it must first connect to t
 *   **`display`** — The display the page streams, by number (`2`) or name (`display2`). A viewer is shown it while a controller streams it, and the primary otherwise.
 *   **`view`** — `1` opens the page as a viewer.
 *   **`offscreen_worker`** — `false` disables the worker video sink (see *Video Rendering* below), forcing main-thread rendering. Defaults to `true`, and only takes effect on browsers without a main-thread track generator (i.e. non-Chromium).
+*   **`still_reuse`** — `true` lets Chromium share a decoded bitmap between consecutive identical small PNG tiles. Defaults to `false`.
+
+### Trying bitmap reuse
+
+Use a session that already sends lossless stills (`--video-lossless-still` with subsampled video and a supported capture source). Add `?still_reuse=true` before the URL fragment, or `&still_reuse=true` after existing query parameters, and reload. The video encoder, refresh budget, and wire format stay unchanged.
+
+Consecutive PNGs of at most 2 KiB with identical dimensions and bytes share one bitmap within a refresh. Each position honors its own clears. The page skips draws for tiles a newer clear has invalidated completely and closes the bitmap after its last use. The remaining tiles appear together in refresh order.
 
 ---
 

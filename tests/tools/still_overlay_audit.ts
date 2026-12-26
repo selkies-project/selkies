@@ -19,8 +19,11 @@
  * takes no pointer, and shows only while it holds a tile and a sink is shown. Over a `<video>` sink
  * that has presented no frame of its stream, tiles and their refresh ends wait until it presents
  * one, and a reset before that frame drops both. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
- * is let go once decoded, or as a bitmap where the page refuses `blob:` images. The canvas, its context,
- * the decoder, and the observers are stand-ins. The context keeps which tile covers each pixel.
+ * is let go once decoded, or as a bitmap where the page refuses `blob:` images.
+ * With reuse enabled, adjacent identical tiles share one bitmap until
+ * their last draw. Each position honors its own clears. The canvas, its
+ * context, the decoder, and the observers are stand-ins. The context keeps
+ * which tile covers each pixel.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -49,9 +52,11 @@ const paint = (x: number, y: number, w: number, h: number, tag: string | null): 
     for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) owner[yy * width + xx] = tag;
 };
 const at = (x: number, y: number): string | null => owner[y * width + x] ?? null;
+let draws = 0;
 const context = {
     clearRect: (x: number, y: number, w: number, h: number): void => { paint(x, y, w, h, null); },
     drawImage: (bitmap: { tag: string; width: number; height: number }, x: number, y: number): void => {
+        draws++;
         paint(x, y, bitmap.width, bitmap.height, bitmap.tag);
     },
 };
@@ -59,8 +64,9 @@ let contexts = 0;
 Object.assign(canvas, { getContext: () => { contexts++; return context; } });
 
 /** The decodes asked for, settled by hand. */
-const decodes: { tag: string; settle: () => void }[] = [];
+const decodes: { tag: string; settle: () => void; fail: () => void }[] = [];
 let decoded = 0;
+let closed = 0;
 const container = {
     clientLeft: 0, clientTop: 0,
     appendChild: (): void => { canvas.parentElement = container; },
@@ -79,11 +85,15 @@ Object.assign(globalThis, {
     getComputedStyle: () => ({ display: sinkShown ? 'block' : 'none', objectFit: 'contain', imageRendering: 'pixelated' }),
     ResizeObserver: class { observe(): void {} disconnect(): void {} },
     MutationObserver: class { observe(): void {} disconnect(): void {} },
-    createImageBitmap: (blob: Blob): Promise<unknown> => new Promise((resolve) => {
+    createImageBitmap: (blob: Blob): Promise<unknown> => new Promise((resolve, reject) => {
         void blob.arrayBuffer().then((bytes) => {
             const [w, h, tag] = new TextDecoder().decode(bytes).split(',');
             decoded++;
-            decodes.push({ tag, settle: () => { resolve({ tag, width: Number(w), height: Number(h), close: () => {} }); } });
+            const bitmap = { tag, width: Number(w), height: Number(h), close: (): void => {
+                bitmap.width = bitmap.height = 0;
+                closed++;
+            } };
+            decodes.push({ tag, settle: () => resolve(bitmap), fail: () => reject(new Error('decode failed')) });
         });
     }),
 });
@@ -276,6 +286,7 @@ check('only the matching end releases the new refresh', at(16, 0) === 'next', at
 
 /** The blobs behind the object URLs given out, until revoked. */
 const urls = new Map<string, Blob>();
+let urlSerial = 0;
 /** Whether the page's policy refuses `blob:` images, failing every `<img>` decode. */
 let refuseBlobImages = false;
 /** The stand-in `<img>`: its decode reads the tile's stand-in PNG, settled by hand. */
@@ -290,14 +301,18 @@ class ImageStandIn {
             if (!blob) { reject(new Error('no such URL')); return; }
             void blob.arrayBuffer().then((bytes) => {
                 const [w, h, tag] = new TextDecoder().decode(bytes).split(',');
-                decodes.push({ tag, settle: () => { Object.assign(this, { tag, width: Number(w), height: Number(h) }); resolve(); } });
+                decodes.push({
+                    tag,
+                    settle: () => { Object.assign(this, { tag, width: Number(w), height: Number(h) }); resolve(); },
+                    fail: () => reject(new Error('decode failed')),
+                });
             });
         });
     }
 }
 Object.assign(globalThis, { Image: ImageStandIn });
 Object.assign(URL, {
-    createObjectURL: (blob: Blob): string => { const url = `blob:${urls.size + 1}`; urls.set(url, blob); return url; },
+    createObjectURL: (blob: Blob): string => { const url = `blob:${++urlSerial}`; urls.set(url, blob); return url; },
     revokeObjectURL: (url: string): void => { urls.delete(url); },
 });
 const overImages = createStillOverlay(() => [standIn<HTMLElement>(sink)], false);
@@ -314,5 +329,100 @@ await land();
 await land();
 check('where the page refuses blob: images, the tile is drawn as a bitmap instead', at(16, 16) === 'j' && decoded === bitmapsBefore + 1 && urls.size === 0,
     [at(16, 16), decoded - bitmapsBefore, urls.size]);
+
+const byDefault = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
+const beforeDefault = decoded;
+byDefault.receive(tile(1, 0, 0, 16, 16, 'local', true));
+byDefault.receive(tile(1, 16, 0, 16, 16, 'local'));
+await land();
+check('by default even identical tiles decode separately on the page',
+    decoded === beforeDefault + 2 && at(0, 0) === 'local' && at(16, 0) === 'local');
+byDefault.reset();
+
+Object.assign(globalThis, { location: { search: '?still_reuse=true' } });
+const inPage = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
+const pageStart = { decoded, closed, draws, urlSerial };
+inPage.receive(tile(1, 0, 0, 32, 16, 'same', true));
+inPage.receive(tile(1, 32, 0, 32, 16, 'same', true));
+inPage.receive(clear(2, [0, 0, 32, 16], [48, 0, 16, 16]));
+await land();
+check('page reuse waits for the end with one decode and creates no object URL',
+    decoded === pageStart.decoded + 1 && closed === pageStart.closed && draws === pageStart.draws
+    && urlSerial === pageStart.urlSerial);
+inPage.receive(end(1));
+await land();
+check('the remaining position draws before the shared page bitmap closes once',
+    at(0, 0) === null && at(32, 0) === 'same' && at(48, 0) === null && draws === pageStart.draws + 1
+    && closed === pageStart.closed + 1);
+inPage.receive(tile(3, 0, 0, 32, 16, 'same', true));
+inPage.receive(tile(3, 32, 0, 32, 16, 'same'));
+inPage.reset();
+await land();
+check('a new refresh decodes again and reset closes its shared page bitmap without a draw',
+    decoded === pageStart.decoded + 2 && closed === pageStart.closed + 2 && draws === pageStart.draws + 1 && at(32, 0) === null);
+
+const pageBound = decoded;
+const limit = 'p'.repeat(2042);
+const samples = [limit, limit, limit.slice(1) + 'q', limit + 'r', limit + 'r'];
+for (const [i, tag] of samples.entries()) inPage.receive(tile(1, 0, 0, 16, 16, tag, i < samples.length - 1));
+await land();
+check('page reuse compares all 2,048 bytes and never shares an oversized PNG',
+    decoded === pageBound + 4 && at(0, 0) === samples.at(-1));
+const afterLimit = decoded;
+inPage.receive(tile(2, 0, 0, 16, 16, 'x', true));
+inPage.receive(tile(2, 16, 0, 16, 16, 'y', true));
+inPage.receive(tile(2, 32, 0, 16, 16, 'x', true));
+inPage.receive(tile(3, 48, 0, 16, 16, 'x'));
+await land();
+check('page reuse ends on a different PNG or a new stamp even without an explicit end',
+    decoded === afterLimit + 4 && at(0, 0) === 'x' && at(16, 0) === 'y' && at(32, 0) === 'x' && at(48, 0) === 'x');
+inPage.reset();
+
+const misses = { decoded, closed };
+const mutable = tile(1, 0, 0, 16, 16, 'abc', true);
+inPage.receive(mutable);
+new Uint8Array(mutable).fill(0);
+inPage.receive(tile(1, 16, 0, 16, 16, 'abc', true));
+inPage.receive(tile(1, 32, 0, 16, 16, 'ab', true));
+inPage.receive(tile(1, 48, 0, 16, 16, 'abc'));
+await land();
+check('the comparison key survives changes to the input bytes and ignores its unused tail',
+    decoded === misses.decoded + 3 && closed === misses.closed + 3
+    && at(0, 0) === 'abc' && at(16, 0) === 'abc' && at(32, 0) === 'ab' && at(48, 0) === 'abc');
+
+const runs = { decoded, closed };
+for (const x of [0, 16, 32, 48]) inPage.receive(tile(2, x, 0, 16, 16, 'a', x !== 48));
+for (const x of [0, 16, 32]) inPage.receive(tile(3, x, 16, 16, 16, 'b', x !== 32));
+inPage.receive(clear(4, [16, 0, 16, 16], [32, 16, 16, 16]));
+await new Promise((resolve) => setTimeout(resolve, 0));
+decodes.reverse();
+await land();
+check('overlapping refreshes release each shared bitmap once even when the last position clears',
+    decoded === runs.decoded + 2 && closed === runs.closed + 2
+    && at(0, 0) === 'a' && at(16, 0) === null && at(48, 0) === 'a' && at(16, 16) === 'b' && at(32, 16) === null);
+
+const recovery = { decoded, closed };
+inPage.receive(tile(5, 0, 0, 16, 16, 'retry', true));
+inPage.receive(tile(5, 16, 0, 16, 16, 'retry'));
+await new Promise((resolve) => setTimeout(resolve, 0));
+decodes.shift()?.fail();
+inPage.receive(tile(6, 32, 0, 16, 16, 'retry', true));
+inPage.receive(tile(6, 48, 0, 16, 16, 'retry'));
+await land();
+check('a shared decode failure leaves earlier pixels alone and allows the next refresh to try again',
+    decoded === recovery.decoded + 2 && closed === recovery.closed + 1
+    && at(0, 0) === 'a' && at(16, 0) === null && at(32, 0) === 'retry' && at(48, 0) === 'retry');
+inPage.reset();
+
+Object.assign(globalThis, { location: { search: '?still_reuse=true' } });
+refuseBlobImages = false;
+const imagesOnly = createStillOverlay(() => [standIn<HTMLElement>(sink)], false);
+const imageStart = urlSerial;
+imagesOnly.receive(tile(1, 0, 0, 16, 16, 'image', true));
+imagesOnly.receive(tile(1, 16, 0, 16, 16, 'image'));
+await land();
+check('the image path ignores bitmap reuse',
+    urlSerial === imageStart + 2 && urls.size === 0 && at(0, 0) === 'image' && at(16, 0) === 'image');
+imagesOnly.reset();
 
 process.exit(failed ? 1 : 0);
