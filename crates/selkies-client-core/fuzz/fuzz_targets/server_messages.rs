@@ -8,7 +8,11 @@
 //! gzipped one, a typed message of WebRTC's data channel, a frame of its audio track, and an Opus
 //! packet. What a WebRTC message is turned into is read as the WebSocket's message it stands for.
 #![no_main]
-#![allow(dead_code, reason = "the modules' other halves are the client's own")]
+#![allow(
+    dead_code,
+    clippy::enum_variant_names,
+    reason = "the modules are the client's, compiled here for a part of them"
+)]
 
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
