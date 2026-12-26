@@ -669,11 +669,12 @@ impl AudioEngine {
     }
 
     /// A page said what it takes beside plain Opus. One that says so only after [`RED_SETTLE`]
-    /// had the stream fall back for it, so the running capture is re-gated.
+    /// had the stream fall back for it, and one that says so while the capture starts was not
+    /// counted, so what runs once the audio lock is free is re-gated.
     pub fn client_decodes(self: &Arc<Self>, id: ClientId, decodes: AudioDecodes) {
         let settled = AudioCapability::Settled(decodes);
         let before = self.gate.lock().clients.insert(id, settled);
-        if before != Some(settled) && self.is_capturing() {
+        if before != Some(settled) {
             drop(self.regate_later());
         }
     }
@@ -1310,6 +1311,41 @@ mod tests {
             "what it runs with, or no duration, restarts nothing"
         );
         assert!(engine.is_capturing());
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_page_that_speaks_while_the_capture_starts_is_counted() {
+        install_test_settings();
+        assert!(
+            sound_server_present(),
+            "a sound server is required: set PULSE_SERVER"
+        );
+        let engine = AudioEngine::new(Framing::Headered);
+        engine.client_joined(1);
+        let speak = async {
+            while engine.shared.epoch.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !engine.is_capturing(),
+                "the coding is set, the capture opening"
+            );
+            engine.client_decodes(1, RED);
+        };
+        let (started, ()) = tokio::join!(engine.start(), speak);
+        assert!(started);
+        let counted = async {
+            while engine.active_red_distance() != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), counted)
+                .await
+                .is_ok(),
+            "the stream stays plain for a page that takes RED"
+        );
         engine.stop().await;
     }
 
