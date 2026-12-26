@@ -246,6 +246,8 @@ pub enum WindowAction {
     UpdateGrabShortcutLabel(String),
     /// Open a window for the display beside the primary this configuration names.
     LaunchDisplay(Box<ClientConfig>),
+    /// Show a page in the user's browser.
+    OpenPage(String),
     /// Bring the window that shows this display to the front.
     ShowDisplay(String),
     /// Push an inbound Opus audio packet to [`crate::audio_io::AudioEngine`].
@@ -437,6 +439,8 @@ enum SessionUpdate {
     Connected {
         endpoint: String,
     },
+    /// The page of the server's assistant, for a browser.
+    Assistant(String),
     ConnectionFailed(Unopened),
     /// WebRTC found no path, at the first try or again after a session that had one.
     Blocked {
@@ -612,6 +616,8 @@ pub struct FrontController {
     pub painter: Arc<Painter>,
     /// Whether the interface was open when it was last told of the session.
     interface_open: bool,
+    /// The page of the server's assistant, where it has one a browser can open.
+    assistant: Option<String>,
     /// When the chord of the palette that is held is let go of, and by what.
     chord_end: Option<(Instant, Vec<String>)>,
     /// Whether a window of the session has the focus.
@@ -896,6 +902,7 @@ impl FrontController {
             soft_keyboard: false,
             interface_open: false,
             chord_end: None,
+            assistant: None,
             focused: false,
             held_keys: Mutex::default(),
             copied_files,
@@ -3147,7 +3154,13 @@ impl FrontController {
         self.capture_hears(&update);
         match update {
             SessionUpdate::Carried(_) => false,
+            SessionUpdate::Assistant(page) => {
+                self.assistant = Some(page);
+                self.ui.mark_dirty();
+                true
+            }
             SessionUpdate::Connected { endpoint } => {
+                self.assistant = None;
                 self.mode = FrontMode::Streaming;
                 self.ui.state.snapshot.status = ConnectionStatus::Connected;
                 self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
@@ -4593,10 +4606,25 @@ async fn run_background_session(
         }
     };
 
+    // A browser asks for a password itself, and is not handed a token or a cookie of this client's.
+    let opens = matches!(auth, AuthConfig::None | AuthConfig::Basic { .. });
+    let asks = http_client
+        .clone()
+        .filter(|_| opens && !endpoint.contains("token="));
     let (rx_endpoint, rx_auth) = (endpoint.clone(), auth);
     let carried = SessionUpdate::Carried(Carried(Arc::clone(&transport)));
     let _ = update_tx.send(carried).await;
     let _ = update_tx.send(SessionUpdate::Connected { endpoint }).await;
+    if let Some(http) = asks {
+        let tx = update_tx.clone();
+        tokio::spawn(async move {
+            if http.status().await.is_ok_and(|status| status.pelorus)
+                && let Ok(page) = http.assistant_page()
+            {
+                let _ = tx.send(SessionUpdate::Assistant(page)).await;
+            }
+        });
+    }
 
     let (mut first, mut size) = (true, (0, 0));
     let (pictures, mut told) = Pictures::begin(move |picture| {
@@ -6160,6 +6188,22 @@ mod tests {
         );
         front.ui.state.snapshot.role = SessionRole::Viewer;
         assert_eq!(shown(&front), []);
+
+        // The assistant's page is offered once the server has said that it has one.
+        let offered = |front: &FrontController| {
+            let mut tools = front.tools().into_iter();
+            tools.any(|tool| tool.card == "pelorus")
+        };
+        let page = "https://host.example/pelorus/";
+        front.ui.state.snapshot.role = SessionRole::Controller;
+        assert!(!offered(&front));
+        front.apply_session_update(SessionUpdate::Assistant(page.to_owned()));
+        assert!(offered(&front));
+        front.use_tool("pelorus:open");
+        let action = front.pending_actions.pop();
+        assert!(matches!(action, Some(WindowAction::OpenPage(opened)) if opened == page));
+        front.ui.state.snapshot.role = SessionRole::Viewer;
+        assert!(!offered(&front));
     }
 
     #[test]

@@ -40,6 +40,7 @@ cosmic-text = "0.19"
 cpal = "0.18.2"
 gilrs = "0.11.2"
 sys-locale = "0.3"
+webbrowser = "1.2"
 winit = "0.30.13"
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 raw-window-handle = "0.6"

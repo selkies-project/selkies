@@ -5,7 +5,7 @@
  */
 
 //! What the program itself can do beside the session: play chords in it, the user's own among them,
-//! and show one more of the monitors its host has.
+//! show one more of the monitors its host has, and open its assistant in a browser.
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use selkies_client_core::input::keyboard::{Down, Keyboard, Press, System};
 use selkies_client_core::monitors::{DISPLAYS_MAX, PRIMARY_DISPLAY_ID};
 use selkies_ui::chord::{CHORDS, Chord, KEYS, Key, OWN_MAX};
 use selkies_ui::contract::SessionRole;
-use selkies_ui::state::PageTool;
+use selkies_ui::state::{PageTool, ToastLevel};
 use serde_json::Value;
 
 use super::{DisplayPosition, FrontController, WindowAction};
@@ -52,7 +52,22 @@ fn verbs(chord: &Chord) -> (Vec<String>, Vec<String>) {
 impl FrontController {
     /// What there is of it now.
     pub(super) fn tools(&self) -> Vec<PageTool> {
-        [self.monitors(), self.chords()].concat()
+        [self.monitors(), self.chords(), self.assistants()].concat()
+    }
+
+    /// The page of the server's assistant, which is a controller's.
+    fn assistants(&self) -> Vec<PageTool> {
+        let state = &self.ui.state;
+        let may = self.session.is_some() && state.snapshot.role != SessionRole::Viewer;
+        let page = self.assistant.iter().filter(|_| may);
+        page.map(|_| PageTool {
+            card: "pelorus".to_owned(),
+            id: "pelorus:open".to_owned(),
+            name: state.translator().t("pelorus.popout").to_owned(),
+            on: None,
+            own: false,
+        })
+        .collect()
     }
 
     /// The monitors of a Windows host, each of which is a display. Elsewhere displays are made as
@@ -115,10 +130,15 @@ impl FrontController {
             .collect()
     }
 
-    /// Show a monitor, play a chord, or add or take away one of the user's own.
+    /// Open the assistant, show a monitor, play a chord, or add or take away one of the user's own.
     pub(super) fn use_tool(&mut self, id: &str) {
         if let Some(display) = id.strip_prefix("display:") {
             self.show_monitor(display);
+            return;
+        }
+        if id == "pelorus:open" {
+            let page = self.assistant.clone().map(WindowAction::OpenPage);
+            self.pending_actions.extend(page);
             return;
         }
         let Some(what) = id.strip_prefix("chord:") else {
@@ -142,6 +162,12 @@ impl FrontController {
         if let Err(error) = self.vault.save_prefs() {
             log::warn!(target: "desktop", "the chords are not kept: {error}");
         }
+    }
+
+    /// Shows the address of a page no browser opened, to be typed into one.
+    pub(crate) fn say_page(&mut self, page: String) {
+        self.ui.state.push_toast(ToastLevel::Warn, page, 15_000);
+        self.ui.mark_dirty();
     }
 
     /// Bring the window of `display` to the front, or open one.

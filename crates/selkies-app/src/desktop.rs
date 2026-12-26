@@ -878,6 +878,12 @@ impl DesktopApp {
                         p.window.request_redraw();
                     }
                 }
+                WindowAction::OpenPage(page) => {
+                    if let Err(error) = webbrowser::open(&page) {
+                        log::warn!(target: "desktop", "no browser opens a page: {error}");
+                        self.front.say_page(page);
+                    }
+                }
                 WindowAction::ShowDisplay(id) => {
                     let beside = self.secondaries.values().find(|sec| sec.id == id);
                     let window = match (beside, &self.primary) {

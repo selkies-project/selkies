@@ -632,6 +632,15 @@ impl SelkiesHttpClient {
         Ok(collected)
     }
 
+    /// Where a browser finds the assistant's page, without what this client logged in with.
+    pub fn assistant_page(&self) -> Result<String> {
+        let mut url = self.api_url("/pelorus/")?;
+        // Neither fails for an address with a host.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        Ok(url.into())
+    }
+
     /// Resolves a Selkies `/api/...` route under the client's normalized base URL and subfolder
     /// prefix.
     pub(super) fn api_url(&self, route: &str) -> Result<Url> {
@@ -1202,6 +1211,22 @@ mod tests {
             *recorded_auth,
             [Some(expected_basic)],
             "one login, to the trusted one"
+        );
+    }
+
+    #[test]
+    fn the_assistants_page_carries_no_login() {
+        let page = |endpoint: &str| {
+            let http = SelkiesHttpClient::new(&ClientConfig::new(endpoint)).expect("a client");
+            http.assistant_page().expect("an address")
+        };
+        assert_eq!(
+            page("wss://me:secret@host.example:8443/desk/websockets?token=abc#x"),
+            "https://host.example:8443/desk/pelorus/"
+        );
+        assert_eq!(
+            page("http://10.0.0.2:8080"),
+            "http://10.0.0.2:8080/pelorus/"
         );
     }
 
