@@ -11,6 +11,9 @@
 //!
 //! What this server wrote is known by the clipboard's owner, which is that window until another
 //! program copies, so a client's copy never comes back to it as one of the session's.
+//!
+//! The lock screen holds the clipboard shut, and so may any program for a moment. What a transfer
+//! missed for that, the thread makes up once the clipboard opens.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
@@ -19,16 +22,17 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
-    GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, KillTimer, MSG,
+    PostMessageW, SetTimer, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_TIMER,
 };
 use windows::core::{HSTRING, w};
 
@@ -37,6 +41,13 @@ use super::{Entry, Payload};
 
 /// How long a contender is given to release the clipboard before the transfer gives up.
 const OPEN_TRIES: usize = 20;
+/// How long an offer the clipboard could not take is kept for it: enough to sign in at the lock
+/// screen.
+const HOLD: Duration = Duration::from_secs(300);
+/// How often a clipboard that was shut is tried again, in milliseconds.
+const RETRY_MS: u32 = 250;
+/// Tells the watching thread that a transfer was missed.
+const WM_MISSED: u32 = WM_APP;
 /// Largest PNG read off the clipboard.
 const MAX_PNG: usize = 64 << 20;
 
@@ -112,14 +123,77 @@ impl ChangeEdge {
 struct Shared {
     changed: ChangeEdge,
     alive: AtomicBool,
-    /// What this server offered last, which is the clipboard's while its window is the owner.
     /// Held for the length of each transfer, so one never opens the clipboard under another.
-    offered: Mutex<Vec<Entry>>,
+    transfers: Mutex<Transfers>,
+}
+
+#[derive(Default)]
+struct Transfers {
+    /// What this server offered last, which is the clipboard's while its window is the owner.
+    offered: Vec<Entry>,
+    /// The offer that found the clipboard shut.
+    held: Option<Held>,
+    /// Whether a read found it shut.
+    unread: bool,
+}
+
+/// An offer kept for the clipboard, and the sequence number of what it was to replace.
+struct Held {
+    entries: Vec<Entry>,
+    since: Instant,
+    sequence: u32,
+}
+
+impl Transfers {
+    /// Replace what the open clipboard holds with `entries`. An error leaves it empty rather than
+    /// holding a part of them.
+    fn place(&mut self, open: &Open, entries: Vec<Entry>) -> Result<(), String> {
+        open.empty()?;
+        self.offered.clear();
+        for (target, bytes) in &windows_formats::offers(&entries) {
+            if let Err(e) = open.put(format_number(*target), bytes) {
+                let _ = open.empty();
+                return Err(e);
+            }
+        }
+        self.offered = entries;
+        Ok(())
+    }
 }
 
 impl Shared {
-    fn transfer(&self) -> MutexGuard<'_, Vec<Entry>> {
-        self.offered.lock().unwrap_or_else(|e| e.into_inner())
+    fn transfer(&self) -> MutexGuard<'_, Transfers> {
+        self.transfers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make up what was missed if the clipboard opens now; whether nothing is left to. An offer
+    /// gives way to a copy made since, and is dropped after `HOLD`.
+    fn catch_up(&self, window: Window) -> bool {
+        let mut transfers = self.transfer();
+        if transfers
+            .held
+            .as_ref()
+            .is_some_and(|held| held.since.elapsed() > HOLD || held.sequence != sequence())
+        {
+            transfers.held = None;
+        }
+        if transfers.held.is_none() && !transfers.unread {
+            return true;
+        }
+        let Some(open) = Open::once(window) else {
+            return false;
+        };
+        let unread = std::mem::take(&mut transfers.unread);
+        match transfers.held.take() {
+            Some(held) => {
+                if let Err(e) = transfers.place(&open, held.entries) {
+                    log::warn!(target: "input", "a held clipboard offer failed: {e}");
+                }
+            }
+            None if unread => self.changed.raise(),
+            None => {}
+        }
+        true
     }
 }
 
@@ -139,15 +213,27 @@ impl Window {
     }
 }
 
+/// The number Windows gives what the clipboard holds, another for each change.
+fn sequence() -> u32 {
+    // SAFETY: the call only reads the number.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 /// An open clipboard, closed when the transfer ends.
 struct Open;
 
 impl Open {
+    fn once(window: Window) -> Option<Self> {
+        // SAFETY: the window is this process's; a destroyed one fails the call.
+        unsafe { OpenClipboard(Some(window.handle())) }
+            .is_ok()
+            .then_some(Open)
+    }
+
     fn acquire(window: Window) -> Result<Self, String> {
         for _ in 0..OPEN_TRIES {
-            // SAFETY: the window is this process's; a destroyed one fails the call.
-            if unsafe { OpenClipboard(Some(window.handle())) }.is_ok() {
-                return Ok(Open);
+            if let Some(open) = Self::once(window) {
+                return Ok(open);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -295,7 +381,7 @@ impl X11Monitor {
         let shared = Arc::new(Shared {
             changed: ChangeEdge::default(),
             alive: AtomicBool::new(true),
-            offered: Mutex::new(Vec::new()),
+            transfers: Mutex::default(),
         });
         let watcher = Arc::clone(&shared);
         let (tx, rx) = mpsc::channel();
@@ -335,13 +421,25 @@ impl X11Monitor {
         }
     }
 
+    /// Have the watching thread make up what was missed.
+    fn missed(&self) {
+        // SAFETY: a window that is gone already fails the call.
+        unsafe {
+            let _ = PostMessageW(Some(self.window.handle()), WM_MISSED, WPARAM(0), LPARAM(0));
+        }
+    }
+
     /// Read the clipboard as one payload, by the rule the X11 backend has. What this server
-    /// offered itself reads back as it was offered.
+    /// offered itself reads back as it was offered. The edge is raised for one that was shut once
+    /// it opens.
     pub fn read(&self, use_binary: bool) -> Result<Option<Payload>, String> {
-        let offered = self.shared.transfer();
-        let open = Open::acquire(self.window)?;
+        let mut transfers = self.shared.transfer();
+        let open = Open::acquire(self.window).inspect_err(|_| {
+            transfers.unread = true;
+            self.missed();
+        })?;
         if self.window.owns_clipboard() {
-            return Ok(windows_formats::payload(&offered[..], use_binary));
+            return Ok(windows_formats::payload(&transfers.offered[..], use_binary));
         }
         Ok(windows_formats::payload(&open, use_binary))
     }
@@ -361,10 +459,11 @@ impl X11Monitor {
     /// Take the clipboard and serve the files `paths` until another program writes: a paste copies
     /// them.
     pub fn offer_files(&self, paths: &[String]) -> Result<(), String> {
-        let mut offered = self.shared.transfer();
+        let mut transfers = self.shared.transfer();
+        transfers.held = None;
         let open = Open::acquire(self.window)?;
         open.empty()?;
-        offered.clear();
+        transfers.offered.clear();
         let effect = format_number(Target::Registered(Registered::DropEffect));
         let files = windows_formats::files_to_windows(paths);
         open.put(u32::from(CF_HDROP.0), &files)
@@ -377,32 +476,37 @@ impl X11Monitor {
     /// Empty the clipboard if this server still owns its contents; false when another
     /// application wrote to it since.
     pub fn clear(&self) -> Result<bool, String> {
-        let mut offered = self.shared.transfer();
+        let mut transfers = self.shared.transfer();
+        transfers.held = None;
         let open = Open::acquire(self.window)?;
         if !self.window.owns_clipboard() {
             return Ok(false);
         }
         open.empty()?;
-        offered.clear();
+        transfers.offered.clear();
         Ok(true)
     }
 
-    /// Take the clipboard and serve `entries` until another application writes. An error leaves
-    /// it empty rather than holding a part of them.
+    /// Take the clipboard and serve `entries` until another application writes. Where it is shut
+    /// that is an error, and they are placed once it opens.
     pub fn offer(&self, entries: Vec<Entry>) -> Result<bool, String> {
-        let formats = windows_formats::offers(&entries);
-        let mut offered = self.shared.transfer();
-        let open = Open::acquire(self.window)?;
-        open.empty()?;
-        offered.clear();
-        for (target, bytes) in &formats {
-            if let Err(e) = open.put(format_number(*target), bytes) {
-                let _ = open.empty();
-                return Err(e);
+        let mut transfers = self.shared.transfer();
+        transfers.held = None;
+        match Open::acquire(self.window) {
+            Ok(open) => {
+                transfers.unread = false;
+                transfers.place(&open, entries).map(|()| true)
+            }
+            Err(e) => {
+                transfers.held = Some(Held {
+                    entries,
+                    since: Instant::now(),
+                    sequence: sequence(),
+                });
+                self.missed();
+                Err(e)
             }
         }
-        *offered = entries;
-        Ok(true)
     }
 }
 
@@ -447,6 +551,13 @@ fn watch(shared: &Shared, made: &mpsc::Sender<Result<Window, String>>) {
             match message.message {
                 WM_CLIPBOARDUPDATE if !own.owns_clipboard() => shared.changed.raise(),
                 WM_CLIPBOARDUPDATE => {}
+                WM_MISSED => {
+                    SetTimer(Some(window), 1, RETRY_MS, None);
+                }
+                WM_TIMER if shared.catch_up(own) => {
+                    let _ = KillTimer(Some(window), 1);
+                }
+                WM_TIMER => {}
                 WM_CLOSE => break,
                 _ => {
                     DispatchMessageW(&message);
@@ -532,6 +643,44 @@ mod tests {
 
         assert_eq!(theirs.clear(), Ok(true));
         assert_eq!(ours.read(true).unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "takes the clipboard of the desktop it runs on"]
+    fn what_a_shut_clipboard_missed_is_made_up_once_it_opens() {
+        let ours = X11Monitor::new(None).expect("a monitor");
+        let theirs = X11Monitor::new(None).expect("another");
+        // Held on a thread of its own, since Windows lets the one that has it open open it again.
+        let holding = |during: &dyn Fn()| {
+            let (window, (is_shut, shut), (open, opens)) =
+                (theirs.window, mpsc::channel(), mpsc::channel::<()>());
+            let holder = std::thread::spawn(move || {
+                let _open = Open::acquire(window).expect("the clipboard");
+                is_shut.send(()).unwrap();
+                let _ = opens.recv();
+            });
+            shut.recv().unwrap();
+            during();
+            drop(open);
+            holder.join().unwrap();
+        };
+        let settle = || std::thread::sleep(Duration::from_millis(u64::from(RETRY_MS) * 4));
+        let now = || theirs.read(true).unwrap().expect("a copy").bytes;
+        theirs.offer(text("before")).unwrap();
+        holding(&|| assert!(ours.offer(text("held")).is_err()));
+        settle();
+        assert_eq!(now(), "held");
+        assert!(ours.owns_selection());
+
+        theirs.offer(text("unread")).unwrap();
+        raised(&ours);
+        holding(&|| assert!(ours.read(true).is_err()));
+        assert!(raised(&ours), "a missed read is read again");
+
+        holding(&|| assert!(ours.offer(text("stale")).is_err()));
+        theirs.offer(text("newer")).unwrap();
+        settle();
+        assert_eq!(now(), "newer", "a copy made since stays");
     }
 
     #[test]
