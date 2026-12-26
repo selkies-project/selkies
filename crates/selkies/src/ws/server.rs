@@ -2045,7 +2045,8 @@ impl WsService {
     /// The client settings snapshot as it applies to one display: the boot payload patched with
     /// what the display streams with, since clients key their wire-format demux off its encoder,
     /// plus `ws_max_message_bytes`, `second_screen` and `ui_sidebar_show_apps` as effective
-    /// availability, and `gamepads_available` where the host has none.
+    /// availability, and `gamepads_available` and `webcam_available` where
+    /// the host has none.
     pub(crate) fn settings_payload_for_display(&self, display_id: &str) -> Map<String, Json> {
         let mut payload = settings().client_payload();
         let mut live = {
@@ -2073,6 +2074,7 @@ impl WsService {
         if self.input().is_some_and(|i| !i.gamepads_available()) {
             payload.insert("gamepads_available".into(), json!({"value": false}));
         }
+        crate::webcam::tell_host_camera(&mut payload, crate::webcam::host_has_camera());
         let (available, _) = self.second_screen_availability();
         if !available
             && let Some(Json::Object(entry)) = payload.get_mut("second_screen")

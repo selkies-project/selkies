@@ -607,6 +607,37 @@ impl VirtualCamera {
     /// Bind the socket, allocate the ring, open the kernel device if configured, and start the
     /// decoder thread. Restarting a running camera stops it first.
     pub fn start(&self, settings: &VirtualCameraSettings) -> Result<(), Error> {
+        self.start_through(settings, |ring| {
+            Sinks::start(
+                &settings.socket_path,
+                ring,
+                settings.device_path.trim(),
+                settings.pipewire,
+                settings.pipewire_node_name.trim(),
+            )
+        })
+    }
+
+    /// Start the decoder thread with `sink` as the camera, which gets the first black picture at
+    /// once. The settings of the other sinks are not read.
+    ///
+    /// # Errors
+    /// As [`VirtualCamera::start`].
+    #[cfg(not(target_os = "linux"))]
+    pub fn start_with(
+        &self,
+        settings: &VirtualCameraSettings,
+        sink: Arc<dyn super::CameraSink>,
+    ) -> Result<(), Error> {
+        self.start_through(settings, |_| Ok(Sinks::through(sink)))
+    }
+
+    /// Allocate the ring, open what `open` publishes it through, and start the decoder thread.
+    fn start_through(
+        &self,
+        settings: &VirtualCameraSettings,
+        open: impl FnOnce(&Ring) -> Result<(Shared, Sinks), String>,
+    ) -> Result<(), Error> {
         let fourcc = parse_pixel_format(&settings.pixel_format).ok_or_else(|| {
             Error::Settings(format!(
                 "unsupported pixel_format '{}'",
@@ -631,12 +662,8 @@ impl VirtualCamera {
             settings.fps_den,
         )
         .ok_or_else(|| Error::Settings("unsupported pixel_format".into()))?;
-        let socket_path = settings.socket_path.clone();
         let slots = settings.slots;
         let queue_depth = settings.queue_depth.max(1) as usize;
-        let device_setting = settings.device_path.trim().to_string();
-        let want_pipewire = settings.pipewire;
-        let pipewire_node_name = settings.pipewire_node_name.trim().to_string();
         let stats = self.stats.clone();
 
         self.stop();
@@ -644,13 +671,7 @@ impl VirtualCamera {
         let started = (move || -> Result<Running, String> {
             let ring =
                 Ring::new(fmt, slots).map_err(|e| format!("ring allocation failed: {}", e))?;
-            let (shared, sinks) = Sinks::start(
-                &socket_path,
-                &ring,
-                &device_setting,
-                want_pipewire,
-                &pipewire_node_name,
-            )?;
+            let (shared, sinks) = open(&ring)?;
             let pipewire_on = sinks.pipewire_active();
             let device_path = sinks.device_path();
             let queue = Arc::new(Queue::new(queue_depth));
@@ -955,6 +976,61 @@ mod tests {
             matches!(&pushed, Err(Error::Settings(m)) if m.contains("bytes")),
             "{pushed:?}"
         );
+    }
+
+    /// A sink from outside gets a black picture at once and then each of the uplink's, whole and in
+    /// the camera's format, and what it says of its readers is what the camera reports.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_sink_from_outside_gets_every_picture() {
+        #[derive(Default)]
+        struct Kept(Mutex<Vec<Vec<u8>>>, AtomicBool);
+        impl super::super::CameraSink for Kept {
+            fn publish(&self, frame: &[u8]) {
+                self.0.lock().unwrap().push(frame.to_vec());
+            }
+            fn is_read(&self) -> bool {
+                self.1.load(Ordering::Relaxed)
+            }
+        }
+        let dev = DeviceFormat {
+            width: 64,
+            height: 48,
+            fourcc: ring::V4L2_PIX_FMT_MJPEG,
+        };
+        let mut white = convert::I420Buffer::new(64, 48);
+        white.data.fill(200);
+        let mut jpeg = vec![0; 64 * 48 * 2];
+        let length = MjpegEncoder::new().unwrap().write_frame(
+            &mut Normalizer::new(),
+            &white.view(true),
+            &dev,
+            &mut jpeg,
+        );
+        let kept = Arc::new(Kept::default());
+        let camera = VirtualCamera::new();
+        let settings = VirtualCameraSettings {
+            width: 64,
+            height: 48,
+            pixel_format: "NV12".into(),
+            ..Default::default()
+        };
+        camera.start_with(&settings, kept.clone()).unwrap();
+        assert_eq!(camera.clients(), 0);
+        kept.1.store(true, Ordering::Relaxed);
+        assert_eq!(camera.clients(), 1);
+        camera
+            .push(&jpeg[..length], VirtualCamera::CODEC_MJPEG, true, 0, false)
+            .unwrap();
+        let by = Instant::now() + Duration::from_secs(5);
+        while kept.0.lock().unwrap().last().is_none_or(|f| f[0] < 100) {
+            assert!(Instant::now() < by, "the picture never came");
+            thread::sleep(Duration::from_millis(5));
+        }
+        camera.stop();
+        let frames = kept.0.lock().unwrap();
+        assert!(frames[0][..64 * 48].iter().all(|&b| b == 16), "black first");
+        assert!(frames.iter().all(|f| f.len() == 64 * 48 * 3 / 2));
     }
 
     /// Buffers recycled for large frames are let go once frames have stayed small, rather than
