@@ -424,6 +424,22 @@ fn uninstall() -> Result<String, String> {
     Ok("removed".to_string())
 }
 
+/// Whether the service is installed and runs.
+#[cfg(feature = "gamepad-driver")]
+pub(super) fn runs() -> bool {
+    let Ok(manager) = manager(SC_MANAGER_CONNECT) else {
+        return false;
+    };
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: the handles are open, and the status outlives the call that fills it.
+    let asked = unsafe {
+        OpenServiceW(manager.0, NAME, SERVICE_QUERY_STATUS)
+            .map(Service)
+            .and_then(|service| QueryServiceStatus(service.0, &mut status))
+    };
+    asked.is_ok() && status.dwCurrentState == SERVICE_RUNNING
+}
+
 /// What the supervisor hears of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {

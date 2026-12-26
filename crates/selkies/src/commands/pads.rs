@@ -53,12 +53,12 @@ uninstall   take the driver, its device, and its files in Windows away.
 
 Both take a prompt started as administrator.";
 
-/// Runs `selkies pads`; its exit status.
-pub fn main(args: &[String], prog: &str) -> i32 {
+/// Runs `selkies pads`; its exit status. `is_service` tells whether the server runs as a service.
+pub fn main(args: &[String], prog: &str, is_service: fn() -> bool) -> i32 {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match words.as_slice() {
-        ["install"] => install(None),
-        ["install", "--user", account] => install(Some(account)),
+        ["install"] => install(None, is_service),
+        ["install", "--user", account] => install(Some(account), is_service),
         ["uninstall"] => uninstall(),
         ["--help" | "-h", ..] => {
             println!("{USAGE}");
@@ -311,7 +311,7 @@ fn access_list(sid: &str) -> String {
 }
 
 /// Install the driver for the server of `account`, or of the caller.
-fn install(account: Option<&str>) -> Result<String, String> {
+fn install(account: Option<&str>, is_service: fn() -> bool) -> Result<String, String> {
     let sid = match account {
         Some(account) => {
             acl::account_sid(account).map_err(|error| format!("no account '{account}': {error}"))?
@@ -371,10 +371,12 @@ fn install(account: Option<&str>) -> Result<String, String> {
     for package in earlier.iter().filter(|package| !now.contains(package)) {
         let _ = forget(package);
     }
-    let then = if again {
-        "Restart Windows, then the server."
-    } else {
-        "Restart the server."
+    let then = match (again, is_service()) {
+        // The service starts the server with Windows.
+        (true, true) => "Restart Windows.",
+        (true, false) => "Restart Windows, then the server.",
+        (false, true) => "Restart the server, in PowerShell with Restart-Service Selkies.",
+        (false, false) => "Restart the server.",
     };
     Ok(format!("installed for {}. {then}", acl::account_name(&sid)))
 }

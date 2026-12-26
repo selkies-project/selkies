@@ -161,7 +161,7 @@ pub fn run(argv: &[String]) -> Option<i32> {
     }
     #[cfg(all(windows, feature = "gamepad-driver"))]
     if command.name == "pads" {
-        return Some(pads::main(args, &prog));
+        return Some(pads::main(args, &prog, service::runs));
     }
     match tool(command.name) {
         Some(tool) => Some(tool(&prog, args)),
