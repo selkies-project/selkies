@@ -565,8 +565,9 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const switchDisplay = React.useCallback((displayId: string) => {
     if (!isDisplayId(displayId)) return;
     const secondary = displayId !== "primary";
-    if (displayId === currentDisplayId) return;
     if (secondary && !renderable.secondScreen) return;
+    // Out of the grid, which the primary's page shows, a press on the primary leads as well.
+    if (displayId === currentDisplayId && !gridView) return;
     if (isViewOnlyShare) {
       const url = new URL(window.location.href);
       if (secondary) url.searchParams.set("display", displayId.replace(/^display/, ""));

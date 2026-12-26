@@ -76,6 +76,9 @@ interface ManagerState {
 
 const DISPLAYS_PER_PAGE = 4;
 
+/** The look of a disabled button on one that keeps the focus while it is (`focusableWhenDisabled`), which `:disabled` does not match. */
+const HELD = "data-disabled:pointer-events-none data-disabled:opacity-50";
+
 function isResolution(value: unknown): value is ManagerResolution {
   if (!hasFields(value, { width: "number", height: "number" })) return false;
   if (!Array.isArray(value.refreshRates)) return false;
@@ -316,7 +319,9 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
   }, []);
 
   const driver = state?.driver;
-  const canEditDriver = !!driver && driver.supported && driver.online && driver.editable && busy === null;
+  // What a control asks for disables it while it is under way, and may leave it nothing more to do; it keeps the keyboard through both.
+  const editable = !!driver && driver.supported && driver.online && driver.editable;
+  const canEditDriver = editable && busy === null;
   const canShare = d.renderable.enableSharing && d.renderable.enableShared;
   const showManualResolutions = !driver?.edid.supported || driver.edid.mode !== "edid";
   const modeOptions: Array<{ value: ManagerMode; label: string }> = [
@@ -334,7 +339,18 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
     void save(payload, "count");
   };
 
+  // The button pressed goes with its row, so the keyboard goes to the next one's, or to the fields that add one.
+  const resolutionList = React.useRef<HTMLUListElement>(null);
+  const widthField = React.useRef<HTMLInputElement>(null);
+  const removedAt = React.useRef<number | null>(null);
+  React.useLayoutEffect(() => {
+    if (removedAt.current === null) return;
+    const left = resolutionList.current?.querySelectorAll("button");
+    (left?.[Math.min(removedAt.current, left.length - 1)] ?? widthField.current)?.focus();
+    removedAt.current = null;
+  }, [draft]);
   const removeResolution = (index: number) => {
+    removedAt.current = index;
     setDraft((list) => list.filter((_, i) => i !== index));
     setDirty(true);
   };
@@ -397,13 +413,13 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                   {driver?.supported ? (
                     <div className="display-manager-count-control">
                       <span className="display-manager-label">{t("sections.screen.displayCountLabel")}</span>
-                      <Button variant="outline" size="icon-xs" aria-label={t("sections.screen.displayDecrease")}
+                      <Button variant="outline" size="icon-xs" className={HELD} focusableWhenDisabled={editable} aria-label={t("sections.screen.displayDecrease")}
                         title={t("sections.screen.displayDecrease")}
                         onClick={() => changeCount(-1)} disabled={!canEditDriver || driver.count <= driver.minCount}>
                         <Minus className="size-3.5" aria-hidden />
                       </Button>
                       <span className="display-manager-count" aria-live="polite">{driver.count}</span>
-                      <Button variant="outline" size="icon-xs" aria-label={t("sections.screen.displayIncrease")}
+                      <Button variant="outline" size="icon-xs" className={HELD} focusableWhenDisabled={editable} aria-label={t("sections.screen.displayIncrease")}
                         title={t("sections.screen.displayIncrease")}
                         onClick={() => changeCount(1)} disabled={!canEditDriver || driver.count >= driver.maxCount}>
                         <Plus className="size-3.5" aria-hidden />
@@ -471,7 +487,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                         <div className="display-manager-mode-buttons" role="group"
                           aria-label={t("sections.screen.displayModeSource")}>
                           {modeOptions.map((option) => (
-                            <Button key={option.value} type="button" size="xs"
+                            <Button key={option.value} type="button" size="xs" className={HELD} focusableWhenDisabled={editable}
                               variant={driver.edid.mode === option.value ? "default" : "outline"}
                               aria-pressed={driver.edid.mode === option.value}
                               disabled={!canEditDriver || driver.edid.mode === option.value}
@@ -500,7 +516,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                   {draft.length === 0 ? (
                     <p className="display-manager-note">{t("sections.screen.displayNoResolutions")}</p>
                   ) : (
-                    <ul className="display-manager-resolution-list" aria-label={t("sections.screen.displayResolutionsLabel")}>
+                    <ul ref={resolutionList} className="display-manager-resolution-list" aria-label={t("sections.screen.displayResolutionsLabel")}>
                       {draft.map((resolution, index) => (
                         <li key={`${resolution.width}x${resolution.height}-${index}`} className="display-manager-resolution-item">
                           <span className="display-manager-resolution-size">{resolution.width}×{resolution.height}</span>
@@ -519,7 +535,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                     </ul>
                   )}
                   <div className="display-manager-add-row">
-                    <Input className="h-7 w-20 px-2 text-xs" inputMode="numeric" placeholder={t("sections.screen.displayWidth")}
+                    <Input ref={widthField} className="h-7 w-20 px-2 text-xs" inputMode="numeric" placeholder={t("sections.screen.displayWidth")}
                       aria-label={t("sections.screen.displayWidth")} value={newWidth}
                       onChange={(event) => setNewWidth(event.target.value)} disabled={!canEditDriver} />
                     <span className="text-xs text-muted-foreground">×</span>
@@ -533,7 +549,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                       <Plus className="size-3.5" aria-hidden />
                       {t("sections.screen.displayAddResolution")}
                     </Button>
-                    <Button size="xs" onClick={() => { void save({ resolutions: draft }, "resolutions"); }}
+                    <Button size="xs" className={HELD} focusableWhenDisabled={editable} onClick={() => { void save({ resolutions: draft }, "resolutions"); }}
                       disabled={!canEditDriver || !dirty || draft.length === 0}>
                       {busy === "resolutions" ? <RefreshCw className="size-3.5 animate-spin" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
                       {busy === "resolutions" ? t("sections.screen.displayApplying") : t("sections.screen.displayApply")}
@@ -555,7 +571,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
         </div>
 
         <DialogFooter className="display-manager-footer">
-          <Button variant="outline" size="xs" onClick={reload} disabled={loading || busy !== null}>
+          <Button variant="outline" size="xs" className={HELD} focusableWhenDisabled onClick={reload} disabled={loading || busy !== null}>
             <RefreshCw className={loading ? "size-3.5 animate-spin" : "size-3.5"} aria-hidden />
             {t("sections.screen.displayRefreshButton")}
           </Button>

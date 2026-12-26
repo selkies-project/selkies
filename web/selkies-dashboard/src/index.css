@@ -740,6 +740,9 @@ html[data-translucency="3"] :where(.edge-glass, .toolbar, .sidebar, .chrome-pane
     outline: 2px solid Highlight !important;
     outline-offset: 2px;
   }
+  #dashboard-root .display-grid-cell > :focus-visible {
+    outline-offset: -2px;
+  }
   .range-slider,
   [data-slot="switch"],
   [data-slot="menu-checkbox-item"] [data-checked],

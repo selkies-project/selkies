@@ -431,6 +431,7 @@ pub static SUITES: &[Suite] = &[
             "folder-loading",
             "file-list-keys",
             "scroll-keys",
+            "monitor-keys",
             "said",
             "less-motion",
             "high-contrast",

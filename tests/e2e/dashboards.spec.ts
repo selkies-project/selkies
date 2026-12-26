@@ -28,6 +28,7 @@ import {
 } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { standInMonitors } from '../lib/monitors.ts';
 import { WIRE_TAP_JS } from '../lib/page.ts';
 import { type Decoded, decodePng, rgbAt } from '../lib/png.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
@@ -2897,6 +2898,86 @@ async function highContrastBlock(host: Host, colorScheme: 'light' | 'dark'): Pro
     return res;
 }
 
+/** The way into the display switcher of the monitors' page, in the sidebar. */
+const SWITCHER = '.display-switch-trigger';
+
+/** The host's own monitors by the keyboard: the grid takes it and gives it back, and no button of the display manager loses it as it works. */
+async function monitorKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('monitor-keys');
+    const url = await dashboardServer(host, 'monitor-keys', 'default');
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            await standInMonitors(ctx, { displays: 2, liveCells: true });
+            const page = await ctx.newPage();
+            await page.goto(`${url}/monitors.html`, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await sleep(800);
+            const at = (): Promise<string> => ev<string>(page, `(() => { const e = document.activeElement; return e?.closest('.display-grid') ? \`grid: \${e.getAttribute('aria-label')}\` : e?.matches('${SWITCHER}') ? 'switcher' : \`\${e?.tagName} \${e?.id}\`; })()`);
+            const grid = page.locator('.display-grid');
+            const openGrid = async (): Promise<void> => {
+                await page.locator(SWITCHER).focus();
+                await page.keyboard.press('Enter');
+                await page.locator('.display-switcher-grid').waitFor({ timeout: 5000 });
+                await page.locator('.display-switcher-grid').focus();
+                await page.keyboard.press('Enter');
+                await grid.waitFor({ timeout: 5000 });
+            };
+            await sidebarOpen(page);
+            await openGrid();
+            await sleep(800);
+            res.check('the grid opened by the keyboard has it, on its first display', (await at()) === 'grid: Display 1', await at());
+            await page.frames().find((frame) => frame.url().includes('embed=1'))?.waitForFunction(() => document.getElementById('overlayInput') !== null, undefined, { timeout: 20000 }).catch(() => undefined);
+            await sleep(3000);
+            res.check('and keeps it as the pages in its cells start', (await at()) === 'grid: Display 1', await at());
+            await page.keyboard.press('Escape');
+            await sleep(500);
+            res.check('Escape closes it and leads back to the switcher', (await grid.count()) === 0 && (await at()) === 'switcher', [await grid.count(), await at()]);
+            if (!(await grid.count())) await openGrid();
+            await page.locator('.display-grid-cell > button').first().focus();
+            await page.keyboard.press('Enter');
+            await sleep(500);
+            res.check('the display it is on already leaves the grid too', (await grid.count()) === 0 && (await at()) === 'switcher', [await grid.count(), await at()]);
+            if (await grid.count()) await page.reload({ waitUntil: 'load' }).then(() => waitWsVideo(page)).then(() => sleep(800)).then(() => sidebarOpen(page));
+            await page.mouse.click(900, 450);
+            await page.locator(SWITCHER).click();
+            await page.locator('.display-switcher-grid').click();
+            await grid.waitFor({ timeout: 5000 });
+            await sleep(500);
+            res.check('opened by the pointer it leaves the keyboard where it was', !(await at()).startsWith('grid'), await at());
+            await page.locator('.display-grid-cell > button').nth(1).click();
+            await grid.waitFor({ state: 'detached', timeout: 5000 });
+
+            await page.locator(SWITCHER).click();
+            await page.locator('.display-switcher-manager').click();
+            const dialog = page.getByRole('dialog');
+            await dialog.getByRole('table').waitFor({ timeout: 5000 });
+            const lost: unknown[] = [];
+            for (const name of ['Add a virtual display', 'Remove a virtual display', 'Remove a virtual display', 'Remove 1920×1080', 'Apply', 'Remove 2560×1440', 'EDID profile', 'Refresh']) {
+                await dialog.getByRole('button', { name, exact: true }).focus({ timeout: 5000 });
+                await page.keyboard.press('Enter');
+                // Once while the host is at work and once after it: either may disable the button.
+                for (const wait of [250, 1200]) {
+                    await sleep(wait);
+                    const has = await ev<string>(page, "document.activeElement?.matches('[role=\"dialog\"] :is(button, input)') ? '' : document.activeElement?.outerHTML.slice(0, 60) ?? 'nothing'");
+                    if (has) lost.push([name, wait, has]);
+                }
+            }
+            res.check('each of its buttons keeps the keyboard in the display manager', lost.length === 0, lost);
+            const chosen = dialog.getByRole('button', { name: 'EDID profile', exact: true });
+            res.check('the source chosen can be reached and is told as chosen', (await chosen.getAttribute('aria-pressed')) === 'true' && await chosen.evaluate((button) => !button.matches(':disabled')), await chosen.getAttribute('aria-pressed'));
+            await page.keyboard.press('Escape');
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** A folder still on its way reads as loading, not as empty, and a folder named like a member of every object lists as any other. */
 async function folderLoadingBlock(host: Host): Promise<Checks> {
     const res = new Checks('folder-loading');
@@ -3599,6 +3680,7 @@ const RUNS: Record<string, Run> = {
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'file-list-keys': async (h) => [await fileListKeysBlock(h)],
     'scroll-keys': async (h) => [await scrollKeysBlock(h)],
+    'monitor-keys': async (h) => [await monitorKeysBlock(h)],
     said: async (h) => [await saidBlock(h, 'websockets'), await saidBlock(h, 'webrtc')],
     'less-motion': async (h) => [await lessMotionBlock(h, 'default'), await lessMotionBlock(h, 'wish')],
     'high-contrast': async (h) => [await highContrastBlock(h, 'light'), await highContrastBlock(h, 'dark')],

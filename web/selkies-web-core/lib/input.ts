@@ -2921,10 +2921,13 @@ export class Input {
                                 Math.max(caret.h / box.scaleY, COMPOSITION_LINE_PX / 3));
     }
 
-    /** Focuses the overlay element so the IME composes there, unless a real form field (dashboard inputs) holds focus. */
+    /**
+     * Focuses the overlay element so the IME composes there, unless a real form field (dashboard inputs) holds focus.
+     * Nor in a frame its page made inert, which is a picture there: a frame that focuses takes the keyboard from the page around it all the same.
+     */
     _focusCompositionHost(): void {
         const el = this.element;
-        if (!el || typeof el.focus !== 'function') return;
+        if (!el || typeof el.focus !== 'function' || window.frameElement?.hasAttribute('inert')) return;
         const active = document.activeElement;
         if (active && active !== document.body && active !== el &&
             (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || ('isContentEditable' in active && active.isContentEditable === true))) {
