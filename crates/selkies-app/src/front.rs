@@ -14,7 +14,7 @@
 //! video frames on a dedicated OS thread into a latest-frame slot without ever blocking Tokio
 //! workers or the UI/window event loop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -297,6 +297,55 @@ pub struct CertificateQuestion {
     /// Address, fingerprint, and whether another certificate was trusted there before.
     pub certificate: UntrustedCertificate,
     waits: Waiting,
+}
+
+/// A picture the hub shows of what a SealSkin server has.
+enum HubPicture {
+    Logo { app_id: String, path: String },
+    Preview { session_id: String },
+}
+
+impl HubPicture {
+    /// Whose it is, for the log, which gets no session's name: with it the session is reached.
+    fn whose(&self) -> &str {
+        match self {
+            Self::Logo { app_id, .. } => app_id,
+            Self::Preview { .. } => "a session",
+        }
+    }
+
+    /// Fetches it, and makes it no larger than it is shown.
+    async fn fetch(&self, client: &SealSkinClient) -> Result<SealSkinUpdate, String> {
+        let (bytes, most) = match self {
+            Self::Logo { path, .. } => (client.fetch_asset(path).await, MAX_LOGO_WIDTH),
+            Self::Preview { session_id } => (
+                client.session_screenshot(session_id).await,
+                MAX_HUB_PREVIEW_WIDTH,
+            ),
+        };
+        let bytes = bytes.map_err(|err| match err {
+            // An answer's own words name the path, and with it the session.
+            SealSkinError::HttpStatus { status, .. } => format!("HTTP {status}"),
+            other => other.to_string(),
+        })?;
+        let (width, height, rgba) = decode_image_to_rgba8(&bytes)?;
+        let small = downscale_rgba(width, height, &rgba, most);
+        let (width, height, rgba) = small.ok_or("a picture without a size")?;
+        Ok(match self {
+            Self::Logo { app_id, .. } => SealSkinUpdate::AppLogoDecoded {
+                app_id: app_id.clone(),
+                width,
+                height,
+                rgba,
+            },
+            Self::Preview { session_id } => SealSkinUpdate::SessionPreviewDecoded {
+                session_id: session_id.clone(),
+                width,
+                height,
+                rgba,
+            },
+        })
+    }
 }
 
 /// What goes on once a certificate is trusted.
@@ -674,6 +723,20 @@ fn sound_as_left(state: &UiState) -> Vec<WindowAction> {
         WindowAction::SetMuted(state.on("audio_muted")),
     ]
 }
+
+/// How many names of a server's list of applications are taken.
+const MOST_APPS: usize = 4_096;
+/// How many of its jobs are, the newest where there are more.
+const MOST_JOBS: usize = 256;
+/// How many pictures of a SealSkin server are fetched at once, and how many of a list at most.
+const PICTURES_AT_ONCE: usize = 4;
+const MOST_PICTURES: usize = 1_024;
+/// How long one of them may take.
+const PICTURE_TIME: Duration = Duration::from_secs(30);
+/// How wide the logo of an application is kept.
+const MAX_LOGO_WIDTH: u32 = 256;
+/// How many questions for files wait for their answers; an application asks one at a time.
+const MOST_PROMPTS: usize = 16;
 
 /// Gives the interface a setting the user picked in an earlier session.
 fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
@@ -1109,95 +1172,52 @@ impl FrontController {
     }
 
     fn spawn_app_logo_fetches(&self, client: &Arc<SealSkinClient>, apps: &[SealSkinAppCard]) {
-        for app in apps {
-            let Some(logo_path) = app
-                .logo_path
-                .as_deref()
-                .filter(|path| !path.trim().is_empty())
-            else {
-                continue;
-            };
-            if self.ui.state.hub_app_logo(&app.id).is_some() {
-                continue;
-            }
-            let client = Arc::clone(client);
-            let tx = self.sealskin_tx.clone();
-            let app_id = app.id.clone();
-            let path = logo_path.to_owned();
-            self.runtime.spawn(async move {
-                let bytes = match client.fetch_asset(&path).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        log::warn!(
-                            target: "front",
-                            "failed to fetch app logo for {app_id} ({path}): {err}"
-                        );
-                        return;
-                    }
-                };
-                match decode_image_to_rgba8(&bytes) {
-                    Ok((width, height, rgba)) => {
-                        let _ = tx
-                            .send(SealSkinUpdate::AppLogoDecoded {
-                                app_id,
-                                width,
-                                height,
-                                rgba,
-                            })
-                            .await;
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            target: "front",
-                            "failed to decode app logo for {app_id} ({} bytes): {err}",
-                            bytes.len()
-                        );
-                    }
-                }
-            });
-        }
+        let logo = |app: &SealSkinAppCard| {
+            let path = app.logo_path.clone().filter(|path| !path.trim().is_empty());
+            let known = self.ui.state.hub_app_logo(&app.id).is_some();
+            path.filter(|_| !known).map(|path| HubPicture::Logo {
+                app_id: app.id.clone(),
+                path,
+            })
+        };
+        self.spawn_picture_fetches(client, apps.iter().filter_map(logo));
     }
 
     fn spawn_session_previews_fetch(&self, client: &Arc<SealSkinClient>) {
-        for sess in &self.sealskin_sessions {
-            if sess.status.eq_ignore_ascii_case("stopped") {
-                continue;
-            }
-            let client = Arc::clone(client);
+        let running = self.sealskin_sessions.iter();
+        let running = running.filter(|session| !session.status.eq_ignore_ascii_case("stopped"));
+        let preview = |session: &SessionInfo| HubPicture::Preview {
+            session_id: session.session_id.clone(),
+        };
+        self.spawn_picture_fetches(client, running.map(preview));
+    }
+
+    /// Fetches pictures a few at a time, since how many there are is the server's to say.
+    fn spawn_picture_fetches(
+        &self,
+        client: &Arc<SealSkinClient>,
+        wanted: impl Iterator<Item = HubPicture>,
+    ) {
+        let mut wanted: Vec<HubPicture> = wanted.take(MOST_PICTURES).collect();
+        wanted.reverse();
+        let tasks = wanted.len().min(PICTURES_AT_ONCE);
+        let wanted = Arc::new(Mutex::new(wanted));
+        for _ in 0..tasks {
+            let (client, wanted) = (Arc::clone(client), Arc::clone(&wanted));
             let tx = self.sealskin_tx.clone();
-            let session_id = sess.session_id.clone();
             self.runtime.spawn(async move {
-                let bytes = match client.session_screenshot(&session_id).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        // An answer's own words name the path, and with it the session.
-                        let why = match err {
-                            selkies_sealskin::SealSkinError::HttpStatus { status, .. } => {
-                                format!("HTTP {status}")
-                            }
-                            other => other.to_string(),
-                        };
-                        log::warn!(target: "front", "a session's picture did not come: {why}");
+                loop {
+                    let Some(picture) = wanted.lock().pop() else {
                         return;
-                    }
-                };
-                match decode_image_to_rgba8(&bytes) {
-                    Ok((width, height, rgba)) => {
-                        let _ = tx
-                            .send(SealSkinUpdate::SessionPreviewDecoded {
-                                session_id,
-                                width,
-                                height,
-                                rgba,
-                            })
-                            .await;
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            target: "front",
-                            "a session's picture of {} bytes cannot be read: {err}",
-                            bytes.len()
-                        );
+                    };
+                    let fetched = tokio::time::timeout(PICTURE_TIME, picture.fetch(&client)).await;
+                    match fetched.unwrap_or_else(|_| Err("nothing came".to_owned())) {
+                        Ok(update) => {
+                            let _ = tx.send(update).await;
+                        }
+                        Err(err) => {
+                            log::warn!(target: "front", "no picture of {}: {err}", picture.whose())
+                        }
                     }
                 }
             });
@@ -2274,7 +2294,12 @@ impl FrontController {
         match word("type").as_str() {
             "file_dialog" => {
                 if let Some(asked) = sent::asked(message) {
-                    self.ui.state.file_prompts.push(asked);
+                    let prompts = &mut self.ui.state.file_prompts;
+                    let new = prompts.iter().all(|prompt| prompt.id != asked.id);
+                    if !new || prompts.len() >= MOST_PROMPTS {
+                        return false;
+                    }
+                    prompts.push(asked);
                     return true;
                 }
                 let id = word("id");
@@ -3725,31 +3750,34 @@ impl FrontController {
             return false;
         };
         if let Some(installed_arr) = obj.get("installed").and_then(Value::as_array) {
-            let installed: Vec<String> = installed_arr
+            let mut installed: BTreeSet<&str> = installed_arr
                 .iter()
+                .take(MOST_APPS)
                 .filter_map(Value::as_str)
-                .map(str::to_owned)
                 .collect();
-            for entry in &mut self.ui.state.apps.entries {
-                entry.installed = installed.iter().any(|name| name == &entry.name);
+            let entries = &mut self.ui.state.apps.entries;
+            // One that is known by its name alone goes as it is removed.
+            entries.retain_mut(|entry| {
+                entry.installed = installed.contains(entry.name.as_str());
+                entry.installed || entry.category != "Installed"
+            });
+            for entry in entries.iter() {
+                installed.remove(entry.name.as_str());
             }
-            for name in &installed {
-                if !self.ui.state.apps.entries.iter().any(|e| e.name == *name) {
-                    self.ui.state.apps.entries.push(AppEntry {
-                        name: name.clone(),
-                        full_name: name.clone(),
-                        description: String::new(),
-                        category: "Installed".to_owned(),
-                        installed: true,
-                        running_job: None,
-                        icon: String::new(),
-                        icon_tex_id: None,
-                    });
-                }
-            }
+            entries.extend(installed.into_iter().map(|name| AppEntry {
+                name: name.to_owned(),
+                full_name: name.to_owned(),
+                description: String::new(),
+                category: "Installed".to_owned(),
+                installed: true,
+                running_job: None,
+                icon: String::new(),
+                icon_tex_id: None,
+            }));
         }
         if let Some(jobs_arr) = obj.get("jobs").and_then(Value::as_array) {
-            self.ui.state.apps.jobs = jobs_arr.iter().filter_map(parse_app_job_value).collect();
+            let newest = &jobs_arr[jobs_arr.len().saturating_sub(MOST_JOBS)..];
+            self.ui.state.apps.jobs = newest.iter().filter_map(parse_app_job_value).collect();
         }
         self.ui.state.apps.loading = false;
         self.sync_running_job_badges();
@@ -3785,7 +3813,11 @@ impl FrontController {
             if let Some(idx) = existing_idx {
                 self.ui.state.apps.jobs[idx] = job;
             } else {
-                self.ui.state.apps.jobs.push(job);
+                let jobs = &mut self.ui.state.apps.jobs;
+                if jobs.len() >= MOST_JOBS {
+                    jobs.remove(0);
+                }
+                jobs.push(job);
             }
         } else if let Some(idx) = existing_idx {
             let job = &mut self.ui.state.apps.jobs[idx];
@@ -3843,7 +3875,7 @@ impl FrontController {
             .collect();
 
         let mut merged: Vec<AppEntry> = Vec::with_capacity(records.len() + installed_names.len());
-        for rec in records {
+        for rec in records.into_iter().take(MOST_APPS) {
             let is_installed = installed_names.iter().any(|n| n == &rec.name);
             merged.push(AppEntry {
                 name: rec.name,
@@ -4184,24 +4216,43 @@ pub fn parse_remote_cursor_update(payload: &str) -> Result<RemoteCursorUpdate, S
 }
 
 /// Downscales a [`DecodedFrame`] into an opaque RGBA8 Hub session thumbnail
-/// capped at `max_width` pixels while preserving aspect ratio via box filtering.
+/// capped at `max_width` pixels ([`downscale_rgba`]).
 fn downscale_frame_for_hub_preview(
     frame: &DecodedFrame,
     max_width: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if frame.width == 0 || frame.height == 0 || max_width == 0 {
+    let small = downscale_rgba(frame.width, frame.height, frame.pixels(), max_width);
+    small.map(|(width, height, mut rgba)| {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        (width, height, rgba)
+    })
+}
+
+/// Makes an RGBA8 picture at most `max_width` pixels wide while preserving its aspect ratio, via box
+/// filtering; `None` where it has no size, or fewer pixels than its size says.
+fn downscale_rgba(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    max_width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if width == 0 || height == 0 || max_width == 0 {
         return None;
     }
-    let src_w = usize::try_from(frame.width).ok()?;
-    let src_h = usize::try_from(frame.height).ok()?;
-    let (pixels, stride) = (frame.pixels(), src_w * 4);
+    let src_w = usize::try_from(width).ok()?;
+    let src_h = usize::try_from(height).ok()?;
+    let stride = src_w.checked_mul(4)?;
+    if pixels.len() < stride.checked_mul(src_h)? {
+        return None;
+    }
 
-    let (dst_w_u32, dst_h_u32) = if frame.width <= max_width {
-        (frame.width, frame.height)
+    let (dst_w_u32, dst_h_u32) = if width <= max_width {
+        (width, height)
     } else {
-        let scaled_h = (u64::from(frame.height) * u64::from(max_width)
-            + u64::from(frame.width) / 2)
-            / u64::from(frame.width);
+        let scaled_h =
+            (u64::from(height) * u64::from(max_width) + u64::from(width) / 2) / u64::from(width);
         (max_width, u32::try_from(scaled_h).ok()?.max(1))
     };
     let dst_w = usize::try_from(dst_w_u32).ok()?;
@@ -4215,24 +4266,17 @@ fn downscale_frame_for_hub_preview(
         for dx in 0..dst_w {
             let sx0 = (dx * src_w) / dst_w;
             let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
-            let mut r_acc: u64 = 0;
-            let mut g_acc: u64 = 0;
-            let mut b_acc: u64 = 0;
+            let mut sums = [0_u64; 4];
             let mut count: u64 = 0;
-            for sy in sy0..sy1 {
-                let row_off = sy * stride;
-                for sx in sx0..sx1 {
-                    let off = row_off + sx * 4;
-                    r_acc += u64::from(pixels[off]);
-                    g_acc += u64::from(pixels[off + 1]);
-                    b_acc += u64::from(pixels[off + 2]);
+            for row in pixels.chunks_exact(stride).take(sy1).skip(sy0) {
+                for pixel in row[sx0 * 4..sx1 * 4].as_chunks::<4>().0 {
+                    for (sum, value) in sums.iter_mut().zip(pixel) {
+                        *sum += u64::from(*value);
+                    }
                     count += 1;
                 }
             }
-            let r = u8::try_from((r_acc + count / 2) / count).unwrap_or(255);
-            let g = u8::try_from((g_acc + count / 2) / count).unwrap_or(255);
-            let b = u8::try_from((b_acc + count / 2) / count).unwrap_or(255);
-            out.extend_from_slice(&[r, g, b, 255]);
+            out.extend(sums.map(|sum| u8::try_from((sum + count / 2) / count).unwrap_or(255)));
         }
     }
 
@@ -4936,6 +4980,66 @@ mod tests {
 
         front.open_link(to("file:///etc/passwd", AuthConfig::None));
         assert!(front.link_question.is_none() && front.session.is_none());
+    }
+
+    #[test]
+    fn a_servers_lists_and_questions_have_an_end() {
+        let dir = TempDirGuard::new("lists");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        for n in 0..100 {
+            let ask = json!({"type": "file_dialog", "event": "ask", "mode": "open",
+                "id": format!("{:032x}", n / 2)});
+            front.hear(&ask);
+        }
+        let prompts = &front.ui.state.file_prompts;
+        assert_eq!(prompts.len(), MOST_PROMPTS);
+        assert_ne!(prompts[0].id, prompts[1].id, "each asks once");
+
+        for round in 0..3 {
+            let names: Vec<String> = (0..50_000).map(|n| format!("app{round}-{n}")).collect();
+            let job = |id: usize| json!({"id": id, "app": "a"});
+            let jobs: Vec<Value> = (0..1_000).map(job).collect();
+            let state = json!({"installed": names, "jobs": jobs}).to_string();
+            assert!(front.apply_apps_state_json(&state));
+        }
+        let apps = &front.ui.state.apps;
+        assert_eq!(apps.entries.len(), MOST_APPS);
+        assert!(
+            apps.entries
+                .iter()
+                .all(|entry| entry.name.starts_with("app2-"))
+        );
+        assert_eq!(apps.jobs.len(), MOST_JOBS);
+        assert_eq!(
+            apps.jobs.last().map(|job| job.id),
+            Some(999),
+            "the newest stay"
+        );
+    }
+
+    #[test]
+    fn the_log_names_no_session_whose_picture_did_not_come() {
+        let session_id = "secret".to_owned();
+        assert_eq!(HubPicture::Preview { session_id }.whose(), "a session");
+    }
+
+    #[test]
+    fn a_picture_is_made_as_small_as_it_is_shown_and_keeps_what_is_clear() {
+        let half: Vec<u8> = [[10, 20, 30, 255], [30, 40, 50, 0]]
+            .concat()
+            .repeat(4 * 256);
+        let small = downscale_rgba(512, 4, &half, MAX_LOGO_WIDTH).expect("a picture");
+        assert_eq!((small.0, small.1), (256, 2));
+        assert_eq!(small.2[..4], [20, 30, 40, 128]);
+        assert_eq!(downscale_rgba(2, 1, &[1; 8], 256), Some((2, 1, vec![1; 8])));
+        assert_eq!(downscale_rgba(2, 2, &[1; 8], 256), None, "it is cut off");
+        assert_eq!(downscale_rgba(0, 2, &[], 256), None);
     }
 
     #[test]
