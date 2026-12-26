@@ -5,13 +5,13 @@ name: Native client
 # (scripts/ci/client-changed.sh), and the rest is skipped where they do not:
 #
 # - `tests` lints and tests its crates on Linux, Windows, and macOS, with the
-#   toolchain each system's developers build with, and type-checks iOS';
-#   `android` and `wasm` check the two targets that need no machine of their own.
-# - `linux`, `windows`, and `macos` build the programs people start, each through
-#   the script that is run by hand too (infra/client/build.sh,
-#   infra/windows/build.sh with SELKIES_CLIENT, infra/client/macos.sh), and prove
-#   them on a machine without the build's tools. Each keeps its programs in an
-#   artifact `client-<system>` of the run, and a picture of the window.
+#   toolchain each system's developers build with, and lints it for an iOS device;
+#   `wasm` builds and lints the module of the web client.
+# - `linux`, `windows`, `macos`, `android`, and `ios` build the programs people
+#   start, each through the script that is run by hand too (infra/client,
+#   infra/windows/build.sh with SELKIES_CLIENT), and prove them on a machine
+#   without the build's tools, an emulator, or a simulator. Each keeps its programs
+#   in an artifact `client-<system>` of the run, and a picture of the window.
 #
 # The client is experimental: ci.yaml calls this, and neither a pre-release nor a
 # release takes anything from it. The artifacts' names keep clear of the patterns
@@ -100,14 +100,14 @@ jobs:
         if: matrix.system == 'macOS'
         run: |
           rustup target add aarch64-apple-ios
-          cargo clippy --locked -p selkies-app -p selkies-sealskin --target aarch64-apple-ios -- -D warnings
+          cargo clippy --locked -p selkies-client -p selkies-app -p selkies-sealskin --target aarch64-apple-ios -- -D warnings
 
   android:
-    name: Lint for Android
+    name: Android package
     needs: changes
     if: needs.changes.outputs.client == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,16 +115,71 @@ jobs:
       - name: Install the toolchain
         run: |
           pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
-          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal --component clippy --target aarch64-linux-android
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal \
+            --target aarch64-linux-android --target x86_64-linux-android
           rustup default "${pin}"
-      - name: Clippy, with the kit the runner's image carries
+      - name: Build the package
+        # With the kits the runner's image carries
+        run: ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}" infra/client/android.sh out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-android
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+      - name: Start an emulator
+        # Without an answer to any license: what the image's owner has not accepted ends the step
         run: |
-          kit="${ANDROID_NDK_LATEST_HOME:?the image names no Android NDK}"
-          tools="${kit}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export ANDROID_NDK_HOME="${kit}" ANDROID_NDK_ROOT="${kit}" PATH="${tools}:${PATH}"
-          export CC_aarch64_linux_android=aarch64-linux-android28-clang CXX_aarch64_linux_android=aarch64-linux-android28-clang++
-          export AR_aarch64_linux_android=llvm-ar CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android28-clang
-          cargo clippy --locked -p selkies-app -p selkies-sealskin --target aarch64-linux-android -- -D warnings
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          tools="${ANDROID_HOME}/cmdline-tools/latest/bin"
+          image='system-images;android-34;default;x86_64'
+          scripts/ci/retry.sh 3 60 "${tools}/sdkmanager" --install emulator platform-tools "${image}" < /dev/null
+          echo no | "${tools}/avdmanager" create avd --name client --package "${image}" --device pixel_6
+          echo "${ANDROID_HOME}/platform-tools" >> "${GITHUB_PATH}"
+          nohup "${ANDROID_HOME}/emulator/emulator" -avd client -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect > "${RUNNER_TEMP}/emulator.log" 2>&1 &
+          # shellcheck disable=SC2016  # the device's shell expands it
+          timeout 600 "${ANDROID_HOME}/platform-tools/adb" wait-for-device shell \
+            'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done' || { tail -n 40 "${RUNNER_TEMP}/emulator.log"; exit 1; }
+      - name: Start the program on it
+        run: scripts/ci/verify-client-android.sh out/*.apk android.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: client-android-picture
+          path: android.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+  ios:
+    name: iOS simulator
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal --target aarch64-apple-ios-sim
+          rustup default "${pin}"
+      - name: Build the bundle
+        run: infra/client/ios.sh out
+      - name: Start it on an iPhone of the simulator
+        run: scripts/ci/verify-client-ios.sh out/*.zip out/ios.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: client-ios-simulator
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
 
   wasm:
     name: WebAssembly module

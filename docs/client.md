@@ -1,0 +1,62 @@
+---
+title: Native client
+description: The Selkies client as a program of its own on Linux, Windows, macOS, and Android, where to get it, and what it can do.
+---
+
+# Native client
+
+The native client is experimental and in no release. The [web client](usage.md) stays the way to use Selkies.
+
+It opens a Selkies desktop in a window of its own, with nothing of a browser around it, and keeps the desktops you use in one place, its hub. The server is the same one a browser opens.
+
+## Get it
+
+Every change to the client on `main` builds its programs. Open the newest successful run of [the CI workflow](https://github.com/selkies-project/selkies/actions/workflows/ci.yaml?query=branch%3Amain+is%3Asuccess) that has them, signed in to GitHub, and download the artifact of your system at the bottom of the page. GitHub deletes them after 14 days.
+
+| Artifact | What is in it |
+| --- | --- |
+| `client-linux-x86_64`, `client-linux-aarch64` | An AppImage, and a `.tar.gz` to unpack anywhere or over a prefix such as `~/.local` |
+| `client-windows-x86_64` | An installer for you alone, which asks for no administrator, and the bare program |
+| `client-macos` | A disk image with the application, for Apple silicon and Intel |
+| `client-android` | A package for arm64 and x86_64 devices |
+| `client-ios-simulator` | A build for the simulator of Xcode. There is none for a device yet |
+
+Nothing is signed yet, so each system asks before it runs the program:
+
+- **Windows** 10 and later shows *Windows protected your PC*. Choose **More info**, then **Run anyway**.
+- **macOS** 11 and later refuses to open it. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway** there.
+- **Android** 9 and later asks to allow installing from the program you opened the package with. A package of another run has another key: remove the one you have first, which removes its saved desktops too.
+
+On Linux the program needs what a desktop has: glibc 2.17 on x86_64 or 2.28 on aarch64, ALSA's library, udev's, and the libraries of X11 or Wayland. Make the AppImage executable and run it:
+
+```bash
+chmod +x selkies-client-*.AppImage
+./selkies-client-*.AppImage
+```
+
+## Open a desktop
+
+Started without arguments it shows its hub, where you add a server, or a [SealSkin](https://github.com/selkies-project/sealskin) server with its applications. From a command line it opens a server at once:
+
+```bash
+selkies-client --connect https://192.168.0.10:8080 --username ubuntu --password mypasswd
+```
+
+`selkies-client --help` lists the rest. A certificate that no authority signed is remembered the first time, and another one in its place is refused. The passwords and keys it saves are encrypted with a key that lies beside them, in your profile or in the folder `--data-dir` names, so keep that folder to yourself.
+
+It takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. The macOS application cannot take them yet.
+
+## What it can do
+
+- **Picture**: H.264 and JPEG with nothing installed. Where the system has FFmpeg's libraries it decodes H.264, H.265, VP8, VP9, and AV1 through them, on an NVIDIA GPU where it can. Still pictures become lossless as they do in a browser.
+- **Sound** and the **microphone**.
+- **Keyboard, mouse, and gamepads**. Ctrl+Alt+G takes the whole keyboard and gives it back.
+- **Clipboard**, for text, on the desktop systems.
+- **A second display** in a second window, on the desktop systems.
+
+## What is missing
+
+- WebRTC and WebTransport. It streams over WebSockets.
+- Hardware decoding without FFmpeg, so a high resolution takes much of the processor on Windows, macOS, and phones.
+- The remote windows as windows of your own desktop.
+- On Android and iOS, touch reaches the client's own controls and not yet the desktop.

@@ -18,7 +18,7 @@ The unified client initiative adds six crates under `crates/` alongside the exis
 | `crates/selkies-client-core` | Shared native streaming core: WebSockets, WebTransport (`selkies-wt`), and WebRTC (`selkies-rtc`) transports, signaling, media decode pipeline, input routing, settings resolution, and Seamless window reconciliation | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-sealskin` | Sealskin server discovery, connection profiles, pairing/QR metadata, and launcher session state | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-app` | Native client application shell hosting `selkies-ui`, GPU presentation (OpenGL / Metal), input ownership, and chromeless Seamless window hosting on desktop | Linux, Windows, macOS, Android, iOS |
-| `crates/selkies-client` | Standalone native client executable wiring `selkies-app`, `selkies-client-core`, `selkies-sealskin`, and `selkies-ui` | Linux, Windows, macOS |
+| `crates/selkies-client` | Standalone native client executable wiring `selkies-app`, `selkies-client-core`, `selkies-sealskin`, and `selkies-ui`, and the library Android's `NativeActivity` loads in its place | Linux, Windows, macOS, Android, iOS |
 
 Server isolation is enforced at the dependency graph boundary:
 
@@ -58,7 +58,7 @@ All native clients share `selkies-client-core` and `selkies-ui`, differing only 
 | --- | --- | --- | --- | --- | --- |
 | Web (`selkies-ui-wasm`) | `ClientCapabilities::web()` | `false` | `false` | `false` | `false` |
 | Linux, Windows, macOS (`selkies-client` / `selkies-app`) | `ClientCapabilities::desktop_native()` | `true` | `true` | `true` | `false` |
-| Android, iOS (`selkies-app` + `selkies-client-core` mobile hosts) | `ClientCapabilities::mobile_native()` | `false` | `false` | `true` | `true` |
+| Android, iOS (`selkies-client`, the same window host with the mobile capabilities) | `ClientCapabilities::mobile_native()` | `false` | `false` | `true` | `true` |
 
 Mobile clients omit Seamless mode completely (`supports_seamless == false`) and gate display mode transitions through `ClientCapabilities::allows_display_mode`. Input ownership transitions cleanly across `Hub`, `Streaming`, `GamingLock`, and `OsdCaptured` so touch overlays, connection hubs, and relative gaming pointer locks never fight over events.
 
