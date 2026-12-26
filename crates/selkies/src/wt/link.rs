@@ -824,7 +824,19 @@ async fn run_reader(
 /// The data plane's ends of `session`, once the page opened its control stream.
 pub async fn open(session: Session, path: Arc<Path>) -> Result<(Out, In, PathLink), LinkError> {
     let conn = session.conn.clone();
-    let (control, mut recv) = conn.accept_bi().await?;
+    let here = datagram(&session.prefixes().datagram, &[OPCODE_HERE]);
+    // A page may try the path before it takes the session: its pings are answered, and nothing
+    // else is known of it until its control stream comes.
+    let (control, mut recv) = loop {
+        tokio::select! {
+            stream = conn.accept_bi() => break stream?,
+            got = conn.read_datagram() => {
+                if got?.ends_with(&[OPCODE_HERE]) {
+                    let _ = conn.send_datagram(here.clone());
+                }
+            }
+        }
+    };
     if !is_session_bi(&mut recv).await {
         return Err(LinkError::NoControl);
     }
