@@ -403,6 +403,13 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         },
         ice_topology(Vec::new())?,
     )?;
+    if let Some(machine) = &machine {
+        tokio::spawn(
+            machine
+                .clone()
+                .watch([service.clone(), rtc_service.clone()]),
+        );
+    }
     let rtc_dispatcher = Dispatcher::new(
         InputConfig::from_settings().driving(machine.clone()),
         Arc::new(RtcInputHost {

@@ -13,8 +13,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::Password;
 use super::session::MIN_BACKOFF;
+use super::{Password, Trouble};
 use crate::sink::{CursorImage, Frame};
 use crate::{CaptureSettings, Error, ScreenCapture};
 
@@ -332,6 +332,7 @@ fn a_refused_password_fails_the_start_with_the_reason_and_is_not_tried_again() {
     assert!(error.contains("refused the password: wrong"), "{error}");
     assert!(!error.contains("hunter2"));
     assert!(!capture.is_capturing());
+    assert_eq!(capture.remote().unwrap().trouble(), Some(Trouble::Login));
     nobody_connects(&listener);
 }
 
@@ -349,6 +350,7 @@ fn a_server_that_turns_the_first_connection_away_is_not_tried_again() {
         "{error}"
     );
     assert!(!capture.is_capturing());
+    assert_eq!(capture.remote().unwrap().trouble(), Some(Trouble::Refused));
     nobody_connects(&listener);
 }
 
@@ -471,6 +473,7 @@ fn a_server_that_is_not_up_yet_is_shown_once_it_is_at_the_size_asked_for() {
     assert_eq!(state, "running");
     assert!(why.is_some_and(|why| why.contains("cannot connect")));
     let remote = capture.remote().unwrap();
+    assert_eq!(remote.trouble(), Some(Trouble::Away));
     assert!(!remote.resize(100, 100), "nobody takes it yet");
 
     let listener = TcpListener::bind(address).unwrap();
@@ -483,6 +486,7 @@ fn a_server_that_is_not_up_yet_is_shown_once_it_is_at_the_size_asked_for() {
     peer.paint((64, 64), [0, 200, 0]);
     await_color(&frames, 64, [0, 200, 0]);
     assert_eq!(capture.capture_state(0), ("running".to_string(), None));
+    assert_eq!(remote.trouble(), None);
     capture.stop_capture().unwrap();
 }
 

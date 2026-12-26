@@ -144,13 +144,22 @@ impl DisplayCapture {
             tx: self.tx.clone(),
         });
         let size = (settings.width, settings.height);
-        self.capture.start_capture(sink, settings)?;
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|machine| machine.refused())
+        {
+            return Err(Error::Capture(
+                "the machine refused the last connection, and nobody has asked for another".into(),
+            ));
+        }
+        let started = self.capture.start_capture(sink, settings);
         if let Some(machine) = &self.remote {
             // A page that may not size the display leaves the machine the size it has.
             let sized = crate::settings::settings().enable_resize().on;
             machine.attach(&self.capture, sized.then_some(size));
         }
-        Ok(())
+        started
     }
 
     /// The machine the capture shows, where the display is another one's.

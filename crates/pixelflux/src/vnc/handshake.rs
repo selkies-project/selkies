@@ -142,7 +142,8 @@ impl Demand {
                     vnc_weak_login takes";
         }
         match self {
-            Self::Certificate | Self::Username => Failure::Refused(why),
+            Self::Certificate => Failure::Certificate(why),
+            Self::Username => Failure::Refused(why),
             Self::Before => Failure::Lost(why),
         }
     }
@@ -172,6 +173,10 @@ pub enum Failure {
     TurnedAway(String),
     /// The server will answer the same settings the same way.
     Refused(String),
+    /// So it will, by refusing the login, or by asking for one that is not set.
+    Login(String),
+    /// So it will, by a certificate that is not taken, or by having none where one is asked for.
+    Certificate(String),
     /// The server's VeNCrypt encrypts without a certificate alone.
     Anonymous,
 }
@@ -186,7 +191,11 @@ impl Failure {
     /// What went wrong.
     pub fn reason(&self) -> &str {
         match self {
-            Self::Lost(why) | Self::TurnedAway(why) | Self::Refused(why) => why,
+            Self::Lost(why)
+            | Self::TurnedAway(why)
+            | Self::Refused(why)
+            | Self::Login(why)
+            | Self::Certificate(why) => why,
             Self::Anonymous => "the server encrypts without showing a certificate alone",
         }
     }
@@ -437,13 +446,11 @@ fn capabilities(stream: &mut impl Read) -> Result<Vec<Capability>, Failure> {
 }
 
 fn no_login() -> Failure {
-    Failure::Refused(
-        "the server asks for a user name and a password, and one is not set".to_string(),
-    )
+    Failure::Login("the server asks for a user name and a password, and one is not set".to_string())
 }
 
 fn no_password() -> Failure {
-    Failure::Refused("the server asks for a password and none is set".to_string())
+    Failure::Login("the server asks for a password and none is set".to_string())
 }
 
 /// A security type as the operator can look it up.
@@ -487,7 +494,7 @@ fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), 
     }
     Err(match proof {
         Proof::None => Failure::TurnedAway(why),
-        _ => Failure::Refused(why),
+        _ => Failure::Login(why),
     })
 }
 
@@ -522,6 +529,7 @@ pub fn send(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vnc::Trouble;
 
     /// A server that says all it has to say at once, and what the client answered.
     #[derive(Default)]
@@ -662,7 +670,7 @@ mod tests {
         assert!(shake(&other).0.is_ok());
         other.encrypted = Some(Demand::Certificate);
         let (opened, heard) = shake(&other);
-        assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+        assert!(matches!(opened, Err(Failure::Certificate(_))), "{opened:?}");
         assert_eq!(heard.len(), 12, "the version alone");
     }
 
@@ -686,9 +694,12 @@ mod tests {
                 let opened = open(&mut script, &credentials);
                 (opened, script.heard.len(), script.exposed.get())
             };
-            for demand in [Demand::Certificate, Demand::Username] {
+            for (demand, kind) in [
+                (Demand::Certificate, Trouble::Certificate),
+                (Demand::Username, Trouble::Refused),
+            ] {
                 let (opened, heard, exposed) = shake(Some(demand));
-                assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+                assert_eq!(Trouble::from(&opened.unwrap_err()), kind);
                 assert_eq!((heard, exposed), (12, 0), "the version alone");
             }
             let (opened, heard, _) = shake(Some(Demand::Before));
@@ -728,10 +739,10 @@ mod tests {
         let (opened, _, _) =
             shake_encrypted(&[262], &[&[1], &[0, 0, 0, 1], &why], &with("me", "secret"));
         let refused = "the server refused the user name or the password: no";
-        assert_eq!(opened, Err(Failure::Refused(refused.into())));
+        assert_eq!(opened, Err(Failure::Login(refused.into())));
         for credentials in [with("me", ""), with("", "secret")] {
             let (opened, heard, _) = shake_encrypted(&[262], &[], &credentials);
-            assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+            assert!(matches!(opened, Err(Failure::Login(_))), "{opened:?}");
             assert_eq!(heard, [VENCRYPT, 0, 2]);
         }
     }
@@ -793,7 +804,7 @@ mod tests {
             let parts: [&[u8]; 4] = [&[1, kind], &group, &[0, 0, 0, 1], &why];
             let refused = "the server refused the user name or the password: no";
             let opened = shake_as(&parts, &weak()).0;
-            assert_eq!(opened, Err(Failure::Refused(refused.into())));
+            assert_eq!(opened, Err(Failure::Login(refused.into())));
         }
     }
 
@@ -1056,7 +1067,7 @@ mod tests {
         let refused = shake(&parts, "hunter2").0.unwrap_err();
         assert_eq!(
             refused,
-            Failure::Refused(
+            Failure::Login(
                 "the server refused the password: Authentication failed [31m".to_string()
             )
         );
@@ -1069,7 +1080,7 @@ mod tests {
     #[test]
     fn a_missing_password_and_an_unknown_security_type_are_named() {
         let refused = shake(&[b"RFB 003.008\n", &[1, 2]], "").0.unwrap_err();
-        assert!(matches!(&refused, Failure::Refused(why) if why.contains("password")));
+        assert!(matches!(&refused, Failure::Login(why) if why.contains("password")));
         let refused = shake(&[b"RFB 003.008\n", &[2, 19, 200]], "pw")
             .0
             .unwrap_err();

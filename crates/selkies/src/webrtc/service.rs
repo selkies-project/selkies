@@ -972,7 +972,8 @@ impl WebRtcService {
     /// The settings a page is greeted with, in what `display` streams with in place of the boot
     /// values, `second_screen` and `ui_sidebar_show_apps` as effective availability, so dashboards
     /// never offer a second display the server would refuse nor an apps panel whose every button
-    /// would fail, and `gamepads_available` and `webcam_available` where the host has none.
+    /// would fail, `gamepads_available` and `webcam_available` where the host has none, and
+    /// `machine_trouble` where the display is another machine's whose picture is away.
     pub fn server_settings_payload(&self, display: &str) -> Json {
         let mut payload = settings().client_payload();
         let live: Map<String, Json> = {
@@ -982,6 +983,9 @@ impl WebRtcService {
             live
         };
         with_live_stream_settings(&mut payload, &live);
+        if let Some(trouble) = self.deps.display.machine_trouble() {
+            payload.insert("machine_trouble".into(), json!({"value": trouble}));
+        }
         let (available, _) = self.second_screen_availability();
         if !available
             && let Some(Json::Object(entry)) = payload.get_mut("second_screen")
@@ -1217,6 +1221,14 @@ impl WebRtcService {
         if self.refresh_second_screen_capacity().await {
             self.broadcast_server_settings();
         }
+    }
+
+    /// `vnc`: connect to the machine the display shows, which refused the last connection.
+    pub(crate) async fn connect_machine_again(&self) {
+        self.deps.display.connect_again();
+        self.start_primary_media().await;
+        // Also where it was refused just as before, since the page waits for a word.
+        self.broadcast_server_settings();
     }
 
     /// Resize the primary to the size its controller's hello named, which the page's first resize

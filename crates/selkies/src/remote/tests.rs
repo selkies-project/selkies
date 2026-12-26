@@ -235,10 +235,14 @@ fn talk(
 /// The settings of a process that shows the screen of `peer`. The page's sound settings and a
 /// Wayland session's are as an image sets them.
 pub(crate) fn settings_for(peer: &Peer) {
+    settings_at(&peer.url());
+}
+
+fn settings_at(url: &str) {
     let settings = parse_settings(
         &[],
         &[
-            ("SELKIES_VNC_URL", &peer.url()),
+            ("SELKIES_VNC_URL", url),
             ("SELKIES_VNC_PASSWORD", "not to be logged"),
             ("SELKIES_WAYLAND", "true"),
             ("SELKIES_ENCODER", "jpeg"),
@@ -519,6 +523,60 @@ async fn a_page_that_was_there_first_shows_the_machine_once_it_is_up() {
     start();
     shown(&machine, (800, 600)).await;
     assert_eq!(peer.hears(), [Said::Size(800, 600)]);
+}
+
+/// A login the machine refused is told to the pages by its kind, and goes out again when one of them
+/// asks, not with a page that opens or comes back to its tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_is_told_and_not_sent_again_unasked() {
+    if rerun_alone("remote::tests::a_refused_login_is_told_and_not_sent_again_unasked") {
+        return;
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let port = listener.local_addr().unwrap().port();
+    let logins = Arc::new(Mutex::new(0));
+    let counted = logins.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut answer = [0; 12 + 1 + 16];
+            // One security type, a password's, with its challenge.
+            let asked = stream.write_all(&[&b"RFB 003.008\n\x01\x02"[..], &[7; 16]].concat());
+            if asked.and(stream.read_exact(&mut answer)).is_ok() {
+                *counted.lock() += 1;
+                let _ = stream.write_all(b"\0\0\0\x01\0\0\0\x05wrong");
+            }
+        }
+    });
+    settings_at(&format!("tcp://127.0.0.1:{port}"));
+    let machine = machine();
+    let rig = Rig::with(
+        Timings::default(),
+        |deps| {
+            deps.display = Arc::new(RemoteDisplay::new(machine.clone()));
+            deps.captures = Arc::new(Captures {
+                remote: Some(machine.clone()),
+            });
+        },
+        |_, fake| fake,
+    );
+    let told = || {
+        let settings = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+        serde_json::to_string(&settings["machine_trouble"]).unwrap()
+    };
+    let mut page = rig.owner("tab").await;
+    assert_eq!(
+        (told().as_str(), *logins.lock()),
+        (r#"{"value":"login"}"#, 1)
+    );
+    page.say("STOP_VIDEO").await;
+    page.say("START_VIDEO").await;
+    let _reload = rig.owner("tab").await;
+    assert_eq!(*logins.lock(), 1);
+    rig.service.connect_machine_again().await;
+    assert_eq!(
+        (told().as_str(), *logins.lock()),
+        (r#"{"value":"login"}"#, 2)
+    );
 }
 
 /// The keyboard the shim types on, against the machine's.

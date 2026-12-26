@@ -138,6 +138,7 @@ import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
+import { machineTroubleOf, showMachineTrouble } from './lib/machine-trouble.ts';
 import { errorName, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
@@ -1224,15 +1225,38 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/** Whether the server sends this page no video for a codec its answer declined; the notice then stays over later statuses. */
 	let videoDeclined = false;
+	/** What keeps the picture of the machine this session shows away (`machineTroubleOf`). */
+	let machineTrouble: string | null = null;
+
+	/** Asks for another connection to a machine that refused; the settings that follow say how it went. */
+	function connectMachineAgain(): void {
+		followMachineTrouble(null);
+		webrtc?.sendDataChannelMessage('vnc');
+	}
+
+	/**
+	 * Takes what a settings payload says of the machine, over its last picture too.
+	 * @param trouble What `machineTroubleOf` read.
+	 */
+	function followMachineTrouble(trouble: string | null): void {
+		if (trouble === machineTrouble) return;
+		machineTrouble = trouble;
+		updateStatusDisplay();
+	}
+
 	/**
 	 * Shows the sentence-cased status (the internal value stays lower-case for
 	 * comparisons); once connected, hides it and shows the play button if
-	 * playback still needs a gesture, unless the page was told its video is
-	 * declined, whose notice stays. The button takes the keyboard from the
-	 * stream, which has no picture yet, as Tab does not reach it from there.
+	 * playback still needs a gesture, unless a machine's picture is away or the
+	 * page was told its video is declined, whose notices stay. The button takes
+	 * the keyboard from the stream, which has no picture yet, as Tab does not
+	 * reach it from there.
 	 */
 	function updateStatusDisplay(): void {
-		if (statusDisplayElement && !videoDeclined) {
+		if (statusDisplayElement && machineTrouble && status == 'connected') {
+			const mayAsk = !isSharedMode && clientRole !== CLIENT_VIEWER;
+			showMachineTrouble(statusDisplayElement, machineTrouble, mayAsk ? connectMachineAgain : null);
+		} else if (statusDisplayElement && !videoDeclined) {
 			statusDisplayElement.textContent = status ? status.charAt(0).toUpperCase() + status.slice(1) : status;
 			if (status == 'connected') {
 				statusDisplayElement.classList.add("hidden");
@@ -4241,6 +4265,7 @@ perms = parsed;
 				}
 				console.log("Received server settings payload:", obj.settings);
 				lastServerSettings = obj.settings;
+				followMachineTrouble(machineTroubleOf(obj.settings));
 				const changes = sanitizeAndStoreSettings(obj.settings);
 				if (Number.isFinite(window.video_crf)) crf = Math.round(window.video_crf!);
 				if (Number.isFinite(window.video_bitrate)) videoBitRate = Math.round(window.video_bitrate!);
