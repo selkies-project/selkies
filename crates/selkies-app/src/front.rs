@@ -626,7 +626,7 @@ impl FrontController {
             {
                 Ok(result) => {
                     let handoff = client.launch_result_handoff(&result, None);
-                    match handoff.to_client_config() {
+                    match client.prepare_session_config(&handoff).await {
                         Ok(cfg) => {
                             let _ = tx
                                 .send(SealSkinUpdate::LaunchReady {
@@ -1014,23 +1014,36 @@ impl FrontController {
                 }
             }
             UiCommand::HubAttachSession { session_id } => {
-                if let Some(client) = &self.sealskin_client {
+                if let Some(client) = self.sealskin_client.clone() {
                     if let Some(info) = self
                         .sealskin_sessions
                         .iter()
                         .find(|s| s.session_id == session_id)
                         .cloned()
                     {
-                        match client.session_handoff(&info, None).to_client_config() {
-                            Ok(cfg) => self.connect_direct(cfg),
-                            Err(err) => {
-                                self.ui.state.push_toast(
-                                    ToastLevel::Error,
-                                    format!("Cannot attach to session {session_id}: {err}"),
-                                    4000,
-                                );
+                        let tx = self.sealskin_tx.clone();
+                        let label = info.app_name.clone().unwrap_or_else(|| session_id.clone());
+                        self.runtime.spawn(async move {
+                            let handoff = client.session_handoff(&info, None);
+                            match client.prepare_session_config(&handoff).await {
+                                Ok(cfg) => {
+                                    let _ = tx
+                                        .send(SealSkinUpdate::LaunchReady {
+                                            app_id: label,
+                                            config: cfg,
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = tx
+                                        .send(SealSkinUpdate::LaunchFailed {
+                                            app_id: label,
+                                            error: err.to_string(),
+                                        })
+                                        .await;
+                                }
                             }
-                        }
+                        });
                     } else {
                         self.ui.state.push_toast(
                             ToastLevel::Warn,

@@ -450,6 +450,14 @@ impl SelkiesHttpClient {
                     .header(HeaderName::from_static(SELKIES_TOKEN_HEADER), token_val)
                     .header(header::AUTHORIZATION, bearer_val);
             }
+            AuthConfig::Cookie { cookie } => {
+                if !cookie.is_empty() {
+                    let cookie_val = HeaderValue::from_str(cookie).map_err(|e| {
+                        ClientCoreError::Auth(format!("invalid characters in Cookie header: {e}"))
+                    })?;
+                    req_builder = req_builder.header(header::COOKIE, cookie_val);
+                }
+            }
         }
 
         for &(name, value) in extra_headers {

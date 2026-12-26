@@ -656,7 +656,7 @@ mod tests {
                     let v: serde_json::Value = serde_json::from_slice(body).expect("chunk json");
                     let id = v["upload_id"].as_str().expect("upload_id").to_owned();
                     let bytes = BASE64
-                        .decode(v["data"].as_str().expect("data"))
+                        .decode(v["chunk_data_b64"].as_str().expect("chunk_data_b64"))
                         .expect("chunk b64");
                     self.uploads.entry(id).or_default().push(bytes);
                     (

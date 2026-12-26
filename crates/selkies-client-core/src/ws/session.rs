@@ -23,7 +23,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use http::header::{AUTHORIZATION, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+use http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
@@ -283,6 +283,16 @@ impl WsTransport {
                                 "failed to set {SELKIES_TOKEN_HEADER}: {e}"
                             ))
                         })?;
+                }
+            }
+            AuthConfig::Cookie { cookie } => {
+                if !cookie.is_empty() {
+                    let header_val = HeaderValue::from_str(cookie).map_err(|e| {
+                        ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
+                    })?;
+                    builder = builder.add_header(COOKIE, header_val).map_err(|e| {
+                        ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
+                    })?;
                 }
             }
         }

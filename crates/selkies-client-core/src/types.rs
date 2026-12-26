@@ -76,6 +76,11 @@ pub enum AuthConfig {
         /// Opaque bearer/session token issued by Selkies or SealSkin.
         token: String,
     },
+    /// HTTP `Cookie` header authentication (for example SealSkin session proxy cookies).
+    Cookie {
+        /// Pre-formatted cookie header value (`"name=value"` or semicolon-separated pairs).
+        cookie: String,
+    },
 }
 
 /// Persistence interface for Trust-On-First-Use (TOFU) SHA-256 leaf certificate fingerprints.

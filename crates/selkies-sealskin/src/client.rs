@@ -124,6 +124,23 @@ pub struct Application {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Deserializes an optional timestamp/identifier that a server may encode as either a JSON string
+/// or a JSON number (for example Python `time.time()` floats like `1798257245.56`).
+fn deserialize_opt_string_or_number<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(other) => Some(other.to_string()),
+    })
+}
+
 /// Active or recent SealSkin session returned by `GET /api/sessions`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -131,19 +148,19 @@ pub struct SessionInfo {
     #[serde(alias = "id")]
     pub session_id: String,
     /// Optional application identifier for this session.
-    #[serde(default)]
+    #[serde(default, alias = "application_id", alias = "provider_app_id")]
     pub app_id: Option<String>,
     /// Optional human-readable application name.
-    #[serde(default)]
+    #[serde(default, alias = "application_name")]
     pub app_name: Option<String>,
     /// Session lifecycle state (for example `"running"`, `"starting"`, `"stopped"`).
     #[serde(default)]
     pub status: String,
     /// Optional direct session URL or origin-relative path.
-    #[serde(default)]
+    #[serde(default, alias = "session_url")]
     pub url: Option<String>,
     /// Optional Selkies bearer/session token for connecting directly to the session stream.
-    #[serde(default)]
+    #[serde(default, alias = "access_token")]
     pub token: Option<String>,
     /// Optional session host override.
     #[serde(default)]
@@ -152,10 +169,10 @@ pub struct SessionInfo {
     #[serde(default)]
     pub port: Option<u16>,
     /// Optional persistent home directory attached to this session.
-    #[serde(default)]
+    #[serde(default, alias = "home_name", alias = "home")]
     pub homedir: Option<String>,
-    /// Optional creation timestamp string.
-    #[serde(default)]
+    /// Optional creation timestamp string (accepts ISO strings or UNIX epoch numbers).
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub created_at: Option<String>,
     /// Additional session fields returned by the server.
     #[serde(flatten)]
@@ -166,9 +183,14 @@ pub struct SessionInfo {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LaunchSimpleRequest {
     /// Application identifier to launch.
+    #[serde(rename = "application_id", alias = "app_id")]
     pub app_id: String,
     /// Optional persistent home directory name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "home_name",
+        alias = "homedir",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub homedir: Option<String>,
     /// Optional requested initial resolution string (for example `"1920x1080"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,11 +204,16 @@ pub struct LaunchSimpleRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LaunchUrlRequest {
     /// Application identifier to launch.
+    #[serde(rename = "application_id", alias = "app_id")]
     pub app_id: String,
     /// Target URL to open inside the launched application session.
     pub url: String,
     /// Optional persistent home directory name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "home_name",
+        alias = "homedir",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub homedir: Option<String>,
     /// Optional extra launch parameters.
     #[serde(flatten)]
@@ -197,6 +224,7 @@ pub struct LaunchUrlRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LaunchFileRequest {
     /// Application identifier to launch.
+    #[serde(rename = "application_id", alias = "app_id")]
     pub app_id: String,
     /// Uploaded or server-visible file path to open in the launched application.
     pub file_path: String,
@@ -204,7 +232,11 @@ pub struct LaunchFileRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_id: Option<String>,
     /// Optional persistent home directory name.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "home_name",
+        alias = "homedir",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub homedir: Option<String>,
     /// Optional extra launch parameters.
     #[serde(flatten)]
@@ -235,10 +267,10 @@ pub struct LaunchResponse {
     #[serde(default)]
     pub status: Option<String>,
     /// Optional direct session URL or path when immediately ready.
-    #[serde(default)]
+    #[serde(default, alias = "session_url")]
     pub url: Option<String>,
     /// Optional Selkies session token when immediately ready.
-    #[serde(default)]
+    #[serde(default, alias = "access_token")]
     pub token: Option<String>,
     /// Optional session port override.
     #[serde(default)]
@@ -276,10 +308,10 @@ pub struct LaunchProgress {
     #[serde(default)]
     pub session_id: Option<String>,
     /// Direct session URL or path once ready.
-    #[serde(default)]
+    #[serde(default, alias = "session_url")]
     pub url: Option<String>,
     /// Optional Selkies session token once ready.
-    #[serde(default)]
+    #[serde(default, alias = "access_token")]
     pub token: Option<String>,
     /// Optional session port override.
     #[serde(default)]
@@ -342,8 +374,8 @@ pub struct HomeDir {
     /// Optional disk usage in bytes.
     #[serde(default)]
     pub size_bytes: Option<u64>,
-    /// Optional creation or modification timestamp.
-    #[serde(default)]
+    /// Optional creation or modification timestamp (accepts ISO strings or UNIX epoch numbers).
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
     pub created_at: Option<String>,
     /// Additional server metadata.
     #[serde(flatten)]
@@ -408,6 +440,7 @@ struct UploadChunkRequest<'a> {
     upload_id: &'a str,
     chunk_index: usize,
     total_chunks: usize,
+    #[serde(rename = "chunk_data_b64")]
     data: String,
 }
 
@@ -555,6 +588,92 @@ impl SealSkinClient {
             .clone_from(&self.profile.tls_fingerprint);
         handoff.tls_policy = self.profile.effective_tls_policy();
         handoff
+    }
+
+    /// Converts `handoff` into a ready-to-stream [`selkies_client_core::ClientConfig`], exchanging
+    /// SealSkin's one-time `?access_token=...` redirect URL for its authenticated session proxy
+    /// `Cookie` header when present.
+    ///
+    /// SealSkin's reverse proxy routes requests carrying `?access_token=...` to the initial-auth
+    /// redirect handler (which sets `sealskin_session_<id>=<token>` via `Set-Cookie`), whereas
+    /// subsequent HTTP/WebSocket traffic under `/<session_id>/...` authenticates via that cookie.
+    pub async fn prepare_session_config(
+        &self,
+        handoff: &SessionHandoff,
+    ) -> Result<selkies_client_core::ClientConfig> {
+        let mut cfg = handoff.to_client_config()?;
+        let Ok(mut parsed) = Url::parse(&cfg.endpoint) else {
+            return Ok(cfg);
+        };
+        let has_access_token = parsed.query_pairs().any(|(k, _)| k == "access_token");
+        if !has_access_token {
+            return Ok(cfg);
+        }
+
+        let uri: http::Uri = parsed
+            .as_str()
+            .parse()
+            .map_err(|e| SealSkinError::InvalidUrl(format!("invalid session URL: {e}")))?;
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| {
+                SealSkinError::Http(format!("failed building session auth request: {e}"))
+            })?;
+
+        let response = self.http.request(req).await.map_err(|e| {
+            SealSkinError::Http(format!(
+                "failed exchanging SealSkin session access_token at {}: {e}",
+                parsed.path()
+            ))
+        })?;
+        let status = response.status();
+        let cookies: Vec<String> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|val| val.to_str().ok())
+            .filter_map(|raw| raw.split(';').next())
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty() && pair.contains('='))
+            .map(str::to_owned)
+            .collect();
+
+        if !(status.is_success() || status.is_redirection()) {
+            return Err(SealSkinError::HttpStatus {
+                status: status.as_u16(),
+                path: parsed.path().to_owned(),
+                body: format!(
+                    "session cookie exchange rejected with HTTP {}",
+                    status.as_u16()
+                ),
+            });
+        }
+
+        // Remove `access_token` from the streaming URL so the proxy routes `/api/websockets`
+        // directly to the container via `forward_auth /internal/resolve_session/{session_id}`.
+        let kept_query: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "access_token")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept_query.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.clear();
+            for (k, v) in kept_query {
+                pairs.append_pair(&k, &v);
+            }
+        }
+        cfg.endpoint = parsed.into();
+        if !cookies.is_empty() {
+            cfg.auth = selkies_client_core::AuthConfig::Cookie {
+                cookie: cookies.join("; "),
+            };
+        }
+        Ok(cfg)
     }
 
     /// Queries server status via `POST /api/admin/status`.

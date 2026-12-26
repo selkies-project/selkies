@@ -1,0 +1,183 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Live black-box integration tests driving `selkies-sealskin` + `selkies-client-core` against a
+//! running SealSkin server over self-signed TOFU HTTPS.
+//!
+//! Run explicitly when a live SealSkin server is available:
+//!
+//! ```text
+//! SEALSKIN_LIVE_URL=https://127.0.0.1:8443 \
+//! SEALSKIN_LIVE_APP_KEY=ssk_... \
+//! cargo test --offline -p selkies-sealskin --test live_sealskin_integration -- --ignored --nocapture
+//! ```
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder as _};
+use selkies_client_core::transport::NativeTransport as _;
+use selkies_client_core::ws::WsTransport;
+use selkies_client_core::{MemoryPinStore, TlsPinStore as _, TlsPolicy, TransportEvent};
+use selkies_sealskin::{
+    ApplicationKey, LaunchRequest, LaunchSimpleRequest, SealSkinClient, ServerProfile,
+};
+
+#[tokio::test]
+#[ignore = "needs live SealSkin server (SEALSKIN_LIVE_URL and SEALSKIN_LIVE_APP_KEY)"]
+async fn live_sealskin_app_key_catalog_launch_handoff_and_stream_decode() {
+    let base_url = std::env::var("SEALSKIN_LIVE_URL").expect("SEALSKIN_LIVE_URL env var");
+    let raw_key = std::env::var("SEALSKIN_LIVE_APP_KEY").expect("SEALSKIN_LIVE_APP_KEY env var");
+
+    let app_key = ApplicationKey::parse(&raw_key).expect("parse SEALSKIN_LIVE_APP_KEY");
+    let pin_store = Arc::new(MemoryPinStore::new());
+    let mut profile = ServerProfile::from_application_key("LiveSealSkin", app_key, Some(&base_url))
+        .expect("build ServerProfile");
+    profile.tls_policy = TlsPolicy::Tofu {
+        store: Arc::clone(&pin_store) as Arc<dyn selkies_client_core::TlsPinStore>,
+    };
+
+    let client = SealSkinClient::new(profile).expect("create SealSkinClient");
+
+    let status = client.status().await.expect("POST /api/admin/status");
+    println!(
+        "SealSkin status: status={:?} version={:?} session_port={:?} session_host={:?} username={:?}",
+        status.status, status.version, status.session_port, status.session_host, status.username
+    );
+
+    // Verify TOFU pinned the self-signed certificate.
+    let pinned = pin_store
+        .get_pin(client.host_key())
+        .expect("TOFU should have pinned the SealSkin TLS leaf certificate");
+    println!("TOFU pinned {} -> {pinned}", client.host_key());
+
+    // Fetch catalog apps.
+    let apps = client
+        .list_applications()
+        .await
+        .expect("POST /api/applications");
+    println!("SealSkin catalog ({} apps):", apps.len());
+    for app in &apps {
+        println!(
+            "  - id={:?} name={:?} category={:?} image={:?}",
+            app.id, app.name, app.category, app.image
+        );
+    }
+    assert!(
+        !apps.is_empty(),
+        "expected at least one installed SealSkin application"
+    );
+
+    // Fetch icon for the first app.
+    let first_app = &apps[0];
+    match client.app_icon(&first_app.id).await {
+        Ok(bytes) => println!("Fetched icon for {}: {} bytes", first_app.id, bytes.len()),
+        Err(err) => println!("Icon fetch note for {}: {err}", first_app.id),
+    }
+
+    // List existing sessions.
+    let existing = client.list_sessions().await.expect("GET /api/sessions");
+    println!("Existing sessions before launch: {}", existing.len());
+
+    // Pick a preferred app to launch (prefer webtop or chrome, else first).
+    let target_app = apps
+        .iter()
+        .find(|a| {
+            let id = a.id.to_ascii_lowercase();
+            let name = a.name.to_ascii_lowercase();
+            id.contains("chrome") || name.contains("chrome")
+        })
+        .unwrap_or(first_app);
+    println!(
+        "Launching SealSkin app {:?} ({:?})...",
+        target_app.id, target_app.name
+    );
+
+    let launch_req = LaunchRequest::Simple(LaunchSimpleRequest {
+        app_id: target_app.id.clone(),
+        homedir: None,
+        resolution: Some("1280x720".to_owned()),
+        extra: serde_json::Map::new(),
+    });
+    let launch_result = client
+        .launch_and_poll(
+            &launch_req,
+            Duration::from_millis(500),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("launch_and_poll");
+    println!("Launch ready: {launch_result:?}");
+
+    // Also inspect `/api/sessions` after launch to verify session metadata shape.
+    let after = client
+        .list_sessions()
+        .await
+        .expect("GET /api/sessions after launch");
+    println!("Sessions after launch ({}): {:?}", after.len(), after);
+
+    // Exchange the one-time `?access_token=...` URL for SealSkin's session cookie and verify
+    // live WebSockets connection + real video frame decode through SealSkin's Caddy proxy!
+    let mut handoff = client.launch_result_handoff(&launch_result, None);
+    handoff.tls_policy = TlsPolicy::Tofu {
+        store: Arc::clone(&pin_store) as Arc<dyn selkies_client_core::TlsPinStore>,
+    };
+    let ws_cfg = client
+        .prepare_session_config(&handoff)
+        .await
+        .expect("prepare_session_config (exchange access_token for SealSkin session cookie)");
+    println!(
+        "Prepared ClientConfig: endpoint={} auth={:?}",
+        ws_cfg.endpoint, ws_cfg.auth
+    );
+
+    let stream_outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        let ws = WsTransport::connect(ws_cfg).await?;
+        let mut decoder = AutoVideoDecoder::new();
+        while let Some(ev) = ws.recv_event().await {
+            match ev {
+                TransportEvent::VideoFrame(frame) => {
+                    if let Ok(Some(decoded)) = decoder.decode_video(&frame) {
+                        println!(
+                            "Decoded live SealSkin H.264/video frame {}x{} via {:?}",
+                            decoded.width, decoded.height, decoded.backend
+                        );
+                        ws.close().await?;
+                        return Ok::<(), selkies_client_core::ClientCoreError>(());
+                    }
+                }
+                TransportEvent::JpegStripe(stripe) => {
+                    if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
+                        println!(
+                            "Decoded live SealSkin JPEG stripe {}x{} (y={})",
+                            decoded.width, decoded.height, stripe.stripe_y
+                        );
+                        ws.close().await?;
+                        return Ok::<(), selkies_client_core::ClientCoreError>(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(selkies_client_core::ClientCoreError::Transport(
+            "stream ended before decoding a frame".to_owned(),
+        ))
+    })
+    .await;
+
+    // Always clean up the launched container session before asserting stream outcome.
+    let stop_res = client.stop_session(&launch_result.session_id).await;
+    println!(
+        "Cleanup stop_session({}): {:?}",
+        launch_result.session_id, stop_res
+    );
+
+    match stream_outcome {
+        Ok(Ok(())) => println!("LIVE SEALSKIN END-TO-END STREAM DECODE PASSED!"),
+        Ok(Err(err)) => panic!("live SealSkin stream error: {err}"),
+        Err(_) => panic!("timed out waiting for live SealSkin video frame"),
+    }
+}
