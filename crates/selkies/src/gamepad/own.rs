@@ -40,6 +40,9 @@ const ANSWER: Duration = Duration::from_secs(2);
 const AGAIN_MS: u32 = 3000;
 /// How long it waits for the turn of a lower slot, and again after that.
 const TURN_MS: u32 = 20;
+/// How long a refusal counts as the turn of its slot: long enough for the next one to look, too
+/// short for another driver to come.
+const TURN_COUNTS: Duration = Duration::from_millis(500);
 /// The one slot a gamepad uses of its handle's.
 const SLOT: u8 = 0;
 
@@ -139,11 +142,15 @@ impl Ended {
         back
     }
 
-    /// Whether every lower slot was refused after slot `index` last was.
+    /// Whether every lower slot was refused after slot `index` last was, and the next one just now.
+    /// After a while a refusal is no turn: the driver may be another, or have room again, and the
+    /// lower slot has yet to try.
     fn is_next(&self, index: usize) -> bool {
         let ended = self.lock();
         let refused = ended.get(&index).copied().flatten();
-        ended.range(..index).all(|(_, lower)| *lower > refused)
+        let mut lower = ended.range(..index).map(|(_, lower)| *lower);
+        let is_new = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < TURN_COUNTS);
+        lower.clone().all(|at| at > refused) && lower.next_back().is_none_or(is_new)
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<usize, Option<Instant>>> {
@@ -420,6 +427,14 @@ mod tests {
         assert!(heard, "all four wait");
         assert!(all, "all four are back");
         assert_eq!(*plugged.lock().unwrap(), [0, 1, 3, 2]);
+    }
+
+    /// Slot 1 was refused after slot 2 was, by a driver that may have gone since.
+    #[test]
+    fn a_refusal_of_a_while_ago_is_no_turn() {
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        let refused = BTreeMap::from([(1, ago(1000)), (2, ago(2000))]);
+        assert!(!Ended(Mutex::new(refused)).is_next(2));
     }
 
     /// The driver takes its time over slot 0, and slot 1 is closed meanwhile.
