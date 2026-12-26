@@ -145,7 +145,7 @@ impl WindowsPen {
     /// again with its next sample.
     fn say(&mut self, frames: &[Frame]) -> Result<(), String> {
         for frame in frames {
-            if let Err(e) = self.device.inject(&[native(*frame)]) {
+            if let Err(e) = self.device.inject(&[native(*frame, virtual_screen())]) {
                 self.stroke.forget();
                 if self.warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
                     self.warned = Some(Instant::now());
@@ -209,15 +209,21 @@ fn virtual_screen() -> [i32; 4] {
     .map(|metric| unsafe { GetSystemMetrics(metric) })
 }
 
-/// A contact as Windows takes it, on the virtual screen `screen`: counted from its corner, as a
-/// pen's position is, and within it, since one outside fails the frame and ends every contact.
-fn native_contact(contact: &Contact, screen: [i32; 4]) -> POINTER_TYPE_INFO {
+/// The desktop's pixel `at` as a pointer's position on the virtual screen `screen`: counted from its
+/// corner, which a monitor left of the primary or above it moves away from the desktop's origin, and
+/// within it, since one outside fails the frame and ends the stroke, or every contact.
+fn on_screen(at: (i32, i32), [left, top, width, height]: [i32; 4]) -> POINT {
     let within =
         |v: i32, corner: i32, size: i32| v.saturating_sub(corner).clamp(0, (size - 1).max(0));
-    let at = POINT {
-        x: within(contact.at.0, screen[0], screen[2]),
-        y: within(contact.at.1, screen[1], screen[3]),
-    };
+    POINT {
+        x: within(at.0, left, width),
+        y: within(at.1, top, height),
+    }
+}
+
+/// A contact as Windows takes it, on the virtual screen `screen`.
+fn native_contact(contact: &Contact, screen: [i32; 4]) -> POINTER_TYPE_INFO {
+    let at = on_screen(contact.at, screen);
     POINTER_TYPE_INFO {
         r#type: PT_TOUCH,
         Anonymous: POINTER_TYPE_INFO_0 {
@@ -236,14 +242,9 @@ fn native_contact(contact: &Contact, screen: [i32; 4]) -> POINTER_TYPE_INFO {
     }
 }
 
-/// A frame as Windows takes it. The position counts from the corner of the virtual screen, which a
-/// monitor left of the primary or above it moves away from the desktop's origin.
-fn native(frame: Frame) -> POINTER_TYPE_INFO {
-    let [left, top, ..] = virtual_screen();
-    let at = POINT {
-        x: frame.at.0 - left,
-        y: frame.at.1 - top,
-    };
+/// A frame as Windows takes it, on the virtual screen `screen`.
+fn native(frame: Frame, screen: [i32; 4]) -> POINTER_TYPE_INFO {
+    let at = on_screen(frame.at, screen);
     POINTER_TYPE_INFO {
         r#type: PT_PEN,
         Anonymous: POINTER_TYPE_INFO_0 {
@@ -312,7 +313,7 @@ mod tests {
             eraser: true,
             ..PenSample::default()
         };
-        let info = native(*stroke.frames(&sample, false).last().unwrap());
+        let info = native(*stroke.frames(&sample, false).last().unwrap(), SCREEN);
         assert_eq!(info.r#type, PT_PEN);
         // SAFETY: the union holds the pen its type names.
         let pen = unsafe { info.Anonymous.penInfo };
@@ -325,11 +326,13 @@ mod tests {
         );
     }
 
-    /// A contact left of the primary monitor, one on the far edge, which a page gives as the
-    /// stream's width, and one past the screen.
+    /// A virtual screen with a monitor left of the primary and one above it.
+    const SCREEN: [i32; 4] = [-1920, -200, 4480, 1440];
+
+    /// A contact and a pen left of the primary monitor, on the far edge, which a page gives as the
+    /// stream's width, and past the screen.
     #[test]
-    fn a_contact_is_within_the_virtual_screen_and_counted_from_its_corner() {
-        let screen = [-1920, -200, 4480, 1440];
+    fn a_pointer_is_within_the_virtual_screen_and_counted_from_its_corner() {
         for (at, expected) in [
             ((-1910, 30), (10, 230)),
             ((2560, 1240), (4479, 1439)),
@@ -340,12 +343,21 @@ mod tests {
                 pointer_flags: pointer::DOWN,
                 at,
             };
-            let info = native_contact(&contact, screen);
+            let info = native_contact(&contact, SCREEN);
             assert_eq!(info.r#type, PT_TOUCH);
             // SAFETY: the union holds the contact its type names.
             let touch = unsafe { info.Anonymous.touchInfo }.pointerInfo;
             assert_eq!((touch.pointerType, touch.pointerId), (PT_TOUCH, 3));
             assert_eq!((touch.ptPixelLocation.x, touch.ptPixelLocation.y), expected);
+            let sample = PenSample {
+                x: f64::from(at.0),
+                y: f64::from(at.1),
+                ..PenSample::default()
+            };
+            let frames = Stroke::default().frames(&sample, false);
+            // SAFETY: the union holds the pen its type names.
+            let pen = unsafe { native(frames[0], SCREEN).Anonymous.penInfo }.pointerInfo;
+            assert_eq!((pen.ptPixelLocation.x, pen.ptPixelLocation.y), expected);
         }
     }
 
