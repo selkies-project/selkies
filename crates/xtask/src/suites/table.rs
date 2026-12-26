@@ -295,7 +295,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/decode_pace.spec.ts",
         tier: "e2e",
         timeout: 300,
-        selectors: &["chromium", "firefox", "webkit", "backlog"],
+        selectors: &["chromium", "firefox", "webkit", "backlog", "handover"],
         name: None,
     },
     Suite {

@@ -1778,8 +1778,16 @@ function followDecodePace(fps: number | null): void {
     rememberDecodePace(decodePaceStream, fps, livePath);
   }
 }
+/** Whether the page's own decoder, not the video worker's, had the stream at the last second closed. */
+let pagePaced = true;
 setInterval((): void => {
-  if (decodeInWorker || !isVideoEncoder(currentEncoderMode)) return;
+  const pageDecodes = !decodeInWorker || workerDecodeFailed;
+  if (pageDecodes !== pagePaced) {
+    // The decoder taking over starts from the pace asked for, or nothing would lift it.
+    pagePaced = pageDecodes;
+    resetDecodersPace(decodePace);
+  }
+  if (!pageDecodes || !isVideoEncoder(currentEncoderMode)) return;
   const fps = pagePace.second();
   if (fps !== undefined) followDecodePace(fps);
 }, 1000);
