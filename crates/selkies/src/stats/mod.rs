@@ -161,6 +161,30 @@ pub fn hardware_expected(
     }
 }
 
+/// Complete a stream description that holds `gpu_present` with whether its session should be
+/// encoding on a GPU (`hardware_expected`). Where the node the operator named is not there
+/// (`absent`, `Settings::absent_encode_dri`), the reason says so whatever encodes: the session is
+/// on a GPU nobody named or on none, and what the probe of that node found speaks for no other.
+fn expect_hardware(
+    info: &mut Map<String, Json>,
+    encoder: &str,
+    use_cpu: bool,
+    backends: Option<HashMap<&'static str, CodecBackends>>,
+    absent: Option<&str>,
+) {
+    let gpu = info.get("gpu_present") == Some(&json!(true));
+    let backends = backends.filter(|_| absent.is_none());
+    let expected = hardware_expected(encoder, use_cpu, gpu, backends.as_ref());
+    info.insert("hardware_expected".into(), json!(expected));
+    if let (true, Some(node)) = (expected, absent) {
+        let reason = match info.get("encoder_reason").and_then(Json::as_str) {
+            Some(why) if !why.is_empty() => format!("{node} does not exist; {why}"),
+            _ => format!("{node} does not exist, so the session took the GPU it found"),
+        };
+        info.insert("encoder_reason".into(), json!(reason));
+    }
+}
+
 /// Whether a stream description (`stream_info_message`) says its capture runs its constant
 /// quality under the peak it was given (`capped`): `Some(false)` for an encoder with no capped
 /// mode, which reads no peak, `None` for a capture not described yet.
@@ -533,11 +557,14 @@ impl StreamWatch {
             delay = WATCH_S;
             let mut info = stream_info_message(&report);
             info.insert("gpu_present".into(), json!(gpu));
-            let backends = crate::settings::settings().encoder_backends();
-            info.insert(
-                "hardware_expected".into(),
-                json!(hardware_expected(&encoder, use_cpu, gpu, backends.as_ref())),
-            );
+            let (backends, absent) = {
+                let s = crate::settings::settings();
+                (
+                    s.encoder_backends(),
+                    s.absent_encode_dri().map(str::to_string),
+                )
+            };
+            expect_hardware(&mut info, &encoder, use_cpu, backends, absent.as_deref());
             {
                 let mut last = watch.info.lock().unwrap_or_else(|e| e.into_inner());
                 if last.as_ref() == Some(&info) {
@@ -793,6 +820,51 @@ mod tests {
             hardware_expected("av1enc", false, true, None),
             "an unknown probe leaves the engine assumed"
         );
+    }
+
+    /// The encode node an operator named and the host lacks is the reason a page shows, on the
+    /// GPU the session found and in software alike; a session that asked for no hardware shows
+    /// none.
+    #[test]
+    fn an_encode_node_that_is_not_there_is_the_reason_shown() {
+        let described = |encoder: &str, use_cpu: bool, why: &str, absent: Option<&str>| {
+            let mut info = Map::new();
+            info.insert("gpu_present".into(), json!(true));
+            info.insert("encoder_reason".into(), json!(why));
+            let probed = backends(&[("h264", None)]);
+            expect_hardware(&mut info, encoder, use_cpu, Some(probed), absent);
+            (
+                info["hardware_expected"] == json!(true),
+                info["encoder_reason"].as_str().unwrap().to_string(),
+            )
+        };
+        let node = Some("/dev/dri/renderD135");
+        let refused = "NVENC H264 did not open: no CUDA";
+        assert_eq!(
+            described("h264enc", false, "", node),
+            (
+                true,
+                "/dev/dri/renderD135 does not exist, so the session took the GPU it found".into()
+            )
+        );
+        assert_eq!(
+            described("h264enc", false, refused, node),
+            (
+                true,
+                format!("/dev/dri/renderD135 does not exist; {refused}")
+            )
+        );
+        let selected = "software encoding selected";
+        for (encoder, use_cpu, why, absent) in [
+            ("h264enc", true, selected, node),
+            ("jpeg", false, "", node),
+            ("h264enc", false, refused, None),
+        ] {
+            assert_eq!(
+                described(encoder, use_cpu, why, absent),
+                (false, why.to_string())
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

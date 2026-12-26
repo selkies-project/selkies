@@ -15,7 +15,8 @@
  * choice and never for a server with no GPU, which is an ordinary deployment:
  * software encoding somebody selected, or on a host exposed no GPU, is neutral,
  * and software encoding on a session that asked for hardware where there is a
- * GPU is a warning and carries pixelflux's reason. A readback in front of a
+ * GPU is a warning and carries pixelflux's reason. So is hardware encoding on
+ * another GPU than the one the operator named. A readback in front of a
  * hardware encoder is read the same way: it warns where the display server
  * offered the encoder a zero-copy path (`zero_copy_available`) and the capture
  * took a copy anyway, and is neutral on a server that offers none, such as an
@@ -78,10 +79,10 @@ const sentence = (text: string | undefined): string => (text ? text[0].toUpperCa
 function encoderRow(info: StreamInfo | null): StreamRow {
   if (!info) return { key: 'encoder', status: 'neutral', value: '', detail: '', reason: '' };
   const video = info.codec !== 'jpeg';
-  const fell = !info.hardware && info.hardware_expected;
+  const fell = info.hardware ? !!info.encoder_reason : info.hardware_expected;
   return {
     key: 'encoder',
-    status: info.hardware ? 'good' : fell ? 'warn' : 'neutral',
+    status: fell ? 'warn' : info.hardware ? 'good' : 'neutral',
     value: joined([info.encoder, `${codecName(info.codec)}${video ? (info.fullcolor ? ' 4:4:4' : ' 4:2:0') : ''}${video && info.bit_depth === 10 ? ' 10-bit' : ''}`,
       info.striped ? 'Striped' : undefined]),
     detail: info.hardware ? joined([info.gpu, nodeName(info.encode_node), info.driver])

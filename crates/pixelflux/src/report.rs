@@ -356,7 +356,9 @@ pub fn encoder_reason(reason: &str) {
 }
 
 /// What the stream settled on, from the same inputs as the `Stream settings active` line.
-/// `backend` is the full-frame session as `(name, hardware)`, `None` the CPU path.
+/// `backend` is the full-frame session as `(name, hardware)`, `None` the CPU path. A hardware
+/// session has nothing to explain, so the reasons of the backends that refused ahead of it are
+/// dropped.
 pub fn stream(
     settings: &CaptureSettings,
     stripes: usize,
@@ -374,7 +376,9 @@ pub fn stream(
         };
         info.encoder = name.to_string();
         info.hardware = hardware;
-        if !hardware {
+        if hardware {
+            info.encoder_reason.clear();
+        } else {
             info.gpu.clear();
             info.driver.clear();
             info.encode_node = -1;
@@ -488,6 +492,20 @@ mod tests {
         }
         assert!(!host.info().zero_copy);
         assert!(!host.info().zero_copy_available);
+    }
+
+    /// The refusals of the backends ahead of it end with a stream that runs on hardware, and
+    /// stay with one that fell back to software.
+    #[test]
+    fn a_hardware_stream_keeps_no_refusal() {
+        let report = StreamReport::new("x11");
+        let _scope = enter(&report);
+        let settings = CaptureSettings::default();
+        encoder_reason("VAAPI H264 did not open");
+        stream(&settings, 1, Some(("x264", false)), false, false);
+        assert_eq!(report.info().encoder_reason, "VAAPI H264 did not open");
+        stream(&settings, 1, Some(("V4L2M2M", true)), false, false);
+        assert!(report.info().encoder_reason.is_empty());
     }
 
     /// A read takes the window's extremes and starts the next one: the fastest and slowest
