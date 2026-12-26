@@ -121,7 +121,7 @@ pub fn serve(rig: Rig) -> Served {
         .local_addr()
         .unwrap();
     wt.beside(vec![addr]);
-    wt.serve(&[addr]).unwrap();
+    wt.serve(&[addr], false).unwrap();
     Served { rig, wt, addr }
 }
 
@@ -373,6 +373,32 @@ impl Page {
             }
         }
     }
+}
+
+#[test]
+fn localhost_is_served_where_browsers_look_for_it_first() {
+    let beside = |addrs: &[&str]| {
+        let addrs: Vec<SocketAddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        super::localhost_beside(&addrs).map(|a| a.to_string())
+    };
+    assert_eq!(beside(&["127.0.0.1:8080"]).as_deref(), Some("[::1]:8080"));
+    assert_eq!(beside(&["0.0.0.0:8080"]).as_deref(), Some("[::1]:8080"));
+    assert_eq!(beside(&["127.0.0.1:8080", "[::1]:8080"]), None);
+    assert_eq!(beside(&["0.0.0.0:8080", "[::]:8080"]), None);
+    assert_eq!(beside(&["192.0.2.1:8080"]), None, "no loopback, none added");
+}
+
+#[tokio::test]
+async fn localhost_that_is_taken_or_missing_leaves_the_rest_served() {
+    let rig = Rig::new();
+    let wt = WebTransport::new(rig.service.clone(), String::new());
+    let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    // Where the machine has no IPv6 loopback there is nothing to take.
+    let _taken = std::net::UdpSocket::bind(("::1", addr.port()));
+    wt.serve(&[addr], false).unwrap();
+    wt.stop().await;
 }
 
 #[tokio::test]

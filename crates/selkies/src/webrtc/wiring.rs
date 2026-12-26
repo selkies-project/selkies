@@ -13,7 +13,8 @@
 //! channel page takes: `clipboard,<b64>` as `clipboard-msg`, `clipboard_binary,<mime>,<b64>` likewise,
 //! and `clipboard_start`, `clipboard_data`, and `clipboard_finish` as `clipboard-msg-start`,
 //! `clipboard-msg-data`, and `clipboard-msg-end`; a `clipboard_reply,<verb>`, `clipboard_copied`, or
-//! `clipboard_secret` frame marks the next start or whole message. An empty payload with neither mark goes nowhere.
+//! `clipboard_secret` frame marks the next start or whole message. An empty payload that is neither
+//! a reply nor a secret goes nowhere.
 
 use std::collections::HashMap;
 use std::future::Future;
