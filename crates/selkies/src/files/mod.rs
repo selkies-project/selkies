@@ -163,6 +163,23 @@ pub type ControlsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Told of an upload that ended, by its name under the root.
 pub type UploadedFn = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Who the uploads into the root are for, where that is not this machine's user: the guest of a
+/// virtual machine, whose files are elsewhere.
+pub trait Recipient: Send + Sync {
+    /// Why it takes no upload now, asked before the page sends one.
+    ///
+    /// # Errors
+    ///
+    /// The reason, for the page.
+    fn ready(&self) -> Result<(), String>;
+    /// Hand over the upload `name` under the root, which the page is not told has ended before.
+    ///
+    /// # Errors
+    ///
+    /// Why it was not taken, for the page.
+    fn deliver<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), String>>;
+}
+
 /// What the routes reach outside this module; the integrator fills it in.
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -182,6 +199,8 @@ pub struct Hooks {
     /// What an upload into the root is told to besides the page, where the desktop's clipboard
     /// takes files.
     pub uploaded: Option<UploadedFn>,
+    /// Who uploads into the root are for; `None` leaves them there.
+    pub recipient: Option<Arc<dyn Recipient>>,
 }
 
 /// What the auth middleware read of a request beside its principal, left in its extensions for

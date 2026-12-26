@@ -54,7 +54,7 @@ use tokio_websockets::{Message, WebSocketStream};
 use super::credit::Credit;
 use super::pacing::{Segments, monotonic, segments};
 use super::upload::{
-    Target, Unsettled, finished, open_staging, record_failure, settle, staging_leaf_name,
+    Target, Unsettled, finished, open_staging, record_failure, settle, staging_leaf_name, takes,
 };
 use super::{FilesState, RequestAuth};
 use crate::http::auth::Grant;
@@ -262,6 +262,7 @@ where
     let enabled = state.config.uploads && !state.config.file_manager_path.is_empty();
     let target = Target::of(&state.root, enabled, &opening.path)
         .map_err(|(status, message)| Some((status, message.to_string())))?;
+    takes(state, &state.root).map_err(Some)?;
     let dir_fd = target.open(&state.root).await.map_err(Some)?;
     let staging = staging_leaf_name();
     let _unsettled = Unsettled {
@@ -284,8 +285,9 @@ where
         target.dest.display(),
         opening.size
     );
-    finished(state, &target.name, opening.size);
-    Ok(())
+    finished(state, &state.root, &target.name, opening.size)
+        .await
+        .map_err(Some)
 }
 
 /// Write the `size` bytes the page sends into `file`, telling it its credit as that moves.

@@ -148,6 +148,8 @@ pub struct RunHooks {
     /// Takes the DPI of the primary display and of the second, for a session that scales itself
     /// by them; the server then leaves its screens at a scale of 1.
     pub densities: Option<tokio::sync::watch::Sender<[u32; 2]>>,
+    /// Takes the uploads in place of this machine's user.
+    pub recipient: Option<std::sync::Arc<dyn crate::files::Recipient>>,
 }
 
 /// The addresses of WebTransport beside the listener's `addrs`: on their last port, the HTTPS one
@@ -473,6 +475,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
             .then(|| files::copied::watch(&files_state)),
         #[cfg(not(windows))]
         uploaded: None,
+        recipient: run_hooks.recipient.take(),
     };
     files_state.set_hooks(hooks);
     files::dialogs::clear_earlier_runs();

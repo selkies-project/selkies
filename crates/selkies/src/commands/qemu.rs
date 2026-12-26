@@ -529,6 +529,7 @@ fn run_integrated(
             wayland_ready: Some(wayland_tx),
             shutdown: Some(shutdown_rx.clone()),
             densities: Some(densities_tx),
+            recipient: None,
         }));
 
         let mut startup_shutdown_rx = shutdown_rx.clone();
