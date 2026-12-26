@@ -1690,6 +1690,8 @@ enum ActiveBuffer {
         width: u32,
         height: u32,
         crop: Option<(u32, u32, u32, u32)>,
+        /// The rows of the whole buffer.
+        backing_height: u32,
         y0_top: bool,
     },
 }
@@ -1716,9 +1718,20 @@ impl ActiveBuffer {
         }
     }
 
+    /// Where that part begins in the buffer as it lies in memory, as damage is counted: from the
+    /// other end where the buffer is stored bottom up, whose crop is of the picture turned over.
     fn crop_origin(&self) -> (i32, i32) {
-        self.crop().map_or((0, 0), |(x, y, _, _)| {
-            (i32::try_from(x).unwrap_or(0), i32::try_from(y).unwrap_or(0))
+        self.crop().map_or((0, 0), |(x, y, _, height)| {
+            let row = match self {
+                Self::Dmabuf {
+                    y0_top: true,
+                    backing_height,
+                    ..
+                } => backing_height.saturating_sub(y.saturating_add(height)),
+                _ => y,
+            };
+            let place = |at| i32::try_from(at).unwrap_or(0);
+            (place(x), place(row))
         })
     }
 
@@ -2106,6 +2119,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for WaylandState {
                         width,
                         height,
                         crop,
+                        backing_height: u32::try_from(scanout.backing.1).unwrap_or(0),
                         y0_top: scanout.y0_top,
                     },
                     None,
@@ -2164,6 +2178,7 @@ mod tests {
             width: 1280,
             height: 800,
             crop: None,
+            backing_height: 800,
             y0_top: false,
         };
         let bottom_up = ActiveBuffer::Dmabuf {
@@ -2173,6 +2188,7 @@ mod tests {
             width: 1280,
             height: 800,
             crop: None,
+            backing_height: 800,
             y0_top: true,
         };
         assert!(!top_down.is_y_inverted());

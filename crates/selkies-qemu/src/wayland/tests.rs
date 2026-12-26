@@ -530,6 +530,30 @@ async fn a_buffer_stored_bottom_up_is_redrawn_whole() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_of_a_buffer_stored_bottom_up_is_redrawn_where_it_lies() {
+    let rig = Rig::start(1);
+    let mut top = page(0);
+    if let DisplayEvent::ScanoutDmabuf {
+        y0_top,
+        backing_height,
+        ..
+    } = &mut top
+    {
+        (*y0_top, *backing_height) = (true, 128);
+    }
+    rig.display.push(top);
+    rig.until("the first picture", |s| s.frames == 1).await;
+    rig.display.push(DisplayEvent::UpdateDmabuf {
+        console: 0,
+        damage: (0, 0, 64, 8),
+    });
+    rig.until("the change", |s| s.frames == 2).await;
+    // The first row of the picture is the last one in memory.
+    let damage = rig.on_host(|s, _| s.damage).await;
+    assert_eq!(damage, Some((0, 64, 64, 64)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cropped_framebuffer_stays_inside_its_buffer_on_a_scaled_output() {
     let rig = Rig::start(1);
     rig.until("the primary is shown", |s| s.fullscreen.len() == 1)
