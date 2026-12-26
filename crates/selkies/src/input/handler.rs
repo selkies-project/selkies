@@ -1422,7 +1422,7 @@ impl Dispatcher {
                 match result {
                     Some(Ok(())) => return,
                     Some(Err(e)) => {
-                        warn!(target: "input", "Wayland keymap injection failed for keysym {keysym}; falling back: {e}")
+                        warn!(target: "input", "Wayland keymap injection failed for {}; falling back: {e}", keysyms::kind(keysym))
                     }
                     None => {}
                 }
@@ -1496,7 +1496,7 @@ impl Dispatcher {
                 match injected {
                     Some(Ok(())) => return,
                     Some(Err(e)) => {
-                        debug!(target: "input", "XTEST inject failed for keysym {keysym}; falling back to xdotool: {e}")
+                        debug!(target: "input", "XTEST inject failed for {}; falling back to xdotool: {e}", keysyms::kind(keysym))
                     }
                     None => self.reconnect_x(),
                 }
@@ -1508,7 +1508,7 @@ impl Dispatcher {
             {
                 Some(true) => return,
                 Some(false) => {
-                    warn!(target: "input", "xdotool {action} failed for keysym {keysym}")
+                    warn!(target: "input", "xdotool {action} failed for {}", keysyms::kind(keysym))
                 }
                 None => {}
             }
@@ -1532,7 +1532,7 @@ impl Dispatcher {
             match injected {
                 Some(Ok(())) => {}
                 Some(Err(e)) => {
-                    debug!(target: "input", "XTEST inject failed for keysym {keysym}: {e}");
+                    debug!(target: "input", "XTEST inject failed for {}: {e}", keysyms::kind(keysym));
                     Box::pin(self.type_keysym_fallback(keysym, down)).await;
                 }
                 None => {
@@ -2454,7 +2454,7 @@ impl Dispatcher {
                 let was_atomic = st.atomically_typed_keys.contains(&keysym);
                 st.pressed_keys.remove(&keysym);
                 st.disarm_repeat(keysym);
-                warn!(target: "input", "Auto-releasing key {keysym} (heartbeat lost).");
+                warn!(target: "input", "Auto-releasing {} (heartbeat lost).", keysyms::kind(keysym));
                 if st.key_suspended.remove(&keysym).is_some() {
                     continue;
                 }
@@ -2603,7 +2603,7 @@ impl Dispatcher {
                 {
                     Some(Ok(())) => injected = true,
                     Some(Err(e)) => {
-                        debug!(target: "input", "XTEST atomic repeat failed for keysym {keysym}; falling back: {e}")
+                        debug!(target: "input", "XTEST atomic repeat failed for {}; falling back: {e}", keysyms::kind(keysym))
                     }
                     None => self.reconnect_x(),
                 }

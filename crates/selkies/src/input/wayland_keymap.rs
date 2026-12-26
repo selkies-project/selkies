@@ -929,6 +929,8 @@ pub(crate) mod testing {
         pub host: Mutex<Option<(String, u32)>>,
         /// [`WaylandSeat::keymap_generation`], moved by [`Self::switch_host`].
         pub generation: std::sync::atomic::AtomicU64,
+        /// Whether the seat takes no key and no keymap, as one whose compositor is gone.
+        pub refuses: std::sync::atomic::AtomicBool,
     }
 
     impl FakeSeat {
@@ -940,6 +942,13 @@ pub(crate) mod testing {
                 typer_unavailable: Mutex::new(true),
                 ..Default::default()
             }
+        }
+
+        fn taken(&self) -> Result<(), Error> {
+            if self.refuses.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Capture("the seat is gone".into()));
+            }
+            Ok(())
         }
 
         /// The host switches to `keymap` on `layout`, as its user does.
@@ -1010,6 +1019,7 @@ pub(crate) mod testing {
 
     impl WaylandSeat for FakeSeat {
         fn inject_key(&self, kc: u32, state: u32) -> Result<(), Error> {
+            self.taken()?;
             self.injected.lock().unwrap().push((kc, state));
             self.stamps.lock().unwrap().push(std::time::Instant::now());
             let mut down = self.down.lock().unwrap();
@@ -1031,6 +1041,7 @@ pub(crate) mod testing {
         }
 
         fn set_keymap_overlay(&self, binds: Vec<(u32, u32)>) -> Result<(), Error> {
+            self.taken()?;
             if let Some(policy) = self.policy.lock().unwrap().as_mut() {
                 policy.set_manual_overlay(&binds);
             }

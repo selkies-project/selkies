@@ -84,7 +84,7 @@ pub fn evdev_to_qemu(code: u32) -> Option<u32> {
         172 => Some(0x80 | 0x32), // KEY_HOMEPAGE
         173 => Some(0x80 | 0x67), // KEY_REFRESH
         _ => {
-            debug!(target: "input", "unknown evdev key code {code} ignored");
+            debug!(target: "input", "a key QEMU has no number for is ignored");
             None
         }
     }
