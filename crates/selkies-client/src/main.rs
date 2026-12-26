@@ -78,7 +78,8 @@ fn usage_text() -> String {
          \x20 --display <id>            Target display ID (default: primary)\n\
          \x20 --transport <automatic|webtransport|webrtc|websockets>\n\
          \x20                           Transport wanted for --connect (default: the server's)\n\
-         \x20 --pin <sha256:...>        Pin exact server TLS certificate SHA-256 fingerprint\n\
+         \x20 --fingerprint <sha256:...> (or --pin)\n\
+         \x20                           Trust the server's certificate with this SHA-256 fingerprint alone\n\
          \x20 --app-key <key>           SealSkin Application Key for --sealskin\n\
          \x20 --key-file <path>         SealSkin Key-File E2EE v2 path for --sealskin\n\
          \x20 --launch <app_id>         SealSkin app ID to launch immediately\n\
@@ -188,7 +189,7 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
                 transport =
                     Some(choice.ok_or_else(|| format!("invalid --transport value: {val:?}"))?);
             }
-            "--pin" => {
+            "--pin" | "--fingerprint" => {
                 tls_pin = Some(next_value(&mut args, "--pin")?);
             }
             "--app-key" => {

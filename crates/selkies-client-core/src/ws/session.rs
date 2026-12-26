@@ -28,15 +28,20 @@ use log::{debug, warn};
 use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
 use serde_json::{Map, Value};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_websockets::{ClientBuilder, CloseCode, Connector, Limits, Message};
+use tokio_websockets::{
+    ClientBuilder, CloseCode, Connector, Limits, MaybeTlsStream, Message, WebSocketStream,
+};
 use url::Url;
 
 use crate::link::{Incoming, Link, LinkIn, LinkOut};
 use crate::tls::build_rustls_client_config;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
-use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent};
+use crate::types::{
+    AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent, UntrustedCertificate,
+};
 use crate::ws::protocol::{
     AudioRedExtractor, MAX_INFLATED_BYTES, OPCODE_JPEG, OPCODE_PADDING, OPCODE_PIECE, OPCODE_VIDEO,
     ParsedBinaryFrame, PieceReassembler, ServerControlAction, encode_gzip_control_frame,
@@ -404,71 +409,8 @@ impl WsTransport {
             )));
         }
 
-        let normalized = normalize_ws_endpoint(&config.endpoint, &config.auth)?;
-        let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
-
-        let connector = if normalized.is_tls {
-            let policy = config.effective_tls_policy();
-            let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
-            Some(Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg)))
-        } else {
-            None
-        };
-
-        let mut builder = ClientBuilder::new()
-            .uri(&normalized.uri)
-            .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
-            .limits(limits)
-            .add_header(
-                SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static(SELKIES_SUBPROTOCOL),
-            )
-            .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
-
-        match &config.auth {
-            AuthConfig::None => {}
-            AuthConfig::Basic { username, password } => {
-                let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
-                let header_val =
-                    HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid Basic auth header value: {e}"))
-                    })?;
-                builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
-                    ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
-                })?;
-            }
-            AuthConfig::Token { token } => {
-                if !token.is_empty() {
-                    let header_val = HeaderValue::from_str(token).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid session token header value: {e}"))
-                    })?;
-                    builder = builder
-                        .add_header(HeaderName::from_static(SELKIES_TOKEN_HEADER), header_val)
-                        .map_err(|e| {
-                            ClientCoreError::Transport(format!(
-                                "failed to set {SELKIES_TOKEN_HEADER}: {e}"
-                            ))
-                        })?;
-                }
-            }
-            AuthConfig::Cookie { cookie } => {
-                if !cookie.is_empty() {
-                    let header_val = HeaderValue::from_str(cookie).map_err(|e| {
-                        ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
-                    })?;
-                    builder = builder.add_header(COOKIE, header_val).map_err(|e| {
-                        ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
-                    })?;
-                }
-            }
-        }
-
-        if let Some(ref tls_connector) = connector {
-            builder = builder.connector(tls_connector);
-        }
-
-        let (ws_stream, _response) = builder.connect().await.map_err(map_ws_connect_error)?;
-        Self::over(Link::socket(ws_stream), &config).await
+        let socket = open_socket(&config, SOCKET_ROUTE).await?;
+        Self::over(Link::socket(socket), &config).await
     }
 
     /// Starts a session on an open `link`: capability negotiation, initial `SETTINGS`,
@@ -723,8 +665,88 @@ impl NativeTransport for WsTransport {
     }
 }
 
+/// Where a WebSockets session's socket is.
+const SOCKET_ROUTE: &str = "/api/websockets";
+
+/// Opens a WebSocket to `route` of the server `config` names, with its credentials and its TLS trust.
+pub(crate) async fn open_socket(
+    config: &ClientConfig,
+    route: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let mut normalized = normalize_ws_endpoint(&config.endpoint, &config.auth)?;
+    if route != SOCKET_ROUTE {
+        normalized.uri = normalized.uri.replacen(SOCKET_ROUTE, route, 1);
+    }
+    let limits = Limits::default().max_payload_len(Some(MAX_INFLATED_BYTES));
+
+    let connector = if normalized.is_tls {
+        let policy = config.effective_tls_policy();
+        let tls_cfg = build_rustls_client_config(&policy, &normalized.host_key)?;
+        Some(Connector::Rustls(tokio_rustls::TlsConnector::from(tls_cfg)))
+    } else {
+        None
+    };
+
+    let mut builder = ClientBuilder::new()
+        .uri(&normalized.uri)
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid WebSocket URI: {e}")))?
+        .limits(limits)
+        .add_header(
+            SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(SELKIES_SUBPROTOCOL),
+        )
+        .map_err(|e| ClientCoreError::Transport(format!("failed to set subprotocol: {e}")))?;
+
+    match &config.auth {
+        AuthConfig::None => {}
+        AuthConfig::Basic { username, password } => {
+            let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
+            let header_val = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|e| {
+                ClientCoreError::Auth(format!("invalid Basic auth header value: {e}"))
+            })?;
+            builder = builder.add_header(AUTHORIZATION, header_val).map_err(|e| {
+                ClientCoreError::Transport(format!("failed to set Authorization: {e}"))
+            })?;
+        }
+        AuthConfig::Token { token } => {
+            if !token.is_empty() {
+                let header_val = HeaderValue::from_str(token).map_err(|e| {
+                    ClientCoreError::Auth(format!("invalid session token header value: {e}"))
+                })?;
+                builder = builder
+                    .add_header(HeaderName::from_static(SELKIES_TOKEN_HEADER), header_val)
+                    .map_err(|e| {
+                        ClientCoreError::Transport(format!(
+                            "failed to set {SELKIES_TOKEN_HEADER}: {e}"
+                        ))
+                    })?;
+            }
+        }
+        AuthConfig::Cookie { cookie } => {
+            if !cookie.is_empty() {
+                let header_val = HeaderValue::from_str(cookie).map_err(|e| {
+                    ClientCoreError::Auth(format!("invalid session Cookie header value: {e}"))
+                })?;
+                builder = builder.add_header(COOKIE, header_val).map_err(|e| {
+                    ClientCoreError::Transport(format!("failed to set Cookie header: {e}"))
+                })?;
+            }
+        }
+    }
+
+    if let Some(ref tls_connector) = connector {
+        builder = builder.connector(tls_connector);
+    }
+
+    let (socket, _response) = builder.connect().await.map_err(map_ws_connect_error)?;
+    Ok(socket)
+}
+
 /// Maps `tokio-websockets` connection errors into typed [`ClientCoreError`] variants.
 fn map_ws_connect_error(err: tokio_websockets::Error) -> ClientCoreError {
+    if let Some(untrusted) = UntrustedCertificate::behind(&err) {
+        return untrusted.into();
+    }
     match err {
         tokio_websockets::Error::Rustls(e) => ClientCoreError::Tls(e.to_string()),
         tokio_websockets::Error::InvalidDNSName(e) => ClientCoreError::Tls(e.to_string()),
@@ -1969,7 +1991,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wss_tofu_loopback_pins_first_cert_accepts_repeat_and_rejects_substituted_cert() {
+    async fn wss_opens_to_a_trusted_certificate_alone() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind tls loopback");
@@ -1980,18 +2002,18 @@ mod tests {
         assert_ne!(fp_a, fp_b);
 
         let server_task = tokio::spawn(async move {
-            // Accept connection 1 (cert A), connection 2 (cert A), and connection 3 (cert B).
-            for (idx, acceptor) in [acceptor_a.clone(), acceptor_a, acceptor_b]
+            // Cert A before anybody trusts it, twice after, and then cert B.
+            let trusted = acceptor_a.clone();
+            for (idx, acceptor) in [acceptor_a.clone(), trusted, acceptor_a, acceptor_b]
                 .into_iter()
                 .enumerate()
             {
                 let (tcp, _) = listener.accept().await.expect("accept tls tcp");
                 let tls_res = acceptor.accept(tcp).await;
-                if idx == 2 {
-                    // Client must reject substituted self-signed cert B during TLS handshake.
+                if matches!(idx, 0 | 3) {
                     assert!(
                         tls_res.is_err(),
-                        "server should observe TLS alert on cert B"
+                        "the client ends the handshake, its token unsent"
                     );
                     continue;
                 }
@@ -2061,10 +2083,17 @@ mod tests {
             cfg
         };
 
-        // 1. First connection trusts and pins cert A.
+        // 1. Nobody has trusted cert A yet, and then somebody has.
+        let refused = WsTransport::connect(make_config()).await.err();
+        let Some(ClientCoreError::Untrusted(new)) = refused else {
+            panic!("a new certificate is asked about, not {refused:?}");
+        };
+        assert_eq!((&new.fingerprint, new.changed), (&fp_a, false));
+        assert_eq!(pin_store.get_pin(&addr.to_string()), None);
+        pin_store.set_pin(&new.host_key(), new.fingerprint);
         let t1 = WsTransport::connect(make_config())
             .await
-            .expect("first TOFU connect must succeed and pin cert A");
+            .expect("a trusted certificate");
         assert_eq!(pin_store.get_pin(&addr.to_string()), Some(fp_a.clone()));
         let mut got_mode = false;
         let mut got_video = false;
@@ -2095,8 +2124,8 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(err, ClientCoreError::Tls(_)),
-            "expected ClientCoreError::Tls, got {err:?}"
+            matches!(&err, ClientCoreError::Untrusted(cert) if cert.changed),
+            "expected a changed certificate, got {err:?}"
         );
         assert_eq!(pin_store.get_pin(&addr.to_string()), Some(fp_a));
 

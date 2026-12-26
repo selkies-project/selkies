@@ -484,6 +484,20 @@ impl std::fmt::Debug for SealSkinClient {
     }
 }
 
+/// An HTTP client that takes the certificates `profile` trusts for `host_key`.
+fn https_client(
+    profile: &ServerProfile,
+    host_key: &str,
+) -> Result<Client<HttpsConnector<HttpConnector>, Full<Bytes>>> {
+    let tls_config = build_rustls_client_config(&profile.effective_tls_policy(), host_key)?;
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config((*tls_config).clone())
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new()).build(connector))
+}
+
 impl SealSkinClient {
     /// Creates a new [`SealSkinClient`] from `profile` using an ephemeral in-memory E2EE v2
     /// downgrade pin store.
@@ -498,14 +512,7 @@ impl SealSkinClient {
         pin_store: Arc<dyn E2eeV2PinStore>,
     ) -> Result<Self> {
         let (base_url, base_prefix, host_key) = parse_base_url(&profile.url, profile.api_port)?;
-        let tls_policy = profile.effective_tls_policy();
-        let tls_config = build_rustls_client_config(&tls_policy, &host_key)?;
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config((*tls_config).clone())
-            .https_or_http()
-            .enable_http1()
-            .build();
-        let http = Client::builder(TokioExecutor::new()).build(connector);
+        let http = https_client(&profile, &host_key)?;
 
         Ok(Self {
             http,
@@ -632,7 +639,14 @@ impl SealSkinClient {
                 SealSkinError::Http(format!("failed building session auth request: {e}"))
             })?;
 
-        let response = self.http.request(req).await.map_err(|e| {
+        // Its certificate is one of its own address, which is seldom the API's.
+        let host = parsed.host_str().unwrap_or_default();
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let http = https_client(&self.profile, &format!("{host}:{port}"))?;
+        let response = http.request(req).await.map_err(|e| {
+            if let Some(untrusted) = SealSkinError::of_certificate(&e) {
+                return untrusted;
+            }
             SealSkinError::Http(format!(
                 "failed exchanging SealSkin session access_token at {}: {e}",
                 parsed.path()
@@ -1283,6 +1297,9 @@ impl SealSkinClient {
             .map_err(|e| SealSkinError::Http(format!("failed building HTTP request: {e}")))?;
 
         let response = self.http.request(request).await.map_err(|err| {
+            if let Some(untrusted) = SealSkinError::of_certificate(&err) {
+                return untrusted;
+            }
             let diag = format!("{err:?}");
             if diag.contains("TLS")
                 || diag.contains("TOFU")
