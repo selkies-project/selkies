@@ -19,6 +19,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sha1::{Digest, Sha1};
 
+use super::handshake::Failure;
+
 /// What a server appends to the client's key before it hashes it.
 const ACCEPT_SUFFIX: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// The longest response head read.
@@ -41,7 +43,7 @@ pub fn upgrade(
     stream: &mut (impl BufRead + Write),
     authority: &str,
     path: &str,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let mut masker = Masker::default();
     let nonce: Vec<u8> = (0..4).flat_map(|_| masker.next()).collect();
     let key = BASE64.encode(nonce);
@@ -60,24 +62,34 @@ pub fn upgrade(
             .read_until(b'\n', &mut head)
             .map_err(|e| format!("read: {e}"))?;
         if read == 0 {
-            return Err("the bridge did not answer the WebSocket handshake".to_string());
+            return Err(Failure::Lost(
+                "the bridge did not answer the WebSocket handshake".to_string(),
+            ));
         }
     }
     let head = String::from_utf8_lossy(&head);
     let mut lines = head.lines();
     let status = lines.next().unwrap_or_default();
-    if status.split(' ').nth(1) != Some("101") {
-        return Err(format!(
+    let code = status.split(' ').nth(1);
+    if code != Some("101") {
+        let why = format!(
             "the bridge answered {:?} in place of a WebSocket; check the URL's path",
             super::wire::printable(status)
-        ));
+        );
+        // Any other answer may be for a machine that is not up yet.
+        return Err(match code {
+            Some("401" | "403") => Failure::Refused(why),
+            _ => Failure::Lost(why),
+        });
     }
     let accept = lines
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-accept"))
         .map(|(_, value)| value.trim());
     if accept != Some(&accept_of(&key)) {
-        return Err("the bridge's WebSocket handshake answers another request".to_string());
+        return Err(Failure::Lost(
+            "the bridge's WebSocket handshake answers another request".to_string(),
+        ));
     }
     Ok(())
 }

@@ -35,7 +35,8 @@
 //! A server says why it refuses, and the reason is what the operator reads. A refusal that asking
 //! again cannot change (a password missing or wrong, no security type in common) is told apart
 //! ([`Failure::Refused`]) from a connection that broke, since repeating a wrong password has
-//! servers lock their users out.
+//! servers lock their users out. One that turns the client away before any login, or hangs up over
+//! one, does not say which of the two it is ([`Failure::TurnedAway`]).
 
 use std::io::{Read, Write};
 
@@ -166,6 +167,9 @@ pub enum Proof {
 pub enum Failure {
     /// The connection could not be made or broke; another attempt may succeed.
     Lost(String),
+    /// The server turned the client away without a word on its login: it has too many clients, or
+    /// it holds the address off for passwords it refused.
+    TurnedAway(String),
     /// The server will answer the same settings the same way.
     Refused(String),
     /// The server's VeNCrypt encrypts without a certificate alone.
@@ -182,7 +186,7 @@ impl Failure {
     /// What went wrong.
     pub fn reason(&self) -> &str {
         match self {
-            Self::Lost(why) | Self::Refused(why) => why,
+            Self::Lost(why) | Self::TurnedAway(why) | Self::Refused(why) => why,
             Self::Anonymous => "the server encrypts without showing a certificate alone",
         }
     }
@@ -296,7 +300,7 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
         types
     };
     if matches!(offered[..], [] | [0]) {
-        return Err(Failure::Lost(format!(
+        return Err(Failure::TurnedAway(format!(
             "the server refused the connection: {}",
             reason(stream)?
         )));
@@ -354,7 +358,9 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     }
     send(stream, &VENCRYPT_VERSION)?;
     if wire::u8(stream)? != 0 {
-        return Err(Failure::Lost("the server refused VeNCrypt 0.2".into()));
+        return Err(Failure::TurnedAway(
+            "the server refused VeNCrypt 0.2".into(),
+        ));
     }
     let mut kinds = Vec::new();
     for _ in 0..wire::u8(stream)? {
@@ -376,7 +382,7 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     };
     send(stream, &kind.to_be_bytes())?;
     if wire::u8(stream)? != 1 {
-        return Err(Failure::Lost(
+        return Err(Failure::TurnedAway(
             "the server refused the kind of VeNCrypt it offered".to_string(),
         ));
     }
@@ -455,7 +461,11 @@ fn security_name(number: u8) -> String {
 
 /// Read the result of the security handshake.
 fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), Failure> {
-    let status = wire::u32(stream)?;
+    // A server that hangs up over a login may well have refused it.
+    let status = wire::u32(stream).map_err(|why| match proof {
+        Proof::None => Failure::Lost(why),
+        _ => Failure::TurnedAway(format!("{why} in place of an answer to the login")),
+    })?;
     if status == 0 {
         return Ok(());
     }
@@ -476,7 +486,7 @@ fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), 
         why = format!("{why}: {reason}");
     }
     Err(match proof {
-        Proof::None => Failure::Lost(why),
+        Proof::None => Failure::TurnedAway(why),
         _ => Failure::Refused(why),
     })
 }
@@ -1070,15 +1080,28 @@ mod tests {
     }
 
     #[test]
-    fn a_server_that_turns_the_connection_away_is_tried_again() {
+    fn a_server_that_turns_the_connection_away_has_refused_no_login() {
         let why = text("Too many connections");
         for (greeting, none) in [(b"RFB 003.008\n", &[0][..]), (b"RFB 003.003\n", &[0; 4])] {
             let refused = shake(&[greeting, none, &why], "").0.unwrap_err();
             assert_eq!(
                 refused,
-                Failure::Lost("the server refused the connection: Too many connections".into())
+                Failure::TurnedAway(
+                    "the server refused the connection: Too many connections".into()
+                )
             );
         }
+    }
+
+    #[test]
+    fn a_server_that_hangs_up_over_a_login_may_have_refused_it() {
+        let asks: [&[u8]; 3] = [b"RFB 003.008\n", &[1, VNC_AUTHENTICATION], &CHALLENGE];
+        let (before, heard) = shake(&asks[..2], "secret");
+        assert!(matches!(before, Err(Failure::Lost(_))), "{before:?}");
+        assert_eq!(heard.len(), 13);
+        let (over, heard) = shake(&asks, "secret");
+        assert!(matches!(over, Err(Failure::TurnedAway(_))), "{over:?}");
+        assert_eq!(heard.len(), 13 + 16);
     }
 
     #[test]

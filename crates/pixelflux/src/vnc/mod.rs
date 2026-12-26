@@ -92,8 +92,8 @@ use tls::Trust;
 use transport::Target;
 use writer::{Outbound, Outbox};
 
-/// How long a start waits for the server's first framebuffer size. A console bridged over a
-/// cluster's API was measured taking 20 s.
+/// How long a start waits to learn whether the server refuses it. A console bridged over a
+/// cluster's API was measured taking 20 s to its first framebuffer size.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The type the server's text goes to the clipboard sink as.
@@ -154,6 +154,8 @@ struct Controls {
     /// Why the capture failed, or what a running one is getting over.
     error: Mutex<Option<String>>,
     clipboard: Mutex<Option<Arc<dyn ClipboardSink>>>,
+    /// The size last asked of the server, for each connection to ask for.
+    wanted_size: Mutex<Option<(u16, u16)>>,
 
     screen: Screen,
     outbox: Outbox,
@@ -183,6 +185,7 @@ impl Controls {
             report: StreamReport::new("vnc"),
             error: Mutex::default(),
             clipboard: Mutex::default(),
+            wanted_size: Mutex::default(),
             screen: Screen::default(),
             outbox: Outbox::default(),
         }
@@ -207,6 +210,10 @@ impl Controls {
 
     fn set_error(&self, why: Option<String>) {
         *lock(&self.error) = why;
+    }
+
+    fn wanted_size(&self) -> Option<(u16, u16)> {
+        *lock(&self.wanted_size)
     }
 
     /// Wait `time`, or until the capture stops.
@@ -246,7 +253,7 @@ pub(crate) struct VncCapture {
     target: Target,
     controls: Arc<Controls>,
     threads: Mutex<Option<Threads>>,
-    /// The first connection succeeded.
+    /// The start returned without a refusal.
     started: AtomicBool,
 }
 
@@ -262,8 +269,10 @@ impl VncCapture {
         })
     }
 
-    /// Connect and stream to `sink`: returns once the server described its framebuffer, or with
-    /// the reason it did not. A [`Self::stop`] meanwhile ends the wait, which is then no error.
+    /// Connect and stream to `sink`: returns once the server described its framebuffer, or with the
+    /// reason it refused the settings. One that cannot be reached is no error: it is tried again
+    /// for as long as the capture runs, and [`Self::state`] says why meanwhile. A [`Self::stop`]
+    /// ends the wait.
     pub fn start(&self, sink: Arc<dyn FrameSink>, settings: CaptureSettings) -> Result<(), Error> {
         let controls = &self.controls;
         crate::log::debug!("[VNC] Connecting to {}", self.target);
@@ -288,17 +297,11 @@ impl VncCapture {
                 .map_err(|e| failed("session", e))?;
         }
         match started.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) | Err(RecvTimeoutError::Timeout) => {}
             _ if controls.stopped() && lock(&controls.error).is_none() => return Ok(()),
             Ok(Err(why)) => return Err(Error::Capture(why)),
-            Err(e) => {
-                let why = match e {
-                    RecvTimeoutError::Timeout => {
-                        format!("did not answer within {} s", START_TIMEOUT.as_secs())
-                    }
-                    RecvTimeoutError::Disconnected => "session ended while it started".into(),
-                };
-                let why = format!("VNC server {}: {why}", self.target);
+            Err(RecvTimeoutError::Disconnected) => {
+                let why = format!("VNC server {}: session ended while it started", self.target);
                 controls.fail(why.clone());
                 return Err(Error::Capture(why));
             }
@@ -519,10 +522,14 @@ impl Remote {
         self.0.outbox.push(Outbound::Pointer { x, y, buttons })
     }
 
-    /// Ask the server for a framebuffer of this size. It may refuse, and one that changes sizes
-    /// for nobody is not asked; the picture says what it is.
+    /// Ask the server for a framebuffer of this size, and again on each connection made later. It
+    /// may refuse, and one that changes sizes for nobody is not asked; the picture says what it is.
     pub fn resize(&self, width: u16, height: u16) -> bool {
-        width > 0 && height > 0 && self.0.outbox.push(Outbound::Size { width, height })
+        if width == 0 || height == 0 {
+            return false;
+        }
+        *lock(&self.0.wanted_size) = Some((width, height));
+        self.0.outbox.push(Outbound::Size { width, height })
     }
 
     /// The picture's size, None before the first update.
