@@ -14,6 +14,7 @@ pub mod fingers;
 pub mod gamepad;
 pub mod grab;
 pub mod keyboard;
+pub mod pen;
 pub mod wheel;
 
 pub use backlog::{Backlog, Waits};
@@ -37,4 +38,5 @@ pub use grab::{
     GrabAction, GrabController, GrabKey, GrabKeyEvent, GrabPreset, GrabShortcut, KeyTransition,
     ModifierMask,
 };
+pub use pen::{Nib, Pen};
 pub use wheel::{Turn, Wheel};

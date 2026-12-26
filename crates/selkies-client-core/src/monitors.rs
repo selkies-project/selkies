@@ -421,6 +421,8 @@ pub struct HostDisplays {
     pub touch: bool,
     /// Whether it takes a touchpad's travel rather than notches of a wheel alone.
     pub finger_scroll: bool,
+    /// Whether it has a tablet, which takes a pen's pressure, tilt, and eraser.
+    pub pen: bool,
 }
 
 /// Reads [`HostDisplays`], without the places no desktop has.
@@ -434,6 +436,8 @@ pub fn host_displays(config: &str) -> Option<HostDisplays> {
         touch: bool,
         #[serde(default)]
         finger_scroll: bool,
+        #[serde(default)]
+        pen: bool,
     }
     let config: Config = serde_json::from_str(config).ok()?;
     let far = 1 << 20;
@@ -448,6 +452,7 @@ pub fn host_displays(config: &str) -> Option<HostDisplays> {
         places: places.take(DISPLAYS_MAX).collect(),
         touch: config.touch,
         finger_scroll: config.finger_scroll,
+        pen: config.pen,
     })
 }
 
@@ -580,12 +585,12 @@ mod tests {
 
     #[test]
     fn the_places_of_the_displays_and_what_input_they_take_are_read_within_bounds() {
-        let said = r#"{"displays":["primary","display2"],"wayland":false,"touch":true,"layouts":{
+        let said = r#"{"displays":["primary","display2"],"wayland":false,"touch":true,"pen":true,"layouts":{
             "primary":{"x":0,"y":0,"w":800,"h":600,"scale":1.5},"display2":{"x":800,"y":-4,"w":640,"h":480},
             "display3":{"x":800,"y":0,"w":0,"h":480},"display4":{"x":2000000000,"y":0,"w":9,"h":9},
             "display5":{"x":"left"},"no such/name":{"x":0,"y":0,"w":9,"h":9}}}"#;
         let host = host_displays(said).expect("read");
-        assert!(host.touch && !host.finger_scroll);
+        assert!(host.touch && host.pen && !host.finger_scroll);
         let (x, y, w, h) = (800, -4, 640, 480);
         assert_eq!(host.places.len(), 2, "{host:?}");
         assert_eq!(host.places["display2"], Place { x, y, w, h });
