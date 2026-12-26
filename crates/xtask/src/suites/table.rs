@@ -128,6 +128,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/gamepad_motion_audit.ts", "unit", 120),
     suite("tools/touch_gamepad_audit.ts", "unit", 120),
     suite("tools/docs_tables_audit.ts", "unit", 120),
+    suite("tools/viewport_cutouts_audit.ts", "unit", 120),
     Suite {
         path: "tools/pointer_echo_audit.ts",
         tier: "unit",
@@ -1033,6 +1034,23 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     suite("e2e/apps_panel.spec.ts", "e2e", 600),
+    Suite {
+        path: "e2e/rust_interface.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &[
+            "chromium-websockets",
+            "chromium-webrtc",
+            "firefox-websockets",
+            "webkit-websockets",
+            "phone",
+            "displays-2",
+            "displays-4",
+            "missing",
+            "viewer",
+        ],
+        name: None,
+    },
     Suite {
         path: "e2e/pelorus_page.spec.ts",
         tier: "e2e",
