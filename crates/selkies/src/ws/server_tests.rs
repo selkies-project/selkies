@@ -3586,6 +3586,25 @@ async fn a_duplicate_mirrors_the_primary() {
     assert_eq!(monitor, Some(0));
 }
 
+/// A capture is kept as its monitor takes the size the page asked for, and streams at that size
+/// from then on rather than at the one it was started with.
+#[tokio::test]
+async fn a_kept_capture_of_a_monitor_is_told_its_new_size() {
+    let rig = monitors(1);
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    rig.service
+        .handle_resize("1920x1080", PRIMARY_DISPLAY)
+        .await;
+    assert!(rig.primary_capture().is_capturing_now());
+    assert!(
+        capture.has("region 0 0 1920 1080"),
+        "{:?}",
+        capture.calls.lock()
+    );
+}
+
 /// Three monitors stream at once, each beside the one before, and the pages are told how many
 /// there are to choose from.
 #[tokio::test]
