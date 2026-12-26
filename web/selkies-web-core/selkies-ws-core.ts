@@ -222,8 +222,9 @@ installSessionCookie();
 /**
  * Best-effort local keyboard layout, `null` while unknown (and then omitted from
  * settings). Resolved once at script init so it is ready by the time the socket
- * connects; a probe that lands after the initial SETTINGS payload sends the
- * hint on its own, and never from a shared viewer, which pushes no settings.
+ * connects; a probe that lands after the initial SETTINGS payload has another
+ * sent, whole, since one that names no display is the primary's; never from a
+ * shared viewer, which pushes no settings.
  * One that lands earlier rides that payload instead (`initialSettingsSent`):
  * sent alone, it would be the first settings the server sees and start the
  * stream ahead of the payload the session waits to build, full color and all.
@@ -4444,9 +4445,7 @@ onColorSchemeChange((scheme: string): void => {
 
 // The late keyboard layout hint; the session state it checks lives in this closure.
 void keyboardLayoutProbe.then((layout: string | null): void => {
-    if (layout && initialSettingsSent && !isSharedMode && websocket && websocket.readyState === WebSocket.OPEN) {
-        websocket.send(`SETTINGS,${JSON.stringify({ keyboardLayout: layout })}`);
-    }
+    if (layout) sendFullSettingsUpdateToServer('keyboard layout');
 });
 
 /**

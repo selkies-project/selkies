@@ -612,7 +612,13 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/two_displays.spec.ts",
         tier: "e2e",
         timeout: 1200,
-        selectors: &["websockets-x11", "webrtc-x11", "websockets-wl", "webrtc-wl"],
+        selectors: &[
+            "websockets-x11",
+            "webrtc-x11",
+            "websockets-wl",
+            "webrtc-wl",
+            "late-layout",
+        ],
         name: None,
     },
     Suite {
