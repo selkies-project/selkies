@@ -123,6 +123,52 @@ pub enum AgentCommand {
         /// Swipe end `(x, y)`.
         to: (f32, f32),
     },
+    /// Delivers a scroll wheel or continuous touch drag-scroll delta at `(x, y)`.
+    Scroll {
+        /// Horizontal coordinate in logical pixels.
+        x: f32,
+        /// Vertical coordinate in logical pixels.
+        y: f32,
+        /// Horizontal scroll delta in logical pixels.
+        #[serde(default)]
+        dx: f32,
+        /// Vertical scroll delta in logical pixels.
+        dy: f32,
+    },
+    /// Ends an active touch scroll drag, launching kinetic velocity coasting or rubber-band bounce.
+    ScrollEnd {
+        /// Final horizontal coordinate in logical pixels.
+        x: f32,
+        /// Final vertical coordinate in logical pixels.
+        y: f32,
+    },
+    /// Delivers a finger-down touch event at `(x, y)` to catch active kinetic coasts.
+    TouchDown {
+        /// Horizontal coordinate in logical pixels.
+        x: f32,
+        /// Vertical coordinate in logical pixels.
+        y: f32,
+    },
+    /// Simulates a multi-step pointer drag from `from` to `to` (for activator or slider testing).
+    Drag {
+        /// Drag start `(x, y)`.
+        from: (f32, f32),
+        /// Drag end `(x, y)`.
+        to: (f32, f32),
+        /// Number of intermediate pointer-move steps (defaults to 6).
+        #[serde(default)]
+        steps: Option<u32>,
+    },
+    /// Advances animations and kinetic scroll physics by `dt_ms` milliseconds.
+    Tick {
+        /// Elapsed milliseconds to simulate.
+        dt_ms: u32,
+        /// Whether GPU animation mode is active (defaults to `true`).
+        #[serde(default)]
+        gpu: Option<bool>,
+    },
+    /// Advances animations and kinetic scroll physics until completely settled.
+    Settle,
     /// Switches the active Rust UI shell (subject to the runtime's shell policy).
     SwitchShell {
         /// Requested target shell.
@@ -269,6 +315,28 @@ pub trait AgentHost {
     /// Renders the current frame to a PNG file at `path`.
     fn render_png(&mut self, path: &str, annotate: bool) -> AgentReply;
 
+    /// Advances UI animations and scroll physics by `dt_ms` (defaults to no-op for stub hosts).
+    fn tick_agent(&mut self, _dt_ms: u32, _gpu: bool) -> AgentReply {
+        AgentReply::Action {
+            ok: true,
+            detail: None,
+            focus_delta: None,
+            commands: Vec::new(),
+            tree: None,
+        }
+    }
+
+    /// Runs `tick_agent` until all animations and scroll physics settle (defaults to no-op).
+    fn settle(&mut self) -> AgentReply {
+        AgentReply::Action {
+            ok: true,
+            detail: None,
+            focus_delta: None,
+            commands: Vec::new(),
+            tree: None,
+        }
+    }
+
     /// Dispatches a parsed [`AgentCommand`] onto the typed host methods.
     fn dispatch(&mut self, cmd: AgentCommand) -> AgentReply {
         match cmd {
@@ -328,6 +396,32 @@ pub trait AgentHost {
             AgentCommand::Tap { x, y } => self.send_input(UiInput::TouchTap { x, y }),
             AgentCommand::TapRef { ref_id } => self.tap_ref(&ref_id),
             AgentCommand::Swipe { from, to } => self.send_input(UiInput::TouchSwipe { from, to }),
+            AgentCommand::Scroll { x, y, dx, dy } => {
+                self.send_input(UiInput::Scroll { x, y, dx, dy })
+            }
+            AgentCommand::ScrollEnd { x, y } => self.send_input(UiInput::ScrollEnd { x, y }),
+            AgentCommand::TouchDown { x, y } => self.send_input(UiInput::TouchDown { x, y }),
+            AgentCommand::Drag { from, to, steps } => {
+                let n = steps.unwrap_or(6).clamp(1, 60);
+                let _ = self.send_input(UiInput::PointerDown {
+                    x: from.0,
+                    y: from.1,
+                    button: MouseButton::Left,
+                });
+                for step in 1..=n {
+                    let t = (step as f32) / (n as f32);
+                    let x = from.0 + (to.0 - from.0) * t;
+                    let y = from.1 + (to.1 - from.1) * t;
+                    let _ = self.send_input(UiInput::PointerMove { x, y });
+                }
+                self.send_input(UiInput::PointerUp {
+                    x: to.0,
+                    y: to.1,
+                    button: MouseButton::Left,
+                })
+            }
+            AgentCommand::Tick { dt_ms, gpu } => self.tick_agent(dt_ms, gpu.unwrap_or(true)),
+            AgentCommand::Settle => self.settle(),
             AgentCommand::SwitchShell { shell } => self.switch_shell(shell),
             AgentCommand::AuditNav => AgentReply::AuditNav {
                 report: self.audit_nav(),

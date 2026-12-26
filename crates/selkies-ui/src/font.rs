@@ -29,8 +29,9 @@ use crate::batch::{UiTextureFormat, UiTextureId, UiTextureUpload};
 /// Reserved GPU texture handle for the shared `1024x1024` `Alpha8` glyph atlas.
 pub const GLYPH_ATLAS_TEX_ID: UiTextureId = 1;
 
-/// Width and height in pixels of the persistent `Alpha8` GPU glyph atlas.
-pub const ATLAS_SIZE: u32 = 1024;
+/// Width and height in pixels of the persistent `Alpha8` GPU glyph atlas (`2048x2048` so 2x/3x
+/// HiDPI mobile and Retina glyphs stay resident without mid-frame eviction).
+pub const ATLAS_SIZE: u32 = 2048;
 
 /// Maximum number of rasterized glyph bitmaps kept in the bounded CPU cache.
 pub const MAX_CPU_GLYPHS: usize = 4096;
@@ -408,11 +409,11 @@ fn gpu_atlas() -> &'static Mutex<GlyphAtlas> {
     GPU_ATLAS.get_or_init(|| Mutex::new(GlyphAtlas::new()))
 }
 
-/// Quantizes `size` to half-pixel increments in `[4.0, 256.0]` for crisp cache keys.
+/// Quantizes `size` to half-pixel increments in `[4.0, 512.0]` for crisp HiDPI cache keys.
 #[inline]
 fn quantize_size(size: f32) -> u16 {
     let clamped = if size.is_finite() {
-        size.clamp(4.0, 256.0)
+        size.clamp(4.0, 512.0)
     } else {
         14.0
     };

@@ -145,6 +145,7 @@ pub struct SelkiesUi {
     dirty: bool,
     last_tree: InspectTree,
     active_slider: Option<SliderDrag>,
+    elapsed_ms: u64,
 }
 
 impl SelkiesUi {
@@ -175,6 +176,7 @@ impl SelkiesUi {
             dirty: true,
             last_tree: InspectTree::default(),
             active_slider: None,
+            elapsed_ms: 0,
         };
         let _ = ui.inspect();
         ui
@@ -416,6 +418,20 @@ impl SelkiesUi {
         self.state.dashboard_open && self.state.media_player.is_some()
     }
 
+    /// Returns `true` when an editable text field is active so touch hosts can summon the mobile
+    /// soft keyboard.
+    pub fn wants_text_input(&self) -> bool {
+        match self.state.modal {
+            ModalKind::CommandPalette => true,
+            ModalKind::Apps => self.focused_id.as_deref() == Some("apps:search"),
+            ModalKind::Files => {
+                self.state.files.new_folder_open
+                    || self.focused_id.as_deref() == Some("files:search")
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` when the UI needs to render (dirty state or active GPU animation).
     pub fn changed(&self) -> bool {
         self.dirty || self.clock.is_active()
@@ -513,13 +529,29 @@ impl SelkiesUi {
         self.state.tick_toasts(dt_ms);
         let toasts_changed = self.state.toasts.len() != prev_toasts;
 
-        if moved || toasts_changed {
+        self.elapsed_ms = self.elapsed_ms.saturating_add(u64::from(dt_ms));
+        let now_ms = self.elapsed_ms;
+        let mut scroll_moved = false;
+        scroll_moved |= self.state.shell_scroll.tick(dt_ms, now_ms, is_gpu);
+        scroll_moved |= self.state.apps_scroll.tick(dt_ms, now_ms, is_gpu);
+        scroll_moved |= self.state.files_scroll.tick(dt_ms, now_ms, is_gpu);
+        scroll_moved |= self.state.dropdown_scroll.tick(dt_ms, now_ms, is_gpu);
+        if self.state.shell_scroll.is_animating()
+            || self.state.apps_scroll.is_animating()
+            || self.state.files_scroll.is_animating()
+            || self.state.dropdown_scroll.is_animating()
+        {
+            self.clock.mark_active();
+        }
+
+        if moved || toasts_changed || scroll_moved {
             self.dirty = true;
         }
         self.changed()
     }
 
-    /// Synchronizes cached activator and stats-overlay rects from the latest [`InspectTree`].
+    /// Synchronizes cached activator, stats-overlay, and scrollable viewport bounds from the
+    /// latest [`InspectTree`].
     fn sync_tree_rects(&mut self) {
         if let Some(region) = self
             .last_tree
@@ -541,6 +573,26 @@ impl SelkiesUi {
             .find(|el| is_activator_id(&el.id))
         {
             self.state.activator.last_rect = act.rect;
+        }
+        if let Some(area) = self.last_tree.scroll_area("shell") {
+            self.state.shell_scroll.set_max(area.max_scroll());
+        } else {
+            self.state.shell_scroll.set_max(0.0);
+        }
+        if let Some(area) = self.last_tree.scroll_area("apps") {
+            self.state.apps_scroll.set_max(area.max_scroll());
+        } else {
+            self.state.apps_scroll.set_max(0.0);
+        }
+        if let Some(area) = self.last_tree.scroll_area("files") {
+            self.state.files_scroll.set_max(area.max_scroll());
+        } else {
+            self.state.files_scroll.set_max(0.0);
+        }
+        if let Some(area) = self.last_tree.scroll_area("dropdown") {
+            self.state.dropdown_scroll.set_max(area.max_scroll());
+        } else {
+            self.state.dropdown_scroll.set_max(0.0);
         }
     }
 
@@ -682,7 +734,15 @@ impl SelkiesUi {
             self.last_input_source = src;
         }
 
-        match input {
+        let prev_scroll_ctx = (
+            self.state.active_shell,
+            self.state.active_tab,
+            self.state.drawer_open,
+            self.state.modal,
+            self.state.open_dropdown.is_some(),
+        );
+
+        let commands = match input {
             UiInput::Resize(metrics) => {
                 self.metrics = sanitize_metrics(*metrics);
                 self.dirty = true;
@@ -690,40 +750,16 @@ impl SelkiesUi {
                 Vec::new()
             }
             UiInput::PointerMove { x, y } => self.handle_pointer_move(*x, *y),
-            UiInput::Scroll { dy, .. } => {
-                if dy.is_finite() && dy.abs() > 0.01 {
-                    match self.state.modal {
-                        ModalKind::Apps if self.state.apps.selected_app.is_none() => {
-                            if *dy > 0.0 {
-                                let max_off =
-                                    widgets::apps_max_scroll_offset(&self.state, &self.metrics);
-                                self.state.apps.scroll_offset =
-                                    self.state.apps.scroll_offset.saturating_add(1).min(max_off);
-                            } else {
-                                self.state.apps.scroll_offset =
-                                    self.state.apps.scroll_offset.saturating_sub(1);
-                            }
-                            self.dirty = true;
-                        }
-                        ModalKind::Files => {
-                            if *dy > 0.0 {
-                                let max_off =
-                                    widgets::files_max_scroll_offset(&self.state, &self.metrics);
-                                self.state.files.scroll_offset = self
-                                    .state
-                                    .files
-                                    .scroll_offset
-                                    .saturating_add(1)
-                                    .min(max_off);
-                            } else {
-                                self.state.files.scroll_offset =
-                                    self.state.files.scroll_offset.saturating_sub(1);
-                            }
-                            self.dirty = true;
-                        }
-                        _ => {}
-                    }
-                }
+            UiInput::TouchDown { x, y } => {
+                self.handle_touch_down(*x, *y);
+                Vec::new()
+            }
+            UiInput::Scroll { x, y, dy, .. } => {
+                self.handle_scroll(*x, *y, *dy);
+                Vec::new()
+            }
+            UiInput::ScrollEnd { .. } => {
+                self.handle_scroll_end();
                 Vec::new()
             }
             UiInput::PointerDown {
@@ -749,6 +785,7 @@ impl SelkiesUi {
                     ModalKind::Apps => {
                         self.state.apps.search_query.push_str(text);
                         self.state.apps.scroll_offset = 0;
+                        self.state.apps_scroll.reset();
                         self.dirty = true;
                     }
                     ModalKind::Files => {
@@ -757,6 +794,7 @@ impl SelkiesUi {
                         } else {
                             self.state.files.search_query.push_str(text);
                             self.state.files.scroll_offset = 0;
+                            self.state.files_scroll.reset();
                         }
                         self.dirty = true;
                     }
@@ -766,6 +804,120 @@ impl SelkiesUi {
             }
             UiInput::KeyPress { key, mods } => self.handle_key(*key, *mods),
             UiInput::PadPress(button) => self.handle_pad(*button),
+        };
+
+        if self.state.active_shell != prev_scroll_ctx.0
+            || self.state.active_tab != prev_scroll_ctx.1
+            || self.state.drawer_open != prev_scroll_ctx.2
+        {
+            self.state.shell_scroll.reset();
+        }
+        if self.state.modal != prev_scroll_ctx.3 {
+            self.state.apps_scroll.reset();
+            self.state.files_scroll.reset();
+        }
+        if self.state.open_dropdown.is_some() != prev_scroll_ctx.4 {
+            self.state.dropdown_scroll.reset();
+        }
+        commands
+    }
+
+    /// Catches active kinetic scrolling on finger-down so tapping a moving list freezes cleanly.
+    fn handle_touch_down(&mut self, _x: f32, _y: f32) {
+        let now = self.elapsed_ms;
+        if self.state.open_dropdown.is_some() {
+            self.state.dropdown_scroll.touch_down(now);
+        } else if self.state.modal == ModalKind::Apps {
+            self.state.apps_scroll.touch_down(now);
+        } else if self.state.modal == ModalKind::Files {
+            self.state.files_scroll.touch_down(now);
+        } else if self.state.dashboard_open {
+            self.state.shell_scroll.touch_down(now);
+        }
+    }
+
+    /// Applies a wheel or touch-drag vertical scroll delta to the active scrollable layer.
+    fn handle_scroll(&mut self, _x: f32, _y: f32, dy: f32) {
+        if !dy.is_finite() || dy.abs() <= 0.01 {
+            return;
+        }
+        let now = self.elapsed_ms;
+        let is_touch = self.metrics.touch || self.last_input_source == InputSource::Touch;
+
+        if self.state.open_dropdown.is_some() {
+            if is_touch {
+                self.state.dropdown_scroll.apply_touch_delta(dy, now);
+            } else {
+                self.state.dropdown_scroll.apply_wheel_delta(dy);
+            }
+            self.dirty = true;
+            return;
+        }
+
+        match self.state.modal {
+            ModalKind::Apps if self.state.apps.selected_app.is_none() => {
+                if self.last_tree.scroll_area("apps").is_some() {
+                    if is_touch {
+                        self.state.apps_scroll.apply_touch_delta(dy, now);
+                    } else {
+                        self.state.apps_scroll.apply_wheel_delta(dy);
+                    }
+                } else if dy > 0.0 {
+                    let max_off = widgets::apps_max_scroll_offset(&self.state, &self.metrics);
+                    self.state.apps.scroll_offset =
+                        self.state.apps.scroll_offset.saturating_add(1).min(max_off);
+                } else {
+                    self.state.apps.scroll_offset = self.state.apps.scroll_offset.saturating_sub(1);
+                }
+                self.dirty = true;
+            }
+            ModalKind::Files => {
+                if self.last_tree.scroll_area("files").is_some() {
+                    if is_touch {
+                        self.state.files_scroll.apply_touch_delta(dy, now);
+                    } else {
+                        self.state.files_scroll.apply_wheel_delta(dy);
+                    }
+                } else if dy > 0.0 {
+                    let max_off = widgets::files_max_scroll_offset(&self.state, &self.metrics);
+                    self.state.files.scroll_offset = self
+                        .state
+                        .files
+                        .scroll_offset
+                        .saturating_add(1)
+                        .min(max_off);
+                } else {
+                    self.state.files.scroll_offset =
+                        self.state.files.scroll_offset.saturating_sub(1);
+                }
+                self.dirty = true;
+            }
+            ModalKind::None if self.state.dashboard_open => {
+                if is_touch {
+                    self.state.shell_scroll.apply_touch_delta(dy, now);
+                } else {
+                    self.state.shell_scroll.apply_wheel_delta(dy);
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Releases active touch scroll drags so kinetic velocity coasting and elastic bounce begin.
+    fn handle_scroll_end(&mut self) {
+        let now = self.elapsed_ms;
+        self.state.dropdown_scroll.release(now);
+        self.state.apps_scroll.release(now);
+        self.state.files_scroll.release(now);
+        self.state.shell_scroll.release(now);
+        if self.state.shell_scroll.is_animating()
+            || self.state.apps_scroll.is_animating()
+            || self.state.files_scroll.is_animating()
+            || self.state.dropdown_scroll.is_animating()
+        {
+            self.clock.mark_active();
+            self.dirty = true;
         }
     }
 
@@ -1664,6 +1816,7 @@ impl AgentHost for SelkiesUi {
 
     fn switch_shell(&mut self, shell: UiShellId) -> AgentReply {
         if self.state.switch_shell(shell) {
+            self.state.shell_scroll.reset();
             self.dirty = true;
             self.sync_focus_after_transition();
             let tree = self.inspect();
@@ -1682,6 +1835,40 @@ impl AgentHost for SelkiesUi {
                 commands: Vec::new(),
                 tree: Some(self.inspect()),
             }
+        }
+    }
+
+    fn tick_agent(&mut self, dt_ms: u32, gpu: bool) -> AgentReply {
+        let _ = self.tick(dt_ms, gpu);
+        let tree = self.inspect();
+        AgentReply::Action {
+            ok: true,
+            detail: Some(format!(
+                "ticked {}ms (scroll={:.1}, overscroll={:.1}, vel={:.1})",
+                dt_ms,
+                self.state.shell_scroll.pos,
+                self.state.shell_scroll.overscroll.offset,
+                self.state.shell_scroll.overscroll.velocity
+            )),
+            focus_delta: None,
+            commands: Vec::new(),
+            tree: Some(tree),
+        }
+    }
+
+    fn settle(&mut self) -> AgentReply {
+        for _ in 0..180 {
+            if !self.tick(16, true) && !self.clock.is_active() {
+                break;
+            }
+        }
+        let tree = self.inspect();
+        AgentReply::Action {
+            ok: true,
+            detail: Some("settled".to_owned()),
+            focus_delta: None,
+            commands: Vec::new(),
+            tree: Some(tree),
         }
     }
 

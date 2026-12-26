@@ -103,6 +103,28 @@ pub struct InspectElement {
     pub bg: Option<Color>,
     /// Enclosing semantic region active when this element was tagged, if any.
     pub region: Option<RegionKind>,
+    /// Active scissor clip rectangle restricting visible hit-testing, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<[f32; 4]>,
+}
+
+/// Registered scrollable viewport bounds captured during a frame's draw pass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScrollAreaInfo {
+    /// Semantic scroll container identifier (`"shell"`, `"apps"`, `"files"`, `"dropdown"`).
+    pub id: String,
+    /// Visible clipped viewport rectangle `[x, y, w, h]` in logical pixels.
+    pub viewport: [f32; 4],
+    /// Total scrollable content height in logical pixels.
+    pub content_height: f32,
+}
+
+impl ScrollAreaInfo {
+    /// Returns the maximum non-negative vertical scroll offset for this viewport.
+    #[must_use]
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_height - self.viewport[3]).max(0.0)
+    }
 }
 
 /// Semantic region rectangle captured during a shell's draw pass.
@@ -249,6 +271,7 @@ pub struct InspectCollector {
     clear_color: Color,
     region_stack: Vec<RegionKind>,
     regions: Vec<InspectRegion>,
+    scroll_areas: Vec<ScrollAreaInfo>,
     elements: Vec<InspectElement>,
     fills: Vec<PaintedFill>,
     texts: Vec<PaintedText>,
@@ -262,6 +285,7 @@ impl InspectCollector {
             clear_color: Color::BLACK,
             region_stack: Vec::new(),
             regions: Vec::new(),
+            scroll_areas: Vec::new(),
             elements: Vec::new(),
             fills: Vec::new(),
             texts: Vec::new(),
@@ -321,9 +345,45 @@ impl InspectCollector {
         self.region_stack.pop();
     }
 
+    /// Records a scrollable viewport so the runtime can route scroll/fling input and clamp bounds.
+    pub fn record_scroll_area(&mut self, id: &str, viewport: [f32; 4], content_height: f32) {
+        if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
+            return;
+        }
+        let h = if content_height.is_finite() {
+            content_height.max(0.0)
+        } else {
+            0.0
+        };
+        if let Some(existing) = self.scroll_areas.iter_mut().find(|a| a.id == id) {
+            existing.viewport = viewport;
+            existing.content_height = h;
+        } else {
+            self.scroll_areas.push(ScrollAreaInfo {
+                id: id.to_owned(),
+                viewport,
+                content_height: h,
+            });
+        }
+    }
+
     /// Tags an element, assigns the next sequential `@eN` handle, and infers missing paint or text
     /// clipping metadata from previously recorded draws inside `rect`.
     pub fn tag_element(&mut self, spec: ElementSpec<'_>) -> String {
+        self.tag_element_clipped(spec, None)
+    }
+
+    /// Tags an element with an optional active scissor `clip` rectangle.
+    ///
+    /// Elements scrolled completely outside `clip` are omitted so off-screen scrolled rows cannot
+    /// intercept clicks through pinned headers/footers or emit spurious safe-area/overlap lints.
+    pub fn tag_element_clipped(&mut self, spec: ElementSpec<'_>, clip: Option<[f32; 4]>) -> String {
+        if let Some(c) = clip {
+            let visible = intersect_rects_inspect(spec.rect, c);
+            if visible[2] <= 1.0 || visible[3] <= 1.0 {
+                return String::new();
+            }
+        }
         let ref_id = format!("@e{}", self.elements.len() + 1);
         let inferred_bg = spec.bg.or_else(|| self.sample_background(spec.rect));
 
@@ -356,6 +416,7 @@ impl InspectCollector {
             fg: inferred_fg,
             bg: inferred_bg,
             region,
+            clip,
         });
         ref_id
     }
@@ -383,6 +444,7 @@ impl InspectCollector {
             touch: self.metrics.touch,
             elements: self.elements,
             regions: self.regions,
+            scroll_areas: self.scroll_areas,
         }
     }
 
@@ -394,6 +456,7 @@ impl InspectCollector {
             touch: self.metrics.touch,
             elements: self.elements.clone(),
             regions: self.regions.clone(),
+            scroll_areas: self.scroll_areas.clone(),
         }
     }
 }
@@ -411,23 +474,33 @@ pub struct InspectTree {
     pub elements: Vec<InspectElement>,
     /// Ordered list of semantic regions in paint order.
     pub regions: Vec<InspectRegion>,
+    /// Registered scrollable viewports and their measured content heights.
+    #[serde(default)]
+    pub scroll_areas: Vec<ScrollAreaInfo>,
 }
 
 impl InspectTree {
-    /// Returns the topmost interactive element covering `(x, y)`, searching in reverse paint order.
+    /// Returns the topmost interactive element covering `(x, y)`, searching in reverse paint order
+    /// and honoring any active scroll clip rectangle.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&InspectElement> {
-        self.elements
-            .iter()
-            .rev()
-            .find(|el| el.interactive && rect_contains_point(el.rect, x, y))
+        self.elements.iter().rev().find(|el| {
+            el.interactive
+                && rect_contains_point(el.rect, x, y)
+                && el.clip.is_none_or(|c| rect_contains_point(c, x, y))
+        })
     }
 
-    /// Returns the topmost element (interactive or static) covering `(x, y)`.
+    /// Returns the topmost element (interactive or static) covering `(x, y)` within its clip rect.
     pub fn hit_test_any(&self, x: f32, y: f32) -> Option<&InspectElement> {
-        self.elements
-            .iter()
-            .rev()
-            .find(|el| rect_contains_point(el.rect, x, y))
+        self.elements.iter().rev().find(|el| {
+            rect_contains_point(el.rect, x, y)
+                && el.clip.is_none_or(|c| rect_contains_point(c, x, y))
+        })
+    }
+
+    /// Looks up a registered scrollable viewport by identifier (for example `"shell"` or `"apps"`).
+    pub fn scroll_area(&self, id: &str) -> Option<&ScrollAreaInfo> {
+        self.scroll_areas.iter().find(|a| a.id == id)
     }
 
     /// Looks up an element by its deterministic `@eN` reference string.
@@ -723,17 +796,20 @@ impl InspectTree {
             }
 
             if has_insets && el.interactive {
-                let intrudes = el.rect[0] < left_in - 0.5
-                    || el.rect[1] < top_in - 0.5
-                    || (el.rect[0] + el.rect[2]) > (vw - right_in) + 0.5
-                    || (el.rect[1] + el.rect[3]) > (vh - bottom_in) + 0.5;
+                let vis = el
+                    .clip
+                    .map_or(el.rect, |c| intersect_rects_inspect(el.rect, c));
+                let intrudes = vis[0] < left_in - 0.5
+                    || vis[1] < top_in - 0.5
+                    || (vis[0] + vis[2]) > (vw - right_in) + 0.5
+                    || (vis[1] + vis[3]) > (vh - bottom_in) + 0.5;
                 if intrudes {
                     out.push(LayoutLint {
                         kind: LayoutLintKind::InsetsCollision,
                         ref_id: Some(el.ref_id.clone()),
                         detail: format!(
                             "element '{}' ({}) rect {:?} intrudes into safe insets {:?}",
-                            el.id, el.ref_id, el.rect, self.insets
+                            el.id, el.ref_id, vis, self.insets
                         ),
                     });
                 }
@@ -775,11 +851,17 @@ impl InspectTree {
                 if a.region != b.region {
                     continue;
                 }
-                if rect_contains_rect(a.rect, b.rect) || rect_contains_rect(b.rect, a.rect) {
+                let ra = a
+                    .clip
+                    .map_or(a.rect, |c| intersect_rects_inspect(a.rect, c));
+                let rb = b
+                    .clip
+                    .map_or(b.rect, |c| intersect_rects_inspect(b.rect, c));
+                if rect_contains_rect(ra, rb) || rect_contains_rect(rb, ra) {
                     continue;
                 }
-                let overlap = rects_overlap_area(a.rect, b.rect);
-                let min_area = (a.rect[2] * a.rect[3]).min(b.rect[2] * b.rect[3]);
+                let overlap = rects_overlap_area(ra, rb);
+                let min_area = (ra[2] * ra[3]).min(rb[2] * rb[3]);
                 if overlap > 4.0 && min_area > 0.0 && (overlap / min_area) > 0.10 {
                     out.push(LayoutLint {
                         kind: LayoutLintKind::HitOverlap,
@@ -898,6 +980,15 @@ fn draw_annotations(surface: &mut CpuSurface, tree: &InspectTree) {
             None,
         );
     }
+}
+
+/// Returns the intersection rectangle `[x, y, w, h]` of `a` and `b` (zero size when disjoint).
+fn intersect_rects_inspect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
 }
 
 /// Returns `true` when `(x, y)` lies inside `[rx, ry, rw, rh]`.

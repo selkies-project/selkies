@@ -36,6 +36,7 @@ pub mod input;
 pub mod inspect;
 pub mod presets;
 pub mod runtime;
+pub mod scroll;
 pub mod settings;
 pub mod shells;
 pub mod state;

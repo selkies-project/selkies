@@ -25,6 +25,7 @@ use crate::contract::{
 };
 use crate::i18n::{Locale, Translator};
 use crate::presets::PresetCatalog;
+use crate::scroll::ScrollAxis;
 use crate::settings::{DPI_STOPS, ServerSettingState, SettingsStore};
 
 /// Fixed ring-buffer sample capacity (10 minutes at 1 Hz) for [`TelemetryHistory`].
@@ -1669,6 +1670,18 @@ pub struct UiState {
     /// Cached RGBA8 application icon textures and pending GPU upload queue.
     #[serde(skip)]
     pub icon_textures: IconTextureCache,
+    /// Vertical kinetic scroll and rubber-band overscroll axis for the active shell body.
+    #[serde(skip)]
+    pub shell_scroll: ScrollAxis,
+    /// Vertical kinetic scroll and rubber-band overscroll axis for the Apps Catalog modal.
+    #[serde(skip)]
+    pub apps_scroll: ScrollAxis,
+    /// Vertical kinetic scroll and rubber-band overscroll axis for the File Manager modal.
+    #[serde(skip)]
+    pub files_scroll: ScrollAxis,
+    /// Vertical kinetic scroll and rubber-band overscroll axis for long dropdown popovers.
+    #[serde(skip)]
+    pub dropdown_scroll: ScrollAxis,
 }
 
 impl Default for UiState {
@@ -1730,6 +1743,10 @@ impl UiState {
             hovered_id: None,
             pressed_id: None,
             icon_textures: IconTextureCache::default(),
+            shell_scroll: ScrollAxis::default(),
+            apps_scroll: ScrollAxis::default(),
+            files_scroll: ScrollAxis::default(),
+            dropdown_scroll: ScrollAxis::default(),
         }
     }
 

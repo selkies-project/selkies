@@ -1225,6 +1225,19 @@ impl Canvas {
         self.draw_centered_glyph_raw(rect, size, Face::Prompts, glyph, color);
     }
 
+    /// Returns the quantized GPU glyph rasterization density (`1.0..=3.0` in `0.25` steps) so
+    /// TrueType text and vector icons rasterize at physical device pixels on HiDPI phones and
+    /// Retina displays without blurring or pixelation.
+    #[inline]
+    fn gpu_glyph_scale(&self) -> f32 {
+        let s = if self.metrics.scale.is_finite() {
+            self.metrics.scale.clamp(1.0, 3.0)
+        } else {
+            1.0
+        };
+        (s * 4.0).round() * 0.25
+    }
+
     /// Emits a single optically centered glyph to the active GPU or CPU backend without mutating
     /// inspector text-clipping records.
     fn draw_centered_glyph_raw(
@@ -1239,19 +1252,22 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let dpr = self.gpu_glyph_scale();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let Some(ch) = glyph_str.chars().next() else {
                     return;
                 };
-                let entry = font::gpu_glyph_entry(face, size, ch, &mut frame.uploads);
+                let phys_size = size * dpr;
+                let entry = font::gpu_glyph_entry(face, phys_size, ch, &mut frame.uploads);
                 if entry.width == 0 || entry.height == 0 {
                     return;
                 }
-                let gw = entry.width as f32;
-                let gh = entry.height as f32;
-                let gx = (rect[0] + (rect[2] - gw) * 0.5).round();
-                let gy = (rect[1] + (rect[3] - gh) * 0.5).round();
+                let inv = 1.0 / dpr;
+                let gw = (entry.width as f32) * inv;
+                let gh = (entry.height as f32) * inv;
+                let gx = ((rect[0] + (rect[2] - gw) * 0.5) * dpr).round() * inv;
+                let gy = ((rect[1] + (rect[3] - gh) * 0.5) * dpr).round() * inv;
                 frame.push_glyph(
                     [gx, gy, gw, gh],
                     entry.uv,
@@ -1273,9 +1289,12 @@ impl Canvas {
             return;
         }
         let clip = self.current_clip();
+        let dpr = self.gpu_glyph_scale();
         match &mut self.target {
             CanvasTarget::Gpu(frame) => {
                 let fm = font::font_metrics(face, size);
+                let phys_size = size * dpr;
+                let inv = 1.0 / dpr;
                 let rgba = rgba_bytes(color);
                 let mut pen_x = pos[0];
                 let mut baseline_y = pos[1] + (size + fm.cap_height) * 0.5;
@@ -1286,18 +1305,23 @@ impl Canvas {
                         baseline_y += fm.line_height;
                         continue;
                     }
-                    let entry = font::gpu_glyph_entry(face, size, ch, &mut frame.uploads);
+                    let entry = font::gpu_glyph_entry(face, phys_size, ch, &mut frame.uploads);
                     if entry.width > 0 && entry.height > 0 {
-                        let gx = (pen_x + (entry.left as f32)).round();
-                        let gy = (baseline_y - (entry.top as f32)).round();
+                        let gx = ((pen_x + (entry.left as f32) * inv) * dpr).round() * inv;
+                        let gy = ((baseline_y - (entry.top as f32) * inv) * dpr).round() * inv;
                         frame.push_glyph(
-                            [gx, gy, entry.width as f32, entry.height as f32],
+                            [
+                                gx,
+                                gy,
+                                (entry.width as f32) * inv,
+                                (entry.height as f32) * inv,
+                            ],
                             entry.uv,
                             BUILTIN_FONT_ATLAS_ID,
                             rgba,
                         );
                     }
-                    pen_x += entry.advance;
+                    pen_x += entry.advance * inv;
                 }
             }
             CanvasTarget::Cpu(surface) => {
@@ -1484,6 +1508,13 @@ impl Canvas {
         self.inspect.end_region();
     }
 
+    /// Registers a scrollable viewport and its total content height so the runtime can clamp
+    /// scroll bounds and route wheel/touch fling gestures cleanly.
+    pub fn register_scroll_area(&mut self, id: &str, viewport: [f32; 4], content_height: f32) {
+        self.inspect
+            .record_scroll_area(id, viewport, content_height);
+    }
+
     /// Tags an interactive or static element, returning its deterministic `@eN` reference handle.
     #[expect(
         clippy::too_many_arguments,
@@ -1500,16 +1531,20 @@ impl Canvas {
         fg: Option<Color>,
         bg: Option<Color>,
     ) -> String {
-        self.inspect.tag_element(ElementSpec {
-            id,
-            role,
-            label,
-            rect,
-            focused,
-            interactive,
-            fg,
-            bg,
-        })
+        let clip = self.current_clip();
+        self.inspect.tag_element_clipped(
+            ElementSpec {
+                id,
+                role,
+                label,
+                rect,
+                focused,
+                interactive,
+                fg,
+                bg,
+            },
+            clip,
+        )
     }
 
     /// Consumes this canvas and returns its GPU [`UiFrame`] if created with [`Canvas::new_gpu`].

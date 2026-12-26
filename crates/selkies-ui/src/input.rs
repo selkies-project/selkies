@@ -426,6 +426,22 @@ impl DisplayMetrics {
         self.width < 640
     }
 
+    /// Returns `true` for phone and small mobile viewports (coarse touch devices narrower than
+    /// tablet class, or any portrait/short viewport where stacked scrollable layouts are required).
+    pub const fn is_mobile(&self) -> bool {
+        self.width < 640 || self.height < 520 || (self.touch && self.width < 960)
+    }
+
+    /// Returns `true` when the viewport is taller than it is wide.
+    pub const fn is_portrait(&self) -> bool {
+        self.height > self.width
+    }
+
+    /// Returns `true` for landscape phones (`width >= height`, `height < 520`, and touch/mobile).
+    pub const fn is_phone_landscape(&self) -> bool {
+        self.is_mobile() && !self.is_portrait() && self.height < 520
+    }
+
     /// Returns `true` for tablet and small landscape widths (`640..1024` logical pixels).
     pub const fn is_medium(&self) -> bool {
         self.width >= 640 && self.width < 1024
@@ -466,7 +482,7 @@ pub enum UiInput {
         /// Released button.
         button: MouseButton,
     },
-    /// Scroll wheel or trackpad pan delta at logical coordinates `(x, y)`.
+    /// Scroll wheel or continuous touch pan delta at logical coordinates `(x, y)`.
     Scroll {
         /// Horizontal pointer coordinate in logical pixels.
         x: f32,
@@ -476,6 +492,20 @@ pub enum UiInput {
         dx: f32,
         /// Vertical scroll delta in logical pixels.
         dy: f32,
+    },
+    /// Signals the end of a continuous touch scroll gesture to launch kinetic fling or bounce.
+    ScrollEnd {
+        /// Final horizontal touch coordinate in logical pixels.
+        x: f32,
+        /// Final vertical touch coordinate in logical pixels.
+        y: f32,
+    },
+    /// Finger touched down on the UI surface (catches any active kinetic coast immediately).
+    TouchDown {
+        /// Horizontal touch coordinate in logical pixels.
+        x: f32,
+        /// Vertical touch coordinate in logical pixels.
+        y: f32,
     },
     /// Logical key press event with active modifier flags.
     KeyPress {
@@ -516,7 +546,10 @@ impl UiInput {
             | Self::PointerUp { .. }
             | Self::Scroll { .. } => Some(InputSource::Mouse),
             Self::KeyPress { .. } | Self::TextInput(_) => Some(InputSource::Keyboard),
-            Self::TouchTap { .. } | Self::TouchSwipe { .. } => Some(InputSource::Touch),
+            Self::TouchTap { .. }
+            | Self::TouchDown { .. }
+            | Self::ScrollEnd { .. }
+            | Self::TouchSwipe { .. } => Some(InputSource::Touch),
             Self::PadPress(_) => Some(InputSource::Gamepad),
             Self::Resize(_) => None,
         }
