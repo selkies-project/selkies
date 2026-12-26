@@ -135,6 +135,11 @@ export class ShardJoiner {
     _sent = 0;
     _onMessage: (number: number, controls: number, data: ArrayBuffer) => void;
 
+    /** Whether a message is on its way or missing. */
+    get waits(): boolean {
+        return this._messages.size > 0;
+    }
+
     /** @param onMessage Takes each message once it is whole. */
     constructor(onMessage: (number: number, controls: number, data: ArrayBuffer) => void) {
         this._onMessage = onMessage;

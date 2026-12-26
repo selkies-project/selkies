@@ -53,8 +53,9 @@ const WT_MESSAGE_MAX = 64 * 1024 * 1024;
  * default, and the server sends a few at once after any pause of the path.
  */
 const WT_DATAGRAMS_KEPT = 4096;
-/** How often lost shards are looked for, in ms. */
+/** How often lost shards are looked for, in ms, and for how long after the last message came whole: a still screen sends none. */
 const WT_ASK_MS = 4;
+const WT_ASK_IDLE_MS = 1000;
 /** The most shards one request names (`wt::frame::AGAIN_MAX`); missing more, all are asked for. */
 const WT_AGAIN_MAX = 1024;
 /** A ping and its answer, a datagram of this byte: on a stream either would wait behind messages not read yet. */
@@ -288,6 +289,8 @@ export class WebTransportSocket {
     _newest = -1;
     _shards = new ShardJoiner((number, controls, data) => this._arrived(number, controls, data));
     _asking: ReturnType<typeof setInterval> | null = null;
+    /** When a message was last on its way. */
+    _waited = 0;
     _closing: { code: number; reason: string } | null = null;
     /** Reads what the open session brings, until `listen` has started it. */
     _read: (() => void) | null = null;
@@ -494,14 +497,22 @@ export class WebTransportSocket {
         }
     }
 
-    /** Looks for lost shards from now on: the server sends some. */
+    /** Looks for lost shards from now on, until none has been on its way for a while: the server sends some. */
     _startAsking(): void {
-        this._asking ??= setInterval(() => this._ask(), WT_ASK_MS);
+        if (this._asking !== null || this.readyState === 3) return;
+        this._waited = performance.now();
+        this._asking = setInterval(() => this._ask(), WT_ASK_MS);
     }
 
     /** Asks the server for the shards that are due to be asked for. */
     _ask(): void {
-        for (const missing of this._shards.missing(performance.now())) {
+        const now = performance.now();
+        if (this._shards.waits) this._waited = now;
+        else if (this._asking !== null && now - this._waited > WT_ASK_IDLE_MS) {
+            clearInterval(this._asking);
+            this._asking = null;
+        }
+        for (const missing of this._shards.missing(now)) {
             const { number } = missing;
             const places = missing.places.length > WT_AGAIN_MAX ? [] : missing.places;
             const payload = new Uint8Array(4 + 2 * places.length);

@@ -249,6 +249,31 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
   await RESOLVED();
   check('more messages lost in a row than are put together end the session', lost.closes.join() === '1006', lost.closes);
 
+  // A message of one shard, whole, as a still screen's last; then one whose first shard of two is lost.
+  const shard = (number: number, place: number, have: number): Uint8Array => {
+    const datagram = new Uint8Array(20);
+    datagram[0] = 0x0A;
+    const view = new DataView(datagram.buffer);
+    view.setUint32(1, number);
+    view.setUint32(9, have);
+    datagram.set([0, place, have, 0], 13);
+    return datagram;
+  };
+  const drawn = await start();
+  let looks = 0;
+  const ask = drawn.session._ask.bind(drawn.session);
+  drawn.session._ask = (): void => { looks++; ask(); };
+  arrive!(shard(0, 0, 1));
+  await new Promise((r) => { setTimeout(r, 1300); });
+  looks = 0;
+  await new Promise((r) => { setTimeout(r, 300); });
+  check('nothing is looked for once all has come', looks === 0 && drawn.session._order.bulks === 1, [looks, drawn.session._order.bulks]);
+  written.length = 0;
+  arrive!(shard(1, 1, 2));
+  await new Promise((r) => { setTimeout(r, 60); });
+  check('until a shard is lost again', written.some((chunk) => chunk[0] === 6), written.map((chunk) => chunk[0]));
+  drawn.session._end(true);
+
   // The bulk messages handed over go with everything the page says.
   const { session } = await start();
   written.length = 0;
