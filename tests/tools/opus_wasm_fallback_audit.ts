@@ -18,7 +18,7 @@
  * and that both load a codec whose request failed again, under another address
  * each time and after a longer wait, until they have it, are told to stop, or
  * have tried `OPUS_RETRIES` times, but never once per packet, and that a new
- * socket starts the decoder's tries over.
+ * connection starts the decoder's tries over.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -197,11 +197,13 @@ const decoderSource = workerSource(text, 'audioDecoderWorkerCode');
   check('and is tried again when the page asks', count(posted, 'decoderInitFailed') === 2 && JSON.stringify(waits) === grow, waits);
   never.arrive();
   waits.length = 0;
-  await message(scope, { type: 'audioIn', port: {} });
-  check('and as the session gets a new socket', count(posted, 'decoderInitialized') === 1 && waits.length === 0, posted.length);
+  await message(scope, { type: 'reconnected' });
+  check('and once the session has connected again', count(posted, 'decoderInitialized') === 1 && waits.length === 0, posted.length);
   // Firefox 129 repeats the failure of an address without asking for it, so no try may have an old one.
   const failures = 2 * (OPUS_RETRIES + 1);
   check('under an address none of the failed tries had', await never.madeBy(failures) === 1, await never.madeBy(failures));
+  await message(scope, { type: 'reconnected' });
+  check('while a decoder that works plays on through a reconnect', await never.madeBy(failures) === 1 && count(posted, 'decoderInitialized') === 1, posted.length);
 
   const late = absent('late');
   const decoder = start(decoderSource, 'audio-decoder-worker.js');

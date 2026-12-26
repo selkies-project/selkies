@@ -8217,6 +8217,7 @@ class WorkerWebSocket {
     // Kept through a reconnect in place: only the new socket's line to the decoder is new.
     if (audioDecoderWorker && audioContext && audioContext.state !== 'closed' && audioWorkletNode) {
       wireSocketToDecoder();
+      audioDecoderWorker.postMessage({ type: 'reconnected' });
       return true;
     }
     window.isAudioInitializing = true;
@@ -10808,7 +10809,8 @@ function buildMultiopusDescription(channels: number): ArrayBuffer | null {
 
 /**
  * Source of the Opus decode worker. It answers `init` (channels and the
- * surround description), `decode`, `reinitialize`, `updatePipelineStatus`,
+ * surround description), `decode`, `reinitialize`, `reconnected` (a new
+ * connection, whichever side holds its socket), `updatePipelineStatus`,
  * and `close`, and posts `decodedAudioData` with interleaved f32 PCM,
  * `decoderInitialized`, `decoderInitFailed`, and `decoderError`; a fatal
  * decoder error is never re-initialized from inside, since a persistent
@@ -11245,9 +11247,9 @@ ${opusModuleSource.replace(/^export /gm, '')}
             } catch (err) { /* a reconfiguring decoder drops the packet */ }
           });
         };
-        // The line of a new socket: the network may carry a codec now that was given up on.
-        if (decoderUnavailable) await initializeDecoderInWorker();
         break;
+      // The network may carry a codec now that was given up on.
+      case 'reconnected': if (decoderUnavailable) await initializeDecoderInWorker(); break;
       case 'updatePipelineStatus': pipelineActive = data.isActive; break;
       case 'close':
         if (decoderAudio && decoderAudio.state !== 'closed') { try { decoderAudio.close(); } catch (e) { /* ignore */ } }

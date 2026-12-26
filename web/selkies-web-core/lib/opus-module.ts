@@ -21,7 +21,7 @@
  */
 
 /** How often a failed load is tried again: after 0.5, 1, 2, 4 and 8 s. The
- *  decoder's worker starts over as the session gets a new socket. */
+ *  decoder's worker starts over once the session has connected again. */
 export const OPUS_RETRIES = 5;
 
 /** The loads that failed in this worker, by which the next address differs. */

@@ -60,7 +60,7 @@ function pageReload(): Plugin {
 // unresolved. Vite hands back the raw file, so a TypeScript source would
 // land in the worker verbatim and fail to parse; run it through the OXC
 // transform and hand the worker the emitted JavaScript instead. Only those
-// five are inlined this way.
+// are inlined this way.
 const RAW_TS_MODULES = new Set([
   'lib/decode-gate.ts',
   'lib/decode-pace.ts',

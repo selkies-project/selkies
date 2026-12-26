@@ -13,7 +13,7 @@
 // sink the browser will not start without a user gesture starts on the next
 // press, and sound paused in the system's media controls stays paused until
 // play there or the next press. libopus is asked for again where its request
-// failed. Over WebRTC, a manual resolution shown 1:1 is drawn nearest-sampled
+// failed, and after a reconnect where it stayed away. Over WebRTC, a manual resolution shown 1:1 is drawn nearest-sampled
 // in Chromium only, since Firefox's compositor draws that slower than a
 // smoothed video.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -67,6 +67,7 @@ declare global {
         __wsFrames?: number;
         currentAudioBufferSize?: number;
         currentAudioLevel?: number;
+        selkiesTransport?: { close: (code?: number, reason?: string) => void } | null;
     }
 }
 
@@ -508,6 +509,49 @@ async function wasmBlock(host: Host, engine: Engine, channels = 2, lost = false)
 }
 
 /**
+ * libopus stays away for longer than the decode worker asks for it, and is
+ * there again once the session has to reconnect: the sound comes back with the
+ * next connection, whether a worker reads the socket or, with
+ * `socket_worker=false`, the page.
+ */
+async function wasmReconnectBlock(host: Host, reader: 'worker' | 'page'): Promise<Checks> {
+    const res = new Checks(`wasm-reconnect-${reader}`);
+    const { url } = await host.start({ label: `wasm-reconnect-${reader}` });
+    try {
+        const [browser, ctx] = await engineLaunch('chromium');
+        const tone = pulseSine();
+        try {
+            await ctx.addInitScript({ content: NO_WEBCODECS_AUDIO_JS });
+            let away = true;
+            await ctx.route(/\/codecs\/libopus-wasm\/index\.js/, async (route) => { await (away ? route.abort() : route.continue()); });
+            const page = await ctx.newPage();
+            const said: string[] = [];
+            page.on('console', (m) => said.push(m.text()));
+            const heard = async (text: string, seconds: number): Promise<boolean> => {
+                for (const until = Date.now() + seconds * 1000; !said.some((t) => t.includes(text)) && Date.now() < until;) await sleep(100);
+                return said.some((t) => t.includes(text));
+            };
+            await page.goto(reader === 'page' ? `${url}/?socket_worker=false` : url, { waitUntil: 'domcontentloaded' });
+            res.check('video up', Boolean(await waitWsVideo(page, 45)), '');
+            await page.mouse.click(640, 360);
+            res.check('the codec is given up', await heard('Audio Decoder Worker failed to initialize', 30), said.filter((t) => t.includes('Audio Decoder')));
+            away = false;
+            await within(page.evaluate(() => { window.selkiesTransport?.close(3001, 'dropped'); }));
+            res.check('and loaded with the next connection', await heard('decodes on libopus in WASM', 15), said.filter((t) => t.includes('Audio Decoder')));
+            let level = 0;
+            for (const until = Date.now() + 10_000; level === 0 && Date.now() < until; await sleep(200)) level = await within(page.evaluate(() => window.currentAudioLevel || 0));
+            res.check('which plays as sound', level > 0, level);
+        } finally {
+            pulseUnload(tone);
+            await closeAll(browser, ctx);
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/**
  * The output device a page picks carries its sound. Two null sinks stand in
  * for speakers; the page is told to play to one and then the other
  * (audioDeviceSelected), and the desktop's tone is heard on that sink's
@@ -674,7 +718,8 @@ const RUNS: Record<string, (host: Host) => Promise<Checks[]>> = {
     pause: async (h) => [await pauseBlock(h, 'chromium')],
     output: async (h) => [await outputBlock(h, 'chromium'), await outputBlock(h, 'firefox')],
     wasm: async (h) => [await wasmBlock(h, 'chromium'), await wasmBlock(h, 'firefox'), await wasmBlock(h, 'webkit'), await wasmBlock(h, 'chromium', 6)],
-    'wasm-lost': async (h) => [await wasmBlock(h, 'chromium', 2, true), await wasmBlock(h, 'firefox', 2, true), await wasmBlock(h, 'webkit', 2, true)],
+    'wasm-lost': async (h) => [await wasmBlock(h, 'chromium', 2, true), await wasmBlock(h, 'firefox', 2, true), await wasmBlock(h, 'webkit', 2, true),
+        await wasmReconnectBlock(h, 'worker'), await wasmReconnectBlock(h, 'page')],
     striped: async (h) => [await stripedBlock(h, 'chromium'), await stripedBlock(h, 'firefox'), await stripedBlock(h, 'webkit')],
     'chromium-wr': async (h) => [await engineBlock(h, 'chromium', 'webrtc')],
     'firefox-wr': async (h) => {
