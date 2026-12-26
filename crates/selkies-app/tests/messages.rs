@@ -140,8 +140,8 @@ const HEARD: &[(&str, Arm)] = &[
     ("ROLE_UPDATE", Does),
     ("VIDEO_STARTED", Does),
     ("VIDEO_STOPPED", Does),
-    ("WEBCAM_DISABLED", Missing("the camera")),
-    ("WEBCAM_KEYFRAME", Missing("the camera")),
+    ("WEBCAM_DISABLED", Does),
+    ("WEBCAM_KEYFRAME", Does),
     ("clipboard", Does),
     ("clipboard_binary", Does),
     (

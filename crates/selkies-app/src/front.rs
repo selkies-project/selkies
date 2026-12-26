@@ -112,8 +112,11 @@ use crate::vault::{
 };
 use prints::Said;
 
+mod capture;
 mod paste;
 mod prints;
+
+use capture::{Capture, Carried};
 
 /// How long the session's windows stay as they were while its connection is opened again.
 const SEAMLESS_WITHOUT_CONNECTION: Duration = Duration::from_secs(5);
@@ -380,6 +383,8 @@ struct CatalogAppRecord {
 /// Asynchronous event delivered from the background Tokio session task to [`FrontController`].
 #[derive(Debug)]
 enum SessionUpdate {
+    /// What carries the session, for the camera's thread to send through.
+    Carried(Carried),
     Connected {
         endpoint: String,
     },
@@ -573,6 +578,7 @@ pub struct FrontController {
     sealskin_tx: Tells<SealSkinUpdate>,
     sealskin_rx: mpsc::Receiver<SealSkinUpdate>,
     pending_actions: Vec<WindowAction>,
+    capture: Capture,
     stream_title: String,
     started_at: Instant,
     next_session_id: u64,
@@ -642,6 +648,7 @@ fn caret_of(told: &str) -> Option<(String, [f32; 4])> {
 
 /// What passes with the session, or is kept elsewhere, and so is not a setting to keep.
 const PASSING: &[&str] = &[
+    capture::ANSWER,
     heard::DEMAND,
     "certificate",
     "keep_login",
@@ -657,6 +664,7 @@ const PASSING: &[&str] = &[
     "viewer_grant_input",
     "viewer_grant_pad",
     "show_virtual_keyboard",
+    "webcam_enabled",
 ];
 
 /// What has the program sound as the user left it.
@@ -764,7 +772,7 @@ impl FrontController {
         ui_state.device.modes = ["websockets", "webtransport", "webrtc"]
             .map(str::to_owned)
             .to_vec();
-        ui_state.device.webcam = false;
+        ui_state.device.webcam = crate::camera::SUPPORTED;
         for (key, value) in &vault.prefs.picks {
             restore_pick(&mut ui_state, key, value);
         }
@@ -829,6 +837,7 @@ impl FrontController {
             sealskin_tx,
             sealskin_rx,
             pending_actions,
+            capture: Capture::default(),
             stream_title: "Selkies Hub".to_owned(),
             started_at: Instant::now(),
             next_session_id: 1,
@@ -1245,6 +1254,7 @@ impl FrontController {
         self.mode = FrontMode::Hub;
         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
         self.ui.state.dashboard_open = false;
+        self.tend_capture();
         self.ui.mark_dirty();
 
         let release_verb = self
@@ -1632,6 +1642,7 @@ impl FrontController {
             enabled: false,
             mic_tx: None,
         });
+        self.end_capture();
         self.pending_actions
             .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
     }
@@ -2679,6 +2690,7 @@ impl FrontController {
                 let on = value.as_bool().unwrap_or(false);
                 self.pending_actions.push(WindowAction::SetGaming(on));
             }
+            capture::SETTING => self.turn_camera(value == Value::Bool(true)),
             "grab_shortcut" => {
                 if let Some(spec) = value.as_str() {
                     self.set_grab_shortcut_spec(spec);
@@ -2730,6 +2742,7 @@ impl FrontController {
                     self.ask_about_prints_of(address);
                 }
             }
+            capture::ANSWER => self.allow_camera(),
             "certificate" => match value.as_str() {
                 Some("trust") => self.trust_certificate(),
                 Some("cancel") => self.refuse_certificate(),
@@ -2849,6 +2862,7 @@ impl FrontController {
 
         self.ask_figures();
         self.tend_pointer(Instant::now());
+        needs_redraw |= self.tend_capture();
         // After all that was heard, as the loop may sleep from here on.
         needs_redraw |= self.tell_interface();
         needs_redraw
@@ -3058,7 +3072,9 @@ impl FrontController {
     }
 
     fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
+        self.capture_hears(&update);
         match update {
+            SessionUpdate::Carried(_) => false,
             SessionUpdate::Connected { endpoint } => {
                 self.mode = FrontMode::Streaming;
                 self.ui.state.snapshot.status = ConnectionStatus::Connected;
@@ -4468,6 +4484,8 @@ async fn run_background_session(
     };
 
     let (rx_endpoint, rx_auth) = (endpoint.clone(), auth);
+    let carried = SessionUpdate::Carried(Carried(Arc::clone(&transport)));
+    let _ = update_tx.send(carried).await;
     let _ = update_tx.send(SessionUpdate::Connected { endpoint }).await;
 
     let mut first = true;

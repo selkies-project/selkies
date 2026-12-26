@@ -1685,6 +1685,7 @@ impl DesktopApp {
                         self.front.disconnect();
                         event_loop.exit();
                     }
+                    ChromeButton::CameraOff => self.front.turn_camera(false),
                 }
                 true
             }
@@ -2092,7 +2093,7 @@ impl DesktopApp {
                 sec.window.set_maximized(next);
                 sec.chrome.maximized = next;
             }
-            ChromeClickAction::Button(ChromeButton::ReturnToHub) => {}
+            ChromeClickAction::Button(ChromeButton::ReturnToHub | ChromeButton::CameraOff) => {}
             ChromeClickAction::Button(ChromeButton::Close) => self.close_display(win_id),
             ChromeClickAction::Button(ChromeButton::Minimize) => sec.window.set_minimized(true),
             ChromeClickAction::Button(ChromeButton::Fullscreen) => {
@@ -2401,6 +2402,12 @@ impl ApplicationHandler for DesktopApp {
         self.tend_clipboard(now);
 
         self.process_window_actions(event_loop);
+        if let Some(p) = &mut self.primary
+            && p.chrome.camera != self.front.has_camera()
+        {
+            p.chrome.camera = self.front.has_camera();
+            p.window.request_redraw();
+        }
         self.sync_seamless(event_loop);
 
         if primary_dirty || moved || self.front.ui.changed() {
