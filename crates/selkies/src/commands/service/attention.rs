@@ -6,15 +6,16 @@
 
 //! Ctrl+Alt+Del, which no program sends as keys: Windows takes it from the keyboard, or from a
 //! service that calls `SendSAS`, where the machine's policy "Disable or enable software Secure
-//! Attention Sequence" lets services do so.
+//! Attention Sequence" lets services do so. The call of a service reaches the session at the
+//! machine's own monitor, and that of a process which runs as SYSTEM in a Remote Desktop session the
+//! session it is in.
 //!
-//! A machine without that policy lets none. The service then sets it for the length of the call and
-//! takes it away again, a service that did not live to do so as it starts the next time
-//! ([`recover`]). Where an administrator set it, it stays as it is, and where that leaves
-//! services out, nothing is pressed.
+//! A machine without that policy lets none. The process that presses then sets it for the length of
+//! the call and takes it away again, and the service, as it starts, what one that did not live to do
+//! so has left ([`recover`]). Where an administrator set it, it stays as it is, and where that
+//! leaves services out, nothing is pressed.
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, HMODULE};
-use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -126,24 +127,18 @@ fn library() -> Option<unsafe extern "system" fn(BOOL)> {
     }
 }
 
-/// Press Ctrl+Alt+Del in the session of `token`, which is the service's own token for one: Windows
-/// sends it to the session of who the caller acts as.
+/// Press Ctrl+Alt+Del, as the process itself: a thread that acts as somebody else, even as the
+/// service in another session, opens nothing.
 ///
 /// # Errors
 /// The policy leaves services out, or Windows refused. Windows does not say whether it was taken.
-pub fn press(token: HANDLE) -> Result<(), Refusal> {
+pub fn press() -> Result<(), Refusal> {
     let send = library().ok_or(Refusal::Failed)?;
     let _allowed = to_be_set(read(KEY, VALUE)?)?
         .then(Allowed::new)
         .transpose()?;
-    // SAFETY: the token is open, this thread is the service's own again before it goes on, and the
-    // caller is no user.
-    unsafe {
-        ImpersonateLoggedOnUser(token).map_err(|_| Refusal::Failed)?;
-        send(false.into());
-        // A thread that stayed another's would act as that from then on.
-        RevertToSelf().expect("the thread is the service's again");
-    }
+    // SAFETY: the function's documented signature, and the caller is no user.
+    unsafe { send(false.into()) };
     Ok(())
 }
 
