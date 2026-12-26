@@ -282,7 +282,8 @@ fn promote(name: &str, keep: Keep) -> Result<(), String> {
         .find(|o| same_device_name(&o.name, name))
         .cloned()
         .ok_or_else(|| format!("{name} does not enumerate"))?;
-    if new_primary.primary {
+    // One that is to be saved is, even where it is on the screen already.
+    if new_primary.primary && keep == Keep::Session {
         return Ok(());
     }
     let targets: Vec<(String, i32, i32)> = outputs
@@ -455,9 +456,9 @@ pub fn make_primary(name: &str, state_path: Option<&Path>) -> Result<bool, Strin
 }
 
 /// Put the saved layout back: saved primary first, then every dynamic output's
-/// saved position and mode, in Windows' database too, where an older version left its own
-/// promotion. Physical outputs are never mode-set; the promotion already renormalized their
-/// positions. A dynamic output the driver re-enumerated
+/// saved position and mode, in Windows' database too, so that the sign-in screen and
+/// the next session have it. Physical outputs are never mode-set; the promotion
+/// already renormalized their positions. A dynamic output the driver re-enumerated
 /// under a new name is skipped, and the snapshot is removed after the restore.
 pub fn restore(state_path: &Path) -> Result<String, String> {
     let snapshot = saved(state_path)?;

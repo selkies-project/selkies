@@ -17,7 +17,8 @@ use std::path::Path;
 use selkies_winsec::files::state_dir_in;
 
 /// The files the server and its commands make in the state directory, but for the saved display
-/// layout, which goes as it is put back: a server that still runs holds it, and needs it yet.
+/// layout, which goes as it is put back: a server that still runs holds it, and needs it yet, and
+/// one that Windows refuses is the only record of how the user had the displays.
 const MADE: [&str; 6] = [
     "selkies.pem",
     "selkies.key",
@@ -40,7 +41,14 @@ pub(super) fn forget() -> Result<String, String> {
     crate::display::win32_display::restore_left_layout(false);
     let kept =
         remove(&dir).map_err(|error| format!("{} could not be cleared: {error}", dir.display()))?;
-    Ok(if kept {
+    let layout = selkies_display_agent::win::default_state_path().is_ok_and(|path| path.exists());
+    Ok(if layout {
+        format!(
+            "what the server made is removed, but for the saved display layout in {}, which Windows \
+             did not let be put back; run this again with the computer unlocked",
+            dir.display()
+        )
+    } else if kept {
         format!(
             "what the server made is removed; {} keeps your own files",
             dir.display()
