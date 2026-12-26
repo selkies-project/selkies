@@ -48,6 +48,8 @@ const RELAY_PORT = Number(process.env.E2E_CUT_PORT ?? '18215');
 const SETTLE_S = 5;
 // The longest the picture may stand still through a resumed cut: the scene paints at 60 fps.
 const STALL_MS = 200;
+// What Firefox reports as an error of the page for each socket the relay refuses (`refuseS`).
+const REFUSED_REPORT = /Firefox can.t establish a connection to the server at wss?:\/\/\S+\.$/;
 
 interface Heard {
     packets: number;
@@ -322,7 +324,8 @@ async function devices(label: string, run: (res: Checks, page: Page, relay: CutR
             await page.reload({ waitUntil: 'load' });
             res.check('stream up', Boolean(await waitWrVideo(page)));
             await run(res, page, relay, host);
-            res.check('no page errors', errors.length === 0, errors.join('; ').slice(0, 300));
+            const unexpected = errors.filter((e) => !REFUSED_REPORT.test(e));
+            res.check('no page errors', unexpected.length === 0, unexpected.join('; ').slice(0, 300));
         } finally {
             await browser.close();
         }
