@@ -19,6 +19,16 @@ pub fn launch_env() -> Option<HashMap<String, String>> {
     None
 }
 
+/// No window is known; Windows' own manager has them.
+pub fn desktop_view() -> Option<pixelflux::wm::DesktopView> {
+    None
+}
+
+/// No window is known, so nothing is asked of one.
+pub fn window_request(_id: pixelflux::wm::WindowId, _request: pixelflux::wm::Request) -> bool {
+    false
+}
+
 /// Nothing to start.
 pub fn start(_is_wayland: bool) {}
 

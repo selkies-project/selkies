@@ -40,6 +40,7 @@ pub mod pelorus;
 #[cfg(target_os = "linux")]
 pub mod quarantine;
 pub mod remote;
+pub mod seamless;
 #[cfg(any(windows, test))]
 pub mod secure_desktop;
 pub mod server;

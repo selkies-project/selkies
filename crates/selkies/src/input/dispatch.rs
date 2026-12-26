@@ -620,6 +620,12 @@ impl Dispatcher {
                     crate::machine::press(button);
                 }
             }
+            "wm" => {
+                let json = msg.get(3..).unwrap_or("");
+                self.windows
+                    .handle(json, &display, conn, &self.host)
+                    .await?;
+            }
             "_arg_fps" => {
                 let fps: f64 = toks
                     .get(1)
@@ -693,7 +699,8 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Disassociate every gamepad slot this transport connection associated, forget its pointer
+    /// Disassociate every gamepad slot this transport connection associated, tell it no more of
+    /// the session's windows, forget its pointer
     /// message count and echo, and take its pen out of the tablet's range and its fingers off the
     /// touchscreen: the ungraceful path, since a tab that dies mid-press never sends `js,d`, and only
     /// the transport knows the connection is gone.
@@ -703,6 +710,7 @@ impl Dispatcher {
         self.release_touch(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
+        self.windows.release(conn);
     }
 
     /// Disassociate the one-based `slots` this connection's pads drive: a token table that
