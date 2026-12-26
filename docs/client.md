@@ -44,7 +44,7 @@ selkies-client --connect https://192.168.0.10:8080 --username ubuntu --password 
 
 `selkies-client --help` lists the rest. A certificate that no authority vouches for is refused until you trust it: the program shows its fingerprint, which you compare with the server's, as `openssl x509 -noout -fingerprint -sha256 -in <certificate>` prints it there, and nothing is sent before you agree. One that takes the place of a certificate you trusted is a warning, and takes a second step to trust. `--fingerprint` trusts one from the command line. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one. The passwords and keys it saves are encrypted with a key that lies beside them, in your profile or in the folder `--data-dir` names, so keep that folder to yourself. It holds the log too, `client.log`.
 
-The window opens where you left it, whole on a screen that is there. It has no title bar: the hub's header moves it and has the buttons to minimize, maximize, and close, and while you are in a desktop the same bar comes down as the pointer touches the upper edge.
+The window opens where you left it, whole on a screen that is there. It has no title bar: the hub's header moves it and has the buttons to minimize, maximize, and close, and while you are in a desktop a bar with the same buttons comes down as the pointer touches the upper edge.
 
 It takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. The macOS application cannot take them yet.
 
