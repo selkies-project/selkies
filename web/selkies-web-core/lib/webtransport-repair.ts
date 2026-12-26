@@ -7,7 +7,7 @@
 /**
  * Bulk messages out of datagrams: the shards of each put together, the lost
  * ones rebuilt from its parity, and what the parity does not cover asked for
- * again (`crates/selkies/src/wt/repair.rs` has the code and the header).
+ * again (`crates/selkies-wt/src/repair.rs` has the code and the header).
  *
  * The socket worker holds this module by source (`?raw`), so it imports
  * nothing and declares every name it uses.

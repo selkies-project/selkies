@@ -20,7 +20,7 @@
       "typescript-eslint": ["./node_modules/typescript-eslint"]
     }
   },
-  "include": [
+  "include": ["locales.ts", "src/translations.ts", "src/translations-client.ts", "src/rust-ui/dictionary.ts", 
     "*.ts",
     "../selkies-web-core/gendb.ts",
     "../selkies-web-core/vite.config.ts",

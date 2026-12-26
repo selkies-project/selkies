@@ -17,17 +17,25 @@
  * @module
  */
 import { resolveLocale } from '@/i18n';
+import { translations } from '@/translations';
+import { clientTranslations } from '@/translations-client';
 import { isMobileClient, isSecondaryDisplay } from '@/utils';
 import { oneOf } from '../../../selkies-web-core/lib/narrow.ts';
 import { TOUCH_GAMEPAD_ID } from '../../../universal-touch-gamepad/universalTouchGamepad.ts';
 import { CoreBridge, fetchPresetsJson, resolveRustShell } from './core-bridge';
+import { flattenDictionary } from './dictionary';
+import { SpokenInterface } from './access';
+import { FieldInput } from './field';
 import { CpuPicture, InterfacePicture, detectRealGpu } from './interface-picture';
+import type { Session } from './session';
+import { PageType } from './type';
 import {
   CURSOR_DEFAULT,
   CURSOR_EW_RESIZE,
   CURSOR_GRAB,
   CURSOR_GRABBING,
   CURSOR_NS_RESIZE,
+  CURSOR_TEXT,
   CURSOR_POINTER,
   HIT_BACKDROP_DISMISS,
   HIT_PASS_THROUGH,
@@ -42,17 +50,10 @@ import {
   type WasmTransportKind,
 } from './wasm-bridge';
 
-declare global {
-  interface Navigator {
-    readonly virtualKeyboard?: {
-      show?: () => void;
-      hide?: () => void;
-    };
-  }
-}
-
 /** Teardown handle returned by `mountRustUi`. */
 export interface MountedRustUi {
+  /** Takes the page's state as it is now. */
+  update: (session: Session) => void;
   /** Stops all listeners, timers, observers, and releases GPU resources. */
   dispose: () => void;
 }
@@ -83,6 +84,7 @@ const CURSOR_CSS: Readonly<Record<CursorKind, string>> = {
   [CURSOR_GRABBING]: 'grabbing',
   [CURSOR_EW_RESIZE]: 'ew-resize',
   [CURSOR_NS_RESIZE]: 'ns-resize',
+  [CURSOR_TEXT]: 'text',
 };
 
 const KEY_NAME_MAP: Readonly<Record<string, WasmKeyCode>> = {
@@ -266,9 +268,10 @@ function readVisualViewportBox(): {
 /**
  * Mounts the pure-Rust WebAssembly UI overlay into `dashboardRoot`.
  * @param dashboardRoot `#dashboard-root` container created by `main.tsx`.
+ * @param onOpen Called when the interface opens, and when it shuts.
  * @returns Handle whose `dispose()` removes the overlay and all listeners.
  */
-export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRustUi> {
+export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boolean) => void): Promise<MountedRustUi> {
   const initialBox = readVisualViewportBox();
   const canvas = document.createElement('canvas');
   canvas.id = 'selkies-rust-ui-canvas';
@@ -290,37 +293,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   });
   dashboardRoot.appendChild(canvas);
 
-  // Focusable in-viewport search text proxy used on touch devices when a pure-Rust search or
-  // folder-name input is active. Staying inside the visible viewport with non-zero size and
-  // toggling `aria-hidden`/`tabIndex`/`pointerEvents` matches selkies-web-core's virtual keyboard
-  // contract so Firefox Android, Chrome Android, and iOS Safari reliably raise the soft keyboard.
-  const mobileTextProxy = document.createElement('input');
-  mobileTextProxy.type = 'search';
-  mobileTextProxy.inputMode = 'search';
-  mobileTextProxy.enterKeyHint = 'search';
-  mobileTextProxy.className = 'allow-native-input';
-  mobileTextProxy.autocomplete = 'off';
-  mobileTextProxy.autocapitalize = 'off';
-  mobileTextProxy.spellcheck = false;
-  mobileTextProxy.setAttribute('aria-hidden', 'true');
-  mobileTextProxy.tabIndex = -1;
-  Object.assign(mobileTextProxy.style, {
-    position: 'fixed',
-    left: '0px',
-    top: '0px',
-    width: '2px',
-    height: '2px',
-    opacity: '0.001',
-    border: '0',
-    padding: '0',
-    caretColor: 'transparent',
-    background: 'transparent',
-    pointerEvents: 'none',
-    zIndex: '2051',
-    fontSize: '16px',
-  });
-  dashboardRoot.appendChild(mobileTextProxy);
-
   let coreBridge: CoreBridge | null = null;
   let gpuPicture: InterfacePicture | null = null;
   let cpuPicture: CpuPicture | null = null;
@@ -341,13 +313,15 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   }
   console.info(`[selkies-ui] renderer: ${gpuPicture ? 'webgl2' : 'canvas2d'}`);
 
+  const type = new PageType();
   const [bridge, presetsJson] = await Promise.all([
-    WasmUiBridge.load(),
+    WasmUiBridge.load(type),
     fetchPresetsJson(),
+    type.load(),
   ]);
 
   let touchActive = detectTouch();
-  let darkActive = detectDarkMode();
+  const darkActive = detectDarkMode();
   let disposed = false;
 
   const allowedShells = resolveAllowedShells();
@@ -370,10 +344,12 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     cpuPicture.resize(initialWidth, initialHeight);
   }
 
+  const locale = resolveLocale(navigator.language || 'en');
   bridge.init({
     shell: initialShell,
     allowed_shells: allowedShells,
-    locale: resolveLocale(navigator.language || 'en'),
+    locale,
+    strings: JSON.stringify(flattenDictionary(translations[locale] ?? {}, clientTranslations[locale] ?? {})),
     width: initialWidth,
     height: initialHeight,
     scale: initialScale,
@@ -392,111 +368,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     return [clientX - rect.left, clientY - rect.top];
   };
 
-  // Sentinel character kept in `mobileTextProxy` so Android Gboard/SwiftKey Backspace triggers
-  // `beforeinput`/`input` deletion even when the visible Rust search query is empty or mid-edit.
-  const PROXY_SENTINEL = '\u200B';
-  let proxyComposing = false;
-  const resetProxyBuffer = (): void => {
-    mobileTextProxy.value = PROXY_SENTINEL;
-    try {
-      mobileTextProxy.setSelectionRange(1, 1);
-    } catch {
-      // Selection API unsupported on this input mode.
-    }
-  };
+  const field = new FieldInput(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); });
 
-  /** Focuses or blurs the mobile text input proxy to summon/dismiss the soft keyboard. */
-  const syncMobileKeyboard = (): void => {
-    if (!touchActive) return;
-    const vk = navigator.virtualKeyboard;
-    const useManualVk = !!vk && typeof vk.show === 'function' && !/Android/i.test(navigator.userAgent);
-    if (bridge.wantsTextInput()) {
-      mobileTextProxy.removeAttribute('aria-hidden');
-      mobileTextProxy.tabIndex = 0;
-      mobileTextProxy.style.pointerEvents = 'auto';
-      if (useManualVk) {
-        mobileTextProxy.setAttribute('virtualkeyboardpolicy', 'manual');
-      }
-      resetProxyBuffer();
-      if (document.activeElement !== mobileTextProxy) {
-        mobileTextProxy.focus({ preventScroll: true });
-      }
-      if (useManualVk && vk) {
-        try {
-          vk.show?.();
-        } catch {
-          // VirtualKeyboard API rejected outside user gesture.
-        }
-      }
-    } else {
-      if (document.activeElement === mobileTextProxy) {
-        mobileTextProxy.blur();
-      }
-      mobileTextProxy.setAttribute('aria-hidden', 'true');
-      mobileTextProxy.tabIndex = -1;
-      mobileTextProxy.style.pointerEvents = 'none';
-      if (useManualVk && vk && typeof vk.hide === 'function') {
-        try {
-          vk.hide();
-        } catch {
-          // Already dismissed.
-        }
-      }
-    }
-  };
-
-  const flushProxyText = (): void => {
-    const raw = mobileTextProxy.value;
-    if (!raw.includes(PROXY_SENTINEL)) {
-      if (bridge.wantsTextInput()) {
-        coreBridge?.dispatchInput({
-          kind: 'key_press',
-          key: 'backspace',
-          mods: { ctrl: false, shift: false, alt: false, meta: false },
-        });
-      }
-    }
-    const clean = raw.split(PROXY_SENTINEL).join('');
-    resetProxyBuffer();
-    if (clean && bridge.wantsTextInput()) {
-      coreBridge?.dispatchInput({ kind: 'text_input', text: clean });
-    }
-  };
-
-  const onMobileCompositionStart = (): void => {
-    proxyComposing = true;
-  };
-  const onMobileCompositionEnd = (): void => {
-    proxyComposing = false;
-    flushProxyText();
-  };
-  const onMobileBeforeInput = (event: InputEvent): void => {
-    if (event.inputType === 'deleteContentBackward' && !proxyComposing && bridge.wantsTextInput()) {
-      event.preventDefault();
-      coreBridge?.dispatchInput({
-        kind: 'key_press',
-        key: 'backspace',
-        mods: { ctrl: false, shift: false, alt: false, meta: false },
-      });
-      resetProxyBuffer();
-    }
-  };
-  const onMobileTextInput = (): void => {
-    if (proxyComposing) return;
-    flushProxyText();
-  };
-  const onMobileProxyBlur = (): void => {
-    if (!bridge.wantsTextInput()) {
-      mobileTextProxy.setAttribute('aria-hidden', 'true');
-      mobileTextProxy.tabIndex = -1;
-      mobileTextProxy.style.pointerEvents = 'none';
-    }
-  };
-  mobileTextProxy.addEventListener('compositionstart', onMobileCompositionStart);
-  mobileTextProxy.addEventListener('compositionend', onMobileCompositionEnd);
-  mobileTextProxy.addEventListener('beforeinput', onMobileBeforeInput);
-  mobileTextProxy.addEventListener('input', onMobileTextInput);
-  mobileTextProxy.addEventListener('blur', onMobileProxyBlur);
+  const spoken = new SpokenInterface(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); });
 
   // Manage body cursor override strictly while hovering or dragging overlay controls.
   let appliedCursor = '';
@@ -682,25 +556,28 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
 
   coreBridge = new CoreBridge({
     bridge,
-    dashboardRoot,
     canvas,
     gpuPicture,
     cpuPicture,
     allowedShells,
-    initialTransport,
-    initialPresetsJson: presetsJson,
+    onSettled: () => {
+      field.sync();
+      spoken.sync();
+    },
     onCaptureChange: (captured) => {
+      onOpen(captured);
       syncRootTouchAction(captured);
       syncGamepadPolling();
-      if (!captured) {
-        syncMobileKeyboard();
-      }
     },
   });
   if (document.fullscreenElement) {
     coreBridge.notifyDisplayMode('fullscreen');
   }
   syncGamepadPolling();
+  const unfollowType = type.follow(() => {
+    bridge.lettersChanged();
+    coreBridge?.scheduleFrame();
+  });
 
   const syncViewport = (): void => {
     if (disposed) return;
@@ -771,18 +648,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     watchDpr();
   };
   watchDpr();
-
-  // Track OS dark-mode changes when no explicit theme override is stored.
-  const darkMql =
-    typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-  const onDarkChange = (): void => {
-    const nextDark = detectDarkMode();
-    if (nextDark === darkActive) return;
-    darkActive = nextDark;
-    syncViewport();
-    coreBridge?.notifyTheme(darkActive);
-  };
-  darkMql?.addEventListener('change', onDarkChange);
 
   // Three-state synchronous capture-phase DOM input routing:
   // - HIT_PASS_THROUGH (0): untouched pass-through to selkies-web-core.
@@ -936,12 +801,20 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       });
     } else if (!canceled) {
       coreBridge?.dispatchInput({ kind: 'touch_tap', x, y });
-      syncMobileKeyboard();
+      field.sync();
     }
     shortenMouseSuppression();
   };
 
+  /** Whether an event is the written field's own, which then nobody else gets. */
+  const isFields = (event: Event): boolean => {
+    if (event.target !== field.element || activePointerId !== null || touchStart !== null) return false;
+    event.stopImmediatePropagation();
+    return true;
+  };
+
   const onPointerDown = (event: PointerEvent): void => {
+    if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (!touchActive) {
@@ -1001,6 +874,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onPointerMove = (event: PointerEvent): void => {
+    if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
@@ -1042,6 +916,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onPointerUp = (event: PointerEvent): void => {
+    if (isFields(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
       if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
@@ -1100,6 +975,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onMouseEvent = (event: MouseEvent): void => {
+    if (isFields(event) || spoken.takes(event)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     const overUi =
       activePointerId !== null ||
@@ -1134,6 +1010,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onTouchStart = (event: TouchEvent): void => {
+    if (isFields(event)) return;
     if (!touchActive) {
       touchActive = true;
       syncViewport();
@@ -1164,6 +1041,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onTouchMove = (event: TouchEvent): void => {
+    if (isFields(event)) return;
     if (!touchStart?.captured) return;
     event.stopImmediatePropagation();
     event.preventDefault();
@@ -1179,19 +1057,20 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onTouchEnd = (event: TouchEvent): void => {
+    if (isFields(event)) return;
     if (touchStart?.source === 'pointer') {
       event.stopImmediatePropagation();
       // Preserve trusted user activation on touchend when summoning the mobile soft keyboard.
       if (!bridge.wantsTextInput()) {
         event.preventDefault();
       } else {
-        syncMobileKeyboard();
+        field.sync();
       }
       return;
     }
     if (!touchStart) {
       if (bridge.wantsTextInput()) {
-        syncMobileKeyboard();
+        field.sync();
       }
       return;
     }
@@ -1221,6 +1100,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   };
 
   const onKeyDown = (event: KeyboardEvent): void => {
+    // A soft key is the page's own event, and for the session.
+    if (!event.isTrusted) return;
     const mods = {
       ctrl: event.ctrlKey,
       shift: event.shiftKey,
@@ -1248,6 +1129,14 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
         typeof key !== 'string' &&
         (key.char === 'p' || key.char === 'P'));
 
+    // A field takes its keys itself; the session must not have them as well.
+    if (event.target === field.element) {
+      if (!isGlobalChord) {
+        field.key(event);
+        event.stopImmediatePropagation();
+        return;
+      }
+    }
     const captured = bridge.inputCaptured();
     if (!isGlobalChord && !captured) return;
 
@@ -1259,30 +1148,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       !mods.meta &&
       !event.isComposing &&
       Array.from(event.key).length === 1;
-
-    // When `mobileTextProxy` owns focus, allow printable input and IME composition to flow through
-    // its native `input`/`compositionend`/`beforeinput` handlers without double-typing.
-    if (event.target === mobileTextProxy) {
-      if (event.key === 'Enter' || event.key === 'Escape') {
-        event.stopImmediatePropagation();
-        event.preventDefault();
-        coreBridge?.dispatchInput({
-          kind: 'key_press',
-          key: event.key === 'Enter' ? 'enter' : 'escape',
-          mods,
-        });
-        syncMobileKeyboard();
-      } else if (event.key === 'Backspace' && !proxyComposing) {
-        event.stopImmediatePropagation();
-        event.preventDefault();
-        coreBridge?.dispatchInput({ kind: 'key_press', key: 'backspace', mods });
-        resetProxyBuffer();
-      } else {
-        // Stop selkies-web-core from capturing keystrokes while letting the input receive them.
-        event.stopImmediatePropagation();
-      }
-      return;
-    }
 
     if (isPrintableText) {
       event.stopImmediatePropagation();
@@ -1316,6 +1181,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   window.addEventListener('keydown', onKeyDown, { capture: true });
 
   return {
+    update: (session) => { coreBridge?.update(session); },
     dispose(): void {
       disposed = true;
       syncCursor(false);
@@ -1337,15 +1203,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       window.removeEventListener('orientationchange', syncViewport);
       window.visualViewport?.removeEventListener('resize', syncViewport);
       window.visualViewport?.removeEventListener('scroll', syncViewport);
-      mobileTextProxy.removeEventListener('compositionstart', onMobileCompositionStart);
-      mobileTextProxy.removeEventListener('compositionend', onMobileCompositionEnd);
-      mobileTextProxy.removeEventListener('beforeinput', onMobileBeforeInput);
-      mobileTextProxy.removeEventListener('input', onMobileTextInput);
-      mobileTextProxy.removeEventListener('blur', onMobileProxyBlur);
       window.removeEventListener('gamepadconnected', onGamepadConnected);
       window.removeEventListener('gamepaddisconnected', onGamepadDisconnected);
       dprMql?.removeEventListener('change', onDprChange);
-      darkMql?.removeEventListener('change', onDarkChange);
       window.removeEventListener('pointerdown', onPointerDown, { capture: true });
       window.removeEventListener('pointermove', onPointerMove, { capture: true });
       window.removeEventListener('pointerrawupdate', onPointerRawUpdate, { capture: true });
@@ -1366,7 +1226,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       coreBridge?.dispose();
       gpuPicture?.dispose();
       cpuPicture?.dispose();
-      mobileTextProxy.remove();
+      field.dispose();
+      spoken.dispose();
+      unfollowType();
       canvas.remove();
     },
   };

@@ -17,8 +17,9 @@
  * @module
  */
 import { getRoutePrefix } from '@/utils';
-import { fields, isRecord, numberOr, oneOf, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
+import { hasFields, isRecord, parseJson, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
+import type { PageType } from './type';
 
 /** Expected `selkies_ui_abi_version()` constant matching `crates/selkies-ui`. */
 export const EXPECTED_ABI_VERSION = 1;
@@ -45,9 +46,11 @@ export const CURSOR_GRABBING = 3;
 export const CURSOR_EW_RESIZE = 4;
 /** Vertical resize cursor hint over or while dragging interactive scrollbars. */
 export const CURSOR_NS_RESIZE = 5;
+/** Over a field. */
+export const CURSOR_TEXT = 6;
 
 /** Cursor icon hint matching `crates/selkies-ui/src/runtime.rs::CursorKind`. */
-export type CursorKind = 0 | 1 | 2 | 3 | 4 | 5;
+export type CursorKind = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 
 /** Built-in pure-Rust UI shell identifiers. */
 export type RustShellId = 'tactile' | 'aura' | 'vector01' | 'pulse';
@@ -138,6 +141,10 @@ export type WasmUiInput =
   | { kind: 'touch_down'; x: number; y: number }
   | { kind: 'key_press'; key: WasmKeyCode; mods: WasmModifiers }
   | { kind: 'text_input'; text: string }
+  | { kind: 'edit_field'; id: string; text: string; caret: number; anchor: number }
+  | { kind: 'use'; id: string }
+  | { kind: 'slide_to'; id: string; at: number }
+  | { kind: 'focus_on'; id: string }
   | { kind: 'touch_tap'; x: number; y: number }
   | { kind: 'touch_swipe'; from: [number, number]; to: [number, number] }
   | { kind: 'pad_press'; button: WasmPadButton };
@@ -147,6 +154,8 @@ export interface WasmInitConfig {
   shell: RustShellId;
   allowed_shells: RustShellId[];
   locale: string;
+  /** The language's strings, a flat JSON table (`dictionary.ts`). */
+  strings: string;
   width: number;
   height: number;
   scale: number;
@@ -223,6 +232,111 @@ export interface WasmAudioDeviceEntry {
   label: string;
 }
 
+/** The field that is written in (`FieldView` in `crates/selkies-ui/src/field.rs`). */
+export interface WasmField {
+  id: string;
+  name: string;
+  text: string;
+  /** Where its text is on the canvas, in CSS pixels. */
+  rect: [number, number, number, number];
+  /** The size of its text in CSS pixels, and its color. */
+  size: number;
+  ink: string;
+  secret: boolean;
+  right_to_left: boolean;
+  touch: boolean;
+}
+
+/** Whether what the module wrote is a field. */
+function isField(value: unknown): value is WasmField {
+  return hasFields(value, {
+    id: 'string', name: 'string', text: 'string', size: 'number', ink: 'string', secret: 'boolean',
+    right_to_left: 'boolean', touch: 'boolean',
+  }) && 'rect' in value && Array.isArray(value.rect) && value.rect.length === 4;
+}
+
+/** A notice of the page's own (`PageNotice` in `crates/selkies-ui/src/state.rs`). */
+export interface WasmPageNotice {
+  id: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  message: string;
+  /** What its button is called, or empty where it has none. */
+  action: string;
+  /** Whether the user can take it away. */
+  closable: boolean;
+}
+
+/** Something the page itself can do (`PageTool` in `crates/selkies-ui/src/state.rs`). */
+export interface WasmPageTool {
+  /** The card it belongs to. */
+  card: 'displays' | 'keys' | 'pelorus';
+  id: string;
+  name: string;
+  /** Whether it is on, or null where it only does something. */
+  on: boolean | null;
+  /** Whether it is a chord of the user's own, which can be taken away. */
+  own?: boolean;
+}
+
+/** One node of the interface in words (`Said` in `crates/selkies-ui/src/access.rs`). */
+export interface WasmSaid {
+  id: string;
+  role: string;
+  name: string;
+  /** What it stands at, where that is not a matter of on and off. */
+  value: string;
+  hint: string;
+  /** Where it is on the canvas, in CSS pixels. */
+  rect: [number, number, number, number];
+  /** How deep it is: it is in the last one before it that is less deep. */
+  depth: number;
+  on: boolean | null;
+  at: number | null;
+  disabled: boolean;
+  usable: boolean;
+}
+
+/** The interface in words. */
+export interface WasmWords {
+  focus: string | null;
+  said: WasmSaid[];
+}
+
+/** Whether what the module wrote is the interface in words. */
+function isWords(value: unknown): value is WasmWords {
+  return typeof value === 'object' && value !== null && 'focus' in value && 'said' in value && Array.isArray(value.said)
+    && value.said.every((node) => hasFields(node, {
+      id: 'string', role: 'string', name: 'string', value: 'string', hint: 'string', depth: 'number', disabled: 'boolean',
+      usable: 'boolean',
+    }));
+}
+
+/** What this device can do (`Device` in `crates/selkies-ui/src/state.rs`). */
+export interface WasmDevice {
+  browser: boolean;
+  macos: boolean;
+  density: number;
+  refresh: number | null;
+  modes: string[];
+  barred: Record<string, string>;
+  full_color: boolean;
+  ten_bit: boolean;
+  webcam: boolean;
+  speakers: boolean;
+  touch: boolean;
+}
+
+/** A figure, a row, or a meter as the page words it. */
+export interface WasmTold {
+  key: string;
+  name: string;
+  value: string;
+  detail: string;
+  good: boolean | null;
+  /** How much of a meter is full, from 0 to 1. */
+  share: number | null;
+}
+
 /** Host-to-WASM event pushed via `selkies_ui_push_event`. */
 export type WasmEvent =
   | { type: 'server_settings'; settings: Record<string, unknown> }
@@ -264,6 +378,17 @@ export type WasmEvent =
       gamepad?: boolean;
     }
   | { type: 'gaming_mode'; active: boolean }
+  | { type: 'device'; device: WasmDevice }
+  | { type: 'picks'; values: Record<string, unknown> }
+  | { type: 'told'; rows: WasmTold[]; tiles: WasmTold[]; meters: WasmTold[] }
+  | { type: 'media_players'; players: WasmAudioDeviceEntry[] }
+  | { type: 'place_screen'; open: boolean }
+  | { type: 'touch_gamepad'; open: boolean }
+  | { type: 'page_tools'; tools: WasmPageTool[] }
+  | { type: 'page_notices'; notices: WasmPageNotice[] }
+  | { type: 'poor_connection'; poor: boolean }
+  | { type: 'screens'; open: number; most: number }
+  | { type: 'ease'; reduced_motion: boolean; text_scale: number; more_contrast: boolean; less_glass: boolean }
   | {
       type: 'recording';
       active: boolean;
@@ -323,35 +448,11 @@ export type WasmEvent =
       gamepad_rumble?: boolean;
     };
 
-/** Typed command emitted from `selkies-ui` matching `crates/selkies-ui/src/contract.rs::UiCommand`. */
-export type UiCommand =
-  | { kind: 'switch_shell'; data: RustShellId }
-  | { kind: 'set_display_mode'; data: WasmDisplayMode }
-  | { kind: 'apply_preset'; data: string }
-  | { kind: 'set_setting'; data: { key: string; value: unknown } }
-  | { kind: 'toggle_stream'; data: { kind: WasmStreamKind; enabled: boolean } }
-  | { kind: 'set_recording'; data: boolean }
-  | { kind: 'set_input_ownership'; data: WasmInputOwnership }
-  | { kind: 'wm_action'; data: Record<string, unknown> }
-  | { kind: 'disconnect' }
-  | { kind: 'media_control'; data: { action: string; value?: unknown } }
-  | { kind: 'launch_second_display'; data: { direction: string } }
-  | { kind: 'set_touch_gamepad'; data: boolean }
-  | { kind: 'set_gamepad_rumble'; data: boolean }
-  | { kind: 'browse_files'; data: { path: string } }
-  | { kind: 'download_file'; data: { path: string } }
-  | { kind: 'download_folder'; data: { path: string } }
-  | { kind: 'create_folder'; data: { path: string } }
-  | { kind: 'upload_file' }
-  | { kind: 'upload_file_to'; data: { directory: string } }
-  | { kind: 'apps_action'; data: { op: string; app?: string; job_id?: string } }
-  | { kind: 'request_app_icons'; data: { names: string[] } }
-  | { kind: 'copy_share_link'; data: { slot: string } }
-  | { kind: 'select_audio_device'; data: { kind: 'input' | 'output'; device_id: string } }
-  | { kind: 'copy_clipboard_secret' }
-  | { kind: 'set_clipboard_text'; data: string }
-  | { kind: 'set_stats_overlay'; data: { mode: number; x_frac: number; y_frac: number } }
-  | { kind: 'save_activator_position'; data: { x_frac: number; y_frac: number; edge: string } };
+/** One thing the interface asks its host to do (`UiCommand` in `crates/selkies-ui/src/contract.rs`). */
+export interface UiCommand {
+  kind: string;
+  data: unknown;
+}
 
 type WasmFn0 = () => number;
 type WasmFn0Void = () => void;
@@ -389,12 +490,12 @@ interface WasmUiExports {
   selkies_ui_cpu_ptr: WasmFn0;
   selkies_ui_out_ptr: WasmFn0;
   selkies_ui_agent_dispatch: WasmFn2;
+  selkies_ui_diagnostics: WasmFn0;
+  selkies_ui_field: WasmFn0;
+  selkies_ui_words: WasmFn0;
+  selkies_ui_letters_changed: WasmFn0Void;
 }
 
-const DISPLAY_MODES: readonly WasmDisplayMode[] = ['windowed', 'fullscreen', 'seamless'] as const;
-const INPUT_OWNERSHIPS: readonly WasmInputOwnership[] = ['hub', 'streaming', 'gaming_lock', 'osd_captured'] as const;
-const STREAM_KINDS: readonly WasmStreamKind[] = ['video', 'audio', 'microphone', 'gamepad', 'clipboard'] as const;
-const AUDIO_DEVICE_KINDS: readonly ('input' | 'output')[] = ['input', 'output'] as const;
 
 /**
  * Runtime guard for a WebAssembly export function with an exact parameter count.
@@ -452,145 +553,11 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_cpu_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_cpu_ptr', 0),
     selkies_ui_out_ptr: requireExport<WasmFn0>(exports, 'selkies_ui_out_ptr', 0),
     selkies_ui_agent_dispatch: requireExport<WasmFn2>(exports, 'selkies_ui_agent_dispatch', 2),
+    selkies_ui_diagnostics: requireExport<WasmFn0>(exports, 'selkies_ui_diagnostics', 0),
+    selkies_ui_field: requireExport<WasmFn0>(exports, 'selkies_ui_field', 0),
+    selkies_ui_words: requireExport<WasmFn0>(exports, 'selkies_ui_words', 0),
+    selkies_ui_letters_changed: requireExport<WasmFn0Void>(exports, 'selkies_ui_letters_changed', 0),
   };
-}
-
-/** Narrows one parsed JSON value into a typed `UiCommand`, or null when malformed. */
-function parseUiCommand(raw: unknown): UiCommand | null {
-  if (!isRecord(raw)) return null;
-  const kind = stringOr(raw.kind);
-  switch (kind) {
-    case 'switch_shell': {
-      const shell = oneOf(raw.data, RUST_SHELL_IDS);
-      return shell ? { kind: 'switch_shell', data: shell } : null;
-    }
-    case 'set_display_mode': {
-      const mode = oneOf(raw.data, DISPLAY_MODES);
-      return mode ? { kind: 'set_display_mode', data: mode } : null;
-    }
-    case 'apply_preset': {
-      const id = stringOr(raw.data);
-      return id ? { kind: 'apply_preset', data: id } : null;
-    }
-    case 'set_setting': {
-      const data = fields(raw.data);
-      const key = stringOr(data.key);
-      return key ? { kind: 'set_setting', data: { key, value: data.value } } : null;
-    }
-    case 'toggle_stream': {
-      const data = fields(raw.data);
-      const streamKind = oneOf(data.kind, STREAM_KINDS);
-      return streamKind && typeof data.enabled === 'boolean'
-        ? { kind: 'toggle_stream', data: { kind: streamKind, enabled: data.enabled } }
-        : null;
-    }
-    case 'set_recording':
-      return typeof raw.data === 'boolean' ? { kind: 'set_recording', data: raw.data } : null;
-    case 'set_input_ownership': {
-      const ownership = oneOf(raw.data, INPUT_OWNERSHIPS);
-      return ownership ? { kind: 'set_input_ownership', data: ownership } : null;
-    }
-    case 'wm_action':
-      return isRecord(raw.data) ? { kind: 'wm_action', data: raw.data } : null;
-    case 'disconnect':
-      return { kind: 'disconnect' };
-    case 'media_control': {
-      const data = fields(raw.data);
-      const action = stringOr(data.action);
-      return action ? { kind: 'media_control', data: { action, value: data.value } } : null;
-    }
-    case 'launch_second_display': {
-      const data = fields(raw.data);
-      const direction = stringOr(data.direction);
-      return direction ? { kind: 'launch_second_display', data: { direction } } : null;
-    }
-    case 'set_touch_gamepad':
-      return typeof raw.data === 'boolean' ? { kind: 'set_touch_gamepad', data: raw.data } : null;
-    case 'set_gamepad_rumble':
-      return typeof raw.data === 'boolean' ? { kind: 'set_gamepad_rumble', data: raw.data } : null;
-    case 'browse_files': {
-      const data = fields(raw.data);
-      const path = stringOr(data.path);
-      return path !== undefined ? { kind: 'browse_files', data: { path } } : null;
-    }
-    case 'download_file': {
-      const data = fields(raw.data);
-      const path = stringOr(data.path);
-      return path ? { kind: 'download_file', data: { path } } : null;
-    }
-    case 'download_folder': {
-      const data = fields(raw.data);
-      const path = stringOr(data.path);
-      return path !== undefined ? { kind: 'download_folder', data: { path } } : null;
-    }
-    case 'create_folder': {
-      const data = fields(raw.data);
-      const path = stringOr(data.path);
-      return path ? { kind: 'create_folder', data: { path } } : null;
-    }
-    case 'upload_file':
-      return { kind: 'upload_file' };
-    case 'upload_file_to': {
-      const data = fields(raw.data);
-      const directory = stringOr(data.directory);
-      return directory !== undefined ? { kind: 'upload_file_to', data: { directory } } : null;
-    }
-    case 'apps_action': {
-      const data = fields(raw.data);
-      const op = stringOr(data.op);
-      if (!op) return null;
-      const app = stringOr(data.app);
-      const jobId = stringOr(data.job_id);
-      return { kind: 'apps_action', data: { op, app, job_id: jobId } };
-    }
-    case 'request_app_icons': {
-      const data = fields(raw.data);
-      if (!Array.isArray(data.names)) return null;
-      const names: string[] = [];
-      for (const item of data.names) {
-        const name = stringOr(item);
-        if (name) names.push(name);
-      }
-      return { kind: 'request_app_icons', data: { names } };
-    }
-    case 'copy_share_link': {
-      const data = fields(raw.data);
-      const slot = stringOr(data.slot);
-      return slot ? { kind: 'copy_share_link', data: { slot } } : null;
-    }
-    case 'select_audio_device': {
-      const data = fields(raw.data);
-      const deviceKind = oneOf(data.kind, AUDIO_DEVICE_KINDS);
-      const deviceId = stringOr(data.device_id);
-      return deviceKind && deviceId !== undefined
-        ? { kind: 'select_audio_device', data: { kind: deviceKind, device_id: deviceId } }
-        : null;
-    }
-    case 'copy_clipboard_secret':
-      return { kind: 'copy_clipboard_secret' };
-    case 'set_clipboard_text':
-      return typeof raw.data === 'string' ? { kind: 'set_clipboard_text', data: raw.data } : null;
-    case 'set_stats_overlay': {
-      const data = fields(raw.data);
-      const mode = numberOr(data.mode);
-      const xFrac = numberOr(data.x_frac);
-      const yFrac = numberOr(data.y_frac);
-      return mode !== undefined && xFrac !== undefined && yFrac !== undefined
-        ? { kind: 'set_stats_overlay', data: { mode, x_frac: xFrac, y_frac: yFrac } }
-        : null;
-    }
-    case 'save_activator_position': {
-      const data = fields(raw.data);
-      const xFrac = numberOr(data.x_frac);
-      const yFrac = numberOr(data.y_frac);
-      const edge = stringOr(data.edge);
-      return xFrac !== undefined && yFrac !== undefined && edge
-        ? { kind: 'save_activator_position', data: { x_frac: xFrac, y_frac: yFrac, edge } }
-        : null;
-    }
-    default:
-      return null;
-  }
 }
 
 /**
@@ -610,30 +577,32 @@ export class WasmUiBridge {
   /**
    * Fetches and instantiates `selkies_ui_wasm.wasm` using streaming compilation
    * with an `arrayBuffer` fallback, then verifies its ABI version and exports.
+   * @param type Draws the module's text.
    * @param url Optional override URL for the `.wasm` module.
    * @returns Ready `WasmUiBridge` instance.
    * @throws When the fetch fails, exports are invalid, or the ABI version mismatches.
    */
-  static async load(url = `${getRoutePrefix()}/selkies_ui_wasm.wasm`): Promise<WasmUiBridge> {
+  static async load(type: PageType, url = `${getRoutePrefix()}/selkies_ui_wasm.wasm`): Promise<WasmUiBridge> {
     const response = await fetch(url, { credentials: 'same-origin' });
     if (!response.ok) {
       throw new Error(`Failed to fetch ${url}: HTTP ${response.status}`);
     }
 
+    const imports: WebAssembly.Imports = { type: type.imports };
     let instance: WebAssembly.Instance;
     const contentType = response.headers.get('content-type') ?? '';
     if (typeof WebAssembly.instantiateStreaming === 'function' && contentType.includes('application/wasm')) {
       try {
-        const streamed = await WebAssembly.instantiateStreaming(response.clone(), {});
+        const streamed = await WebAssembly.instantiateStreaming(response.clone(), imports);
         instance = streamed.instance;
       } catch {
         const bytes = await response.arrayBuffer();
-        const compiled = await WebAssembly.instantiate(bytes, {});
+        const compiled = await WebAssembly.instantiate(bytes, imports);
         instance = compiled.instance;
       }
     } else {
       const bytes = await response.arrayBuffer();
-      const compiled = await WebAssembly.instantiate(bytes, {});
+      const compiled = await WebAssembly.instantiate(bytes, imports);
       instance = compiled.instance;
     }
 
@@ -642,6 +611,7 @@ export class WasmUiBridge {
     if (version !== EXPECTED_ABI_VERSION) {
       throw new Error(`selkies-ui WASM ABI version mismatch: got ${version}, expected ${EXPECTED_ABI_VERSION}`);
     }
+    type.attach(api.memory);
     return new WasmUiBridge(api);
   }
 
@@ -792,12 +762,7 @@ export class WasmUiBridge {
     const text = this.readOutUtf8(len);
     const parsed = parseJson(text);
     if (!Array.isArray(parsed)) return [];
-    const out: UiCommand[] = [];
-    for (const item of parsed) {
-      const cmd = parseUiCommand(item);
-      if (cmd) out.push(cmd);
-    }
-    return out;
+    return parsed.filter(isRecord).map((item) => ({ kind: stringOr(item.kind) ?? '', data: item.data }));
   }
 
   /**
@@ -890,6 +855,39 @@ export class WasmUiBridge {
     const len = this.callWithUtf8(cmdJson, this.api.selkies_ui_agent_dispatch);
     if (len <= 0) return '';
     return this.readOutUtf8(len);
+  }
+
+  /** Has every text measured and drawn anew, after a font has arrived. */
+  lettersChanged(): void {
+    this.api.selkies_ui_letters_changed();
+  }
+
+  /**
+   * The interface in words.
+   * @returns It, or null where it is what this returned last.
+   */
+  words(): WasmWords | null {
+    const length = this.api.selkies_ui_words();
+    const words = length > 0 ? parseJson(this.readOutUtf8(length)) : null;
+    return isWords(words) ? words : null;
+  }
+
+  /**
+   * The field that is written in.
+   * @returns It, or null where none is.
+   */
+  field(): WasmField | null {
+    const length = this.api.selkies_ui_field();
+    const field = length > 0 ? parseJson(this.readOutUtf8(length)) : null;
+    return isField(field) ? field : null;
+  }
+
+  /**
+   * The stream's figures and settings, to hand to who looks for a fault.
+   * @returns They as JSON.
+   */
+  diagnostics(): string {
+    return this.readOutUtf8(this.api.selkies_ui_diagnostics());
   }
 
   private callWithUtf8(text: string, fn: WasmFn2): number {
