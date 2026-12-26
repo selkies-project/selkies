@@ -1385,7 +1385,8 @@ impl Dispatcher {
             return;
         }
 
-        // X11: printable keys go to the shim, named keys to XTEST or else xdotool.
+        // X11: characters go to the shim, which sets the Shift and the AltGr of the level their key
+        // has them at, other named keys to XTEST or else xdotool.
         let mut command: Option<String> = None;
         let mut use_keyboard_for_printable = false;
         let mut allow_xtest = false;
@@ -1403,7 +1404,9 @@ impl Dispatcher {
                 }
                 None => use_keyboard_for_printable = true,
             }
-        } else if let Some(name) = xkey_name(keysym) {
+        } else if let Some(name) = xkey_name(keysym)
+            && (is_function_keysym(keysym) || keysym_to_character(keysym).is_none())
+        {
             command = Some(name.to_string());
             allow_xtest = true;
             if let Some(shortcut) = keysyms::SHORTCUT_MODIFIER_XKEY_NAMES

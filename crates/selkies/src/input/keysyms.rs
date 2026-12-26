@@ -13,12 +13,12 @@
 //! context get the bare Latin-1 byte out of `XmbLookupString`, which a UTF-8 client drops, so
 //! XWayland apps would lose exactly the accented characters. The legacy planes (Cyrillic,
 //! Greek, Arabic, ...) decode through libxkbcommon on Linux and through the complete mapping
-//! the browser already carries on other platforms. A character takes its universal
-//! (Latin-1 or Unicode-plane) spelling as its layout keysym, and no keysym is named. An
-//! overlay bind is a key the server
-//! invents, so any keysym that spells one character is bound in its universal (Latin-1 or
-//! Unicode-plane) form, since the toolkits' tables for legacy national keysyms disagree across
-//! versions while those two forms translate algorithmically everywhere.
+//! the browser already carries on other platforms. On a layout's own key a character has the
+//! keysym the browser names it by: its legacy one where there is one, else its universal
+//! (Latin-1 or Unicode-plane) one. An overlay bind is a key the server invents, so any keysym
+//! that spells one character is bound in its universal form, since the toolkits' tables for
+//! legacy national keysyms disagree across versions while the universal ones translate
+//! algorithmically everywhere.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
