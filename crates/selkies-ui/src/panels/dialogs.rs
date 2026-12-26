@@ -580,7 +580,7 @@ fn job_words(make: &Make<'_>, job: &AppJobInfo) -> String {
     let phase = job.phase.as_deref().unwrap_or(&job.state);
     match job.progress {
         Some(share) if job.is_active() => {
-            format!("{} {:.0}%", clean(phase), share.clamp(0.0, 100.0))
+            format!("{} {:.0}%", clean(phase), share.clamp(0.0, 1.0) * 100.0)
         }
         _ if job.state.eq_ignore_ascii_case("failed") => make.words("client.failed"),
         _ => clean(phase),
@@ -761,8 +761,8 @@ fn one_app(make: &Make<'_>, app: &AppEntry) -> Dialog {
                 "job:progress",
                 job_words(make, job),
                 What::Meter {
-                    at: share / 100.0,
-                    value: format!("{share:.0}%"),
+                    at: share.clamp(0.0, 1.0),
+                    value: format!("{:.0}%", share.clamp(0.0, 1.0) * 100.0),
                 },
             ));
         }

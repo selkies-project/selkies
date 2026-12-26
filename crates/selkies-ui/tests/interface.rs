@@ -18,7 +18,10 @@ use selkies_ui::layout::{Ground, Placed};
 use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
-use selkies_ui::state::{CertificateAsk, FileEntry, LinkAsk, PageTool, Unfinished};
+use selkies_ui::state::{
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, LinkAsk, PageTool, Unfinished,
+};
+use selkies_ui::tree::What;
 use serde_json::{Value, json};
 
 const LOOKS: [UiShellId; 4] = UiShellId::ALL;
@@ -414,6 +417,31 @@ fn a_servers_text_is_shown_and_never_obeyed() {
     assert!(!shown.contains(['\u{202e}', '\n']), "{shown:?}");
     let path = hostile.to_owned();
     assert_eq!(press(&mut ui, &id), vec![UiCommand::DownloadFile { path }]);
+}
+
+#[test]
+fn a_job_half_done_says_so() {
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+    let _ = press(&mut ui, "apps:open");
+    ui.state.apps.entries = vec![AppEntry {
+        name: "editor".to_owned(),
+        ..Default::default()
+    }];
+    ui.state.apps.jobs = vec![AppJobInfo {
+        app: "editor".to_owned(),
+        state: "running".to_owned(),
+        phase: Some("downloading".to_owned()),
+        progress: Some(0.5),
+        ..Default::default()
+    }];
+    ui.state.apps.selected_app = Some("editor".to_owned());
+    ui.rebuild();
+    let node = &ui.scene().find("job:progress").expect("the meter").node;
+    let What::Meter { at, value } = &node.what else {
+        panic!("{:?}", node.what);
+    };
+    assert_eq!((*at, value.as_str()), (0.5, "50%"));
+    assert_eq!(node.name, "downloading 50%");
 }
 
 #[test]
