@@ -41,6 +41,8 @@ function Assert-Gone {
     Assert ((Get-Rules).Count -eq 0) 'no firewall rule is left'
     Assert (-not (Test-Path 'HKLM:\Software\Selkies')) 'no key is left'
     Assert (-not (Test-Path $camera)) 'the class of the camera is gone'
+    Assert ($null -eq (Get-Printer Selkies -ErrorAction SilentlyContinue)) 'no printer is left'
+    Assert (@(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -Like '*\Selkies\print\*').Count -eq 0) 'no port is left'
     Assert (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Selkies password.lnk'))) 'no shortcut is left'
 }
 
@@ -130,6 +132,12 @@ $kept = Join-Path $env:LOCALAPPDATA 'Selkies'
 'the password' | & "$folder\selkies.exe" service password
 Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
 Set-Content "$kept\rtc.json" '{}'
+$said = & "$folder\selkies.exe" printer install 2>&1
+if ($LASTEXITCODE -eq 0) {
+    Assert ((Get-Printer Selkies).PortName -eq "$kept\print\job.part") 'the printer writes into the spool of the user'
+} else {
+    Assert ("$said" -match 'Microsoft Print to PDF') "a Windows without the driver is told so: $said"
+}
 Invoke-Installer "/x `"$second`""
 Assert-Gone
 Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyContinue).Count -eq 0) 'nor the rule Windows made'
