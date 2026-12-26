@@ -573,9 +573,10 @@ impl Connection {
         let debounced = !self.client.remote.ip().is_unspecified()
             && {
                 let mut st = service.st.lock();
-                // Pages of one address that lost UDP together try it again at about the same time,
-                // and one that goes over to its session has let go of the WebSocket by now.
-                let awaited = tried || st.comes_back(ip, at);
+                // Asked first, as it counts the return off. Pages of one address that lost UDP
+                // together try it again at about the same time, and one that goes over to its
+                // session has let go of the WebSocket by now.
+                let awaited = st.comes_back(ip, at) || tried;
                 let last = st
                     .last_connections
                     .iter()

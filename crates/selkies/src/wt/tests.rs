@@ -241,6 +241,15 @@ impl Served {
         (200, Some(trial))
     }
 
+    /// A session that stands, whose control stream its page has not opened.
+    pub async fn trial(&self, role: Role) -> Trial {
+        let offer = self.offered(role, "").await;
+        let quic = self.quic(&offer, self.addr, transport()).await;
+        let (status, trial) = self.try_out(&offer, Some(ORIGIN), quic).await;
+        assert_eq!(status, 200);
+        trial.unwrap()
+    }
+
     pub async fn page(&self, role: Role, query: &str) -> Page {
         let offer = self.offered(role, query).await;
         let (status, page) = self.connect(&offer, Some(ORIGIN)).await;
@@ -257,6 +266,14 @@ pub struct Trial {
 }
 
 impl Trial {
+    /// Try the path: a ping, and the server's answer to it.
+    pub async fn ping(&self) {
+        let ping = Bytes::from_static(&[0, 0x0B]);
+        self.conn.send_datagram(ping.clone()).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), self.conn.read_datagram());
+        assert_eq!(answer.await.expect("an answer").unwrap(), ping);
+    }
+
     /// Open the control stream, which makes the server take the page.
     pub async fn begin(self) -> Page {
         let Trial {
@@ -330,6 +347,16 @@ impl Page {
             let read = tokio::time::timeout(Duration::from_secs(5), read).await;
             let chunk = read.expect("a message in 5 s").ok()??;
             self.frames.push(&chunk.bytes);
+        }
+    }
+
+    /// The code the server closes the session with.
+    pub async fn close_code(&mut self) -> u16 {
+        loop {
+            let (kind, data) = self.next().await.expect("a close");
+            if kind == Kind::Close {
+                return u16::from_be_bytes([data[0], data[1]]);
+            }
         }
     }
 
@@ -543,18 +570,40 @@ async fn a_trial_is_answered_and_known_to_nobody() {
 #[tokio::test]
 async fn a_tried_session_is_not_debounced() {
     let served = served();
-    let offer = served.offered(Role::Controller, "").await;
-    let quic = served.quic(&offer, served.addr, transport()).await;
-    let (_, trial) = served.try_out(&offer, Some(ORIGIN), quic).await;
-    let trial = trial.unwrap();
-    trial
-        .conn
-        .send_datagram(Bytes::from_static(&[0, 0x0B]))
-        .unwrap();
-    let answer = tokio::time::timeout(Duration::from_secs(5), trial.conn.read_datagram());
-    answer.await.expect("an answer").unwrap();
+    let trial = served.trial(Role::Controller).await;
+    trial.ping().await;
     let mut other = served.page(Role::Viewer, "").await;
     other.text("MODE").await;
     trial.begin().await.text("MODE").await;
     assert_eq!(served.rig.service.clients().len(), 2);
+}
+
+/// One that takes its session without trying it may be a page that reloads in a loop.
+#[tokio::test]
+async fn a_session_taken_at_once_is_debounced() {
+    let served = served();
+    let other = served.trial(Role::Viewer).await;
+    let mut page = served.page(Role::Controller, "").await;
+    page.text("MODE").await;
+    assert_eq!(other.begin().await.close_code().await, 4029);
+    assert_eq!(served.rig.service.clients().len(), 1);
+}
+
+/// After a switch of the link each page is awaited once. One that comes back on a session it tried
+/// uses that up, so that no other page of its address passes the guard on it.
+#[tokio::test]
+async fn a_tried_session_uses_up_the_return_awaited() {
+    let served = served();
+    let (tried, other) = (
+        served.trial(Role::Controller).await,
+        served.trial(Role::Viewer).await,
+    );
+    tried.ping().await;
+    let mut page = served.page(Role::Controller, "").await;
+    page.text("MODE").await;
+    served.rig.service.expect_back();
+    served.rig.service.st.lock().moving.1 += 60.0;
+    let mut back = tried.begin().await;
+    back.text("MODE").await;
+    assert_eq!(other.begin().await.close_code().await, 4029);
 }
