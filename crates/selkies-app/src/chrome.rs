@@ -31,6 +31,18 @@ pub const RESIZE_BORDER: f32 = 6.0;
 /// Right-aligned chrome button width in logical pixels.
 const BUTTON_W: f32 = 36.0;
 
+/// Left-aligned `[Hub]` pill button X offset in logical pixels.
+const HUB_BTN_X: f32 = 8.0;
+
+/// Left-aligned `[Hub]` pill button Y offset in logical pixels.
+const HUB_BTN_Y: f32 = 6.0;
+
+/// Left-aligned `[Hub]` pill button width in logical pixels.
+const HUB_BTN_W: f32 = 54.0;
+
+/// Left-aligned `[Hub]` pill button height in logical pixels.
+const HUB_BTN_H: f32 = 22.0;
+
 /// Double-click interval on the title bar to toggle maximize/restore.
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(380);
 
@@ -45,9 +57,11 @@ pub struct RgbaImageRef<'a> {
     pub height: u32,
 }
 
-/// Interactive button located on the right side of the floating top chrome bar.
+/// Interactive button located on the floating top chrome bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChromeButton {
+    /// Return from the active remote session to the native Session Hub without closing the stream.
+    ReturnToHub,
     /// Toggle window fullscreen state.
     Fullscreen,
     /// Minimize the OS window.
@@ -114,11 +128,16 @@ pub struct ChromeState {
     pub title: String,
     /// Active grab/fullscreen release shortcut label (for example `"Ctrl+Alt+G"`).
     pub grab_shortcut_label: String,
+    /// Whether the floating hover top bar is enabled (`false` in Hub mode where the Hub draws its
+    /// own integrated client-side decorations, while 8-edge borderless window resize stays active).
+    pub enabled: bool,
+    /// Whether to display the left-side `[Hub]` pill button for 1-click return to the Session Hub.
+    pub show_hub_button: bool,
     /// Whether the top bar is currently revealed.
     pub visible: bool,
-    /// Whether the top bar should always remain visible (for example while on the Session Hub).
+    /// Whether the top bar should always remain visible while [`Self::enabled`] is `true`.
     pub pinned_visible: bool,
-    /// Currently hovered right-aligned control button, if any.
+    /// Currently hovered control button, if any.
     pub hovered_button: Option<ChromeButton>,
     /// Whether the window is currently fullscreen.
     pub fullscreen: bool,
@@ -144,6 +163,8 @@ impl ChromeState {
         Self {
             title: title.into(),
             grab_shortcut_label: grab_shortcut_label.into(),
+            enabled: true,
+            show_hub_button: false,
             visible: false,
             pinned_visible: true,
             hovered_button: None,
@@ -155,10 +176,27 @@ impl ChromeState {
         }
     }
 
+    /// Configures the Hub-vs-Session floating chrome split.
+    ///
+    /// In Hub mode (`in_session == false`), the floating hover top bar is completely disabled
+    /// (zero hover trigger, zero drawn bar) because the Hub renders its own integrated window
+    /// header, while 8-edge borderless window resizing stays active. In Streaming mode
+    /// (`in_session == true`), the slim `TRIGGER_H` top-edge hover reveal bar is enabled and
+    /// auto-hides whenever the pointer moves away.
+    pub fn set_in_session(&mut self, in_session: bool) {
+        self.enabled = in_session;
+        self.pinned_visible = false;
+        if !in_session {
+            self.visible = false;
+            self.hovered_button = None;
+            self.dragging = false;
+        }
+    }
+
     /// Returns `true` when the floating bar should be rendered this frame.
     #[must_use]
     pub const fn is_bar_shown(&self) -> bool {
-        self.visible || self.pinned_visible || self.dragging
+        self.enabled && (self.visible || self.pinned_visible || self.dragging)
     }
 
     /// Updates hover visibility and hovered button state for logical pointer `(x, y)` inside a
@@ -167,7 +205,7 @@ impl ChromeState {
         let prev_visible = self.visible;
         let prev_hover = self.hovered_button;
 
-        if !x.is_finite() || !y.is_finite() || win_w <= 0.0 {
+        if !self.enabled || !x.is_finite() || !y.is_finite() || win_w <= 0.0 {
             self.visible = false;
             self.hovered_button = None;
             return prev_visible != self.visible || prev_hover != self.hovered_button;
@@ -182,7 +220,7 @@ impl ChromeState {
         }
 
         self.hovered_button = if self.is_bar_shown() && (0.0..=BAR_H).contains(&y) {
-            button_at(x, win_w)
+            self.button_at(x, win_w)
         } else {
             None
         };
@@ -214,12 +252,26 @@ impl ChromeState {
             return ChromeHit::Resize(edge);
         }
         if self.is_bar_shown() && (0.0..=BAR_H).contains(&y) {
-            if let Some(btn) = button_at(x, win_w) {
+            if let Some(btn) = self.button_at(x, win_w) {
                 return ChromeHit::Button(btn);
             }
             return ChromeHit::DragTitleBar;
         }
         ChromeHit::None
+    }
+
+    fn button_at(&self, x: f32, win_w: f32) -> Option<ChromeButton> {
+        if let Some(btn) = right_button_at(x, win_w) {
+            return Some(btn);
+        }
+        let min_width_for_hub = HUB_BTN_X + HUB_BTN_W + BUTTON_W * 4.0 + 16.0;
+        if self.show_hub_button
+            && win_w >= min_width_for_hub
+            && (HUB_BTN_X..=(HUB_BTN_X + HUB_BTN_W)).contains(&x)
+        {
+            return Some(ChromeButton::ReturnToHub);
+        }
+        None
     }
 
     /// Processes a left mouse button press at logical `(x, y)` and returns the resulting
@@ -310,8 +362,70 @@ impl ChromeState {
         }
 
         let glyph_scale = scale.round().clamp(1.0, 3.0) as u32;
-        let left_pad = (12.0 * scale).round() as i32;
         let cy = (bar_h / 2) as i32;
+        let btn_strip_w = (BUTTON_W * 4.0 * scale).round() as i32;
+        let mut left_pad = (12.0 * scale).round() as i32;
+
+        // Optional left-side `[Hub]` pill button for 1-click return to the Session Hub.
+        let hub_x = (HUB_BTN_X * scale).round() as i32;
+        let hub_y = (HUB_BTN_Y * scale).round() as i32;
+        let hub_w = (HUB_BTN_W * scale).round() as i32;
+        let hub_h = (HUB_BTN_H * scale).round().max(12.0) as i32;
+        if self.show_hub_button
+            && hub_x + hub_w + btn_strip_w + (16.0 * scale).round() as i32 <= win_width_px as i32
+        {
+            let hub_hovered = self.hovered_button == Some(ChromeButton::ReturnToHub);
+            let bg = if hub_hovered {
+                [51u8, 65, 85, 232]
+            } else {
+                [30u8, 41, 59, 204]
+            };
+            let border = if hub_hovered {
+                [56u8, 189, 248, 230]
+            } else {
+                [100u8, 116, 139, 175]
+            };
+            draw_rect(
+                out_rgba,
+                win_width_px,
+                bar_h,
+                hub_x,
+                hub_y,
+                hub_w,
+                hub_h,
+                bg,
+            );
+            draw_rect_outline(
+                out_rgba,
+                win_width_px,
+                bar_h,
+                hub_x,
+                hub_y,
+                hub_w,
+                hub_h,
+                border,
+            );
+            let label = "< HUB";
+            let label_w = bitmap_text_width(label, glyph_scale);
+            let label_x = hub_x + ((hub_w - label_w) / 2).max(2);
+            let label_y = hub_y + (hub_h - (7 * glyph_scale as i32)) / 2;
+            let _ = draw_bitmap_text(
+                out_rgba,
+                win_width_px,
+                bar_h,
+                label_x,
+                label_y,
+                glyph_scale,
+                label,
+                if hub_hovered {
+                    [255, 255, 255, 255]
+                } else {
+                    [226, 232, 240, 255]
+                },
+                hub_x + hub_w - 2,
+            );
+            left_pad = hub_x + hub_w + (10.0 * scale).round() as i32;
+        }
 
         // Left brand dot (cyan/emerald when grabbed, indigo-cyan otherwise).
         let dot_r = (4.0 * scale).round().max(3.0) as i32;
@@ -333,7 +447,6 @@ impl ChromeState {
         // Session title text beside brand dot.
         let title_x = left_pad + dot_r * 2 + (10.0 * scale).round() as i32;
         let text_y = cy - (7 * glyph_scale as i32) / 2;
-        let btn_strip_w = (BUTTON_W * 4.0 * scale).round() as i32;
         let right_text_limit =
             (win_width_px as i32 - btn_strip_w - (12.0 * scale).round() as i32).max(title_x);
         let title_end_x = draw_bitmap_text(
@@ -419,6 +532,7 @@ impl ChromeState {
             let cx = bx + bw / 2;
             let s = (5.0 * scale).round().max(4.0) as i32;
             match btn {
+                ChromeButton::ReturnToHub => {}
                 ChromeButton::Minimize => {
                     draw_rect(
                         out_rgba,
@@ -594,7 +708,7 @@ pub fn hit_test_resize_edge(x: f32, y: f32, win_w: f32, win_h: f32) -> Option<Re
     }
 }
 
-fn button_at(x: f32, win_w: f32) -> Option<ChromeButton> {
+fn right_button_at(x: f32, win_w: f32) -> Option<ChromeButton> {
     let from_right = win_w - x;
     if from_right < 0.0 {
         return None;
@@ -1036,6 +1150,7 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
         '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         ' ' => [0x00; 7],
         _ => [0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00],
     }
@@ -1213,5 +1328,56 @@ mod tests {
         assert_eq!(dst[2 * 8 + 6], pack_xrgb(20, 40, 220));
         // Row 7 col 7 is opaque white UI pixel.
         assert_eq!(dst[7 * 8 + 7], 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn hub_mode_disables_floating_bar_while_preserving_8_edge_resize_and_in_session_hub_pill() {
+        let mut chrome = ChromeState::new("Remote Desktop", "Ctrl+Alt+G");
+        chrome.show_hub_button = true;
+        chrome.set_in_session(false);
+
+        // Hub mode: zero hover trigger, zero drawn bar, zero top-bar click capture.
+        assert!(!chrome.enabled);
+        assert!(!chrome.is_bar_shown());
+        assert!(!chrome.on_pointer_move(400.0, 2.0, 1280.0, 800.0));
+        assert!(!chrome.is_bar_shown());
+        assert_eq!(chrome.hit_test(400.0, 14.0, 1280.0, 800.0), ChromeHit::None);
+        assert_eq!(chrome.hit_test(24.0, 14.0, 1280.0, 800.0), ChromeHit::None);
+        let mut bar = Vec::new();
+        assert_eq!(chrome.render_bar_rgba(1280, 1.0, &mut bar), (0, 0));
+        assert!(bar.is_empty());
+
+        // 8-edge borderless window resize still works in Hub mode.
+        assert_eq!(
+            chrome.hit_test(2.0, 2.0, 1280.0, 800.0),
+            ChromeHit::Resize(ResizeEdge::NorthWest)
+        );
+        assert_eq!(
+            chrome.hit_test(1278.0, 798.0, 1280.0, 800.0),
+            ChromeHit::Resize(ResizeEdge::SouthEast)
+        );
+        assert_eq!(
+            chrome.hit_test(500.0, 2.0, 1280.0, 800.0),
+            ChromeHit::Resize(ResizeEdge::North)
+        );
+
+        // In-session mode: top 10px hover reveals the bar with clickable `[Hub]` pill on the left.
+        chrome.set_in_session(true);
+        assert!(chrome.enabled);
+        assert!(!chrome.is_bar_shown());
+        assert!(chrome.on_pointer_move(24.0, 8.0, 1280.0, 800.0));
+        assert!(chrome.is_bar_shown());
+        assert_eq!(chrome.hovered_button, Some(ChromeButton::ReturnToHub));
+        assert_eq!(
+            chrome.hit_test(24.0, 16.0, 1280.0, 800.0),
+            ChromeHit::Button(ChromeButton::ReturnToHub)
+        );
+        assert_eq!(
+            chrome.on_left_press(24.0, 16.0, 1280.0, 800.0, Instant::now()),
+            ChromeClickAction::Button(ChromeButton::ReturnToHub)
+        );
+        let (cw, ch) = chrome.render_bar_rgba(1280, 1.0, &mut bar);
+        assert_eq!((cw, ch), (1280, 34));
+        assert_eq!(bar.len(), 1280 * 34 * 4);
     }
 }

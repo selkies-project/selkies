@@ -1073,6 +1073,29 @@ impl FrontController {
                     });
                 }
             }
+            UiCommand::ReturnToHub => {
+                self.mode = FrontMode::Hub;
+                self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                self.ui.mark_dirty();
+                if let Some(kr) = self.grab.on_focus_lost() {
+                    self.send_control(kr);
+                }
+                self.pending_actions.push(WindowAction::SetGrab(false));
+                if let Some(client) = self.sealskin_client.clone() {
+                    self.spawn_sealskin_refresh(client);
+                }
+            }
+            UiCommand::WindowMinimize
+            | UiCommand::WindowToggleMaximize
+            | UiCommand::WindowStartDrag => {}
+            UiCommand::WindowClose => {
+                self.pending_actions.push(WindowAction::RequestClose);
+            }
+            UiCommand::HubRefresh => {
+                if let Some(client) = self.sealskin_client.clone() {
+                    self.spawn_sealskin_refresh(client);
+                }
+            }
             UiCommand::HubPairSealSkin { target } => match parse_pairing_payload(&target) {
                 Ok(payload @ PairingPayload::DirectSelkies { .. }) => {
                     if let Ok(cfg) = payload.into_direct_client_config() {
@@ -1302,6 +1325,10 @@ impl FrontController {
                             },
                             category: app.category.unwrap_or_else(|| "Apps".to_owned()),
                             running_count,
+                            logo_path: app.icon,
+                            nvidia_support: app.nvidia_support,
+                            url_support: app.supports_url,
+                            dri3_support: app.dri3_support,
                         }
                     })
                     .collect();

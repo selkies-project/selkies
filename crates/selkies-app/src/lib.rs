@@ -9,11 +9,12 @@
 //!
 //! Combines the encrypted local configuration and credential vault ([`vault`]), strictly opt-in OS
 //! URL/MIME handler registration and handoff parsing ([`handlers`]), borderless desktop floating
-//! chrome and zero-allocation frame compositor ([`chrome`]), cross-platform audio playback and
-//! microphone uplink ([`audio_io`]), gamepad polling and rumble ([`gamepad_io`]), OS clipboard
+//! chrome and zero-allocation CPU compositor ([`chrome`]), hardware-accelerated OpenGL / OpenGL ES
+//! GPU presentation (`gpu_gl` on Linux/Windows/BSD desktop targets), cross-platform audio playback
+//! and microphone uplink ([`audio_io`]), gamepad polling and rumble ([`gamepad_io`]), OS clipboard
 //! synchronization ([`clipboard_io`]), platform-agnostic session orchestration ([`front`]),
-//! multi-window desktop `winit` + `softbuffer` hosting (`desktop`), and mobile host helpers
-//! ([`mobile`]).
+//! multi-window desktop `winit` hosting with OpenGL GPU acceleration and automatic `softbuffer`
+//! fallback (`desktop`), and mobile host helpers ([`mobile`]).
 
 pub mod audio_io;
 pub mod chrome;
@@ -22,6 +23,13 @@ pub mod clipboard_io;
 pub mod desktop;
 pub mod front;
 pub mod gamepad_io;
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_family = "wasm"
+)))]
+pub mod gpu_gl;
 pub mod handlers;
 pub mod mobile;
 pub mod vault;

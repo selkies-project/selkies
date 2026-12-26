@@ -19,6 +19,50 @@ use serde::{Deserialize, Serialize};
 
 use super::encoder::{key_down, key_release_all, key_up};
 
+/// X11 keysym for `Tab`.
+const XK_TAB: u32 = 0xff09;
+/// X11 keysym for `Shift+Tab` (`ISO_Left_Tab`).
+const XK_ISO_LEFT_TAB: u32 = 0xfe20;
+/// X11 keysym for `F4`.
+const XK_F4: u32 = 0xffc1;
+/// X11 keysym for Left Meta.
+const XK_META_L: u32 = 0xffe7;
+/// X11 keysym for Right Meta.
+const XK_META_R: u32 = 0xffe8;
+/// X11 keysym for Left Super / Windows / Command.
+const XK_SUPER_L: u32 = 0xffeb;
+/// X11 keysym for Right Super / Windows / Command.
+const XK_SUPER_R: u32 = 0xffec;
+
+/// Returns `true` when `key` or `keysym` represents a Meta/Super/Command modifier key.
+const fn is_meta_or_super_key(key: GrabKey, keysym: u32) -> bool {
+    matches!(
+        key,
+        GrabKey::Keysym(XK_META_L | XK_META_R | XK_SUPER_L | XK_SUPER_R)
+    ) || matches!(keysym, XK_META_L | XK_META_R | XK_SUPER_L | XK_SUPER_R)
+}
+
+/// Returns `true` when `event` is a local OS window-manager shortcut (`Alt+Tab`, `Alt+F4`,
+/// bare `Meta`/`Super`, or any `Meta+*` chord) that should stay with the local OS while
+/// keyboard grab is disengaged.
+const fn is_local_os_shortcut(event: GrabKeyEvent) -> bool {
+    if event.modifiers.meta || is_meta_or_super_key(event.key, event.keysym) {
+        return true;
+    }
+
+    let is_tab = matches!(
+        event.key,
+        GrabKey::Char('\t') | GrabKey::Keysym(XK_TAB | XK_ISO_LEFT_TAB)
+    ) || matches!(event.keysym, XK_TAB | XK_ISO_LEFT_TAB);
+    if event.modifiers.alt && !event.modifiers.ctrl && is_tab {
+        return true;
+    }
+
+    let is_f4 =
+        matches!(event.key, GrabKey::Function(4) | GrabKey::Keysym(XK_F4)) || event.keysym == XK_F4;
+    event.modifiers.alt && !event.modifiers.ctrl && !event.modifiers.shift && is_f4
+}
+
 /// Modifier key state accompanying a native keyboard event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModifierMask {
@@ -318,15 +362,22 @@ pub enum GrabAction {
     },
     /// Key event was consumed silently (for example the release of a consumed shortcut key).
     ConsumedSilent,
-    /// Session is ungrabbed; pass the key event through to the local OS / native UI.
+    /// Session is ungrabbed and the key is a local OS window-manager shortcut (`Alt+Tab`,
+    /// `Alt+F4`, bare `Meta`/`Super`, or `Meta+*`); pass the key event through to the local OS or
+    /// native UI.
     PassToLocalOs,
 }
 
 /// Stateful keyboard grab / fullscreen-release controller.
 ///
-/// Tracks remote-held keysyms, suppresses matching `Up` transitions of consumed shortcut triggers,
-/// and guarantees a `"kr"` release-all verb is emitted whenever input is ungrabbed or window
-/// focus is lost so zero keys ever remain stuck on the remote desktop.
+/// In normal windowed mode (`grabbed == false`), regular keys forward to the remote desktop while
+/// local OS window-manager shortcuts (`Alt+Tab`, `Alt+F4`, bare `Meta`/`Super`, and `Meta+*`)
+/// stay with the local OS. When grabbed (`grabbed == true`), even those shortcuts forward to the
+/// remote desktop until the user presses the configured [`GrabShortcut`].
+///
+/// Tracks remote-held keysyms in both states, suppresses matching `Up` transitions of consumed
+/// shortcut triggers, and guarantees a `"kr"` release-all verb is emitted whenever input is
+/// ungrabbed or window focus is lost so zero keys ever remain stuck on the remote desktop.
 #[derive(Clone, Debug)]
 pub struct GrabController {
     shortcut: GrabShortcut,
@@ -335,6 +386,7 @@ pub struct GrabController {
     release_fullscreen_on_ungrab: bool,
     remote_held_keys: BTreeSet<u32>,
     suppressed_keys: BTreeSet<u32>,
+    local_passed_keys: BTreeSet<u32>,
     modifier_chord_armed: bool,
 }
 
@@ -358,6 +410,7 @@ impl GrabController {
             release_fullscreen_on_ungrab: true,
             remote_held_keys: BTreeSet::new(),
             suppressed_keys: BTreeSet::new(),
+            local_passed_keys: BTreeSet::new(),
             modifier_chord_armed: false,
         }
     }
@@ -403,6 +456,13 @@ impl GrabController {
     }
 
     /// Processes a native key event and returns the resulting [`GrabAction`].
+    ///
+    /// - In both grabbed and ungrabbed states, pressing the configured [`GrabShortcut`] toggles
+    ///   grab (exiting fullscreen and emitting `"kr"` on ungrab).
+    /// - When ungrabbed (`grabbed == false`), normal keys forward to the remote desktop and are
+    ///   tracked in `remote_held_keys`, while local OS window-manager shortcuts (`Alt+Tab`,
+    ///   `Alt+F4`, bare `Meta`/`Super`, and `Meta+*`) return [`GrabAction::PassToLocalOs`].
+    /// - When grabbed (`grabbed == true`), even local OS shortcuts forward to the remote desktop.
     pub fn on_key_event(&mut self, event: GrabKeyEvent) -> GrabAction {
         let is_mod_only_preset = matches!(
             self.shortcut,
@@ -421,10 +481,17 @@ impl GrabController {
                 if self.suppressed_keys.remove(&event.keysym) {
                     return GrabAction::ConsumedSilent;
                 }
-                if !self.grabbed {
+                if self.remote_held_keys.remove(&event.keysym) {
+                    return GrabAction::ForwardToRemote {
+                        wire_verb: key_up(event.keysym, event.modifiers.to_wire_bits()),
+                    };
+                }
+                if self.local_passed_keys.remove(&event.keysym) {
                     return GrabAction::PassToLocalOs;
                 }
-                self.remote_held_keys.remove(&event.keysym);
+                if !self.grabbed && is_local_os_shortcut(event) {
+                    return GrabAction::PassToLocalOs;
+                }
                 GrabAction::ForwardToRemote {
                     wire_verb: key_up(event.keysym, event.modifiers.to_wire_bits()),
                 }
@@ -446,10 +513,12 @@ impl GrabController {
                     return self.toggle_grab();
                 }
 
-                if !self.grabbed {
+                if !self.grabbed && is_local_os_shortcut(event) {
+                    self.local_passed_keys.insert(event.keysym);
                     return GrabAction::PassToLocalOs;
                 }
 
+                self.local_passed_keys.remove(&event.keysym);
                 self.remote_held_keys.insert(event.keysym);
                 GrabAction::ForwardToRemote {
                     wire_verb: key_down(event.keysym, event.modifiers.to_wire_bits()),
@@ -465,6 +534,7 @@ impl GrabController {
         self.grabbed = false;
         self.remote_held_keys.clear();
         self.suppressed_keys.clear();
+        self.local_passed_keys.clear();
         self.modifier_chord_armed = false;
         had_remote_state.then(key_release_all)
     }
@@ -502,8 +572,15 @@ mod tests {
     const XK_ALT_L: u32 = 0xffe9;
     const XK_SHIFT_L: u32 = 0xffe1;
     const XK_SCROLL_LOCK: u32 = 0xff14;
+    const XK_RETURN: u32 = 0xff0d;
+    const XK_BACKSPACE: u32 = 0xff08;
+    const XK_ESCAPE: u32 = 0xff1b;
+    const XK_LEFT: u32 = 0xff51;
     const XK_G: u32 = 0x0067;
     const XK_A: u32 = 0x0061;
+    const XK_C: u32 = 0x0063;
+    const XK_L: u32 = 0x006c;
+    const XK_V: u32 = 0x0076;
     const XK_F10: u32 = 0xffc7;
 
     #[test]
@@ -584,14 +661,45 @@ mod tests {
         });
         assert_eq!(g_up, GrabAction::ConsumedSilent);
 
-        // Normal keys while ungrabbed pass straight to local OS.
-        let local_a = ctrl.on_key_event(GrabKeyEvent {
+        // Normal typing while ungrabbed still forwards to the remote desktop.
+        let remote_a = ctrl.on_key_event(GrabKeyEvent {
             key: GrabKey::Char('a'),
             keysym: XK_A,
             transition: KeyTransition::Down,
             modifiers: ModifierMask::default(),
         });
-        assert_eq!(local_a, GrabAction::PassToLocalOs);
+        assert_eq!(
+            remote_a,
+            GrabAction::ForwardToRemote {
+                wire_verb: format!("kd,{XK_A},0")
+            }
+        );
+        assert_eq!(ctrl.remote_held_count(), 1);
+        let remote_a_up = ctrl.on_key_event(GrabKeyEvent {
+            key: GrabKey::Char('a'),
+            keysym: XK_A,
+            transition: KeyTransition::Up,
+            modifiers: ModifierMask::default(),
+        });
+        assert_eq!(
+            remote_a_up,
+            GrabAction::ForwardToRemote {
+                wire_verb: format!("ku,{XK_A},0")
+            }
+        );
+        assert_eq!(ctrl.remote_held_count(), 0);
+
+        // Local OS window-manager shortcuts pass through while ungrabbed.
+        let local_alt_tab = ctrl.on_key_event(GrabKeyEvent {
+            key: GrabKey::Keysym(XK_TAB),
+            keysym: XK_TAB,
+            transition: KeyTransition::Down,
+            modifiers: ModifierMask {
+                alt: true,
+                ..ModifierMask::default()
+            },
+        });
+        assert_eq!(local_alt_tab, GrabAction::PassToLocalOs);
 
         // Pressing Ctrl+Alt+G again re-grabs cleanly.
         let regrab = ctrl.on_key_event(GrabKeyEvent {
@@ -613,6 +721,235 @@ mod tests {
             }
         );
         assert!(ctrl.is_grabbed());
+    }
+
+    #[test]
+    fn ungrabbed_forwards_normal_typing_and_passes_local_os_shortcuts() {
+        let mut ctrl = GrabController::new(GrabShortcut::default(), false);
+        assert!(!ctrl.is_grabbed());
+
+        // Normal keys: alphanumeric, Enter, Backspace, Tab, arrows, Escape, Ctrl+C/Ctrl+V.
+        let normal_cases = [
+            (GrabKey::Char('a'), XK_A, ModifierMask::default()),
+            (
+                GrabKey::Keysym(XK_RETURN),
+                XK_RETURN,
+                ModifierMask::default(),
+            ),
+            (
+                GrabKey::Keysym(XK_BACKSPACE),
+                XK_BACKSPACE,
+                ModifierMask::default(),
+            ),
+            (GrabKey::Keysym(XK_TAB), XK_TAB, ModifierMask::default()),
+            (GrabKey::Keysym(XK_LEFT), XK_LEFT, ModifierMask::default()),
+            (GrabKey::Escape, XK_ESCAPE, ModifierMask::default()),
+            (
+                GrabKey::Char('c'),
+                XK_C,
+                ModifierMask {
+                    ctrl: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Char('v'),
+                XK_V,
+                ModifierMask {
+                    ctrl: true,
+                    ..ModifierMask::default()
+                },
+            ),
+        ];
+
+        for (key, keysym, modifiers) in normal_cases {
+            let down = ctrl.on_key_event(GrabKeyEvent {
+                key,
+                keysym,
+                transition: KeyTransition::Down,
+                modifiers,
+            });
+            assert_eq!(
+                down,
+                GrabAction::ForwardToRemote {
+                    wire_verb: format!("kd,{keysym},{}", modifiers.to_wire_bits())
+                }
+            );
+            assert_eq!(ctrl.remote_held_count(), 1);
+            let up = ctrl.on_key_event(GrabKeyEvent {
+                key,
+                keysym,
+                transition: KeyTransition::Up,
+                modifiers,
+            });
+            assert_eq!(
+                up,
+                GrabAction::ForwardToRemote {
+                    wire_verb: format!("ku,{keysym},{}", modifiers.to_wire_bits())
+                }
+            );
+            assert_eq!(ctrl.remote_held_count(), 0);
+        }
+
+        // Local OS shortcuts when ungrabbed: Alt+Tab, Alt+Shift+Tab, Alt+F4, bare Super, Meta+L.
+        let os_shortcuts = [
+            (
+                GrabKey::Keysym(XK_TAB),
+                XK_TAB,
+                ModifierMask {
+                    alt: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Keysym(XK_ISO_LEFT_TAB),
+                XK_ISO_LEFT_TAB,
+                ModifierMask {
+                    alt: true,
+                    shift: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Function(4),
+                XK_F4,
+                ModifierMask {
+                    alt: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Keysym(XK_SUPER_L),
+                XK_SUPER_L,
+                ModifierMask {
+                    meta: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Char('l'),
+                XK_L,
+                ModifierMask {
+                    meta: true,
+                    ..ModifierMask::default()
+                },
+            ),
+        ];
+
+        for (key, keysym, modifiers) in os_shortcuts {
+            assert_eq!(
+                ctrl.on_key_event(GrabKeyEvent {
+                    key,
+                    keysym,
+                    transition: KeyTransition::Down,
+                    modifiers,
+                }),
+                GrabAction::PassToLocalOs
+            );
+            assert_eq!(ctrl.remote_held_count(), 0);
+            // Key-up stays local even if the modifier was already released.
+            assert_eq!(
+                ctrl.on_key_event(GrabKeyEvent {
+                    key,
+                    keysym,
+                    transition: KeyTransition::Up,
+                    modifiers: ModifierMask::default(),
+                }),
+                GrabAction::PassToLocalOs
+            );
+        }
+
+        // Focus loss while holding a key in ungrabbed mode still emits `kr`.
+        let _ = ctrl.on_key_event(GrabKeyEvent {
+            key: GrabKey::Char('a'),
+            keysym: XK_A,
+            transition: KeyTransition::Down,
+            modifiers: ModifierMask::default(),
+        });
+        assert_eq!(ctrl.remote_held_count(), 1);
+        assert_eq!(ctrl.on_focus_lost(), Some("kr".to_owned()));
+        assert_eq!(ctrl.remote_held_count(), 0);
+        // Second focus loss with no held keys emits nothing.
+        assert_eq!(ctrl.on_focus_lost(), None);
+    }
+
+    #[test]
+    fn grabbed_mode_captures_os_shortcuts_until_ctrl_alt_g_releases_with_kr() {
+        let mut ctrl = GrabController::new(GrabShortcut::default(), true);
+        ctrl.set_fullscreen(true);
+
+        // Even Alt+Tab, Alt+F4, bare Super, and Meta+L forward to the remote desktop while grabbed.
+        for (key, keysym, modifiers) in [
+            (
+                GrabKey::Keysym(XK_TAB),
+                XK_TAB,
+                ModifierMask {
+                    alt: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Function(4),
+                XK_F4,
+                ModifierMask {
+                    alt: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Keysym(XK_SUPER_L),
+                XK_SUPER_L,
+                ModifierMask {
+                    meta: true,
+                    ..ModifierMask::default()
+                },
+            ),
+            (
+                GrabKey::Char('l'),
+                XK_L,
+                ModifierMask {
+                    meta: true,
+                    ..ModifierMask::default()
+                },
+            ),
+        ] {
+            let down = ctrl.on_key_event(GrabKeyEvent {
+                key,
+                keysym,
+                transition: KeyTransition::Down,
+                modifiers,
+            });
+            assert_eq!(
+                down,
+                GrabAction::ForwardToRemote {
+                    wire_verb: format!("kd,{keysym},{}", modifiers.to_wire_bits())
+                }
+            );
+        }
+        assert_eq!(ctrl.remote_held_count(), 4);
+
+        // Pressing Ctrl+Alt+G releases grab, exits fullscreen, and emits `kr`.
+        let release = ctrl.on_key_event(GrabKeyEvent {
+            key: GrabKey::KeyG,
+            keysym: XK_G,
+            transition: KeyTransition::Down,
+            modifiers: ModifierMask {
+                ctrl: true,
+                alt: true,
+                ..ModifierMask::default()
+            },
+        });
+        assert_eq!(
+            release,
+            GrabAction::ConsumedToggleGrab {
+                grabbed: false,
+                exit_fullscreen: true,
+                release_verbs: vec!["kr".to_owned()],
+            }
+        );
+        assert!(!ctrl.is_grabbed());
+        assert!(!ctrl.is_fullscreen());
+        assert_eq!(ctrl.remote_held_count(), 0);
     }
 
     #[test]

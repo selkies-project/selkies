@@ -101,21 +101,31 @@ pub struct Application {
     /// Optional human-readable description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional catalog category label.
-    #[serde(default)]
+    /// Optional catalog category label (accepts `"category"` and `"type"`).
+    #[serde(default, alias = "type")]
     pub category: Option<String>,
     /// Optional container image name.
     #[serde(default)]
     pub image: Option<String>,
-    /// Optional icon path or identifier.
-    #[serde(default)]
+    /// Optional icon or logo path or identifier (accepts `"icon"` and `"logo"`).
+    #[serde(default, alias = "logo")]
     pub icon: Option<String>,
-    /// Whether this application accepts URL launch handoffs.
-    #[serde(default)]
+    /// Whether this application accepts URL launch handoffs (accepts `"supports_url"` and
+    /// `"url_support"`).
+    #[serde(default, alias = "url_support")]
     pub supports_url: bool,
     /// Whether this application accepts file launch handoffs.
     #[serde(default)]
     pub supports_file: bool,
+    /// Whether this application supports NVIDIA GPU acceleration.
+    #[serde(default)]
+    pub nvidia_support: bool,
+    /// Whether this application supports DRI3 GPU acceleration.
+    #[serde(default)]
+    pub dri3_support: bool,
+    /// Whether this application supports persistent home directories.
+    #[serde(default)]
+    pub home_directories: bool,
     /// Optional MIME types accepted by this application.
     #[serde(default)]
     pub mime_types: Vec<String>,
@@ -708,6 +718,16 @@ impl SealSkinClient {
         let segment = validate_path_segment("app_id", app_id)?;
         let route = format!("/api/app_icon/{segment}");
         self.request_binary(Method::GET, &route).await
+    }
+
+    /// Fetches a relative binary SealSkin asset such as `/api/logos/{hash}`,
+    /// `/api/app_icon/{app_id}`, or `/api/sessions/{session_id}/screenshot`.
+    ///
+    /// Rejects any path that does not start with `/api/` or contains path traversal (`..`),
+    /// query strings (`?`), fragments (`#`), backslashes, control characters, or whitespace.
+    pub async fn fetch_asset(&self, path: &str) -> Result<Bytes> {
+        let validated = validate_api_asset_path(path)?;
+        self.request_binary(Method::GET, validated).await
     }
 
     /// Lists active sessions via `GET /api/sessions`.
@@ -1418,6 +1438,29 @@ fn validate_path_segment<'a>(field: &str, value: &'a str) -> Result<&'a str> {
     Ok(trimmed)
 }
 
+/// Validates a relative SealSkin binary asset path under `/api/`.
+///
+/// Requires `path` to start with `/api/`, have at least one non-empty path segment after `/api/`,
+/// and contain no `..`, `.` segment, `?`, `#`, `\`, `//`, control characters, or whitespace.
+fn validate_api_asset_path(path: &str) -> Result<&str> {
+    if !path.starts_with("/api/")
+        || path.len() <= "/api/".len()
+        || path.ends_with('/')
+        || path.contains("..")
+        || path.contains("//")
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_whitespace() || c.is_control())
+        || path["/api/".len()..].split('/').any(|seg| seg == ".")
+    {
+        return Err(SealSkinError::InvalidUrl(format!(
+            "invalid SealSkin asset path: `{path}`"
+        )));
+    }
+    Ok(path)
+}
+
 /// Generates a random 128-bit lowercase hex `X-Idempotency-Key`.
 fn generate_idempotency_key() -> Result<String> {
     let mut bytes = [0u8; 16];
@@ -1487,6 +1530,9 @@ fn body_snippet(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     use super::*;
 
     #[test]
@@ -1500,5 +1546,134 @@ mod tests {
         assert!(validate_path_segment("app_id", "../etc/passwd").is_err());
         assert!(validate_path_segment("session_id", "a/b").is_err());
         assert!(validate_path_segment("homedir", "dir?x=1").is_err());
+    }
+
+    #[test]
+    fn validate_api_asset_path_accepts_relative_api_paths_and_rejects_traversal_and_injections() {
+        for valid in [
+            "/api/logos/2bff4e12a9c0",
+            "/api/logos/2bff4e12a9c0.png",
+            "/api/app_icon/chrome",
+            "/api/sessions/sess-123/screenshot",
+        ] {
+            assert_eq!(
+                validate_api_asset_path(valid).expect("valid asset path"),
+                valid
+            );
+        }
+
+        for invalid in [
+            "",
+            "/api/",
+            "/api/logos/",
+            "api/logos/2bff",
+            "/logos/2bff",
+            "https://evil.example/api/logos/2bff",
+            "//evil.example/api/logos/2bff",
+            "/api/../admin/status",
+            "/api/logos/2bff/../../etc/passwd",
+            "/api/./logos/2bff",
+            "/api/logos/2bff?token=leak",
+            "/api/logos/2bff#fragment",
+            "/api/logos/2bff with space",
+            " /api/logos/2bff",
+            "/api/logos/2bff\n",
+            "/api/logos/2bff\\evil",
+            "/api//logos/2bff",
+        ] {
+            assert!(
+                validate_api_asset_path(invalid).is_err(),
+                "expected invalid asset path to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn application_deserializes_real_sealskin_catalog_payload_and_legacy_aliases() {
+        let real_json = r#"{
+            "id": "chrome-1",
+            "name": "Chrome",
+            "logo": "/api/logos/2bff4e12",
+            "home_directories": true,
+            "nvidia_support": true,
+            "dri3_support": true,
+            "url_support": true,
+            "type": "browser"
+        }"#;
+        let app: Application = serde_json::from_str(real_json).expect("parse real SealSkin app");
+        assert_eq!(app.id, "chrome-1");
+        assert_eq!(app.name, "Chrome");
+        assert_eq!(app.icon.as_deref(), Some("/api/logos/2bff4e12"));
+        assert_eq!(app.category.as_deref(), Some("browser"));
+        assert!(app.home_directories);
+        assert!(app.nvidia_support);
+        assert!(app.dri3_support);
+        assert!(app.supports_url);
+
+        // Legacy field names ("icon", "category", "supports_url") remain accepted.
+        let legacy_json = r#"{
+            "id": "firefox-1",
+            "name": "Firefox",
+            "icon": "/api/app_icon/firefox-1",
+            "category": "web",
+            "supports_url": true
+        }"#;
+        let legacy: Application = serde_json::from_str(legacy_json).expect("parse legacy app");
+        assert_eq!(legacy.icon.as_deref(), Some("/api/app_icon/firefox-1"));
+        assert_eq!(legacy.category.as_deref(), Some("web"));
+        assert!(legacy.supports_url);
+        assert!(!legacy.nvidia_support);
+        assert!(!legacy.dri3_support);
+        assert!(!legacy.home_directories);
+    }
+
+    #[tokio::test]
+    async fn fetch_asset_rejects_invalid_paths_and_fetches_valid_logo_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind asset loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept tcp");
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.expect("read http req");
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req_text.starts_with("GET /api/logos/2bff4e12 HTTP/1.1\r\n"),
+                "unexpected request: {req_text}"
+            );
+            let body = b"\x89PNG\r\n\x1a\nlogo";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write hdr");
+            stream.write_all(body).await.expect("write body");
+        });
+
+        let profile = ServerProfile::new("Loopback", format!("http://{addr}"));
+        let client = SealSkinClient::new(profile).expect("build client");
+
+        // Invalid paths fail locally with InvalidUrl before touching the server.
+        assert!(matches!(
+            client.fetch_asset("/api/../secret").await,
+            Err(SealSkinError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            client.fetch_asset("https://evil.example/api/logos/x").await,
+            Err(SealSkinError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            client.fetch_asset("/api/logos/x?q=1").await,
+            Err(SealSkinError::InvalidUrl(_))
+        ));
+
+        let fetched = client
+            .fetch_asset("/api/logos/2bff4e12")
+            .await
+            .expect("fetch valid logo asset");
+        assert_eq!(&fetched[..], b"\x89PNG\r\n\x1a\nlogo");
+        server.await.expect("server ok");
     }
 }

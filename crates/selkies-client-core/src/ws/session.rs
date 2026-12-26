@@ -11,12 +11,12 @@
 //! `/websockets` or `/ws`), attaches Basic or Token authentication credentials, configures
 //! `rustls` through [`crate::tls::build_rustls_client_config`] for `wss://` endpoints,
 //! negotiates Selkies wire capabilities (`_gz,1`, `_ping,1`, `_frag,1`, `_still,1`, `_pad,1`),
-//! sends the initial `SETTINGS,{...}` handshake payload, and spawns bounded background reader
-//! and writer tasks.
+//! sends the initial `SETTINGS,{...}` handshake payload followed by `START_VIDEO` and
+//! `START_AUDIO`, and spawns bounded background reader and writer tasks.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -54,6 +54,17 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 
 /// Interval at which background telemetry snapshots are published when the session is live.
 const TELEMETRY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Interval at which the reader task checks for un-acked received frames or idle heartbeats.
+const AUTO_ACK_TICK_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Grace period given to callers to ack a received frame with exact `decode_ms` before
+/// `WsTransport` automatically acknowledges the latest received frame ID.
+const AUTO_ACK_GRACE_PERIOD: Duration = Duration::from_millis(25);
+
+/// Liveness heartbeat interval for repeating the latest acknowledged frame ID on an idle,
+/// damage-gated stream.
+const ACK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Selkies WebSocket subprotocol advertised during upgrade.
 const SELKIES_SUBPROTOCOL: &str = "selkies";
@@ -191,6 +202,91 @@ enum OutboundCommand {
     Close,
 }
 
+/// Tracks the latest received and acknowledged video/JPEG frame IDs for fallback ack pacing.
+#[derive(Debug, Default)]
+struct FrameAckState {
+    last_received_frame_id: Option<u16>,
+    last_received_at: Option<Instant>,
+    last_acked_frame_id: Option<u16>,
+    last_ack_sent_at: Option<Instant>,
+}
+
+impl FrameAckState {
+    /// Records arrival of a video frame or JPEG stripe.
+    ///
+    /// Keeps the original arrival timestamp when multiple JPEG stripes share the same `frame_id`
+    /// so the fallback ack timer is not postponed by trailing stripes.
+    fn note_received(&mut self, frame_id: u16, now: Instant) {
+        if self.last_received_frame_id != Some(frame_id) {
+            self.last_received_frame_id = Some(frame_id);
+            self.last_received_at = Some(now);
+        }
+    }
+
+    /// Records an explicit caller acknowledgment from [`WsTransport::send_frame_ack`].
+    fn note_acked(&mut self, frame_id: u16, now: Instant) {
+        self.last_acked_frame_id = Some(frame_id);
+        self.last_ack_sent_at = Some(now);
+    }
+
+    /// Checks whether an automatic `CLIENT_FRAME_ACK` should be emitted at `now`.
+    ///
+    /// Returns `Some((frame_id, held_ms))` when either:
+    /// - the newest received frame has gone un-acked for at least [`AUTO_ACK_GRACE_PERIOD`], or
+    /// - the stream has been idle for [`ACK_HEARTBEAT_INTERVAL`] and needs a liveness repeat.
+    fn poll_auto_ack(&mut self, now: Instant) -> Option<(u16, f32)> {
+        let frame_id = self.last_received_frame_id?;
+        let received_at = self.last_received_at?;
+        let held_ms = now.saturating_duration_since(received_at).as_secs_f32() * 1000.0;
+
+        if self.last_acked_frame_id != Some(frame_id) {
+            if now.saturating_duration_since(received_at) >= AUTO_ACK_GRACE_PERIOD {
+                self.last_acked_frame_id = Some(frame_id);
+                self.last_ack_sent_at = Some(now);
+                return Some((frame_id, held_ms));
+            }
+            return None;
+        }
+
+        if self
+            .last_ack_sent_at
+            .is_none_or(|sent_at| now.saturating_duration_since(sent_at) >= ACK_HEARTBEAT_INTERVAL)
+        {
+            self.last_ack_sent_at = Some(now);
+            return Some((frame_id, held_ms));
+        }
+
+        None
+    }
+
+    /// Clears a pending auto-ack mark when the outbound channel was full and could not queue it.
+    fn clear_auto_ack_if(&mut self, frame_id: u16) {
+        if self.last_acked_frame_id == Some(frame_id) {
+            self.last_acked_frame_id = None;
+        }
+    }
+}
+
+/// Returns the current UNIX wall-clock timestamp in milliseconds, matching
+/// `performance.timeOrigin + performance.now()` in the web client.
+fn wall_clock_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0
+}
+
+/// Formats a Selkies `CLIENT_FRAME_ACK <id> <held_ms> <sent_ms> <received>` control verb.
+fn format_frame_ack(frame_id: u16, held_ms: f32, sent_ms: f64, received_bytes: u64) -> String {
+    let clamped_held = if held_ms.is_finite() && held_ms > 0.0 {
+        held_ms
+    } else {
+        0.0
+    };
+    format!("CLIENT_FRAME_ACK {frame_id} {clamped_held:.1} {sent_ms:.1} {received_bytes}")
+}
+
 /// Shared synchronization and telemetry state accessed by the handle and background tasks.
 struct SessionShared {
     status: RwLock<ConnectionStatus>,
@@ -198,7 +294,7 @@ struct SessionShared {
     received_binary_bytes: AtomicU64,
     telemetry: Mutex<TelemetryTracker>,
     viewer_grants: Mutex<ViewerGrants>,
-    started_at: Instant,
+    frame_ack: Mutex<FrameAckState>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -229,7 +325,8 @@ pub struct WsTransport {
 
 impl WsTransport {
     /// Connects to a Selkies WebSockets endpoint, performs capability negotiation, sends initial
-    /// `SETTINGS`, and starts the background reader/writer I/O tasks.
+    /// `SETTINGS` followed by `START_VIDEO` and `START_AUDIO`, and starts the background
+    /// reader/writer I/O tasks.
     pub async fn connect(config: ClientConfig) -> Result<Self> {
         if !crate::valid_display_id(&config.display_id) {
             return Err(ClientCoreError::Protocol(format!(
@@ -322,6 +419,13 @@ impl WsTransport {
                 ClientCoreError::Transport(format!("initial SETTINGS send failed: {e}"))
             })?;
 
+        // Immediately request video and audio pipelines just like the web client does on ready.
+        for verb in ["START_VIDEO", "START_AUDIO"] {
+            ws_stream.send(Message::text(verb)).await.map_err(|e| {
+                ClientCoreError::Transport(format!("initial {verb} send failed: {e}"))
+            })?;
+        }
+
         let (ws_sink, ws_reader) = ws_stream.split();
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -333,7 +437,7 @@ impl WsTransport {
             received_binary_bytes: AtomicU64::new(0),
             telemetry: Mutex::new(TelemetryTracker::new()),
             viewer_grants: Mutex::new(ViewerGrants::default()),
-            started_at: Instant::now(),
+            frame_ack: Mutex::new(FrameAckState::default()),
             shutdown_tx,
         });
 
@@ -437,13 +541,15 @@ impl NativeTransport for WsTransport {
             } else {
                 0.0
             };
+            let now = Instant::now();
+            self.shared.frame_ack.lock().note_acked(frame_id, now);
             self.shared
                 .telemetry
                 .lock()
                 .note_frame_acked(frame_id, held_ms);
-            let sent_ms = self.shared.started_at.elapsed().as_secs_f64() * 1000.0;
+            let sent_ms = wall_clock_ms();
             let received = self.shared.received_binary_bytes.load(Ordering::Relaxed);
-            let ack = format!("CLIENT_FRAME_ACK {frame_id} {held_ms:.1} {sent_ms:.1} {received}");
+            let ack = format_frame_ack(frame_id, held_ms, sent_ms, received);
             self.outbound_tx
                 .send(OutboundCommand::RawText(ack))
                 .await
@@ -600,6 +706,10 @@ async fn run_reader_task(
     // Consume the immediate first tick so snapshots publish on steady intervals.
     telemetry_tick.tick().await;
 
+    let mut auto_ack_tick = tokio::time::interval(AUTO_ACK_TICK_INTERVAL);
+    auto_ack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    auto_ack_tick.tick().await;
+
     let mut terminal_status = ConnectionStatus::Disconnected;
 
     loop {
@@ -613,6 +723,18 @@ async fn run_reader_task(
             _ = telemetry_tick.tick() => {
                 let snap = shared.telemetry.lock().snapshot();
                 let _ = event_tx.try_send(TransportEvent::Telemetry(snap));
+            }
+            _ = auto_ack_tick.tick() => {
+                if let Some((frame_id, held_ms)) =
+                    shared.frame_ack.lock().poll_auto_ack(Instant::now())
+                {
+                    let sent_ms = wall_clock_ms();
+                    let received = shared.received_binary_bytes.load(Ordering::Relaxed);
+                    let ack = format_frame_ack(frame_id, held_ms, sent_ms, received);
+                    if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_err() {
+                        shared.frame_ack.lock().clear_auto_ack_if(frame_id);
+                    }
+                }
             }
             frame = ws_reader.next() => {
                 match frame {
@@ -749,6 +871,10 @@ async fn dispatch_binary_frame(
         }
         Ok(ParsedBinaryFrame::JpegStripe(stripe)) => {
             shared
+                .frame_ack
+                .lock()
+                .note_received(stripe.frame_id, Instant::now());
+            shared
                 .telemetry
                 .lock()
                 .note_video_frame(stripe.frame_id, raw_len, None, None);
@@ -758,6 +884,10 @@ async fn dispatch_binary_frame(
                 .is_ok()
         }
         Ok(ParsedBinaryFrame::VideoFrame(video)) => {
+            shared
+                .frame_ack
+                .lock()
+                .note_received(video.frame_id, Instant::now());
             shared.telemetry.lock().note_video_frame(
                 video.frame_id,
                 raw_len,
@@ -1072,8 +1202,8 @@ mod tests {
             assert_eq!(req.uri().path(), "/api/websockets");
 
             let mut received_texts = Vec::new();
-            // Read capability verbs + initial SETTINGS (6 text messages).
-            for _ in 0..6 {
+            // Read capability verbs + initial SETTINGS + START_VIDEO + START_AUDIO (8 text frames).
+            for _ in 0..8 {
                 let msg = ws
                     .next()
                     .await
@@ -1154,22 +1284,60 @@ mod tests {
             ws.send(Message::binary(still)).await.expect("send still");
 
             // Receive client frame ack, gzipped large control message, mic opus, and webcam.
-            let ack = ws.next().await.expect("ack").expect("valid ack");
-            received_texts.push(ack.as_text().expect("ack text").to_owned());
+            // Ignore any fallback auto-ack for frame 43 if the host paused for > 25 ms.
+            let ack = loop {
+                let frame = ws.next().await.expect("ack").expect("valid ack");
+                let txt = frame.as_text().expect("ack text").to_owned();
+                if txt.starts_with("CLIENT_FRAME_ACK 42 ") {
+                    break txt;
+                }
+                assert!(
+                    txt.starts_with("CLIENT_FRAME_ACK 43 "),
+                    "unexpected control text before ack 42: {txt}"
+                );
+            };
+            received_texts.push(ack);
 
-            let big_ctrl = ws.next().await.expect("big ctrl").expect("valid big ctrl");
+            let big_ctrl = loop {
+                let frame = ws.next().await.expect("big ctrl").expect("valid big ctrl");
+                if frame
+                    .as_text()
+                    .is_some_and(|t| t.starts_with("CLIENT_FRAME_ACK "))
+                {
+                    continue;
+                }
+                break frame;
+            };
             assert!(big_ctrl.is_binary(), "large control must be 0x05 gzipped");
             let inflated = parse_gzip_control_frame(big_ctrl.as_payload())
                 .expect("inflate client gzip control");
             received_texts.push(inflated);
 
-            let mic = ws.next().await.expect("mic").expect("valid mic");
+            let mic = loop {
+                let frame = ws.next().await.expect("mic").expect("valid mic");
+                if frame
+                    .as_text()
+                    .is_some_and(|t| t.starts_with("CLIENT_FRAME_ACK "))
+                {
+                    continue;
+                }
+                break frame;
+            };
             assert_eq!(
                 parse_mic_opus_frame(&Bytes::from(mic.into_payload())).expect("parse mic"),
                 Bytes::from_static(b"mic-pkt")
             );
 
-            let cam = ws.next().await.expect("cam").expect("valid cam");
+            let cam = loop {
+                let frame = ws.next().await.expect("cam").expect("valid cam");
+                if frame
+                    .as_text()
+                    .is_some_and(|t| t.starts_with("CLIENT_FRAME_ACK "))
+                {
+                    continue;
+                }
+                break frame;
+            };
             let (codec_b, flags_b, cam_data) =
                 parse_webcam_frame(&Bytes::from(cam.into_payload())).expect("parse cam");
             assert_eq!((codec_b, flags_b), (1, 1));
@@ -1316,8 +1484,178 @@ mod tests {
             ["_gz,1", "_ping,1", "_frag,1", "_still,1", "_pad,1"]
         );
         assert!(server_seen[5].starts_with("SETTINGS,{"));
-        assert!(server_seen[6].starts_with("CLIENT_FRAME_ACK 42 3.2 "));
-        assert_eq!(server_seen[7], large_ctrl);
+        assert_eq!(server_seen[6], "START_VIDEO");
+        assert_eq!(server_seen[7], "START_AUDIO");
+        assert!(server_seen[8].starts_with("CLIENT_FRAME_ACK 42 3.2 "));
+        let ack_parts: Vec<&str> = server_seen[8].split(' ').collect();
+        assert_eq!(
+            ack_parts.len(),
+            5,
+            "unexpected ack shape: {}",
+            server_seen[8]
+        );
+        let sent_ms: f64 = ack_parts[3].parse().expect("parse sent_ms");
+        assert!(
+            sent_ms > 1_700_000_000_000.0,
+            "sent_ms must be UNIX wall-clock milliseconds, got {sent_ms}"
+        );
+        let received: u64 = ack_parts[4].parse().expect("parse received bytes");
+        assert!(received > 0, "received binary byte count must be positive");
+        assert_eq!(server_seen[9], large_ctrl);
+    }
+
+    #[test]
+    fn frame_ack_state_paces_unacked_frames_and_avoids_duplicate_storms() {
+        let t0 = Instant::now();
+        let mut state = FrameAckState::default();
+        assert_eq!(state.poll_auto_ack(t0), None);
+
+        // New frame arrives: stays silent before the 25 ms grace period so decoder can ack first.
+        state.note_received(10, t0);
+        assert_eq!(state.poll_auto_ack(t0 + Duration::from_millis(10)), None);
+        // Trailing JPEG stripe with same frame_id does not reset the arrival timestamp.
+        state.note_received(10, t0 + Duration::from_millis(20));
+        let auto = state
+            .poll_auto_ack(t0 + Duration::from_millis(25))
+            .expect("auto-ack after 25 ms grace");
+        assert_eq!(auto.0, 10);
+        assert!(auto.1 >= 25.0);
+
+        // Already acked frame does not spam before the 1 s heartbeat interval.
+        assert_eq!(state.poll_auto_ack(t0 + Duration::from_millis(100)), None);
+        let heartbeat = state
+            .poll_auto_ack(t0 + Duration::from_millis(1025))
+            .expect("heartbeat after 1 s");
+        assert_eq!(heartbeat.0, 10);
+
+        // Explicit caller ack suppresses auto-ack for that frame ID.
+        let t1 = t0 + Duration::from_millis(1100);
+        state.note_received(11, t1);
+        state.note_acked(11, t1 + Duration::from_millis(4));
+        assert_eq!(state.poll_auto_ack(t1 + Duration::from_millis(50)), None);
+    }
+
+    #[test]
+    fn wall_clock_ms_and_format_frame_ack_match_server_wire_format() {
+        let now_ms = wall_clock_ms();
+        assert!(
+            now_ms > 1_700_000_000_000.0,
+            "expected UNIX epoch milliseconds, got {now_ms}"
+        );
+        let formatted = format_frame_ack(42, 3.25, now_ms, 8192);
+        let parts: Vec<&str> = formatted.split(' ').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0], "CLIENT_FRAME_ACK");
+        assert_eq!(parts[1], "42");
+        assert_eq!(parts[2], "3.2");
+        assert!(parts[3].parse::<f64>().expect("sent_ms") > 1_700_000_000_000.0);
+        assert_eq!(parts[4], "8192");
+
+        // Negative or non-finite hold values clamp cleanly to 0.0.
+        assert!(format_frame_ack(7, f32::NAN, now_ms, 0).starts_with("CLIENT_FRAME_ACK 7 0.0 "));
+    }
+
+    #[tokio::test]
+    async fn unacked_video_frame_triggers_automatic_frame_ack_with_wall_clock_ms() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind auto-ack loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept tcp");
+            let (_req, mut ws) = ServerBuilder::new()
+                .accept(tcp)
+                .await
+                .expect("accept ws handshake");
+
+            let mut handshake = Vec::new();
+            for _ in 0..8 {
+                let msg = ws.next().await.expect("handshake msg").expect("ok");
+                handshake.push(msg.as_text().expect("text").to_owned());
+            }
+            assert_eq!(handshake[6], "START_VIDEO");
+            assert_eq!(handshake[7], "START_AUDIO");
+
+            let encoded = encode_video_frame(&EncodedVideoFrame {
+                codec: VideoCodec::H264,
+                is_keyframe: true,
+                is_anchor: false,
+                frame_id: 77,
+                stripe_y: 0,
+                width: 1280,
+                height: 720,
+                reference_frame_id: 77,
+                payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA]),
+            })
+            .expect("encode video");
+            let encoded_len = encoded.len() as u64;
+            let sent_at = Instant::now();
+            ws.send(Message::binary(encoded))
+                .await
+                .expect("send video frame");
+
+            // Client intentionally does NOT call send_frame_ack: WsTransport must auto-ack
+            // promptly (~25-50 ms) with wall-clock sent_ms and received byte count.
+            let ack_msg = tokio::time::timeout(Duration::from_millis(250), ws.next())
+                .await
+                .expect("timed out waiting for automatic CLIENT_FRAME_ACK")
+                .expect("ws stream open")
+                .expect("valid ws frame");
+            let elapsed = sent_at.elapsed();
+            let ack_text = ack_msg.as_text().expect("ack text").to_owned();
+
+            while let Some(Ok(m)) = ws.next().await {
+                if m.is_close() {
+                    break;
+                }
+            }
+            (ack_text, encoded_len, elapsed)
+        });
+
+        let cfg = ClientConfig::new(format!("http://{addr}"));
+        let transport = WsTransport::connect(cfg)
+            .await
+            .expect("connect auto-ack loopback");
+
+        // Receive the video frame and intentionally skip calling `send_frame_ack`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, transport.recv_event())
+                .await
+                .expect("timeout waiting for VideoFrame")
+                .expect("event stream open");
+            if let TransportEvent::VideoFrame(vf) = ev {
+                assert_eq!(vf.frame_id, 77);
+                break;
+            }
+        }
+
+        // Allow the 25 ms auto-ack tick to fire and flush before closing.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        transport.close().await.expect("close cleanly");
+
+        let (ack_text, encoded_len, elapsed) = server_task.await.expect("server task ok");
+        let parts: Vec<&str> = ack_text.split(' ').collect();
+        assert_eq!(parts.len(), 5, "unexpected auto-ack: {ack_text}");
+        assert_eq!(parts[0], "CLIENT_FRAME_ACK");
+        assert_eq!(parts[1], "77");
+        let held_ms: f64 = parts[2].parse().expect("parse held_ms");
+        let sent_ms: f64 = parts[3].parse().expect("parse sent_ms");
+        let received: u64 = parts[4].parse().expect("parse received");
+        assert!(
+            (20.0..500.0).contains(&held_ms),
+            "unexpected auto-ack held_ms: {held_ms}"
+        );
+        assert!(
+            sent_ms > 1_700_000_000_000.0,
+            "auto-ack sent_ms must be UNIX epoch ms, got {sent_ms}"
+        );
+        assert_eq!(received, encoded_len);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "auto-ack took too long: {elapsed:?}"
+        );
     }
 
     #[tokio::test]
@@ -1360,10 +1698,14 @@ mod tests {
                 );
                 assert_eq!(req.uri().query(), Some("token=session-secret-token"));
 
-                // Read capabilities + initial SETTINGS.
-                for _ in 0..6 {
-                    let _ = ws.next().await.expect("handshake frame").expect("ok");
+                // Read capabilities + initial SETTINGS + START_VIDEO + START_AUDIO.
+                let mut handshake = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    let msg = ws.next().await.expect("handshake frame").expect("ok");
+                    handshake.push(msg.as_text().expect("text frame").to_owned());
                 }
+                assert_eq!(handshake[6], "START_VIDEO");
+                assert_eq!(handshake[7], "START_AUDIO");
                 ws.send(Message::text("MODE websockets"))
                     .await
                     .expect("send MODE");

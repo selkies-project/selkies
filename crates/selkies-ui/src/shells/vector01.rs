@@ -887,6 +887,29 @@ fn draw_wide_top_ribbon(canvas: &mut Canvas, ctx: &DrawCtx<'_>, rect: [f32; 4]) 
             48.0
         },
     ));
+    if ctx.state.snapshot.capabilities.supports_sealskin_hub {
+        util_btns.push((
+            ButtonItem {
+                id: "session:return_hub".to_owned(),
+                label: "HUB".to_owned(),
+                icon: if is_touch || compact_bar {
+                    None
+                } else {
+                    Some(icons::ui::LAYERS)
+                },
+                role: ElementRole::Button,
+                active: false,
+                tone: ButtonTone::Cyan,
+            },
+            if is_touch {
+                48.0
+            } else if compact_bar {
+                42.0
+            } else {
+                56.0
+            },
+        ));
+    }
     util_btns.push((
         ButtonItem {
             id: "modal:palette".to_owned(),
@@ -4908,6 +4931,25 @@ fn draw_mobile_deck(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
                 tone: ButtonTone::Neutral,
             },
             if is_touch { 54.0 } else { 44.0 },
+        ));
+    }
+    if ctx.state.snapshot.capabilities.supports_sealskin_hub {
+        header_btns.push((
+            ButtonItem {
+                id: "session:return_hub".to_owned(),
+                label: "HUB".to_owned(),
+                icon: None,
+                role: ElementRole::Button,
+                active: false,
+                tone: ButtonTone::Cyan,
+            },
+            if wide_header {
+                54.0
+            } else if is_touch {
+                TOUCH_MIN_PX
+            } else {
+                44.0
+            },
         ));
     }
     header_btns.push((

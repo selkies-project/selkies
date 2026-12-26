@@ -581,6 +581,19 @@ pub enum UiCommand {
         /// SealSkin server URL or pairing URI target.
         target: String,
     },
+    /// Returns from a live streaming session to the native Session Hub while keeping the remote
+    /// SealSkin or Selkies session alive so the user can inspect, stop, or resume it.
+    ReturnToHub,
+    /// Requests minimizing the native desktop host window from the integrated Hub header.
+    WindowMinimize,
+    /// Requests toggling maximize or restore on the native desktop host window.
+    WindowToggleMaximize,
+    /// Requests closing the native desktop host window.
+    WindowClose,
+    /// Requests initiating an OS window drag gesture from empty space in the integrated Hub header.
+    WindowStartDrag,
+    /// Triggers a manual refresh of the SealSkin catalog, running sessions, and screenshots.
+    HubRefresh,
 }
 
 /// Signed integer rectangle in logical remote-desktop coordinates.
@@ -605,6 +618,28 @@ impl Rect {
     /// Returns `true` when the rectangle has non-positive width or height.
     pub const fn is_empty(self) -> bool {
         self.w <= 0 || self.h <= 0
+    }
+
+    /// Converts a logical floating-point `[x, y, w, h]` rectangle into an integer [`Rect`].
+    pub fn from_f32(rect: [f32; 4]) -> Self {
+        let round = |v: f32| -> i32 {
+            if v.is_finite() {
+                v.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+            } else {
+                0
+            }
+        };
+        Self {
+            x: round(rect[0]),
+            y: round(rect[1]),
+            w: round(rect[2]).max(0),
+            h: round(rect[3]).max(0),
+        }
+    }
+
+    /// Converts this integer rectangle into a logical floating-point `[x, y, w, h]` tuple.
+    pub const fn to_f32(self) -> [f32; 4] {
+        [self.x as f32, self.y as f32, self.w as f32, self.h as f32]
     }
 }
 
@@ -913,6 +948,12 @@ mod tests {
             UiCommand::HubPairSealSkin {
                 target: "https://sealskin.example.net".to_string(),
             },
+            UiCommand::ReturnToHub,
+            UiCommand::WindowMinimize,
+            UiCommand::WindowToggleMaximize,
+            UiCommand::WindowClose,
+            UiCommand::WindowStartDrag,
+            UiCommand::HubRefresh,
         ];
         for cmd in commands {
             let json = serde_json::to_string(&cmd).expect("serialize command");

@@ -46,6 +46,12 @@ pub struct Spring {
     damping: f32,
 }
 
+impl Default for Spring {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
 impl Spring {
     /// Creates a settled spring initialized at `initial` with default critically damped tuning.
     pub const fn new(initial: f32) -> Self {

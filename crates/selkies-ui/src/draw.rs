@@ -576,6 +576,102 @@ impl CpuSurface {
         );
     }
 
+    /// Bilinearly scales and composites a straight-alpha RGBA8 image into `rect` with rounded or
+    /// chamfered corner clipping for CPU software thumbnail fallbacks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "software RGBA thumbnail blitter exposes explicit rect, UV crop, dimensions, SDF corners, tint, and clip"
+    )]
+    pub fn blit_rgba_rounded(
+        &mut self,
+        rect: [f32; 4],
+        uv: [f32; 4],
+        src_size: [u32; 2],
+        src_rgba: &[u8],
+        radius: f32,
+        chamfer: f32,
+        tint: Color,
+        clip: Option<[f32; 4]>,
+    ) {
+        let [sw, sh] = src_size;
+        let expected = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
+        if sw == 0 || sh == 0 || src_rgba.len() != expected || tint.a == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.clipped_bounds(rect, clip) else {
+            return;
+        };
+        let r = radius.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let c = chamfer.max(0.0).min(rect[2] * 0.5).min(rect[3] * 0.5);
+        let dst_w = rect[2].max(1.0);
+        let dst_h = rect[3].max(1.0);
+        let max_sx = (sw - 1) as f32;
+        let max_sy = (sh - 1) as f32;
+        let sw_usize = sw as usize;
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let local_v = ((py - rect[1]) / dst_h).clamp(0.0, 1.0);
+            let sample_v = (uv[1] + (uv[3] - uv[1]) * local_v).clamp(0.0, 1.0);
+            let sy_f = sample_v * max_sy;
+            let sy0 = (sy_f.floor() as u32).min(sh - 1) as usize;
+            let sy1 = (sy0 + 1).min((sh - 1) as usize);
+            let fy = sy_f - (sy0 as f32);
+
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let cov = if c > 0.5 {
+                    (0.5 - sdf_chamfer_box(px, py, rect, c)).clamp(0.0, 1.0)
+                } else if r > 0.5 {
+                    (0.5 - sdf_rounded_box(px, py, rect, r)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if cov <= 0.0 {
+                    continue;
+                }
+
+                let local_u = ((px - rect[0]) / dst_w).clamp(0.0, 1.0);
+                let sample_u = (uv[0] + (uv[2] - uv[0]) * local_u).clamp(0.0, 1.0);
+                let sx_f = sample_u * max_sx;
+                let sx0 = (sx_f.floor() as u32).min(sw - 1) as usize;
+                let sx1 = (sx0 + 1).min((sw - 1) as usize);
+                let fx = sx_f - (sx0 as f32);
+
+                let i00 = (sy0 * sw_usize + sx0) * 4;
+                let i10 = (sy0 * sw_usize + sx1) * 4;
+                let i01 = (sy1 * sw_usize + sx0) * 4;
+                let i11 = (sy1 * sw_usize + sx1) * 4;
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let sample_ch = |off: usize| -> f32 {
+                    f32::from(src_rgba[i00 + off]) * w00
+                        + f32::from(src_rgba[i10 + off]) * w10
+                        + f32::from(src_rgba[i01 + off]) * w01
+                        + f32::from(src_rgba[i11 + off]) * w11
+                };
+                let sr = (sample_ch(0) * (f32::from(tint.r) / 255.0))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let sg = (sample_ch(1) * (f32::from(tint.g) / 255.0))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let sb = (sample_ch(2) * (f32::from(tint.b) / 255.0))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let sa = (sample_ch(3) * (f32::from(tint.a) / 255.0) * cov)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                if sa > 0 {
+                    self.blend_pixel_unchecked(x, y, Color::rgba(sr, sg, sb, sa));
+                }
+            }
+        }
+    }
+
     /// Rasterizes a thick anti-aliased line segment from `a` to `b` for telemetry sparklines.
     pub fn draw_line(
         &mut self,
@@ -1214,6 +1310,67 @@ impl Canvas {
         }
     }
 
+    /// Draws an `Rgba8` textured quad on GPU canvases AND blits the decoded RGBA8 buffer directly
+    /// on CPU software canvases, with optional aspect-preserving center-crop (`cover == true`) and
+    /// rounded or chamfered corners.
+    ///
+    /// In [`CanvasTarget::Inspect`] mode this performs zero pixel work and does not distort
+    /// interior fill contrast sampling.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unified GPU+CPU image primitive accepts rect, texture handle, corner radius/chamfer, tint, optional CPU pixels, and cover crop flag"
+    )]
+    pub fn image_rgba(
+        &mut self,
+        rect: [f32; 4],
+        tex_id: UiTextureId,
+        radius: f32,
+        chamfer: f32,
+        tint: Color,
+        cpu_rgba: Option<(u32, u32, &[u8])>,
+        cover: bool,
+    ) {
+        if rect[2] <= 0.0 || rect[3] <= 0.0 || tint.a == 0 {
+            return;
+        }
+        let uv = match cpu_rgba {
+            Some((sw, sh, _)) if cover && sw > 0 && sh > 0 => {
+                cover_crop_uv(rect[2], rect[3], sw as f32, sh as f32)
+            }
+            _ => [0.0, 0.0, 1.0, 1.0],
+        };
+        let clip = self.current_clip();
+        match &mut self.target {
+            CanvasTarget::Gpu(frame) => {
+                let effective_r = if chamfer > 0.0 { chamfer } else { radius };
+                frame.push_image(
+                    rect,
+                    uv,
+                    effective_r,
+                    rgba_bytes(tint),
+                    tex_id,
+                    false,
+                    [0.0; 4],
+                );
+            }
+            CanvasTarget::Cpu(surface) => {
+                if let Some((sw, sh, pixels)) = cpu_rgba {
+                    surface.blit_rgba_rounded(
+                        rect,
+                        uv,
+                        [sw, sh],
+                        pixels,
+                        radius,
+                        chamfer,
+                        tint,
+                        clip,
+                    );
+                }
+            }
+            CanvasTarget::Inspect => {}
+        }
+    }
+
     /// Draws an optically centered Phosphor Regular vector icon (`Face::Icons`) inside `rect`.
     pub fn icon(&mut self, rect: [f32; 4], size: f32, glyph: &str, color: Color) {
         self.draw_centered_glyph_raw(rect, size, Face::Icons, glyph, color);
@@ -1582,6 +1739,27 @@ impl Canvas {
 /// Deterministic TrueType text measurement shared by layout math and [`Canvas::measure_text`].
 pub fn measure_text_metrics(size: f32, text: &str) -> (f32, f32) {
     font::measure_text(Face::Regular, size, text)
+}
+
+/// Computes aspect-preserving center-crop UV bounds `[u0, v0, u1, v1]` fitting a source image of
+/// size `(src_w, src_h)` into destination size `(dst_w, dst_h)` without stretching.
+fn cover_crop_uv(dst_w: f32, dst_h: f32, src_w: f32, src_h: f32) -> [f32; 4] {
+    if dst_w <= 0.0 || dst_h <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let dst_aspect = dst_w / dst_h;
+    let src_aspect = src_w / src_h;
+    if src_aspect > dst_aspect {
+        let keep_u = (dst_aspect / src_aspect).clamp(0.01, 1.0);
+        let pad = (1.0 - keep_u) * 0.5;
+        [pad, 0.0, 1.0 - pad, 1.0]
+    } else if src_aspect < dst_aspect {
+        let keep_v = (src_aspect / dst_aspect).clamp(0.01, 1.0);
+        let pad = (1.0 - keep_v) * 0.5;
+        [0.0, pad, 1.0, 1.0 - pad]
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    }
 }
 
 /// Converts a [`Color`] into a packed `[u8; 4]` RGBA tuple.

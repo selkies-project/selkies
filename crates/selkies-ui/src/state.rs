@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 use crate::anim::Spring;
 use crate::batch::{UiTextureFormat, UiTextureUpload};
 use crate::contract::{
-    ConnectionStatus, DisplayMode, InputOwnership, SessionSnapshot, ShellPolicy, TransportKind,
-    UiCommand, UiShellId,
+    ConnectionStatus, DisplayMode, InputOwnership, Rect, SessionSnapshot, ShellPolicy,
+    TransportKind, UiCommand, UiShellId,
 };
 use crate::i18n::{Locale, Translator};
 use crate::presets::PresetCatalog;
@@ -632,7 +632,7 @@ pub enum SealSkinAuthKind {
 }
 
 /// Launchable application entry published by a SealSkin server catalog.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SealSkinAppCard {
     /// Unique SealSkin application identifier.
     pub id: String,
@@ -642,6 +642,18 @@ pub struct SealSkinAppCard {
     pub category: String,
     /// Number of currently running instances of this application.
     pub running_count: u32,
+    /// Optional SealSkin logo asset path or URI advertised by the catalog.
+    #[serde(default)]
+    pub logo_path: Option<String>,
+    /// Whether the application supports NVIDIA GPU acceleration.
+    #[serde(default)]
+    pub nvidia_support: bool,
+    /// Whether the application accepts direct URL launch handoffs.
+    #[serde(default)]
+    pub url_support: bool,
+    /// Whether the application supports DRI3 hardware rendering.
+    #[serde(default)]
+    pub dri3_support: bool,
 }
 
 /// Active SealSkin session that can be monitored or reattached from the Session Hub.
@@ -706,8 +718,165 @@ pub enum HubTab {
     PairConnect,
 }
 
+impl HubTab {
+    /// Returns the zero-based tab index (`0..=3`) for animated sliding indicators.
+    pub const fn index(self) -> usize {
+        match self {
+            HubTab::DirectHosts => 0,
+            HubTab::SealSkinApps => 1,
+            HubTab::RunningSessions => 2,
+            HubTab::PairConnect => 3,
+        }
+    }
+}
+
+/// Direction of an animated GPU zoom transition between the Session Hub and a live stream.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubTransitionKind {
+    /// No zoom transition is currently running.
+    #[default]
+    Idle,
+    /// Expanding from a Hub card or preview tile into the fullscreen live stream surface.
+    ZoomIn,
+    /// Contracting from the fullscreen live stream surface back to its originating Hub card.
+    ZoomOut,
+}
+
+/// Default duration (ms) for a GPU-accelerated Hub <-> Session zoom transition.
+const HUB_ZOOM_DURATION_MS: f32 = 320.0;
+
+/// GPU-animated zoom transition tracking seamless expansion from a clicked Hub card into a live
+/// session and contraction back into the Hub on [`UiCommand::ReturnToHub`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HubTransition {
+    /// Active transition direction (`Idle`, `ZoomIn`, or `ZoomOut`).
+    pub kind: HubTransitionKind,
+    /// Originating Hub card rectangle in logical viewport coordinates.
+    pub origin_rect: Rect,
+    /// Session identifier or application identifier targeted by this transition.
+    pub session_id_or_app_id: String,
+    /// Normalized linear progress in `[0.0, 1.0]`.
+    pub progress: f32,
+}
+
+impl Default for HubTransition {
+    fn default() -> Self {
+        Self {
+            kind: HubTransitionKind::Idle,
+            origin_rect: Rect::default(),
+            session_id_or_app_id: String::new(),
+            progress: 1.0,
+        }
+    }
+}
+
+impl HubTransition {
+    /// Starts a zoom-in transition expanding out of `origin_rect` for `session_id_or_app_id`.
+    pub fn start_zoom_in(&mut self, origin_rect: Rect, session_id_or_app_id: impl Into<String>) {
+        self.kind = HubTransitionKind::ZoomIn;
+        self.origin_rect = origin_rect;
+        self.session_id_or_app_id = session_id_or_app_id.into();
+        self.progress = 0.0;
+    }
+
+    /// Starts a zoom-out transition contracting back into `origin_rect` for `session_id_or_app_id`.
+    pub fn start_zoom_out(&mut self, origin_rect: Rect, session_id_or_app_id: impl Into<String>) {
+        self.kind = HubTransitionKind::ZoomOut;
+        if !origin_rect.is_empty() {
+            self.origin_rect = origin_rect;
+        }
+        let target = session_id_or_app_id.into();
+        if !target.is_empty() {
+            self.session_id_or_app_id = target;
+        }
+        self.progress = 0.0;
+    }
+
+    /// Returns `true` while a zoom-in or zoom-out transition is actively animating.
+    pub fn is_active(&self) -> bool {
+        self.kind != HubTransitionKind::Idle && self.progress < 1.0
+    }
+
+    /// Returns smooth cubic-out eased progress in `[0.0, 1.0]`.
+    pub fn eased_progress(&self) -> f32 {
+        let t = clamp_f32(self.progress, 0.0, 1.0);
+        let inv = 1.0 - t;
+        1.0 - inv * inv * inv
+    }
+
+    /// Advances the transition by `dt_ms` milliseconds on GPU, or snaps immediately to idle on CPU
+    /// software renderers to preserve the zero-poll idle invariant.
+    ///
+    /// Returns `true` while the transition is still actively animating on GPU.
+    pub fn tick(&mut self, dt_ms: u32, is_gpu: bool) -> bool {
+        if self.kind == HubTransitionKind::Idle {
+            return false;
+        }
+        if !is_gpu {
+            self.progress = 1.0;
+            self.kind = HubTransitionKind::Idle;
+            return false;
+        }
+        let step = (dt_ms as f32) / HUB_ZOOM_DURATION_MS;
+        self.progress = (self.progress + step).min(1.0);
+        if self.progress >= 1.0 {
+            self.kind = HubTransitionKind::Idle;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Computes the interpolated live video surface rectangle inside `viewport` during an active
+    /// zoom transition, or `None` when no transition is active.
+    pub fn active_video_rect(&self, viewport: Rect) -> Option<Rect> {
+        if self.kind == HubTransitionKind::Idle || viewport.is_empty() {
+            return None;
+        }
+        let origin = if self.origin_rect.is_empty() {
+            // Fallback centered 16:9 card when returning from a session without a recorded tile.
+            let cw = ((viewport.w as f32) * 0.42).round().max(160.0) as i32;
+            let ch = ((cw as f32) * 9.0 / 16.0)
+                .round()
+                .clamp(90.0, (viewport.h as f32) * 0.6) as i32;
+            Rect::new(
+                viewport.x + (viewport.w - cw) / 2,
+                viewport.y + (viewport.h - ch) / 2,
+                cw,
+                ch,
+            )
+        } else {
+            self.origin_rect
+        };
+        let t = self.eased_progress();
+        let (from, to) = match self.kind {
+            HubTransitionKind::ZoomIn => (origin, viewport),
+            HubTransitionKind::ZoomOut => (viewport, origin),
+            HubTransitionKind::Idle => return None,
+        };
+        let lerp_i32 =
+            |a: i32, b: i32| -> i32 { ((a as f32) + ((b - a) as f32) * t).round() as i32 };
+        Some(Rect::new(
+            lerp_i32(from.x, to.x),
+            lerp_i32(from.y, to.y),
+            lerp_i32(from.w, to.w).max(1),
+            lerp_i32(from.h, to.h).max(1),
+        ))
+    }
+
+    /// Returns the Hub layer opacity (`0.0..=1.0`) for the current zoom transition state.
+    pub fn hub_opacity(&self) -> f32 {
+        match self.kind {
+            HubTransitionKind::Idle => 1.0,
+            HubTransitionKind::ZoomIn => (1.0 - self.eased_progress()).clamp(0.0, 1.0),
+            HubTransitionKind::ZoomOut => self.eased_progress().clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// Complete state of the native Session Hub launcher.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HubState {
     /// Saved direct Selkies host entries.
     pub saved_hosts: Vec<SavedHost>,
@@ -717,6 +886,12 @@ pub struct HubState {
     pub selected_index: usize,
     /// Active hub navigation tab.
     pub active_tab: HubTab,
+    /// Live search query or pasted quick-launch URL typed into the Session Hub filter bar.
+    #[serde(default)]
+    pub search_query: String,
+    /// Active GPU zoom-in / zoom-out transition between a Hub card and a live streaming session.
+    #[serde(skip)]
+    pub transition: HubTransition,
 }
 
 /// Severity level for transient UI toast notifications.
@@ -1434,6 +1609,44 @@ impl Default for IconTextureCache {
     }
 }
 
+/// First GPU texture handle reserved for Session Hub application logos and live session preview
+/// screenshots so they never collide with the glyph atlas (`1`) or in-session app icons (`100..`).
+pub const HUB_IMAGE_TEX_ID_BASE: u32 = 10_000;
+
+/// Pure-Rust cache of decoded RGBA8 Hub textures (SealSkin application logos and live running
+/// session desktop screenshots) queued for GPU upload while retaining CPU fallback thumbnails.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HubImageCache {
+    /// Uploaded and pending RGBA8 images keyed by stable texture handle (`>= 10_000`).
+    pub textures: BTreeMap<u32, UploadedIcon>,
+    /// SealSkin application identifier to stable logo texture handle lookup table.
+    pub app_logos: BTreeMap<String, u32>,
+    /// Running SealSkin session identifier to stable desktop screenshot handle lookup table.
+    pub session_previews: BTreeMap<String, u32>,
+    /// Texture handles queued for [`UiTextureUpload::Full`] emission on the next GPU frame.
+    pub pending_uploads: Vec<u32>,
+    /// Texture handles queued for GPU texture deletion on the next GPU frame.
+    pub pending_releases: Vec<u32>,
+    /// Next texture handle to allocate (`>= 10_000`).
+    pub next_tex_id: u32,
+    /// Monotonic GPU context epoch incremented on context restore.
+    pub epoch: u64,
+}
+
+impl Default for HubImageCache {
+    fn default() -> Self {
+        Self {
+            textures: BTreeMap::new(),
+            app_logos: BTreeMap::new(),
+            session_previews: BTreeMap::new(),
+            pending_uploads: Vec::new(),
+            pending_releases: Vec::new(),
+            next_tex_id: HUB_IMAGE_TEX_ID_BASE,
+            epoch: 1,
+        }
+    }
+}
+
 /// Single audio input or output device advertised by the host.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AudioDeviceEntry {
@@ -1678,6 +1891,14 @@ fn default_grab_shortcut() -> String {
     DEFAULT_GRAB_SHORTCUT.to_owned()
 }
 
+fn default_hub_transition_spring() -> Spring {
+    Spring::with_tuning(0.0, 260.0, 26.0)
+}
+
+fn default_hub_tab_indicator_spring() -> Spring {
+    Spring::with_tuning(0.0, 320.0, 28.0)
+}
+
 /// Root unified UI state shared by TACTILE, AURA, VECTOR-01, PULSE, and the Session Hub.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
@@ -1783,6 +2004,18 @@ pub struct UiState {
     /// Cached RGBA8 application icon textures and pending GPU upload queue.
     #[serde(skip)]
     pub icon_textures: IconTextureCache,
+    /// Cached RGBA8 Session Hub app logos and live session preview screenshots (GPU + CPU).
+    #[serde(skip)]
+    pub hub_images: HubImageCache,
+    /// Smooth GPU spring blending between Streaming (`0.0`) and Session Hub (`1.0`).
+    #[serde(skip, default = "default_hub_transition_spring")]
+    pub hub_transition: Spring,
+    /// Smooth GPU spring sliding the active Session Hub tab indicator across `0.0..=3.0`.
+    #[serde(skip, default = "default_hub_tab_indicator_spring")]
+    pub hub_tab_indicator: Spring,
+    /// Per-card hover and focus elevation springs (`0.0` resting ..= `1.0` lifted) inside the Hub.
+    #[serde(skip)]
+    pub hub_card_elevation: BTreeMap<String, Spring>,
     /// Vertical kinetic scroll and rubber-band overscroll axis for the active shell body.
     #[serde(skip)]
     pub shell_scroll: ScrollAxis,
@@ -1857,6 +2090,10 @@ impl UiState {
             hovered_id: None,
             pressed_id: None,
             icon_textures: IconTextureCache::default(),
+            hub_images: HubImageCache::default(),
+            hub_transition: Spring::with_tuning(0.0, 260.0, 26.0),
+            hub_tab_indicator: Spring::with_tuning(0.0, 320.0, 28.0),
+            hub_card_elevation: BTreeMap::new(),
             shell_scroll: ScrollAxis::default(),
             apps_scroll: ScrollAxis::default(),
             files_scroll: ScrollAxis::default(),
@@ -1949,6 +2186,196 @@ impl UiState {
             }
         }
         uploads
+    }
+
+    /// Registers a decoded straight-alpha RGBA8 logo thumbnail for SealSkin application `app_id`,
+    /// queuing a [`UiTextureUpload::Full`] upload for GPU canvases and retaining the RGBA8 buffer
+    /// as a CPU fallback thumbnail for [`crate::runtime::SelkiesUi::draw_cpu`].
+    pub fn set_hub_app_logo(
+        &mut self,
+        app_id: &str,
+        width: u32,
+        height: u32,
+        rgba_pixels: Vec<u8>,
+    ) -> u32 {
+        let tex_id = if let Some(&existing) = self.hub_images.app_logos.get(app_id) {
+            existing
+        } else {
+            let assigned = self.hub_images.next_tex_id.max(HUB_IMAGE_TEX_ID_BASE);
+            self.hub_images.next_tex_id = assigned.saturating_add(1);
+            self.hub_images
+                .app_logos
+                .insert(app_id.to_owned(), assigned);
+            assigned
+        };
+        self.hub_images.pending_releases.retain(|&id| id != tex_id);
+        self.hub_images.textures.insert(
+            tex_id,
+            UploadedIcon {
+                width,
+                height,
+                rgba: rgba_pixels,
+                uploaded_epoch: 0,
+            },
+        );
+        if !self.hub_images.pending_uploads.contains(&tex_id) {
+            self.hub_images.pending_uploads.push(tex_id);
+        }
+        tex_id
+    }
+
+    /// Registers a decoded straight-alpha RGBA8 live desktop preview screenshot for running
+    /// SealSkin session `session_id`, queuing a [`UiTextureUpload::Full`] upload for GPU canvases
+    /// and retaining the RGBA8 buffer as a CPU fallback thumbnail.
+    pub fn set_hub_session_preview(
+        &mut self,
+        session_id: &str,
+        width: u32,
+        height: u32,
+        rgba_pixels: Vec<u8>,
+    ) -> u32 {
+        let tex_id = if let Some(&existing) = self.hub_images.session_previews.get(session_id) {
+            existing
+        } else {
+            let assigned = self.hub_images.next_tex_id.max(HUB_IMAGE_TEX_ID_BASE);
+            self.hub_images.next_tex_id = assigned.saturating_add(1);
+            self.hub_images
+                .session_previews
+                .insert(session_id.to_owned(), assigned);
+            assigned
+        };
+        self.hub_images.pending_releases.retain(|&id| id != tex_id);
+        self.hub_images.textures.insert(
+            tex_id,
+            UploadedIcon {
+                width,
+                height,
+                rgba: rgba_pixels,
+                uploaded_epoch: 0,
+            },
+        );
+        if !self.hub_images.pending_uploads.contains(&tex_id) {
+            self.hub_images.pending_uploads.push(tex_id);
+        }
+        tex_id
+    }
+
+    /// Removes the cached desktop preview texture for `session_id` and schedules GPU release.
+    pub fn remove_hub_session_preview(&mut self, session_id: &str) {
+        if let Some(tex_id) = self.hub_images.session_previews.remove(session_id) {
+            self.hub_images.textures.remove(&tex_id);
+            self.hub_images.pending_uploads.retain(|&id| id != tex_id);
+            if !self.hub_images.pending_releases.contains(&tex_id) {
+                self.hub_images.pending_releases.push(tex_id);
+            }
+        }
+    }
+
+    /// Returns the valid `(texture_id, image)` pair for SealSkin application `app_id`, if cached.
+    pub fn hub_app_logo(&self, app_id: &str) -> Option<(u32, &UploadedIcon)> {
+        let &tex_id = self.hub_images.app_logos.get(app_id)?;
+        let img = self.hub_images.textures.get(&tex_id)?;
+        let expected = (img.width as usize)
+            .saturating_mul(img.height as usize)
+            .saturating_mul(4);
+        (img.width > 0 && img.height > 0 && img.rgba.len() == expected).then_some((tex_id, img))
+    }
+
+    /// Returns the valid `(texture_id, image)` pair for running session `session_id`, if cached.
+    pub fn hub_session_preview(&self, session_id: &str) -> Option<(u32, &UploadedIcon)> {
+        let &tex_id = self.hub_images.session_previews.get(session_id)?;
+        let img = self.hub_images.textures.get(&tex_id)?;
+        let expected = (img.width as usize)
+            .saturating_mul(img.height as usize)
+            .saturating_mul(4);
+        (img.width > 0 && img.height > 0 && img.rgba.len() == expected).then_some((tex_id, img))
+    }
+
+    /// Marks every cached Hub logo and session preview texture for GPU re-upload after context
+    /// loss or restoration.
+    pub fn invalidate_hub_image_uploads(&mut self) {
+        self.hub_images.epoch = self.hub_images.epoch.saturating_add(1).max(1);
+        self.hub_images.pending_uploads.clear();
+        for (&tex_id, img) in &mut self.hub_images.textures {
+            img.uploaded_epoch = 0;
+            self.hub_images.pending_uploads.push(tex_id);
+        }
+    }
+
+    /// Drains queued Hub logo and session screenshot textures into [`UiTextureUpload::Full`]
+    /// records for the active GPU frame.
+    pub fn drain_pending_hub_image_uploads(&mut self) -> Vec<UiTextureUpload> {
+        let pending = std::mem::take(&mut self.hub_images.pending_uploads);
+        let epoch = self.hub_images.epoch.max(1);
+        let mut uploads = Vec::with_capacity(pending.len());
+        for tex_id in pending {
+            if let Some(img) = self.hub_images.textures.get_mut(&tex_id) {
+                let expected_len = (img.width as usize)
+                    .saturating_mul(img.height as usize)
+                    .saturating_mul(4);
+                if img.width > 0 && img.height > 0 && img.rgba.len() == expected_len {
+                    img.uploaded_epoch = epoch;
+                    uploads.push(UiTextureUpload::Full {
+                        id: tex_id,
+                        width: img.width,
+                        height: img.height,
+                        format: UiTextureFormat::Rgba8,
+                        pixels: img.rgba.clone(),
+                    });
+                }
+            }
+        }
+        uploads
+    }
+
+    /// Drains released Hub texture identifiers so the GPU backend can free deleted screenshots.
+    pub fn drain_pending_hub_image_releases(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.hub_images.pending_releases)
+    }
+
+    /// Returns the smooth hover/focus elevation factor (`0.0..=1.0`) for Hub card `card_id`.
+    pub fn hub_card_elevation_value(&self, card_id: &str) -> f32 {
+        self.hub_card_elevation
+            .get(card_id)
+            .map_or(0.0, |spring| clamp_f32(spring.current, 0.0, 1.0))
+    }
+
+    /// Updates Hub card hover elevation spring targets so `active_card` rises toward `1.0` and
+    /// all other cards settle back to `0.0`.
+    pub fn set_hub_elevated_card(&mut self, active_card: Option<&str>) {
+        for (id, spring) in &mut self.hub_card_elevation {
+            let target = if active_card == Some(id.as_str()) {
+                1.0
+            } else {
+                0.0
+            };
+            spring.set_target(target);
+        }
+        if let Some(id) = active_card
+            && id.starts_with("hub:")
+        {
+            self.hub_card_elevation
+                .entry(id.to_owned())
+                .or_insert_with(|| Spring::with_tuning(0.0, 340.0, 26.0))
+                .set_target(1.0);
+        }
+    }
+
+    /// Advances Session Hub GPU springs (`hub_transition`, `hub_tab_indicator`, card elevation
+    /// springs, and the Hub <-> Session zoom transition) by `dt_ms`, returning `true` while any
+    /// GPU animation is still moving.
+    pub fn tick_hub_springs(&mut self, dt_ms: u32, is_gpu: bool) -> bool {
+        let dt = dt_ms as f32;
+        let mut moving = false;
+        moving |= self.hub_transition.tick(dt, is_gpu);
+        moving |= self.hub_tab_indicator.tick(dt, is_gpu);
+        moving |= self.hub.transition.tick(dt_ms, is_gpu);
+        for spring in self.hub_card_elevation.values_mut() {
+            moving |= spring.tick(dt, is_gpu);
+        }
+        self.hub_card_elevation
+            .retain(|_, spring| !(spring.is_settled() && spring.target == 0.0));
+        is_gpu && moving
     }
 
     /// Returns the application title advertised by the server's `ui_title` setting, or

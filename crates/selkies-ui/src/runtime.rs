@@ -158,6 +158,7 @@ pub struct SelkiesUi {
     active_slider: Option<SliderDrag>,
     active_scrollbar: Option<ScrollbarDrag>,
     hovered_scrollbar: Option<String>,
+    last_hub_header_click: Option<(u64, f32, f32)>,
     elapsed_ms: u64,
 }
 
@@ -172,6 +173,12 @@ impl SelkiesUi {
             state.stats_overlay.mode != StatsOverlayMode::Off,
             state.active_tab,
         );
+        state
+            .hub_transition
+            .snap(if state.is_in_hub() { 1.0 } else { 0.0 });
+        state
+            .hub_tab_indicator
+            .snap(state.hub.active_tab.index() as f32);
         let keyboard_captured = state.dashboard_open
             || state.modal != ModalKind::None
             || state.open_dropdown.is_some()
@@ -191,6 +198,7 @@ impl SelkiesUi {
             active_slider: None,
             active_scrollbar: None,
             hovered_scrollbar: None,
+            last_hub_header_click: None,
             elapsed_ms: 0,
         };
         let _ = ui.inspect();
@@ -520,6 +528,9 @@ impl SelkiesUi {
                 self.state.files.new_folder_open
                     || self.focused_id.as_deref() == Some("files:search")
             }
+            ModalKind::None => {
+                self.state.is_in_hub() && self.focused_id.as_deref() == Some("hub:search")
+            }
             _ => false,
         }
     }
@@ -595,6 +606,22 @@ impl SelkiesUi {
             .motion
             .tab_spring
             .set_target(self.state.active_tab as f32);
+        self.state
+            .hub_transition
+            .set_target(if self.state.is_in_hub() { 1.0 } else { 0.0 });
+        self.state
+            .hub_tab_indicator
+            .set_target(self.state.hub.active_tab.index() as f32);
+        let elevated_hub_card = if self.state.is_in_hub() && self.state.modal == ModalKind::None {
+            self.hovered_id
+                .as_deref()
+                .or(self.focused_id.as_deref())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        self.state
+            .set_hub_elevated_card(elevated_hub_card.as_deref());
 
         let before = (
             self.state.motion.open_spring.current,
@@ -604,10 +631,13 @@ impl SelkiesUi {
             self.state.motion.stats_spring.current,
             self.state.motion.tab_spring.current,
             self.state.motion.activator_hover.current,
+            self.state.hub_transition.current,
+            self.state.hub_tab_indicator.current,
         );
         let recording_pulse = self.state.recording.active && !self.is_completely_hidden();
         let active = self.state.motion.tick(dt_ms, is_gpu, recording_pulse);
-        if active {
+        let hub_active = self.state.tick_hub_springs(dt_ms, is_gpu);
+        if active || hub_active {
             self.clock.mark_active();
         }
         let after = (
@@ -618,15 +648,20 @@ impl SelkiesUi {
             self.state.motion.stats_spring.current,
             self.state.motion.tab_spring.current,
             self.state.motion.activator_hover.current,
+            self.state.hub_transition.current,
+            self.state.hub_tab_indicator.current,
         );
         let moved = active
+            || hub_active
             || (after.0 - before.0).abs() > f32::EPSILON
             || (after.1 - before.1).abs() > f32::EPSILON
             || (after.2 - before.2).abs() > f32::EPSILON
             || (after.3 - before.3).abs() > f32::EPSILON
             || (after.4 - before.4).abs() > f32::EPSILON
             || (after.5 - before.5).abs() > f32::EPSILON
-            || (after.6 - before.6).abs() > f32::EPSILON;
+            || (after.6 - before.6).abs() > f32::EPSILON
+            || (after.7 - before.7).abs() > f32::EPSILON
+            || (after.8 - before.8).abs() > f32::EPSILON;
 
         let prev_toasts = self.state.toasts.len();
         self.state.tick_toasts(dt_ms);
@@ -724,6 +759,14 @@ impl SelkiesUi {
         if !icon_uploads.is_empty() {
             frame.uploads.extend(icon_uploads);
         }
+        let hub_uploads = self.state.drain_pending_hub_image_uploads();
+        if !hub_uploads.is_empty() {
+            frame.uploads.extend(hub_uploads);
+        }
+        let hub_releases = self.state.drain_pending_hub_image_releases();
+        if !hub_releases.is_empty() {
+            frame.releases.extend(hub_releases);
+        }
         frame
     }
 
@@ -794,7 +837,7 @@ impl SelkiesUi {
             self.focused_id.as_deref()
         };
 
-        if self.state.is_in_hub() {
+        if self.state.is_in_hub() || (canvas.is_gpu() && self.state.hub.transition.is_active()) {
             crate::hub::draw(canvas, &self.state, &self.metrics, base_focus);
         } else {
             crate::shells::draw_active_shell(canvas, &self.state, &self.metrics, base_focus);
@@ -908,6 +951,14 @@ impl SelkiesUi {
                             self.state.files.scroll_offset = 0;
                             self.state.files_scroll.reset();
                         }
+                        self.dirty = true;
+                    }
+                    ModalKind::None
+                        if self.state.is_in_hub()
+                            && (self.state.hub.active_tab == HubTab::SealSkinApps
+                                || self.focused_id.as_deref() == Some("hub:search")) =>
+                    {
+                        self.state.hub.search_query.push_str(text);
                         self.dirty = true;
                     }
                     _ => {}
@@ -1194,8 +1245,35 @@ impl SelkiesUi {
         }
 
         let Some(hit) = self.hit_test_active(x, y).cloned() else {
+            // Empty space on the integrated Hub header initiates OS window drag on single press
+            // and toggles maximize on rapid double-click for windowed native desktop builds.
+            let caps = self.state.snapshot.capabilities;
+            if self.state.is_in_hub()
+                && self.state.modal == ModalKind::None
+                && self.state.open_dropdown.is_none()
+                && caps.is_native
+                && !caps.is_mobile
+                && self.state.snapshot.display_mode != DisplayMode::Fullscreen
+                && self
+                    .last_tree
+                    .regions
+                    .iter()
+                    .any(|r| r.label == "hub_header" && rect_contains(r.rect, x, y))
+            {
+                let is_double = self.last_hub_header_click.is_some_and(|(prev_ms, px, py)| {
+                    self.elapsed_ms.saturating_sub(prev_ms) <= 450 && (x - px).hypot(y - py) <= 8.0
+                });
+                if is_double {
+                    self.last_hub_header_click = None;
+                    return vec![UiCommand::WindowToggleMaximize];
+                }
+                self.last_hub_header_click = Some((self.elapsed_ms, x, y));
+                return vec![UiCommand::WindowStartDrag];
+            }
+            self.last_hub_header_click = None;
             return Vec::new();
         };
+        self.last_hub_header_click = None;
 
         if is_activator_id(&hit.id) {
             self.state.activator.wake();
@@ -1301,8 +1379,35 @@ impl SelkiesUi {
         }
 
         let Some(hit) = self.hit_test_active(x, y).cloned() else {
+            // Empty space on the integrated Hub header initiates OS window drag on single press
+            // and toggles maximize on rapid double-click for windowed native desktop builds.
+            let caps = self.state.snapshot.capabilities;
+            if self.state.is_in_hub()
+                && self.state.modal == ModalKind::None
+                && self.state.open_dropdown.is_none()
+                && caps.is_native
+                && !caps.is_mobile
+                && self.state.snapshot.display_mode != DisplayMode::Fullscreen
+                && self
+                    .last_tree
+                    .regions
+                    .iter()
+                    .any(|r| r.label == "hub_header" && rect_contains(r.rect, x, y))
+            {
+                let is_double = self.last_hub_header_click.is_some_and(|(prev_ms, px, py)| {
+                    self.elapsed_ms.saturating_sub(prev_ms) <= 450 && (x - px).hypot(y - py) <= 8.0
+                });
+                if is_double {
+                    self.last_hub_header_click = None;
+                    return vec![UiCommand::WindowToggleMaximize];
+                }
+                self.last_hub_header_click = Some((self.elapsed_ms, x, y));
+                return vec![UiCommand::WindowStartDrag];
+            }
+            self.last_hub_header_click = None;
             return Vec::new();
         };
+        self.last_hub_header_click = None;
         if prev_pressed.is_some() && prev_pressed.as_deref() != Some(hit.id.as_str()) {
             return Vec::new();
         }
@@ -1329,8 +1434,35 @@ impl SelkiesUi {
         }
 
         let Some(hit) = self.hit_test_active(x, y).cloned() else {
+            // Empty space on the integrated Hub header initiates OS window drag on single press
+            // and toggles maximize on rapid double-click for windowed native desktop builds.
+            let caps = self.state.snapshot.capabilities;
+            if self.state.is_in_hub()
+                && self.state.modal == ModalKind::None
+                && self.state.open_dropdown.is_none()
+                && caps.is_native
+                && !caps.is_mobile
+                && self.state.snapshot.display_mode != DisplayMode::Fullscreen
+                && self
+                    .last_tree
+                    .regions
+                    .iter()
+                    .any(|r| r.label == "hub_header" && rect_contains(r.rect, x, y))
+            {
+                let is_double = self.last_hub_header_click.is_some_and(|(prev_ms, px, py)| {
+                    self.elapsed_ms.saturating_sub(prev_ms) <= 450 && (x - px).hypot(y - py) <= 8.0
+                });
+                if is_double {
+                    self.last_hub_header_click = None;
+                    return vec![UiCommand::WindowToggleMaximize];
+                }
+                self.last_hub_header_click = Some((self.elapsed_ms, x, y));
+                return vec![UiCommand::WindowStartDrag];
+            }
+            self.last_hub_header_click = None;
             return Vec::new();
         };
+        self.last_hub_header_click = None;
         if is_activator_id(&hit.id) {
             self.state.activator.wake();
         }
@@ -1524,6 +1656,14 @@ impl SelkiesUi {
                         }
                         self.dirty = true;
                     }
+                    ModalKind::None
+                        if self.state.is_in_hub()
+                            && (self.state.hub.active_tab == HubTab::SealSkinApps
+                                || self.focused_id.as_deref() == Some("hub:search")) =>
+                    {
+                        self.state.hub.search_query.pop();
+                        self.dirty = true;
+                    }
                     _ => {}
                 }
                 Vec::new()
@@ -1547,7 +1687,10 @@ impl SelkiesUi {
                         && matches!(
                             self.focused_id.as_deref(),
                             Some("files:search" | "files:mkdir_input")
-                        )) =>
+                        ))
+                    || (self.state.modal == ModalKind::None
+                        && self.state.is_in_hub()
+                        && self.focused_id.as_deref() == Some("hub:search")) =>
             {
                 match self.state.modal {
                     ModalKind::CommandPalette => self.state.palette_query.push(' '),
@@ -1562,6 +1705,9 @@ impl SelkiesUi {
                             self.state.files.search_query.push(' ');
                             self.state.files.scroll_offset = 0;
                         }
+                    }
+                    ModalKind::None if self.state.is_in_hub() => {
+                        self.state.hub.search_query.push(' ');
                     }
                     _ => {}
                 }
@@ -1587,6 +1733,14 @@ impl SelkiesUi {
                             self.state.files.search_query.push(ch);
                             self.state.files.scroll_offset = 0;
                         }
+                        self.dirty = true;
+                    }
+                    ModalKind::None
+                        if self.state.is_in_hub()
+                            && (self.state.hub.active_tab == HubTab::SealSkinApps
+                                || self.focused_id.as_deref() == Some("hub:search")) =>
+                    {
+                        self.state.hub.search_query.push(ch);
                         self.dirty = true;
                     }
                     _ => {}
@@ -1668,6 +1822,12 @@ impl SelkiesUi {
             self.sync_focus_after_transition();
             return Vec::new();
         }
+        if self.state.is_in_hub() && !self.state.hub.search_query.is_empty() {
+            self.state.hub.search_query.clear();
+            self.dirty = true;
+            self.sync_focus_after_transition();
+            return Vec::new();
+        }
         if !self.state.is_in_hub() && self.state.dashboard_open {
             self.state.dashboard_open = false;
             self.state.activator.wake();
@@ -1705,6 +1865,9 @@ impl SelkiesUi {
             };
             self.state.hub.active_tab = order[next];
             self.state.hub.selected_index = 0;
+            self.state
+                .hub_tab_indicator
+                .set_target(self.state.hub.active_tab.index() as f32);
         } else {
             let cur = self.state.active_tab % DASHBOARD_TAB_COUNT;
             self.state.active_tab = if delta >= 0 {
@@ -2316,24 +2479,40 @@ fn seed_demo_hub(state: &mut UiState) {
                 name: "Firefox".to_owned(),
                 category: "Browser".to_owned(),
                 running_count: 1,
+                logo_path: Some("/icons/firefox.png".to_owned()),
+                nvidia_support: true,
+                url_support: true,
+                dri3_support: true,
             },
             SealSkinAppCard {
                 id: "vscode".to_owned(),
                 name: "VS Code".to_owned(),
                 category: "Development".to_owned(),
                 running_count: 1,
+                logo_path: Some("/icons/vscode.png".to_owned()),
+                nvidia_support: false,
+                url_support: false,
+                dri3_support: true,
             },
             SealSkinAppCard {
                 id: "blender".to_owned(),
                 name: "Blender".to_owned(),
                 category: "3D Studio".to_owned(),
                 running_count: 0,
+                logo_path: Some("/icons/blender.png".to_owned()),
+                nvidia_support: true,
+                url_support: false,
+                dri3_support: true,
             },
             SealSkinAppCard {
                 id: "steam".to_owned(),
                 name: "Steam Big Picture".to_owned(),
                 category: "Gaming".to_owned(),
                 running_count: 0,
+                logo_path: Some("/icons/steam.png".to_owned()),
+                nvidia_support: true,
+                url_support: false,
+                dri3_support: true,
             },
         ],
         running: vec![

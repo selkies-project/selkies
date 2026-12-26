@@ -1202,13 +1202,14 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
     let btn_y = rect[1] + (rect[3] - btn_h) * 0.5;
     let gap = TIGHT_GAP;
 
-    let (w_search, w_hide) = if icon_only {
+    let show_hub = ctx.state.snapshot.capabilities.supports_sealskin_hub && rect[2] >= 220.0;
+    let (w_hub, w_search, w_hide) = if icon_only {
         let w = if ctx.is_touch() { MIN_TOUCH_PX } else { 38.0 };
-        (w, w)
+        (if show_hub { w } else { 0.0 }, w, w)
     } else {
-        (98.0, 76.0)
+        (if show_hub { 78.0 } else { 0.0 }, 98.0, 76.0)
     };
-    let right_w = w_search + w_hide + gap;
+    let right_w = w_search + w_hide + gap + if show_hub { w_hub + gap } else { 0.0 };
     let left_w = (rect[2] - right_w - 10.0).max(80.0);
 
     let orb_sz = if icon_only { 32.0 } else { 34.0 };
@@ -1306,6 +1307,22 @@ fn draw_header(canvas: &mut Canvas, ctx: &DrawCtx<'_>, parent_bg: Color, rect: [
     );
 
     let mut bx = rect[0] + rect[2] - right_w;
+    if show_hub {
+        draw_header_pill(
+            canvas,
+            ctx,
+            parent_bg,
+            HeaderPill {
+                id: "session:return_hub",
+                icon: icon::LAYERS,
+                label: if icon_only { "" } else { "Hub" },
+                accessible: "Return to Session Hub",
+                rect: [bx, btn_y, w_hub, btn_h],
+                focused: ctx.focused_id == Some("session:return_hub"),
+            },
+        );
+        bx += w_hub + gap;
+    }
     draw_header_pill(
         canvas,
         ctx,

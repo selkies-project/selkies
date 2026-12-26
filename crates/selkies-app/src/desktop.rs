@@ -4,15 +4,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Multi-window borderless `winit` + `softbuffer` desktop application host.
+//! Multi-window borderless `winit` desktop application host with hardware-accelerated OpenGL
+//! rendering and automatic `softbuffer` CPU fallback.
 //!
 //! [`run_desktop_app`] opens a borderless, resizable primary window (`1280x800` default,
 //! `with_decorations(false)`) hosting [`FrontController`], [`ChromeState`], [`AudioEngine`], and
 //! [`GamepadEngine`], and spawns a second borderless OS window for `display2` whenever the user
-//! triggers `LaunchSecondDisplay`. All video decoding and network I/O run asynchronously on Tokio
-//! while the main thread composites letterboxed video, PNG still-screen overlays, `selkies-ui`,
-//! and hover-reveal top chrome directly into `softbuffer`'s `0x00RRGGBB` pixel buffer with zero
-//! per-frame allocations.
+//! triggers `LaunchSecondDisplay`. On Linux and Windows, the primary window prefers hardware
+//! OpenGL via [`crate::gpu_gl::GlPresenter`] (driving full GPU animations through
+//! `SelkiesUi::draw_gpu()`, GPU video/still texture compositing, and mipmapped textures) and falls
+//! back seamlessly to `softbuffer` CPU compositing when no hardware OpenGL context is available.
+//! In Hub mode the floating top chrome bar stays disabled so the Hub's integrated client-side
+//! decorations handle window controls while 8-edge borderless resizing stays active; in Streaming
+//! mode the `10px` top-edge hover bar reveals a left-side `[Hub]` button, session title,
+//! grab-hotkey badge, and window controls.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -33,6 +38,7 @@ use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{
     ClientConfig, DisplayPosition, StillTileUpdate, TlsPolicy, TransportEvent,
 };
+use selkies_ui::batch::UiFrame;
 use selkies_ui::contract::{ClientCapabilities, InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
 use selkies_ui::input::{
@@ -50,7 +56,9 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
+use winit::window::{
+    CursorGrabMode, CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId,
+};
 
 use crate::audio_io::{AudioEngine, enumerate_audio_devices};
 use crate::chrome::{
@@ -59,6 +67,13 @@ use crate::chrome::{
 };
 use crate::front::{FrontController, FrontMode, SealSkinLaunchConfig, WindowAction};
 use crate::gamepad_io::GamepadEngine;
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_family = "wasm"
+)))]
+use crate::gpu_gl::{GlPresentFrame, GlPresenter};
 use crate::vault::{ClientVault, resolve_data_dir};
 
 /// Default logical width of the primary desktop window.
@@ -101,11 +116,26 @@ pub struct DesktopLaunchConfig {
     pub grab_shortcut: Option<String>,
 }
 
-/// Primary window state wrapping `winit::Window`, `softbuffer::Surface`, and borderless chrome.
+/// Active presentation backend for the primary desktop window.
+enum WindowRenderer {
+    /// Hardware-accelerated OpenGL / OpenGL ES presentation (`glutin` + `glow`).
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_family = "wasm"
+    )))]
+    Gl(Box<GlPresenter>),
+    /// Pure-CPU `softbuffer` presentation fallback.
+    Softbuffer(softbuffer::Surface<Arc<Window>, Arc<Window>>),
+}
+
+/// Primary window state wrapping `winit::Window`, [`WindowRenderer`], and borderless chrome.
 struct PrimaryWindow {
     window: Arc<Window>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    renderer: WindowRenderer,
     chrome: ChromeState,
+    cached_ui_frame: Option<UiFrame>,
     ui_surface: Option<CpuSurface>,
     chrome_rgba: Vec<u8>,
     still_scratch: Vec<u8>,
@@ -113,6 +143,22 @@ struct PrimaryWindow {
     mouse_buttons: u32,
     modifiers: ModifiersState,
     cursor_grabbed: bool,
+}
+
+impl PrimaryWindow {
+    /// Returns `true` when this window is driven by the hardware OpenGL presenter.
+    const fn is_gpu(&self) -> bool {
+        match self.renderer {
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_family = "wasm"
+            )))]
+            WindowRenderer::Gl(_) => true,
+            WindowRenderer::Softbuffer(_) => false,
+        }
+    }
 }
 
 /// Secondary display (`display2`) window state with its own background WebSocket session.
@@ -270,15 +316,62 @@ impl DesktopApp {
         }
     }
 
+    fn create_primary_window_and_renderer(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+    ) -> (Option<Arc<Window>>, Option<WindowRenderer>) {
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_family = "wasm"
+        )))]
+        {
+            match GlPresenter::new(event_loop, attrs.clone()) {
+                Ok((window, gl)) => {
+                    log::info!(
+                        target: "desktop",
+                        "hardware OpenGL renderer active: {} ({})",
+                        gl.renderer_name(),
+                        gl.version_string(),
+                    );
+                    return (Some(window), Some(WindowRenderer::Gl(Box::new(gl))));
+                }
+                Err(err) => {
+                    log::info!(
+                        target: "desktop",
+                        "OpenGL unavailable ({err}); using softbuffer CPU renderer",
+                    );
+                }
+            }
+        }
+
+        let Ok(raw_win) = event_loop.create_window(attrs) else {
+            log::error!(target: "desktop", "failed to create primary borderless window");
+            return (None, None);
+        };
+        let window = Arc::new(raw_win);
+        let Ok(ctx) = softbuffer::Context::new(Arc::clone(&window)) else {
+            log::error!(target: "desktop", "failed to initialize softbuffer context");
+            return (None, None);
+        };
+        let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&window)) else {
+            log::error!(target: "desktop", "failed to initialize softbuffer surface");
+            return (None, None);
+        };
+        self.softbuffer_ctx = Some(ctx);
+        #[cfg(target_os = "macos")]
+        log::info!(target: "desktop", "using softbuffer CPU renderer");
+        (Some(window), Some(WindowRenderer::Softbuffer(surface)))
+    }
+
     fn spawn_secondary_window(
         &mut self,
         event_loop: &ActiveEventLoop,
         direction: DisplayPosition,
         mut config: ClientConfig,
     ) {
-        let Some(ctx) = self.softbuffer_ctx.as_ref() else {
-            return;
-        };
         let attrs = Window::default_attributes()
             .with_title("Selkies - Display 2")
             .with_decorations(false)
@@ -289,6 +382,21 @@ impl DesktopApp {
             return;
         };
         let window = Arc::new(raw_win);
+        if self.softbuffer_ctx.is_none() {
+            match softbuffer::Context::new(Arc::clone(&window)) {
+                Ok(ctx) => self.softbuffer_ctx = Some(ctx),
+                Err(err) => {
+                    log::warn!(
+                        target: "desktop",
+                        "failed to create softbuffer context for display2: {err}"
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(ctx) = self.softbuffer_ctx.as_ref() else {
+            return;
+        };
         let Ok(surface) = softbuffer::Surface::new(ctx, Arc::clone(&window)) else {
             log::warn!(target: "desktop", "failed to create softbuffer surface for display2");
             return;
@@ -367,7 +475,8 @@ impl DesktopApp {
             "Selkies - Display 2",
             self.front.grab.shortcut().display_label(),
         );
-        chrome.pinned_visible = false;
+        chrome.show_hub_button = false;
+        chrome.set_in_session(true);
 
         let win_id = window.id();
         window.request_redraw();
@@ -395,19 +504,10 @@ impl DesktopApp {
             return;
         };
         let size = primary.window.inner_size();
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
+        if size.width == 0 || size.height == 0 {
             return;
-        };
+        }
         let scale = primary.window.scale_factor() as f32;
-
-        if primary.surface.resize(nw, nh).is_err() {
-            return;
-        }
-
-        if self.front.ui.changed() || primary.ui_surface.is_none() {
-            primary.ui_surface = Some(self.front.ui.draw_cpu());
-        }
 
         let (cw, ch) = primary
             .chrome
@@ -418,31 +518,77 @@ impl DesktopApp {
             width: frame.width,
             height: frame.height,
         });
-        let ui_ref = primary.ui_surface.as_ref().map(|surf| RgbaImageRef {
-            pixels: &surf.pixels,
-            width: surf.width,
-            height: surf.height,
-        });
         let chrome_ref = (cw > 0 && ch > 0).then_some(RgbaImageRef {
             pixels: &primary.chrome_rgba,
             width: cw,
             height: ch,
         });
 
-        let Ok(mut buffer) = primary.surface.buffer_mut() else {
-            return;
-        };
-        composite_frame(
-            video_ref,
-            Some(&self.front.still_overlay),
-            ui_ref,
-            chrome_ref,
-            size.width,
-            size.height,
-            &mut buffer,
-            &mut primary.still_scratch,
-        );
-        let _ = buffer.present();
+        match &mut primary.renderer {
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_family = "wasm"
+            )))]
+            WindowRenderer::Gl(gl) => {
+                if self.front.ui.changed() || primary.cached_ui_frame.is_none() {
+                    primary.cached_ui_frame = Some(self.front.ui.draw_gpu());
+                }
+                let present_res = gl.present(GlPresentFrame {
+                    fb_width: size.width,
+                    fb_height: size.height,
+                    logical_width: self.front.ui.metrics.width,
+                    logical_height: self.front.ui.metrics.height,
+                    video_rgba: video_ref,
+                    still_overlay: Some(&self.front.still_overlay),
+                    ui_frame: primary.cached_ui_frame.as_ref(),
+                    chrome_rgba: chrome_ref,
+                });
+                if let Err(err) = present_res {
+                    log::warn!(target: "desktop", "OpenGL present error: {err}");
+                }
+                // Texture uploads and releases are consumed on the frame they are emitted; clear
+                // them so video-only redraws reuse the cached draw commands without re-uploading.
+                if let Some(cached) = primary.cached_ui_frame.as_mut() {
+                    cached.uploads.clear();
+                    cached.releases.clear();
+                }
+            }
+            WindowRenderer::Softbuffer(surface) => {
+                let (Some(nw), Some(nh)) =
+                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                else {
+                    return;
+                };
+                if surface.resize(nw, nh).is_err() {
+                    return;
+                }
+                if self.front.ui.changed() || primary.ui_surface.is_none() {
+                    primary.ui_surface = Some(self.front.ui.draw_cpu());
+                }
+                let ui_ref = primary.ui_surface.as_ref().map(|surf| RgbaImageRef {
+                    pixels: &surf.pixels,
+                    width: surf.width,
+                    height: surf.height,
+                });
+                let Ok(mut buffer) = surface.buffer_mut() else {
+                    return;
+                };
+                composite_frame(
+                    video_ref,
+                    Some(&self.front.still_overlay),
+                    ui_ref,
+                    chrome_ref,
+                    size.width,
+                    size.height,
+                    &mut buffer,
+                    &mut primary.still_scratch,
+                );
+                primary.window.pre_present_notify();
+                let _ = buffer.present();
+            }
+        }
     }
 
     fn render_secondary(&mut self, win_id: WindowId) {
@@ -500,6 +646,15 @@ impl DesktopApp {
             }
             WindowEvent::Resized(phys) => {
                 if let Some(p) = self.primary.as_mut() {
+                    #[cfg(not(any(
+                        target_os = "android",
+                        target_os = "ios",
+                        target_os = "macos",
+                        target_family = "wasm"
+                    )))]
+                    if let WindowRenderer::Gl(gl) = &mut p.renderer {
+                        gl.resize(phys.width, phys.height);
+                    }
                     let scale = p.window.scale_factor() as f32;
                     let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
                         .round()
@@ -785,6 +940,23 @@ impl DesktopApp {
             }
             ChromeClickAction::Button(btn) => {
                 match btn {
+                    ChromeButton::ReturnToHub => {
+                        // Return to the Session Hub without tearing down the active remote session.
+                        let release_verb = self
+                            .front
+                            .grab
+                            .on_focus_lost()
+                            .unwrap_or_else(encoder::key_release_all);
+                        self.front.send_control(release_verb);
+                        apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
+                        p.chrome.grabbed = false;
+                        p.chrome.set_in_session(false);
+                        self.front.mode = FrontMode::Hub;
+                        self.front.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                        self.front.ui.mark_dirty();
+                        self.prev_mode = FrontMode::Hub;
+                        p.window.request_redraw();
+                    }
                     ChromeButton::Fullscreen => {
                         let next = p.window.fullscreen().is_none();
                         p.window.set_fullscreen(if next {
@@ -976,6 +1148,9 @@ impl DesktopApp {
                                 sec.chrome.maximized = next;
                                 return;
                             }
+                            ChromeClickAction::Button(ChromeButton::ReturnToHub) => {
+                                return;
+                            }
                             ChromeClickAction::Button(ChromeButton::Close) => {
                                 close_secondary = true;
                             }
@@ -1055,19 +1230,8 @@ impl ApplicationHandler for DesktopApp {
                 DEFAULT_WINDOW_HEIGHT,
             ));
 
-        let Ok(raw_win) = event_loop.create_window(attrs) else {
-            log::error!(target: "desktop", "failed to create primary borderless window");
-            event_loop.exit();
-            return;
-        };
-        let window = Arc::new(raw_win);
-        let Ok(ctx) = softbuffer::Context::new(Arc::clone(&window)) else {
-            log::error!(target: "desktop", "failed to initialize softbuffer context");
-            event_loop.exit();
-            return;
-        };
-        let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&window)) else {
-            log::error!(target: "desktop", "failed to initialize softbuffer surface");
+        let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
+        let Some((window, renderer)) = window.zip(renderer) else {
             event_loop.exit();
             return;
         };
@@ -1076,7 +1240,8 @@ impl ApplicationHandler for DesktopApp {
             self.front.stream_title(),
             self.front.grab.shortcut().display_label(),
         );
-        chrome.pinned_visible = self.front.mode == FrontMode::Hub;
+        chrome.show_hub_button = true;
+        chrome.set_in_session(self.front.mode == FrontMode::Streaming);
 
         if self.launch.fullscreen {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -1095,11 +1260,11 @@ impl ApplicationHandler for DesktopApp {
         self.front.on_window_resized(lw, lh, scale);
         window.request_redraw();
 
-        self.softbuffer_ctx = Some(ctx);
         self.primary = Some(PrimaryWindow {
             window,
-            surface,
+            renderer,
             chrome,
+            cached_ui_frame: None,
             ui_surface: None,
             chrome_rgba: Vec::new(),
             still_scratch: Vec::new(),
@@ -1164,16 +1329,18 @@ impl ApplicationHandler for DesktopApp {
             .min(100);
         self.last_tick = now;
 
+        let is_gpu = self.primary.as_ref().is_some_and(PrimaryWindow::is_gpu);
         let mut primary_dirty = self.front.poll_session_events();
-        if self.front.ui.tick(dt_ms, false) {
+        if self.front.ui.tick(dt_ms, is_gpu) {
             primary_dirty = true;
         }
 
-        // Sync chrome auto-hide pinning and automatic keyboard grab on Hub <-> Streaming transition.
+        // Sync Hub-vs-Session CSD split and automatic keyboard grab on Hub <-> Streaming change.
         if self.front.mode != self.prev_mode {
             let streaming = self.front.mode == FrontMode::Streaming;
             if let Some(p) = self.primary.as_mut() {
-                p.chrome.pinned_visible = !streaming;
+                p.chrome.show_hub_button = true;
+                p.chrome.set_in_session(streaming);
                 if streaming {
                     // Enable keyboard capture by default when entering a live stream so typing
                     // works immediately and Ctrl+Alt+G cleanly releases it.
@@ -1184,8 +1351,11 @@ impl ApplicationHandler for DesktopApp {
                     self.front.grab.set_fullscreen(fs);
                     p.chrome.grabbed = true;
                 } else {
-                    self.audio.reset();
+                    apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
                     p.chrome.grabbed = false;
+                    if !self.front.has_active_session() {
+                        self.audio.reset();
+                    }
                 }
             }
             self.prev_mode = self.front.mode.clone();
@@ -1209,7 +1379,10 @@ impl ApplicationHandler for DesktopApp {
 
         self.process_window_actions(event_loop);
 
-        if primary_dirty && let Some(p) = self.primary.as_ref() {
+        let animating = self.front.ui.clock.is_active();
+        if (primary_dirty || self.front.ui.changed() || animating)
+            && let Some(p) = self.primary.as_ref()
+        {
             p.window.request_redraw();
         }
 
@@ -1230,8 +1403,8 @@ impl ApplicationHandler for DesktopApp {
             }
         }
 
-        // Zero-poll idle scheduling when in Hub; bounded poll cadence when streaming.
-        if self.front.has_active_session() || !self.secondaries.is_empty() {
+        // Smooth 8ms cadence while GPU animations are active or streaming; zero-poll when idle.
+        if animating || self.front.has_active_session() || !self.secondaries.is_empty() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + STREAMING_POLL_INTERVAL));
         } else if let Some(wake_ms) = self.front.ui.next_wake_ms() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(

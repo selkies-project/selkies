@@ -1151,14 +1151,16 @@ fn draw_mobile_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) 
     let close_w = (if touch { TOUCH_HIT_PX } else { 36.0 }).min(inner_w);
     let wide_hdr = inner_w >= 540.0;
     if wide_hdr {
+        let show_hub = aura.state.snapshot.capabilities.supports_sealskin_hub;
+        let hub_w = if show_hub { 76.0 } else { 0.0 };
         let tune_w = 128.0;
         let theme_w = 84.0;
         let stats_w = if aura.r.stats { 88.0 } else { 0.0 };
-        let extra = if stats_w > 0.0 {
+        let extra = (if stats_w > 0.0 {
             stats_w + TIGHT_GAP
         } else {
             0.0
-        };
+        }) + (if hub_w > 0.0 { hub_w + TIGHT_GAP } else { 0.0 });
         let right_w = theme_w + extra + tune_w + close_w + TIGHT_GAP * 2.0;
         let brand_w = (inner_w - right_w - GAP).max(0.0);
         if brand_w >= 64.0 {
@@ -1171,6 +1173,24 @@ fn draw_mobile_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) 
             );
         }
         let mut bx = (inner_x + inner_w - right_w).max(inner_x);
+        if show_hub {
+            draw_glass_chip(
+                canvas,
+                aura,
+                glass_bg,
+                [bx, hdr_y, hub_w, hdr_h],
+                &ChipSpec {
+                    id: "session:return_hub",
+                    role: ElementRole::Button,
+                    label: "Hub".to_owned(),
+                    icon_glyph: Some(icon::LAYERS),
+                    active: false,
+                    danger: false,
+                    dot_color: None,
+                },
+            );
+            bx += hub_w + TIGHT_GAP;
+        }
         draw_glass_chip(
             canvas,
             aura,
@@ -1230,15 +1250,22 @@ fn draw_mobile_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) 
             "close_dashboard",
         );
     } else {
+        let show_hub = aura.state.snapshot.capabilities.supports_sealskin_hub && inner_w >= 290.0;
+        let hub_w = if show_hub {
+            if touch { 62.0 } else { 58.0 }
+        } else {
+            0.0
+        };
         let tune_w = if inner_w >= 260.0 {
-            118.0
+            if show_hub { 94.0 } else { 118.0 }
         } else if inner_w >= 170.0 {
             92.0
         } else {
             0.0
         };
         if tune_w > 0.0 {
-            let right_w = tune_w + TIGHT_GAP + close_w;
+            let right_w =
+                (if show_hub { hub_w + TIGHT_GAP } else { 0.0 }) + tune_w + TIGHT_GAP + close_w;
             let brand_w = (inner_w - right_w - GAP).max(0.0);
             if brand_w >= 64.0 {
                 draw_brand_lockup(
@@ -1249,11 +1276,33 @@ fn draw_mobile_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) 
                     true,
                 );
             }
-            let tune_x = inner_x + inner_w - right_w;
+            let mut bx = inner_x + inner_w - right_w;
+            if show_hub {
+                draw_glass_chip(
+                    canvas,
+                    aura,
+                    glass_bg,
+                    [bx, hdr_y, hub_w, hdr_h],
+                    &ChipSpec {
+                        id: "session:return_hub",
+                        role: ElementRole::Button,
+                        label: "Hub".to_owned(),
+                        icon_glyph: if inner_w >= 360.0 {
+                            Some(icon::LAYERS)
+                        } else {
+                            None
+                        },
+                        active: false,
+                        danger: false,
+                        dot_color: None,
+                    },
+                );
+                bx += hub_w + TIGHT_GAP;
+            }
             draw_pearl_cta_button(
                 canvas,
                 aura,
-                [tune_x, hdr_y, tune_w, hdr_h],
+                [bx, hdr_y, tune_w, hdr_h],
                 "drawer:toggle",
                 if tune_w >= 110.0 {
                     "Tune Manually"
@@ -1266,7 +1315,7 @@ fn draw_mobile_capsule(canvas: &mut Canvas, aura: &AuraCtx<'_>, rect: [f32; 4]) 
                 canvas,
                 aura,
                 glass_bg,
-                [tune_x + tune_w + TIGHT_GAP, hdr_y, close_w, hdr_h],
+                [bx + tune_w + TIGHT_GAP, hdr_y, close_w, hdr_h],
                 "close_dashboard",
             );
         } else {
@@ -1755,13 +1804,19 @@ fn draw_desktop_header(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color
     let btn_h = if touch { TOUCH_HIT_PX } else { 34.0 };
     let btn_y = rect[1] + (rect[3] - btn_h) * 0.5;
     let close_w = if touch { TOUCH_HIT_PX } else { 34.0 };
+    let show_hub = aura.state.snapshot.capabilities.supports_sealskin_hub;
+    let hub_w = if show_hub {
+        if touch { 84.0 } else { 76.0 }
+    } else {
+        0.0
+    };
     let tune_label = if aura.state.drawer_open {
         "Hide Controls"
     } else {
         "Tune Manually"
     };
     let tune_w = if touch { 148.0 } else { 132.0 };
-    let right_w = tune_w + GAP + close_w;
+    let right_w = (if show_hub { hub_w + GAP } else { 0.0 }) + tune_w + GAP + close_w;
     let brand_w = (rect[2] - right_w - 12.0).max(120.0);
 
     draw_brand_lockup(
@@ -1772,17 +1827,36 @@ fn draw_desktop_header(canvas: &mut Canvas, aura: &AuraCtx<'_>, parent_bg: Color
         false,
     );
 
-    let tune_x = rect[0] + rect[2] - right_w;
+    let mut bx = rect[0] + rect[2] - right_w;
+    if show_hub {
+        draw_glass_chip(
+            canvas,
+            aura,
+            parent_bg,
+            [bx, btn_y, hub_w, btn_h],
+            &ChipSpec {
+                id: "session:return_hub",
+                role: ElementRole::Button,
+                label: "Hub".to_owned(),
+                icon_glyph: Some(icon::LAYERS),
+                active: false,
+                danger: false,
+                dot_color: None,
+            },
+        );
+        bx += hub_w + GAP;
+    }
+
     draw_pearl_cta_button(
         canvas,
         aura,
-        [tune_x, btn_y, tune_w, btn_h],
+        [bx, btn_y, tune_w, btn_h],
         "drawer:toggle",
         tune_label,
         aura.state.drawer_open,
     );
 
-    let close_x = tune_x + tune_w + GAP;
+    let close_x = bx + tune_w + GAP;
     draw_icon_close_button(
         canvas,
         aura,

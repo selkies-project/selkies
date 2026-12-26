@@ -6324,19 +6324,64 @@ pub fn dispatch_action_with_rect(
                 state.drawer_open = false;
                 state.modal = ModalKind::None;
                 state.open_dropdown = None;
+                state.screen_placement.open = false;
                 state.snapshot.input_ownership = InputOwnership::Hub;
+                state.motion.open_spring.set_target(0.0);
+                state.motion.drawer_spring.set_target(0.0);
+                state.hub_transition.set_target(1.0);
+                let prev_origin = state.hub.transition.origin_rect;
+                let prev_target = state.hub.transition.session_id_or_app_id.clone();
+                state
+                    .hub
+                    .transition
+                    .start_zoom_out(prev_origin, prev_target);
                 cmds.push(UiCommand::SetInputOwnership(InputOwnership::Hub));
             }
             return cmds;
         }
-        "hub:resume" => {
+        "session:return_hub" => {
+            if state.snapshot.capabilities.supports_sealskin_hub {
+                state.dashboard_open = false;
+                state.drawer_open = false;
+                state.modal = ModalKind::None;
+                state.open_dropdown = None;
+                state.screen_placement.open = false;
+                state.snapshot.input_ownership = InputOwnership::Hub;
+                state.motion.open_spring.set_target(0.0);
+                state.motion.drawer_spring.set_target(0.0);
+                state.motion.modal_spring.set_target(0.0);
+                state.motion.dropdown_spring.set_target(0.0);
+                state.hub_transition.set_target(1.0);
+                let prev_origin = state.hub.transition.origin_rect;
+                let prev_target = state.hub.transition.session_id_or_app_id.clone();
+                state
+                    .hub
+                    .transition
+                    .start_zoom_out(prev_origin, prev_target);
+                cmds.push(UiCommand::ReturnToHub);
+            }
+            return cmds;
+        }
+        "hub:resume" | "hub:resume_session" => {
             if matches!(
                 state.snapshot.status,
                 ConnectionStatus::Connected | ConnectionStatus::Reconnecting
             ) {
+                state.dashboard_open = false;
+                state.drawer_open = false;
                 state.modal = ModalKind::None;
                 state.open_dropdown = None;
                 state.snapshot.input_ownership = InputOwnership::Streaming;
+                state.hub_transition.set_target(0.0);
+                let target = if state.hub.transition.session_id_or_app_id.is_empty() {
+                    "active_session".to_owned()
+                } else {
+                    state.hub.transition.session_id_or_app_id.clone()
+                };
+                state
+                    .hub
+                    .transition
+                    .start_zoom_in(crate::contract::Rect::from_f32(anchor_rect), target);
                 cmds.push(UiCommand::SetInputOwnership(InputOwnership::Streaming));
             }
             return cmds;
@@ -6604,7 +6649,7 @@ pub fn dispatch_action_with_rect(
     }
 
     if let Some(rest) = id.strip_prefix("hub:") {
-        return dispatch_hub_action(rest, state);
+        return dispatch_hub_action(rest, anchor_rect, state);
     }
 
     if let Some(action) = id.strip_prefix("modal:action:") {
@@ -6886,9 +6931,37 @@ fn resolve_pair_target(state: &UiState) -> String {
         .unwrap_or_else(|| "https://selkies.local:8080".to_owned())
 }
 
-/// Handles Session Hub tab switching, direct host connect, and SealSkin launch/reattach/stop/pair.
-fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
+/// Handles Session Hub tab switching, window CSD buttons, refresh, search, direct host connect,
+/// and SealSkin launch/reattach/stop/pair actions.
+fn dispatch_hub_action(rest: &str, anchor_rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
     let mut cmds = Vec::new();
+    match rest {
+        "refresh" => {
+            cmds.push(UiCommand::HubRefresh);
+            return cmds;
+        }
+        "win_min" => {
+            cmds.push(UiCommand::WindowMinimize);
+            return cmds;
+        }
+        "win_max" => {
+            cmds.push(UiCommand::WindowToggleMaximize);
+            return cmds;
+        }
+        "win_close" => {
+            cmds.push(UiCommand::WindowClose);
+            return cmds;
+        }
+        "search" => {
+            return cmds;
+        }
+        "search_clear" => {
+            state.hub.search_query.clear();
+            return cmds;
+        }
+        _ => {}
+    }
+
     if let Some(tab_str) = rest.strip_prefix("tab:") {
         state.hub.active_tab = match tab_str {
             "0" => HubTab::DirectHosts,
@@ -6898,6 +6971,9 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
             _ => state.hub.active_tab,
         };
         state.hub.selected_index = 0;
+        state
+            .hub_tab_indicator
+            .set_target(state.hub.active_tab.index() as f32);
         return cmds;
     }
 
@@ -6915,6 +6991,10 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
                     .then(|| (trimmed.to_owned(), trimmed.to_owned()))
             });
         if let Some((url, name)) = matched {
+            state
+                .hub
+                .transition
+                .start_zoom_in(crate::contract::Rect::from_f32(anchor_rect), host_id);
             cmds.push(UiCommand::HubConnectDirect {
                 url,
                 username: None,
@@ -6944,6 +7024,10 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
             None
         };
         if let Some(app_name) = launched_name {
+            state
+                .hub
+                .transition
+                .start_zoom_in(crate::contract::Rect::from_f32(anchor_rect), app_id);
             cmds.push(UiCommand::HubLaunchApp {
                 app_id: app_id.to_owned(),
             });
@@ -6953,6 +7037,10 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
     }
 
     if let Some(session_id) = rest.strip_prefix("reattach:") {
+        state
+            .hub
+            .transition
+            .start_zoom_in(crate::contract::Rect::from_f32(anchor_rect), session_id);
         cmds.push(UiCommand::HubAttachSession {
             session_id: session_id.to_owned(),
         });
@@ -6969,6 +7057,7 @@ fn dispatch_hub_action(rest: &str, state: &mut UiState) -> Vec<UiCommand> {
         if let Some(ws) = state.hub.sealskin.as_mut() {
             ws.running.retain(|s| s.session_id != session_id);
         }
+        state.remove_hub_session_preview(session_id);
         cmds.push(UiCommand::HubStopSession {
             session_id: session_id.to_owned(),
         });
@@ -8178,6 +8267,10 @@ mod tests {
                 name: "Firefox".to_owned(),
                 category: "Browser".to_owned(),
                 running_count: 0,
+                logo_path: Some("/icons/firefox.png".to_owned()),
+                nvidia_support: true,
+                url_support: true,
+                dri3_support: true,
             }],
             running: vec![RunningSessionCard {
                 session_id: "sess-42".to_owned(),

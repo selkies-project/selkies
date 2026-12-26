@@ -1076,10 +1076,39 @@ fn draw_mobile_pinned_header(
     let close_w =
         (if is_landscape { 76.0_f32 } else { 64.0_f32 }).min((rect[2] - pad_x * 2.0).max(24.0));
     let search_w = if is_landscape { 72.0_f32 } else { 56.0_f32 };
+    let hub_w = if is_landscape { 68.0_f32 } else { 54.0_f32 };
 
     let close_x = (rect[0] + rect[2] - pad_x - close_w).max(rect[0] + pad_x);
     let show_search = close_x - GAP - search_w >= rect[0] + pad_x + 48.0;
     let search_x = close_x - GAP - search_w;
+    let hub_anchor = if show_search { search_x } else { close_x };
+    let hub_x = hub_anchor - GAP - hub_w;
+    let show_hub =
+        state.snapshot.capabilities.supports_sealskin_hub && hub_x >= rect[0] + pad_x + 48.0;
+
+    if show_hub {
+        draw_pill_button(
+            canvas,
+            ctx,
+            panel_bg,
+            [hub_x, btn_y, hub_w, eff_btn_h],
+            "session:return_hub",
+            "Hub",
+            PillStyle {
+                role: ElementRole::Button,
+                focused: ctx.focused_id == Some("session:return_hub"),
+                active: false,
+                danger: false,
+                emerald: false,
+                icon: if is_landscape {
+                    Some(icons::ui::LAYERS)
+                } else {
+                    None
+                },
+                font_size: 11.0,
+            },
+        );
+    }
 
     if show_search {
         draw_pill_button(
@@ -1123,7 +1152,9 @@ fn draw_mobile_pinned_header(
         },
     );
 
-    let mut right_edge = if show_search {
+    let mut right_edge = if show_hub {
+        hub_x - 8.0
+    } else if show_search {
         search_x - 8.0
     } else {
         close_x - 8.0
@@ -3100,10 +3131,35 @@ fn draw_top_status_bar(canvas: &mut Canvas, ctx: &PulseCtx<'_>, rect: [f32; 4]) 
     })
     .min((rect[2] - pad_x * 2.0).max(24.0));
     let search_w = if ctx.metrics.touch { 82.0 } else { 86.0 };
+    let hub_w = 76.0_f32;
 
     let close_x = (rect[0] + rect[2] - pad_x - close_w).max(rect[0] + pad_x);
     let show_search = close_x - GAP - search_w >= rect[0] + pad_x + 48.0;
     let search_x = close_x - GAP - search_w;
+    let hub_anchor = if show_search { search_x } else { close_x };
+    let hub_x = hub_anchor - GAP - hub_w;
+    let show_hub =
+        state.snapshot.capabilities.supports_sealskin_hub && hub_x >= rect[0] + pad_x + 48.0;
+
+    if show_hub {
+        draw_pill_button(
+            canvas,
+            ctx,
+            bg_opaque,
+            [hub_x, btn_y, hub_w, btn_h],
+            "session:return_hub",
+            "Hub",
+            PillStyle {
+                role: ElementRole::Button,
+                focused: ctx.focused_id == Some("session:return_hub"),
+                active: false,
+                danger: false,
+                emerald: false,
+                icon: Some(icons::ui::LAYERS),
+                font_size: 10.5,
+            },
+        );
+    }
 
     if show_search {
         draw_pill_button(
@@ -3153,11 +3209,14 @@ fn draw_top_status_bar(canvas: &mut Canvas, ctx: &PulseCtx<'_>, rect: [f32; 4]) 
     );
 
     // Active display badge pill right of center.
-    let mut left_limit = if show_search {
-        search_x - 10.0
+    let anchor_left = if show_hub {
+        hub_x
+    } else if show_search {
+        search_x
     } else {
-        close_x - 10.0
+        close_x
     };
+    let mut left_limit = anchor_left - 10.0;
     if rect[2] >= 780.0 && show_search {
         let disp_lbl = if ctx.flags.is_secondary_display {
             "Display 2"
@@ -3166,7 +3225,7 @@ fn draw_top_status_bar(canvas: &mut Canvas, ctx: &PulseCtx<'_>, rect: [f32; 4]) 
         };
         let disp_w = 78.0;
         let disp_h = 24.0;
-        let disp_x = search_x - 10.0 - disp_w;
+        let disp_x = anchor_left - 10.0 - disp_w;
         let disp_y = rect[1] + (rect[3] - disp_h) * 0.5;
         let disp_rect = [disp_x, disp_y, disp_w, disp_h];
         if ctx.is_gpu {
