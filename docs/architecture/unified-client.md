@@ -13,7 +13,7 @@ The unified client initiative adds six crates under `crates/` alongside the exis
 
 | Crate | Responsibility | Target Platforms |
 | --- | --- | --- |
-| `crates/selkies-ui` | Platform-agnostic UI contracts (`contract`), file-driven preset catalog (`presets`), GPU display-list ABI (`batch`), and pure-Rust UI shells (`Tactile`, `Aura`, `Vector01`, `Pulse`) | All (native + `wasm32`) |
+| `crates/selkies-ui` | The interface: one tree of panels and controls (`tree`, `panels`), drawn in four looks (`look`, `arrange`, `paint`), with its texts in 19 languages (`i18n`), the file-driven preset catalog (`presets`), the contract with its hosts (`contract`), and the GPU display-list ABI (`batch`) | All (native + `wasm32`) |
 | `crates/selkies-ui-wasm` | Opt-in WebAssembly ABI bridge (`cdylib`, `rlib`) exposing `selkies-ui` and WebGL 2 instanced rendering to `web/selkies-web-core` | `wasm32-unknown-unknown` |
 | `crates/selkies-client-core` | Shared native streaming core: WebSockets and `selkies-rtc` WebRTC transports, signaling, media decode pipeline, input routing, settings resolution, and Seamless window reconciliation | Linux, Windows, macOS, Android, iOS |
 | `crates/selkies-sealskin` | Sealskin server discovery, connection profiles, pairing/QR metadata, and launcher session state | Linux, Windows, macOS, Android, iOS |
@@ -31,9 +31,23 @@ Server isolation is enforced at the dependency graph boundary:
 The browser deployment keeps `web/selkies-dashboard` as the default web UI and the end-to-end suite baseline:
 
 - **Untouched streaming core:** `web/selkies-web-core` remains the single browser transport, WebCodecs decode, audio, gamepad, and input engine. Both `web/selkies-dashboard` and the opt-in Rust WASM UI (`selkies-ui-wasm`) talk to it rather than duplicating browser media code.
-- **Opt-in Rust WASM UI:** Deployments opt into `selkies-ui-wasm` explicitly through configuration. When active, the browser bridge forwards [`SessionSnapshot`](../../crates/selkies-ui/src/contract.rs) updates into the WASM module and dispatches [`UiCommand`](../../crates/selkies-ui/src/contract.rs) messages back into `selkies-web-core`.
+- **Opt-in Rust WASM UI:** Deployments opt into `selkies-ui-wasm` explicitly through configuration. When active, `web/selkies-dashboard` mounts it as one more of its layouts (`src/rust-ui`): it reads the state the other layouts read and changes it through the same actions, so what is stored, derived, and sent to `selkies-web-core` is the same under each, and what the interface asks for beyond that arrives as [`UiCommand`](../../crates/selkies-ui/src/contract.rs) messages.
 - **Zero cross-engine hot-swap:** A browser session boots into either legacy `selkies-dashboard` or Rust `selkies-ui`. Runtime hot-swapping between the two engines is intentionally unsupported to avoid dual DOM/canvas input owners and duplicated state machines.
 - **Allow-listed Rust shell switching:** Inside `selkies-ui`, [`ShellPolicy`](../../crates/selkies-ui/src/contract.rs) defines `default_shell` and a deduplicated `allowed` list over `UiShellId` (`tactile`, `aura`, `vector01`, `pulse`). Normalization guarantees `default_shell` is always admitted and falls back to `[default_shell]` when `allowed` is empty. `ShellPolicy::can_switch()` returns `true` only when `allowed.len() > 1`; configuring a single allowed shell locks the session and disables live shell switching in every shell and host bridge.
+
+## One Tree, Four Looks
+
+The interface is described once and drawn four times. A frame goes through these modules of `crates/selkies-ui`, each knowing only the ones before it:
+
+1. **What there is:** `state` and `settings` hold what the session and the user said; `rules` says which settings are offered now, with which values, and why one is not.
+2. **The tree:** `panels` builds nodes (`tree::Node`), each with an id, a role, a name in the user's language, a value, and what using it does (`tree::Act`). The same node has the same id in every look, on every device.
+3. **The look:** `look` holds the colors, shapes, and faces of Tactile, Aura, Vector-01, and Pulse, and `arrange` which panels each puts where. A new look is a table of values and an arrangement; it describes no control again.
+4. **The scene:** `layout` gives every node its place, mirrored for a language written from the right. Input, focus, and the list of controls are read from the scene, so what can be seen, pressed, and reached by keyboard is the same thing.
+5. **The picture:** `paint` draws the scene for a GPU, without one, or for the headless inspector.
+
+`act` is the one place where using a control changes the state and yields commands for the host. While nothing changes, no scene is built, nothing is drawn, and the host is not woken.
+
+A field that is written in has a real element in the browser over the drawn one, so input methods, on-screen keyboards, and the clipboard are the browser's own.
 
 ## Native Clients Across Desktop and Mobile
 
