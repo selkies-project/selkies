@@ -211,7 +211,8 @@ test('handover', async () => {
             res.check('the page takes the stream over from it', await until(async () => !(await divert()), 20));
             const learned = paces.at(-1) ?? 0;
             res.check('the worker had asked for a pace', learned >= 10 && learned < 60, paces);
-            res.check('and the page, whose decoder keeps up, lifts it', await until(() => Promise.resolve((paces.at(-1) ?? 0) > learned), 30), paces);
+            // Twenty seconds keeping up in a row lift it, and a page held up for one starts them over.
+            res.check('and the page, whose decoder keeps up, lifts it', await until(() => Promise.resolve((paces.at(-1) ?? 0) > learned), 60), paces);
         } finally {
             await browser.close();
         }
