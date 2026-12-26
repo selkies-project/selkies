@@ -995,9 +995,9 @@ async fn run_reader_task(
                 }
             }
             _ = auto_ack_tick.tick() => {
-                if let Some((frame_id, held_ms)) =
-                    shared.frame_ack.lock().poll_auto_ack(Instant::now())
-                {
+                // Not within the `if let`, which would hold the lock that its body takes again.
+                let due = shared.frame_ack.lock().poll_auto_ack(Instant::now());
+                if let Some((frame_id, held_ms)) = due {
                     let sent_ms = wall_clock_ms();
                     let received = shared.received_binary_bytes.load(Ordering::Relaxed);
                     let ack = format_frame_ack(frame_id, held_ms, sent_ms, received);
@@ -2254,6 +2254,75 @@ mod tests {
             Some(total_binary_bytes),
             "CLIENT_FRAME_ACK must carry exact binary byte total under full event_rx"
         );
+    }
+
+    /// A server that shows a picture, reads nothing until nothing more can wait on its way, and
+    /// then goes on. An acknowledgment falls due meanwhile, which finds no room.
+    async fn a_server_that_stands_and_goes_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (go_on, stands) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept tcp");
+            let accepted = ServerBuilder::new().accept(tcp).await;
+            let (_req, mut ws) = accepted.expect("accept ws handshake");
+            for _ in 0..8 {
+                let _ = ws.next().await.expect("handshake msg").expect("ok");
+            }
+            let picture = encode_video_frame(&EncodedVideoFrame {
+                codec: VideoCodec::H264,
+                is_keyframe: true,
+                is_anchor: false,
+                frame_id: 9,
+                stripe_y: 0,
+                width: 1280,
+                height: 720,
+                reference_frame_id: 9,
+                payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA]),
+            });
+            let picture = Message::binary(picture.expect("encode video"));
+            ws.send(picture).await.expect("send video");
+            stands.await.expect("the client says when");
+            loop {
+                let next = ws.next().await.expect("open").expect("a frame");
+                if next.as_text() == Some("ku,97") {
+                    break;
+                }
+            }
+        });
+
+        let config = ClientConfig::new(format!("http://{addr}"));
+        let transport = WsTransport::connect(config).await.expect("connect");
+        while !matches!(
+            transport.recv_event().await.expect("open"),
+            TransportEvent::VideoFrame(_)
+        ) {}
+        let verb = format!("m,{},9,1,0", "0".repeat(8192));
+        let a_while = Duration::from_millis(200);
+        while tokio::time::timeout(a_while, transport.send_control(verb.clone()))
+            .await
+            .is_ok()
+        {}
+        tokio::time::sleep(ACK_HEARTBEAT_INTERVAL + a_while).await;
+        go_on.send(()).expect("the server waits");
+        let up = transport.send_control("ku,97".to_owned());
+        up.await.expect("sent");
+        server.await.expect("everything came");
+    }
+
+    #[test]
+    fn a_connection_that_stood_goes_on_with_what_waited() {
+        // On a thread of its own: a task that waits for itself stops the clock of its runtime too.
+        let (done, came) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_multi_thread();
+            let runtime = runtime.worker_threads(2).enable_all().build();
+            let runtime = runtime.expect("a runtime");
+            runtime.block_on(a_server_that_stands_and_goes_on());
+            let _ = done.send(());
+        });
+        let came = came.recv_timeout(Duration::from_secs(30));
+        came.expect("the key comes up once the server reads again");
     }
 
     #[tokio::test]
