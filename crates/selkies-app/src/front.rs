@@ -751,6 +751,7 @@ fn caret_of(told: &str) -> Option<(String, [f32; 4])> {
 /// What passes with the session, or is kept elsewhere, and so is not a setting to keep.
 const PASSING: &[&str] = &[
     capture::ANSWER,
+    heard::MACHINE_AGAIN,
     heard::DEMAND,
     "certificate",
     "keep_login",
@@ -2778,6 +2779,7 @@ impl FrontController {
 
     /// Takes back what a session offered, which is gone: to keep its login, or the microphone.
     fn drop_offers(&mut self) {
+        self.ui.state.say_while("machine", None, None);
         self.ui.state.toasts.retain(|toast| {
             !matches!(&toast.offer, Some((_, UiCommand::SetSetting { key, .. }))
                 if key == "keep_login" || key == heard::DEMAND)
@@ -2932,6 +2934,7 @@ impl FrontController {
                 }
             }
             heard::DEMAND => self.grant_demand(),
+            heard::MACHINE_AGAIN => self.send_control("vnc".to_owned()),
             "keep_login" => self.keep_login(value.as_str().unwrap_or_default()),
             "copied_files" => self.answer_copied_files(&value),
             "print_document" => self.answer_prints(&value),
@@ -3453,6 +3456,10 @@ impl FrontController {
                 self.ui
                     .state
                     .say_lost(status == ConnectionStatus::Reconnecting);
+                if status != ConnectionStatus::Connected {
+                    // Whoever answers next says it anew.
+                    self.ui.state.say_while("machine", None, None);
+                }
                 match status {
                     ConnectionStatus::Connected => {
                         self.met_anew();
@@ -3503,6 +3510,7 @@ impl FrontController {
             }
             SessionUpdate::RoleChanged(role) => {
                 self.ui.state.snapshot.role = role;
+                self.say_machine();
                 if role != SessionRole::Controller && self.seamless.wanted {
                     self.refuse_seamless("viewer");
                 }
@@ -3522,6 +3530,7 @@ impl FrontController {
                     self.displays_max = most.unwrap_or(DISPLAYS);
                 }
                 self.ui.state.settings.apply_server_settings(parsed);
+                self.say_machine();
                 self.server_said_settings();
                 if first {
                     self.send_picks();

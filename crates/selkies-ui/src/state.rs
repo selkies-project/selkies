@@ -943,6 +943,9 @@ pub struct Toast {
     /// What can be done about it: the key of the button's name, and what it does.
     #[serde(default)]
     pub offer: Option<(String, UiCommand)>,
+    /// What it stands for as long as that is so ([`UiState::say_while`]), else nothing.
+    #[serde(default)]
+    pub about: String,
 }
 
 /// The dialog that is open over the interface.
@@ -2849,10 +2852,16 @@ impl UiState {
             message: message.into(),
             ttl_ms,
             offer: None,
+            about: String::new(),
         });
-        // A server that sends notices without end shows the last few.
-        let over = self.toasts.len().saturating_sub(MOST_TOASTS);
-        self.toasts.drain(..over);
+        // A server that sends notices without end shows the last few, beside what is so.
+        let passing = |toast: &Toast| toast.about.is_empty();
+        let mut over = self.toasts.len().saturating_sub(MOST_TOASTS);
+        self.toasts.retain(|toast| {
+            let goes = over > 0 && passing(toast) && toast.id != next_id;
+            over -= usize::from(goes);
+            !goes
+        });
         next_id
     }
 
@@ -2867,34 +2876,53 @@ impl UiState {
     /// Says over the picture that the connection is lost and opened again, for as long as that is
     /// so: the last picture stands meanwhile.
     pub fn say_lost(&mut self, lost: bool) {
-        let words = self.translator().t("client.lost").to_owned();
-        self.toasts.retain(|toast| toast.ttl_ms <= STAYS / 2);
-        if lost {
-            self.push_toast(ToastLevel::Warn, words, STAYS);
+        self.say_while("lost", lost.then_some("client.lost"), None);
+    }
+
+    /// Says the string `key` for as long as what it is `about` is so, which ends with none, and
+    /// what can be done: the key of the button's name, and what it does.
+    pub fn say_while(&mut self, about: &str, key: Option<&str>, offer: Option<(&str, UiCommand)>) {
+        let words = key.map(|key| self.translator().t(key).to_owned());
+        self.toasts.retain(|toast| toast.about != about);
+        if let Some(words) = words {
+            self.stand(about, ToastLevel::Warn, words, offer);
         }
     }
 
-    /// Says that WebRTC cannot reach the server from this network, until a session is there again:
-    /// with a button that has the server stream over WebSockets where this client may have it, and
-    /// who can help where it may not.
+    /// Puts up the one notice there is `about` something, which stays until that is over.
+    fn stand(
+        &mut self,
+        about: &str,
+        level: ToastLevel,
+        words: String,
+        offer: Option<(&str, UiCommand)>,
+    ) {
+        self.toasts.retain(|toast| toast.about != about);
+        let id = self.push_toast(level, words, STAYS);
+        if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
+            about.clone_into(&mut toast.about);
+            toast.offer = offer.map(|(name, command)| (name.to_owned(), command));
+        }
+    }
+
+    /// Says that WebRTC cannot reach the server from this network, until a session is there again
+    /// ([`Self::say_lost`]): with a button that has the server stream over WebSockets where this
+    /// client may have it, and who can help where it may not.
     pub fn say_blocked(&mut self, leave: bool) {
         let translator = self.translator();
         let title = translator.t("notifications.webrtcFailedTitle");
-        if !leave {
+        let (words, offer) = if leave {
+            let command = UiCommand::SetSetting {
+                key: "leave_webrtc".to_owned(),
+                value: Value::Bool(true),
+            };
+            let button = "notifications.switchToWebsockets";
+            (title.to_owned(), Some((button, command)))
+        } else {
             let help = translator.t("notifications.webrtcFailedNoSwitch");
-            let words = format!("{title}. {help}");
-            self.push_toast(ToastLevel::Error, words, STAYS);
-            return;
-        }
-        let words = title.to_owned();
-        let command = UiCommand::SetSetting {
-            key: "leave_webrtc".to_owned(),
-            value: Value::Bool(true),
+            (format!("{title}. {help}"), None)
         };
-        self.push_offer(words, "notifications.switchToWebsockets", command);
-        if let Some(toast) = self.toasts.last_mut() {
-            (toast.level, toast.ttl_ms) = (ToastLevel::Error, STAYS);
-        }
+        self.stand("lost", ToastLevel::Error, words, offer);
     }
 
     /// Advances toast lifetimes by `delta_ms` and removes expired entries.

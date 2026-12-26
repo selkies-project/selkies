@@ -18,7 +18,7 @@
 //! after a yes the microphone is on while a program listens. A user who uses the switch has decided.
 
 use selkies_client_core::decode::DecoderBackend;
-use selkies_ui::contract::{ConnectionStatus, StreamKind, UiCommand};
+use selkies_ui::contract::{ConnectionStatus, SessionRole, StreamKind, UiCommand};
 use selkies_ui::panels::View;
 use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample};
 use serde_json::{Value, json};
@@ -28,6 +28,9 @@ use crate::consent;
 
 /// The setting the answer to the question for a microphone comes as.
 pub(super) const DEMAND: &str = "microphone_demand";
+
+/// The button that asks for a machine's screen again.
+pub(super) const MACHINE_AGAIN: &str = "machine_again";
 
 /// What was heard, and asked for.
 #[derive(Debug, Default)]
@@ -196,6 +199,31 @@ impl FrontController {
             self.ui.state.settings.hold(key, value.clone());
         }
         true
+    }
+
+    /// Says why the screen of the machine this session shows is away (`machine_trouble` of the
+    /// server's settings), over its last picture too. A machine that refused is not asked again by
+    /// itself, which could lock the login out, so a controller has a button for it: once, until the
+    /// server's answer has it said again.
+    pub(super) fn say_machine(&mut self) {
+        let state = &mut self.ui.state;
+        let trouble = state.settings.server_setting("machine_trouble");
+        let words = match trouble.and_then(|said| said.value.as_str()) {
+            Some("away") => Some("client.machineAway"),
+            Some("login") => Some("client.machineLogin"),
+            Some("certificate") => Some("client.machineCertificate"),
+            Some("refused") => Some("client.machineRefused"),
+            _ => None,
+        };
+        let asks =
+            words != Some("client.machineAway") && state.snapshot.role == SessionRole::Controller;
+        let again = UiCommand::SetSetting {
+            key: MACHINE_AGAIN.to_owned(),
+            value: json!(true),
+        };
+        let offer = asks.then_some(("appsModal.retryButton", again));
+        state.say_while("machine", words, offer);
+        self.ui.mark_dirty();
     }
 
     /// What decodes the picture here, which stands beside what encodes it.
