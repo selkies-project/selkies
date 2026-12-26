@@ -525,3 +525,43 @@ fn a_window_without_a_title_bar_is_moved_and_closed_from_the_hub_under_a_dialog_
         }
     }
 }
+
+#[test]
+fn a_control_that_is_off_says_why_as_it_is_pointed_at_or_pressed() {
+    let mut seen = 0;
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let mut ui = open(look, preset.metrics());
+            ui.state.snapshot.capabilities.supports_seamless = true;
+            ui.state.seamless_refusal = Some("too_many_clients".to_owned());
+            ui.rebuild();
+            let place = format!("{look} {}", preset.as_str());
+            let Some(chip) = ui.scene().find("mode:seamless") else {
+                continue;
+            };
+            assert!(chip.node.disabled, "{place}");
+            let (reason, [x, y, w, h]) = (chip.node.hint.clone(), chip.rect);
+            let (x, y) = (x + w / 2.0, y + h / 2.0);
+            let under = ui.scene().control_at(x, y);
+            if under.is_none_or(|item| item.node.id != "mode:seamless") {
+                continue; // It is scrolled out of sight.
+            }
+            seen += 1;
+            let said = |ui: &SelkiesUi| ui.scene().find("why").map(|item| item.node.name.clone());
+            assert_eq!(said(&ui), None, "{place}");
+            let _ = ui.handle_input(&UiInput::PointerMove { x, y });
+            ui.rebuild();
+            assert_eq!(said(&ui).as_ref(), Some(&reason), "{place}");
+            let lints = ui.inspect().lints();
+            assert!(lints.is_empty(), "{place}: {lints:?}");
+            let _ = ui.handle_input(&UiInput::PointerMove { x: 1.0, y: 1.0 });
+            ui.rebuild();
+            assert_eq!(said(&ui), None, "{place}");
+            let button = MouseButton::Left;
+            let _ = ui.handle_input(&UiInput::PointerDown { x, y, button });
+            ui.rebuild();
+            assert_eq!(said(&ui).as_ref(), Some(&reason), "{place}");
+        }
+    }
+    assert!(seen >= LOOKS.len() * 2, "{seen}");
+}

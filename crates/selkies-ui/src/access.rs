@@ -12,6 +12,7 @@
 
 use serde::Serialize;
 
+use crate::arrange::WHY;
 use crate::layout::{Ground, Placed, Rect, Scene};
 use crate::tree::{Act, Node, Prose, What};
 
@@ -162,7 +163,8 @@ fn said(item: &Placed, depth: u8) -> Option<Said> {
 /// Everything that can be reached, a node before what is in it.
 pub fn words(scene: &Scene) -> Vec<Said> {
     let mut out = Vec::new();
-    for part in &scene.parts[scene.covered..] {
+    let open = scene.parts[scene.covered..].iter();
+    for part in open.filter(|part| part.id != WHY) {
         let heading = part.items.iter().map(|item| &item.node);
         let mut heading = heading.filter(|node| !node.name.is_empty());
         out.push(Said {

@@ -2047,6 +2047,9 @@ pub struct UiState {
     /// Semantic identifier of the currently pointer-hovered interactive element, if any.
     #[serde(skip)]
     pub hovered_id: Option<String>,
+    /// The control that is off and was pointed at or pressed, whose hint is shown for why.
+    #[serde(skip)]
+    pub asked_why: Option<String>,
     /// Cached RGBA8 application icon textures and pending GPU upload queue.
     #[serde(skip)]
     pub icon_textures: IconTextureCache,
@@ -2132,6 +2135,7 @@ impl UiState {
             grab_shortcut: DEFAULT_GRAB_SHORTCUT.to_owned(),
             motion: UiMotion::default(),
             hovered_id: None,
+            asked_why: None,
             icon_textures: IconTextureCache::default(),
             hub_images: HubImageCache::default(),
             hub_transition: Spring::with_tuning(0.0, 260.0, 26.0),

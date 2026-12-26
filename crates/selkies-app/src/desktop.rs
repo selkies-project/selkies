@@ -827,9 +827,14 @@ impl DesktopApp {
         let free = event_loop
             .available_monitors()
             .find(|m| self.secondaries.is_empty() && here.is_some() && Some(m) != here.as_ref());
-        let corner = window.outer_position().ok().map(|at| (at.x, at.y));
+        let others = self.secondaries.values().map(|other| &other.window);
+        let there = std::iter::once(window).chain(others);
+        let corners: Vec<_> = there
+            .filter_map(|window| window.outer_position().ok())
+            .map(|at| (at.x, at.y))
+            .collect();
         let area = place::area_of(&free.or(here)?);
-        Some(area.beside(corner))
+        Some(area.beside(&corners))
     }
 
     /// Keeps where the window is for the next start, as it is about to go or to be left.

@@ -108,13 +108,19 @@ impl Area {
         }
     }
 
-    /// A window in the middle, moved off the corner of one that is there.
-    pub fn beside(&self, taken: Option<(i32, i32)>) -> Opening {
+    /// A window in the middle, moved off the corners of those that are there as far as there is
+    /// room.
+    pub fn beside(&self, taken: &[(i32, i32)]) -> Opening {
         let mut opening = self.middle();
         let step = (BESIDE * self.scale).round() as i32;
-        if taken.is_some_and(|(x, y)| {
-            (x - opening.at.0).abs() < step && (y - opening.at.1).abs() < step
-        }) {
+        let covers = |at: (i32, i32)| {
+            let mut near = taken.iter();
+            near.any(|&(x, y)| (x - at.0).abs() < step && (y - at.1).abs() < step)
+        };
+        for _ in taken {
+            if !covers(opening.at) {
+                break;
+            }
             let at = (opening.at.0 + step, opening.at.1 + step);
             opening.at = self.within(at, opening.size);
         }
@@ -310,12 +316,14 @@ mod tests {
     }
 
     #[test]
-    fn a_second_window_does_not_cover_the_first_ones_corner() {
+    fn another_window_does_not_cover_the_corners_of_those_there() {
         let main = area((0, 0), (1920, 1080), 1.0, true);
         let middle = main.middle();
-        assert_eq!(main.beside(None), middle);
-        let beside = main.beside(Some(middle.at));
-        assert_eq!(beside.at, (middle.at.0 + 32, middle.at.1 + 32));
+        assert_eq!(main.beside(&[]), middle);
+        let second = main.beside(&[middle.at]);
+        assert_eq!(second.at, (middle.at.0 + 32, middle.at.1 + 32));
+        let beside = main.beside(&[middle.at, second.at]);
+        assert_eq!(beside.at, (middle.at.0 + 64, middle.at.1 + 64));
         assert!(whole(&beside, &main));
     }
 }

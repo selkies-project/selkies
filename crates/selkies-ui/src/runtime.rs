@@ -746,6 +746,12 @@ impl SelkiesUi {
         }
     }
 
+    /// Whether a control is off, and there are words for why.
+    fn is_off(&self, id: &str) -> bool {
+        let control = self.scene.find(id);
+        control.is_some_and(|item| item.node.disabled && !item.node.hint.is_empty())
+    }
+
     /// Notes which control the pointer is over.
     fn hover(&mut self, id: Option<String>) {
         if self.state.hovered_id == id {
@@ -760,6 +766,7 @@ impl SelkiesUi {
             .activator_hover
             .set_target(f32::from(u8::from(on_handle && !self.metrics.touch)));
         self.state.motion.set_hovered(id.as_deref());
+        self.state.asked_why = id.clone().filter(|id| self.is_off(id));
         self.state.hovered_id = id;
         self.clock.mark_active();
         self.dirty = true;
@@ -848,6 +855,7 @@ impl SelkiesUi {
             return Vec::new();
         }
         self.dirty = true;
+        self.state.asked_why = None;
         if let Some(bar) = self.bar_at(x, y) {
             self.scrub(bar, y);
             self.drag = Drag::Bar(bar);
@@ -870,6 +878,8 @@ impl SelkiesUi {
         };
         let (id, what) = (item.node.id.clone(), item.node.what.clone());
         if item.node.disabled {
+            // A finger points at nothing before.
+            self.state.asked_why = Some(id).filter(|id| self.is_off(id));
             return Vec::new();
         }
         self.focused_id = Some(id.clone());
