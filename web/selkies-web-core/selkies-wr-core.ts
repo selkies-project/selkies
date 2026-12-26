@@ -109,7 +109,7 @@ import { createMediaPlayer } from './lib/media-player.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, videoPacketsReceived, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
-import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { WEBCAM_ENCODER_PREFERENCES, webcamSizeOf } from './lib/webcam-capture.ts';
 import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
@@ -558,6 +558,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let preferredWebcamDeviceId: string | null = null;
 	/** `webcam_encoder`: the codec the camera sender is set to among the negotiated ones. */
 	let webcamEncoderPreference = 'auto';
+	/** `webcam_width` and `webcam_height`: the size the browser's camera is asked for. */
+	let webcamSize = webcamSizeOf({});
 	let isGamepadEnabled = true;
 
 	/**
@@ -2240,7 +2242,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		webcamBusy = true;
 		try {
-			const ok = await webrtc.setWebcam(true, preferredWebcamDeviceId, { codec: webcamEncoderPreference });
+			const ok = await webrtc.setWebcam(true, preferredWebcamDeviceId, { codec: webcamEncoderPreference, ...webcamSize });
 			if (ok) {
 				const track = webrtc.webcamTrack;
 				if (track) {
@@ -4292,6 +4294,7 @@ perms = parsed;
 					webcamEncoderPreference = wce.locked || !WEBCAM_ENCODER_PREFERENCES.includes(stored) ? wceValue : stored;
 					if (webrtc && isWebcamActive) webrtc.setWebcamCodec(webcamEncoderPreference).catch((): void => {});
 				}
+				webcamSize = webcamSizeOf(obj.settings);
 				const ce = obj.settings && obj.settings.command_enabled;
 				serverCommandEnabled = (ce && typeof ce.value === 'boolean') ? ce.value : true;
 				const so = obj.settings && obj.settings.server_os;
