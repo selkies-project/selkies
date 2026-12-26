@@ -203,6 +203,7 @@ pub async fn websocket_handler(
                 token,
                 role: query_role,
                 slot: query_slot,
+                tried: false,
             };
             run_socket(service, socket, peer, who).await;
         })
@@ -214,6 +215,9 @@ pub struct Handshake {
     pub token: String,
     pub role: String,
     pub slot: Option<String>,
+    /// Whether the page tried the session's path before it took it, which one that reloads in a
+    /// loop never does.
+    pub tried: bool,
 }
 
 /// One upgraded socket.
@@ -270,7 +274,7 @@ where
 
     let mut conn = Connection::new(service.clone(), client.clone());
     let mut early = Early::new();
-    let handshake = conn.handshake(&who.token, &who.role, who.slot.as_deref());
+    let handshake = conn.handshake(&who.token, &who.role, who.slot.as_deref(), who.tried);
     if read_beside(&client, &mut stream, &mut early, handshake).await {
         let mut abort = abort;
         let mut last_heard = now();
@@ -494,6 +498,7 @@ impl Connection {
         token: &str,
         query_role: &str,
         query_slot: Option<&str>,
+        tried: bool,
     ) -> bool {
         let service = self.service.clone();
         let secure = service.deps.tokens.is_secure();
@@ -568,7 +573,9 @@ impl Connection {
         let debounced = !self.client.remote.ip().is_unspecified()
             && {
                 let mut st = service.st.lock();
-                let awaited = st.comes_back(ip, at);
+                // Pages of one address that lost UDP together try it again at about the same time,
+                // and one that goes over to its session has let go of the WebSocket by now.
+                let awaited = tried || st.comes_back(ip, at);
                 let last = st
                     .last_connections
                     .iter()

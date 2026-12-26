@@ -537,3 +537,24 @@ async fn a_trial_is_answered_and_known_to_nobody() {
     trial.begin().await.text("MODE").await;
     assert_eq!(served.rig.service.clients().len(), 1);
 }
+
+/// Pages of one address that lost UDP together try it again at about the same time. The guard
+/// against pages that reload in a loop turns none of them away as it takes its session.
+#[tokio::test]
+async fn a_tried_session_is_not_debounced() {
+    let served = served();
+    let offer = served.offered(Role::Controller, "").await;
+    let quic = served.quic(&offer, served.addr, transport()).await;
+    let (_, trial) = served.try_out(&offer, Some(ORIGIN), quic).await;
+    let trial = trial.unwrap();
+    trial
+        .conn
+        .send_datagram(Bytes::from_static(&[0, 0x0B]))
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), trial.conn.read_datagram());
+    answer.await.expect("an answer").unwrap();
+    let mut other = served.page(Role::Viewer, "").await;
+    other.text("MODE").await;
+    trial.begin().await.text("MODE").await;
+    assert_eq!(served.rig.service.clients().len(), 2);
+}
