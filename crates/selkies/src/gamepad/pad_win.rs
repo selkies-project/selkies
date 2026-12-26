@@ -16,7 +16,12 @@
 //! controller leave and another come. Without a driver `start` reports that there can be none, and
 //! the slots tell the pages that there are no gamepads ([`super::GamepadSlots::available`]).
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
 use super::GAMEPAD_SLOTS;
 use super::dualshock::DualShock;
@@ -24,7 +29,7 @@ use super::mapper;
 use super::motion::MotionSample;
 #[cfg(feature = "gamepad-driver")]
 use super::own;
-use super::places::{self, Desk, Kind, Lost, Refusal};
+use super::places::{self, Desk, Kind, Lost, Refusal, Sign};
 use super::vigem;
 use super::xinput::Report;
 use crate::display::sudovda_device::interfaces;
@@ -118,6 +123,15 @@ impl Driver {
             _ => Self::None,
         }
     }
+
+    /// Whether it is Selkies' own.
+    fn is_own(self) -> bool {
+        match self {
+            #[cfg(feature = "gamepad-driver")]
+            Self::Own => true,
+            Self::None | Self::Vigem => false,
+        }
+    }
 }
 
 /// What the client holds: the controls of every pad, and what a DualShock 4 has beside them.
@@ -159,15 +173,31 @@ impl Controller {
 const XUSB: u128 = 0xec87f1e3_c13b_4100_b5f7_8b84d54260cb;
 const HID: u128 = 0x4d1e55b2_f16f_11cf_88cb_001111000030;
 
-/// The controllers of `kind` Windows shows to programs. An Xbox one is there once XInput may have
-/// it. XInput has no DualShock 4, which is there once it is a HID device.
-fn shown(kind: Kind) -> Vec<String> {
-    match kind {
-        Kind::Xbox => interfaces(XUSB),
-        Kind::DualShock4 => {
-            let sony = |path: &String| path.to_ascii_lowercase().contains("vid_054c");
-            interfaces(HID).into_iter().filter(sony).collect()
+/// The paths of the devices Windows shows to programs by `sign`.
+fn shown(sign: Sign) -> Vec<String> {
+    match sign {
+        Sign::XInput => interfaces(XUSB),
+        Sign::Hid(name) => {
+            let named = |path: &String| path.to_ascii_lowercase().contains(name);
+            interfaces(HID).into_iter().filter(named).collect()
         }
+    }
+}
+
+/// The package of the filter that makes an Xbox pad of HID's one of XInput's.
+const XINPUT_FILTER: &str = "INF\\xinputhid.inf";
+
+/// Whether `file` is in Windows' own folder; true where Windows does not say.
+fn windows_has(file: &str) -> bool {
+    let mut folder = [0; 260];
+    // SAFETY: the buffer is a slice, and its length goes with it.
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut folder)) } as usize;
+    match folder.get(..length) {
+        Some(folder) if length > 0 => {
+            let file = PathBuf::from(OsString::from_wide(folder)).join(file);
+            file.try_exists().unwrap_or(true)
+        }
+        _ => true,
     }
 }
 
@@ -198,10 +228,26 @@ impl Inner {
 /// Every slot, and the driver that makes their controllers.
 struct Slots {
     driver: Driver,
+    /// Whether Windows has [`XINPUT_FILTER`], which is asked once and for our own driver only.
+    filter: bool,
     slots: [Slot; GAMEPAD_SLOTS],
 }
 
 impl Slots {
+    /// Those of `driver`, with no controller yet.
+    fn of(driver: Driver) -> Self {
+        Self {
+            driver,
+            filter: driver.is_own() && windows_has(XINPUT_FILTER),
+            slots: Default::default(),
+        }
+    }
+
+    /// The controllers of `kind` Windows shows to programs.
+    fn shown(&self, kind: Kind) -> Vec<String> {
+        shown(Sign::of(kind, self.driver.is_own(), self.filter))
+    }
+
     /// Make a controller for `slot` at the state `state`.
     fn open(
         &self,
@@ -239,7 +285,7 @@ impl places::Maker for Arc<Slots> {
     fn plug(&self, slot: usize, kind: Kind, lost: Lost) -> Result<(), Refusal> {
         let inner = &self.slots[slot].inner;
         let state = inner.lock().map_err(|e| e.to_string())?.state;
-        let before = [Kind::Xbox, Kind::DualShock4].map(shown);
+        let before = [Kind::Xbox, Kind::DualShock4].map(|kind| Slots::shown(self, kind));
         let controller = self.open(slot, kind, &state, lost)?;
         let mut inner = inner.lock().map_err(|e| e.to_string())?;
         inner.before = Arc::new(before);
@@ -269,7 +315,9 @@ impl places::Maker for Arc<Slots> {
         };
         let kind = if motion { Kind::DualShock4 } else { Kind::Xbox };
         let before = &before[usize::from(motion)];
-        shown(kind).iter().any(|path| !before.contains(path))
+        Slots::shown(self, kind)
+            .iter()
+            .any(|path| !before.contains(path))
     }
 
     fn tell(&self, slot: usize) {
@@ -295,10 +343,7 @@ impl Pad {
 
     /// The pads of `driver`.
     fn of(driver: Driver) -> Vec<Arc<Pad>> {
-        let slots = Arc::new(Slots {
-            driver,
-            slots: Default::default(),
-        });
+        let slots = Arc::new(Slots::of(driver));
         let desk = Arc::new(Desk::default());
         let pads = (0..GAMEPAD_SLOTS).map(|index| {
             Arc::new(Pad {
@@ -620,13 +665,16 @@ mod tests {
     #[test]
     fn a_controller_nobody_plugged_in_is_not_shown() {
         assert_eq!(interfaces(1), [""; 0], "an interface no device has");
-        let slots = Arc::new(Slots {
-            driver: Driver::None,
-            slots: Default::default(),
-        });
-        let before = [Kind::Xbox, Kind::DualShock4].map(shown);
+        let slots = Arc::new(Slots::of(Driver::None));
+        let before = [Kind::Xbox, Kind::DualShock4].map(|kind| Slots::shown(&slots, kind));
         slots.slots[0].inner.lock().unwrap().before = Arc::new(before);
         assert!(!places::Maker::shown(&slots, 0));
+    }
+
+    #[test]
+    fn a_file_is_looked_for_in_windows_own_folder() {
+        assert!(windows_has("System32\\kernel32.dll"));
+        assert!(!windows_has("INF\\no-such-package.inf"));
     }
 
     /// Where our own driver is not installed, the host is without gamepads, and nothing is at fault.

@@ -54,6 +54,29 @@ pub(super) enum Kind {
     DualShock4,
 }
 
+/// The device interface by which a controller is seen to be there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Sign {
+    /// That of the controllers XInput has.
+    XInput,
+    /// That of every HID device, on one with this in its path, which is compared in lower case.
+    Hid(&'static str),
+}
+
+impl Sign {
+    /// The one of a `kind`. Our `own` driver makes HID devices only, and an Xbox one of those gets
+    /// to XInput by a `filter` of Windows', which Windows Server lacks. With the filter the HID
+    /// interface comes too early: a Windows that never had the controller takes it away once more
+    /// to put the filter on it.
+    pub(super) fn of(kind: Kind, own: bool, filter: bool) -> Self {
+        match kind {
+            Kind::Xbox if own && !filter => Self::Hid("vid_045e&pid_0b12"),
+            Kind::Xbox => Self::XInput,
+            Kind::DualShock4 => Self::Hid("vid_054c"),
+        }
+    }
+}
+
 /// Why a controller was not made.
 #[derive(Debug)]
 pub(super) struct Refusal {
@@ -558,6 +581,39 @@ mod tests {
                 self.places.lost(*slot, self.now);
                 self.settle();
             }
+        }
+    }
+
+    #[test]
+    fn an_xbox_controller_is_a_hid_device_only_where_nothing_makes_it_xinputs() {
+        for own in [false, true] {
+            for filter in [false, true] {
+                let xbox = Sign::of(Kind::Xbox, own, filter);
+                let hid = matches!(xbox, Sign::Hid(_));
+                assert_eq!(hid, own && !filter, "own {own}, filter {filter}");
+                let shock = Sign::of(Kind::DualShock4, own, filter);
+                assert_eq!(shock, Sign::Hid("vid_054c"), "XInput never has it");
+            }
+        }
+    }
+
+    #[cfg(feature = "gamepad-driver")]
+    #[test]
+    fn the_sign_of_a_hid_controller_is_in_the_name_our_driver_gives_it() {
+        let kinds = [
+            (Kind::Xbox, selkies_pads::Kind::Xbox),
+            (Kind::DualShock4, selkies_pads::Kind::DualShock4),
+        ];
+        for (kind, ours) in kinds {
+            let Sign::Hid(sign) = Sign::of(kind, true, false) else {
+                panic!("{kind:?} is waited for by its HID interface");
+            };
+            let device = ours.device();
+            let numbers = format!("vid_{:04x}&pid_{:04x}", device.vendor, device.product);
+            assert!(numbers.starts_with(sign), "{numbers}");
+            let first = device.hardware_ids.split(|unit| *unit == 0).next().unwrap();
+            let first = String::from_utf16(first).unwrap().to_ascii_lowercase();
+            assert!(first.contains(sign), "{first}");
         }
     }
 
