@@ -677,6 +677,7 @@ pub static SUITES: &[Suite] = &[
     },
     suite("e2e/hide_on_blur.spec.ts", "e2e", 900),
     suite("e2e/locked_cursor_reconnect.spec.ts", "e2e", 120),
+    suite("e2e/large_picture.spec.ts", "e2e", 600),
     suite("e2e/dpi_accuracy.spec.ts", "e2e", 900),
     Suite {
         path: "e2e/dpi_restart.spec.ts",

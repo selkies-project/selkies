@@ -81,7 +81,7 @@ Resolution, scaling, the color scheme, cursors, and the second display.
 | --- | --- | --- |
 | `--enable-resize`<br>`SELKIES_ENABLE_RESIZE` | `true`<br>bool | Enable dynamic resizing to match browser size |
 | `--manual-resolution`<br>`SELKIES_MANUAL_RESOLUTION` | `false`<br>bool | Lock the resolution to the manual width/height values. |
-| `--manual-width`<br>`SELKIES_MANUAL_WIDTH` | `0`<br>int, 0 to 16384 | Lock width to a fixed value. Setting this forces manual resolution mode. |
+| `--manual-width`<br>`SELKIES_MANUAL_WIDTH` | `0`<br>int, 0 to 16384 | Lock width to a fixed value. Setting this forces manual resolution mode. H.264 over WebRTC shows in Chromium up to 4096x2304 (36,864 macroblocks) only. |
 | `--manual-height`<br>`SELKIES_MANUAL_HEIGHT` | `0`<br>int, 0 to 16384 | Lock height to a fixed value. Setting this forces manual resolution mode. |
 | `--resize-min-short-side`<br>`SELKIES_RESIZE_MIN_SHORT_SIDE` | `0`<br>int, 0 to 4080 | Smallest shorter side, in pixels, that dynamic resizing asks for, in portrait and landscape alike. A browser window whose resolution would fall under it, such as a phone's, is given a larger desktop scaled up on both sides by one factor, so the aspect ratio holds, and the browser draws it down to the window; the longer side still stops at 4080. 0 turns it off. A manual resolution is left as it is. |
 | `--force-aligned-resolution`<br>`SELKIES_FORCE_ALIGNED_RESOLUTION` | `false`<br>bool | Forces the display resolution to be a multiple of 16 pixels. |

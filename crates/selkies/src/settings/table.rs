@@ -597,7 +597,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "manual_width",
         kind: Kind::Int,
         default: "0",
-        help: "Lock width to a fixed value. Setting this forces manual resolution mode.",
+        help: "Lock width to a fixed value. Setting this forces manual resolution mode. H.264 over WebRTC shows in Chromium up to 4096x2304 (36,864 macroblocks) only.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

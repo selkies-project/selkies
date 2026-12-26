@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP, H264_RTP_MACROBLOCKS } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload, keepClipboardCrlf } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -735,6 +735,21 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		                         displayId: storageDisplayId, layouts: latestDisplayLayouts, shared: isSharedMode,
 		                         wayland: serverWayland });
 	}
+	/**
+	 * The codec this page's display streams: what the server said of the stream
+	 * last, or what was picked since; empty until either.
+	 */
+	let streamCodec = '';
+	/** The size last asked for on this connection, `WxH`; empty before the first. */
+	let requestedSize = '';
+	/** The preset as it was picked: `manualWidth` and `manualHeight` follow what the server made of it. */
+	let pickedPreset: [number, number] | null = null;
+	/** The most macroblocks a request may hold: H.264 has a bound over RTP, the other codecs none (lib/stream-density.ts). */
+	const streamMacroblocks = (): number =>
+		(streamCodec || codecOfEncoder(encoder)) === 'h264' ? H264_RTP_MACROBLOCKS : Infinity;
+	/** A window's CSS size, held to what a request at this page's density may ask for. */
+	const streamCssSize = (width: number, height: number): [number, number] =>
+		capCssForStream(width, height, streamDensity(), STREAM_SIDE_CAP, streamMacroblocks());
 	/** The density the last request was built on; a change re-requests on a secondary. */
 	let appliedStreamDensity = 0;
 	/** The density the last SETTINGS reported as the display scale. */
@@ -1864,9 +1879,34 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function streamResolution(width: number, height: number): number[] {
 		const dpr = window.manualResolution ? 1 : streamDensity();
-		let [w, h] = capStreamSize(Math.floor(width * dpr + 1e-9), Math.floor(height * dpr + 1e-9)).map(alignResolution);
-		if (!window.manualResolution) [w, h] = floorStreamSize(w, h, resizeMinShortSide, force_aligned_resolution ? 16 : 2);
+		const cap = (w: number, h: number): number[] => capStreamSize(w, h, STREAM_SIDE_CAP, streamMacroblocks()).map(alignResolution);
+		let [w, h] = cap(Math.floor(width * dpr + 1e-9), Math.floor(height * dpr + 1e-9));
+		if (!window.manualResolution) [w, h] = cap(...floorStreamSize(w, h, resizeMinShortSide, force_aligned_resolution ? 16 : 2));
 		return [w, h, dpr];
+	}
+
+	/**
+	 * Takes the codec the display streams now, and requests its size again
+	 * where the new codec's bound makes it another one than was asked for: a
+	 * switch to H.264 shrinks a picture past its bound, a switch away gives it
+	 * back. A desktop that keeps its size was never asked for one.
+	 * @param codec A codec name.
+	 */
+	function followStreamCodec(codec: string): void {
+		if (!codec || codec === streamCodec) return;
+		streamCodec = codec;
+		if (isSharedMode || !input || !requestedSize) return;
+		const [width, height] = window.manualResolution
+			? pickedPreset ?? [manualWidth!, manualHeight!] : input.getWindowResolution();
+		if (streamResolution(width, height).slice(0, 2).join('x') === requestedSize) return;
+		if (!window.manualResolution) {
+			handleResizeUI();
+			return;
+		}
+		setIntParam('manual_width', manualWidth = width);
+		setIntParam('manual_height', manualHeight = height);
+		sendResolutionToServer(width, height);
+		applyManualStyle(width, height, scaleLocal);
 	}
 
 	/**
@@ -1877,7 +1917,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * an auto resolution is CSS pixels times dpr unless CSS scaling is on. Both
 	 * scaled down, both sides together, until neither exceeds STREAM_SIDE_CAP
 	 * (4080), so a dpr-2 4K fullscreen never asks for a 7680-wide framebuffer
-	 * and keeps its aspect ratio; an auto resolution whose shorter side is under
+	 * and keeps its aspect ratio, and until an H.264 picture is within what a
+	 * browser takes over RTP (`streamMacroblocks`); an auto resolution whose shorter side is under
 	 * the operator's floor is scaled up to it the same way.
 	 * @param width
 	 * @param height
@@ -1896,7 +1937,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				setTimeout((): void => sendClientPersistedSettings(), 0);
 			}
 		}
-		const resString = `${realWidth}x${realHeight}`;
+		const resString = requestedSize = `${realWidth}x${realHeight}`;
 		console.log(`Sending resolution to server: ${resString}, Pixel Ratio Used: ${dpr}, useCssScaling: ${useCssScaling}`);
 		webrtc!.sendDataChannelMessage(`r,${resString}`);
 	}
@@ -1955,7 +1996,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * when it fires. With `enable_resize=false`, the primary fits the decoded
 	 * video locally and keeps its server resolution. Secondary displays still
 	 * request their size. Requests scale both sides together to stay within
-	 * the 4080 cap.
+	 * the 4080 cap and the codec's bound.
 	 */
 	function handleResizeUI(): void {
 		if (window.manualResolution) {
@@ -1974,7 +2015,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const dpr = streamDensity();
 		appliedStreamDensity = dpr;
 		if (input && input.setStreamDensity) input.setStreamDensity(dpr);
-		windowResolution = capCssForStream(windowResolution[0], windowResolution[1], dpr);
+		windowResolution = streamCssSize(windowResolution[0], windowResolution[1]);
 		sendResolutionToServer(windowResolution[0], windowResolution[1]);
 		resetToWindowResolution(windowResolution[0], windowResolution[1]);
 	}
@@ -2036,14 +2077,18 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (window.manualResolution && manualWidth && manualHeight) {
 			console.log(`Applying manual resolution: ${manualWidth}x${manualHeight}`);
 			applyManualStyle(manualWidth, manualHeight, scaleLocal);
-			if (storageDisplayId !== 'primary') {
+			// The primary has it already, but from a page of another transport it may
+			// be larger than this one's codec takes.
+			const [width, height] = streamResolution(manualWidth, manualHeight);
+			const over = width < alignResolution(manualWidth) || height < alignResolution(manualHeight);
+			if (storageDisplayId !== 'primary' || (over && window.enable_resize !== false)) {
 				sendResolutionToServer(manualWidth, manualHeight);
 			}
 		} else {
 			console.log("Applying window resolution");
 			const currentWindowRes = input!.getWindowResolution();
 			if (window.enable_resize !== false || storageDisplayId !== 'primary') {
-				const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+				const [autoWidth, autoHeight] = streamCssSize(currentWindowRes[0], currentWindowRes[1]);
 				resetToWindowResolution(autoWidth, autoHeight);
 				sendResolutionToServer(autoWidth, autoHeight);
 			} else {
@@ -2233,6 +2278,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				// The flag drops first so the re-send takes the auto path (window size times dpr).
 				window.manualResolution = false;
 				manualHeight = manualWidth = 0;
+				pickedPreset = null;
 				setIntParam('manual_width', null);
 				setIntParam('manual_height', null);
 				setBoolParam('manual_resolution', false);
@@ -2260,6 +2306,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				// The flag rises before the send: a preset is exact framebuffer pixels, which the
 				// auto path would multiply by dpr.
 				window.manualResolution = true;
+				pickedPreset = [width, height];
 				manualWidth = width;
 				manualHeight = height;
 				setIntParam('manual_width', manualWidth);
@@ -2298,7 +2345,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							(window.enable_resize !== false || storageDisplayId !== 'primary')) {
 							// A pinned primary keeps its resolution; secondaries stay allowed.
 							const currentWindowRes = input.getWindowResolution();
-							const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+							const [autoWidth, autoHeight] = streamCssSize(currentWindowRes[0], currentWindowRes[1]);
 							sendResolutionToServer(autoWidth, autoHeight);
 							resetToWindowResolution(autoWidth, autoHeight);
 						}
@@ -2706,6 +2753,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (Object.keys(passthrough).length > 0) {
 			webrtc!.sendDataChannelMessage(`SETTINGS,${JSON.stringify(passthrough)}`);
 		}
+		if (settings.encoder !== undefined) followStreamCodec(codecOfEncoder(encoder));
 		if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
 			// Sent after SETTINGS updates the server's alignment flag, so turning
 			// 16-pixel alignment off does not get snapped back to 16 by the old flag.
@@ -2714,7 +2762,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				applyManualStyle(manualWidth, manualHeight, scaleLocal);
 			} else if (input && (window.enable_resize !== false || storageDisplayId !== 'primary')) {
 				const currentWindowRes = input.getWindowResolution();
-				const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+				const [autoWidth, autoHeight] = streamCssSize(currentWindowRes[0], currentWindowRes[1]);
 				sendResolutionToServer(autoWidth, autoHeight);
 				resetToWindowResolution(autoWidth, autoHeight);
 			}
@@ -2735,7 +2783,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (Object.keys(changed).length === 0) return;
 		console.log('[display] Streaming with what the display does:', changed);
 		for (const [name, value] of Object.entries(changed)) window[name] = value;
-		if (changed.encoder !== undefined) encoder = String(changed.encoder);
+		if (changed.encoder !== undefined) {
+			encoder = String(changed.encoder);
+			followStreamCodec(codecOfEncoder(encoder));
+		}
 		if (changed.video_crf !== undefined) crf = Number.parseInt(String(changed.video_crf), 10);
 		if (changed.video_bitrate !== undefined) videoBitRate = Number.parseInt(String(changed.video_bitrate), 10);
 		if (changed.audio_bitrate !== undefined) audioBitRate = Number.parseInt(String(changed.audio_bitrate), 10);
@@ -3318,7 +3369,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			videoElement.addEventListener('resize', (): void => {
 				if (!isSharedMode && !window.manualResolution && input) {
 					const raw = input.getWindowResolution();
-					const capped = capStreamSize(raw[0], raw[1], STREAM_SIDE_CAP / streamDensity());
+					const capped = streamCssSize(raw[0], raw[1]);
 					applyAutoVideoStyle(capped[0], capped[1]);
 				}
 				updateStreamDivergence();
@@ -3635,7 +3686,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				webrtc.ondebug = (message: string): void => { pushCapped(debugEntries, applyTimestamp("[webrtc] " + message)) };
 			}
 
-			webrtc.onstreaminfo = (info: StreamInfo): void => streamStats.setInfo(info);
+			webrtc.onstreaminfo = (info: StreamInfo): void => {
+				streamStats.setInfo(info);
+				followStreamCodec(info.codec);
+			};
 			webrtc.onstreamstats = (stats: StreamSample): void => streamStats.serverSample(stats);
 			webrtc.onconnection = (poor: boolean): void => streamStats.setConnection(poor);
 
@@ -4298,6 +4352,8 @@ perms = parsed;
 			clipboardStatus = 'disabled';
 			windowResolution = [];
 			encoder = ""
+			streamCodec = requestedSize = '';
+			pickedPreset = null;
 			gamepad = {
 					gamepadState: 'disconnected',
 					gamepadName: 'none',
