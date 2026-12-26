@@ -20,8 +20,8 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 import { Input } from '../../web/selkies-web-core/lib/input.ts';
 import { floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE } from '../../web/selkies-web-core/lib/stream-density.ts';
-import { CORE, WEB, declaration, readSource } from './core_source.ts';
-import { type StandIn, bare } from './stand_in.ts';
+import { CORE, WEB, declaration, listener, readSource } from './core_source.ts';
+import { type StandIn, bare, standIn } from './stand_in.ts';
 
 let failed = 0;
 
@@ -31,16 +31,23 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
     console.log(`${ok ? 'PASS' : 'FAIL'}  [pointer-mapping] ${label}  ${String(detail)}`);
 }
 
-/** The core function `name`, run over `scope` in place of the module's own variables. */
-function coreFunction(file: string, name: string, scope: Record<string, unknown>): (...args: number[]) => void {
-    const decl = declaration(readSource(file), name);
+/** The function that `body`, code of `file`, returns, over `scope` in place of the module's own variables. */
+function overScope(file: string, body: string, scope: Record<string, unknown>): (...args: number[]) => void {
     const build: unknown = vm.runInThisContext(
-        `(function (${Object.keys(scope).join(', ')}) { ${decl}; return ${name}; })`, { filename: file });
-    if (typeof build !== 'function') throw new Error(`${name} is not a function`);
+        `(function (${Object.keys(scope).join(', ')}) { ${body} })`, { filename: file });
+    if (typeof build !== 'function') throw new Error(`${file} does not build`);
     const run: unknown = Reflect.apply(build, undefined, Object.values(scope));
-    if (typeof run !== 'function') throw new Error(`${name} is not a function`);
+    if (typeof run !== 'function') throw new Error(`${file} gives no function`);
     return (...args: number[]): void => { Reflect.apply(run, undefined, args); };
 }
+
+/** The core function `name`, run over `scope` in place of the module's own variables. */
+function coreFunction(file: string, name: string, scope: Record<string, unknown>): (...args: number[]) => void {
+    return overScope(file, `${declaration(readSource(file), name)}; return ${name};`, scope);
+}
+
+/** The WebRTC core. */
+const RTC_CORE = join(WEB, 'selkies-wr-core.ts');
 
 /** A page whose stream is drawn over a box at a density. */
 interface Page {
@@ -110,8 +117,18 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
             isSharedMode: false, updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
         })(width, height);
     } else {
-        coreFunction(join(WEB, 'selkies-wr-core.ts'), 'updateStreamDivergence', {
+        // The page is laid out before a frame says its size, and only the element's own event tells it after.
+        const nothing = (): void => {};
+        const frame = { width: sink.videoWidth, height: sink.videoHeight };
+        Object.assign(sink, { videoWidth: 0, videoHeight: 0 });
+        const updateStreamDivergence = coreFunction(RTC_CORE, 'updateStreamDivergence', {
             videoElement: sink, streamDensity: () => density, streamFillsBox, STREAM_FILL_TOLERANCE,
+        });
+        updateStreamDivergence();
+        Object.assign(sink, { videoWidth: frame.width, videoHeight: frame.height });
+        overScope(RTC_CORE, `return ${listener(readSource(RTC_CORE), 'videoElement', 'resize')};`, {
+            isSharedMode: false, input: null, persistentSettingsSent: false,
+            updateStreamDivergence, updateVideoImageRendering: nothing,
         })();
     }
     console.log = log;
@@ -181,6 +198,29 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
     check('WebSocket: the window\'s corners are the stream\'s',
         map(0, 0).join() === '0,0' && map(1280, 720).join() === '1280,720' && map(1281, 721).join() === '1280,720',
         `${map(0, 0).join()} ${map(1280, 720).join()} ${map(1281, 721).join()}`);
+}
+
+for (const transport of ['WebSocket', 'WebRTC'] as const) {
+    // A 1280x720 window at a ratio of 2 whose stream has a pixel for each CSS pixel.
+    const { map } = layOut({ transport, density: 1, alignment: 2, css: [640, 360] });
+    Object.assign(window, { devicePixelRatio: 2 });
+    const at = [[0, 0], [200, 100], [201, 101], [1279, 719]].map(([x, y]) => map(x / 2, y / 2).join()).join(' ');
+    check(`${transport}: both device pixels of an enlarged stream pixel are that pixel`, at === '0,0 100,50 100,50 639,359', at);
+    // The same window at a ratio of 1 with the page pinched to twice its size.
+    Object.assign(window, { devicePixelRatio: 1, visualViewport: { scale: 2 } });
+    const pinched = [[0, 0], [200, 100], [201, 101], [1279, 719]].map(([x, y]) => map(x / 2, y / 2).join()).join(' ');
+    check(`${transport}: both device pixels of a stream pixel on a pinched page are that pixel`, pinched === '0,0 100,50 100,50 639,359', pinched);
+}
+
+{
+    const input = bare<Input>(Input);
+    input._mousePointer = standIn<PointerEvent>({ clientX: 100.6, clientY: 50.6 });
+    const press = standIn<MouseEvent>({ type: 'mousedown', clientX: 100, clientY: 50 });
+    const at = [1, 1.25, 2, 0.8].map((ratio) => {
+        Object.assign(window, { devicePixelRatio: ratio });
+        return input._mousePosition(press).clientX;
+    }).join();
+    check('a press is where the pointer event has it, and at a ratio of 1 at its own whole pixel', at === '100,100.6,100.6,100.6', at);
 }
 
 {

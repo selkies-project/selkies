@@ -123,6 +123,30 @@ pub async fn query_vdagent_over(stream: UnixStream) -> Result<VdagentStatus, Str
     })
 }
 
+/// Runs `command`, one that takes no arguments, on the QEMU at `path`.
+///
+/// # Errors
+///
+/// Connecting to `path`, negotiating QMP capabilities, or the command itself may fail or time out.
+pub async fn run_command(path: &Path, command: &str) -> Result<(), String> {
+    let run = async {
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(|error| format!("QMP connect {}: {error}", path.display()))?;
+        let mut reader = BufReader::new(stream);
+        let greeting = read_json_line(&mut reader).await?;
+        if greeting.get("QMP").is_none() {
+            return Err("unexpected QMP greeting banner".to_owned());
+        }
+        send_command(&mut reader, &json!({ "execute": "qmp_capabilities" }), None).await?;
+        send_command(&mut reader, &json!({ "execute": command }), None).await?;
+        Ok(())
+    };
+    timeout(QMP_TIMEOUT, run)
+        .await
+        .map_err(|_| format!("QMP {command} timed out"))?
+}
+
 /// Performs the QMP `getfd` + `add_client("@dbus-display")` handover over an established QMP
 /// socket, returning the local end of the new P2P D-Bus socket pair.
 ///
@@ -291,6 +315,31 @@ mod tests {
         }
         let text = String::from_utf8(buf[..msg.bytes].to_vec()).unwrap();
         (text, received)
+    }
+
+    #[tokio::test]
+    async fn a_command_runs_after_the_greeting_and_says_when_it_is_refused() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qmp.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for reply in ["{\"return\":{}}\n", "{\"error\":{\"desc\":\"no\"}}\n"] {
+                let (mut client, _) = listener.accept().unwrap();
+                client.write_all(b"{\"QMP\":{}}\n").unwrap();
+                recv_with_fd(&client);
+                client.write_all(b"{\"return\":{}}\n").unwrap();
+                let command: Value = serde_json::from_str(recv_with_fd(&client).0.trim()).unwrap();
+                asked.push(command["execute"].clone());
+                client.write_all(reply.as_bytes()).unwrap();
+            }
+            asked
+        });
+        assert_eq!(run_command(&path, "system_reset").await, Ok(()));
+        let refused = run_command(&path, "system_powerdown").await;
+        assert_eq!(refused, Err("QMP GenericError: no".to_owned()));
+        assert_eq!(server.join().unwrap(), ["system_reset", "system_powerdown"]);
     }
 
     #[tokio::test]

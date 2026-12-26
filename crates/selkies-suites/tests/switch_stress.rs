@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! `/api/switch` flipped between the transports six times under an attached page.
+//! `/api/switch` flipped through the three modes twice under an attached page.
 //!
 //! Each flip has to land on the mode it names with the HTTP routes answering. The desktop the
 //! transports share is checked too: logical monitors belong to whichever layout engine defined
@@ -92,9 +92,14 @@ async fn flip_under_a_page(wayland: bool) {
             "scaling_dpi": 96, "displayPosition": "right",
         })
     ));
-    server
-        .settle(0, "Stream settings active", Duration::from_secs(5))
-        .await;
+    // The encoder states its settings after the pass that starts the capture on X11 and within it
+    // on Wayland, where a switch that lands in that pass has none of its own to be seen in.
+    for started in [
+        "Stream settings active",
+        "Display reconfiguration finished successfully",
+    ] {
+        server.settle(0, started, Duration::from_secs(5)).await;
+    }
     let mut outputs = false;
     if !wayland {
         outputs = has_pluggable_outputs(&test_display());
@@ -106,7 +111,7 @@ async fn flip_under_a_page(wayland: bool) {
         );
     }
 
-    for (flip, target) in ["webrtc", "websockets"]
+    for (flip, target) in ["webrtc", "webtransport", "websockets"]
         .into_iter()
         .cycle()
         .take(6)

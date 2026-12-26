@@ -11,6 +11,7 @@ import { Check, Copy, Info } from "lucide-react";
 import { toast } from "sonner";
 import { computeRenderableSettings, getLastServerSettings, type ServerSettings } from "@/utils";
 import { t } from "@/i18n";
+import { copyText } from "@/lib/copy-text";
 import { shareablePagePath, shareablePageURL } from "../../../selkies-web-core/lib/page-url.ts";
 
 /**
@@ -91,27 +92,13 @@ export const Sharing = ({ show, showUrl = false }: SharingProps) => {
 
 	/** Copies a link to the local clipboard and reports the outcome as a toast. */
 	const handleCopyLink = async (fullUrl: string, id: string, label: string) => {
-		if (!navigator.clipboard) {
-			console.warn("Clipboard API not available.");
-			return;
-		}
-		try {
-			await navigator.clipboard.writeText(fullUrl);
-			setCopiedId(id);
-			setTimeout(() => setCopiedId(null), 2000);
-			
-			toast.success(t('notifications.copiedTitle', { label }), {
-				description: t('notifications.copiedMessage', { textToCopy: fullUrl }),
-				duration: 3000,
-			});
-		} catch (err) {
-			console.error("Failed to copy link: ", err);
-
-			toast.error(t('notifications.copyFailedTitle', { label }), {
-				description: t('notifications.copyFailedError'),
-				duration: 5000,
-			});
-		}
+		if (!await copyText(fullUrl, label, t('notifications.copyFailedError'))) return;
+		setCopiedId(id);
+		setTimeout(() => setCopiedId(null), 2000);
+		toast.success(t('notifications.copiedTitle', { label }), {
+			description: t('notifications.copiedMessage', { textToCopy: fullUrl }),
+			duration: 3000,
+		});
 	};
 
 	if (!show) return null;
@@ -139,7 +126,7 @@ export const Sharing = ({ show, showUrl = false }: SharingProps) => {
 				<span className="min-w-0 text-sm font-medium text-muted-foreground">{t('sharing.shareLinksTitle')}</span>
 				<Tooltip>
 					<TooltipTrigger
-						render={<span className="sharing-info inline-flex shrink-0 cursor-help justify-center" />}
+						render={<button type="button" aria-label={`${t('sharing.tooltipLine1')} ${t('sharing.tooltipLine2')}`} className="sharing-info inline-flex shrink-0 cursor-help justify-center" />}
 					>
 						<Info className="h-4 w-4 text-muted-foreground" />
 					</TooltipTrigger>

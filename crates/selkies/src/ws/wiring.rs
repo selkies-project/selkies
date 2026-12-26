@@ -23,10 +23,11 @@ use tokio::sync::broadcast;
 
 use crate::audio::{AudioEngine, AudioPacket, MicWrite, MicrophoneUplink};
 use crate::capture::{DisplayCapture, FrameBatch};
-use crate::core::{DisplayId, Role};
+use crate::core::{DisplayId, PRIMARY_DISPLAY, Role};
 use crate::display::{Layouts, WaylandOutputs, wayland_output_id};
 use crate::input::authority::Sender;
 use crate::input::{ConnId, CursorMessage, Dispatcher, InputHost};
+use crate::remote::Machine;
 use crate::session_screens::{ScreenTransport, SessionScreens, layout};
 use crate::settings::settings;
 use crate::stats::StreamSource;
@@ -111,6 +112,22 @@ impl CaptureHandle for DisplayCapture {
         text(DisplayCapture::update_capture_region(self, x, y, w, h))
     }
 
+    /// An output larger than the encoder takes is streamed scaled.
+    #[cfg(windows)]
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        let info = DisplayCapture::stream_info(self)?.info;
+        let sides = [
+            info.source_width,
+            info.source_height,
+            info.width,
+            info.height,
+        ];
+        sides.iter().all(|side| *side > 0).then(|| {
+            let [source_w, source_h, w, h] = sides.map(f64::from);
+            (source_w / w, source_h / h)
+        })
+    }
+
     fn active_codec(&self) -> Option<String> {
         DisplayCapture::active_codec(self)
     }
@@ -121,10 +138,20 @@ impl CaptureHandle for DisplayCapture {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn realized_geometry(&self, output: u32) -> Result<Option<(i32, i32, f64)>, String> {
+        if let Some(machine) = self.machine() {
+            return Ok(machine.shown_size());
+        }
         self.inner()
             .get_realized_geometry(output)
             .map_err(|e| e.to_string())
+    }
+
+    /// A monitor's capture has no compositor output, whose geometry this is.
+    #[cfg(windows)]
+    fn realized_geometry(&self, _output: u32) -> Result<Option<(i32, i32, f64)>, String> {
+        Ok(self.machine().and_then(|machine| machine.shown_size()))
     }
 
     fn capture_state(&self, output: u32) -> (String, Option<String>) {
@@ -133,11 +160,21 @@ impl CaptureHandle for DisplayCapture {
 }
 
 /// Each display's persistent `capture::DisplayCapture`.
-pub struct Captures;
+pub struct Captures {
+    /// The machine the primary display shows, where that is another one.
+    pub remote: Option<Arc<Machine>>,
+}
 
 impl CaptureFactory for Captures {
     fn capture(&self, display_id: &str) -> Arc<dyn CaptureHandle> {
-        Arc::new(DisplayCapture::new(display_id.to_string()))
+        let machine = self
+            .remote
+            .clone()
+            .filter(|_| display_id == PRIMARY_DISPLAY);
+        Arc::new(match machine {
+            Some(machine) => DisplayCapture::of_machine(display_id.to_string(), machine),
+            None => DisplayCapture::new(display_id.to_string()),
+        })
     }
 }
 
@@ -331,6 +368,37 @@ impl Display for ServerDisplay {
         crate::display::resize::retire_displays().await;
     }
 
+    #[cfg(windows)]
+    fn host_monitors(&self) -> bool {
+        true
+    }
+
+    #[cfg(windows)]
+    async fn host_monitor_count(&self) -> Option<usize> {
+        tokio::task::spawn_blocking(|| crate::display::win32_display::outputs().len())
+            .await
+            .ok()
+            .filter(|count| *count > 0)
+    }
+
+    #[cfg(windows)]
+    async fn ensure_virtual_primary(&self) {
+        let arrive = || {
+            crate::display::privacy::cover();
+            crate::display::win32_display::ensure_virtual_primary();
+        };
+        let _ = tokio::task::spawn_blocking(arrive).await;
+    }
+
+    #[cfg(windows)]
+    async fn restore_virtual_primary(&self) {
+        let leave = || {
+            crate::display::win32_display::restore_virtual_primary();
+            crate::display::privacy::uncover();
+        };
+        let _ = tokio::task::spawn_blocking(leave).await;
+    }
+
     async fn current_root_size(&self) -> Option<(i32, i32)> {
         let info = crate::display::resize::get_new_res("1x1").await;
         let (w, h) = info.current.split_once('x')?;
@@ -433,6 +501,7 @@ impl Display for ServerDisplay {
         self.screens.realize_dpi(dpi, display_id, size).await
     }
 
+    #[cfg(target_os = "linux")]
     async fn host_output_capacity(&self) -> Option<i64> {
         let compositor = pixelflux::running_compositor()?;
         tokio::task::spawn_blocking(move || compositor.output_capacity().ok())
@@ -526,6 +595,14 @@ impl Input for DispatcherInput {
         self.0.pen_available()
     }
 
+    fn touch_available(&self) -> bool {
+        self.0.touch_available()
+    }
+
+    fn gamepads_available(&self) -> bool {
+        self.0.gamepads_available()
+    }
+
     fn gamepad_motion_available(&self) -> bool {
         self.0.gamepad_motion_available()
     }
@@ -586,6 +663,12 @@ impl InputHost for WsInputHost {
         if let Ok(payload) = serde_json::to_value(cursor) {
             self.service.send_cursor_data(payload);
         }
+    }
+
+    /// Windows alone has captures that scale; elsewhere a pointer event is answered without a lookup.
+    #[cfg(any(windows, test))]
+    fn video_to_native_scale(&self, display_id: &str) -> Option<(f64, f64)> {
+        self.service.capture_of(display_id)?.video_to_native_scale()
     }
 
     fn display_layouts(&self) -> crate::input::Layouts {

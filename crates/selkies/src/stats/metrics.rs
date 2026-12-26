@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -72,10 +73,40 @@ pub fn csv_cell(text: &str) -> String {
     reason = "the statistics CSVs in webrtc_statistics_dir, named by the server"
 )]
 fn open_no_follow(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
-    options
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(path)
+    #[cfg(target_os = "linux")]
+    {
+        options
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(path)
+    }
+    // The same refusal through the standard library: a link is refused before
+    // the open, and no mode is set — the file's ACL governs.
+    #[cfg(not(target_os = "linux"))]
+    {
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: refusing to follow a symlink", path.display()),
+            ));
+        }
+        options.open(path)
+    }
+}
+
+/// Make the folder of the statistics files, which on Windows is none that is always there.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "webrtc_statistics_dir, named by the operator"
+)]
+fn make_folder(path: &Path) {
+    if let Err(error) = std::fs::create_dir_all(path) {
+        warn!(target: "webrtc", "No folder for the WebRTC statistics: {error}");
+    }
 }
 
 fn open_append(path: &Path) -> std::io::Result<File> {
@@ -866,10 +897,15 @@ impl Metrics {
     }
 
     /// Point CSV capture at fresh timestamped files for a new connection. The header state
-    /// is reset off the runtime: a rewrite in flight on the writer may hold the lock.
+    /// is reset off the runtime: a rewrite in flight on the writer may hold the lock. On Windows a
+    /// name holds no colon, which would part it from a stream's, and the folder is made.
     pub async fn initialize_webrtc_csv_file(&self, webrtc_stats_dir: &str) {
         let timestamp = jiff::ZonedDateTime::now()
-            .strftime("%Y-%m-%d:%H:%M:%S")
+            .strftime(if cfg!(windows) {
+                "%Y-%m-%d-%H-%M-%S"
+            } else {
+                "%Y-%m-%d:%H:%M:%S"
+            })
             .to_string();
         {
             let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
@@ -881,7 +917,11 @@ impl Metrics {
             ));
         }
         let csv = self.csv.clone();
+        #[cfg(windows)]
+        let folder = std::path::PathBuf::from(webrtc_stats_dir);
         let _ = tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            make_folder(&folder);
             csv.lock().unwrap_or_else(|e| e.into_inner()).reset()
         })
         .await;

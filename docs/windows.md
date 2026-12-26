@@ -1,0 +1,207 @@
+---
+title: Windows streaming
+description: Streaming a Windows desktop from the Selkies server, its displays, audio, input, clipboard, and gamepads.
+---
+
+# Windows streaming
+
+Streaming a Windows desktop is experimental.
+
+On Windows the server streams the desktop of the signed-in user through Win32. A browser opens the usual Selkies URL, and nothing is installed on the client. The screen comes from Windows.Graphics.Capture, the sound from WASAPI, and the keyboard and pointer go in through `SendInput`.
+
+## Requirements
+
+- Windows 10 or 11 on x64. The program of a release brings every library it needs. One you build yourself with MSVC may need the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- A sound output for the desktop's audio. A machine without sound hardware needs a virtual one; see [Windows drivers](windows-drivers.md).
+- Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Virtual monitors need a driver of their own, gamepads one that you have to choose, and printing [a command](windows-drivers.md#printing) that uses the driver of Windows; see [Windows drivers](windows-drivers.md).
+
+Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
+
+## Download and install
+
+Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/selkies-project/selkies/releases/latest) and open it. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for three things, each off unless you tick it:
+
+- **Start it when somebody signs in** installs [the service](#as-a-service), with the server on port 8080.
+- **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. The service installed with it answers them (`--public`), over HTTPS alone (`--enable-https`), without which a browser plays no stream of another computer. Without the rule only a browser on the same computer reaches the server, until Windows asks about a server you start by hand with `--public`.
+- **Bring a camera for applications** adds what Windows 11 needs to show a client's webcam to the applications of this computer ([Webcam](#webcam)).
+
+The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. Within a minute the page is at `http://localhost:8080`. Sign in with the name of your Windows account.
+
+Where you let private networks reach it, the page is at `https://localhost:8080` instead, and for other computers at `https://<name or address of this one>:8080`. Type the `https://`, since plain HTTP gets no answer there. The browser warns that the connection is not private, or that something does not look right, because the server made the certificate itself: choose **Advanced**. On another computer, open the certificate with the link you find there, and compare its SHA-256 fingerprint with the one you see the same way at `https://localhost:8080` on the computer itself. If they differ, something else answers: do not go on. If they are the same, choose **Continue to** or **Proceed to** the address, and sign in.
+
+The files are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. Check that the file is the one the project built:
+
+```
+gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkies
+```
+
+### Upgrade and remove
+
+Open the installer of a newer version to upgrade. It stops the service, exchanges the programs, and starts the service again; its arguments, the firewall rules as they are by then, and every user's password and settings stay. A server that was started by hand goes on with the old version until you restart it. An older version is refused while a newer one is installed, except that a release and its pre-releases replace one another.
+
+Remove Selkies in Windows' settings under **Apps**. That takes the programs, the service with its helper, one that `selkies.exe service install` made included, the firewall rules for the program, those Windows made when it asked about it among them, and the printer of `selkies.exe printer install`. Of the user who removes it, it also takes the server's certificate and key, the password, and the logs, and it puts a saved display layout back. Windows refuses that while it asks for a password or for administrator rights, and the layout's file, `display-layout.txt`, then stays. Your own files in `%LOCALAPPDATA%\Selkies` stay: `rtc.json`, a tokens file, and printed documents.
+
+Once a removal has begun to take these, breaking it off does not bring them back.
+
+What is kept of another user stays too, since the installer does not reach into other profiles. Have each run `"C:\Program Files\Selkies\selkies.exe" service forget` before you remove it, or delete `%LOCALAPPDATA%\Selkies` by hand.
+
+Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed and `selkies.exe printer uninstall` where the printer was, then `selkies.exe service forget`, and delete the program.
+
+### What it changes on the computer
+
+The installer adds only this:
+
+| What | When | Gone |
+| --- | --- | --- |
+| `C:\Program Files\Selkies`, **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
+| The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
+| Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
+| `selkies-camera.dll` in the same folder, and its class under `HKLM\Software\Classes\CLSID` | Only if you tick it, or name `Camera` | With its removal |
+
+It installs no driver, no printer, no sound or display device, and no certificate into Windows' store. `selkies.exe printer install`, which you run yourself, makes a printer and its port, and `printer uninstall` removes both. The server, once it runs:
+
+- keeps its own files in `%LOCALAPPDATA%\Selkies` of the user, listed under [Files](#files);
+- keeps the display on while a page streams, and makes a virtual monitor the primary display where a driver for one is installed, until the last page leaves ([Displays](#displays));
+- changes the settings of a Virtual Display Driver only from **Manage displays**, as administrator;
+- adds a camera to those of the user while a page sends its webcam, where the installer brought it ([Webcam](#webcam));
+- turns the host's monitors black and its keyboard and mouse off only with `--privacy-screen`;
+- shows the prompts for administrator rights only with `--secure-desktop`, and then sets a policy of Windows for the moment of each `Ctrl+Alt+Del` ([more](#the-lock-screen-and-prompts-for-administrator-rights)).
+
+### What it contacts
+
+The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. An RTC configuration file (`--rtc-config-json`) names yours alone. Any other service is contacted only where you configure it: a TURN server, a webhook of the audit log, another machine over VNC.
+
+### Without a dialog
+
+In a prompt started as administrator, `Service`, `Firewall`, and `Camera` name the choices:
+
+```
+msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall,Camera /qn
+```
+
+Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
+
+An upgrade keeps them and needs no `ADDLOCAL`; `REMOVE=Service`, `REMOVE=Firewall`, or `REMOVE=Camera` takes one back, and `ADDLOCAL=Camera` adds the camera to a Selkies that is installed. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
+
+The folder is fixed, because the service runs what is in it as SYSTEM. For the same reason the installer refuses a `C:\Program Files\Selkies` that it did not make itself: remove a service that runs from there, move the folder elsewhere, and start again.
+
+## Run by hand
+
+A release also has the server as one file, `selkies-<version>-x86_64.exe`, which needs no installation. The commands below call it `selkies.exe`; an installed one is `"C:\Program Files\Selkies\selkies.exe"`.
+
+```
+selkies.exe service password
+selkies.exe --port 8080 --basic-auth-password-file "%LOCALAPPDATA%\Selkies\password.txt"
+```
+
+The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it. The second answers browsers on the same computer; `--public --enable-https` opens it to others.
+
+Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
+
+The server ends in order on Ctrl-C, when its console closes, and when Windows signs the user out, restarts, or shuts down: held keys are released and the display layout is put back. What the server started, such as a hook, ends with it.
+
+### Files
+
+What the server keeps is in `%LOCALAPPDATA%\Selkies`, which no account but yours, SYSTEM, and the Administrators may open: the self-signed certificate and its key, the password that `selkies service password` asked for (`password.txt`), the logs of a server the service started, the print spool, and the saved display layout. `rtc.json`, the file of `--rtc-config-json`, is looked for there too.
+
+A file with a secret in it that another account may read, change, or owns is refused: the password file, a `--tokens-file`, a TLS key, and an RTC configuration file, which may name the login of a TURN server. So is a certificate that another account may change or owns. Files made at the root of a drive let every signed-in account change them, and files made in Program Files let every account read them. Take the inherited rights away and grant your own:
+
+```
+icacls C:\selkies\tokens.json /inheritance:r /grant:r "%USERNAME%:F" "*S-1-5-18:F" "*S-1-5-32-544:F"
+```
+
+### As a service
+
+The service starts the server when somebody signs in, and again when it fails. The installer sets it up with the server's defaults, and with `--public --enable-https` where private networks may reach it. To choose the arguments yourself, or without the installer, use a prompt started as administrator, with Selkies in a folder only administrators may change:
+
+```
+selkies.exe service install --port 8080 --basic-auth-password-file AppData\Local\Selkies\password.txt
+selkies.exe service uninstall
+```
+
+The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused, and so are an address with a user or a query in it, the address of a webhook, and an argument no setting takes: name a file, or set the variable of the setting in the environment settings of the user. A path that does not start with a drive starts at the profile of whoever signs in, so each user who streams has a password file of their own, `%LOCALAPPDATA%\Selkies\password.txt` here, which `selkies.exe service password` makes. The variable `SELKIES_BASIC_AUTH_PASSWORD` in the environment settings of the user does as well.
+
+A file elsewhere may be read by one user beside SYSTEM and the Administrators, and `install` refuses it otherwise. What is made in `C:\Program Files` every account may read, until the inherited rights are taken away as [above](#files).
+
+The service itself opens no port. It finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
+
+Before anyone has signed in there is no server to connect to. The lock screen and the prompt for administrator rights are not shown, and the picture goes on when they are gone, unless the service is told to show them.
+
+### The lock screen and prompts for administrator rights
+
+Windows shows the lock screen and the prompt for administrator rights (User Account Control) on a desktop of its own, which only its SYSTEM account may capture and type into. The server has the rights of the user, so the service can start a helper beside it that runs as SYSTEM and does this alone. It is off by default, and only an administrator turns it on, among the arguments of the service:
+
+```
+selkies.exe service install --secure-desktop=true --port 8080 --basic-auth-password-file AppData\Local\Selkies\password.txt
+```
+
+While that desktop is up, the stream shows it, the keyboard and the mouse go to it, and the key frame at each switch keeps every client on the stream. `Ctrl+Alt+Del` from a controller, such as the chord under **More keys** of the touch keyboard, opens the security screen of Windows; the service writes each one to the Application log. It takes the policy **Disable or enable software Secure Attention Sequence** (Computer Configuration, Administrative Templates, Windows Components, Windows Logon Options). Where that is not configured, the service allows itself the one call and puts the policy back. Where it is configured and leaves services out, nothing is pressed.
+
+Whoever drives the session, a collaborator included, can then approve a prompt for administrator rights as the person at the keyboard can: with one click where the user is an administrator, with a password where not. Leave this off where a client should not have that.
+
+The same goes for every program the signed-in user runs. The server has that user's rights and no more, so any program of the user can take it over, and through it ask for administrator rights and approve the prompt by itself, without a client, a click, or a password where the user is an administrator. With the setting on, User Account Control no longer keeps a program of an administrator from administrator rights. The service lets no program of the user open the server's process to write in it, which makes this harder and does not prevent it. Turn the setting on where you trust what the user runs as you trust an administrator, or let the user who streams be none, so that a prompt asks for the password of one.
+
+The window of a program that runs as administrator still takes no input from the server, and the clipboard does not reach that desktop. A pen and the first finger on a touch screen are the pointer there. The setting has no effect in the environment of the user or on a server started by hand, whose log says so.
+
+### Keeping the session from people beside the host
+
+`--privacy-screen=true` turns the host's own monitors black while a page streams, and its keyboard and mouse have no effect. The page sees and drives the desktop as ever. `Ctrl+Alt+Del` works at the host, and everything is back once the last page or the server is gone. It takes Windows 10 version 2004 or later.
+
+It does not hide the lock screen and the prompts for administrator rights, which Windows shows on a desktop of its own, or what Windows draws above every window: the Start menu and search, notifications, the touch keyboard, a Task Manager set to stay on top. Turn notifications off where they may tell too much. The pointer is seen too, and a touchscreen or a pen of the host's still works. Where Windows refuses the screen, the log says so and the session is streamed in sight, so look at the monitors once before relying on it.
+
+## What works
+
+| Capability | On Windows |
+| --- | --- |
+| Screen | Any monitor of the host, one stream each |
+| Encoders | NVENC on NVIDIA; H.264, H.265, and AV1 through Media Foundation where the driver of an AMD, Intel, or Qualcomm GPU brings an encoder of them; the software encoders of the build elsewhere |
+| Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
+| Desktop audio | What every playback device plays (before Windows 11 and with surround sound the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
+| Microphone | Played into a virtual cable, which applications record |
+| Webcam | On Windows 11, a camera that applications find beside the others, [where the installer brought it](#webcam) |
+| Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
+| Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |
+| Touch | A touchscreen of ten contacts, from Windows 10 version 1809 on, while the page is in [direct touch](usage.md#touch); the mouse before it |
+| Clipboard | Text, HTML, and images both ways. What the page uploads can be pasted in Explorer, and files copied from the upload folder are offered to the page as downloads |
+| Gamepads | None by default, which the page says. With the unmaintained kernel driver ViGEmBus, [if you choose it](windows-drivers.md#gamepads), one Xbox 360 controller per slot, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
+| Printing | What is printed to the printer **Selkies**, once an administrator has made it with [`selkies.exe printer install`](windows-drivers.md#printing). No printer is there by itself |
+| Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
+| Media players | What Windows' own media controls show, from Windows 10 version 1809 on: the track, its artwork, play, pause, next, previous, seeking, shuffle, and repeat, as far as the application takes them, without its volume |
+| Agent interface | With `--pelorus`, the desktop as text for a model or a script, as on Linux: its windows, their controls as the programs tell them to UI Automation, clicks and keys on them, and the Start menu's applications to start. A program that hangs is named so and holds up no other. What runs as administrator tells nothing to a server without those rights. Windows on another virtual desktop are left out |
+| Recording | One file with picture and sound, over `/api/recording` |
+| Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
+
+Not there yet: forwarding of USB devices and the dashboard's application catalog.
+
+## Webcam
+
+On Windows 11 the webcam of a client is a camera of the computer, **Selkies Virtual Camera**, which needs no driver. Two things turn it on:
+
+- Tick **Bring a camera for applications** in the installer. To add it later, run `msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Camera` with the installer of the version you have, in a prompt started as administrator, and restart the server.
+- Start the server with `--webcam-enabled=true`, and turn the webcam on in the page.
+
+The camera is there while a page sends its webcam, and goes 10 seconds after the last picture or with the server. An application that has it open then finds it unplugged. With `--webcam-on-start=demand` it is always there, and a page is asked for its webcam once an application opens it.
+
+`--webcam-width` and `--webcam-height` set the size of its picture, up to 4096 a side; applications get it as NV12 or YUY2 at 30 pictures a second. `--webcam-pixel-format`, `--webcam-device`, and `--webcam-socket-path` have no effect on Windows.
+
+Only applications of the user the server runs as see the camera, those the camera settings of Windows let use one. There, under **Privacy & security**, **Camera**, desktop apps have to be allowed for the server to make it. Windows' own camera service gets the pictures from the server over a pipe that only that service's account and SYSTEM may open.
+
+The page shows the webcam's switch disabled, as not available on this host, on Windows 10, on an edition without the media features, and where the installer did not bring the camera, as with a server that runs from the single file alone. The log says which.
+
+## Displays
+
+The displays of a session are the host's monitors: the primary first, then those of an installed Virtual Display Driver, then the rest. The dashboard shows them as **Display 1**, **Display 2**, and so on.
+
+- The display selector switches the window's stream to another display in place, and its last entry shows every display in a grid. A button beside each display opens it in a window of its own.
+- **Add screen** opens the second display in another window. **Extend** gives it the desktop beside the primary, **Duplicate** shows the primary on both.
+- With three monitors or more, all of them can stream at once.
+
+A viewer sees a display other than the primary only while a controller streams that display, and the primary at any other time. The link to a display copied for viewing or for control never holds the token of the page it was copied from.
+
+A page's size changes the mode of a virtual monitor alone, to the largest mode the driver offers that fits the page. Where [SudoVDA](windows-drivers.md#virtual-monitors) is installed, the primary display is a virtual monitor made to the size of the page, and made again as that size changes. A physical monitor keeps its mode and its place, and the page shows the whole picture with bars where the shapes differ.
+
+The scale of a monitor is the one Windows' display settings give it. No program can change it for a running desktop, so the dashboard offers no interface scaling and `--scaling-dpi` has no effect.
+
+**Manage displays** lists the monitors with the adapter and the size of each. Where a Virtual Display Driver is installed it also changes how many virtual monitors there are and the modes they offer, which rewrites the driver's settings and restarts it. The settings before the change are kept beside them. Only a controller can open it.
+
+While a client is connected, a virtual monitor is the primary display. The layout before that is saved first and restored once the last client leaves, and a monitor made for the page goes then. If Windows asks for a password or for administrator rights at that moment, it goes on asking on the virtual monitor, and the layout is restored once the desktop is back. Windows drops the change as the session ends, so the next sign-in is on your own monitors.

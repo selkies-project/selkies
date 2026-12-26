@@ -228,6 +228,56 @@ async function images(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Counts the sockets the page opens and the START_VIDEOs it sends, its own or the socket worker's. */
+const COUNT_JS = `(() => {
+  window.__opened = 0; window.__starts = 0;
+  const post = Worker.prototype.postMessage;
+  Worker.prototype.postMessage = function (message, ...rest) {
+    if (message && message.type === 'open') window.__opened++;
+    if (message && message.type === 'send' && message.data === 'START_VIDEO') window.__starts++;
+    return post.call(this, message, ...rest);
+  };
+})();`;
+
+/** A shared viewer whose video the worker takes off the socket keeps its connection as its tab returns. */
+async function viewer(host: Host): Promise<Checks> {
+    const res = new Checks('hide-on-blur-viewer');
+    const display = process.env.E2E_DISPLAY || (await host.xvfb()).display;
+    // The screen moves throughout: a viewer asks a silent stream to start again on its own.
+    const churn = await host.churn(600, 400, display);
+    const browser = await launchBrowser('chromium');
+    try {
+        const { url } = await host.start({ label: 'viewer', mode: 'websockets', display, env: { SELKIES_ENCODER: 'jpeg' } });
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        await ctx.addInitScript({ content: "window.__SELKIES_STREAMING_MODE__ = 'websockets';" });
+        await ctx.addInitScript({ content: PLAY_JS });
+        await ctx.addInitScript({ content: COUNT_JS });
+        const owner = await ctx.newPage();
+        await owner.goto(`${url}/`, { waitUntil: 'load' });
+        await waitVideo(owner, 'websockets');
+        const page = await ctx.newPage();
+        await page.goto(`${url}/#shared`, { waitUntil: 'load' });
+        await waitVideo(page, 'websockets');
+        res.check('the worker takes the viewer\'s video off the socket', await until(page, 'window.videoDivertOn === true', 5));
+        await ev(page, HIDE_JS);
+        await sleep(1000);
+        const before = await ev<{ opened: number; starts: number; chunks: number }>(page, '({ opened: __opened, starts: __starts, chunks: videoChunksReceived })');
+        await ev(page, SHOW_JS);
+        // The resend gives up on a silent stream 12 s after the return.
+        await sleep(13_500);
+        const after = await ev<{ opened: number; starts: number; chunks: number }>(page, '({ opened: __opened, starts: __starts, chunks: videoChunksReceived })');
+        const seen = { before, after };
+        res.check('the returning viewer is sent video', after.chunks > before.chunks, seen);
+        res.check('one START_VIDEO resumes it', after.starts - before.starts === 1, seen);
+        res.check('its connection stays', after.opened === before.opened, seen);
+    } finally {
+        await browser.close();
+        await churn.release();
+        await host.stop();
+    }
+    return res;
+}
+
 for (const engine of ENGINES) {
     for (const mode of ['websockets', 'webrtc']) {
         test(`${engine}-${mode}`, async () => {
@@ -254,6 +304,15 @@ test('images', async () => {
     const host = new Host(suiteOf(import.meta.filename));
     try {
         (await images(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+test('viewer', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await viewer(host)).finish();
     } finally {
         await host.close();
     }

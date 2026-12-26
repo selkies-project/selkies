@@ -22,17 +22,25 @@ mod tests;
 use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use log::info;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
 use wayland_client::Connection;
 use wayland_client::backend::WaylandError;
 
 use crate::config::Config;
 use crate::event::{ClipboardEvent, DisplayReceiver, InputEvent};
 use surface::WaylandState;
+
+/// How long a new density is held for the size it comes with. A page that loads asks for the
+/// default first, then for its own, and then for its size, and a guest told of each would scale
+/// its desktop down and up again.
+const DENSITY_SETTLES: Duration = Duration::from_secs(1);
 
 /// Connects to the already-running session compositor and presents QEMU events until shutdown.
 ///
@@ -44,8 +52,8 @@ pub async fn run(
     config: &Config,
     display: &mut DisplayReceiver,
     input: mpsc::Sender<InputEvent>,
-    clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
     clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    densities: watch::Receiver<[u32; 2]>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let path = config.wayland_socket_path()?;
@@ -58,8 +66,8 @@ pub async fn run(
         config.consoles,
         display,
         &input,
-        clipboard_to_qemu,
         clipboard_from_qemu,
+        densities,
         shutdown,
     )
     .await;
@@ -72,13 +80,16 @@ async fn run_session(
     consoles: u32,
     display: &mut DisplayReceiver,
     input: &mpsc::Sender<InputEvent>,
-    clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
     mut clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    mut densities: watch::Receiver<[u32; 2]>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut event_queue = connection.new_event_queue::<WaylandState>();
     let queue = event_queue.handle();
-    let mut state = WaylandState::new(consoles, input.clone(), clipboard_to_qemu);
+    let mut state = WaylandState::new(consoles, input.clone(), clipboard_from_qemu.is_some());
+    state.densities = *densities.borrow_and_update();
+    let mut densities = Some(densities);
+    let mut settled: Option<Instant> = None;
     connection.display().get_registry(&queue, ());
     event_queue
         .roundtrip(&mut state)
@@ -120,6 +131,7 @@ async fn run_session(
             .flush()
             .map_err(|error| format!("flush Wayland requests: {error}"))?;
         state.flush_input();
+        let held_until = state.input_outbox.held_until().unwrap_or_else(Instant::now);
         let Some(read_guard) = connection.prepare_read() else {
             continue;
         };
@@ -156,6 +168,28 @@ async fn run_session(
                     }
                 }
             }
+            changed = changed(&mut densities), if densities.is_some() => {
+                drop(read_guard);
+                match changed {
+                    Some(now) => {
+                        state.densities = now;
+                        settled = Some(Instant::now() + DENSITY_SETTLES);
+                    }
+                    None => densities = None,
+                }
+            }
+            () = sleep_until(settled.unwrap_or_else(Instant::now)), if settled.is_some() => {
+                drop(read_guard);
+                settled = None;
+                state.announce_screens();
+            }
+            text = finished(&mut state.clipboard.reading), if state.clipboard.reading.is_some() => {
+                drop(read_guard);
+                state.copied_on_host(text);
+            }
+            () = sleep_until(held_until), if state.input_outbox.held_until().is_some() => {
+                drop(read_guard);
+            }
             permit = input.reserve(), if !state.input_outbox.is_empty() => {
                 drop(read_guard);
                 if let Ok(permit) = permit {
@@ -170,6 +204,21 @@ async fn run_session(
             }
         }
     }
+}
+
+/// What a reader of the host's clipboard read, or nothing where it failed.
+async fn finished(reading: &mut Option<JoinHandle<Option<String>>>) -> Option<String> {
+    match reading {
+        Some(reading) => reading.await.ok().flatten(),
+        None => std::future::pending().await,
+    }
+}
+
+/// The next value of the screens' densities, or nothing once there is none to come.
+async fn changed(densities: &mut Option<watch::Receiver<[u32; 2]>>) -> Option<[u32; 2]> {
+    let densities = densities.as_mut()?;
+    densities.changed().await.ok()?;
+    Some(*densities.borrow_and_update())
 }
 
 async fn recv_optional<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {

@@ -1,6 +1,6 @@
 use super::*;
 
-fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
+pub(super) fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
     packets
         .iter()
         .flat_map(|raw| Packet::unmarshal(raw).unwrap().chunks)
@@ -14,7 +14,7 @@ fn reset_requests(packets: &[Bytes]) -> Vec<ParamOutgoingResetRequest> {
         .collect()
 }
 
-fn receive_reset_response(
+pub(super) fn receive_reset_response(
     a: &mut Association,
     now: Instant,
     request: &ParamOutgoingResetRequest,
@@ -33,7 +33,7 @@ fn receive_reset_response(
     Ok(())
 }
 
-fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
+pub(super) fn reset_config(request: &ParamOutgoingResetRequest) -> ChunkReconfig {
     ChunkReconfig {
         param_a: Some(Box::new(request.clone())),
         ..Default::default()
@@ -658,7 +658,7 @@ fn test_incoming_reset_without_peer_advertisement_gets_response_only() -> Result
     Ok(())
 }
 
-fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
+pub(super) fn reconfig_results(packets: &[Packet]) -> Vec<ReconfigResult> {
     packets
         .iter()
         .flat_map(|p| &p.chunks)
@@ -1098,6 +1098,86 @@ fn test_duplicate_reset_with_changed_payload_never_reexecutes() -> Result<()> {
             assert_eq!(generation, a.streams[&1].generation);
             assert_eq!(timer, a.timers.get(Timer::Reconfig));
         }
+    }
+    Ok(())
+}
+
+/// A peer with two requests in flight (pion, rtc 0.21.1) drops a request on any
+/// response, so refusing the second because the first was lost lost it for good,
+/// and every request after it (rtc#349). It is held until the first arrives.
+#[test]
+fn test_request_ahead_of_a_lost_one_is_held_until_the_gap_fills() -> Result<()> {
+    for first in [10u32, u32::MAX] {
+        let mut a = timed_test_association();
+        let now = Instant::now();
+        let ppi = PayloadProtocolIdentifier::Binary;
+        let request = |sequence: u32, streams: Vec<u16>| ParamOutgoingResetRequest {
+            reconfig_request_sequence_number: sequence,
+            sender_last_tsn: 0,
+            stream_identifiers: streams,
+            ..Default::default()
+        };
+        a.peer_last_tsn = 0;
+        a.peer_last_rsn = first.wrapping_sub(1);
+        a.open_stream(1, ppi)?;
+        a.open_stream(2, ppi)?;
+        let lost = request(first, vec![1]);
+        let second = request(first.wrapping_add(1), vec![2]);
+
+        // The first request is lost: the second arrives alone, and again when
+        // the peer retransmits it. Neither is answered, and nothing is reset.
+        for _ in 0..2 {
+            let reply = a.handle_reconfig(now, &reset_config(&second))?;
+            assert!(reconfig_results(&reply).is_empty(), "{first}: {reply:?}");
+            assert!(a.stream(2).is_ok());
+        }
+        // A different request under the same number is still refused.
+        assert_eq!(
+            vec![ReconfigResult::ErrorBadSequenceNumber],
+            reconfig_results(
+                &a.handle_reconfig(now, &reset_config(&request(first.wrapping_add(1), vec![1])))?
+            )
+        );
+
+        // The retransmitted first request completes both, in order.
+        let reply = a.handle_reconfig(now, &reset_config(&lost))?;
+        assert_eq!(
+            vec![
+                ReconfigResult::SuccessPerformed,
+                ReconfigResult::SuccessPerformed
+            ],
+            reconfig_results(&reply)
+        );
+        assert!(a.stream(1).is_err() && a.stream(2).is_err());
+        assert_eq!(first.wrapping_add(1), a.peer_last_rsn);
+        assert!(a.early_resets.is_empty());
+
+        // Both are replays now, and the next request is accepted.
+        a.open_stream(2, ppi)?;
+        assert_eq!(
+            vec![ReconfigResult::SuccessPerformed],
+            reconfig_results(&a.handle_reconfig(now, &reset_config(&second))?)
+        );
+        assert!(
+            a.stream(2).is_ok(),
+            "a replay must not reset the reused SID"
+        );
+        assert_eq!(
+            vec![ReconfigResult::SuccessPerformed],
+            reconfig_results(
+                &a.handle_reconfig(now, &reset_config(&request(first.wrapping_add(2), vec![2])))?
+            )
+        );
+
+        // Too far ahead is still refused, and holds nothing.
+        let far = first
+            .wrapping_add(3)
+            .wrapping_add(reset::MAX_EARLY_RESETS + 1);
+        assert_eq!(
+            vec![ReconfigResult::ErrorBadSequenceNumber],
+            reconfig_results(&a.handle_reconfig(now, &reset_config(&request(far, vec![1])))?)
+        );
+        assert!(a.early_resets.is_empty());
     }
     Ok(())
 }

@@ -243,3 +243,32 @@ for (const [selector, mode, wayland] of BLOCKS) {
         res.finish();
     });
 }
+
+test('late-layout', async () => {
+    const res = new Checks('two-displays-late-layout');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        const server = await host.start({ label: 'late-layout', mode: 'websockets' });
+        const { browser, context, page } = await launchClient(server.url, { mode: 'websockets' });
+        try {
+            const primary = await waitWsVideo(page, 20);
+            // A browser that takes its time to name the keyboard's keys.
+            await context.addInitScript({ content: `{
+                const keys = new Map([['KeyY', 'z'], ['KeyZ', 'y'], ['Minus', 'ß']]);
+                Object.defineProperty(navigator, 'keyboard', { value: { getLayoutMap: () => new Promise((named) => { setTimeout(() => { window.__named = true; named(keys); }, 5000); }) } });
+            }` });
+            const second = await newPage(context, server.url, { mode: 'websockets', hash: '#display2-right' });
+            const up = await waitWsVideo(second, 30);
+            res.check('both displays stream before the layout is known', primary !== null && up !== null && !(await second.evaluate(() => '__named' in window)), [primary, up]);
+            await second.waitForFunction('window.__named === true', null, { timeout: 15_000 });
+            await sleep(3000);
+            const live = await Promise.all([page, second].map((one) => one.evaluate<number>('window.selkiesTransport.readyState')));
+            res.check('and after the second one names it', live.join() === '1,1', live);
+        } finally {
+            await browser.close().catch(() => undefined);
+        }
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});

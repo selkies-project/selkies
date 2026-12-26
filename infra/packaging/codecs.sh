@@ -28,7 +28,11 @@
 # compiler predefines for it keeps the header from redirecting, whatever order
 # a build puts its own flags in, and leaves the fast-math code generation alone.
 #
-# Usage: codecs.sh <prefix> <pixelflux crate directory>
+# CROSS names the GNU triplet of another system to build for, as its compiler's
+# tools are prefixed: x86_64-w64-mingw32, whose C++ library then goes into the
+# program as well (infra/windows/build.sh).
+#
+# Usage: [CROSS=<triplet>] codecs.sh <prefix> <pixelflux crate directory>
 #   Writes <prefix>/env.sh, to be sourced before `cargo build`.
 set -eu
 PREFIX="${1:?usage: codecs.sh <prefix> <pixelflux crate directory>}"
@@ -40,6 +44,33 @@ CXXFLAGS="${CXXFLAGS:+${CXXFLAGS} }-U__FINITE_MATH_ONLY__"
 export CFLAGS CXXFLAGS
 mkdir -p "${PREFIX}/src"
 ENV_FILE="${PREFIX}/env.sh"
+CROSS="${CROSS:-}"
+CMAKE_CROSS=""
+if [ -n "${CROSS}" ]; then
+    CMAKE_CROSS="--toolchain ${PREFIX}/cross.cmake"
+    cat > "${PREFIX}/cross.cmake" << EOF
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR ${CROSS%%-*})
+set(CMAKE_C_COMPILER ${CROSS}-gcc)
+set(CMAKE_CXX_COMPILER ${CROSS}-g++)
+set(CMAKE_RC_COMPILER ${CROSS}-windres)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+EOF
+    cat > "${PREFIX}/cross.meson" << EOF
+[binaries]
+c = '${CROSS}-gcc'
+ar = '${CROSS}-ar'
+strip = '${CROSS}-strip'
+windres = '${CROSS}-windres'
+[host_machine]
+system = 'windows'
+cpu_family = '${CROSS%%-*}'
+cpu = '${CROSS%%-*}'
+endian = 'little'
+EOF
+fi
 : > "${ENV_FILE}"
 
 # The commit, tag, and mirrors pixelflux's wheel recipe clones `name` from.
@@ -84,7 +115,8 @@ fetch() {
 cmake_static() {
     src="$1" build="$2"
     shift 2
-    cmake -S "${src}" -B "${build}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    # shellcheck disable=SC2086  # CMAKE_CROSS is two words or none
+    cmake ${CMAKE_CROSS} -S "${src}" -B "${build}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
         -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF "$@"
 }
@@ -94,7 +126,7 @@ build_x264() {
     fetch x264
     git -C "${PREFIX}/src/x264" apply "${CRATE}"/patches/x264/*.patch
     (cd "${PREFIX}/src/x264" && ./configure --prefix="${PREFIX}" --enable-static --enable-pic \
-        --disable-cli --disable-opencl && make -j"${JOBS}" && make install)
+        --disable-cli --disable-opencl ${CROSS:+--host=${CROSS} --cross-prefix=${CROSS}-} && make -j"${JOBS}" && make install)
 }
 
 # The 10-bit encoder is linked into the 8-bit one, as pixelflux's wheels carry
@@ -103,19 +135,21 @@ build_x265() {
     fetch x265
     src="${PREFIX}/src/x265"
     git -C "${src}" apply "${CRATE}"/patches/x265/*.patch
-    cmake -S "${src}/source" -B "${src}/build10" -DCMAKE_BUILD_TYPE=Release -DHIGH_BIT_DEPTH=ON \
+    # shellcheck disable=SC2086  # as in cmake_static
+    cmake ${CMAKE_CROSS} -S "${src}/source" -B "${src}/build10" -DCMAKE_BUILD_TYPE=Release -DHIGH_BIT_DEPTH=ON \
         -DEXPORT_C_API=OFF -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
     cmake --build "${src}/build10" -j"${JOBS}"
     mkdir -p "${src}/build"
     cp "${src}/build10/libx265.a" "${src}/build/libx265_main10.a"
-    cmake -S "${src}/source" -B "${src}/build" -DCMAKE_BUILD_TYPE=Release \
+    # shellcheck disable=SC2086  # as in cmake_static
+    cmake ${CMAKE_CROSS} -S "${src}/source" -B "${src}/build" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${PREFIX}" -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_SHARED=OFF \
         -DENABLE_CLI=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DEXTRA_LIB=x265_main10.a \
         -DEXTRA_LINK_FLAGS="-L${src}/build" -DLINKED_10BIT=ON
     cmake --build "${src}/build" -j"${JOBS}"
     cmake --install "${src}/build"
     (cd "${src}/build" && printf 'CREATE libx265_all.a\nADDLIB %s/lib/libx265.a\nADDLIB libx265_main10.a\nSAVE\nEND\n' \
-        "${PREFIX}" | ar -M && mv libx265_all.a "${PREFIX}/lib/libx265.a")
+        "${PREFIX}" | "${CROSS:+${CROSS}-}ar" -M && mv libx265_all.a "${PREFIX}/lib/libx265.a")
 }
 
 build_libvpx() {
@@ -124,7 +158,8 @@ build_libvpx() {
     as=""
     [ "$(uname -m)" != x86_64 ] || as="--as=nasm"
     # shellcheck disable=SC2086  # as is one flag or none
-    (cd "${PREFIX}/src/libvpx" && ./configure --prefix="${PREFIX}" --enable-static --disable-shared \
+    (cd "${PREFIX}/src/libvpx" && ${CROSS:+env CROSS="${CROSS}-"} ./configure ${CROSS:+--target=${CROSS%%-*}-win64-gcc} \
+        --prefix="${PREFIX}" --enable-static --disable-shared \
         --enable-pic --disable-examples --disable-tools --disable-docs --disable-unit-tests \
         --enable-vp9-highbitdepth ${as} && make -j"${JOBS}" && make install)
 }
@@ -139,7 +174,8 @@ build_svtav1() {
 
 build_dav1d() {
     fetch dav1d
-    (cd "${PREFIX}/src/dav1d" && meson setup build --prefix="${PREFIX}" --libdir=lib \
+    (cd "${PREFIX}/src/dav1d" && meson setup build ${CROSS:+--cross-file "${PREFIX}/cross.meson"} \
+        --prefix="${PREFIX}" --libdir=lib \
         --buildtype=release --default-library=static -Db_staticpic=true \
         -Denable_tools=false -Denable_tests=false && ninja -C build && ninja -C build install)
 }

@@ -12,10 +12,13 @@
  * stand-in for libopus-wasm that records what it is asked. It is pinned that
  * the decode worker opens the codec for the stream's layout, plays each
  * packet's PCM in order with the server's quiet mark behind a decode still in
- * flight, puts a surround packet's channels where the mapping table says, and
- * tries once rather than per packet when the codec cannot be loaded; and that
- * the microphone worker asks for what the WebCodecs path asks for, gathers the
- * worklet's render quanta into 20 ms frames, and sends each as a 0x02 frame.
+ * flight, and puts a surround packet's channels where the mapping table says;
+ * that the microphone worker asks for what the WebCodecs path asks for, gathers
+ * the worklet's render quanta into 20 ms frames, and sends each as a 0x02 frame;
+ * and that both load a codec whose request failed again, under another address
+ * each time and after a longer wait, until they have it, are told to stop, or
+ * have tried `OPUS_RETRIES` times, but never once per packet, and that a new
+ * connection starts the decoder's tries over.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -25,6 +28,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
+import { OPUS_RETRIES } from '../../web/selkies-web-core/lib/opus-module.ts';
 import { CORE, post, readSource, startWorker, workerSource, type WorkerScope } from './core_source.ts';
 
 let passed = 0;
@@ -64,7 +68,17 @@ const dir = mkdtempSync(join(tmpdir(), 'selkies-opus-wasm-'));
 writeFileSync(join(dir, 'stub.mjs'), STUB);
 /** The stand-in's URL for one scenario: its own module, so what it records starts empty. */
 const stubUrl = (scenario: string): string => `${pathToFileURL(join(dir, 'stub.mjs')).href}?${scenario}`;
-const MISSING_URL = pathToFileURL(join(dir, 'missing.mjs')).href;
+/** A codec there is no file of until `arrive`, as a request that fails finds it, and
+ *  how many codecs the module of its `retry`th further address has made since. */
+function absent(name: string): { url: string; arrive: () => void; madeBy: (retry: number) => Promise<number> } {
+  const file = join(dir, `${name}.mjs`);
+  const url = pathToFileURL(file).href;
+  return {
+    url,
+    arrive: () => { writeFileSync(file, STUB); },
+    madeBy: async (retry) => (await stubOf(retry ? `${url}?retry=${retry}` : url)).made().length,
+  };
+}
 
 /** The stand-in module's record of the codecs it made. */
 interface Made {
@@ -160,18 +174,61 @@ const decoderSource = workerSource(text, 'audioDecoderWorkerCode');
         surround.length === 960 * 6 && near(surround.first, want6) && near(surround.last, want6), surround);
 }
 
-// The decode worker where the codec cannot be loaded.
+// A codec whose request fails. The waits between the tries pass at once here, `during` running in each.
 {
+  const wait = globalThis.setTimeout;
+  const waits: number[] = [];
+  let during = (): void => {};
+  Object.assign(globalThis, { setTimeout: (done: () => void, ms: number) => { waits.push(ms); during(); return wait(done, 0); } });
+  const count = (posted: Record<string, unknown>[], type: string): number => posted.filter((m) => m.type === type).length;
+  const packets = async (scope: WorkerScope): Promise<void> => {
+    for (let i = 0; i < 50; i++) await message(scope, { type: 'decode', data: { opusBuffer: new Uint8Array([0x10, 1]).buffer } });
+  };
+  const grow = JSON.stringify(Array.from({ length: OPUS_RETRIES }, (_, i) => 500 * 2 ** i));
+
+  const never = absent('never');
   const { scope, posted } = start(decoderSource, 'audio-decoder-worker.js');
-  await message(scope, { type: 'init', data: { initialPipelineStatus: true, channels: 2, opusUrl: MISSING_URL } });
-  for (let i = 0; i < 50; i++) await message(scope, { type: 'decode', data: { opusBuffer: new Uint8Array([0x10, 1]).buffer } });
-  const failedBefore = posted.filter((m) => m.type === 'decoderInitFailed').length;
+  await message(scope, { type: 'init', data: { initialPipelineStatus: true, channels: 2, opusUrl: never.url } });
+  await packets(scope);
+  check('a codec that cannot be loaded fails once after its retries, not once per packet',
+        count(posted, 'decoderInitFailed') === 1 && JSON.stringify(waits) === grow, waits);
+  waits.length = 0;
   await message(scope, { type: 'reinitialize' });
-  const got = { failedBefore, failedAfter: posted.filter((m) => m.type === 'decoderInitFailed').length,
-                types: [...new Set(posted.map((m) => m.type))] };
-  check('a codec that cannot be loaded fails once, not once per packet', got.failedBefore === 1, got);
-  check('and is tried again when the page asks', got.failedAfter === 2, got);
-  check('with nothing claiming to be initialized', !got.types.includes('decoderInitialized'), got.types);
+  check('and is tried again when the page asks', count(posted, 'decoderInitFailed') === 2 && JSON.stringify(waits) === grow, waits);
+  never.arrive();
+  waits.length = 0;
+  await message(scope, { type: 'reconnected' });
+  check('and once the session has connected again', count(posted, 'decoderInitialized') === 1 && waits.length === 0, posted.length);
+  // Firefox 129 repeats the failure of an address without asking for it, so no try may have an old one.
+  const failures = 2 * (OPUS_RETRIES + 1);
+  check('under an address none of the failed tries had', await never.madeBy(failures) === 1, await never.madeBy(failures));
+  await message(scope, { type: 'reconnected' });
+  check('while a decoder that works plays on through a reconnect', await never.madeBy(failures) === 1 && count(posted, 'decoderInitialized') === 1, posted.length);
+
+  const late = absent('late');
+  const decoder = start(decoderSource, 'audio-decoder-worker.js');
+  waits.length = 0;
+  during = () => { if (waits.length === 2) late.arrive(); };
+  await message(decoder.scope, { type: 'init', data: { initialPipelineStatus: true, channels: 2, opusUrl: late.url } });
+  check('the decode worker has its codec once a retry finds it, under that try\'s address',
+        count(decoder.posted, 'decoderInitialized') === 1 && count(decoder.posted, 'decoderInitFailed') === 0 && waits.length === 2
+        && await late.madeBy(2) === 1 && await late.madeBy(0) === 0, waits);
+  await message(decoder.scope, { type: 'reinitialize' });
+  check('and keeps to the module it has', await late.madeBy(2) === 2 && waits.length === 2, await late.madeBy(2));
+
+  const spoken = absent('spoken');
+  const mic = start(workerSource(text, 'micEncodeWorkerCode'), 'mic-encode-worker.js');
+  waits.length = 0;
+  during = () => { spoken.arrive(); };
+  await message(mic.scope, { type: 'init', opusUrl: spoken.url });
+  check('and so has the microphone worker', count(mic.posted, 'ready') === 1 && count(mic.posted, 'error') === 0 && waits.length === 1, mic.posted);
+
+  const stopped = start(workerSource(text, 'micEncodeWorkerCode'), 'mic-encode-worker.js');
+  waits.length = 0;
+  during = () => { message(stopped.scope, { type: 'stop' }); };
+  await message(stopped.scope, { type: 'init', opusUrl: absent('stopped').url });
+  check('one told to stop tries no more', waits.length === 1, waits);
+  Object.assign(globalThis, { setTimeout: wait });
 }
 
 // The microphone worker over the stand-in.

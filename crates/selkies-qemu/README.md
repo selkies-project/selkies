@@ -1,7 +1,7 @@
 # selkies-qemu
 
 `selkies-qemu` is the QEMU `org.qemu.Display1` D-Bus display, input, clipboard,
-and audio client library integrated directly into the `selkies` binary as
+audio, and webcam client library integrated directly into the `selkies` binary as
 `selkies qemu`.
 
 - **Integrated single-command mode (default):** `selkies qemu` probes the
@@ -60,16 +60,30 @@ header.
     relative deltas while the guest is in relative mode (such as BIOS or GRUB).
   - `xdg_toplevel` configure sizes (scaled by `wl_output` scale) become
     `Console.SetUIInfo`, with the second console placed immediately to the right
-    of the primary console.
+    of the primary console. The size in millimetres goes along, from the DPI of
+    the page, so that a guest on a HiDPI client scales its own desktop; an
+    attached bridge takes it from the compositor's output. QEMU 11.2 also takes
+    the page's frame rate as the monitor's refresh rate.
+  - With two consoles the guest needs `spice-vdagent` and QEMU the
+    `qemu-vdagent` device below: a position then names its screen. A plain
+    `usb-tablet` knows none, and the guest stretches it over both, so the
+    pointer is off on either.
   - The guest gets keys, not characters, so it needs the keyboard layout of the
     browser's machine, as with a monitor and keyboard of its own. The profile
     sets `SELKIES_PHYSICAL_KEYS`: a character without a key on that layout is
-    typed with a dead key (ê), and text an input method composed in the browser
-    is left out; the Hangul and Japanese keys switch the guest's own.
+    typed with a dead key (ê). It also takes the keyboard as keys only
+    (`SELKIES_KEYBOARD_KEYS_ONLY`), so the browser's input method stays out of
+    the way: the keys reach the guest's own, which composes. Hangul that
+    arrives composed all the same, from a phone's keyboard for one, is typed
+    with the keys it is made of, and other composed text is left out.
+  - The Hangul, Hanja, and media keys need `-device virtio-keyboard-pci`:
+    QEMU's `usb-kbd` has none of them, and its PS/2 keyboard has no Hangul.
 - **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
   bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
   requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
-  device and `spice-vdagent` running inside the guest OS. QEMU does not
+  device and `spice-vdagent` running inside the guest OS. The profile sets
+  `SELKIES_CLIPBOARD_CRLF`, so text copied on Windows keeps the CRLF line ends
+  a Windows guest needs; for a Linux guest set it to `false`. QEMU does not
   report a copy without text, an image, though it counts it: after several in
   a row, the next few host copies do not reach the guest.
 
@@ -117,12 +131,38 @@ Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
    `--audio-sink output` (plus `--microphone --audio-source output.SelkiesVirtualMic`
    if microphone forwarding is enabled).
 
+## Webcam
+
+The browser's camera becomes a USB camera of the guest, which needs nothing but
+the USB Video Class driver of its operating system (checked with Linux). It
+takes a `usb-redir` device whose D-Bus character device has this name:
+
+```sh
+-device qemu-xhci \
+-chardev dbus,id=webcam,name=org.qemu.usbredir.webcam \
+-device usb-redir,chardev=webcam
+```
+
+QEMU needs its usbredir support, a package of its own on some distributions
+(`qemu-hw-usb-redirect`). Nothing else is attached to a character device of
+another name, so other USB redirection is left alone.
+
+The camera is plugged in once Selkies has its virtual webcam: when the camera is
+first turned on in the side menu, or from the start with
+`SELKIES_WEBCAM_ON_START=demand`, where the browser is asked for its camera only
+while an application in the guest reads it. It has one size and rate, those of
+`SELKIES_WEBCAM_WIDTH` and `SELKIES_WEBCAM_HEIGHT` (1280x720), and whatever the
+browser sends is fitted to them. With `--attach`, the server on the other end
+needs `SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG`, and `--webcam-socket` where its
+socket is not in `XDG_RUNTIME_DIR`.
+
 ## Pruning container-only Selkies UI (automatic & `--print-selkies-env`)
 
 Selkies' dashboard is designed for container desktops and includes features
-that cannot reach inside a VM (host `/dev/uinput` gamepads, host V4L2 webcam,
-host filesystem transfer, `proot-apps`, container CUPS printing, host DPI/CSS
-scaling, and window-manager color schemes).
+that cannot reach inside a VM (host `/dev/uinput` gamepads, host filesystem
+transfer, `proot-apps`, container CUPS printing, CSS scaling, and window-manager
+color schemes), or that show the desktop of the user running the server rather
+than the guest (its media players).
 
 In default integrated mode, `selkies qemu` automatically probes QEMU and applies
 this pruned profile as server defaults (any explicit CLI flag or `SELKIES_*`
@@ -139,10 +179,15 @@ starting the server via `selkies qemu --print-selkies-env`:
     PulseAudio/PipeWire-Pulse server answers `pactl info`.
   - Enables `SELKIES_MICROPHONE_ENABLED` only when audio is active and
     `--microphone` is requested.
+  - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
+    device of the guest's [camera](#webcam).
   - Hides clipboard automatically when `--no-clipboard` is passed, when QEMU
     lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
     `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`
     because `selkies-qemu` currently bridges UTF-8 text only.
+  - Offers the primary display's page Ctrl+Alt+Del and the machine's reset and
+    power button (`SELKIES_VM_CONTROLS`) only with `--qmp` in integrated mode.
+    `--vm-controls=false` takes them away.
 - **Static profile mode** (no transport flags): emits the same pruned profile
   from CLI flags alone (`--consoles`, `--audio-mode`, `--microphone`,
   `--no-clipboard`, `--fixed-resolution`).

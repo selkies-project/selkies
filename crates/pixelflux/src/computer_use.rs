@@ -11,7 +11,7 @@
 //! [`action`] runs one request body (screenshots, mouse/keyboard injection, scrolling, cursor
 //! position queries) against a [`CuBackend`], resolved per call: the Wayland compositor owned by
 //! this process when one is registered, otherwise the X server named by `DISPLAY` (XTEST
-//! injection on a private connection, no active capture required). [`record_start`],
+//! injection on a private connection, no active capture required), and on Windows the desktop. [`record_start`],
 //! [`record_stop`], and [`record_status`] drive the built-in MP4 recorder; a recording the
 //! caller names is a file name inside `PIXELFLUX_RECORD_DIR`, the directory the operator gives
 //! callers, and nowhere else.
@@ -21,26 +21,26 @@
 //! host's own server does; `server`, behind the `computer-use-server` feature, is the Python
 //! package's.
 
-#[cfg(feature = "computer-use-server")]
+#[cfg(all(target_os = "linux", feature = "computer-use-server"))]
 pub mod server;
+/// The desktop the actions reach, and what a keysym is named there.
+#[cfg_attr(target_os = "linux", path = "computer_use/linux.rs")]
+#[cfg_attr(windows, path = "windows/computer_use.rs")]
+mod system;
+
+pub use system::*;
 
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use smithay::input::keyboard::xkb;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::{ImageBuffer, ImageFormat, Rgba};
 use serde::Deserialize;
-
-use crate::ThreadCommand;
-use crate::wayland::keymap::keysym_for_char;
 
 fn clamp<T: PartialOrd>(v: T, lo: T, hi: T) -> T {
     if v < lo {
@@ -213,35 +213,6 @@ impl ReadbackSlot {
         Ok(f(unsafe {
             std::slice::from_raw_parts(self.ptr as *const u8, len)
         }))
-    }
-}
-
-/// A screenshot the GPU is still reading back into a [`ReadbackSlot`].
-pub struct GpuReadback {
-    pub(crate) slot: Arc<ReadbackSlot>,
-    pub(crate) sync: smithay::backend::renderer::sync::SyncPoint,
-    pub(crate) len: usize,
-}
-
-impl GpuReadback {
-    /// Wait for the readback until `deadline`, then copy the pixels out of the slot.
-    fn resolve(self, deadline: Instant) -> Result<ScreenshotBuffer, String> {
-        self.read(deadline, ScreenshotBuffer::copy_of)
-    }
-
-    /// Wait for the readback until `deadline`, then take `f` of the pixels in the slot.
-    pub(crate) fn read<R>(
-        self,
-        deadline: Instant,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<R, String> {
-        while !self.sync.is_reached() {
-            if Instant::now() >= deadline {
-                return Err("Screenshot timed out".to_string());
-            }
-            thread::sleep(Duration::from_micros(200));
-        }
-        self.slot.read(self.len, f)
     }
 }
 
@@ -434,19 +405,14 @@ fn scancode_for_keyname(name: &str) -> Option<u32> {
 }
 
 /// Keysym for one component of an xdotool-style key spec that is not a named key: a single
-/// literal character (`a`, `7`, `-`, `#`) via the Unicode mapping, or a keysym NAME
-/// (`minus`, `bracketleft`, `udiaeresis`, …) via xkb's name lookup (case-tolerant fallback
-/// so `Minus` still resolves). Returns 0 when the spec names no keysym.
+/// literal character (`a`, `7`, `-`, `#`), or a keysym NAME (`minus`, `bracketleft`,
+/// `udiaeresis`, …). Returns 0 when the spec names no keysym.
 fn keysym_for_key_spec(name: &str) -> u32 {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         return keysym_for_char(c);
     }
-    let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS).raw();
-    if sym != 0 {
-        return sym;
-    }
-    xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE).raw()
+    keysym_named(name)
 }
 
 fn is_modifier(scancode: u32) -> bool {
@@ -507,138 +473,6 @@ pub trait CuBackend {
     /// keymap (0 = none, in which case `resolve_keysyms` reports no AltGr levels).
     fn altgr_keycode(&self) -> u32 {
         KC_ALTGR
-    }
-}
-
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
-
-/// Reply deadline for compositor round-trips (screenshot readback, cursor position, fb size).
-/// Bounded so a wedged render path turns into a JSON error instead of holding the caller,
-/// and every request waiting behind it, forever.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Wayland implementation: every primitive is a `ThreadCommand` on the compositor's calloop
-/// channel, so injection and readback serialize naturally with rendering and encoding.
-#[derive(Clone)]
-pub struct CuWaylandBackend {
-    tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
-    wake_tx: smithay::reexports::calloop::channel::Sender<()>,
-}
-
-impl CuBackend for CuWaylandBackend {
-    fn name(&self) -> &'static str {
-        "wayland"
-    }
-
-    fn fb_size(&self) -> Result<(i32, i32), String> {
-        self.display_fb_size(0)
-    }
-
-    fn display_fb_size(&self, display: u32) -> Result<(i32, i32), String> {
-        let (resp_tx, resp_rx) = mpsc::channel();
-        self.tx
-            .send(ThreadCommand::CuGetInfo {
-                display_id: display,
-                resp: resp_tx,
-            })
-            .map_err(|_| "Failed to request compositor info".to_string())?;
-        let (w, h, _) = resp_rx
-            .recv_timeout(REPLY_TIMEOUT)
-            .map_err(|_| "Compositor info request failed".to_string())?;
-        // CuGetInfo reports zeros for output ids that don't exist (and for an output
-        // with no mode, which live outputs always have).
-        if w <= 0 || h <= 0 {
-            return Err(format!("Unknown display: {display}"));
-        }
-        Ok((w, h))
-    }
-
-    fn key(&self, scancode: u32, pressed: bool) {
-        let _ = self.tx.send(ThreadCommand::KeyboardKey {
-            scancode,
-            state: if pressed { 1 } else { 0 },
-        });
-    }
-
-    fn mouse_move(&self, x: f64, y: f64) {
-        let _ = self
-            .tx
-            .send(ThreadCommand::PointerMotion { x, y, motion: 0 });
-    }
-
-    fn button(&self, btn: CuButton, pressed: bool) {
-        let btn = match btn {
-            CuButton::Left => BTN_LEFT,
-            CuButton::Right => BTN_RIGHT,
-            CuButton::Middle => BTN_MIDDLE,
-        };
-        let _ = self.tx.send(ThreadCommand::PointerButton {
-            btn,
-            state: if pressed { 1 } else { 0 },
-        });
-    }
-
-    fn scroll(&self, dx: f64, dy: f64) {
-        let _ = self.tx.send(ThreadCommand::PointerAxis { x: dx, y: dy });
-    }
-
-    fn screenshot_png(&self, display: u32) -> Result<Vec<u8>, String> {
-        let permit = SCREENSHOT_ADMISSION
-            .get_or_init(ScreenshotAdmission::default)
-            .acquire(display)?;
-        let deadline = Instant::now() + REPLY_TIMEOUT;
-        let (resp_tx, resp_rx) = mpsc::channel();
-        self.tx
-            .send(ThreadCommand::CuScreenshot {
-                display_id: display,
-                resp: resp_tx,
-                canceled: Arc::clone(&permit.canceled),
-                deadline,
-            })
-            .map_err(|_| "Failed to request screenshot".to_string())?;
-        let _ = self.wake_tx.send(());
-        let frame = resp_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => "Screenshot timed out".to_string(),
-                mpsc::RecvTimeoutError::Disconnected => {
-                    "Screenshot compositor disconnected".to_string()
-                }
-            })??;
-        let frame = frame.resolve(deadline)?;
-        if Instant::now() >= deadline {
-            return Err("Screenshot timed out".to_string());
-        }
-        frame.encode_png()
-    }
-
-    fn cursor_pos(&self) -> Result<(f64, f64), String> {
-        let (resp_tx, resp_rx) = mpsc::channel();
-        self.tx
-            .send(ThreadCommand::CuCursorPosition { resp: resp_tx })
-            .map_err(|_| "Failed to request cursor position".to_string())?;
-        resp_rx
-            .recv_timeout(REPLY_TIMEOUT)
-            .map_err(|_| "Cursor position failed".to_string())
-    }
-
-    fn resolve_keysyms(&self, keysyms: &[u32]) -> Vec<(u32, u32)> {
-        let (resp_tx, resp_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(ThreadCommand::BindKeysyms {
-                keysyms: keysyms.to_vec(),
-                reply: resp_tx,
-            })
-            .is_err()
-        {
-            return vec![(0, 0); keysyms.len()];
-        }
-        resp_rx
-            .recv_timeout(REPLY_TIMEOUT)
-            .unwrap_or_else(|_| vec![(0, 0); keysyms.len()])
     }
 }
 
@@ -952,32 +786,8 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
 
         "type" => {
             let text = req.text.as_deref().ok_or("Missing text")?;
-            // A nested app compositor owns the apps on its own socket; type there as
-            // a virtual-keyboard client, since keys on pixelflux's own seat carry an
-            // overlay keymap the inner compositor never sees. Falls through to the
-            // local seat if the app socket is unreachable.
-            if b.name() == "wayland"
-                && let Some(sock) = app_wayland_socket_path()
-            {
-                // Failures log once per socket value; every request still
-                // retries, so a compositor that comes back is used again
-                // immediately (and re-arms the logging).
-                static FAILED_SOCK: Mutex<Option<String>> = Mutex::new(None);
-                match crate::wayland::vkclient::type_text_to(&sock, text) {
-                    Ok(()) => {
-                        *FAILED_SOCK.lock().unwrap() = None;
-                        return Ok(ok_json(req.display.unwrap_or(0)));
-                    }
-                    Err(e) => {
-                        let mut last = FAILED_SOCK.lock().unwrap();
-                        if last.as_deref() != Some(sock.as_str()) {
-                            eprintln!(
-                                "[ComputerUse] app-compositor type via {sock} failed ({e}); using local seat until it is reachable"
-                            );
-                            *last = Some(sock);
-                        }
-                    }
-                }
+            if type_in_app(b, text) {
+                return Ok(ok_json(req.display.unwrap_or(0)));
             }
             let all: Vec<u32> = text.chars().map(keysym_for_char).collect();
             for syms in distinct_runs(&all, TYPE_RUN_KEYSYMS) {
@@ -1241,8 +1051,6 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
     }
 }
 
-static WAYLAND_BACKEND: Mutex<Option<CuWaylandBackend>> = Mutex::new(None);
-
 /// Body of a [`record_start`] request. All fields are optional; unset ones fall back to the
 /// `PIXELFLUX_RECORD_*` environment variables and built-in defaults.
 #[derive(Deserialize, Default)]
@@ -1388,56 +1196,11 @@ pub fn record_status() -> String {
     }
 }
 
-/// Socket of the compositor apps run under when it is nested under pixelflux
-/// (labwc/kwin): keys injected into pixelflux's own seat carry an overlay keymap
-/// the inner compositor never sees, so CU text is typed as a client of this
-/// socket instead. Set by selkies over the ScreenCapture ABI.
-static CU_APP_WAYLAND_DISPLAY: Mutex<Option<String>> = Mutex::new(None);
-
-/// Set (or clear, with None/empty) the app compositor socket for CU text injection
-/// and for relative pointer motion into a nested KWin session.
-pub fn set_app_wayland_display(display: Option<String>) {
-    *CU_APP_WAYLAND_DISPLAY.lock().unwrap() = display.filter(|s| !s.is_empty());
-    crate::wayland::ficlient::arm(app_wayland_socket_path());
-}
-
-/// Resolve the app compositor socket PATH for CU typing, or None to type on the
-/// local seat. The ABI value selkies set wins; a standalone CU (no selkies) falls
-/// back to PIXELFLUX_APP_WAYLAND_DISPLAY. A value naming pixelflux's own
-/// compositor means nothing is nested.
-pub(crate) fn app_wayland_socket_path() -> Option<String> {
-    let name = CU_APP_WAYLAND_DISPLAY
-        .lock()
-        .unwrap()
-        .clone()
-        .or_else(|| std::env::var("PIXELFLUX_APP_WAYLAND_DISPLAY").ok())
-        .filter(|s| !s.is_empty())?;
-    if crate::wait_socket_name(Duration::from_millis(0)).as_deref() == Some(name.as_str()) {
-        return None;
-    }
-    crate::wayland::wlclient::socket_path(&name)
-}
-
-/// Make the Wayland compositor the preferred CU backend: once a live calloop sender is
-/// registered, every subsequent request routes to it instead of an X11 connection.
-pub fn register_wayland_backend(
-    tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
-    wake_tx: smithay::reexports::calloop::channel::Sender<()>,
-) {
-    let wake_for_waiter = wake_tx.clone();
-    crate::screen_change::global().set_waiter_wake(Some(Box::new(move || {
-        let _ = wake_for_waiter.send(());
-    })));
-    *WAYLAND_BACKEND.lock().unwrap() = Some(CuWaylandBackend { tx, wake_tx });
-}
-
 /// Ensures the active backend's screen-change feed is armed (Wayland feeds the tracker
 /// directly from its compositor; X11 subscribes via `DAMAGE` on a background connection) and
 /// returns the current screen change counter for `display`.
 pub fn screen_change_counter(display: u32) -> u64 {
-    if WAYLAND_BACKEND.lock().unwrap().is_none() {
-        crate::x11::computer_use::ensure_x11_change_watcher();
-    }
+    watch_changes();
     crate::screen_change::global().counter(display)
 }
 
@@ -1449,31 +1212,8 @@ pub fn wait_for_screen_change(
     timeout: Duration,
     quiet: Duration,
 ) -> crate::screen_change::WaitResult {
-    if WAYLAND_BACKEND.lock().unwrap().is_none() {
-        crate::x11::computer_use::ensure_x11_change_watcher();
-    }
+    watch_changes();
     crate::screen_change::global().wait(display, since, timeout, quiet)
-}
-
-/// The registered compositor's command channel, if a Wayland compositor is running in this
-/// process. The recorder uses it to attach to (or start) a capture without any Python client.
-pub(crate) fn wayland_command_sender()
--> Option<smithay::reexports::calloop::channel::Sender<ThreadCommand>> {
-    WAYLAND_BACKEND
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|be| be.tx.clone())
-}
-
-/// Pick the backend for one request: the registered Wayland compositor when present,
-/// otherwise a fresh private connection to `DISPLAY`. The X11 connection is per-request so a
-/// restarted X server never leaves the CU thread holding a dead connection.
-pub(crate) fn resolve_backend() -> Result<Box<dyn CuBackend>, String> {
-    if let Some(backend) = WAYLAND_BACKEND.lock().unwrap().clone() {
-        return Ok(Box::new(backend));
-    }
-    crate::x11::computer_use::CuX11Backend::connect().map(|be| Box::new(be) as Box<dyn CuBackend>)
 }
 
 /// A request a transport answers as a bad request, with the JSON reply saying why: a body that
@@ -1614,7 +1354,9 @@ mod record_path_tests {
     fn a_named_recording_stays_in_the_operators_directory() {
         assert_eq!(
             named_record_path(Some("/rec"), "take.mp4").unwrap(),
-            "/rec/take.mp4"
+            std::path::Path::new("/rec")
+                .join("take.mp4")
+                .to_string_lossy()
         );
         for name in ["/etc/passwd", "../x.mp4", "a/b.mp4", "..", ".", ""] {
             assert!(named_record_path(Some("/rec"), name).is_err(), "{name:?}");
@@ -1629,13 +1371,12 @@ mod record_path_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        GpuReadback, ReadbackSlot, ScreenshotAdmission, ScreenshotBuffers, ScreenshotFrame,
-        ScreenshotPixelFormat, ScreenshotPixels, encode_png_rgba,
+        ReadbackSlot, ScreenshotAdmission, ScreenshotBuffers, ScreenshotFrame,
+        ScreenshotPixelFormat, encode_png_rgba,
     };
     use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn screenshot_png_preserves_channels_alpha_and_encoding() {
@@ -1718,25 +1459,6 @@ mod tests {
         }
     }
 
-    /// A fence the test signals by hand.
-    #[derive(Debug, Default)]
-    struct TestFence(std::sync::atomic::AtomicBool);
-
-    impl smithay::backend::renderer::sync::Fence for TestFence {
-        fn is_signaled(&self) -> bool {
-            self.0.load(Ordering::Acquire)
-        }
-        fn wait(&self) -> Result<(), smithay::backend::renderer::sync::Interrupted> {
-            Ok(())
-        }
-        fn is_exportable(&self) -> bool {
-            false
-        }
-        fn export(&self) -> Option<std::os::fd::OwnedFd> {
-            None
-        }
-    }
-
     #[test]
     fn screenshot_readback_slot_copies_while_mapped_and_refuses_after() {
         let mapping: Vec<u8> = (0..16).collect();
@@ -1754,63 +1476,6 @@ mod tests {
         );
         drop(held);
         assert!(!slot.in_use());
-    }
-
-    #[test]
-    fn screenshot_gpu_readback_waits_for_its_fence_until_the_deadline() {
-        let mapping = [9u8; 12];
-        // SAFETY: `mapping` outlives the readbacks below.
-        let slot = Arc::new(unsafe { ReadbackSlot::new(1, mapping.as_ptr(), mapping.len()) });
-        let fence = Arc::new(TestFence::default());
-        let pending = |fence: &Arc<TestFence>| GpuReadback {
-            slot: Arc::clone(&slot),
-            sync: smithay::backend::renderer::sync::SyncPoint::from(TestFenceRef(Arc::clone(
-                fence,
-            ))),
-            len: 12,
-        };
-        let late = pending(&fence).resolve(Instant::now() + Duration::from_millis(5));
-        assert_eq!(late.err().unwrap(), "Screenshot timed out");
-        assert!(!slot.in_use(), "a timed-out readback releases its slot");
-        fence.0.store(true, Ordering::Release);
-        let ready = pending(&fence)
-            .resolve(Instant::now() + Duration::from_secs(1))
-            .unwrap();
-        assert_eq!(&*ready, &mapping[..]);
-        let frame = ScreenshotFrame {
-            pixels: ScreenshotPixels::Gpu(pending(&fence)),
-            width: 3,
-            height: 1,
-            format: ScreenshotPixelFormat::Rgba,
-        };
-        assert!(
-            ScreenshotFrame {
-                pixels: ScreenshotPixels::Gpu(pending(&fence)),
-                ..frame.resolve(Instant::now()).unwrap()
-            }
-            .encode_png()
-            .is_err(),
-            "pixels still on their way are never encoded"
-        );
-    }
-
-    /// Shares a [`TestFence`] with the sync point that takes it.
-    #[derive(Debug)]
-    struct TestFenceRef(Arc<TestFence>);
-
-    impl smithay::backend::renderer::sync::Fence for TestFenceRef {
-        fn is_signaled(&self) -> bool {
-            self.0.is_signaled()
-        }
-        fn wait(&self) -> Result<(), smithay::backend::renderer::sync::Interrupted> {
-            Ok(())
-        }
-        fn is_exportable(&self) -> bool {
-            false
-        }
-        fn export(&self) -> Option<std::os::fd::OwnedFd> {
-            None
-        }
     }
 
     #[test]

@@ -73,3 +73,37 @@ fn test_handshake_message_client_hello() -> Result<()> {
 
     Ok(())
 }
+
+/// A ClientHello with these encoded parts after the version and the random value.
+fn client_hello(session_id: &[u8], cipher_suites: &[u8], rest: &[u8]) -> Vec<u8> {
+    let mut raw = vec![0xfe, 0xfd];
+    raw.extend_from_slice(&[0x11; 32]);
+    raw.push(session_id.len() as u8);
+    raw.extend_from_slice(session_id);
+    raw.push(0); // no cookie
+    raw.extend_from_slice(&(cipher_suites.len() as u16).to_be_bytes());
+    raw.extend_from_slice(cipher_suites);
+    raw.extend_from_slice(&[1, 0]); // null compression
+    raw.extend_from_slice(rest);
+    raw
+}
+
+const SUPPORTED_GROUPS_X25519: [u8; 10] = [0, 8, 0, 10, 0, 4, 0, 2, 0, 0x1d];
+
+#[test]
+fn session_id_is_skipped() -> Result<()> {
+    for session_id in [&[][..], &[0xc0; 1], &[0xc0; 32]] {
+        let raw = client_hello(session_id, &[0xc0, 0x2b], &SUPPORTED_GROUPS_X25519);
+        let hello = HandshakeMessageClientHello::unmarshal(&mut raw.as_slice())?;
+        assert!(hello.cookie.is_empty());
+        assert_eq!(
+            hello.cipher_suites,
+            [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256]
+        );
+        assert_eq!(hello.extensions.len(), 1);
+    }
+
+    let raw = client_hello(&[0xc0; 33], &[0xc0, 0x2b], &SUPPORTED_GROUPS_X25519);
+    assert!(HandshakeMessageClientHello::unmarshal(&mut raw.as_slice()).is_err());
+    Ok(())
+}

@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { defineConfig, transformWithOxc, type Plugin } from 'vite';
 import { codecovRollupPlugin } from '@codecov/rollup-plugin';
 import { minify } from 'html-minifier-next';
+import { pageReload } from './lib/page-reload.ts';
 
 // The build's statistics go to Codecov's bundle analysis where CI hands it the
 // upload token. The plugin is typed for Rollup, whose hooks Vite's bundler runs as they are:
@@ -41,15 +42,18 @@ function minifyHtml(): Plugin {
   };
 }
 
-// selkies-ws-core.ts inlines three lib modules into Blob workers by source
+// selkies-ws-core.ts inlines six lib modules into Blob workers by source
 // (`?raw`): a bundler rename would leave the stringified copy's bindings
 // unresolved. Vite hands back the raw file, so a TypeScript source would
 // land in the worker verbatim and fail to parse; run it through the OXC
 // transform and hand the worker the emitted JavaScript instead. Only those
-// three are inlined this way.
+// are inlined this way.
 const RAW_TS_MODULES = new Set([
   'lib/decode-gate.ts',
   'lib/decode-pace.ts',
+  'lib/opus-module.ts',
+  'lib/webtransport-repair.ts',
+  'lib/webtransport-socket.ts',
   'lib/wire-codecs.ts',
 ]);
 function stripRawTs(): Plugin {
@@ -70,17 +74,18 @@ function stripRawTs(): Plugin {
 
 // libopus in WASM for the engines without WebCodecs audio, served from codecs/
 // beside the bundle for them to import on first use; no other engine loads it.
-// The generated module is renamed to .js, since a module script needs a
-// JavaScript type and servers type .mjs unevenly.
+// The package's two modules go out as one file, for lib/opus-module.ts to ask
+// for again where the request failed.
 function opusWasm(): Plugin {
   const pkg = new URL('./node_modules/libopus-wasm/', import.meta.url);
-  const GENERATED = '"./generated/libopus.generated.mjs"';
+  const IMPORT = 'import createLibopusModule from "./generated/libopus.generated.mjs";';
+  const EXPORT = 'export default Module;';
   const files = (): Record<string, string | Buffer> => {
     const index = readFileSync(new URL('dist/index.js', pkg), 'utf8');
-    if (!index.includes(GENERATED)) throw new Error(`libopus-wasm's index.js no longer imports ${GENERATED}`);
+    const generated = readFileSync(new URL('dist/generated/libopus.generated.mjs', pkg), 'utf8');
+    if (!index.includes(IMPORT) || !generated.includes(EXPORT)) throw new Error(`libopus-wasm changed: its index.js needs \`${IMPORT}\`, the generated module \`${EXPORT}\``);
     return {
-      'codecs/libopus-wasm/index.js': index.replace(GENERATED, '"./libopus.generated.js"'),
-      'codecs/libopus-wasm/libopus.generated.js': readFileSync(new URL('dist/generated/libopus.generated.mjs', pkg)),
+      'codecs/libopus-wasm/index.js': index.replace(IMPORT, () => generated.replace(EXPORT, 'const createLibopusModule = Module;')),
       'codecs/libopus-wasm/LICENSE': readFileSync(new URL('LICENSE', pkg)),
       'codecs/libopus-wasm/THIRD_PARTY_NOTICES.md': readFileSync(new URL('THIRD_PARTY_NOTICES.md', pkg)),
     };
@@ -134,6 +139,7 @@ export default defineConfig({
     allowedHosts: process.env.SELKIES_VITE_HOST ? true : undefined,
   },
   plugins: [
+    pageReload(),
     minifyHtml(),
     opusWasm(),
     stripRawTs(),

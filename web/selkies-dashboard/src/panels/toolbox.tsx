@@ -37,7 +37,9 @@ import { ButtonGroup } from "@/components/ui/button-group";
 import { Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuSeparator, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SelkiesLogo } from "@/components/logo";
+import { useFocusReturn } from "@/lib/focus-return";
 import { cn } from "@/lib/utils";
+import { dialogShown } from "@/lib/dialog-shown";
 import { useActions, type BarState } from "@/layouts/actions";
 import { LayoutToggle, ThemeToggle, TranslucencyToggle } from "@/panels/appearance";
 import { PANELS, shownFloats, usePanelContext } from "@/panels/catalog";
@@ -92,6 +94,44 @@ export function Tool({ label, tip, active, onClick, className, side, passive, ch
  * @param props The button, the side its tooltip opens on, and classes the layout adds.
  */
 export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec; side?: Side; className?: string; passive?: boolean }) {
+  if (spec.menu?.length) {
+    return (
+      <Menu>
+        <Tooltip disableHoverablePopup={passive}>
+          <TooltipTrigger render={
+            <MenuTrigger render={
+              <Button variant={spec.active ? "default" : "secondary"} size="icon-sm" className={cn("size-(--bar-button)", spec.className, className)} aria-label={spec.label} aria-pressed={spec.active} />
+            } />
+          }>
+            {spec.icon}
+          </TooltipTrigger>
+          <TooltipContent side={side}>{spec.tip ?? spec.label}</TooltipContent>
+        </Tooltip>
+        <MenuPopup align="center" side={side} sideOffset={15}>
+          {spec.menu.map((item) => (
+            <React.Fragment key={item.key}>
+              {item.separatorBefore && <MenuSeparator />}
+              {item.iconAction ? (
+                <div className="tool-menu-row">
+                  <MenuItem className="screen-mode-item" aria-current={item.current || undefined} onClick={item.run} title={item.label}>
+                    <Clip>{item.label}</Clip>
+                  </MenuItem>
+                  <MenuItem className="screen-mode-item tool-menu-icon-action size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
+                    aria-label={item.iconAction.label} title={item.iconAction.label} onClick={item.iconAction.run}>
+                    {item.iconAction.icon}
+                  </MenuItem>
+                </div>
+              ) : (
+                <MenuItem className="screen-mode-item" aria-current={item.current || undefined} onClick={item.run} title={item.label}>
+                  <Clip>{item.label}</Clip>
+                </MenuItem>
+              )}
+            </React.Fragment>
+          ))}
+        </MenuPopup>
+      </Menu>
+    );
+  }
   return (
     <Tool side={side} label={spec.label} tip={spec.tip} active={spec.active} className={cn(spec.className, className)} passive={passive} onClick={spec.run}>
       {spec.icon}
@@ -101,10 +141,10 @@ export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec;
 
 
 /** One stream switch of the overflow menu: its icon and name before the switch. */
-function StreamSwitch({ checked, onToggle, label, children }: { checked: boolean; onToggle: () => void; label: string; children: React.ReactNode }) {
+function StreamSwitch({ checked, onToggle, label, missing, children }: { checked: boolean; onToggle: () => void; label: string; missing: string | null; children: React.ReactNode }) {
   return (
-    <MenuCheckboxItem variant="switch" checked={checked} onCheckedChange={onToggle} title={label}>
-      <span className="flex min-w-0 items-center gap-2">{children}<Clip>{label}</Clip></span>
+    <MenuCheckboxItem variant="switch" checked={checked} disabled={missing !== null} onCheckedChange={onToggle} title={missing ?? label}>
+      <span className="flex min-w-0 items-center gap-2">{children}<Clip>{missing ?? label}</Clip></span>
     </MenuCheckboxItem>
   );
 }
@@ -135,7 +175,8 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
   const actions = useActions();
   const hasItems = useToolboxHasItems();
   const r = d.renderable;
-  const primary = !d.isSecondaryDisplay;
+  const shareView = d.isViewer || d.isViewShare;
+  const primary = !d.isSecondaryDisplay && !shareView;
   // The gamepad's input switch is the floating gamepads panel's here.
   const streams = actions.streams.filter((stream) => !stream.input);
   const menuPanels = PANELS.filter((panel) => panel.kind === "panel" && !panel.floats && panel.shown(ctx, "menu"));
@@ -150,9 +191,10 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
       <MenuPopup align="start" side={side} sideOffset={15}>
         {streams.length > 0 && (
           <>
-            {streams.map((stream) => (
-              <StreamSwitch key={stream.id} checked={stream.on(d)} onToggle={() => stream.toggle(d)} label={t(stream.label)}><stream.icon /></StreamSwitch>
-            ))}
+            {streams.map((stream) => {
+              const missing = stream.missing?.(r) ?? null;
+              return <StreamSwitch key={stream.id} checked={stream.on(d)} onToggle={() => stream.toggle(d)} label={t(stream.label)} missing={missing && t(missing)}><stream.icon /></StreamSwitch>;
+            })}
             <MenuSeparator />
           </>
         )}
@@ -170,8 +212,23 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
         {primary && r.secondScreen && (
           <>
             <MenuSeparator />
-            <MenuItem onClick={d.addScreen} title={t('sections.screen.addScreenTitle')}><ScreenShare /><Clip>{t('sections.screen.addScreenTitle')}</Clip></MenuItem>
+            {r.secondScreenDuplicate ? (
+              <MenuSub>
+                <MenuSubTrigger title={t('sections.screen.addScreenTitle')}><ScreenShare /><Clip>{t('sections.screen.addScreenTitle')}</Clip></MenuSubTrigger>
+                <MenuSubPopup>
+                  <MenuItem className="screen-mode-item" onClick={d.duplicateScreen} title={t('sections.screen.duplicateScreenTitle')}><Clip>{t('sections.screen.duplicateScreenTitle')}</Clip></MenuItem>
+                  <MenuItem className="screen-mode-item" onClick={d.addScreen} title={t('sections.screen.extendScreenTitle')}><Clip>{t('sections.screen.extendScreenTitle')}</Clip></MenuItem>
+                </MenuSubPopup>
+              </MenuSub>
+            ) : (
+              <MenuItem onClick={d.addScreen} title={t('sections.screen.addScreenTitle')}><ScreenShare /><Clip>{t('sections.screen.addScreenTitle')}</Clip></MenuItem>
+            )}
           </>
+        )}
+        {primary && r.secondScreen && r.secondScreenDuplicate && !shareView && (
+          <MenuItem className="display-manager-menu-item" onClick={() => d.openDialog("displays")} title={t('sections.screen.displayManagerMenu')}>
+            <ScreenShare /><Clip>{t('sections.screen.displayManagerMenu')}</Clip>
+          </MenuItem>
         )}
         <MenuSeparator />
         <div className="flex items-center gap-1 px-2 py-1.5">
@@ -206,11 +263,17 @@ interface SettingsPopupProps {
  * phase so the key does not reach the stream as well.
  * @param props Whether it is open, how it closes, and where it sits.
  */
-export function SettingsPopup({ open, onClose, barRef, style, className }: SettingsPopupProps) {
+export function SettingsPopup({ open, ...props }: SettingsPopupProps) {
+  return open ? <OpenSettings {...props} /> : null;
+}
+
+/** `SettingsPopup` while it is open. */
+function OpenSettings({ onClose, barRef, style, className }: Omit<SettingsPopupProps, "open">) {
   const panelRef = React.useRef<HTMLDivElement>(null);
 
+  useFocusReturn("[data-settings-popup]");
+
   React.useEffect(() => {
-    if (!open) return undefined;
     const onDown = (event: MouseEvent) => {
       const target = event.target instanceof Node ? event.target : null;
       const element = target instanceof Element ? target : null;
@@ -218,7 +281,7 @@ export function SettingsPopup({ open, onClose, barRef, style, className }: Setti
       onClose();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || dialogShown()) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -229,11 +292,10 @@ export function SettingsPopup({ open, onClose, barRef, style, className }: Setti
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, onClose, barRef]);
+  }, [onClose, barRef]);
 
-  if (!open) return null;
   return (
-    <div ref={panelRef} className={cn("fixed z-[2020] w-fit animate-in fade-in", className)} style={style}>
+    <div ref={panelRef} data-settings-popup className={cn("folds-on-hotkey fixed z-[2020] w-fit animate-in fade-in", className)} style={style}>
       <SettingsCard />
     </div>
   );

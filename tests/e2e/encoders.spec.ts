@@ -18,6 +18,15 @@
 //         from the default encoder onto jpeg and back; the server restarts
 //         the capture each way and the picture survives. Over WebRTC the same
 //         select offers the full-frame encoders alone.
+// start:  over WebSockets a jpeg stream shows its first frame whole, which can
+//         come before the video worker is ready for it, where the screen then
+//         changes in one place alone.
+// return: over WebSockets a session leaves jpeg while the screen moves, with
+//         stripes still in the worker's decoder, and comes back to it: what
+//         is painted last, with nothing after it, is on the screen.
+// restart: over WebSockets the tab of a jpeg session is hidden, which ends the
+//         stream, the screen changes and holds still, and the tab shows again:
+//         the new stream's one frame, its ids over again, is on the screen.
 //
 // The picture is two known colors painted on the server: X11 windows on the
 // test display, or the Wayland observer's surface filled with one and
@@ -37,8 +46,8 @@ import { FF_E2E_PROFILE, openh264Version, type Engine } from '../lib/browsers.ts
 import { Checks } from '../lib/checks.ts';
 import { openVideoSettings } from '../lib/dashboard.ts';
 import { encoderField, ENGINES, lastStreamLine, openPage, TURBO } from '../lib/encode.ts';
-import { Host } from '../lib/host.ts';
-import { Picture } from '../lib/picture.ts';
+import { Host, type Held } from '../lib/host.ts';
+import { near, PAINT, Picture, sampleAt } from '../lib/picture.ts';
 import { waitWrVideo, waitWsVideo, within, type VideoSize } from '../lib/stream.ts';
 
 function waitVideo(page: Page, mode: string): Promise<VideoSize | null> {
@@ -245,6 +254,160 @@ async function blockSwitch(host: Host, mode: string, wayland: boolean, res: Chec
         await host.stop();
     }
 }
+
+async function blockStart(host: Host, res: Checks): Promise<void> {
+    // No paint-over: what stands still is sent once, and nothing repairs what is not shown of it.
+    const { url } = await host.start({ label: 'start', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg', SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
+    const picture = new Picture(host, false, true);
+    await picture.paint();
+    const [owner, page] = await openPage(url, 'websockets', 'chromium');
+    try {
+        res.check('start: stream up', Boolean(await waitVideo(page, 'websockets')), '');
+        const divert = await waitDivert(page, true, 15, true);
+        res.check('start: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
+        const sample = await picture.wait(page, 5);
+        res.check('start: the picture is on the screen beside what changes', picture.matches(sample), sample);
+    } finally {
+        await owner.close();
+        await picture.clear();
+        await host.stop();
+    }
+}
+
+test('jpeg start', async () => {
+    const res = new Checks('encoders-jpeg-start');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await blockStart(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
+
+/** Holds every JPEG the video worker decodes for a second, so the stream leaves JPEG with some in flight. */
+const SLOW_JPEG_JS = `(() => {
+  const slow = 'const decode = ImageDecoder.prototype.decode; ImageDecoder.prototype.decode = function (...a) {'
+    + ' return new Promise((r) => setTimeout(r, 1000)).then(() => decode.apply(this, a)); };\\n';
+  const B = window.Blob;
+  window.Blob = function (parts, options) {
+    const worker = Array.isArray(parts) && typeof parts[0] === 'string' && parts[0].includes('function onJpegStripe');
+    return new B(worker ? [slow, ...parts] : parts, options);
+  };
+  window.Blob.prototype = B.prototype;
+})();`;
+
+/** Picks `encoder` as the dashboard does. */
+async function pickEncoder(page: Page, encoder: string): Promise<void> {
+    await within(page.evaluate((e) => { window.postMessage({ type: 'settings', settings: { encoder: e } }, window.location.origin); }, encoder));
+}
+
+async function blockReturn(host: Host, res: Checks): Promise<void> {
+    // No paint-over: a still screen is sent once, and nothing follows to push it out.
+    const { url } = await host.start({ label: 'return', mode: 'websockets', env: { SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
+    const moving = new Picture(host, false, true);
+    const painted: Held[] = [];
+    await moving.paint();
+    const [owner, page] = await openPage(url, 'websockets', 'chromium', SLOW_JPEG_JS);
+    try {
+        res.check('return: stream up', Boolean(await waitVideo(page, 'websockets')), '');
+        await pickEncoder(page, 'jpeg');
+        const divert = await waitDivert(page, true, 15, true);
+        res.check('return: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
+        await sleep(2000);
+        await pickEncoder(page, 'h264enc');
+        const full = await waitStripes(page, false);
+        res.check('return: leaves jpeg', Object.keys(full).length === 1, full);
+        await pickEncoder(page, 'jpeg');
+        const back = await waitDivert(page, true, 15, true);
+        res.check('return: comes back to jpeg', back.on, back);
+        await moving.clear();
+        await sleep(3000);
+        // Each window is one change, and the screen is still after it.
+        const shown: (number[] | null)[] = [];
+        for (const x of [100, 400, 700]) {
+            painted.push(await host.paint([[x, 100, 200, 200, 0x2878dc]]));
+            let seen: number[] | null = null;
+            for (const until = Date.now() + 4000; Date.now() < until;) {
+                seen = (await sampleAt(page, [x + 100, 200, 900, 600, 650, 200]))?.inside ?? null;
+                if (near(seen, PAINT)) break;
+                await sleep(250);
+            }
+            shown.push(seen);
+        }
+        res.check('return: every change is on the screen with none after it', shown.every((seen) => near(seen, PAINT)), shown);
+    } finally {
+        await owner.close();
+        for (const held of painted) await held.release();
+        await moving.clear();
+        await host.stop();
+    }
+}
+
+/** Lets the suite hide the tab and show it, as a switch to another tab does. */
+const TAB_JS = `(() => {
+  let hidden = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+  window.addEventListener('test-tab', (e) => { hidden = e.detail; document.dispatchEvent(new Event('visibilitychange')); });
+})();`;
+
+async function blockRestart(host: Host, res: Checks): Promise<void> {
+    // No paint-over: a still screen is sent once.
+    const { url } = await host.start({ label: 'restart', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg', SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
+    const picture = new Picture(host, false, true);
+    await picture.paint();
+    const [owner, page] = await openPage(url, 'websockets', 'chromium', TAB_JS);
+    const hide = (hidden: boolean): Promise<void> => within(page.evaluate((detail) => { window.dispatchEvent(new CustomEvent('test-tab', { detail })); }, hidden));
+    try {
+        res.check('restart: stream up', Boolean(await waitVideo(page, 'websockets')), '');
+        const divert = await waitDivert(page, true, 15, true);
+        res.check('restart: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
+        // Where the picture keeps changing, whose rows are the stream's newest. The tab hides within
+        // a few seconds of the start, so the next stream's first ids trail the last ones closely.
+        const spot = async (): Promise<number[] | null> => (await sampleAt(page, [1060, 440, 900, 600, 650, 200]))?.inside ?? null;
+        const moving = await spot();
+        res.check('restart: the changing picture is on the screen', moving !== null && !near(moving, [0, 0, 0]), moving);
+        await hide(true);
+        await sleep(1000);
+        await picture.clear();
+        await sleep(500);
+        await hide(false);
+        let left: number[] | null = null;
+        for (const until = Date.now() + 5000; Date.now() < until;) {
+            left = await spot();
+            if (near(left, [0, 0, 0])) break;
+            await sleep(250);
+        }
+        res.check('restart: the returning tab shows the screen as it is', near(left, [0, 0, 0]), left);
+    } finally {
+        await owner.close();
+        await picture.clear();
+        await host.stop();
+    }
+}
+
+test('jpeg restart', async () => {
+    const res = new Checks('encoders-jpeg-restart');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await blockRestart(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
+
+test('jpeg return', async () => {
+    const res = new Checks('encoders-jpeg-return');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await blockReturn(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 for (const which of ['ws-x11', 'wr-x11', 'ws-wl', 'wr-wl']) {
     test(which, async () => {

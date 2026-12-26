@@ -353,10 +353,9 @@ impl RtcpPacket {
                         payload.push(v.len() as u8);
                         payload.extend_from_slice(v);
                     }
-                    payload.extend_from_slice(&[0, 0]);
-                }
-                while payload.len() % 4 != 0 {
+                    // A null octet ends the items, and each chunk its 32-bit word (RFC 3550 6.5).
                     payload.push(0);
+                    payload.resize(payload.len().next_multiple_of(4), 0);
                 }
                 pack_rtcp_packet(RTCP_SDES, chunks.len() as u8, &payload)
             }
@@ -566,18 +565,19 @@ fn parse_sdes(data: &[u8], count: u8) -> Result<RtcpPacket, ParseError> {
         let ssrc = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
         pos += 4;
         let mut items = Vec::new();
-        while pos + 1 < data.len() {
-            let (t, len) = (data[pos], data[pos + 1] as usize);
-            pos += 2;
-            if data.len() < pos + len {
-                return Err(ParseError("RTCP SDES item is truncated"));
-            }
-            let value = data[pos..pos + len].to_vec();
-            pos += len;
+        while pos < data.len() {
+            let t = data[pos];
             if t == 0 {
+                // It has no length, and the next chunk starts on a 32-bit word (RFC 3550 6.5).
+                pos = (pos + 1).next_multiple_of(4);
                 break;
             }
-            items.push((t, value));
+            let value = data
+                .get(pos + 1)
+                .and_then(|len| data.get(pos + 2..pos + 2 + usize::from(*len)))
+                .ok_or(ParseError("RTCP SDES item is truncated"))?;
+            pos += 2 + value.len();
+            items.push((t, value.to_vec()));
         }
         chunks.push(SourceInfo { ssrc, items });
     }
@@ -839,5 +839,31 @@ mod tests {
         let fci = pack_remb_fci(2_500_000, &[1, 2]);
         assert_eq!(unpack_remb_fci(&fci).unwrap(), (2_500_000, vec![1, 2]));
         assert!(unpack_remb_fci(b"REMB\x05").is_err());
+    }
+
+    /// A null octet without a length ends each source's items, and the next source starts on a
+    /// 32-bit word.
+    #[test]
+    fn sdes_sources_are_aligned() {
+        let raw = [
+            &[0x82, 202, 0, 5][..],
+            &[0, 0, 0, 1, 1, 1, b'a', 0],
+            &[0, 0, 0, 2, 1, 2, b'b', b'c', 0, 0, 0, 0],
+        ]
+        .concat();
+        let sdes = RtcpPacket::Sdes {
+            chunks: vec![
+                SourceInfo {
+                    ssrc: 1,
+                    items: vec![(1, b"a".to_vec())],
+                },
+                SourceInfo {
+                    ssrc: 2,
+                    items: vec![(1, b"bc".to_vec())],
+                },
+            ],
+        };
+        assert_eq!(sdes.serialize(), raw);
+        assert_eq!(RtcpPacket::parse(&raw).unwrap(), vec![sdes]);
     }
 }

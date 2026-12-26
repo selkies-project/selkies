@@ -6,11 +6,14 @@
 
 //! # selkies
 //!
-//! The Selkies streaming server: a Linux desktop captured and encoded by `pixelflux`, its
-//! sound by `pcmflux`, and streamed to a browser over WebSockets or WebRTC, with the
-//! browser's keyboard, mouse, touch, gamepads, clipboard, camera, and microphone carried
+//! The Selkies streaming server: a Linux or Windows desktop captured and encoded by `pixelflux`,
+//! its sound by `pcmflux`, and streamed to a browser over WebSockets, WebTransport, or WebRTC, with
+//! the browser's keyboard, mouse, touch, gamepads, clipboard, camera, and microphone carried
 //! back. The crate links both capture libraries directly as Rust, with no interpreter in
 //! the process, and `main.rs` is the `selkies` executable.
+//!
+//! What only one system has sits in a module of its own there. Where both serve the same calls, the
+//! Windows side is a `*_win.rs` file under the name of the module it stands in for.
 //!
 //! The suites under `tests/` drive this server over its public interfaces.
 
@@ -30,17 +33,24 @@ pub mod gamepad;
 pub mod http;
 pub mod input;
 pub mod log;
+pub mod machine;
 pub mod media;
 pub mod pelorus;
+#[cfg(target_os = "linux")]
 pub mod quarantine;
+pub mod remote;
+#[cfg(any(windows, test))]
+pub mod secure_desktop;
 pub mod server;
 pub mod session_screens;
 pub mod settings;
 pub mod stats;
 pub mod webcam;
 pub mod webrtc;
+#[cfg_attr(windows, path = "wm_win.rs")]
 pub mod wm;
 pub mod ws;
+pub mod wt;
 
 /// The pixelflux and pcmflux this build links, as `selkies --version` names them.
 pub fn native_libraries() -> String {

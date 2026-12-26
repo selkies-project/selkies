@@ -11,7 +11,7 @@
  * @module
  */
 import * as React from "react";
-import { getPrefixedKey, storedBool } from "@/utils";
+import { getPrefixedKey, storedBool, storeItem } from "@/utils";
 
 const STORAGE_KEY = "hide_on_blur";
 const listeners = new Set<() => void>();
@@ -25,7 +25,7 @@ function subscribe(listener: () => void): () => void {
 /** Turns the hiding on or off and stores the pick. */
 export function setHideOnBlur(value: boolean): void {
   enabled = value;
-  localStorage.setItem(getPrefixedKey(STORAGE_KEY), String(value));
+  storeItem(getPrefixedKey(STORAGE_KEY), String(value));
   listeners.forEach((listener) => listener());
 }
 

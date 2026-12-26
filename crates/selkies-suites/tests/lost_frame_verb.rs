@@ -121,9 +121,10 @@ async fn a_lost_frame_report_reaches_the_encoder_once_and_a_malformed_one_never(
 /// after the report predicts from one before the loss and no key frame is spent; a hardware VP9
 /// session on a render node does the same through its reference slots. Software H.265 offers
 /// nothing to steer its references with, names none, and pixelflux codes a key frame there
-/// instead; on a host whose GPU takes the H.265 session the encoder predicts past the loss as
-/// VP9 does. Its delta frames tell the two apart: a session that tracks its references names the
-/// frame each predicts from, one that does not repeats its id.
+/// instead; NVENC's H.265 predicts past the loss as VP9 does. Its delta frames tell the two
+/// apart: a session that tracks its references names the frame each predicts from, one that does
+/// not repeats its id. VA-API's H.265 names them as well, but keeps one frame while one page
+/// streams the display, so a loss leaves it none and costs the key frame too.
 #[tokio::test]
 #[ignore = "needs a built selkies server and the X test display (E2E_DISPLAY)"]
 async fn a_lost_frame_is_predicted_past_or_repaired_with_a_key_frame() {
@@ -133,6 +134,7 @@ async fn a_lost_frame_is_predicted_past_or_repaired_with_a_key_frame() {
     let page = Client::connect(&server, "").await;
     for (encoder, codec, name) in [("vp9enc", VP9, "VP9"), ("h265enc", H265, "H.265")] {
         let mark = page.binary_count();
+        let switched = server.mark();
         page.send(&settings(encoder));
         // The frames once the switch has taken and the newest is a delta frame: the switch
         // restarts the capture, and a key frame reported lost leaves nothing earlier to predict
@@ -151,10 +153,12 @@ async fn a_lost_frame_is_predicted_past_or_repaired_with_a_key_frame() {
         let Some(last) = stream.last().and_then(Binary::video_frame_id) else {
             continue;
         };
+        let one_reference = server.log_from(switched).contains("Encoder: VAAPI H265");
         let tracked = codec == VP9
-            || stream
-                .iter()
-                .any(|frame| !frame.is_key() && Some(frame.reference()) != frame.video_frame_id());
+            || !one_reference
+                && stream.iter().any(|frame| {
+                    !frame.is_key() && Some(frame.reference()) != frame.video_frame_id()
+                });
         let mark = page.binary_count();
         page.send(&format!("LOST_FRAME {last}"));
         tokio::time::sleep(Duration::from_secs(2)).await;

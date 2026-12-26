@@ -120,7 +120,7 @@ async fn live_qemu_qmp_p2p_delivers_scanouts_and_accepts_input() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let input_task = tokio::spawn({
         let client = Arc::clone(&client);
-        async move { client.run_input(input_rx, None, shutdown_rx).await }
+        async move { client.run_input(input_rx, shutdown_rx).await }
     });
     // Send extended key (Up arrow) and wheel detent, then shut down cleanly.
     input_tx
@@ -379,7 +379,7 @@ async fn live_qemu_takes_back_a_caps_lock_left_on() {
         .expect("connect to live QEMU");
     let state = client.console_state();
     let (input, receiver) = mpsc::channel(16);
-    tokio::spawn(async move { client.run_input(receiver, None, stopped).await });
+    tokio::spawn(async move { client.run_input(receiver, stopped).await });
 
     // The firmware's boot menu reads the keyboard and keeps its lights.
     let press =

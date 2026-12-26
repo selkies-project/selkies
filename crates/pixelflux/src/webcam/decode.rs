@@ -686,6 +686,16 @@ impl Dav1dBackend {
     }
 }
 
+/// The worker threads a libde265 of `version` (`de265_get_version_number`, two decimal digits a
+/// byte) decodes on. Before 1.1.2 a row decoded beside the one above it (wavefronts, which x265
+/// codes) learns of that row's progress from a plain integer, read without the lock it is written
+/// under. An ARM core may show it the progress before the context table saved ahead of it, whose
+/// reference count then goes wrong: the table is freed twice, or its count written after it is
+/// freed. Such a library decodes on the calling thread, at about two thirds of the rate.
+fn de265_workers(version: u32) -> c_int {
+    if version >= 0x0101_0200 { 2 } else { 0 }
+}
+
 /// libde265. Its picture is valid only until the next call into the library, so the planes are
 /// copied out as they come.
 struct De265Backend {
@@ -708,7 +718,10 @@ impl De265Backend {
         }
         unsafe {
             de265_set_parameter_bool(ctx, DE265_DECODER_PARAM_BOOL_SEI_CHECK_HASH, 0);
-            de265_start_worker_threads(ctx, 2);
+            let workers = de265_workers(de265_get_version_number());
+            if workers > 0 {
+                de265_start_worker_threads(ctx, workers);
+            }
         }
         Ok(Self {
             ctx,
@@ -935,10 +948,10 @@ impl Decoder for JpegDecoder {
 
 /// `len` zero bytes mapped without backing, so a frame past what memory would hold costs
 /// nothing until it is read.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) struct Zeros(*mut c_void, usize);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Zeros {
     pub(super) fn new(len: usize) -> Self {
         let ptr = unsafe {
@@ -960,7 +973,7 @@ impl Zeros {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for Zeros {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.0, self.1) };
@@ -973,6 +986,7 @@ mod tests {
 
     /// A frame whose length the decoder's C interface cannot carry is refused, not handed over
     /// at a truncated length.
+    #[cfg(unix)]
     fn refuses_past_its_length(codec: Codec, len: usize) {
         let zeros = Zeros::new(len);
         let mut decoder = VideoDecoder::new(codec).unwrap();
@@ -982,16 +996,31 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn openh264_refuses_a_frame_of_2_gib() {
         refuses_past_its_length(Codec::H264, 1 << 31);
     }
 
+    #[cfg(unix)]
     #[test]
     fn libde265_refuses_a_frame_of_2_gib() {
         refuses_past_its_length(Codec::H265, 1 << 31);
     }
 
+    /// A libde265 whose rows can read each other's context tables too early decodes on one
+    /// thread, the first release that orders them and those after it on two.
+    #[test]
+    fn libde265_decodes_on_threads_only_where_its_rows_are_ordered() {
+        for version in [0x0100_0800, 0x0100_1600, 0x0100_1800, 0x0101_0100] {
+            assert_eq!(de265_workers(version), 0, "{version:#010x}");
+        }
+        for version in [0x0101_0200, 0x0101_0300, 0x0200_0000] {
+            assert_eq!(de265_workers(version), 2, "{version:#010x}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn libvpx_refuses_a_frame_past_4_gib() {
         refuses_past_its_length(Codec::Vp8, (1 << 32) + 16);

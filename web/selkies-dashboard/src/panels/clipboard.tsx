@@ -4,11 +4,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, type RefObject } from "react";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { ActionButton, SwitchRow, Clip } from "@/panels/controls";
-import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf, storedBool, type ServerSetting } from "@/utils";
+import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf, storedBool, type ServerSetting, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -16,7 +16,7 @@ import { t } from "@/i18n";
  * editable, plus an image upload when the binary clipboard is on.
  *
  * Reads `clipboardContentUpdate` and `serverSettings` messages from the core
- * and posts `clipboardUpdateFromUI` (text the user edited, on blur),
+ * and posts `clipboardUpdateFromUI` (text the user edited, on leaving the box),
  * `clipboardImageUpdate` (an image blob), `clipboardCopySecret` (the masked
  * secret's copy button), and `settings` (the `enable_binary_clipboard` toggle,
  * which the core persists). A
@@ -74,6 +74,13 @@ const PREVIEW_MAX_PX = 128;
 /** What the clipboard box shows for a secret, which the core never hands over. */
 const CLIPBOARD_SECRET_MASK = '\u2022'.repeat(8);
 
+/** Posts what the user typed in the box, once. */
+function sendTyped(typed: RefObject<string | null>): void {
+	if (typed.current === null) return;
+	window.postMessage({ type: 'clipboardUpdateFromUI', text: typed.current }, window.location.origin);
+	typed.current = null;
+}
+
 /** A switch's state: a locked server value, else the stored preference, else
  * the server's value. A direction switch's server value is the deployment's
  * default for it (`clipboard_send`, `clipboard_receive`). */
@@ -102,7 +109,7 @@ export function Clipboard() {
 	const toggleClientSetting = (key: string, value: boolean,
 		setValue: (v: boolean) => void) => {
 		setValue(value);
-		localStorage.setItem(getPrefixedKey(key), String(value));
+		storeItem(getPrefixedKey(key), String(value));
 		window.postMessage({ type: 'settings', settings: { [key]: value } }, window.location.origin);
 	};
 
@@ -116,17 +123,19 @@ export function Clipboard() {
 	};
 
 	/**
-	 * Whether the user typed in the box since it was last posted. The box can
-	 * show text older than the session's clipboard, which a copy made on this
-	 * computer does not update, and one left as it was posts nothing; nor
-	 * does one whose text a session copy replaced.
+	 * What the user typed in the box since it was last posted, null for nothing.
+	 * The box can show text older than the session's clipboard, which a copy
+	 * made on this computer does not update, and one left as it was posts
+	 * nothing; nor does one whose text a session copy replaced.
 	 */
-	const edited = useRef(false);
+	const typed = useRef<string | null>(null);
+	// A menu that shuts takes the box away without a blur.
+	useEffect(() => () => sendTyped(typed), []);
 
 	useEffect(() => onCoreMessage((message) => {
 		if (message.type === 'clipboardContentUpdate') {
 			if (typeof message.text === 'string') {
-				edited.current = false;
+				typed.current = null;
 				setDashboardClipboardContent(message.text);
 				setClipboardTruncated(message.truncated === true);
 				setClipboardSecret(message.secret === true);
@@ -147,14 +156,8 @@ export function Clipboard() {
 	}), []);
 
 	const handleClipboardChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
-		edited.current = true;
+		typed.current = event.target.value;
 		setDashboardClipboardContent(event.target.value);
-	};
-
-	const handleClipboardBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
-		if (clipboardTruncated || clipboardSecret || !edited.current) return;
-		edited.current = false;
-		window.postMessage({ type: 'clipboardUpdateFromUI', text: event.target.value }, window.location.origin);
 	};
 
 	/** Has the core write the masked secret to this device's clipboard, inside this click. */
@@ -243,7 +246,7 @@ export function Clipboard() {
 				id="dashboardClipboardTextarea"
 				value={clipboardSecret ? CLIPBOARD_SECRET_MASK : dashboardClipboardContent}
 				onChange={handleClipboardChange}
-				onBlur={handleClipboardBlur}
+				onBlur={() => sendTyped(typed)}
 				readOnly={clipboardTruncated || clipboardSecret}
 				rows={3}
 				placeholder={t('clipboard.inputPlaceholder')}

@@ -19,9 +19,10 @@
 import * as React from "react";
 import { hint } from "@/utils";
 import { Input } from "@/components/ui/input";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { ActionButton, Field, NativeSelect, RangeSlider, SwitchRow, Clip } from "@/panels/controls";
 import { useDashboard } from "@/state/dashboard";
-import { RESOLUTION_PRESETS, STREAMING_MODES, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
+import { RESOLUTION_PRESETS, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
 import { useSettings } from "@/state/settings-context";
 import { setHideOnBlur, useHideOnBlur } from "@/state/hide-on-blur";
 import { t, tl } from "@/i18n";
@@ -29,7 +30,11 @@ import { t, tl } from "@/i18n";
 /** Enlarges a native range on coarse pointers, where a finger is the thumb. */
 const TOUCH_RANGE = "pointer-coarse:h-8";
 
-/** The stream's format: transport, encoders, and the color switches. */
+/**
+ * The stream's format: transport, encoders, and the color switches. The note on
+ * the transport describes the picker, and a screen reader says it as it changes,
+ * which it does not of a region that comes up with its text.
+ */
 export function FormatSettings() {
   const s = useSettings();
   return (
@@ -37,9 +42,16 @@ export function FormatSettings() {
       {s.show.streamMode && (
         <Field htmlFor="streamModeSelect" label={t('streamingModeTitle')}>
           <NativeSelect id="streamModeSelect" value={s.streamMode} onValueChange={s.setStreamMode}
-            options={STREAMING_MODES.map((mode) => ({ value: mode, label: displayLabel(mode) }))} />
+            options={s.streamModeOptions} aria-describedby={s.webTransportMissing !== null ? "streamModeNote" : undefined} />
         </Field>
       )}
+      <div role="status" className="contents">
+        {s.webTransportMissing !== null && (
+          <p id="streamModeNote" className="text-xs text-muted-foreground">
+            {t(`streamingModes.missing.${s.webTransportMissing}`)}
+          </p>
+        )}
+      </div>
       {s.show.encoder && (
         <Field htmlFor="encoderSelect" label={tl('sections.video.encoderLabel')}>
           <NativeSelect id="encoderSelect" value={s.encoder} onValueChange={s.setEncoder}
@@ -74,12 +86,13 @@ export function FormatSettings() {
 export function PerformanceSettings() {
   const s = useSettings();
   const formatBitrate = (v: number) => `${v / 1000} Mbps`;
+  const framerate = framerateLabel(s.framerateFollows && s.displayFramerate !== null ? s.displayFramerate : s.framerate);
   return (
     <>
       {s.show.framerate && (
         <Field htmlFor="framerateSlider" label={tl(s.framerateFollows ? 'sections.video.framerateDisplayLabel' : 'sections.video.framerateLabel',
-          { framerate: framerateLabel(s.framerateFollows && s.displayFramerate !== null ? s.displayFramerate : s.framerate) })}>
-          <RangeSlider id="framerateSlider" className={TOUCH_RANGE} min={0} max={s.framerateStops.length - 1} step={1}
+          { framerate })}>
+          <RangeSlider id="framerateSlider" className={TOUCH_RANGE} min={0} max={s.framerateStops.length - 1} step={1} aria-valuetext={`${framerate} FPS`}
             value={s.framerateIndex} onValueChange={s.setFramerateIndex} disabled={s.framerateFixed} />
         </Field>
       )}
@@ -92,13 +105,13 @@ export function PerformanceSettings() {
       )}
       {s.show.bitrate && (
         <Field htmlFor="videoBitrateSlider" label={tl('sections.video.bitrateLabel', { bitrate: formatBitrate(s.videoBitRate) })}>
-          <RangeSlider id="videoBitrateSlider" className={TOUCH_RANGE} min={0} max={s.videoBitrateChoices.length - 1} step={1}
+          <RangeSlider id="videoBitrateSlider" className={TOUCH_RANGE} min={0} max={s.videoBitrateChoices.length - 1} step={1} aria-valuetext={formatBitrate(s.videoBitRate)}
             value={s.bitrateIndex} onValueChange={(index) => s.setVideoBitRate(s.videoBitrateChoices[index])} disabled={s.bitrateFixed} />
         </Field>
       )}
       {s.show.crf && (
         <Field htmlFor="videoCRFSlider" label={tl('sections.video.crfLabel', { crf: s.videoCRF })}>
-          <RangeSlider id="videoCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoCRFChoices.length - 1} step={1}
+          <RangeSlider id="videoCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoCRFChoices.length - 1} step={1} aria-valuetext={String(s.videoCRF)}
             value={s.crfIndex} onValueChange={(index) => s.setVideoCRF(s.videoCRFChoices[index])} disabled={s.crfFixed} />
         </Field>
       )}
@@ -122,7 +135,7 @@ export function PerformanceSettings() {
       )}
       {s.show.paintoverCrf && (
         <Field htmlFor="videoPaintoverCRFSlider" label={tl('sections.video.paintoverCrfLabel', { crf: s.videoPaintoverCRF })}>
-          <RangeSlider id="videoPaintoverCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoPaintoverCRFChoices.length - 1} step={1}
+          <RangeSlider id="videoPaintoverCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoPaintoverCRFChoices.length - 1} step={1} aria-valuetext={String(s.videoPaintoverCRF)}
             value={s.paintoverCrfIndex} onValueChange={(index) => s.setVideoPaintoverCRF(s.videoPaintoverCRFChoices[index])} disabled={s.paintoverCrfFixed} />
         </Field>
       )}
@@ -156,7 +169,7 @@ export function AudioQualitySettings() {
     <>
       {s.show.audioBitrate && (
         <Field htmlFor="audioBitrateSlider" label={tl('sections.audio.bitrateLabel', { bitrate: s.audioBitRate / 1000 })}>
-          <RangeSlider id="audioBitrateSlider" className={TOUCH_RANGE} min={0} max={s.audioBitrateChoices.length - 1} step={1}
+          <RangeSlider id="audioBitrateSlider" className={TOUCH_RANGE} min={0} max={s.audioBitrateChoices.length - 1} step={1} aria-valuetext={`${s.audioBitRate / 1000} kbps`}
             value={Math.max(0, s.audioBitrateChoices.indexOf(s.audioBitRate))}
             onValueChange={(index) => s.setAudioBitRate(s.audioBitrateChoices[index])} />
         </Field>
@@ -168,8 +181,15 @@ export function AudioQualitySettings() {
 /** The audio device pickers; mounting asks for the devices. */
 export function AudioDeviceSettings() {
   const s = useSettings();
-  const { ensureAudioDevices } = s;
+  const { ensureAudioDevices, relistAudioDevices } = s;
   React.useEffect(() => { ensureAudioDevices(); }, [ensureAudioDevices]);
+  // A panel opened again, and a device that comes or goes while it is, list again.
+  React.useEffect(() => {
+    relistAudioDevices();
+    if (!("mediaDevices" in navigator)) return undefined;
+    navigator.mediaDevices.addEventListener("devicechange", relistAudioDevices);
+    return () => navigator.mediaDevices.removeEventListener("devicechange", relistAudioDevices);
+  }, [relistAudioDevices]);
   const deviceOptions = (devices: typeof s.audioInputDevices, selected: string) => {
     const options = devices.map((device) => ({ value: device.deviceId, label: device.label }));
     // The pick the core holds, listed even before the devices are enumerated.
@@ -178,7 +198,7 @@ export function AudioDeviceSettings() {
   };
   return (
     <>
-      {s.audioDeviceError && <p className="text-xs text-destructive">{s.audioDeviceError}</p>}
+      {s.audioDeviceError && <p role="alert" className="text-xs text-destructive">{s.audioDeviceError}</p>}
       {s.show.audioInputDevice && (
         <Field htmlFor="audioInputSelect" label={tl('sections.audio.inputLabel')}>
           <NativeSelect id="audioInputSelect" value={s.selectedInputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
@@ -204,14 +224,30 @@ export function AudioDeviceSettings() {
 export function DisplaySettings() {
   const s = useSettings();
   const hideOnBlur = useHideOnBlur();
-  const { addScreen, renderable, isSecondaryDisplay } = useDashboard();
+  const { addScreen, duplicateScreen, renderable, isSecondaryDisplay } = useDashboard();
   return (
     <>
-      {!isSecondaryDisplay && renderable.secondScreen && (
+      {!isSecondaryDisplay && renderable.secondScreen && (renderable.secondScreenDuplicate ? (
+        <Menu>
+          <MenuTrigger render={
+            <ActionButton className="w-full" title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>
+              <Clip>{t('sections.screen.addScreenButton')}</Clip>
+            </ActionButton>
+          } />
+          <MenuPopup align="start" side="bottom">
+            <MenuItem className="screen-mode-item" onClick={duplicateScreen} title={t('sections.screen.duplicateScreenTitle')}>
+              <Clip>{t('sections.screen.duplicateScreenTitle')}</Clip>
+            </MenuItem>
+            <MenuItem className="screen-mode-item" onClick={addScreen} title={t('sections.screen.extendScreenTitle')}>
+              <Clip>{t('sections.screen.extendScreenTitle')}</Clip>
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      ) : (
         <ActionButton className="w-full" onClick={addScreen} title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>
           <Clip>{t('sections.screen.addScreenButton')}</Clip>
         </ActionButton>
-      )}
+      ))}
       <SwitchRow id="antiAliasingToggle" label={t('sections.screen.antiAliasingLabel')} checked={s.antiAliasing} onToggle={s.toggleAntiAliasing} />
       <SwitchRow id="hideOnBlurToggle" label={t('sections.screen.hideOnBlurLabel')} title={t('sections.screen.hideOnBlurTitle')}
         checked={hideOnBlur} onToggle={() => setHideOnBlur(!hideOnBlur)} />

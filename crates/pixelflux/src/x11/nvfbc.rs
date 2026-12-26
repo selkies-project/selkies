@@ -848,8 +848,8 @@ fn open(settings: &CaptureSettings) -> Option<GpuCapture> {
         return declined("a watermark is composited into the frame");
     }
     let node = settings.encode_node_index.max(0);
-    let driver = crate::get_gpu_driver(node);
-    if !crate::driver_selects_nvenc(&driver) {
+    let driver = crate::render_node::get_gpu_driver(node);
+    if !crate::render_node::driver_selects_nvenc(&driver) {
         return declined(&format!("the encode node's driver is {driver}"));
     }
     if crate::encoders::ten_bit_is_softwares(settings) {
@@ -1167,7 +1167,7 @@ where
                 continue;
             }
         };
-        let grabbed_ns = crate::wayland::host::now_ns();
+        let grabbed_ns = crate::clock::now_ns();
         if frame.device_ptr == 0 || frame.width == 0 || frame.height == 0 {
             continue;
         }
@@ -1293,7 +1293,7 @@ where
         }
         let mut delivered = false;
         if decision.send {
-            let encode_start_ns = crate::wayland::host::now_ns();
+            let encode_start_ns = crate::clock::now_ns();
             if let Some(q) = decision.hold_qp {
                 gpu.encoder.hold_quantizer(q, decision.hold_band);
             }
@@ -1333,6 +1333,7 @@ where
                     &gpu.settings,
                     &decision,
                     quality,
+                    (frame_counter, gpu.encoder.last_reference()),
                     outcome.as_ref().map_or(0, Vec::len),
                     bound,
                     gpu.encoder.coded_capped(),
@@ -1350,7 +1351,7 @@ where
                         timing: FrameTiming {
                             capture_ns: grabbed_ns,
                             encode_start_ns,
-                            encode_end_ns: crate::wayland::host::now_ns(),
+                            encode_end_ns: crate::clock::now_ns(),
                         },
                         reference: gpu.encoder.last_reference(),
                     }];
@@ -2105,12 +2106,16 @@ mod gpu_tests {
     #[test]
     #[ignore]
     fn gpu_nvfbc_capped_crf_codes_again_what_it_coded_bound() {
-        let Some([plain, (capped, sent, bytes, keys)]) = capped_crf_codes_again_what_it_coded_bound(
+        let runs = capped_crf_codes_again_what_it_coded_bound(
             |s, c, t, mut f| run_capture(s, c, t, &mut f),
             false,
-        ) else {
-            println!("the NvFBC path declined this host; nothing to capture");
-            return;
+        );
+        let [plain, (capped, sent, bytes, keys)] = match runs {
+            Ok(runs) => runs,
+            Err(why) => {
+                println!("NvFBC: {why}; nothing to test");
+                return;
+            }
         };
         println!(
             "NvFBC: uncapped {:.2} dB ({} frames while still), capped and refreshed {capped:.2} dB, \
@@ -2133,12 +2138,16 @@ mod gpu_tests {
     #[test]
     #[ignore]
     fn gpu_nvfbc_capped_crf_comes_to_the_paint_over_once_its_peak_lets_go() {
-        let Some([plain, (capped, sent, bytes, keys)]) = capped_crf_codes_again_what_it_coded_bound(
+        let runs = capped_crf_codes_again_what_it_coded_bound(
             |s, c, t, mut f| run_capture(s, c, t, &mut f),
             true,
-        ) else {
-            println!("the NvFBC path declined this host; nothing to capture");
-            return;
+        );
+        let [plain, (capped, sent, bytes, keys)] = match runs {
+            Ok(runs) => runs,
+            Err(why) => {
+                println!("NvFBC: {why}; nothing to test");
+                return;
+            }
         };
         println!(
             "NvFBC paint-over: uncapped {:.2} dB ({} frames, {} bytes while still), capped \

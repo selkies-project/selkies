@@ -32,10 +32,10 @@ use super::session::PeakOffset;
 #[cfg(feature = "gpl")]
 use super::sps::{WideFrameNum, h264_frame_num_range};
 use crate::CaptureSettings;
+use crate::geometry::{Physical, Rectangle};
 use crate::ledger::{BlockLedger, RefinePace, RefreshPace};
 use crate::pipeline::{Cleanup, Damage};
 use rayon::prelude::*;
-use smithay::utils::{Physical, Rectangle};
 #[cfg(feature = "gpl")]
 use std::ffi::CString;
 #[cfg(feature = "gpl")]
@@ -72,24 +72,13 @@ thread_local! {
 #[cfg(feature = "gpl")]
 static X264_OPEN_CLOSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The UMH motion search range of every x264 session, in pixels: wide enough to find a fast
-/// scroll, where 16 spends half again the bytes on one of 96 rows a frame.
+#[cfg(all(feature = "gpl", test))]
+use super::me_range::X264_ME_RANGE;
 #[cfg(feature = "gpl")]
-const X264_ME_RANGE: i32 = 64;
-
-#[cfg(feature = "gpl")]
-thread_local! {
-    static ME_RANGE: std::cell::Cell<i32> = const { std::cell::Cell::new(X264_ME_RANGE) };
-}
-
-/// Open the x264 sessions this thread opens from now on with a motion search range of `range`
-/// pixels in place of `X264_ME_RANGE`, for a benchmark timing the range against it; a session
-/// already open keeps its own.
+use super::me_range::{AdaptiveMeRange, LumaFrame, x264_adaptive_me_narrow, x264_me_range};
 #[cfg(feature = "gpl")]
 #[doc(hidden)]
-pub fn set_x264_me_range(range: i32) {
-    ME_RANGE.set(range);
-}
+pub use super::me_range::{set_x264_adaptive_me_narrow, set_x264_me_range};
 
 /// What libx264 adds to a quantizer above 8 bits: its quantizer bounds, a frame's forced
 /// quantizer, and the one it reports are all on a scale that starts six below zero for every
@@ -256,6 +245,11 @@ pub struct H264EncoderWrapper {
     /// The pictures x264 has been handed, attempts again included.
     #[cfg(test)]
     encodes: usize,
+    /// Open-time UMH search range ceiling (`ME_RANGE.get()`), live UMH search range, and
+    /// same-frame motion-innovation classifier.
+    base_me_range: i32,
+    current_me_range: i32,
+    adaptive_me: AdaptiveMeRange,
     /// The quantizer offset of each macroblock of the next frame, empty where it has none
     /// (`refine_blocks`).
     quant_offsets: Vec<f32>,
@@ -575,7 +569,7 @@ impl H264EncoderWrapper {
             }
             param.analyse.b_mb_info = 1;
             param.analyse.i_me_method = codec_sys::x264::X264_ME_UMH as i32;
-            param.analyse.i_me_range = ME_RANGE.get();
+            param.analyse.i_me_range = x264_me_range();
 
             param.i_threads = threads;
             param.b_repeat_headers = 1;
@@ -627,6 +621,15 @@ impl H264EncoderWrapper {
                     last_key: None,
                     #[cfg(test)]
                     encodes: 0,
+                    base_me_range: param.analyse.i_me_range,
+                    current_me_range: param.analyse.i_me_range,
+                    adaptive_me: AdaptiveMeRange::new(
+                        width,
+                        height,
+                        param.analyse.i_me_range,
+                        x264_adaptive_me_narrow(),
+                        threads,
+                    ),
                     quant_offsets: Vec::new(),
                     mb_info: Vec::new(),
                     held_input: None,
@@ -669,6 +672,20 @@ impl H264EncoderWrapper {
             let mut param: codec_sys::x264::x264_param_t = std::mem::zeroed();
             codec_sys::x264::x264_encoder_parameters(self.encoder, &mut param);
             param
+        }
+    }
+
+    /// Retune UMH motion search range live via `x264_encoder_reconfig`, capped at the session's
+    /// open-time `base_me_range`.
+    fn reconfigure_me_range(&mut self, range: i32) {
+        let range = range.clamp(4, self.base_me_range);
+        if self.current_me_range == range {
+            return;
+        }
+        let mut param = self.params();
+        param.analyse.i_me_range = range;
+        if self.reconfig(&mut param) {
+            self.current_me_range = range;
         }
     }
 
@@ -1296,11 +1313,31 @@ impl H264EncoderWrapper {
                 }
             }
             pic_in.i_pts = self.references.next_pts() as i64;
-            pic_in.i_type = if force_idr || !self.references.has_reference() {
+            let is_idr = force_idr || !self.references.has_reference();
+            pic_in.i_type = if is_idr {
                 codec_sys::x264::X264_TYPE_IDR
             } else {
                 codec_sys::x264::X264_TYPE_AUTO
             } as i32;
+            if self.adaptive_me.is_enabled() {
+                let y_view = match input {
+                    Input::Planar { planes, strides } => {
+                        usize::try_from(strides[0]).ok().map(|s| (planes[0], s))
+                    }
+                    Input::Nv12(nv12) => Some((nv12.planes().0, nv12.stride[0])),
+                };
+                let chosen = match y_view {
+                    Some((y_plane, stride)) => self.adaptive_me.classify(&LumaFrame {
+                        y_plane,
+                        stride,
+                        bit_depth: self.bit_depth,
+                        mb_info: &self.mb_info,
+                        is_idr,
+                    }),
+                    None => self.base_me_range,
+                };
+                self.reconfigure_me_range(chosen);
+            }
             let held = self.held_qp.take();
             let offset = qp_offset(self.bit_depth);
             pic_in.i_qpplus1 =
@@ -1473,6 +1510,10 @@ pub struct StripeState {
     pub burst_held: bool,
     pub clean_quality: bool,
     pub rc_bytes: usize,
+    /// Whether a frame since the last cleanup that converged was coded coarser than the paint-over
+    /// quality: a frame after it at a finer quantizer codes only what the rate control has room for
+    /// and skips the rest, so its quantizer is not the picture's.
+    pub left_coarse: bool,
     pub rc_debt: f64,
     pub idle_frames: u32,
     pub over_frames: u32,
@@ -1503,11 +1544,15 @@ pub struct StripeState {
     pub sweep_held: bool,
     pub cleanup_debt: f64,
     pub cleanup_paced: bool,
-    /// The highest rate the last cleanup through the rate control ran at, the key frame that may
-    /// end it included, 0 where none ran since the region moved, and whether it runs again for a
-    /// rate that rose well past that (`StripeState::rate_rose`).
+    /// The lowest rate the last cleanup through the rate control came to since it had its whole
+    /// time, the key frame that may end it included, 0 where none ran since the region moved, and
+    /// whether it runs again for a rate that rose well past that (`StripeState::rate_rose`).
     pub cleanup_kbps: i32,
     pub rate_rerun: bool,
+    /// What such cleanups had to spend on the picture as it stands, in kbit, and the frames a whole
+    /// one takes at `cleanup_fps`.
+    pub cleanup_kbit: f64,
+    pub cleanup_frames: i32,
     /// The capture rate the frames that cleanup has left are counted at, 1 at least, or 0 where
     /// what is left is the burst behind a key frame, a number of frames at any rate
     /// (`StripeState::capture_rate_rose`).
@@ -1702,7 +1747,7 @@ impl FrameTiming {
         let timing = FrameTiming {
             capture_ns,
             encode_start_ns,
-            encode_end_ns: crate::wayland::host::now_ns(),
+            encode_end_ns: crate::clock::now_ns(),
         };
         for stripe in stripes {
             stripe.timing = timing;
@@ -2076,6 +2121,9 @@ pub fn encode_cpu_from(
     } else {
         settings.video_paintover_crf.max(0)
     };
+    // x264's rate control reaches the paint-over quantizer within frames of motion ending, on frames
+    // that skip most of the picture: a picture coded coarser before them is owed its cleanup.
+    let cleanup_owed = |st: &StripeState| converges && settings.cleans_up() && st.left_coarse;
     let paint_over_armed = |st: &StripeState| {
         if !codec.is_video() {
             return settings.use_paint_over_quality
@@ -2127,7 +2175,7 @@ pub fn encode_cpu_from(
                     st,
                     trigger_frames,
                     start_frames,
-                    paint_over_armed(st),
+                    paint_over_armed(st) || cleanup_owed(st),
                     false,
                 )
                 && !refresh_due(st)
@@ -2155,7 +2203,7 @@ pub fn encode_cpu_from(
         };
         if quiescent {
             for st in stripes.iter_mut() {
-                let armed = paint_over_armed(st);
+                let armed = paint_over_armed(st) || cleanup_owed(st);
                 crate::pipeline::cleanup_due(
                     st,
                     trigger_frames,
@@ -2250,7 +2298,7 @@ pub fn encode_cpu_from(
                 st,
                 trigger_frames,
                 start_frames,
-                paint_over_armed(st),
+                paint_over_armed(st) || cleanup_owed(st),
                 false,
             ) {
                 return true;
@@ -2295,7 +2343,7 @@ pub fn encode_cpu_from(
             stripe_state,
             trigger_frames,
             start_frames,
-            armed,
+            armed || cleanup_owed(stripe_state),
             cleanup_allowed[i],
             false,
             if is_dirty {
@@ -2397,6 +2445,7 @@ pub fn encode_cpu_from(
             };
             if stripe_state.fine_frames >= trigger_frames {
                 stripe_state.ledger.cleaned();
+                stripe_state.left_coarse = false;
             }
             if stripe_state.fine_frames >= trigger_frames
                 || f64::from(stripe_state.idle_frames) >= crate::pipeline::EMPTY_S * target_fps
@@ -2419,9 +2468,8 @@ pub fn encode_cpu_from(
             // Neither encoder has a refresh after its rate control: it refines for as long as it
             // gains, x264 at 0.5 Mbit/s at 8 fps 1.7 dB a second still at 10 s, and OpenH264 at
             // 1080p first waits out seconds of frame skip after the frame that changed the page.
-            stripe_state.h264_burst_frames_remaining = crate::pipeline::refine_frames(settings);
-            stripe_state.cleanup_fps = target_fps.max(1.0);
-            stripe_state.cleanup_kbps = video_bitrate;
+            let frames = crate::pipeline::refine_frames(settings);
+            stripe_state.begin_cleanup(frames, video_bitrate, target_fps, rerun);
             stripe_state.burst_held = false;
             stripe_state.idle_frames = 0;
             stripe_state.fine_frames = 0;
@@ -2432,6 +2480,7 @@ pub fn encode_cpu_from(
                 holds && (cleanup != Cleanup::None || (armed && !settings.video_cbr_mode));
         } else if video && stripe_state.h264_burst_frames_remaining > 0 {
             stripe_state.h264_burst_frames_remaining -= 1;
+            stripe_state.cleanup_frame(video_bitrate, target_fps);
             send_this_stripe = true;
             cleaning = true;
             if stripe_state.burst_held && armed {
@@ -2812,7 +2861,11 @@ pub fn encode_cpu_from(
                         if hold.is_none() || !video_cbr {
                             stripe_state.rc_bytes = stripe_state.packet_buf.len();
                         }
+                        stripe_state.left_coarse |= enc.last_qp().is_some_and(|q| q > video_po_crf.max(0) as u32);
                         let capped = enc.coded_capped();
+                        stripe_state
+                            .ledger
+                            .predicted(frame_counter, enc.last_reference());
                         stripe_state.ledger.coded(capped, force_idr);
                         if let Some((now, _, _, _)) = refresh.as_ref().filter(|_| !capped) {
                             stripe_state.ledger.refreshed(now);
@@ -3200,7 +3253,7 @@ mod tests {
         assert!(super::rate_control(&cbr).1 > 0);
     }
 
-    use super::{Codec, StripeState, compute_stripe_geometries};
+    use super::{Codec, Rectangle, StripeState, compute_stripe_geometries};
 
     /// Without `gpl` a constant-rate stripe is cleaned up through OpenH264's rate control past the
     /// frames it skips: a page coded far over the target is followed by seconds of skipped frames,
@@ -3549,7 +3602,7 @@ mod tests {
             ..Default::default()
         };
         let mut stripes = Vec::new();
-        let full = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let full = [Rectangle::new((0, 0).into(), (w, h).into())];
         let dirty = super::encode_cpu(
             &mut stripes,
             &pixels,
@@ -4311,6 +4364,76 @@ mod qp_bound_sweep {
         assert_eq!(range(), X264_ME_RANGE);
     }
 
+    /// A window dragged fast, its direction changing, is found where it went. No block's vector
+    /// tells the next frame's, so the range has to span the change, and a narrower one codes
+    /// the window as new pixels.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_finds_a_window_dragged_fast() {
+        use super::{X264_ME_RANGE, set_x264_me_range};
+        use crate::fixtures::{Canvas, changed_blocks, paint_video};
+        use crate::pipeline::X11Pipeline;
+        let (w, h) = (1920usize, 1080usize);
+        let (window_w, window_h) = (960usize, 648usize);
+        let window = Canvas::new(window_w, window_h);
+        let mut desktop = vec![0; w * h * 4];
+        paint_video(&mut desktop, w, (0, 0, w, h), 1);
+        let coded = |range: i32| -> usize {
+            set_x264_me_range(range);
+            let mut pipeline = X11Pipeline::new(CaptureSettings {
+                width: w as i32,
+                height: h as i32,
+                target_fps: 60.0,
+                codec: Codec::H264,
+                use_cpu: true,
+                cpu_encode_threading: false,
+                video_streaming_mode: true,
+                video_cbr_mode: false,
+                video_crf: 25,
+                ..Default::default()
+            });
+            let (mut left, mut top) = (480usize, 216usize);
+            let (mut frame, mut previous) = (desktop.clone(), vec![0; w * h * 4]);
+            let mut bytes = 0;
+            for (dx, dy) in [
+                (0isize, 0isize),
+                (92, 28),
+                (-60, -88),
+                (-96, 20),
+                (30, 92),
+                (94, -24),
+                (-26, -94),
+                (-92, 40),
+                (64, 82),
+                (88, -50),
+                (-90, -34),
+            ] {
+                left = left.checked_add_signed(dx).unwrap();
+                top = top.checked_add_signed(dy).unwrap();
+                frame.copy_from_slice(&desktop);
+                for (y, row) in window.bgra.chunks_exact(window_w * 4).enumerate() {
+                    let at = ((top + y) * w + left) * 4;
+                    frame[at..at + row.len()].copy_from_slice(row);
+                }
+                let changed = changed_blocks(&frame, &previous, w, h);
+                previous.copy_from_slice(&frame);
+                let stripes = pipeline.process_reported(&frame, w * 4, &changed);
+                if (dx, dy) != (0, 0) {
+                    bytes += stripes
+                        .iter()
+                        .map(|stripe| stripe.data.len())
+                        .sum::<usize>();
+                }
+            }
+            bytes
+        };
+        let (narrow, wide) = (coded(32), coded(X264_ME_RANGE));
+        assert!(
+            wide * 5 < narrow * 4,
+            "{wide} bytes, {narrow} over 32 pixels"
+        );
+    }
+
     /// x264 is opened at the capture's rate as the fraction it names, its SPS declares that
     /// rate, and a session moved to another rate holds that one as its fraction too.
     #[cfg(feature = "gpl")]
@@ -4838,7 +4961,10 @@ mod qp_bound_sweep {
             video_vbv_multiplier: crate::encoders::CAPPED_VBV_FRAMES,
             ..uncapped.clone()
         };
-        let whole = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let whole = [crate::geometry::Rectangle::new(
+            (0, 0).into(),
+            (w, h).into(),
+        )];
         let (mut a, mut b) = (Vec::new(), Vec::new());
         let (mut keys, mut cleanup) = (0, 0);
         for t in 0..150u16 {
@@ -4919,7 +5045,10 @@ mod qp_bound_sweep {
         if peak > 0 {
             s.video_bitrate_kbps = peak;
         }
-        let whole = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let whole = [crate::geometry::Rectangle::new(
+            (0, 0).into(),
+            (w, h).into(),
+        )];
         let (mut stripes, mut stream, mut sizes, mut keys) =
             (Vec::new(), Vec::new(), Vec::new(), 0);
         for t in 0..frames {
@@ -5146,7 +5275,10 @@ mod qp_bound_sweep {
             video_vbv_multiplier: crate::encoders::CAPPED_VBV_FRAMES,
             ..Default::default()
         };
-        let whole = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let whole = [crate::geometry::Rectangle::new(
+            (0, 0).into(),
+            (w, h).into(),
+        )];
         let (mut stripes, mut sizes, mut keys) = (Vec::new(), Vec::new(), 0);
         let mut refreshing = false;
         for t in 0..300usize {
@@ -5233,7 +5365,7 @@ mod qp_bound_sweep {
             ..Default::default()
         };
         let still = crate::encoders::scrolled_text(W, H, 0);
-        let moving = [smithay::utils::Rectangle::new(
+        let moving = [crate::geometry::Rectangle::new(
             (0, 0).into(),
             (w, h / 2).into(),
         )];

@@ -23,14 +23,15 @@
  * @module
  */
 
-import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop } from "../../selkies-web-core/lib/util.ts";
-import { urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
+import { getRoutePrefix, getStorageAppName, isMobileClient, isMacDesktop, isDisplayId, selectedDisplayId } from "../../selkies-web-core/lib/util.ts";
+import { queryDisplayId, queryViewOnly, urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
 import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.ts";
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
 import { screenScopedKey } from "../../selkies-web-core/lib/screen-scaling.ts";
+import { storeItem } from "../../selkies-web-core/lib/page-storage.ts";
 
-export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
+export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName, storeItem };
 
 /**
  * Union of both streaming cores' `PER_DISPLAY_SETTINGS` lists so the
@@ -50,9 +51,21 @@ const PER_DISPLAY_SETTINGS = [
 ];
 
 const urlHash = typeof window !== 'undefined' ? urlFragmentKeyword() : '';
-/** Which display this page is, from the `#display2` URL hash. */
-export const displayId = urlHash.startsWith('#display2') ? 'display2' : 'primary';
-export const isSecondaryDisplay = displayId === 'display2';
+const hashDisplay = /^#display([2-9]\d*)/.exec(urlHash);
+const queryDisplay = typeof window !== 'undefined' ? queryDisplayId() : null;
+const storedDisplay = urlHash === '' ? selectedDisplayId() : null;
+/** Which display this page streams; the core's `displayChanged` message updates it in place. */
+export let displayId: string =
+  hashDisplay ? `display${hashDisplay[1]}`
+    : queryDisplay ?? (storedDisplay && isDisplayId(storedDisplay) ? storedDisplay : 'primary');
+export let isSecondaryDisplay = displayId !== 'primary';
+
+/** Updates the display-scoped storage keys and visibility flags after an in-place switch. */
+function setPageDisplayId(next: string): void {
+  if (!isDisplayId(next)) return;
+  displayId = next;
+  isSecondaryDisplay = next !== 'primary';
+}
 
 /**
  * Viewer-designated URL modes, known before the server answers with a role.
@@ -60,7 +73,11 @@ export const isSecondaryDisplay = displayId === 'display2';
  * sees controls it cannot use in the gap before `clientRoleUpdate` arrives.
  */
 export const isViewerUrlMode =
-  urlHash.toLowerCase().startsWith('#shared') || /^#player[234]$/.test(urlHash.toLowerCase());
+  urlHash.toLowerCase().startsWith('#shared') || /^#player[234]$/.test(urlHash.toLowerCase())
+  || (typeof window !== 'undefined' && queryViewOnly());
+
+/** Whether the page is a `?view=1` share link, which keeps a display-only dashboard. */
+export const isViewOnlyShare = typeof window !== 'undefined' && queryViewOnly();
 
 const storageAppName = getStorageAppName();
 
@@ -70,8 +87,8 @@ const storageAppName = getStorageAppName();
  */
 export function getPrefixedKey(key: string): string {
   const prefixedKey = `${storageAppName}_${key}`;
-  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
-    ? `${prefixedKey}_display2` : prefixedKey);
+  return screenScopedKey(key, (displayId !== 'primary' && PER_DISPLAY_SETTINGS.includes(key))
+    ? `${prefixedKey}_${displayId}` : prefixedKey);
 }
 
 /** Reads a stored boolean, `fallback` where nothing is stored. */
@@ -111,7 +128,9 @@ function isServerSettings(payload: unknown): payload is ServerSettings {
 
 /**
  * Hands `handler` every message the core posts to this window: from this
- * origin, and an object, which is what every message of the core's is.
+ * origin, and an object, which is what every message of the core's is. Until
+ * the dashboard has mounted, first the last of each type posted before: the
+ * core runs ahead of this bundle, and says some things once.
  * @returns The unsubscribe, for an effect's cleanup.
  */
 export function onCoreMessage(handler: (message: CoreMessage) => void): () => void {
@@ -120,6 +139,7 @@ export function onCoreMessage(handler: (message: CoreMessage) => void): () => vo
     const message = event.data;
     if (typeof message === 'object' && message !== null) handler(message);
   };
+  for (const early of window.__SELKIES_EARLY__?.values() ?? []) if (isRecord(early)) handler(early);
   window.addEventListener('message', listener);
   return () => window.removeEventListener('message', listener);
 }
@@ -133,6 +153,9 @@ if (typeof window !== 'undefined') {
   onCoreMessage((message) => {
     if (message.type === 'serverSettings') {
       lastServerSettings = serverSettingsOf(message.payload);
+    } else if (message.type === 'displayChanged' && typeof message.displayId === 'string') {
+      // Before any panel reads what is stored for the display.
+      setPageDisplayId(message.displayId);
     } else if (message.type === 'clipboardContentUpdate' && typeof message.text === 'string') {
       lastClipboardContent = { text: message.text, truncated: message.truncated === true,
         secret: message.secret === true };
@@ -192,6 +215,12 @@ export function isSettingRenderable(setting: ServerSetting | undefined): boolean
   return true;
 }
 
+/** How many displays the host says it has, up to the eight a page offers: two where it says nothing. */
+export function hostDisplayCount(serverSettings: ServerSettings | null): number {
+  const reported = Number(serverSettings?.display_count?.value);
+  return Number.isFinite(reported) && reported >= 1 ? Math.min(8, Math.trunc(reported)) : 2;
+}
+
 /** Every visibility flag the panels and layouts read, from `computeRenderableSettings`. */
 export type Renderable = Record<string, boolean>;
 
@@ -222,6 +251,10 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.softButtons = shown('ui_sidebar_show_soft_buttons');
   r.coreButtons = shown('ui_show_core_buttons');
   r.shortcuts = shown('ui_sidebar_show_shortcuts');
+  // A host without a gamepad driver says so, and only then: its pads would do nothing.
+  r.hostGamepads = s.gamepads_available?.value !== false;
+  // A Windows host without Selkies' camera says so: the webcam would reach no application.
+  r.hostWebcam = s.webcam_available?.value !== false;
   // Hides the gamepad preview only, never the gamepad input toggle.
   r.gamepads = shown('ui_sidebar_show_gamepads');
   r.chrome = shown('ui_show_sidebar');
@@ -259,6 +292,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   // Offered only where Option acts as level-3 shift instead of Alt.
   r.macOptionAsAlt = isSettingRenderable(s.mac_option_as_alt) && isMacDesktop();
   r.media = shown('media_player');
+  // Off where the session is no virtual machine, and absent on an older server.
+  r.machine = s.vm_controls?.value === true;
   r.mediaArtwork = r.media && isSettingRenderable(s.media_artwork);
   r.mediaKeys = r.media && isSettingRenderable(s.media_keys) && 'mediaSession' in navigator;
   r.videoBitrate = isSettingRenderable(s.video_bitrate);
@@ -281,8 +316,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.microphoneToggle = isSettingRenderable(s.microphone_enabled);
   r.audioInputDevice = r.microphoneToggle || s.microphone_enabled?.value === true;
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
-  r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle;
-  r.gamepadToggle = isSettingRenderable(s.gamepad_enabled);
+  r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle && r.hostWebcam;
+  r.gamepadToggle = isSettingRenderable(s.gamepad_enabled) && r.hostGamepads;
 
   r.enableRateControl = shown('enable_rate_control');
   const transferValue = s.file_transfers?.value;
@@ -291,6 +326,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.fileDownload = transfers !== undefined ? transfers.includes('download') : true;
   // second_screen is effective availability (admin flag and backend capacity).
   r.secondScreen = s.second_screen?.value === true;
+  // Duplicate (clone) second display is offered by the Windows backend.
+  r.secondScreenDuplicate = s.server_os?.value === 'windows';
 
   return r;
 }

@@ -17,10 +17,11 @@
  * @module
  */
 import type * as React from "react";
-import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Printer, Share2, Volume2, Webcam,
+import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Power, Printer, Share2, Volume2, Webcam,
   type LucideIcon } from "lucide-react";
 import { FilesActions, GamepadsBody, PelorusBody, SharingBody } from "@/panels/catalog-bodies";
 import { Clipboard } from "@/panels/clipboard";
+import { Machine } from "@/panels/machine";
 import { MediaPlayer } from "@/panels/media";
 import { Printing } from "@/panels/printing";
 import { AudioDeviceSettings, AudioQualitySettings, DisplaySettings, FormatSettings, PerformanceSettings, ResolutionSettings } from "@/panels/settings";
@@ -94,21 +95,21 @@ export const PANELS: PanelSpec[] = [
   },
   {
     id: "video", contentId: "settings-content", title: "sections.video.title", tab: "settingsTabs.video", kind: "settings",
-    shown: ({ panels }) => panels.video,
+    shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.video,
     cards: [
       { value: "format", title: "settingsSections.format", shown: ({ panels }) => panels.format, Body: FormatSettings },
       { value: "performance", title: "settingsSections.performance", shown: ({ panels }) => panels.performance, Body: PerformanceSettings },
     ],
   },
   {
-    id: "screen", contentId: "screen-settings-content", title: "sections.screen.title", tab: "settingsTabs.resolution", kind: "settings", shown: ({ panels }) => panels.screen,
+    id: "screen", contentId: "screen-settings-content", title: "sections.screen.title", tab: "settingsTabs.resolution", kind: "settings", shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.screen,
     cards: [
       { value: "display", title: "settingsSections.display", shown: () => true, Body: DisplaySettings },
       { value: "resolution", title: "settingsSections.resolution", shown: () => true, Body: ResolutionSettings },
     ],
   },
   {
-    id: "audio", contentId: "audio-settings-content", title: "sections.audio.title", tab: "settingsTabs.audio", kind: "settings", shown: ({ panels }) => panels.audio,
+    id: "audio", contentId: "audio-settings-content", title: "sections.audio.title", tab: "settingsTabs.audio", kind: "settings", shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.audio,
     cards: [
       { value: "quality", title: "settingsSections.quality", shown: ({ s }) => s.show.audioBitrate, Body: AudioQualitySettings },
       { value: "devices", title: "settingsSections.devices", shown: () => true, Body: AudioDeviceSettings },
@@ -117,6 +118,10 @@ export const PANELS: PanelSpec[] = [
   {
     id: "media", contentId: "media-content", title: "sections.media.title", icon: Music, kind: "panel", floats: 3,
     shown: ({ d, primary }) => primary && d.renderable.media, Body: MediaPlayer,
+  },
+  {
+    id: "machine", contentId: "machine-content", title: "sections.machine.title", icon: Power, kind: "panel",
+    shown: ({ d, primary }) => primary && d.renderable.machine, Body: Machine,
   },
   {
     id: "stats", contentId: "stats-content", title: "sections.stats.title", kind: "stats",
@@ -152,14 +157,14 @@ export const PANELS: PanelSpec[] = [
   },
   {
     id: "shortcuts", contentId: "shortcuts-content", title: "sections.shortcuts.title", icon: Keyboard, kind: "panel",
-    shown: ({ d }) => d.renderable.shortcuts, Body: ShortcutsMenu,
+    shown: ({ d }) => !d.isViewer && !d.isViewShare && d.renderable.shortcuts, Body: ShortcutsMenu,
   },
 ];
 
 /** What every panel's `shown` reads, from the shared state. */
 export function usePanelContext(): PanelContext {
   const d = useDashboard();
-  return { d, panels: useSettingsPanels(), s: useSettings(), primary: !d.isSecondaryDisplay };
+  return { d, panels: useSettingsPanels(), s: useSettings(), primary: !d.isSecondaryDisplay && !d.isViewer && !d.isViewShare };
 }
 
 /** The cards of a settings panel the page shows. */
@@ -190,6 +195,8 @@ export interface StreamSpec {
   input?: boolean;
   /** Whether the server lets the page toggle it (`renderable`). */
   allowed: (r: DashboardState["renderable"]) => boolean;
+  /** Dictionary key of why the host cannot take it, which stands on the toggle, then disabled. */
+  missing?: (r: DashboardState["renderable"]) => string | null;
   on: (d: DashboardState) => boolean;
   toggle: (d: DashboardState) => void;
 }
@@ -203,7 +210,7 @@ export const STREAMS: StreamSpec[] = [
   { id: "microphone", icon: Mic, label: "topMenu.microphone", enable: "buttons.microphoneEnableTitle", disable: "buttons.microphoneDisableTitle",
     allowed: (r) => r.microphoneToggle, on: (d) => d.microphone, toggle: (d) => d.toggleMicrophone() },
   { id: "webcam", icon: Webcam, label: "topMenu.webcam", enable: "buttons.webcamEnableTitle", disable: "buttons.webcamDisableTitle",
-    allowed: (r) => r.webcamToggle, on: (d) => d.webcam, toggle: (d) => d.toggleWebcam() },
+    allowed: (r) => r.webcamToggle, missing: (r) => (r.hostWebcam ? null : "buttons.webcamMissing"), on: (d) => d.webcam, toggle: (d) => d.toggleWebcam() },
   { id: "gamepad", icon: Gamepad2, label: "sections.gamepads.title", enable: "buttons.gamepadEnableTitle", disable: "buttons.gamepadDisableTitle",
     input: true, allowed: (r) => r.gamepadToggle, on: (d) => d.gamepad, toggle: (d) => d.toggleGamepad() },
 ];

@@ -29,7 +29,7 @@ import { type Client, launchClient } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 import { makeRelay, Shaper, SHAPED_JS, type Relay } from '../lib/udprelay.ts';
 
-for (const mode of ['websockets', 'webrtc']) {
+for (const mode of ['websockets', 'webtransport', 'webrtc']) {
     test(mode, async () => {
         const res = new Checks(`bigclip-${mode}`);
         const host = new Host(suiteOf(import.meta.filename));
@@ -38,7 +38,7 @@ for (const mode of ['websockets', 'webrtc']) {
             const client = await launchClient(url, { mode });
             try {
                 const { page } = client;
-                const info = mode === 'websockets' ? await waitWsVideo(page) : await waitWrVideo(page, 45);
+                const info = mode === 'webrtc' ? await waitWrVideo(page, 45) : await waitWsVideo(page);
                 res.check('video up', info !== null, info);
                 await sleep(1500);
                 const big = `BIGCLIP-${'x'.repeat(2 * 1024 * 1024)}`;

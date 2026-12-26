@@ -52,6 +52,7 @@ fetch "https://www.alsa-project.org/files/pub/lib/alsa-lib-${ALSA_LIB_VERSION}.t
 
 fetch "https://www.alsa-project.org/files/pub/plugins/alsa-plugins-${ALSA_PLUGINS_VERSION}.tar.bz2" \
     "${ALSA_PLUGINS_SHA256}" "${WORK}/alsa-plugins"
+patch -d "${WORK}/alsa-plugins" -p1 < "${REPO}/infra/bundle/patches/alsa/pulse-delay.patch"
 (cd "${WORK}/alsa-plugins" \
     && PKG_CONFIG_PATH="${WORK}/alsa/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}" \
         CPPFLAGS="-I${WORK}/alsa/include" LDFLAGS="-L${WORK}/alsa/lib" ./configure \

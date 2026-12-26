@@ -65,7 +65,9 @@ import * as React from "react";
 import { CircleArrowOutUpRight, Ellipsis, ScreenShare } from "lucide-react";
 import { SelkiesLogo } from "@/components/logo";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useFocusReturn } from "@/lib/focus-return";
 import { cn } from "@/lib/utils";
+import { dialogShown, menuShown } from "@/lib/dialog-shown";
 import { useElementSize, useViewport } from "@/panels/anchor";
 import { PANELS, usePanelContext } from "@/panels/catalog";
 import { StreamStats } from "@/panels/stats";
@@ -86,7 +88,7 @@ import { FAB_FALLBACK, PLACEMENT_SPECS, arrowAngle, cardStyle, dockPoint, fabShi
 const FAN_BUTTON = "edge-glass size-full rounded-full border border-border shadow-lg data-[variant=secondary]:bg-background data-[variant=secondary]:hover:bg-background data-[variant=secondary]:hover:text-primary";
 
 /** The main group's buttons the fan puts first, before and after the toolbox menu, and those it puts last, by key; the rest of the group, the panels that float, sit between. */
-const LEAD = ["settings"];
+const LEAD = ["settings", "display-switcher"];
 const NEXT = ["stats-button", "fullscreen-button"];
 const CHROME = ["figures-strip"];
 
@@ -124,7 +126,7 @@ interface FanProps {
  * outer row, and the pointer must pass through it to the button beneath. It
  * closes on a click outside it or on Escape; a Base UI popup is a body child,
  * so a click in one belongs to the fan, and Escape reaches the menu first
- * while the menu is open.
+ * while a menu is open.
  * @param props Where the button is docked, the page shown, and the state the buttons open things by.
  */
 function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps) {
@@ -138,6 +140,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
   const touch = useTouchTools(bar);
   const hasMenu = useToolboxHasItems();
   const item = fanItemSize();
+  useFocusReturn("[data-edge-fan]", anchorRef);
 
   React.useEffect(() => {
     const onDown = (event: MouseEvent) => {
@@ -148,7 +151,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
     };
     const onKey = (event: KeyboardEvent) => {
       // A dialog the fan opened (files, apps) takes the Escape first, as it does over the toolbar.
-      if (event.key !== "Escape" || bar.menuOpen || document.querySelector('[data-slot="dialog-content"]')) return;
+      if (event.key !== "Escape" || menuShown() || dialogShown()) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -159,17 +162,25 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [onClose, anchorRef, bar.menuOpen]);
+  }, [onClose, anchorRef]);
 
   const r = d.renderable;
-  const primary = !d.isSecondaryDisplay;
+  const shareView = d.isViewer || d.isViewShare;
+  const primary = !d.isSecondaryDisplay && !shareView;
   // The dialog panels (files, apps) and adding a second screen, each a button.
   const dialogs: ToolSpec[] = PANELS.filter((panel) => panel.dialog && panel.shown(ctx, "menu")).map((panel) => ({
     key: panel.id, label: t(panel.title), className: `${panel.id}-button`,
     icon: panel.icon && <panel.icon className="size-4" />, run: () => panel.dialog && d.openDialog(panel.dialog),
   }));
   const addScreen: ToolSpec[] = primary && r.secondScreen
-    ? [{ key: "add-screen", label: t('sections.screen.addScreenTitle'), className: "add-screen-button", icon: <ScreenShare className="size-4" />, run: d.addScreen }]
+    ? [{
+        key: "add-screen", label: t('sections.screen.addScreenTitle'), className: "add-screen-button",
+        icon: <ScreenShare className="size-4" />, run: d.addScreen,
+        menu: r.secondScreenDuplicate ? [
+          { key: "duplicate-screen", label: t('sections.screen.duplicateScreenTitle'), run: d.duplicateScreen },
+          { key: "extend-screen", label: t('sections.screen.extendScreenTitle'), run: d.addScreen },
+        ] : undefined,
+      }]
     : [];
   const named = (keys: string[]) => keys.map((key) => main.find((spec) => spec.key === key)).filter((spec): spec is ToolSpec => !!spec);
   const floats = main.filter((spec) => ![...LEAD, ...NEXT, ...CHROME].includes(spec.key));
@@ -199,7 +210,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
           // Above the floating panels, the figures strip, and the button itself, which
           // the fan never overlaps, so an open fan is never covered; the portals'
           // tooltips and menus stay above it.
-          <div key={spec?.key ?? "menu"} data-edge-fan className="fixed z-[2055] animate-in fade-in zoom-in-50 duration-200"
+          <div key={spec?.key ?? "menu"} data-edge-fan className="folds-on-hotkey fixed z-[2055] animate-in fade-in zoom-in-50 duration-200"
             style={{ left: point.x, top: point.y, width: item, height: item, animationDelay: `${index * FAN_STAGGER}ms`, animationFillMode: "backwards" }}>
             {spec
               ? <ToolButton spec={spec} side={side} className={FAN_BUTTON} passive />
@@ -292,7 +303,7 @@ export default function EdgeLayout() {
   const out = reveal.revealed || drag.free !== null || fanShown || bar.settingsOpen || bar.menuOpen;
   const glowing = !out && !bar.collapsed;
   const at = drag.free ?? dockPoint(dock, viewport, size);
-  const showStats = !d.isSecondaryDisplay && d.renderable.stats;
+  const showStats = !d.isSecondaryDisplay && !d.isViewer && !d.isViewShare && d.renderable.stats;
   // The settings button and a floating panel's shut the fan, so what they open
   // is not drawn over the fan, nor the fan over it.
   const fanBar: BarState = {
@@ -318,12 +329,12 @@ export default function EdgeLayout() {
         <div aria-hidden className="fixed z-[2049]" {...reveal.bind} onClick={onTap}
           style={{ left: at.x, top: at.y, width: size.width, height: size.height, transform: fabShift(dock, false, false) }} />
       )}
-      <button ref={buttonRef} type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} aria-expanded={fanShown}
+      <button ref={buttonRef} type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} aria-expanded={fanShown} data-hotkey-entry={!bar.collapsed || undefined}
         {...drag.handlers}
         {...reveal.bind}
         onClick={onTap}
         className={cn("edge-button edge-glass fixed z-[2050] flex size-[calc(var(--bar-button)*1.4)] touch-none items-center justify-center rounded-full border bg-background text-foreground outline-none select-none cursor-grab focus-visible:ring-[3px] focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-black/70 active:cursor-grabbing",
-          drag.free ? "transition-none" : "transition-[left,top,transform,opacity,box-shadow,border-color] duration-200", out ? "opacity-100" : "opacity-70", glowing ? GLOW : "shadow-lg")}
+          !bar.collapsed && "folds-on-hotkey", drag.free ? "transition-none" : "transition-[left,top,transform,opacity,box-shadow,border-color] duration-200", out ? "opacity-100" : "opacity-70", glowing ? GLOW : "shadow-lg")}
         style={{ left: at.x, top: at.y, transform: fabShift(dock, out, bar.collapsed) }}>
         <CircleArrowOutUpRight className="size-5" style={{ transform: `rotate(${arrowAngle(dock)}deg)` }} />
       </button>

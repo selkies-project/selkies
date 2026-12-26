@@ -37,6 +37,11 @@
 //! virtual monitor is recorded as a platform monitor (`is-platform`), as the shell needs to treat
 //! it as its screen. Its scale travels with its size, as a tag on the stream
 //! (`pwcapture::scale_tag`). Mutter takes the pointer's absolute position in the stream's pixels.
+//! The remote-desktop session carries the clipboard too, where it offers the methods for one
+//! ([`MutterOffers::carries_clipboard`], `mutterclip`), since such a Mutter offers its clients no
+//! data-control protocol.
+//! Where the remote-desktop session offers `SetKeymap`, its keymap can be set for text the
+//! host's layouts lack ([`MutterKeymap`], driven by `eiclient`).
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -106,19 +111,43 @@ const MUTTER_METHODS: &[(&str, &[&str])] = &[
 ];
 
 /// A method Mutter's remote-desktop session has had since the release (50) whose virtual monitors
-/// take their scale from the stream (`pwcapture::scale_tag`), which no interface names.
+/// take their scale from the stream (`pwcapture::scale_tag`), which no interface names, and the
+/// one a direct session sets a keymap with ([`PortalSession::keymap_setter`]). Its presence is
+/// the whole test: Mutter 50.1 leaves `KeymapCapabilities` empty while `SetKeymap` takes XKB.
 const MUTTER_SCALES: &[(&str, &[&str])] = &[(MUTTER_RD_SESSION, &["SetKeymap"])];
 
+/// The methods `mutterclip` calls on the remote-desktop session to carry its clipboard.
+const MUTTER_CLIPBOARD: &[(&str, &[&str])] = &[(
+    MUTTER_RD_SESSION,
+    &[
+        "EnableClipboard",
+        "SetSelection",
+        "SelectionRead",
+        "SelectionWrite",
+        "SelectionWriteDone",
+    ],
+)];
+
+/// What a Mutter whose own session is offered ([`mutter_session_offered`]) does beyond the
+/// methods every direct session calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MutterOffers {
+    /// Its virtual monitors take their scale from the stream that consumes them.
+    pub scales_monitor: bool,
+    /// Its remote-desktop session carries the clipboard.
+    pub carries_clipboard: bool,
+}
+
 /// Whether Mutter's own services on the session bus offer every method a direct session calls;
-/// the error names what is missing, or the step that refused. The answer says whether that Mutter
-/// takes a virtual monitor's scale from its stream.
+/// the error names what is missing, or the step that refused. The answer says what more that
+/// Mutter does, each read from the methods its session offers.
 ///
 /// The session interfaces exist only on a session, so a remote-desktop session and a
 /// screen-cast session linked to it are created to be read, on a connection of their own:
 /// neither adds a device or a monitor before `Start`, and Mutter, which refuses `Stop` to a
 /// session not started, removes both when that connection closes. Mutter refuses `CreateSession` while the shell inhibits
 /// remote access, as an ordinary desktop does, and that refusal is this answer.
-pub fn mutter_session_offered() -> Result<bool, String> {
+pub fn mutter_session_offered() -> Result<MutterOffers, String> {
     zbus::block_on(async {
         let conn = Connection::session()
             .await
@@ -163,7 +192,10 @@ pub fn mutter_session_offered() -> Result<bool, String> {
         .await;
         let sessions = sessions?;
         lacking(&sessions, &MUTTER_METHODS[2..])?;
-        Ok(lacking(&sessions, MUTTER_SCALES).is_ok())
+        Ok(MutterOffers {
+            scales_monitor: lacking(&sessions, MUTTER_SCALES).is_ok(),
+            carries_clipboard: lacking(&sessions, MUTTER_CLIPBOARD).is_ok(),
+        })
     })
 }
 
@@ -212,6 +244,8 @@ struct MutterDirect {
     closed: Option<Mutex<SignalStream<'static>>>,
     /// Whether Mutter answered `Start`: it refuses `Stop` to a session not started.
     started: bool,
+    /// Whether the remote-desktop session has `SetKeymap`, by its own introspection.
+    set_keymap: bool,
 }
 
 /// A portal cursor mode bit as Mutter's `cursor-mode` value (hidden 0, embedded 1, metadata 2).
@@ -589,7 +623,11 @@ impl PortalSession {
 
     /// The steps of [`Self::open_mutter`].
     async fn connect_mutter(devices: u32, cursor_mode: u32) -> Result<Self, String> {
-        let conn = Connection::session()
+        // Mutter answers each of these calls at once; one it never answers must not hold up input
+        // or the clipboard for good.
+        let conn = zbus::connection::Builder::session()
+            .method_timeout(crate::wayland::wlclient::IO_TIMEOUT)
+            .build()
             .await
             .map_err(|e| format!("session bus: {e}"))?;
         let remote = if devices != 0 {
@@ -669,6 +707,7 @@ impl PortalSession {
             stream: String::new(),
             closed: None,
             started: false,
+            set_keymap: false,
         });
         let mut options = Options::new();
         opt_u32(
@@ -705,6 +744,14 @@ impl PortalSession {
         .map_err(|e| format!("Mutter Start: {e}"))?;
         if let Some(d) = self.direct.as_mut() {
             d.started = true;
+        }
+        if let Some(rd) = &remote {
+            let offered = introspect(&self.conn, MUTTER_RD, rd.path().as_str())
+                .await
+                .map(|xml| lacking(&xml, MUTTER_SCALES).is_ok());
+            if let (Ok(offered), Some(d)) = (offered, self.direct.as_mut()) {
+                d.set_keymap = offered;
+            }
         }
         let msg = next_message_within(&mut added, MUTTER_STREAM_DEADLINE)
             .await
@@ -935,6 +982,20 @@ impl PortalSession {
         }
     }
 
+    /// The session's `SetKeymap`: a direct session whose Mutter has it (50 and later), not a
+    /// portal session, whose backend hands no keymap on. Only once the session is started, and
+    /// on the session's own proxy, so every call comes from the connection that created the
+    /// session, the peer Mutter may require to own it.
+    pub(crate) fn keymap_setter(&self) -> Option<MutterKeymap> {
+        let d = self.direct.as_ref().filter(|d| d.started && d.set_keymap)?;
+        d.remote.clone().map(MutterKeymap)
+    }
+
+    /// Whether this session is driven by Mutter, directly or through GNOME's portal backend.
+    pub(crate) fn on_mutter(&self) -> bool {
+        self.mutter || self.direct.is_some()
+    }
+
     /// Whether this session can hand out an EIS socket: a RemoteDesktop session (input was
     /// granted) on a backend new enough to carry `ConnectToEIS`.
     pub fn eis_capable(&self) -> bool {
@@ -943,10 +1004,14 @@ impl PortalSession {
 
     /// The EIS socket for this session's seat. A backend that answers hands input over libei
     /// from here on and refuses the `Notify*` methods, so this is called once, at open, and
-    /// only when the injector is committed to.
+    /// only when the injector is committed to. A direct session asks only once started, from
+    /// the connection that created it, as for [`Self::keymap_setter`].
     pub fn connect_to_eis(&self) -> Result<OwnedFd, String> {
         let rd = self.remote.as_ref().ok_or("session drives no input")?;
-        if self.direct.is_some() {
+        if let Some(d) = &self.direct {
+            if !d.started {
+                return Err("Mutter session not started".into());
+            }
             let mut options = Options::new();
             opt_u32(&mut options, "device-types", self.devices);
             let fd: zbus::OwnedFd = zbus::block_on(rd.call("ConnectToEIS", &(options,)))
@@ -1111,6 +1176,12 @@ impl PortalSession {
 }
 
 impl PortalSession {
+    /// Mutter's own remote-desktop session behind a direct one, which carries the clipboard
+    /// (`mutterclip`). None for a portal session, and for a direct one that drives no input.
+    pub(crate) fn mutter_remote(&self) -> Option<Proxy<'static>> {
+        self.direct.as_ref()?.remote.clone()
+    }
+
     /// Whether Mutter has ended a direct session, as its "stop" button in GNOME's top bar does:
     /// the stream then only pauses, so nothing else says so. Never true of a portal session.
     pub fn ended(&self) -> bool {
@@ -1138,6 +1209,78 @@ impl PortalSession {
         {
             let _ = session.call_noreply("Close", &()).await;
         }
+    }
+}
+
+/// The keymap text, NUL-terminated, in a memfd for `SetKeymap`, sealed against shrinking,
+/// growing and writing so Mutter may map it while this side still holds it.
+///
+/// Not against further seals: Mutter 50.1 dereferences a null pointer on a keymap memfd that
+/// already carries `F_SEAL_SEAL`, so the seal usually advised last crashes the Shell. The
+/// three seals already make the content immutable.
+pub(crate) fn keymap_memfd(text: &str) -> Result<OwnedFd, String> {
+    use std::io::{Seek, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = crate::memfd_create(
+        c"pixelflux-keymap",
+        libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+    );
+    if fd < 0 {
+        return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: memfd_create returned a new descriptor that nothing else owns.
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.write_all(&[0]))
+        .and_then(|()| file.rewind())
+        .map_err(|e| format!("write keymap memfd: {e}"))?;
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(format!(
+            "seal keymap memfd: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(file.into())
+}
+
+/// The options of a `SetKeymap` call: an XKB keymap (`keymap-type` 0, `xkb-keymap-format` 1)
+/// from `keymap`'s memfd that starts on its layout index, and is not locked; with no keymap,
+/// none, which has Mutter put its own keymap back.
+///
+/// The layout index is the one the user is on: without it Mutter starts the keymap on its
+/// first layout, so a user on their second one is switched back (measured on 50.1). A lock
+/// would outlive a Selkies that died, and stop the user's own layout switching while it held.
+fn set_keymap_options(keymap: Option<(&OwnedFd, u32)>) -> Options<'_> {
+    let mut options = Options::new();
+    if let Some((fd, layout)) = keymap {
+        opt_u32(&mut options, "keymap-type", 0);
+        opt_u32(&mut options, "xkb-keymap-format", 1);
+        options.insert("xkb-keymap", Variant::from(zbus::Fd::from(fd)));
+        opt_u32(&mut options, "xkb-keymap-layout-index", layout);
+        options.insert("lock-keymap", Variant::Bool(false));
+    }
+    options
+}
+
+/// A direct session's `SetKeymap`, where its Mutter has one.
+pub(crate) struct MutterKeymap(Proxy<'static>);
+
+impl crate::wayland::eiclient::KeymapSetter for MutterKeymap {
+    fn set(&self, keymap: Option<&str>, layout: u32) -> Result<(), String> {
+        MutterKeymap::set(self, keymap, layout)
+    }
+}
+
+impl MutterKeymap {
+    /// Set `keymap` (XKB text) to start on layout `layout`, or give Mutter its own keymap back
+    /// with `None`. Blocks until Mutter answers, which it does once the replacement keyboard
+    /// is on the session's EIS seat.
+    pub(crate) fn set(&self, keymap: Option<&str>, layout: u32) -> Result<(), String> {
+        let fd = keymap.map(keymap_memfd).transpose()?;
+        let options = set_keymap_options(fd.as_ref().map(|fd| (fd, layout)));
+        zbus::block_on(self.0.call::<_, _, ()>("SetKeymap", &(options,)))
+            .map_err(|e| format!("Mutter SetKeymap: {e}"))
     }
 }
 
@@ -1250,6 +1393,57 @@ mod tests {
         };
         assert!(lacking(&session("SetKeymap"), MUTTER_SCALES).is_ok());
         assert!(lacking(&session("NotifyKeyboardKeycode"), MUTTER_SCALES).is_err());
+        let methods = |names: &[&str]| {
+            let methods: String = names
+                .iter()
+                .map(|m| format!(r#"<method name="{m}"/>"#))
+                .collect();
+            format!(r#"<interface name="{MUTTER_RD_SESSION}">{methods}</interface>"#)
+        };
+        let clipboard = MUTTER_CLIPBOARD[0].1;
+        assert!(lacking(&methods(clipboard), MUTTER_CLIPBOARD).is_ok());
+        assert_eq!(
+            lacking(&methods(&clipboard[1..]), MUTTER_CLIPBOARD),
+            Err("Mutter lacks org.gnome.Mutter.RemoteDesktop.Session.EnableClipboard".into())
+        );
+        assert!(lacking(&session("SetKeymap"), MUTTER_CLIPBOARD).is_err());
+    }
+
+    /// Mutter 50.1 crashes on a keymap whose memfd already carries `F_SEAL_SEAL` (mutter#5283),
+    /// so the keymap is sealed against change alone, and holds the text with its NUL.
+    #[test]
+    fn a_keymap_is_sealed_against_change_and_left_open_to_more_seals() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let fd = keymap_memfd("xkb_keymap {};").expect("memfd");
+        let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+        assert_eq!(
+            seals,
+            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE
+        );
+        let mut text = String::new();
+        std::fs::File::from(fd)
+            .read_to_string(&mut text)
+            .expect("read back");
+        assert_eq!(text, "xkb_keymap {};\0");
+    }
+
+    /// A keymap is set to start on the layout the user is on, as XKB text, and never locked: a
+    /// lock outlives a Selkies that died and stops the user's own layout switching. A reset
+    /// sends no option at all, which gives the keymap back to Mutter's own policy.
+    #[test]
+    fn set_keymap_starts_on_the_active_layout_and_never_locks() {
+        let fd = keymap_memfd("xkb_keymap {};").expect("memfd");
+        let options = set_keymap_options(Some((&fd, 1)));
+        assert_eq!(options.get("keymap-type"), Some(&Variant::U32(0)));
+        assert_eq!(options.get("xkb-keymap-format"), Some(&Variant::U32(1)));
+        assert_eq!(
+            options.get("xkb-keymap-layout-index"),
+            Some(&Variant::U32(1))
+        );
+        assert_eq!(options.get("lock-keymap"), Some(&Variant::Bool(false)));
+        assert!(matches!(options.get("xkb-keymap"), Some(Variant::Fd(_))));
+        assert!(set_keymap_options(None).is_empty());
     }
 
     /// Mutter numbers its cursor modes where the portal sets bits, so each bit maps to its value.

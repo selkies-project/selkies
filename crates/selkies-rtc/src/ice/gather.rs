@@ -6,21 +6,21 @@
 
 //! The host addresses a gatherer offers and the sockets it binds for them.
 //!
-//! `host_addresses` filters the interfaces: loopback is left out, and an IPv6 address carries a
-//! zone exactly when its scope id is non-zero, so the scope is what marks the link-local addresses
-//! to leave out. So is every address of an interface the integrator names, by name or by a prefix
-//! of names: a container or VM bridge (`docker0`) is reached from the host's other networks only
-//! through the NAT its runtime installs, which rewrites the source address and port of a check
-//! sent from the bridge address anywhere but onto the bridge, so a peer paired with that address
-//! meets the server at an address and port it was never offered. A name is what marks such a
-//! bridge: its address is private like any LAN's, and the NAT rule lives in the kernel's tables,
-//! out of an unprivileged server's sight. `bind_udp` is the port-window rule: with a configured
-//! range the bind is the reservation, the ports are tried in random order and the kernel rejects
-//! occupied ones, so concurrent sessions sharing one range spread without coordination; only an
-//! occupied port is cured by trying another, since anything else (address gone, permissions)
-//! would fail across the whole window identically. Every ICE socket gets the receive and send
-//! buffers libwebrtc gives its own (`UDP_SOCKET_BUFFER_SIZE`), clamped by the kernel where its
-//! per-socket ceiling is lower.
+//! `host_addresses` filters the interfaces: loopback is left out, and so are the link-local IPv6
+//! addresses, which mean nothing without a zone. The address tells them, not its scope id, which on
+//! Windows every IPv6 address is listed with. Left out too is every address of an interface the
+//! integrator names, by name or by a prefix of names: a container or VM bridge (`docker0`) is
+//! reached from the host's other networks only through the NAT its runtime installs, which rewrites
+//! the source address and port of a check sent from the bridge address anywhere but onto the
+//! bridge, so a peer paired with that address meets the server at an address and port it was never
+//! offered. A name is what marks such a bridge: its address is private like any LAN's, and the NAT
+//! rule lives in the kernel's tables, out of an unprivileged server's sight. `bind_udp` is the
+//! port-window rule: with a configured range the bind is the reservation, the ports are tried in
+//! random order and the kernel rejects occupied ones, so concurrent sessions sharing one range
+//! spread without coordination; only an occupied port is cured by trying another, since anything
+//! else (address gone, permissions) would fail across the whole window identically. Every ICE
+//! socket gets the receive and send buffers libwebrtc gives its own (`UDP_SOCKET_BUFFER_SIZE`),
+//! clamped by the kernel where its per-socket ceiling is lower.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -32,19 +32,117 @@ use socket2::{Domain, Socket, Type};
 pub const UDP_SOCKET_BUFFER_SIZE: usize = 262_144;
 
 /// The local addresses host candidates are gathered on, but those of the interfaces `ignored`
-/// names: each entry an interface name, or a prefix of names ending in `*`.
+/// names: each entry an interface name, or a prefix of names ending in `*`. On Windows the name is
+/// the one the network connections show (`vEthernet (WSL)`).
+///
+/// Windows lists an address whose duplicate-address detection still runs, and refuses a bind of it
+/// until that ends. Each is bound once at an ephemeral port, which sends nothing and closes at
+/// once, and one that cannot be is left out here, before a mux fails to open its port.
 pub fn host_addresses(use_ipv4: bool, use_ipv6: bool, ignored: &[String]) -> Vec<IpAddr> {
-    let Ok(interfaces) = rtc_shared::ifaces::ifaces() else {
-        return Vec::new();
-    };
-    gatherable(
-        interfaces
-            .iter()
-            .filter_map(|interface| Some((interface.name.as_str(), interface.addr?))),
+    let interfaces = interfaces();
+    let addresses = gatherable(
+        interfaces.iter().map(|(name, addr)| (name.as_str(), *addr)),
         use_ipv4,
         use_ipv6,
         ignored,
-    )
+    );
+    #[cfg(target_os = "windows")]
+    let addresses = addresses
+        .into_iter()
+        .filter(|address| std::net::UdpSocket::bind((*address, 0)).is_ok())
+        .collect();
+    addresses
+}
+
+/// Every interface's name with one of its addresses.
+#[cfg(not(target_os = "windows"))]
+pub(super) fn interfaces() -> Vec<(String, SocketAddr)> {
+    let listed = rtc_shared::ifaces::ifaces().unwrap_or_default();
+    listed
+        .into_iter()
+        .filter_map(|interface| Some((interface.name, interface.addr?)))
+        .collect()
+}
+
+/// Every interface that is up, by the name its user knows, with one of its addresses. `rtc-shared`
+/// lists the addresses here without the names.
+#[cfg(target_os = "windows")]
+pub(super) fn interfaces() -> Vec<(String, SocketAddr)> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let mut found = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    // What Microsoft advises to start with; the call says how much it wants where that is short.
+    let mut length = 15_000u32;
+    for _ in 0..4 {
+        // Aligned as the structures in it are.
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: the buffer is as long as said.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC.0),
+                flags,
+                None,
+                Some(first),
+                &mut length,
+            )
+        };
+        if status == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        if status != ERROR_SUCCESS.0 {
+            break;
+        }
+        // SAFETY: the call filled the buffer with two lists, of adapters and of each one's
+        // addresses, that end in null and point into the buffer.
+        unsafe {
+            let mut next = first.cast_const();
+            while let Some(adapter) = next.as_ref() {
+                next = adapter.Next;
+                if adapter.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                let name = adapter.FriendlyName.to_string().unwrap_or_default();
+                let mut address = adapter.FirstUnicastAddress.cast_const();
+                while let Some(unicast) = address.as_ref() {
+                    address = unicast.Next;
+                    let sockaddr = unicast.Address.lpSockaddr.cast();
+                    let length = unicast.Address.iSockaddrLength;
+                    if let Some(addr) = socket_address(sockaddr, length) {
+                        found.push((name.clone(), addr));
+                    }
+                }
+            }
+        }
+        break;
+    }
+    found
+}
+
+/// The address `length` bytes at `sockaddr` spell, `None` for a family that is no IP.
+///
+/// # Safety
+/// `sockaddr` points to `length` readable bytes, aligned for a socket address.
+#[cfg(target_os = "windows")]
+unsafe fn socket_address(sockaddr: *const u8, length: i32) -> Option<SocketAddr> {
+    let length = usize::try_from(length).ok()?;
+    let mut storage = socket2::SockAddrStorage::zeroed();
+    if length > size_of_val(&storage) {
+        return None;
+    }
+    // SAFETY: the storage is longer than what is copied, and any bytes are one.
+    let address = unsafe {
+        std::ptr::copy_nonoverlapping(sockaddr, (&raw mut storage).cast(), length);
+        socket2::SockAddr::new(storage, length as i32)
+    };
+    address.as_socket()
 }
 
 /// The addresses among `interfaces`, each an interface name and one of its addresses, that
@@ -66,7 +164,9 @@ fn gatherable<'a>(
                     addresses.push(IpAddr::V4(*v4.ip()));
                 }
             }
-            SocketAddr::V6(v6) if use_ipv6 && !v6.ip().is_loopback() && v6.scope_id() == 0 => {
+            SocketAddr::V6(v6)
+                if use_ipv6 && !v6.ip().is_loopback() && !v6.ip().is_unicast_link_local() =>
+            {
                 addresses.push(IpAddr::V6(*v6.ip()));
             }
             _ => {}
@@ -146,14 +246,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loopback_is_left_out_and_zones_mark_link_local() {
+    fn loopback_and_link_local_are_left_out() {
         let all = host_addresses(true, true, &[]);
         assert!(all.iter().all(|a| !a.is_loopback()));
         assert!(all.iter().all(|a| match a {
-            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            IpAddr::V6(v6) => !v6.is_unicast_link_local(),
             IpAddr::V4(_) => true,
         }));
         assert!(host_addresses(false, false, &[]).is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_interface_is_listed_by_the_name_its_user_knows() {
+        let listed = interfaces();
+        assert!(!listed.is_empty());
+        assert!(listed.iter().all(|(name, _)| !name.is_empty()));
+        let everything = ["*".to_string()];
+        assert!(host_addresses(true, true, &everything).is_empty());
+    }
+
+    #[test]
+    fn a_scope_id_leaves_no_routable_address_out() {
+        let listed = [
+            "[::1%1]:0",
+            "[fe80::1%7]:0",
+            "[fe80::2]:0",
+            "[2001:db8::81%7]:0",
+        ]
+        .map(|addr| ("", addr.parse().unwrap()));
+        assert_eq!(
+            gatherable(listed, true, true, &[]),
+            ["2001:db8::81".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[test]

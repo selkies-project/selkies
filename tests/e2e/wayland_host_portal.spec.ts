@@ -49,7 +49,12 @@
 // monitor and no portal backend: nothing would grant a portal session there,
 // so host capture opens Mutter's own remote-desktop and screen-cast session
 // on a virtual monitor. The page must show the session's client, and a key
-// must reach it.
+// must reach it. `gnome-headless-clipboard`, over either transport, then
+// crosses the clipboard both ways through that same session, which is all a
+// Mutter with no Xwayland offers for it. `gnome-headless-clipboard-secret` has
+// the client copy a password, marked as a password manager marks one, and take
+// it back: Mutter then puts its own copy in place without the mark, and the
+// password must never reach the browser.
 //
 // `gnome-clipboard`, over either transport, runs Mutter with its Xwayland.
 // Mutter offers no data-control, so the clipboard goes through the selection
@@ -79,6 +84,8 @@ const CONSENT_S = 12;
 // What `gnome-clipboard` copies on either side.
 const SESSION_COPY = 'copied in the session ✓';
 const BROWSER_COPY = 'copied in the browser ✓';
+// The password `gnome-headless-clipboard-secret` copies and takes back.
+const SESSION_SECRET = 'hunter2 in the session';
 // The box the page maps the pointer through, with the stream's size in
 // pixels: the stream element once that has a size, else the input overlay (a
 // WebRTC <video> has none before a frame).
@@ -459,6 +466,46 @@ class GnomeRig extends PortalRig {
 }
 
 /**
+ * The clipboard both ways between a session's client that copies at its first
+ * press and the browser: a click has the client copy, which must reach the
+ * browser, and what the browser copies must reach the client on a paste.
+ */
+async function crossClipboard(page: Page, obs: Observer, res: Checks): Promise<void> {
+    // The pointer first, then the press: the client gets the pointer once the motion is handled.
+    await page.mouse.move(640, 360);
+    await sleep(300);
+    await page.mouse.click(640, 360);
+    res.check("the session's client copies on a click", (await obs.wait('copied', 8)) !== null, (await obs.lines()).slice(-4));
+    let landed: unknown = null;
+    for (const until = Date.now() + 10_000; Date.now() < until && landed !== SESSION_COPY; await sleep(250)) {
+        landed = await within(page.evaluate(() => navigator.clipboard.readText().catch((e: unknown) => `read failed: ${e instanceof Error ? e.name : String(e)}`)));
+    }
+    res.check("the session's copy reaches the browser", landed === SESSION_COPY, landed);
+    await within(page.evaluate((t) => navigator.clipboard.writeText(t), BROWSER_COPY));
+    await page.keyboard.press('Control+v');
+    res.check("the browser's copy reaches the session's client", (await obs.wait('selection', 10, { text: BROWSER_COPY })) !== null, (await obs.lines()).filter((l) => l.kind === 'selection'));
+}
+
+/**
+ * A session's client copies a password at its first press and takes it back
+ * once Mutter's clipboard manager has fetched it. Mutter's copy, which takes
+ * its place without the mark, must reach the client and never the browser.
+ */
+async function keepSecret(page: Page, obs: Observer, res: Checks): Promise<void> {
+    await page.mouse.move(640, 360);
+    await sleep(300);
+    await page.mouse.click(640, 360);
+    res.check("the session's client copies a password on a click", (await obs.wait('copied', 8)) !== null, (await obs.lines()).slice(-4));
+    res.check('the client takes the password back once it was fetched', (await obs.wait('dropped', 8)) !== null, (await obs.lines()).slice(-4));
+    res.check("Mutter's copy of the password takes its place", (await obs.wait('selection', 10, { text: SESSION_SECRET })) !== null, (await obs.lines()).filter((l) => l.kind === 'selection'));
+    let seen: unknown = null;
+    for (const until = Date.now() + 6_000; Date.now() < until && seen !== SESSION_SECRET; await sleep(250)) {
+        seen = await within(page.evaluate(() => navigator.clipboard.readText().catch((e: unknown) => `read failed: ${e instanceof Error ? e.name : String(e)}`)));
+    }
+    res.check('the password never reaches the browser', seen !== SESSION_SECRET, seen);
+}
+
+/**
  * Mutter with its Xwayland and no data-control: the clipboard crosses both
  * ways between the session's Wayland client and the browser.
  */
@@ -491,19 +538,7 @@ async function runClipboard(host: Host, res: Checks, mode: string): Promise<void
             res.check('the portal session opens', await host.saw('portal session open: 1 stream(s), devices keyboard pointer', 60), textTail(await log(), 8));
             res.check('video reaches the browser', Boolean(mode === 'websockets' ? await waitWsVideo(page, 30) : await waitWrVideo(page, 30)), '');
             res.check("the clipboard goes through the host's Xwayland", await host.saw('host Xwayland clipboard bridge', 20), textTail(await log(), 8));
-            // The pointer first, then the press: the client gets the pointer once the motion is handled.
-            await page.mouse.move(640, 360);
-            await sleep(300);
-            await page.mouse.click(640, 360);
-            res.check("the session's client copies on a click", (await obs.wait('copied', 8)) !== null, (await obs.lines()).slice(-4));
-            let landed: unknown = null;
-            for (const until = Date.now() + 10_000; Date.now() < until && landed !== SESSION_COPY; await sleep(250)) {
-                landed = await within(page.evaluate(() => navigator.clipboard.readText().catch((e: unknown) => `read failed: ${e instanceof Error ? e.name : String(e)}`)));
-            }
-            res.check("the session's copy reaches the browser", landed === SESSION_COPY, landed);
-            await within(page.evaluate((t) => navigator.clipboard.writeText(t), BROWSER_COPY));
-            await page.keyboard.press('Control+v');
-            res.check("the browser's copy reaches the session's client", (await obs.wait('selection', 10, { text: BROWSER_COPY })) !== null, (await obs.lines()).filter((l) => l.kind === 'selection'));
+            await crossClipboard(page, obs, res);
             const real = realConsole(client.consoleErrors, client.notFound);
             res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
         } finally {
@@ -802,9 +837,11 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
 /**
  * Mutter with no monitor and no portal: host capture opens Mutter's own
  * session on a virtual monitor, the page shows the session's client, and a
- * key reaches it.
+ * key reaches it. With `clipboard` `cross`, the clipboard then crosses both
+ * ways through that session, the one route such a Mutter has: no data-control
+ * and no Xwayland; with `secret`, a password taken back stays out of the page.
  */
-async function runHeadless(host: Host, res: Checks): Promise<void> {
+async function runHeadless(host: Host, res: Checks, mode: string, clipboard: 'cross' | 'secret' | null): Promise<void> {
     const rig = new GnomeRig(1, true, false, false, false);
     const why = await rig.start();
     if (why) {
@@ -814,8 +851,8 @@ async function runHeadless(host: Host, res: Checks): Promise<void> {
     }
     let obs: Observer | null = null;
     try {
-        const { url } = await host.start({ label: res.block, mode: 'websockets', wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP, XDG_RUNTIME_DIR: rig.runtime } });
-        const client = await launchClient(url, { mode: 'websockets' });
+        const { url } = await host.start({ label: res.block, mode, wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP, XDG_RUNTIME_DIR: rig.runtime } });
+        const client = await launchClient(url, { mode });
         const { page } = client;
         const log = (): Promise<string> => host.log();
         try {
@@ -823,7 +860,7 @@ async function runHeadless(host: Host, res: Checks): Promise<void> {
             res.check('the session opens with its virtual monitor and both devices', await host.saw('portal session open: 1 stream(s), devices keyboard pointer', 60), textTail(await log(), 8));
             res.check('no host connect failure', !(await log()).includes('connect failed'), textTail(await log(), 4));
             // The session's client fills the virtual monitor, which exists only while the session does.
-            obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: PAINT_ARGB, WLOBS_CURSOR: '24x1' });
+            obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: PAINT_ARGB, WLOBS_CURSOR: '24x1', ...(clipboard === 'cross' ? { WLOBS_COPY: SESSION_COPY } : clipboard === 'secret' ? { WLOBS_COPY: SESSION_SECRET, WLOBS_COPY_SECRET: '1' } : {}) });
             res.check(`the session's client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log('mutter'), 3));
             let seen: Sample | null = null;
             for (const until = Date.now() + 20_000; Date.now() < until && !near(seen?.inside, PAINT); await sleep(250)) seen = await sampleAt(page, [250, 200, 900, 600, 650, 200]);
@@ -832,6 +869,10 @@ async function runHeadless(host: Host, res: Checks): Promise<void> {
             await sleep(300);
             await page.keyboard.press('a');
             res.check("a key reaches the session's client", (await obs.wait('kbd_key', 8, { key: 30, state: 1 })) !== null, (await obs.lines()).filter((l) => l.kind === 'kbd_key').slice(-4));
+            if (clipboard) {
+                res.check("the clipboard goes through Mutter's session", await host.saw("Mutter's session carries the clipboard", 20), textTail(await log(), 8));
+                await (clipboard === 'cross' ? crossClipboard(page, obs, res) : keepSecret(page, obs, res));
+            }
             const real = realConsole(client.consoleErrors, client.notFound);
             res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
         } finally {
@@ -857,6 +898,9 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     restart: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true, restart: true },
     'gnome-restart': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, restart: true },
     'gnome-headless': { mode: 'websockets', scale: 1, desktop: 'gnome-headless', eis: true },
+    'gnome-headless-clipboard': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-clipboard', eis: true },
+    'gnome-headless-clipboard-webrtc': { mode: 'webrtc', scale: 1, desktop: 'gnome-headless-clipboard', eis: true },
+    'gnome-headless-clipboard-secret': { mode: 'websockets', scale: 1, desktop: 'gnome-headless-clipboard-secret', eis: true },
     'gnome-clipboard': { mode: 'websockets', scale: 1, desktop: 'gnome-clipboard', eis: true },
     'gnome-clipboard-webrtc': { mode: 'webrtc', scale: 1, desktop: 'gnome-clipboard', eis: true },
     // The registry's `wayland` case runs the default block, as the suite runs with no selector.
@@ -869,7 +913,7 @@ for (const [which, run_] of Object.entries(RUNS)) {
         const res = new Checks(`wl-host-portal-${mode}${desktop.startsWith('gnome') ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${late ? '-late' : lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await (desktop === 'gnome-headless' ? runHeadless(host, res) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
+            await (desktop.startsWith('gnome-headless') ? runHeadless(host, res, mode, desktop === 'gnome-headless-clipboard' ? 'cross' : desktop === 'gnome-headless-clipboard-secret' ? 'secret' : null) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
         } finally {
             await host.close();
         }

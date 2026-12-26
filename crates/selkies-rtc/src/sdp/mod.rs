@@ -467,7 +467,9 @@ impl Codec {
 
 /// Parse an `a=fmtp` value into parameters.
 pub fn parameters_from_sdp(text: &str) -> Vec<(String, Option<String>)> {
+    // A space may follow a semicolon, as in RFC 7587 section 7.
     text.split(';')
+        .map(str::trim)
         .map(|param| match param.split_once('=') {
             Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
             None => (param.to_owned(), None),
@@ -1105,6 +1107,15 @@ impl SessionDescription {
                 }
                 None => media.dtls = None,
             }
+            // The m= line names the formats in order of preference; attribute lines come in any
+            // order (RFC 8866 5.14, RFC 9429 5.8.1). One it does not name goes last.
+            let mut places = [usize::MAX; 256];
+            for (place, pt) in media.payload_types().into_iter().enumerate().rev() {
+                places[usize::from(pt)] = place;
+            }
+            media
+                .codecs
+                .sort_by_key(|c| places[usize::from(c.payload_type)]);
             // The fmtp and feedback lines need the codecs parsed first.
             let mut feedback = 0usize;
             for attribute in &rtc_media.attributes {

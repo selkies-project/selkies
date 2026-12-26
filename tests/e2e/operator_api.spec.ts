@@ -7,7 +7,7 @@
 // The operator API end to end: sessions, recording, and screenshots, with the
 // audit trail they leave.
 //
-// websockets / webrtc: a controller page and a shared viewer page connect;
+// websockets / webtransport / webrtc: a controller page and a shared viewer page connect;
 //   /api/sessions lists both with their roles, an RFC 3339 connection time,
 //   and a measured round trip; disconnecting the viewer by id closes it, and
 //   the collector hears a connect for each page and the disconnect with its
@@ -471,7 +471,7 @@ async function transportBlock(res: Checks, host: Host, mode: string): Promise<vo
         const [unknown] = await request('DELETE', '/api/sessions/nope');
         res.check('an unknown session is not found', unknown === 404, unknown);
         await recordingRound(res, mode, collector, await host.rootSize());
-        if (mode === 'websockets') await resizeRound(res, mode, owner);
+        if (mode !== 'webrtc') await resizeRound(res, mode, owner);
         await takenNameRound(res, mode, collector);
         await viewer.context().close();
         await owner.context().close();
@@ -536,7 +536,7 @@ async function waylandBlock(res: Checks, host: Host): Promise<void> {
     }
 }
 
-for (const selector of ['websockets', 'webrtc', 'wayland']) {
+for (const selector of ['websockets', 'webtransport', 'webrtc', 'wayland']) {
     test(selector, async () => {
         const res = new Checks(`operator-${selector}`);
         const host = new Host(suiteOf(import.meta.filename));

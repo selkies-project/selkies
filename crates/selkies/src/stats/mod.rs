@@ -44,6 +44,7 @@
 #[cfg(feature = "frame-log")]
 pub mod frame_log;
 pub mod gpu_probe;
+#[cfg(target_os = "linux")]
 mod gpu_probe_helpers;
 pub mod metrics;
 pub mod resources;
@@ -84,6 +85,7 @@ pub const PEAK_WINDOW_S: f64 = 10.0;
 /// The monotonic clock in nanoseconds, the one pixelflux stamps its frames with
 /// (`CLOCK_MONOTONIC`), so a frame's capture time and the moment it reaches the wire are
 /// on one axis.
+#[cfg(target_os = "linux")]
 pub fn now_ns() -> i64 {
     let mut t = libc::timespec {
         tv_sec: 0,
@@ -92,6 +94,12 @@ pub fn now_ns() -> i64 {
     // SAFETY: `t` is a valid, writable timespec and CLOCK_MONOTONIC is always available.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
     t.tv_sec * 1_000_000_000 + t.tv_nsec
+}
+
+/// The monotonic clock in nanoseconds, the one pixelflux stamps its frames with.
+#[cfg(windows)]
+pub fn now_ns() -> i64 {
+    pixelflux::clock::now_ns()
 }
 
 /// Round to `digits` decimals the way the figures are published.
@@ -181,15 +189,18 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     map.insert("striped".into(), json!(info.stripes > 1));
     map.insert("gpu".into(), json!(info.gpu));
     map.insert("driver".into(), json!(info.driver));
-    let encode_node = if info.hardware {
+    let encode_node = if info.hardware && info.encode_node >= 0 {
         pixelflux::render_node_path(info.encode_node)
     } else {
         String::new()
     };
     map.insert("encode_node".into(), json!(encode_node));
-    if let Some(renderer) = &report.renderer {
+    // X11 tells no size.
+    if info.width > 0 && info.height > 0 {
         map.insert("width".into(), json!(info.width));
         map.insert("height".into(), json!(info.height));
+    }
+    if let Some(renderer) = &report.renderer {
         map.insert("renderer".into(), json!(renderer.kind));
         map.insert("render_node".into(), json!(renderer.node));
         map.insert("render_gpu".into(), json!(renderer.gpu));
@@ -198,8 +209,12 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     map
 }
 
-/// The size a stream description says its Wayland capture runs at.
+/// The size a stream description says its capture took from what it shows: a Wayland output's, or
+/// another machine's screen's.
 pub fn described_size(info: &Map<String, Json>) -> Option<(i32, i32)> {
+    if info.get("capture").and_then(Json::as_str) != Some("RFB") {
+        info.get("renderer")?;
+    }
     let side = |key: &str| {
         info.get(key)
             .and_then(Json::as_i64)
@@ -805,13 +820,19 @@ mod tests {
                 hardware: true,
                 codec: "h264",
                 stripes: 1,
-                encode_node: 1,
+                // Past any adapter a Windows has, whose name would stand here.
+                encode_node: 99,
                 ..Default::default()
             },
             renderer: None,
         };
         let info = stream_info_message(&report);
-        assert_eq!(info["encode_node"], "/dev/dri/renderD129");
+        let node = if cfg!(windows) {
+            "adapter 99"
+        } else {
+            "/dev/dri/renderD227"
+        };
+        assert_eq!(info["encode_node"], node);
         assert_eq!(info["striped"], false);
         assert!(!info.contains_key("renderer"));
         assert_eq!(described_size(&info), None, "an X11 capture says none");
@@ -884,6 +905,8 @@ mod tests {
         for (age_ms, size) in [(4.0, 30_000), (12.0, 250_000), (8.0, 20_000)] {
             watch.note_send(now - (age_ms * 1e6) as i64, size);
         }
+        // Each was sent as long after `now` as this thread took to get there.
+        let late = (now_ns() - now) as f64 / 1e6 + 0.01;
         watch.note_send(0, 10_000);
         for (frame, age_ms) in [(1, 0.5), (2, 0.7), (3, 9.0)] {
             watch
@@ -902,9 +925,9 @@ mod tests {
         let send = num(&rates, "send_ms").unwrap_or(0.0);
         let send_max = num(&rates, "send_max_ms").unwrap_or(0.0);
         assert!(
-            (4.0..5.0).contains(&send_min)
-                && (8.0..9.0).contains(&send)
-                && (12.0..13.0).contains(&send_max),
+            (4.0..=4.0 + late).contains(&send_min)
+                && (8.0..=8.0 + late).contains(&send)
+                && (12.0..=12.0 + late).contains(&send_max),
             "a frame's way to the wire is timed from its capture, least, mean, and most: {rates:?}"
         );
         assert_eq!(num(&rates, "wire_median_ms"), Some(0.7), "{rates:?}");

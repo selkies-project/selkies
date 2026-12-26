@@ -15,7 +15,9 @@
 //! completes and video frames arrive on the launcher's port, painting every row of the display.
 //! The stock Xvfb a distribution ships runs it as well as the images'. SIGTERM ends everything
 //! the launcher started and removes its runtime directory, and a start script that exits leaves
-//! the session running, as a Coder workspace's does.
+//! the session running, as a Coder workspace's does. A desktop that dies starts again on the
+//! display it had: on Wayland its compositor and process group end first, on X11 nothing does,
+//! and on neither does the work the user detached from it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
@@ -441,6 +443,8 @@ async fn block(checks: &mut Checks, b: Block<'_>) {
         "SELKIES_WAYLAND".into(),
         if b.wayland { "true" } else { "false" }.into(),
     );
+    // A compositor that cannot reach the GPU would move the session to X11.
+    env.insert("SELKIES_WAYLAND_X11_FALLBACK".into(), "false".into());
     env.insert(
         "XDG_DATA_DIRS".into(),
         data_dir(&root, kind, &record).display().to_string(),
@@ -657,6 +661,110 @@ async fn block(checks: &mut Checks, b: Block<'_>) {
     );
 }
 
+/// The pid in `path`, once it is written.
+async fn pid_in(path: PathBuf) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let pid = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|p| p.trim().parse().ok());
+        if pid.is_some() || Instant::now() > deadline {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A desktop killed from outside starts again. The first one leaves a process in its group, a
+/// compositor that daemonized and hid its environment, and work detached into a session of its
+/// own; every start appends the display it was given.
+async fn restart(checks: &mut Checks, wayland: bool) {
+    let tag = if wayland {
+        "[wayland restart]"
+    } else {
+        "[x11 restart]"
+    };
+    let root = block_root();
+    let _ = std::fs::remove_dir_all(&root);
+    let runtime = root.join("run");
+    std::fs::create_dir_all(&runtime).expect("the runtime directory");
+    let log = root.join("launcher.log");
+    let desktop = root.join("desktop");
+    selkies_suites::script(
+        &desktop,
+        &format!(
+            "#!/bin/sh\ncd {}\necho \"$WAYLAND_DISPLAY$DISPLAY\" >> displays\n\
+             if [ ! -e desktop.pid ]; then\n\
+             sleep 3600 &\necho $! > group.pid\n\
+             setsid sleep 3600 &\necho $! > work.pid\n\
+             {} compositor.pid \"$XDG_RUNTIME_DIR/wayland-0\"\n\
+             echo $$ > desktop.pid\nfi\nexec sleep 3600\n",
+            root.display(),
+            env!("CARGO_BIN_EXE_session-agent"),
+        ),
+    );
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for name in ["PATH", "HOME"] {
+        env.insert(name.into(), std::env::var(name).unwrap_or_default());
+    }
+    env.insert("XDG_RUNTIME_DIR".into(), runtime.display().to_string());
+    env.insert("SELKIES_WAYLAND".into(), wayland.to_string());
+    env.insert("SELKIES_WAYLAND_X11_FALLBACK".into(), "false".into());
+    let command = desktop.display().to_string();
+    let (mut child, _, pid) = match start(&["--session", &command], &env, &log, false).await {
+        Ok(started) => started,
+        Err(e) => {
+            checks.check(&format!("{tag} the launcher answers on its port"), false, e);
+            return;
+        }
+    };
+    let first = pid_in(root.join("desktop.pid")).await;
+    let group = pid_in(root.join("group.pid")).await;
+    let work = pid_in(root.join("work.pid")).await;
+    let compositor = pid_in(root.join("compositor.pid")).await;
+    let up = [group, work, compositor].into_iter().all(running);
+    if let Some(first) = first {
+        kill(first, libc::SIGTERM);
+    }
+    let displays = || -> Vec<String> {
+        std::fs::read_to_string(root.join("displays"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while displays().len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let shown = displays();
+    checks.check(
+        &format!("{tag} the desktop starts again on the display it had"),
+        up && shown.len() == 2 && shown[0] == shown[1] && !shown[0].is_empty(),
+        format!("{shown:?}"),
+    );
+    checks.check(
+        &format!("{tag} what it left in its process group and its compositor end on Wayland alone"),
+        running(group) != wayland && running(compositor) != wayland,
+        format!(
+            "group {} compositor {}",
+            running(group),
+            running(compositor)
+        ),
+    );
+    checks.check(
+        &format!("{tag} the work detached from it goes on"),
+        running(work),
+        format!("{work:?}"),
+    );
+    let code = stop(&mut child, pid, false).await;
+    checks.check(
+        &format!("{tag} SIGTERM ends all of it"),
+        code == Some(0) && ![group, work, compositor].into_iter().any(running),
+        format!("{code:?}"),
+    );
+}
+
 /// The sound server the launcher takes on this host, and a PATH on which a failing
 /// pipewire-pulse leaves it PulseAudio, where both are installed.
 fn sound_servers() -> (Option<&'static str>, Option<String>) {
@@ -765,5 +873,7 @@ async fn a_session_starts_and_ends_whole() {
         plain("[detached]", false, &[], None, true, sound),
     )
     .await;
+    restart(&mut checks, true).await;
+    restart(&mut checks, false).await;
     checks.finish("");
 }

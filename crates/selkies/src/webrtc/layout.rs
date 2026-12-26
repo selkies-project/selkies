@@ -17,9 +17,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use log::{debug, error, info, warn};
+use selkies_rtc::signaling::ClientType;
 
 use crate::display::geometry::{
-    align_dims_16, clamp_primary_feedback, compute_dual_layout, parse_resize_dims,
+    align_dims_16, clamp_primary_feedback, compute_dual_layout, duplicate_layout, parse_resize_dims,
 };
 use crate::display::{Layout, Layouts, wayland_output_id};
 use crate::settings::settings;
@@ -88,7 +89,15 @@ impl WebRtcService {
             // In the layout's turn: the pass a leaving secondary runs sizes the display to what
             // it read when it began.
             let _guard = self.display_lock.lock().await;
-            self.st.lock().primary_dims = None;
+            self.arrange_host().await;
+            {
+                let mut st = self.st.lock();
+                // A page that was still signing in: the host was put back and stays so.
+                if st.shutdown {
+                    return;
+                }
+                st.primary_dims = None;
+            }
             self.resize_primary_display(res).await;
         }
         self.primary_sized.send_replace(true);
@@ -205,7 +214,12 @@ impl WebRtcService {
         if (realized_w, realized_h) != (target_w, target_h) {
             info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
         }
-        let (stream_w, stream_h) = if (realized_w, realized_h) != (target_w, target_h)
+        // A monitor is captured whole, whatever size it took, and so is another machine's screen,
+        // whose capture follows it.
+        let monitors = self.deps.display.host_monitors();
+        let whole = monitors || self.deps.display.remote();
+        let (stream_w, stream_h) = if !whole
+            && (realized_w, realized_h) != (target_w, target_h)
             && realized_w >= target_w
             && realized_h >= target_h
         {
@@ -219,6 +233,9 @@ impl WebRtcService {
         };
         let (_, _, region) = pipeline.geometry();
         pipeline.set_geometry(stream_w, stream_h, region);
+        if monitors {
+            pipeline.restart_screen().await;
+        }
         let mut st = self.st.lock();
         st.last_resize_success = true;
         st.last_resize_request = Some((target_w, target_h));
@@ -285,9 +302,9 @@ impl WebRtcService {
     }
 
     /// Refuse a secondary display the display server cannot realize: unregister it, stop its
-    /// pipeline, and close its peers with a fatal verdict (4000), so the client does not re-register
-    /// in a loop. Caller holds `display_lock`.
-    async fn drop_secondary(&self, display: &str, reason: &str) {
+    /// pipeline, and close its controllers with a fatal verdict (4000), so the client does not
+    /// re-register in a loop; its viewers go on to the primary. Caller holds `display_lock`.
+    pub(crate) async fn drop_secondary(&self, display: &str, reason: &str) {
         let pipeline = self.unregister_secondary(display);
         if let Some(primary) = self.st.lock().layouts.get_mut("primary") {
             primary.x = 0;
@@ -313,7 +330,7 @@ impl WebRtcService {
             .peers
             .lock()
             .iter()
-            .filter(|(_, p)| p.display_id == display)
+            .filter(|(_, p)| p.display_id == display && p.client_type == ClientType::Controller)
             .map(|(id, _)| id.clone())
             .collect();
         for peer in &doomed {
@@ -343,6 +360,13 @@ impl WebRtcService {
     }
 
     async fn reconfigure_locked(&self) {
+        if self.deps.display.host_monitors() {
+            // The pass the last page leaves behind arranges and sizes nothing for nobody.
+            if !self.engine.has_peers() {
+                return;
+            }
+            self.arrange_host().await;
+        }
         let wayland = self.wayland();
         let secondary = {
             let st = self.st.lock();
@@ -408,8 +432,11 @@ impl WebRtcService {
         if standing.is_some() && !capturing {
             primary_pipeline.set_geometry(dims.0, dims.1, region);
         }
-        let (mut layouts, total_w, total_h) =
-            compute_dual_layout(standing.unwrap_or(dims), (sec_w, sec_h), &position);
+        let (mut layouts, total_w, total_h) = if position == "duplicate" {
+            duplicate_layout(dims)
+        } else {
+            compute_dual_layout(standing.unwrap_or(dims), (sec_w, sec_h), &position)
+        };
         if let Some(rect) = layouts.remove("secondary") {
             layouts.insert(did.clone(), rect);
         }

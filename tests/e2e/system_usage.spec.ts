@@ -158,7 +158,7 @@ async function block(host: Host, res: Checks, mode: string): Promise<void> {
     }
 }
 
-for (const mode of ['websockets', 'webrtc']) {
+for (const mode of ['websockets', 'webtransport', 'webrtc']) {
     test(mode, async () => {
         const res = new Checks(`system-usage-${mode}`);
         const host = new Host(suiteOf(import.meta.filename));

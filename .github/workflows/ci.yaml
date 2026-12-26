@@ -141,7 +141,33 @@ jobs:
           pre-commit run --all-files --show-diff-on-failure clippy
           pre-commit run --all-files --show-diff-on-failure clippy-pixelflux-python
           pre-commit run --all-files --show-diff-on-failure clippy-pcmflux-python
+          pre-commit run --all-files --show-diff-on-failure clippy-gamepad-driver
           pre-commit run --all-files --show-diff-on-failure clippy-fuzz
+
+  windows:
+    name: Windows crates
+    # The crates that build where there is no Unix, each named once it does
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # aws-lc's assembly comes prebuilt, so the job installs no assembler
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the server's toolchain
+        # The pin the bundle is built with (scripts/ci/server-build-deps.sh)
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          rustup toolchain install "${pin}" --profile minimal --component clippy
+          rustup default "${pin}"
+      - name: Clippy
+        run: cargo clippy --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec -p selkies-pads -p selkies-camera --features selkies-pads/client --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine -p selkies-winsec -p selkies-pads -p selkies-camera --features selkies-pads/client --lib --no-fail-fast
 
   native-tests:
     name: Native capture tests (${{ matrix.arch }})
@@ -222,10 +248,23 @@ jobs:
         # GPU, render-node, encoder-device, and sound-server tests remain
         # explicitly ignored on runners without those devices.
         run: |
+          sudo sysctl -q -w kernel.core_pattern="${RUNNER_TEMP}/core.%p.%E"
+          ulimit -c unlimited
           cargo test --locked -p pixelflux --lib
           cargo test --locked -p pixelflux --lib --features python
           cargo test --locked -p pcmflux --lib
           cargo test --locked -p pcmflux --lib --features python
+      - name: Every thread's stack where a test crashed
+        # Memory damaged by one test aborts whichever allocates next, whose name says nothing
+        if: failure()
+        run: |
+          set -- "${RUNNER_TEMP}"/core.*
+          [ -e "$1" ] || exit 0
+          sudo apt-get install -y --no-install-recommends gdb
+          for core; do
+            program="$(basename "${core}" | cut -d. -f3- | tr '!' /)"
+            gdb -batch -ex 'thread apply all backtrace' "${program}" "${core}"
+          done
       - name: Screenshots of the in-process Wayland compositor
         # A test binary of its own, the compositor being one per process; ignored where
         # cargo runs every test at once
@@ -251,8 +290,12 @@ jobs:
         run: cargo test --locked -p pixelflux --test wayland_shm_pool -- --include-ignored
       - name: A client that dies under the pointer takes nothing down with it
         run: cargo test --locked -p pixelflux --test wayland_client_teardown -- --include-ignored
+      - name: The keyboard returns to a window still shown when its holder leaves
+        run: cargo test --locked -p pixelflux --test wayland_keyboard_focus -- --include-ignored
       - name: An output past the capture size bound is refused with an error
         run: cargo test --locked -p pixelflux --test wayland_output_bounds -- --include-ignored
+      - name: A window shown again on its surface is listed again
+        run: cargo test --locked -p pixelflux --test wayland_toplevel_list -- --include-ignored
       - name: A display keeps its refresh under a thinner stream, on X11 and the compositor
         run: cargo test --locked -p pixelflux --test display_rate -- --include-ignored
       - name: Test the non-GPL pixelflux configuration
@@ -480,6 +523,23 @@ jobs:
       # from its target's bundle as that bundle finishes
       packages: ${{ github.event_name == 'push' }}
 
+  windows-media:
+    name: Windows program and installer
+    needs: [wheel]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows.yaml
+
+  windows-tests:
+    name: Windows unit tests
+    # Beside the installer's, which the pre-release waits for and not for these
+    needs: [wheel]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows.yaml
+    with:
+      tests: true
+
   wheel-smoke:
     name: Smoke test the wheel
     needs: [wheel]
@@ -503,7 +563,7 @@ jobs:
   # Cloud, which a fork's run skips, and what only a push builds stay out.
   gate:
     name: CI gate
-    needs: [lint, web-lint, rust-lint, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, wheel-smoke, pixelflux-pcmflux]
+    needs: [lint, web-lint, rust-lint, windows, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, windows-media, windows-tests, wheel-smoke, pixelflux-pcmflux]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -532,10 +592,14 @@ jobs:
     # Every commit to main that passes its suites is published as a pre-release
     # tagged with its short SHA, as pixelflux's and pcmflux's are, carrying the
     # media a release carries: the bundles, the wheels, the native packages,
-    # and the AppImages. A pre-release is never the latest release, so the badge, the
-    # `latest` images, and PyPI stay with tagged releases.
-    needs: [native-tests, tests, wheel, wheel-smoke]
-    if: github.repository == 'selkies-project/selkies' && github.event_name == 'push'
+    # the AppImages, and Windows' program and installer where their job passed. A
+    # pre-release is never the latest release, so the badge, the `latest` images, and PyPI stay with
+    # tagged releases.
+    needs: [native-tests, tests, wheel, wheel-smoke, windows-media]
+    if: >-
+      ${{ !cancelled() && github.repository == 'selkies-project/selkies' && github.event_name == 'push'
+      && needs.native-tests.result == 'success' && needs.tests.result == 'success'
+      && needs.wheel.result == 'success' && needs.wheel-smoke.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -560,15 +624,32 @@ jobs:
           pattern: "{bundle-glibc,bundle-musl,executable,deb,rpm,apk,arch,appimage}-*"
           path: pre-release-artifacts/
           merge-multiple: true
+      # The artifact is there where the installer was built and failed its check too
+      - name: Download Windows' files
+        if: needs.windows-media.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64
+          path: pre-release-artifacts/
       - name: Collect the pre-release files
+        env:
+          WINDOWS: ${{ needs.windows-media.result }}
         run: |
           set -e
           mkdir -p pre-release
           find pre-release-artifacts -type f -exec mv {} pre-release/ \;
           # Every kind of media, so a pattern that matched nothing fails here
           # rather than publishing a pre-release without it
+          windows=()
+          if [ "${WINDOWS}" = success ]; then
+            windows=('*.exe' '*.msi')
+          else
+            echo "::warning::the Windows job ended as ${WINDOWS}; the pre-release goes out without the Windows files"
+            printf '### No Windows files\n\nThe Windows job ended as %s, so the pre-release carries neither the program nor the installer for Windows.\n' \
+              "${WINDOWS}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
           for want in '*-linux-gnu.tar.gz' '*-linux-musl.tar.gz' '*.whl' '*.deb' '*.rpm' '*.apk' \
-              '*.pkg.tar.zst' '*.AppImage' '*-x86_64' '*-aarch64' '*-x86_64-musl' '*-aarch64-musl'; do
+              '*.pkg.tar.zst' '*.AppImage' '*-x86_64' '*-aarch64' '*-x86_64-musl' '*-aarch64-musl' "${windows[@]}"; do
             # shellcheck disable=SC2086  # want is the media glob expanded above
             ls pre-release/$want > /dev/null 2>&1 || { echo "::error::no ${want} in the run's artifacts"; exit 1; }
           done

@@ -22,12 +22,13 @@
  * @module
  */
 import * as React from "react";
-import { Activity, Blend, Command, Settings2 } from "lucide-react";
+import { Activity, Blend, Command, ExternalLink, LayoutGrid, Monitor, Settings2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { nextTranslucency, useActions, useBarPrefs, type Action, type BarState } from "@/layouts/actions";
 import { PANELS, shownFloats, usePanelContext } from "@/panels/catalog";
 import { useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
+import { hostDisplayCount } from "@/utils";
 
 /** One button as data: what a layout needs to draw it wherever it places it. */
 export interface ToolSpec {
@@ -44,6 +45,104 @@ export interface ToolSpec {
   icon: React.ReactNode;
   /** What a press does. */
   run: () => void;
+  /** Dropdown entries shown when pressed instead of running `run`. */
+  menu?: Array<{
+    key: string;
+    label: string;
+    run: () => void;
+    /** The entry is the one of the list in use now. */
+    current?: boolean;
+    separatorBefore?: boolean;
+    /** An icon-only action beside the entry, such as opening the display in a new window. */
+    iconAction?: { label: string; icon: React.ReactNode; run: () => void };
+  }>;
+}
+
+/** One remote display the screen switcher offers. */
+export interface DisplayChoice {
+  id: string;
+  /** The button's accessible name and tooltip. */
+  label: string;
+  /** The badge number drawn on its monitor mark. */
+  number: number;
+}
+
+/**
+ * The remote displays a page may switch between in place: every display output
+ * the host reports, in display order.
+ * @returns The choices in display order, or none where the switcher does not apply.
+ */
+export function useDisplayChoices(): DisplayChoice[] {
+  const d = useDashboard();
+  const count = hostDisplayCount(d.serverSettings);
+  if (!d.renderable.secondScreen || !d.renderable.secondScreenDuplicate || (d.isViewer && !d.isViewShare) || count < 2) return [];
+  return Array.from({ length: count }, (_, index): DisplayChoice => {
+    const number = index + 1;
+    return {
+      id: number === 1 ? "primary" : `display${number}`,
+      label: t('sections.screen.displayButton', { n: number }),
+      number,
+    };
+  });
+}
+
+/**
+ * The screen switcher as one bar tool: a dropdown of every display the host
+ * offers, with a footer entry for the all-displays grid.
+ * @returns The switcher tool, or none where the switcher does not apply.
+ */
+export function useDisplayTools(): ToolSpec[] {
+  const d = useDashboard();
+  const choices = useDisplayChoices();
+  if (choices.length === 0) return [];
+  const current = choices.find((choice) => choice.id === d.displayId) ?? choices[0];
+  const shareView = d.isViewer || d.isViewShare;
+  const menu: NonNullable<ToolSpec["menu"]> = choices.map((choice) => ({
+    key: `display-${choice.number}`,
+    label: choice.label,
+    run: () => d.switchDisplay(choice.id),
+    current: !d.gridView && choice.id === d.displayId,
+    ...(shareView ? {} : {
+      iconAction: {
+        label: t('sections.screen.displayOpenWindowTitle', { n: choice.number }),
+        icon: <ExternalLink className="size-4" />,
+        run: () => d.openDisplayWindow(choice.id),
+      },
+    }),
+  }));
+  if (!shareView) {
+    menu.push({
+      key: "display-grid",
+      label: t('sections.screen.displayGridMenu'),
+      run: d.toggleGridView,
+      separatorBefore: true,
+    });
+    if (d.renderable.secondScreenDuplicate) {
+      menu.push({
+        key: "display-manager",
+        label: t('sections.screen.displayManagerMenu'),
+        run: () => d.openDialog("displays"),
+      });
+    }
+  }
+  const title = t('sections.screen.displaySwitcherTitle');
+  return [{
+    key: "display-switcher",
+    label: d.gridView ? t('sections.screen.displayGridButton') : current.label,
+    tip: d.gridView ? t('sections.screen.displayGridTitle') : title,
+    active: d.gridView,
+    className: "display-switch display-switcher-button",
+    icon: d.gridView
+      ? <LayoutGrid className="size-4" />
+      : (
+        <span className="relative inline-flex items-center justify-center">
+          <Monitor className="size-4" />
+          <span className="absolute -right-1.5 -bottom-1 rounded bg-background px-0.5 text-[9px] leading-tight font-bold text-foreground shadow-sm">{current.number}</span>
+        </span>
+      ),
+    run: () => d.switchDisplay(current.id),
+    menu,
+  }];
 }
 
 /**
@@ -64,14 +163,17 @@ export function useMainTools(bar: BarState): ToolSpec[] {
   const d = useDashboard();
   const actions = useActions();
   const { barStrip, toggleBarStrip } = useBarPrefs();
+  const displayTools = useDisplayTools();
+  const shareView = d.isViewer || d.isViewShare;
   const specs: ToolSpec[] = [
-    { key: "settings", label: t('topMenu.settings'), active: bar.settingsOpen, className: "settings-button", icon: <Settings2 className="size-4" />, run: bar.toggleSettings },
+    ...(shareView ? [] : [{ key: "settings", label: t('topMenu.settings'), active: bar.settingsOpen, className: "settings-button", icon: <Settings2 className="size-4" />, run: bar.toggleSettings }]),
+    ...displayTools,
     ...shownFloats(ctx).map(({ id, title, icon: Icon }): ToolSpec => (
       { key: id, label: t(title), active: !!bar.floating[id], icon: Icon && <Icon className="size-4" />, run: () => bar.toggleFloating(id) })),
   ];
   if (actions.stats) specs.push(actionSpec(actions.stats));
   if (actions.fullscreen) specs.push(actionSpec(actions.fullscreen));
-  if (d.layout.id === "edge") {
+  if (d.layout.id === "edge" && !shareView) {
     specs.push({ key: "figures-strip", label: t('topMenu.figuresStrip'), active: barStrip, className: "figures-strip-button", icon: <Activity className="size-4" />, run: toggleBarStrip });
   }
   return specs;
@@ -114,6 +216,7 @@ export function useToolboxHasItems(): boolean {
   const d = useDashboard();
   const ctx = usePanelContext();
   const { streams } = useActions();
+  if (d.isViewer || d.isViewShare) return false;
   const panels = PANELS.some((panel) => panel.kind === "panel" && !panel.floats && panel.shown(ctx, "menu"));
   // The gamepad's input switch is the floating gamepads panel's, not the menu's.
   return streams.some((stream) => !stream.input) || panels || (!d.isSecondaryDisplay && d.renderable.secondScreen);

@@ -44,8 +44,12 @@ pub mod audit;
 pub mod auth;
 pub mod client;
 pub mod computer_use;
+#[cfg(windows)]
+mod displays;
 pub mod embedded;
 pub mod listen;
+#[cfg(windows)]
+pub(crate) mod pinned_entry;
 pub mod routes;
 pub mod static_files;
 pub mod supervisor;
@@ -53,7 +57,7 @@ pub mod tls;
 pub mod tokens;
 pub mod verdict;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod route_tests;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -298,12 +302,13 @@ pub fn require_one_listen_setting(s: &Settings) -> Result<(), ConfigError> {
 /// the pages connected to the active one.
 #[async_trait]
 pub trait Supervisor: Send + Sync {
-    /// The active mode (`websockets`, `webrtc`), or none between services.
+    /// The active mode (`websockets`, `webtransport`, `webrtc`), or none between services.
     fn current_mode(&self) -> Option<String>;
-    /// Every registered mode, in registration order.
+    /// Every mode that can be chosen, in registration order.
     fn available_modes(&self) -> Vec<String>;
-    /// Stop the active service and start `mode`; the error text is what `/api/switch`
-    /// answers with (`Service <mode> not found` for an unknown one).
+    /// Go over to `mode`: in place where the active service carries it too, else by stopping that
+    /// and starting its own. The error text is what `/api/switch` answers with (`Service <mode>
+    /// not found` for an unknown one).
     async fn switch_to_mode(&self, mode: &str) -> Result<(), String>;
     /// The active transport's pages, each with the keys `id`, `transport`, `role`, `slot`,
     /// `display`, `connected_at`, and `rtt_ms`; empty with no active service.
@@ -315,6 +320,9 @@ pub trait Supervisor: Send + Sync {
     async fn diagnostics(&self) -> Json {
         Json::Object(serde_json::Map::new())
     }
+    /// The host gained or lost monitors, where the displays are those: the active transport lays
+    /// out what is left and tells its pages.
+    async fn refresh_displays(&self) {}
 }
 
 /// The Prometheus registry `/api/metrics` renders: the body and its content type.

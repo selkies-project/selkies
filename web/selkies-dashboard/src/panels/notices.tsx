@@ -8,7 +8,8 @@
  * What the dashboard says beside the stream whatever the layout: the toasts
  * for the core's `fileUpload` channel (upload progress and failures,
  * clipboard-image refusals, app commands that did not run), the
- * `printDocument` notice a touch-first client gets, the notice the WebRTC
+ * `printDocument` notice a touch-first client gets, the `clipboardFiles` offer
+ * to download what was copied in a Windows desktop, the notice the WebRTC
  * core's `transportAdvice` raises while its media path keeps failing beside a
  * working signaling socket (withdrawn once a session connects, offering the
  * switch to WebSockets where the settings would: dual mode on, not a viewer),
@@ -21,7 +22,7 @@
  * arrive while the user is somewhere else in the interface.
  * @module
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type FocusEvent } from "react";
 import { toast, Toaster as Sonner } from "sonner";
 import { Printer, TriangleAlert, CircleCheck, Info, OctagonX, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -30,26 +31,54 @@ import { useDashboard } from "@/state/dashboard";
 import { computeRenderableSettings, getLastServerSettings, isMobileClient, isViewerUrlMode, onCoreMessage } from "@/utils";
 import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { STATS_EVENT } from "../../../selkies-web-core/lib/stream-stats.ts";
+import { downloadSessionFiles } from "@/lib/session-files";
 import { t } from "@/i18n";
+import { copiedFiles } from "../../../selkies-web-core/lib/copied-files.ts";
 import { fields, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 
 
 const TRANSPORT_TOAST_ID = "transport-advice";
+/** One offer at a time, as there is one clipboard. */
+const COPIED_TOAST_ID = "clipboard-files";
+/** How long a copy of files is offered. */
+const COPIED_TOAST_MS = 15000;
 
-/** The toaster, following the theme, with the kit's icons. */
+/**
+ * The toaster, following the theme, with the kit's icons. It is outside the
+ * dashboard's root, so it says itself that its keys are not the session's. A
+ * toast takes the focus of any press on it, its text included, so that holds
+ * for a focus the keyboard brings alone: with one a pointer's press brought,
+ * its user types on in the session.
+ */
 export function Toaster() {
   const { resolvedTheme } = useTheme();
+  const [pressed, setPressed] = useState(false);
+  const pressing = useRef(false);
+  const pressFocused = useRef<EventTarget | null>(null);
+  const onMouseDownCapture = () => {
+    pressing.current = true;
+    setPressed(true);
+    setTimeout(() => { pressing.current = false; });
+  };
+  const onFocusCapture = ({ target }: FocusEvent) => {
+    if (pressing.current) pressFocused.current = target;
+    // A window that comes back to the front gives the focus to what had it.
+    else if (target !== pressFocused.current) setPressed(false);
+  };
   return (
-    <Sonner position="bottom-right" richColors closeButton theme={resolvedTheme} className="toaster group"
-      icons={{
-        success: <CircleCheck className="size-4" />,
-        info: <Info className="size-4" />,
-        warning: <TriangleAlert className="size-4" />,
-        error: <OctagonX className="size-4" />,
-        loading: <Loader2 className="size-4 animate-spin" />,
-      }}
-      style={{ "--normal-bg": "var(--popover)", "--normal-text": "var(--popover-foreground)", "--normal-border": "var(--border)", "--border-radius": "var(--radius)" }}
-    />
+    <div onMouseDownCapture={onMouseDownCapture} onFocusCapture={onFocusCapture}>
+      <Sonner position="bottom-right" richColors closeButton theme={resolvedTheme} className={pressed ? "toaster group" : "toaster group allow-native-input"}
+        containerAriaLabel={t("notifications.title")} toastOptions={{ closeButtonAriaLabel: t("common.close") }}
+        icons={{
+          success: <CircleCheck className="size-4" />,
+          info: <Info className="size-4" />,
+          warning: <TriangleAlert className="size-4" />,
+          error: <OctagonX className="size-4" />,
+          loading: <Loader2 className="size-4 animate-spin" />,
+        }}
+        style={{ "--normal-bg": "var(--popover)", "--normal-text": "var(--popover-foreground)", "--normal-border": "var(--border)", "--border-radius": "var(--radius)" }}
+      />
+    </div>
   );
 }
 
@@ -98,6 +127,16 @@ export function Notices() {
         );
         return;
       }
+      if (message.type === "clipboardFiles") {
+        const files = copiedFiles(message.files);
+        toast(t("files.copiedInSession"), {
+          id: COPIED_TOAST_ID,
+          duration: COPIED_TOAST_MS,
+          description: <span className="line-clamp-3 break-all">{files.map(({ path }) => path.split("/").pop()).join(", ")}</span>,
+          action: { label: t("files.download"), onClick: () => downloadSessionFiles(files) },
+        });
+        return;
+      }
       if (message.type !== 'fileUpload') return;
       const upload = fields(message.payload);
 const status = stringOr(upload.status), fileName = stringOr(upload.fileName) ?? '', progress = numberOr(upload.progress) ?? 0;
@@ -105,7 +144,11 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
       if (status === 'start') {
         toast.loading(t('uploads.uploadingFile', { fileName }), { id: fileName });
       } else if (status === 'progress') {
-        toast.loading(t('uploads.uploadingFileProgress', { fileName, progress }), { id: fileName });
+        // A progress bar to a screen reader, whose user sets how one is told; as text it would be read out at every percent.
+        toast.loading(
+          <span role="progressbar" aria-live="off" aria-label={t('uploads.uploadingFile', { fileName })} aria-valuenow={progress}>
+            <span aria-hidden>{t('uploads.uploadingFileProgress', { fileName, progress })}</span>
+          </span>, { id: fileName });
       } else if (status === 'end') {
         toast.success(t('uploads.uploadSuccessFile', { fileName }), { id: fileName });
       } else if (status === 'error') {
@@ -124,7 +167,11 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
 
 const isPoor = () => window.stream_client?.connection === "poor";
 
-/** The poor-connection mark; `ui_show_connection_indicator` hides it. */
+/**
+ * The poor-connection mark; `ui_show_connection_indicator` hides it. The live
+ * region around it is there all along, since a screen reader does not say what
+ * a region holds as it comes up.
+ */
 export function ConnectionIndicator() {
   const { renderable } = useDashboard();
   const [poor, setPoor] = useState(isPoor);
@@ -134,12 +181,15 @@ export function ConnectionIndicator() {
     window.addEventListener(STATS_EVENT, read);
     return () => window.removeEventListener(STATS_EVENT, read);
   }, []);
-  if (!poor || !renderable.connectionIndicator) return null;
   return (
-    <div role="status" className="connection-indicator pointer-events-none fixed left-5 z-[2040] flex select-none items-center gap-1.5 rounded-md bg-black/55 px-2.5 py-1 text-xs text-white"
-      style={{ bottom: "min(calc(var(--soft-keys-top, 0.75rem) + 0.5rem), calc(100% - 2.5rem))" }}>
-      <TriangleAlert className="size-3.5 shrink-0 text-[var(--stat-warn)]" aria-hidden />
-      {t("notifications.poorConnection")}
+    <div role="status">
+      {poor && renderable.connectionIndicator && (
+        <div className="connection-indicator pointer-events-none fixed left-5 z-[2040] flex select-none items-center gap-1.5 rounded-md bg-black/55 px-2.5 py-1 text-xs text-white"
+          style={{ bottom: "min(calc(var(--soft-keys-top, 0.75rem) + 0.5rem), calc(100% - 2.5rem))" }}>
+          <TriangleAlert className="size-3.5 shrink-0 text-[var(--stat-warn)]" aria-hidden />
+          {t("notifications.poorConnection")}
+        </div>
+      )}
     </div>
   );
 }

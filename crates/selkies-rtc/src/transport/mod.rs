@@ -177,7 +177,7 @@ impl Transport {
             last_received: Mutex::new(Instant::now()),
             ice_parameters: connection.local_parameters(),
             local_candidates,
-            candidates_complete: !connection.relay_pending(),
+            candidates_complete: !connection.gathering(),
             certificate: config.certificate.clone(),
             controlling: connection.is_controlling(),
             lite: connection.is_lite(),
@@ -222,8 +222,8 @@ impl Transport {
         self.shared.local_candidates.clone()
     }
 
-    /// Whether the gathered candidates are all there will be: false while a TURN relay is still
-    /// allocating, whose candidate a `TransportEvent::LocalCandidate` carries when it lands.
+    /// Whether the gathered candidates are all there will be: false while a STUN or TURN server is
+    /// still to answer, whose candidates `TransportEvent::LocalCandidate` carries as they land.
     pub fn candidates_complete(&self) -> bool {
         self.shared.candidates_complete
     }
@@ -430,7 +430,7 @@ impl Task {
                     self.connection.handle_timeout(now);
                     self.dtls.handle_timeout(now);
                 }
-                candidate = self.connection.late_relay(), if self.connection.relay_pending() => {
+                candidate = self.connection.late_candidate(), if self.connection.gathering() => {
                     if let Some(candidate) = candidate {
                         let _ = self.events.try_send(TransportEvent::LocalCandidate(candidate));
                     }

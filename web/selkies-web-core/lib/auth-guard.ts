@@ -24,12 +24,12 @@
  * Two reloads inside the window still re-present an auth wall when the
  * document itself is challenged, since that path self-terminates, while a
  * permanent API-only 401 stops reloading. The stamp lives in sessionStorage,
- * falling back to `history.state` where storage is blocked (private modes,
- * cookie-blocked embeds) because that rides the session-history entry
- * through `location.reload()`.
+ * or where storage is blocked or full (private modes, cookie-blocked embeds)
+ * in the page's history entry (`keepForReload`).
  * @module
  */
-import { fields, isRecord } from './narrow.ts';
+import { isRecord } from './narrow.ts';
+import { keepForReload, keptForReload } from './page-storage.ts';
 
 declare global {
   interface Window {
@@ -67,29 +67,10 @@ export function installAuthGuard(): void {
   const MAX_CHAIN = 2;
   const readStamp = (): ReloadStamp | null => {
     try {
-      const s: unknown = JSON.parse(sessionStorage.getItem(STAMP_KEY) || 'null');
+      const s: unknown = JSON.parse(keptForReload('sessionStorage', STAMP_KEY) || 'null');
       if (isStamp(s)) return s;
-    } catch (_) { /* storage blocked */ }
-    try {
-      const h = fields(window.history.state)[STAMP_KEY];
-      if (isStamp(h)) return h;
-    } catch (_) { /* history unavailable */ }
+    } catch (_) { /* no stamp of ours */ }
     return null;
-  };
-  const writeStamp = (stamp: ReloadStamp): void => {
-    let stored = false;
-    try {
-      sessionStorage.setItem(STAMP_KEY, JSON.stringify(stamp));
-      stored = true;
-    } catch (_) { /* storage blocked */ }
-    if (stored) return;
-    try {
-      const h: unknown = window.history.state;
-      if (h == null || (typeof h === 'object' && !Array.isArray(h))) {
-        window.history.replaceState(
-          Object.assign({}, h || {}, { [STAMP_KEY]: stamp }), '');
-      }
-    } catch (_) { /* history unavailable */ }
   };
   let chain = 0;
   const stamp = readStamp();
@@ -105,7 +86,7 @@ export function installAuthGuard(): void {
       return;
     }
     reloading = true;
-    writeStamp({ at: Date.now(), n: chain + 1 });
+    keepForReload('sessionStorage', STAMP_KEY, JSON.stringify({ at: Date.now(), n: chain + 1 } satisfies ReloadStamp));
     window.location.reload();
   };
   /** Whether a request targets this origin; a third-party API's 401 must not reload the page. */

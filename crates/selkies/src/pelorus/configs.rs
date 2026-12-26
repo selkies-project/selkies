@@ -185,13 +185,27 @@ fn from_settings() -> Saved {
 }
 
 /// The file the saved configurations are kept in: under `XDG_CONFIG_HOME`, else `~/.config`. A
-/// relative `XDG_CONFIG_HOME` is ignored, as the XDG Base Directory specification has it.
+/// relative `XDG_CONFIG_HOME` is ignored, as the XDG Base Directory specification has it. On
+/// Windows it is in the server's own folder ([`crate::core::state_dir`]).
 fn path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let file = crate::core::state_dir()?.join(FILE);
+    #[cfg(target_os = "linux")]
+    let file = config_dir()?.join(FILE);
+    Some(file)
+}
+
+/// The name of that file.
+pub const FILE: &str = "pelorus.json";
+
+/// The folder of the user's configuration of Selkies.
+#[cfg(target_os = "linux")]
+fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join("selkies").join("pelorus.json"))
+    Some(base.join("selkies"))
 }
 
 /// The saved configurations the file holds; `None` where there is no file to read, its path is
@@ -231,7 +245,6 @@ fn saved<T>(with: impl FnOnce(&mut Vec<Saved>) -> T) -> T {
     reason = "the server's own configuration file under XDG_CONFIG_HOME"
 )]
 fn write(list: &[Saved]) {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let Some(path) = path() else {
         log::warn!(target: "pelorus", "model configurations are not kept: no configuration directory");
         return;
@@ -245,14 +258,23 @@ fn write(list: &[Saved]) {
             std::fs::create_dir_all(dir)?;
         }
         let staged = path.with_extension("json.new");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&staged)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        #[cfg(target_os = "linux")]
+        let mut file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&staged)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file
+        };
+        #[cfg(windows)]
+        let mut file = selkies_winsec::files::create_private(&staged)?;
         serde_json::to_writer_pretty(&mut file, list).map_err(std::io::Error::other)?;
+        // Windows moves no file that is open.
+        drop(file);
         std::fs::rename(&staged, &path)
     })();
     if let Err(e) = result {

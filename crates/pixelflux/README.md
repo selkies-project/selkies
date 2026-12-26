@@ -46,7 +46,7 @@ sudo apt-get install -y \
   libpixman-1-dev
 ```
 
-> **Notes:** the software codec libraries are linked directly and bound at build time from the headers of the copies that are linked (`codec-sys`, through `pkg-config`), so any release from the oldest the build takes on builds: libvpx 1.11 for VP8 and VP9, SVT-AV1 1.0 for AV1, x265 3.5 for H.265 (or, in a GPL-free build, kvazaar 2.3.2, the first whose rate control belongs to each encoder rather than to the process: Ubuntu 26.04 packages it, and elsewhere build it from source as the wheel recipe does), and dav1d 1.0 and libde265 1.0.8 as the virtual camera's AV1 and HEVC decoders. Each full-frame encoder is opened once in a forked child, and `pixelflux.SOFTWARE_ENCODERS` reports which encoder each codec has in the build that runs on the machine; `pixelflux.hardware_encoders(encode_node_index, auto_gpu)` reports the hardware half, the codecs the NVENC or VA-API of the node those two capture settings resolve to has an engine for, probed once per node. Software AV1 wants **SVT-AV1 2.3.0 or newer**, where the encoder's packet call became blocking for low delay: below it a session still encodes, but the encoder holds two frames before its first packet and every frame ships that late. `libjpeg-turbo` is vendored and built statically by its crate — **no `libturbojpeg` system package is needed** (only `cmake` + `nasm`). X11 capture uses pure-Rust XCB; colorspace conversion is pure-Rust; the NVENC/CUDA libraries and libva are loaded at runtime (no compile-time NVIDIA or VA-API packages).
+> **Notes:** the software codec libraries are linked directly and bound at build time from the headers of the copies that are linked (`codec-sys`, through `pkg-config`), so any release from the oldest the build takes on builds: libvpx 1.11 for VP8 and VP9, SVT-AV1 1.0 for AV1, x265 3.5 for H.265 (or, in a GPL-free build, kvazaar 2.3.2, the first whose rate control belongs to each encoder rather than to the process: Ubuntu 26.04 packages it, and elsewhere build it from source as the wheel recipe does), and dav1d 1.0 and libde265 1.0.8 as the virtual camera's AV1 and HEVC decoders (libde265 before 1.1.2 decodes on one thread, since its threads can corrupt memory on ARM). Each full-frame encoder is opened once in a forked child, and `pixelflux.SOFTWARE_ENCODERS` reports which encoder each codec has in the build that runs on the machine; `pixelflux.hardware_encoders(encode_node_index, auto_gpu)` reports the hardware half, the codecs the NVENC or VA-API of the node those two capture settings resolve to has an engine for, probed once per node. Software AV1 wants **SVT-AV1 2.3.0 or newer**, where the encoder's packet call became blocking for low delay: below it a session still encodes, but the encoder holds two frames before its first packet and every frame ships that late. `libjpeg-turbo` is vendored and built statically by its crate — **no `libturbojpeg` system package is needed** (only `cmake` + `nasm`). X11 capture uses pure-Rust XCB; colorspace conversion is pure-Rust; the NVENC/CUDA libraries and libva are loaded at runtime (no compile-time NVIDIA or VA-API packages).
 >
 > **GPL components (`libx264`, `x265`):** software H.264 uses the system `libx264` (GPL-2.0+) and software H.265 the system `x265` (GPL-2.0+), the only GPL-licensed dependencies **of pixelflux itself**. They are enabled **by default**; to build without them, set `PIXELFLUX_ENABLE_GPL=0` (or `=false`) before `pip install`. The build then substitutes the BSD-licensed Cisco OpenH264 (vendored, built from source) as the software H.264 encoder behind the very same API and wire format — CRF and CBR, live bitrate/quality changes all keep working, and neither `libx264-dev` nor `libx265-dev` is required. Software H.265 follows the same switch, with the BSD-licensed kvazaar in x265's place. What you lose is 4:4:4 software H.264 and H.265: OpenH264 and kvazaar are 4:2:0-only, so `video_fullcolor` is encoded 4:2:0 on the CPU (NVENC still carries it). JPEG, NVENC, and VA-API are unaffected. `pixelflux.SOFTWARE_ENCODERS` maps each codec to the software encoder the build in use carries (`{"h264": "x264", "h265": "x265", "vp8": "libvpx", "vp9": "libvpx", "av1": "svt-av1"}` for the wheels), and a notice is printed at install time whether GPL components are enabled or not.
 >
@@ -145,6 +145,34 @@ half a frame after the last one, a pointer move or a key press is composited and
 once, and the cadence then follows the input's phase, so a pointer moving at the client's refresh
 rate is captured as it lands instead of up to a frame later. The frames pulled forward come out
 of a small budget, which keeps the sustained rate within a few percent of `target_fps`.
+
+### VNC servers
+
+Setting `vnc_url` to a VNC server streams **its** framebuffer in place of a local screen, on every
+platform: `tcp://host:port` (port 5900 where none is given), or `ws://host:port/path` behind a
+WebSocket bridge. That is how a machine without a desktop of its own to capture, such as a virtual
+machine in its firmware or its installer, is streamed. `vnc_password` answers a server that asks for
+one. The stream has the server's size and follows its changes; `capture_width`, `capture_height`,
+and the other settings of a local screen are not read, the encoder's are.
+
+`ScreenCapture.vnc_key(keysym, down, number)`, `vnc_pointer(x, y, buttons)`, and
+`vnc_resize(width, height)` drive the machine, the cursor callback gets its pointer, and the
+clipboard calls exchange text with it: in UTF-8 where the server has the Extended Clipboard, else in
+Latin-1, as the protocol has no other, with a question mark for the rest. A server with continuous
+updates and fences sends each change as it comes, and any other is asked for the next update once one
+is read. A server that cannot be reached is tried again for as long as the capture runs, at its start
+as after a connection that was lost, while the last picture stays; `capture_state` says why meanwhile.
+Only a refusal, of the password or the certificate for one, fails the start. RFB 3.3, 3.7, and 3.8 are spoken, without
+authentication or with VNC authentication, under Tight's security type too; neither encrypts, so such a connection that leaves the
+machine belongs in a tunnel. A build with the `tls` feature, which the wheels leave off, also speaks
+`wss://` and VeNCrypt with a certificate, checked against the system's roots or pinned by
+`vnc_certificate`, where `vnc_username` goes with the password. With a user name set, with
+`vnc_certificate` naming a fingerprint or `trusted`, and after a session that was encrypted, no
+other connection is taken; the log warns when a password is answered in the clear. `vnc_weak_login`
+lifts that for a user name alone, for the logins of servers without TLS: Diffie-Hellman (type 30, as
+macOS has it), which gives the password to whoever answers in the server's place, and MS-Logon II (type
+113, on Windows), which also gives it to whoever reads the connection. Within `wss://` both are taken
+without it.
 
 ### Host capture (external compositors)
 
@@ -261,6 +289,11 @@ settings.capture_y = 0
 settings.capture_cursor = True
 settings.target_fps = 60.0
 settings.scale = 1.0  # Fractional scaling (Wayland only)
+settings.vnc_url = ""                               # Stream a VNC server's framebuffer instead of a local screen
+settings.vnc_password = ""                          # Its password, where it asks for one
+settings.vnc_username = ""                          # Its user name, where it asks for one over TLS
+settings.vnc_weak_login = False                     # Give the login to a server that does not encrypt, by Diffie-Hellman or MS-Logon II
+settings.vnc_certificate = ""                       # SHA-256 of the one certificate it may show, or "trusted" to require TLS
 settings.wayland_host_display = ""                  # Capture from an EXTERNAL compositor instead of the built-in one (host-capture mode)
 
 # --- Codec ---

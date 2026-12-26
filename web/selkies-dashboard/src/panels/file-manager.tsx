@@ -35,15 +35,22 @@ import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
 import { toast } from "sonner"
 import { onCoreMessage } from "@/utils"
+import { tn } from "@/i18n"
 
-import { withSessionToken } from "../../../selkies-web-core/lib/session-token.ts"
 import { fields, messageOf } from "../../../selkies-web-core/lib/narrow.ts"
-import { type FileManagerItem, listSessionFiles, request } from "@/lib/session-files"
+import { type FileManagerItem, downloadSessionFile, listSessionFiles, request } from "@/lib/session-files"
 
 /** How the pane lays a directory out, chosen by the view switcher. */
 type FileManagerView = "details" | "list" | "cards"
 
-/** Listings by directory path, `""` being the file-manager root. */
+/** Why a listing failed, by directory path; shown over that directory alone. */
+type Failures = Record<string, string>
+
+/** The failures with one directory's dropped. */
+const without = (failures: Failures, dir: string): Failures =>
+  Object.fromEntries(Object.entries(failures).filter(([failed]) => failed !== dir))
+
+/** Listings by directory path, `""` being the file-manager root; one still on its way, or that failed, has none. */
 type Listings = Record<string, FileManagerItem[]>
 
 function normalizePath(path: string): string {
@@ -121,22 +128,28 @@ export function FileManager({
   className,
   t = (key) => key,
 }: FileManagerProps) {
-  const [listings, setListings] = React.useState<Listings>({ "": [] })
-  const [loading, setLoading] = React.useState(true)
+  const [listings, setListings] = React.useState<Listings>({})
   const [cwd, setCwd] = React.useState("")
   const [view, setView] = React.useState<FileManagerView>("details")
   const [showHidden, setShowHidden] = React.useState(false)
-  const [error, setError] = React.useState("")
+  const [failures, setFailures] = React.useState<Failures>({})
 
   const [newFolderOpen, setNewFolderOpen] = React.useState(false)
   const [newFolderName, setNewFolderName] = React.useState("")
+  const folderNameRef = React.useRef<HTMLInputElement>(null)
 
   const apiBase = React.useMemo(() => new URL("api/file-manager", window.location.href).href, [])
 
+  /** Lists a directory; one that fails says so in its own place, whichever is on screen by then. */
   const load = React.useCallback(
     async (dir: string) => {
-      const entries = await listSessionFiles(dir)
-      setListings((prev) => ({ ...prev, [dir]: entries }))
+      setFailures((prev) => without(prev, dir))
+      try {
+        const entries = await listSessionFiles(dir)
+        setListings((prev) => ({ ...prev, [dir]: entries }))
+      } catch (e) {
+        setFailures((prev) => ({ ...prev, [dir]: messageOf(e) || String(e) }))
+      }
     },
     []
   )
@@ -147,12 +160,10 @@ export function FileManager({
       (entries) => {
         if (!live) return
         setListings((prev) => ({ ...prev, "": entries }))
-        setLoading(false)
       },
       (e: Error) => {
         if (!live) return
-        setError(e?.message || String(e))
-        setLoading(false)
+        setFailures((prev) => ({ ...prev, "": e?.message || String(e) }))
       }
     )
     return () => {
@@ -163,22 +174,20 @@ export function FileManager({
   /** Opens a directory's listing the first time it is asked for. */
   const ensureLoaded = React.useCallback(
     (dir: string) => {
-      if (dir in listings) return
-      load(dir).catch((e: Error) => setError(e?.message || String(e)))
+      if (!Object.hasOwn(listings, dir)) void load(dir)
     },
     [listings, load]
   )
 
   /** Re-reads the root and the directory the pane is showing. */
   const refresh = React.useCallback(async () => {
-    setError("")
     await Promise.all(["", cwd].map((dir) => load(dir)))
   }, [cwd, load])
 
   // An upload that ends shows in the listing without a manual refresh.
   React.useEffect(() => onCoreMessage((message) => {
     if (message.type === "fileUpload" && fields(message.payload).status === "end") {
-      refresh().catch((e: Error) => setError(e?.message || String(e)))
+      void refresh()
     }
   }), [refresh])
 
@@ -189,25 +198,6 @@ export function FileManager({
       ensureLoaded(path)
     },
     [ensureLoaded]
-  )
-
-  // A download is a navigation rather than a fetch, so it cannot carry a
-  // header; the query token is what reaches the route in that case. A folder
-  // has no single file to fetch, so it goes to the archive route instead.
-  // Page-relative: the browser resolves them against this page.
-  const fileUrl = React.useCallback(
-    (entryPath: string) => {
-      const segments = entryPath.split("/").map((seg) => encodeURIComponent(seg))
-      return withSessionToken(["api/files", ...segments].join("/"))
-    },
-    []
-  )
-
-  const archiveUrl = React.useCallback(
-    (entryPath: string) => {
-      return withSessionToken(`api/file-manager/zip?path=${encodeURIComponent(entryPath)}`)
-    },
-    []
   )
 
   const post = (action: string, body: unknown) => request(`${apiBase}/${action}`, body)
@@ -222,19 +212,9 @@ export function FileManager({
     [navigateTo]
   )
 
-  // A save through an anchor's download attribute: a navigation to the same
-  // URL fires beforeunload before the request leaves, and the core tears the
-  // session down on that event even though the attachment keeps the tab.
   const handleDownload = React.useCallback(
-    (item: FileManagerItem) => {
-      const anchor = document.createElement("a")
-      anchor.href = item.is_dir ? archiveUrl(item.path) : fileUrl(item.path)
-      anchor.download = ""
-      document.body.appendChild(anchor)
-      anchor.click()
-      anchor.remove()
-    },
-    [archiveUrl, fileUrl]
+    (item: FileManagerItem) => downloadSessionFile(item.path, item.is_dir),
+    []
   )
 
   const handleCreateFolder = async () => {
@@ -274,7 +254,9 @@ export function FileManager({
   )
 
   const pathParts = getPathParts(cwd)
-  const entries = visible(listings[cwd])
+  const listed = Object.hasOwn(listings, cwd)
+  const entries = visible(listed ? listings[cwd] : [])
+  const error = Object.hasOwn(failures, cwd) ? failures[cwd] : ""
 
   return (
     <div className={cn("flex h-full flex-col overflow-hidden rounded-md border bg-card", className)}>
@@ -349,10 +331,8 @@ export function FileManager({
             first row keeps only the path and the actions that change it and a
             narrow viewport has one row of each to wrap. */}
         <div className="mt-2 flex items-center justify-between gap-3">
-          <span className="pl-10 text-xs text-muted-foreground">
-            {t(entries.length === 1 ? "files.itemCountOne" : "files.itemCount", {
-              count: entries.length,
-            })}
+          <span aria-live="polite" className="pl-10 text-xs text-muted-foreground">
+            {tn("files.itemCount", entries.length)}
           </span>
           <div className="flex items-center gap-1">
             <Button
@@ -360,12 +340,11 @@ export function FileManager({
               variant="ghost"
               size="icon-sm"
               aria-pressed={showHidden}
+              title={showHidden ? t("files.hideHidden") : t("files.showHidden")}
               onClick={() => setShowHidden((shown) => !shown)}
             >
               {showHidden ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
-              <span className="sr-only">
-                {showHidden ? t("files.hideHidden") : t("files.showHidden")}
-              </span>
+              <span className="sr-only">{t("files.showHidden")}</span>
             </Button>
             <div className="flex rounded-md border bg-background p-0.5">
               {(
@@ -381,6 +360,7 @@ export function FileManager({
                     key={item.value}
                     variant={view === item.value ? "secondary" : "ghost"}
                     size="icon-sm"
+                    aria-pressed={view === item.value}
                     onClick={() => setView(item.value)}
                   >
                     <Icon className="h-4 w-4" />
@@ -395,7 +375,7 @@ export function FileManager({
 
       {/* Error Display */}
       {error && (
-        <div className="shrink-0 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
+        <div role="alert" className="shrink-0 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
           {error}
         </div>
       )}
@@ -404,7 +384,7 @@ export function FileManager({
         {/* The column is what centres the loading and empty states when the
             listing is short, and what grows with it when it is not. */}
         <div className="flex min-h-full flex-col p-3">
-        {loading ? (
+        {!listed ? !error && (
           <div className="flex flex-1 items-center justify-center text-muted-foreground">
             {t("files.loading")}
           </div>
@@ -452,7 +432,8 @@ export function FileManager({
 
       {/* New Folder Dialog */}
       <Dialog open={newFolderOpen} onOpenChange={setNewFolderOpen}>
-        <DialogContent className="allow-native-input sm:max-w-md">
+        {/* The dialog moves the focus itself: an autofocus ahead of it would leave it no opener to go back to. */}
+        <DialogContent initialFocus={folderNameRef} className="allow-native-input sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("files.newFolderTitle")}</DialogTitle>
             <DialogDescription>
@@ -463,7 +444,7 @@ export function FileManager({
             <Label htmlFor="folder-name">{t("files.folderName")}</Label>
             <Input
               id="folder-name"
-              autoFocus
+              ref={folderNameRef}
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
               onKeyDown={(e) => {
@@ -526,8 +507,9 @@ interface FileRowProps {
  */
 function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowProps) {
   const Icon = file.is_dir ? Folder : FileIcon
+  const nameId = React.useId()
 
-  // Every row carries the button: a file's downloads that file, a folder's
+  // Every row carries the button, named with the file it is for: a file's downloads that file, a folder's
   // downloads the folder as an archive. The row's own click is the navigation,
   // so the button is what keeps the download from depending on knowing a row
   // is clickable.
@@ -536,6 +518,8 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
       variant="ghost"
       size="icon-sm"
       aria-label={t("files.download")}
+      id={`${nameId}-download`}
+      aria-labelledby={`${nameId}-download ${nameId}`}
       title={t("files.download")}
       className="relative"
       onClick={() => onDownload(file)}
@@ -558,8 +542,8 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
           onClick={() => onOpen(file)}
           className="flex min-w-0 items-center gap-2 text-left after:absolute after:inset-0 after:content-['']"
         >
-          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-          <span className="truncate text-sm font-medium">{file.name}</span>
+          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" {...(file.is_dir ? { role: "img", "aria-label": t("files.folderLabel") } : {})} />
+          <span id={nameId} className="truncate text-sm font-medium">{file.name}</span>
         </button>
         <div className="max-sm:hidden text-xs text-muted-foreground">{formatBytes(file.size)}</div>
         <div className="max-lg:hidden text-xs text-muted-foreground">{formatDate(file.mtime)}</div>
@@ -579,7 +563,7 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
           <Icon className="h-4 w-4 text-muted-foreground" />
         </div>
         <div className="min-w-0">
-          <div className="truncate text-sm font-medium">{file.name}</div>
+          <div id={nameId} className="truncate text-sm font-medium">{file.name}</div>
           <div className="mt-1 text-xs text-muted-foreground">
             {file.is_dir ? t("files.folderLabel") : formatBytes(file.size)} · {formatDate(file.mtime)}
           </div>

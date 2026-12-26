@@ -25,11 +25,11 @@ path = "src/main.rs"
 [dependencies]
 pixelflux.workspace = true
 pcmflux.workspace = true
-selkies-rtc = { path = "../selkies-rtc" }
-selkies-wm = { path = "../selkies-wm" }
+selkies-confine = { path = "../selkies-confine" }
+# The desktop described as text for `--pelorus`, over each system's accessibility API
 pelorus = { path = "../pelorus" }
-selkies-draw = { path = "../selkies-draw" }
-selkies-qemu = { path = "../selkies-qemu" }
+selkies-pads = { path = "../selkies-pads", features = ["client"], optional = true }
+selkies-rtc = { path = "../selkies-rtc" }
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -52,6 +52,11 @@ http-body-util = "0.1"
 rustls = "0.23"
 tokio-rustls = "0.26"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "aws-lc-rs", "native-tokio"] }
+# WebTransport (`wt`): QUIC, on the one crypto provider the server links, and moq-dev/web-transport's
+# HTTP/3 and CONNECT. Its `web-transport-quinn` would link a second provider for two keys.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11.15", default-features = false }
+web-transport-proto = "0.7"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 flate2 = "1"
 base64 = "0.23"
@@ -65,9 +70,6 @@ thiserror = "2"
 parking_lot = "0.12"
 async-trait = "0.1"
 libc = "0.2"
-nix = { version = "0.32", features = ["fs", "socket", "net", "hostname", "signal", "process", "user", "poll", "ioctl"] }
-x11rb = { version = "0.14", features = ["xtest", "xfixes", "randr", "xkb", "xinput", "render", "res"] }
-libpulse-binding = "2.30"
 sysinfo = "0.40"
 nvml-wrapper = "0.13"
 prometheus-client = "0.26"
@@ -76,8 +78,19 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 jiff = "1"
 shlex = "2"
 tempfile = "3"
-xkbcommon = { version = "0.9", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+
+# The Linux session: its window manager and the rasterizer that draws the frames, the client of a
+# QEMU virtual machine, the X server and its keymaps, the PulseAudio control plane, and the session
+# bus.
+[target.'cfg(target_os = "linux")'.dependencies]
+selkies-wm = { path = "../selkies-wm" }
+selkies-draw = { path = "../selkies-draw" }
+selkies-qemu = { path = "../selkies-qemu" }
+nix = { version = "0.32", features = ["fs", "socket", "net", "hostname", "signal", "process", "user", "poll", "ioctl"] }
+x11rb = { version = "0.14", features = ["xtest", "xfixes", "randr", "xkb", "xinput", "render", "res"] }
+libpulse-binding = "2.30"
+xkbcommon = { version = "0.9", default-features = false }
 # `selkies session` asks its own session bus which names it activates (`quarantine`), and the
 # window manager tells it the displays the services it starts are to use (`wm`)
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
@@ -87,15 +100,16 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "pro
 flate2 = "1"
 mime_guess = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# build.rs compiles the vendored ViGEmClient into a static library on Windows hosts
+cc = "1"
 
 [dev-dependencies]
+# The instant between the confinement's check and the act, where the route tests swap a name
+selkies-confine = { path = "../selkies-confine", features = ["seam"] }
 # A paused clock for what waits minutes on a page that is gone
 tokio = { version = "1", features = ["test-util"] }
 # The tests compile build/web_bundle.rs, which tags files by their xxh3 hash
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-# The window manager's appearance test writes the desktop's configuration as the shell does and
-# asks the Settings portal the manager serves
-selkies-draw = { path = "../selkies-draw" }
 # Criterion's API, timed by CodSpeed's instrument under `cargo codspeed` (.github/workflows/codspeed.yaml,
 # which installs the cargo-codspeed of the same version) and by Criterion under `cargo bench`.
 criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
@@ -104,7 +118,70 @@ criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
 name = "ws_send"
 harness = false
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The window manager's appearance test writes the desktop's configuration as the shell does and
+# asks the Settings portal the manager serves
+selkies-draw = { path = "../selkies-draw" }
+
+# The Windows session: its input, clipboard, displays, and spool.
+[target.'cfg(target_os = "windows")'.dependencies]
+selkies-display-agent = { path = "../selkies-display-agent" }
+selkies-winsec = { path = "../selkies-winsec" }
+selkies-camera = { path = "../selkies-camera", features = ["client"] }
+socket2 = { version = "0.6", features = ["all"] }
+windows = { version = '0.62', features = [
+    'ApplicationModel',
+    'Foundation',
+    'Foundation_Collections',
+    'Media_Control',
+    'Storage_Streams',
+    'Wdk_Foundation',
+    'Wdk_Storage_FileSystem',
+    'Wdk_System_SystemServices',
+    'Win32_Devices_DeviceAndDriverInstallation',
+    'Win32_Foundation',
+    'Win32_Globalization',
+    'Win32_Graphics_Dwm',
+    'Win32_Graphics_Gdi',
+    'Win32_Graphics_Printing',
+    'Win32_Networking_WinSock',
+    'Win32_Security',
+    'Win32_Storage_FileSystem',
+    'Win32_System_Com',
+    'Win32_System_Console',
+    'Win32_System_DataExchange',
+    'Win32_System_Environment',
+    'Win32_System_EventLog',
+    'Win32_System_IO',
+    'Win32_System_JobObjects',
+    'Win32_System_LibraryLoader',
+    'Win32_System_Memory',
+    'Win32_System_Ole',
+    'Win32_System_Pipes',
+    'Win32_System_Registry',
+    'Win32_System_RemoteDesktop',
+    'Win32_System_Services',
+    'Win32_System_StationsAndDesktops',
+    'Win32_System_SystemInformation',
+    'Win32_System_Threading',
+    'Win32_System_WindowsProgramming',
+    'Win32_UI_Controls',
+    'Win32_UI_HiDpi',
+    'Win32_UI_Input_KeyboardAndMouse',
+    'Win32_UI_Input_Pointer',
+    'Win32_UI_Shell',
+    'Win32_UI_Shell_Common',
+    'Win32_UI_WindowsAndMessaging',
+] }
+
+# A test prints as any program does.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = '0.62', features = ['Win32_Storage_Xps'] }
+
 [features]
 ## Writes one line per frame sent to `$BASELINE_FRAME_LOG`, what the comparison benchmark reads; a
 ## measurement build only, never a release.
 frame-log = []
+## Selkies' own gamepad driver on Windows: `gamepad_driver=selkies`, its default then, and
+## `selkies pads`. No release has it: crates/selkies-pads/README.md says when one will.
+gamepad-driver = ["dep:selkies-pads", "windows/Win32_Devices_Properties"]

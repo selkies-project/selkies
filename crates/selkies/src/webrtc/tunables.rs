@@ -27,9 +27,9 @@ use crate::webrtc::peer::{Peer, PeerTick};
 use crate::webrtc::service::{State, WebRtcService, bitrate_range};
 use crate::ws::state::{DisplayState, display_settings, json_f64};
 use crate::ws::steer::{
-    CongestionSteer, LinkAllowance, LinkProbeTick, SteerTick, peak_ceiling_kbps,
+    CongestionSteer, LinkAllowance, LinkProbeTick, PathProbe, SteerTick, peak_ceiling_kbps,
 };
-use crate::ws::trains::{TrainRun, TrainTick};
+use crate::ws::trains::{PathTrains, TrainRun, TrainTick};
 
 /// The least and the most bytes of a train of padding (`ws::trains`): two packets, and what a
 /// bottleneck's buffer of 64 kB takes with a third of it left for the packets beside them. The
@@ -800,7 +800,9 @@ impl WebRtcService {
             && let Some(position) = map.get("displayPosition").filter(|p| !p.is_null())
         {
             let position = position.as_str().unwrap_or("");
-            if !["right", "left", "up", "down"].contains(&position) {
+            let known = ["right", "left", "up", "down"].contains(&position)
+                || (position == "duplicate" && self.deps.display.host_monitors());
+            if !known {
                 warn!(target: "webrtc", "Ignoring invalid displayPosition from '{display}': {position:?}");
             } else {
                 let moved = {
@@ -1218,7 +1220,7 @@ impl WebRtcService {
                 .path_probes
                 .get(&did)
                 .is_some_and(|p| p.padding);
-            let (target, restored, queued, hold) = {
+            let (target, restored, queued, hold, bound) = {
                 let mut st = self.st.lock();
                 let steer = st.congestion.entry(did.clone()).or_default();
                 steer.share_path(bucket.raised, goodput / 1000.0, now);
@@ -1258,12 +1260,14 @@ impl WebRtcService {
                 (
                     target,
                     steer.restored,
-                    steer.capacity_kbps.is_some(),
+                    steer.queued_capacity(),
                     steer.holds_to_target(),
+                    steer.pace_bound_kbps(now),
                 )
             };
             for peer in &bucket.peers {
                 peer.set_steered_bps(Some((target * 1000.0) as u64));
+                peer.set_pace_bound(bound.map(|kbps| (kbps * 1000.0) as u64));
             }
             let crowded = self.shed_frames(&did, pipeline.as_ref(), target, ceiling, queued);
             let cut = target < ceiling.round();
@@ -1353,7 +1357,13 @@ impl WebRtcService {
             // A display whose bridge dropped most of the tick's frames for the budget is not a
             // still screen, however little it sent. Nor is one padded while a peer's pacer paces
             // under the target: the padding would leave at the pace and test nothing of the path.
-            let paced_under = least_pace.is_some_and(|pace| pace < target * 1000.0);
+            // A pace bound to the path follows the target a tick behind it.
+            let paced_at = if bound.is_some() {
+                current.min(target)
+            } else {
+                target
+            };
+            let paced_under = least_pace.is_some_and(|pace| pace < paced_at * 1000.0);
             let content =
                 (!crowded && !paced_under).then(|| (bucket.sent_bps - bucket.padding_bps).max(0.0));
             // A capped CRF display's peak a cut has shown its path is padded again only once
@@ -1373,6 +1383,20 @@ impl WebRtcService {
                 (0.0, None, false)
             } else {
                 self.probe_rate(&did, target, ceiling, content, queue_s.unwrap_or(0.0), now)
+            };
+            // The step up a sound reading allows goes with it: a tick later the page would have
+            // waited a second more for a path that is back.
+            let target = if widened && !capped {
+                let stepped = self.st.lock().congestion.get(&did).map_or(target, |steer| {
+                    steer.step_to_reading(target, ceiling).round()
+                });
+                for peer in &bucket.peers {
+                    peer.set_pace_bound(None);
+                    peer.set_steered_bps(Some((stepped * 1000.0) as u64));
+                }
+                stepped
+            } else {
+                target
             };
             self.pad_display(
                 &did,
@@ -1548,21 +1572,19 @@ impl WebRtcService {
         let pad = probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now);
         let asked = st.congestion.get_mut(display).map(|steer| {
             let trains = st.path_trains.entry(display.to_string()).or_default();
-            let (run, read) = trains.tick(
-                steer,
-                TrainTick {
-                    target_kbps: target,
-                    ceiling_kbps: ceiling,
-                    content_bps,
-                    queue_s,
-                    padded: pad > 0.0,
-                    back_s: 0.0,
-                    least: TRAIN_LEAST,
-                    most: TRAIN_MOST,
-                    now,
-                },
-            );
-            (run, read == Some(true))
+            let tick = TrainTick {
+                target_kbps: target,
+                ceiling_kbps: ceiling,
+                content_bps,
+                queue_s,
+                padded: pad > 0.0,
+                back_s: 0.0,
+                arrivals: true,
+                least: TRAIN_LEAST,
+                most: TRAIN_MOST,
+                now,
+            };
+            ask_trains(steer, trains, probe, tick)
         });
         let (train, widened) = asked.unwrap_or_default();
         (pad, train, widened)
@@ -1662,6 +1684,24 @@ impl WebRtcService {
         }
         self.pad_display(display, &[], 0.0, 0.0);
     }
+}
+
+/// The run of trains that asks a path whether it widened, and whether the last one read soundly
+/// that it did. The wait of a probe that met a queue (`PathProbe`) ends with that reading: a still
+/// screen's target climbs on padding alone, and stood for up to 24 s on a path that was back.
+fn ask_trains(
+    steer: &mut CongestionSteer,
+    trains: &mut PathTrains,
+    probe: &mut PathProbe,
+    tick: TrainTick,
+) -> (Option<TrainRun>, bool) {
+    let now = tick.now;
+    let (run, read) = trains.tick(steer, tick);
+    let widened = read == Some(true);
+    if widened {
+        probe.carried(now);
+    }
+    (run, widened)
 }
 
 /// Whether `steer`, having set `target` (kbps), holds a still screen's padding back: while it
@@ -1837,5 +1877,245 @@ mod shed_tests {
             !crowded(5, 5, false) && !crowded(FPS_MIN_FRAMES - 1, 0, false),
             "one that dropped half or fewer, or of too few frames, is not"
         );
+    }
+}
+
+/// A sharp page that stands still under a target of 40 Mbit/s, on a path cut to 20 behind a buffer
+/// of 64 kB: the steer, the padding, the trains, and the pacer, tick by tick as the service
+/// runs them.
+#[cfg(test)]
+mod still_page_tests {
+    use super::*;
+    use crate::ws::steer::SteerTick;
+    use crate::ws::trains::TrainStep;
+    use selkies_rtc::rtp::pacer::{Class, Pacer, Verdict};
+
+    const CEILING: f64 = 40_000.0;
+    const NARROW: f64 = 20_000.0;
+    /// What arrived of the stream at the cut.
+    const DELIVERED: f64 = 18_100.0;
+    const BUFFER: f64 = 64_000.0;
+    const PACKET: usize = 1200;
+
+    struct Page {
+        steer: CongestionSteer,
+        probe: PathProbe,
+        trains: PathTrains,
+        pacer: Pacer,
+        target: f64,
+        padding: f64,
+        now: f64,
+        /// The most the display asked of the path: its target, and what it padded.
+        most: f64,
+        padded_past: f64,
+    }
+
+    impl Page {
+        /// The page after two ticks that lost a third of what a target of 22.5 Mbit/s sent.
+        fn cut() -> Self {
+            let mut page = Page {
+                steer: CongestionSteer::default(),
+                probe: PathProbe::default(),
+                trains: PathTrains::default(),
+                pacer: Pacer::new((CEILING * 1000.0) as u64, 0.0),
+                target: 22_500.0,
+                padding: 0.0,
+                now: 0.0,
+                most: 0.0,
+                padded_past: 0.0,
+            };
+            for _ in 0..2 {
+                page.now += 1.0;
+                page.steer(DELIVERED * 1000.0, 0.36, 28_000_000.0, false);
+            }
+            page
+        }
+
+        fn steer(&mut self, goodput_bps: f64, loss: f64, offered_bps: f64, probed: bool) {
+            let target = self.steer.target(SteerTick {
+                current: self.target,
+                ceiling: CEILING,
+                floor: 100.0,
+                goodput_bps,
+                loss,
+                now: self.now,
+                queue_s: Some(0.0),
+                offered_bps: Some(offered_bps),
+                acked_offered_bps: None,
+                capacity_bps: None,
+                probed,
+                pacer_dropped: false,
+                pace_bps: Some(self.pacer.pace_bps() as f64),
+                standing_s: Some(0.0),
+            });
+            self.set(target.round());
+        }
+
+        fn set(&mut self, target: f64) {
+            self.target = target;
+            let bound = self.steer.pace_bound_kbps(self.now);
+            self.pacer
+                .set_steered_bps(Some((target * 1000.0) as u64), self.now);
+            self.pacer
+                .set_pace_bound(bound.map(|kbps| (kbps * 1000.0) as u64), self.now);
+        }
+
+        /// One tick on a path of `path` kbps.
+        fn tick(&mut self, path: f64) {
+            self.now += 1.0;
+            let sent = 250_000.0 + self.padding;
+            let carried = sent.min(path * 1000.0);
+            let probed = self.padding > 0.0;
+            self.steer(carried, 1.0 - carried / sent, sent, probed);
+            self.ask(path, 250_000.0);
+            self.most = self.most.max(self.target);
+            self.padded_past = self.padded_past.max(sent - path * 1000.0);
+        }
+
+        /// One tick of a page that sends nothing: with no feedback the steer reads none.
+        fn idle(&mut self, path: f64) {
+            self.now += 1.0;
+            self.ask(path, 0.0);
+        }
+
+        /// The padding and the trains that ask a path of `path` kbps beside `content_bps`.
+        fn ask(&mut self, path: f64, content_bps: f64) {
+            let held = probe_held(&self.steer, self.target, self.now);
+            self.padding = self.probe.rate_bps(
+                self.target,
+                CEILING,
+                Some(content_bps),
+                Some(0.0),
+                held,
+                self.now,
+            );
+            let (run, widened) = ask_trains(
+                &mut self.steer,
+                &mut self.trains,
+                &mut self.probe,
+                TrainTick {
+                    target_kbps: self.target,
+                    ceiling_kbps: CEILING,
+                    content_bps: Some(content_bps),
+                    queue_s: 0.0,
+                    padded: self.padding > 0.0,
+                    back_s: 0.0,
+                    arrivals: true,
+                    least: TRAIN_LEAST,
+                    most: TRAIN_MOST,
+                    now: self.now,
+                },
+            );
+            if widened {
+                let step = self.steer.step_to_reading(self.target, CEILING);
+                self.set(step.round());
+            }
+            if let Some(mut run) = run {
+                self.trains.ended = loop {
+                    let bytes = run.bytes;
+                    if let TrainStep::End(end) = run.arrived(bytes, bytes as f64 / (path * 125.0)) {
+                        break Some(end);
+                    }
+                };
+            }
+        }
+
+        /// The largest key frame of such a page and two seconds of its cleanup at the target,
+        /// through the pacer and the path: whether the pacer overflowed, and what the path lost.
+        fn key_frame(&mut self, path: f64) -> (bool, f64) {
+            let (mut now, mut overflowed) = (self.now, false);
+            let (mut queued, mut lost) = (0.0_f64, 0.0);
+            let mut frame = 890_000;
+            self.pacer.note_keyframe(frame, false, now);
+            for ms in 0..2_500 {
+                let mut wire = 0;
+                if ms % 16 == 0 && ms < 2_000 {
+                    for _ in 0..frame / PACKET {
+                        let packet = vec![0u8; PACKET].into();
+                        match self.pacer.send(packet, Class::Video, None, now) {
+                            Verdict::SendNow => wire += PACKET,
+                            Verdict::Queued => {}
+                            _ => overflowed = true,
+                        }
+                    }
+                    frame = (self.target * 125.0 * 0.016) as usize;
+                }
+                let mut out = Vec::new();
+                self.pacer.drain(now, &mut out);
+                wire += out.iter().map(|o| o.data.len()).sum::<usize>();
+                queued = (queued + wire as f64 - path * 0.125).max(0.0);
+                lost += (queued - BUFFER).max(0.0);
+                queued = queued.min(BUFFER);
+                now += 0.001;
+            }
+            (overflowed, lost)
+        }
+    }
+
+    /// Three minutes on a path that stays narrow: what the cut read of it ages, and what the
+    /// trains read holds the target and the padding under it.
+    #[test]
+    fn a_path_read_as_narrow_is_not_climbed_past() {
+        let mut page = Page::cut();
+        page.most = 0.0;
+        for _ in 0..180 {
+            page.tick(NARROW);
+        }
+        assert!(page.most <= DELIVERED, "{} kbps", page.most);
+        assert!(page.target >= 0.7 * NARROW, "{} kbps", page.target);
+        assert!(page.padded_past <= 0.0, "{} bps over", page.padded_past);
+    }
+
+    /// Whenever the path comes back, the target is at its ceiling within three seconds.
+    #[test]
+    fn a_path_that_widens_is_found_within_three_seconds() {
+        for narrow in 20..50 {
+            let mut page = Page::cut();
+            for _ in 0..narrow {
+                page.tick(NARROW);
+            }
+            let took = (1..60).find(|_| {
+                page.tick(100_000.0);
+                page.target >= CEILING
+            });
+            assert!(took.is_some_and(|s| s <= 3), "{took:?} s after {narrow}");
+        }
+    }
+
+    /// A page that sends nothing climbs by its padding alone, and a probe that met a queue on the
+    /// narrow path has the next one wait. A path the trains read as back ends the wait.
+    #[test]
+    fn a_probe_waits_no_longer_on_a_path_that_widened() {
+        for narrow in 1..10 {
+            let mut page = Page::cut();
+            for _ in 0..30 {
+                page.tick(NARROW);
+            }
+            page.target = 1_000.0;
+            page.probe.ended(page.now);
+            for _ in 0..narrow {
+                page.idle(1_000.0);
+                assert_eq!(page.padding, 0.0, "it waits");
+            }
+            let took = (1..60).find(|_| {
+                page.idle(100_000.0);
+                page.padding > 0.0
+            });
+            assert!(took.is_some_and(|s| s <= 4), "{took:?} s after {narrow}");
+        }
+    }
+
+    /// A key frame a page asks for at any time, and the cleanup behind it, overflow neither the
+    /// pacer nor the path: either would ask for the next one, and blur the page each time.
+    #[test]
+    fn a_key_frame_on_a_sharp_page_overflows_nothing() {
+        let mut page = Page::cut();
+        for second in 0..180 {
+            page.tick(NARROW);
+            if second % 9 == 5 {
+                assert_eq!(page.key_frame(NARROW), (false, 0.0), "at {second} s");
+                page.now += 3.0;
+            }
+        }
     }
 }

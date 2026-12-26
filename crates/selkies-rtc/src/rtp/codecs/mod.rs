@@ -68,8 +68,15 @@ use super::packet::{
 };
 use super::params::{CodecParameters, HeaderExtensionParameters};
 
-/// The most a payload carries, leaving the RTP and SRTP headers room under the MTU.
-pub const PACKET_MAX: usize = 1200;
+/// The largest SRTP datagram a frame is cut into: with IPv6 and UDP headers, a TURN channel's, and
+/// what a FlexFEC repair adds, it stays within the 1280 bytes every IPv6 path takes and tunnels
+/// (WireGuard, a relay over QUIC) commonly offer.
+pub const DATAGRAM_MAX: usize = 1200;
+/// What a datagram carries beside its payload at most: the fixed RTP header, every header
+/// extension offered on one packet, a retransmission's original sequence number, and the SRTP tag.
+const OVERHEAD_MAX: usize = 12 + 56 + 2 + 16;
+/// The most a payload carries.
+pub const PACKET_MAX: usize = DATAGRAM_MAX - OVERHEAD_MAX;
 
 /// A frame its packetizer cannot read.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -266,6 +273,24 @@ pub fn assemble(codec: Codec, parts: &[Bytes]) -> Bytes {
         out.extend_from_slice(p);
     }
     Bytes::from(out)
+}
+
+/// Whether an uplink frame decodes without the ones before it, read from its bitstream; an
+/// audio frame always does.
+pub fn is_keyframe(codec: Codec, data: &Bytes) -> bool {
+    match codec {
+        Codec::H264 => h264::split_bitstream(data)
+            .iter()
+            .any(|n| n.first().is_some_and(|b| matches!(b & 0x1F, 5 | 7))),
+        Codec::H265 => h265::is_key(&h264::split_bitstream(data)),
+        // The frame tag's clear lowest bit and the start code after it (RFC 6386 9.1).
+        Codec::Vp8 => {
+            data.first().is_some_and(|b| b & 1 == 0) && data.get(3..6) == Some(&[0x9D, 0x01, 0x2A])
+        }
+        Codec::Vp9 => vp9::is_key(data),
+        Codec::Av1 => av1::obus(data).is_ok_and(|obus| av1::is_key(&obus)),
+        _ => true,
+    }
 }
 
 /// The dynamic payload type of the first video codec the offer carries.

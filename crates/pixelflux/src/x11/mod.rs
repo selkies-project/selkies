@@ -1145,7 +1145,7 @@ fn encode_loop<F>(
 
     // The surface whose picture the session reads through its next encode, and that picture.
     let mut held: Option<(usize, *const u8)> = None;
-    let mut still = crate::still::StillRefresh::default();
+    let mut still = crate::still::StillRefresh::with_max_mib(settings.still_max_mib);
     let mut on_still = controls.still_sink.lock().unwrap().take();
 
     while let Some(frame) = pool.take(|| {
@@ -1171,40 +1171,7 @@ fn encode_loop<F>(
                 drop(pipeline.take());
                 pipeline = Some(X11Pipeline::new(psettings.clone()));
                 if let Some(pl) = &pipeline {
-                    let mut log_msg = format!(
-                        "[X11] Stream settings active -> Res: {}x{} | FPS: {:.1} | Encoder: {}",
-                        psettings.width,
-                        psettings.height,
-                        psettings.target_fps,
-                        pl.encoder_name()
-                    );
-                    let fixed = pl.fixed_rate_control();
-                    let paint_over =
-                        crate::encoders::paint_over_desc(&psettings, fixed, pl.holds_quantizer());
-                    if !pl.codec().is_video() {
-                        log_msg.push_str(&format!(
-                            " | Mode: JPEG | Quality: {}",
-                            psettings.jpeg_quality
-                        ));
-                        if let Some(paint_over) = paint_over {
-                            log_msg.push_str(&format!(" | {paint_over}"));
-                        }
-                    } else {
-                        log_msg.push_str(&format!(
-                            " | Mode: {} | {}",
-                            pl.codec().display(),
-                            crate::encoders::rate_desc(&psettings, fixed, pl.capped())
-                        ));
-                        if let Some(paint_over) = paint_over {
-                            log_msg.push_str(&format!(" | {paint_over}"));
-                        }
-                        log_msg.push_str(&format!(" | Colorspace: {}", pl.colorspace_desc()));
-                    }
-                    log_msg.push_str(&format!(
-                        " | Damage Thresh: {}f | Damage Dur: {}f",
-                        psettings.damage_block_threshold, psettings.damage_block_duration
-                    ));
-                    println!("{}", log_msg);
+                    println!("{}", pl.settings_line(&psettings));
                 }
             }
             pw = fw;
@@ -1250,7 +1217,7 @@ fn encode_loop<F>(
         // SAFETY: the frame's surface maps `len` bytes at `ptr`, held for this frame as its
         // planes are below.
         let buf = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
-        let encode_start_ns = crate::wayland::host::now_ns();
+        let encode_start_ns = crate::clock::now_ns();
         pl.set_link_rate(controls.link_kbps.load(Ordering::Relaxed));
         // SAFETY: the planes belong to the surface this frame holds, which the capture does not
         // touch again until `settle` below returns it, or a later one once the session stops
@@ -2056,7 +2023,7 @@ where
                     height: cap_h,
                     stride,
                     generation: pool.generation(),
-                    captured_ns: crate::wayland::host::now_ns(),
+                    captured_ns: crate::clock::now_ns(),
                     changed,
                     complete: shared.is_some(),
                     planes: use_planes.then(|| &planes_pool[idx] as *const HostPlanes),
@@ -2104,8 +2071,8 @@ pub(crate) mod gpu_test_support {
             target_fps: 60.0,
             video_crf: 25,
             video_streaming_mode: true,
-            encode_node_index: crate::auto_render_node("true")
-                .and_then(|node| crate::render_node_index(&node))
+            encode_node_index: crate::render_node::auto_render_node("true")
+                .and_then(|node| crate::render_node::render_node_index(&node))
                 .unwrap_or(0),
             ..Default::default()
         }
@@ -2175,11 +2142,13 @@ pub(crate) mod gpu_test_support {
     /// the paint-over at 18 armed or not (`paint_over`): uncapped, and capped at a peak of 300 kbit/s
     /// the scroll overflows and then raised to 100 Mbit/s for the still page. For each, the
     /// PSNR-Y of the last picture shown against the page, the frames sent while still and their
-    /// bytes, and the key frames after the first; `None` where the path declines the host.
+    /// bytes, and the key frames after the first. `Err` says why there is nothing to test: no
+    /// root to paint, a path that declines the host, or an encoder that takes no peak under a
+    /// constant quality, as VA-API's do.
     pub(crate) fn capped_crf_codes_again_what_it_coded_bound(
         capture: Capture,
         paint_over: bool,
-    ) -> Option<[(f64, usize, usize, usize); 2]> {
+    ) -> Result<[(f64, usize, usize, usize); 2], &'static str> {
         use crate::encoders::codec::{FRAME_KEY, VIDEO_HEADER_LEN, parse_video_type};
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -2189,8 +2158,7 @@ pub(crate) mod gpu_test_support {
         const H: usize = 360;
         const SCROLL: usize = 120;
         if !paint_root((0x12, 0x12, 0x12)) {
-            println!("no X root this host can paint (xsetroot, $DISPLAY); nothing to capture");
-            return None;
+            return Err("no X root this host can paint (xsetroot, $DISPLAY)");
         }
         let (conn, screen) = x11rb::connect(None).expect("connect");
         let root = conn.setup().roots[screen].root;
@@ -2216,7 +2184,7 @@ pub(crate) mod gpu_test_support {
                 .expect("put done");
             }
         };
-        let run = |capped: bool| -> Option<(f64, usize, usize, usize)> {
+        let run = |capped: bool| -> Result<(f64, usize, usize, usize), &'static str> {
             paint(0);
             let mut s = settings(Codec::H264);
             s.width = W as i32;
@@ -2236,6 +2204,8 @@ pub(crate) mod gpu_test_support {
             let thread = {
                 let controls = controls.clone();
                 std::thread::spawn(move || {
+                    // A path writes to the report its caller binds, as `super::run_capture` does.
+                    let _report = crate::report::enter(&controls.report);
                     let (tid, _rx) = std::sync::mpsc::channel();
                     capture(s, controls, tid, &mut |stripes| {
                         for st in stripes {
@@ -2253,7 +2223,13 @@ pub(crate) mod gpu_test_support {
                 frames.extend(rx.try_iter());
             }
             if thread.is_finished() {
-                return None;
+                assert!(!capped, "the capped capture");
+                return Err("the path declined this host");
+            }
+            if capped && !controls.report.info().capped {
+                controls.stop.store(true, Ordering::Relaxed);
+                thread.join().expect("capture thread");
+                return Err("the encoder takes no peak under a constant quality");
             }
             for t in 1..=SCROLL {
                 paint(t);
@@ -2296,10 +2272,10 @@ pub(crate) mod gpu_test_support {
                 }
             }
             let psnr = 10.0 * (255.0f64 * 255.0 / (mse / (W * H) as f64)).log10();
-            Some((psnr, sent, bytes, keys))
+            Ok((psnr, sent, bytes, keys))
         };
         let plain = run(false)?;
-        Some([plain, run(true).expect("the capped capture")])
+        Ok([plain, run(true)?])
     }
 }
 
@@ -3295,8 +3271,9 @@ mod damage_tests {
 
     /// `x11_ledger_refines_the_still_area_beside_motion` in software (`use_cpu`) or not.
     fn refines_the_still_area_beside_motion(use_cpu: bool) {
-        use crate::cleanup_bench::{psnr_outside, source_luma};
+        use crate::cleanup_bench::psnr_outside;
         use crate::encoders::codec::{Codec, VIDEO_HEADER_LEN};
+        use crate::encoders::source_luma;
         use crate::webcam::decode::{Codec as DecCodec, Decoder, VideoDecoder};
         use x11rb::protocol::xproto::ImageFormat;
         let (w, h) = (512u16, 256u16);
@@ -3332,8 +3309,8 @@ mod damage_tests {
             encode_node_index: if use_cpu {
                 -1
             } else {
-                crate::auto_render_node("true")
-                    .and_then(|node| crate::render_node_index(&node))
+                crate::render_node::auto_render_node("true")
+                    .and_then(|node| crate::render_node::render_node_index(&node))
                     .unwrap_or(0)
             },
             video_streaming_mode: false,

@@ -39,7 +39,7 @@ use smithay::utils::{Physical, Rectangle};
 
 use crate::pipewire::*;
 use crate::wayland::cursor::CursorJob;
-use crate::wayland::host::{CursorSprite, FrameSink, HostCpuFrame, HostFrame, now_ns, trace};
+use crate::wayland::host::{CursorSprite, FrameSink, HostCpuFrame, HostFrame, trace};
 
 const FOURCC_XR24: u32 = 0x3432_5258;
 const FOURCC_AR24: u32 = 0x3432_5241;
@@ -247,7 +247,7 @@ pub fn note_host_motion(motion: u64) {
     if sent.len() == HOST_MOTIONS_KEPT {
         sent.pop_front();
     }
-    sent.push_back((motion, now_ns()));
+    sent.push_back((motion, crate::clock::now_ns()));
 }
 
 /// The newest motion number of `sent` handed over at or before `stamp`; 0 before any.
@@ -371,7 +371,8 @@ struct Shared {
     cfg: Mutex<StreamConfig>,
     negotiated: Mutex<Option<Negotiated>>,
     buffers: Mutex<Vec<BufferSlot>>,
-    /// Bumped on every renegotiation; a release naming an older generation is ignored.
+    /// The generation of the buffers, new on every format (`next_generation`); a release naming
+    /// another generation is ignored.
     generation: AtomicU64,
     state: AtomicI32,
     errored: AtomicBool,
@@ -644,7 +645,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     if id != SPA_PARAM_FORMAT {
         return;
     }
-    shared.generation.fetch_add(1, Ordering::AcqRel);
+    next_generation(&shared.generation);
     if param.is_null() {
         *shared.negotiated.lock().unwrap() = None;
         shared.sink.set_stream_size(None);
@@ -696,6 +697,44 @@ unsafe fn unusable_memory(buf: &SpaBuffer) -> Option<u32> {
     (0..buf.n_datas as usize)
         .map(|i| unsafe { (*buf.datas.add(i)).type_ })
         .find(|&t| t != SPA_DATA_MEMFD && t != SPA_DATA_DMABUF)
+}
+
+/// Every generation taken so far, by any stream.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Move a stream to a new generation of its buffers, on each format it negotiates, and return
+/// it. A frame carries the generation it was published under, and only a release naming the
+/// stream's current one returns a buffer (`release_target`).
+///
+/// Generations are drawn from one counter for the whole process rather than counted per
+/// stream. A stream that replaces another (after a lost PipeWire connection or a stream
+/// error) would otherwise start over at the same numbers, and a frame kept from the old
+/// stream, released later, would return the new stream's buffer in the same slot while that
+/// buffer's frame is still being read. The counter cannot come near `u64::MAX`, the
+/// generation a detached copy carries.
+fn next_generation(stream: &AtomicU64) -> u64 {
+    let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    stream.store(generation, Ordering::Release);
+    generation
+}
+
+/// The buffer a release of a frame published under `generation` from `slot` hands back: the
+/// slot's, marked no longer held, when `generation` is the stream's `current` one and the slot
+/// is held; `None` for anything else, which the release then leaves alone.
+fn release_target(
+    buffers: &mut [BufferSlot],
+    current: u64,
+    generation: u64,
+    slot: usize,
+) -> Option<*mut PwBuffer> {
+    if generation != current {
+        return None;
+    }
+    let s = buffers
+        .get_mut(slot)
+        .filter(|s| s.held && !s.pw.is_null())?;
+    s.held = false;
+    Some(s.pw)
 }
 
 /// Keep a buffer the stream was given. A buffer of memory the stream cannot read fails the
@@ -1045,7 +1084,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     };
     // Take everything queued: cursor-only buffers go straight back, and of several frames
     // only the newest is worth publishing.
-    let arrival = now_ns();
+    let arrival = crate::clock::now_ns();
     let period_ns = 1_000_000_000_000 / i64::from(shared.cfg.lock().unwrap().fps_milli.max(1000));
     let mut newest: Option<ptr::NonNull<PwBuffer>> = None;
     loop {
@@ -1083,7 +1122,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     let idx = unsafe { (*newest).user_data } as usize;
     let generation = shared.generation.load(Ordering::Acquire);
     let pts = header_pts(buf);
-    let arrival = now_ns();
+    let arrival = crate::clock::now_ns();
     let (stamp_ns, refusal) = shared
         .stamps
         .lock()
@@ -1319,14 +1358,11 @@ impl PwStream {
 
     /// Return a published frame's buffer to the compositor.
     pub fn release(&self, generation: u64, slot: usize) {
-        if generation != self.shared.generation.load(Ordering::Acquire) {
-            return;
-        }
         self.core.locked(|| {
             let mut buffers = self.shared.buffers.lock().unwrap();
-            if let Some(s) = buffers.get_mut(slot).filter(|s| s.held && !s.pw.is_null()) {
-                s.held = false;
-                unsafe { (self.shared.api.stream_queue_buffer)(self.stream, s.pw) };
+            let current = self.shared.generation.load(Ordering::Acquire);
+            if let Some(pw) = release_target(&mut buffers, current, generation, slot) {
+                unsafe { (self.shared.api.stream_queue_buffer)(self.stream, pw) };
             }
         });
     }
@@ -1473,6 +1509,36 @@ mod tests {
         );
         let mut second = [block(SPA_DATA_DMABUF), block(1)];
         assert_eq!(unsafe { unusable_memory(&buffer(&mut second)) }, Some(1));
+    }
+
+    /// A frame kept from a stream that was replaced (a lost PipeWire connection, a stream
+    /// error) is released after the new stream has published frames of its own: it must leave
+    /// the new stream's buffers alone, while the new stream's own frames are released, and a
+    /// frame from before a renegotiation within one stream is still ignored.
+    #[test]
+    fn a_frame_kept_from_a_replaced_stream_releases_no_buffer_of_its_replacement() {
+        let replaced = AtomicU64::new(0);
+        let kept = next_generation(&replaced);
+        let replacement = AtomicU64::new(0);
+        let current = next_generation(&replacement);
+        let pw = ptr::NonNull::<PwBuffer>::dangling().as_ptr();
+        let mut buffers = vec![BufferSlot {
+            pw,
+            held: true,
+            ..BufferSlot::default()
+        }];
+        assert_eq!(
+            release_target(&mut buffers, current, kept, 0),
+            None,
+            "the replaced stream's frame names no generation of the new stream"
+        );
+        assert!(buffers[0].held);
+        assert_eq!(release_target(&mut buffers, current, current, 0), Some(pw));
+        assert!(!buffers[0].held);
+        let renegotiated = next_generation(&replacement);
+        buffers[0].held = true;
+        assert_eq!(release_target(&mut buffers, renegotiated, current, 0), None);
+        assert!(buffers[0].held);
     }
 
     /// A cursor meta lands at the display's union-layout origin plus its stream position

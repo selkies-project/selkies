@@ -95,13 +95,14 @@
  * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, `pagePing`,
  * answered with `pagePong` (lib/page-ping.ts), and
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
- * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`,
+ * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`, `streamTransport`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
  * `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts), `trackpadModeUpdate`,
  * `clipboardContentUpdate`, the clipboard preview of lib/clipboard-sync.ts,
  * `fileUpload`, `displayRefresh` (the display's measured refresh,
- * lib/display-refresh.ts), `toggleDashboard`, and `toggleTouchGamepad`. The
+ * lib/display-refresh.ts), `toggleDashboard` (with `keyboard` where the
+ * keyboard goes to the dashboard), and `toggleTouchGamepad`. The
  * `window` globals it publishes for the dashboards and the tests are
  * `webrtcInput` (the Input handler), `fps`, `displayRefreshRate` (the same
  * refresh, null until measured), `videoChunksReceived`, `videoDivertOn`, `videoStripeRows`
@@ -142,10 +143,11 @@ import {
   localClipboardBlocker,
   createDeferredClipboardWriter,
   clipboardPreviewMessage,
-  digestedPayload
+  digestedPayload,
+  keepClipboardCrlf
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, centeredOffset, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
@@ -155,15 +157,17 @@ import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
 import { installAuthGuard } from './lib/auth-guard.ts';
 import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
-import { urlFragmentKeyword } from './lib/page-url.ts';
-import { titleFromSettings } from './lib/page-title.ts';
+import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
+import { nameStream, titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
-import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
+import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
+import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived, holdSetting, type HoldKeys } from './lib/held-settings.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream, selectedDisplayId, rememberSelectedDisplay, isDisplayId, webTransportBar } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -176,6 +180,12 @@ import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 // The decode gate, likewise by source, for the worker's own copy of it.
 import decodeGateSource from './lib/decode-gate.ts?raw';
 import decodePaceSource from './lib/decode-pace.ts?raw';
+import opusModuleSource from './lib/opus-module.ts?raw';
+// The session socket over WebTransport, by source, for the socket worker, and
+// the module it imports ahead of it.
+import webTransportRepairSource from './lib/webtransport-repair.ts?raw';
+import webTransportSocketSource from './lib/webtransport-socket.ts?raw';
+import type { WebTransportOutcome } from './lib/webtransport-socket.ts';
 import { createStripeClock } from './lib/stripe-clock.ts';
 import { createChunkStamp } from './lib/chunk-stamp.ts';
 import { createFrameFit } from './lib/fit-frame.ts';
@@ -187,6 +197,7 @@ import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
 import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { offerCopiedFiles } from './lib/copied-files.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import type { ClipboardDigest, ClipboardSkip, LocalClipboardSender } from './lib/clipboard-sync.ts';
@@ -211,8 +222,9 @@ installSessionCookie();
 /**
  * Best-effort local keyboard layout, `null` while unknown (and then omitted from
  * settings). Resolved once at script init so it is ready by the time the socket
- * connects; a probe that lands after the initial SETTINGS payload sends the
- * hint on its own, and never from a shared viewer, which pushes no settings.
+ * connects; a probe that lands after the initial SETTINGS payload has another
+ * sent, whole, since one that names no display is the primary's; never from a
+ * shared viewer, which pushes no settings.
  * One that lands earlier rides that payload instead (`initialSettingsSent`):
  * sent alone, it would be the first settings the server sees and start the
  * stream ahead of the payload the session waits to build, full color and all.
@@ -226,6 +238,8 @@ const keyboardLayoutProbe = detectKeyboardLayout().then((layout: string | null):
 
 /** Timestamp of the newest Opus frame handed to the decoder; `null` before RED starts. */
 let lastAudioTs: number | null = null;
+/** Whether the next RED packet is a new socket's first: one that is not newer than `lastAudioTs` starts a count of its own. */
+let audioSocketNew = false;
 /**
  * Bit of an audio message's second byte that marks where the server's stream
  * pauses. Alone, `[0x01, AUDIO_QUIET]` carries no Opus and is sent where a
@@ -260,7 +274,8 @@ function audioTsNewer(a: number, b: number): boolean {
  * timestamp is `pts - tsOffset`. Every frame is decoded at most once, in
  * order: any block newer than the last one already played is taken, so a
  * redundant copy fills the gap left by a dropped primary. The first RED packet
- * anchors on its primary without replaying its redundancy.
+ * anchors on its primary without replaying its redundancy, and so does a new
+ * socket's where a server started again counts from zero.
  * @param arrayBuffer The whole binary message, type byte included.
  * @returns Opus frames in decode order; empty for a malformed packet.
  */
@@ -293,6 +308,8 @@ function extractOpusFrames(arrayBuffer: ArrayBuffer): ArrayBuffer[] {
     pos += lens[i];
   }
   blocks.push({ ts: pts, buf: arrayBuffer.slice(pos) });
+  if (audioSocketNew && lastAudioTs !== null && !audioTsNewer(pts, lastAudioTs)) lastAudioTs = null;
+  audioSocketNew = false;
   if (lastAudioTs === null) {
     lastAudioTs = pts;
     return [blocks[blocks.length - 1].buf];
@@ -311,12 +328,12 @@ function extractOpusFrames(arrayBuffer: ArrayBuffer): ArrayBuffer[] {
  * closure state of one session; the public surface is the `window` contract
  * described in the module docblock.
  */
-export default function websockets(): void {
+export default function websockets(overWebTransport: boolean): void {
 installConsoleDiagnostics();
 window.selkiesCollectTransportDiagnostics = (): Promise<Record<string, unknown>> => {
   const latest = window.stream_stats?.latest ?? null;
   return Promise.resolve({
-    transport: 'websockets',
+    transport: webTransportOn ? 'webtransport' : 'websockets',
     fps: window.fps ?? null,
     rtt_ms: latest?.rtt_ms ?? null,
     throttled: latest?.throttled ?? null,
@@ -328,6 +345,14 @@ let isSecondaryDisplayConnected = false;
 /** Display rectangles (+ per-page scale) from the last DISPLAY_CONFIG_UPDATE. */
 let latestDisplayLayouts: DisplayLayouts | null = null;
 let audioDecoderWorker: Worker | null = null;
+/** When `audioDecoderWorker` was started, by `performance.now()`. */
+let audioDecoderStartedAt = 0;
+/** How long an audio decoder worker runs before an error in it says nothing of the one before. */
+const AUDIO_DECODER_PROVEN_MS = 60000;
+/** Audio decoder workers of this connection that failed one after another, each within `AUDIO_DECODER_PROVEN_MS` of its start. */
+let audioDecoderFailures = 0;
+/** Whether audio can be decoded here: the page's policy allows the worker, and it did not fail again after its restart on this connection. */
+const audioDecodable = (): boolean => !workersBlocked() && audioDecoderFailures < 2;
 /** Whether the log already says audio stays off under a policy refusing workers. */
 let audioRefusedNoted = false;
 let canvas: HTMLCanvasElement | null = null;
@@ -349,7 +374,7 @@ interface SocketClose {
 /** A JSON message from the server on the session socket, by its `type`. */
 /** The JSON messages the server sends over the socket, by `type`. */
 const SERVER_MESSAGE_TYPES: readonly string[] = ['stream_info', 'stream_stats', 'display_settings', 'server_settings',
-  'server_apps', 'print_document', 'file_dialog', 'media_player', 'pipeline_status', 'stream_resolution'];
+  'server_apps', 'print_document', 'file_dialog', 'clipboard_files', 'media_player', 'pipeline_status', 'stream_resolution'];
 
 /**
  * Whether a parsed socket message is one the server sends: a known `type`
@@ -369,6 +394,7 @@ function isServerMessage(value: unknown): value is ServerMessage {
     case 'pipeline_status': return true;
     case 'print_document': return typeof value.name === 'string' && typeof value.size_bytes === 'number';
     case 'file_dialog': return typeof value.id === 'string';
+    case 'clipboard_files': return Array.isArray(value.files);
     case 'media_player': return typeof value.state === 'string';
     case 'stream_resolution': return dimension(value.width) && dimension(value.height);
     default: return false;
@@ -392,10 +418,11 @@ function asSessionSocket(socket: unknown): unknown {
 type ServerMessage =
   | { type: 'stream_info'; info: StreamInfo }
   | { type: 'stream_stats'; stats: StreamSample }
-  | { type: 'display_settings' | 'server_settings'; settings: Record<string, ServerSettingEntry> }
+  | { type: 'display_settings' | 'server_settings'; displayId?: string; settings: Record<string, ServerSettingEntry> }
   | { type: 'server_apps'; apps?: unknown }
   | ({ type: 'print_document' } & PrintDocument)
   | { type: 'file_dialog'; id: string }
+  | { type: 'clipboard_files'; files: unknown[] }
   | { type: 'media_player'; state: string }
   | { type: 'pipeline_status'; video?: boolean; audio?: boolean }
   | { type: 'stream_resolution'; displayId?: string; width: number | string; height: number | string };
@@ -420,6 +447,8 @@ type SocketWorkerMessage =
   | { type: 'buffered'; amount: number }
   | { type: 'audioTick' | 'open' | 'error' }
   | { type: 'pagePong'; key: number }
+  | { type: 'webtransport'; outcome: WebTransportOutcome }
+  | { type: 'silence'; silent: boolean }
   | ({ type: 'close' } & SocketClose);
 
 /** A decoded JPEG stripe: a frame or a bitmap, closed once drawn, or an image, which has nothing to close. */
@@ -427,6 +456,79 @@ type StripeImage =
   | (VideoFrame & { width?: undefined; height?: undefined })
   | (ImageBitmap & { displayWidth?: undefined; displayHeight?: undefined })
   | (HTMLImageElement & { displayWidth?: undefined; displayHeight?: undefined; close?: undefined });
+
+/**
+ * The worker in which the entry page began a session ahead of the core, for the
+ * first socket to load itself into; one that asks for anything else ends it.
+ */
+function takeEarlySession(ask: WebTransportAsk | undefined): Worker | null {
+  const early = window.__SELKIES_SESSION__;
+  // Told to one that is not there yet, too.
+  window.__SELKIES_SESSION__ = null;
+  if (!early) return null;
+  if (ask && !ask.trial && ask.offer === early.offer && Object.keys(ask.headers).length === 0) return early.worker;
+  early.worker.terminate();
+  return null;
+}
+
+/** The number of the ping `WorkerWebSocket.drained` sends, which no page's has. */
+const DRAIN_PING = -1;
+
+/** What the socket worker asks the server for a WebTransport session with (`openWebTransport`). */
+interface WebTransportAsk {
+  /** `/api/webtransport` on the page's own origin, with the query of the socket's URL. */
+  offer: string;
+  headers: Record<string, string>;
+  /** How long the session may take to open, in ms. */
+  patience: number;
+  /** Whether this page has had one: a server not reached is then waited for rather than asked for a WebSocket. */
+  again: boolean;
+  /** Whether the session is a trial beside the socket in use: it has to show that its path holds, then waits for `take`, and no WebSocket is opened for it. */
+  trial?: boolean;
+}
+
+/**
+ * Whether a session has opened on this page, whether its socket is one now,
+ * and how many attempts in a row came to nothing: an offer whose session did
+ * not open, or one that was cut before it had held for RECONNECT_STABLE_MS, as
+ * a network cuts it that lets a handshake through and little after it.
+ */
+let webTransportOpened = false;
+let webTransportOn = false;
+let webTransportFailed = 0;
+/** Whether the socket opened last asked for a session first. */
+let webTransportAsked = false;
+/**
+ * Whether the server's mode is WebTransport, what the last attempt at a session
+ * came to, and whether the socket was closed here to go from one transport to
+ * the other, whose successor then opens at once.
+ */
+let webTransportWanted = overWebTransport;
+let webTransportOutcome: WebTransportOutcome | null = null;
+let changingTransport = false;
+
+/** How long a WebTransport session may take to open before the WebSocket is opened instead. */
+const WEBTRANSPORT_PATIENCE_MS = 1500;
+/** The longest an attempt at one takes, its offer and twice that patience (`openWebTransport`). */
+const WEBTRANSPORT_ATTEMPT_MS = 6000;
+/**
+ * How long a page that fell back to the WebSocket waits before it tries a
+ * session beside it (`planTrial`), twice as long after each trial up to the
+ * longest wait. Only a session that held for WEBTRANSPORT_HELD_MS starts the
+ * waits over, so a network that keeps cutting them has the page go over less
+ * and less often.
+ */
+const WEBTRANSPORT_TRIAL_MS = 10_000;
+const WEBTRANSPORT_TRIAL_MAX_MS = 600_000;
+const WEBTRANSPORT_HELD_MS = 300_000;
+let webTransportWait = WEBTRANSPORT_TRIAL_MS;
+/** How long the socket gone over from may take to say it has nothing more to send, and how long its stream may run on beside the next one's. */
+const GO_OVER_DRAIN_MS = 1000;
+const GO_OVER_MS = 3000;
+/** How soon a socket is asked for again beside a silent session, where the server was not reached. */
+const BESIDE_AGAIN_MS = 500;
+/** The clipboard contents being sent, whose pieces all have to go down one socket. */
+let clipboardSends = 0;
 
 /**
  * The session socket as the client drives it: a `WebSocket`, or the
@@ -461,6 +563,8 @@ interface SessionSocket {
   resetVideoAck?(): void;
   /** Has the worker send a page's ping, numbered on its own counter. */
   ping?(key: number): void;
+  /** Told that a WebTransport session went silent, or speaks again. */
+  onsilence?: ((silent: boolean) => void) | null;
 }
 let websocket: SessionSocket | null;
 const pagePings = createPagePings();
@@ -504,6 +608,11 @@ function playbackPaused(): boolean {
 let audioWorkletNode: AudioWorkletNode | null;
 let audioGainNode: GainNode;
 let currentVolume = 1.0;
+/** The highest sample played, after the volume, since `onPageLeave` last took it, and what waits for the worklet's next report of it. */
+let peakPlayed = 0;
+let peakReported: (() => void) | null = null;
+/** Whether an embedder muted playback (`setMute`); a volume it sets ends that. */
+let playbackMuted = false;
 let audioWorkletProcessorPort: MessagePort | null;
 window.currentAudioBufferSize = 0;
 /**
@@ -556,11 +665,21 @@ let sinkPlayRefused = false;
  * cssText every frame.
  */
 let canvasGeomDirty = true;
-let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number; at: number }[] = [];
+let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number; order: number; at: number }[] = [];
+/** Numbers the JPEG stripes this page decodes as they arrive, which is the order a row's are drawn in: frame ids start over with every stream. */
+let jpegStripesArrived = 0;
+/**
+ * The newest JPEG stripe of each row the page took itself, as it came, oldest
+ * first. A still screen sends a row once, so what came before the video worker
+ * was ready is handed over as its divert turns on.
+ */
+const jpegStripesTaken = new Map<number, ArrayBuffer>();
 /** JPEG stripes handed to a decoder that have not reached the queue yet. */
 let jpegStripeDecodesPending = 0;
 let isVideoPipelineActive = true;
 let isAudioPipelineActive = true;
+/** Audio paused only because this page streamed the second display; restored on primary. */
+let audioPausedForSecondary = false;
 let isMicrophoneActive = false;
 let isWebcamActive = false;
 let isGamepadEnabled: boolean;
@@ -622,20 +741,26 @@ let webcamMaxBitrate: number | undefined;
 let preferredWebcamDeviceId: string | null = null;
 let displayId = 'primary';
 let displayPosition = 'right';
+/** This page switched to the second display in the same window; it keeps its own density
+ * instead of the separate-window secondary's copy of the primary's published scale. */
+let sameWindowSecondary = false;
 /**
- * Stored settings sent to the server only beside the explicit-choice marker a
- * dashboard writes when the user picks them. The core stores every value it
- * applies, so an unmarked one may be the echo of a default an older dashboard
- * derived under rules it no longer runs, which sent at connect would set the
- * server's cleanup against what the dashboard shows, or of the threads the
- * server defaulted for the encoder the display ran, which sent would pin them
- * through a later encoder change. One this page's dashboard
- * posted is its own, derived under the rules it runs now, and goes whatever
- * the marker (`postedExplicitOnly`).
+ * Stored settings sent to the server only where they are a choice
+ * (`storedChoice`): picked by the user, or the display's while the tab holds
+ * it. The core stores every value it applies, so another one may be the echo
+ * of a default an older dashboard derived under rules it no longer runs, which
+ * sent at connect would set the server's cleanup against what the dashboard
+ * shows, or of the threads the server defaulted for the encoder the display
+ * ran, which sent would pin them through a later encoder change. One this
+ * page's dashboard posted is its own, derived under the rules it runs now, and
+ * goes whatever the marker (`postedExplicitOnly`).
  */
 const EXPLICIT_ONLY_SETTINGS = ['use_paint_over_quality', 'cpu_encode_threading'];
 /** The explicit-only settings this page's dashboard has posted. */
 const postedExplicitOnly = new Set();
+/** Whether a stored setting is sent to the server. */
+const sendsStored = (key: string): boolean => !EXPLICIT_ONLY_SETTINGS.includes(key) || storedChoice(prefixedStorageKey, key) !== null
+    || (postedExplicitOnly.has(key) && !isHeldSetting(prefixedStorageKey, key));
 
 const PER_DISPLAY_SETTINGS = [
     'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
@@ -647,8 +772,8 @@ const PER_DISPLAY_SETTINGS = [
 ];
 let micStream: MediaStream | null = null;
 /**
- * The microphone start waiting on getUserMedia, which a permission prompt holds
- * for as long as the user takes, as `{withdrawn}`: a stop meanwhile withdraws it.
+ * The microphone start under way, which a permission prompt holds for as long
+ * as the user takes, as `{withdrawn}`: a stop meanwhile withdraws it.
  */
 let micPending: { withdrawn: boolean; } | null = null;
 let micAudioContext: AudioContext | null = null;
@@ -664,6 +789,13 @@ const MIC_BITRATE = 32000;
  */
 let currentSink = '';
 let preferredInputDeviceId: string | null = null;
+/**
+ * The microphone last captured, which the browser may have let the user choose
+ * in its own prompt. A start the page makes by itself (a reconnect, the
+ * session's demand) opens it again, or the default one where it is gone; a press
+ * of the control forgets it.
+ */
+let lastInputDeviceId: string | undefined;
 let preferredOutputDeviceId: string | null = null;
 let metricsIntervalId: number | null = null;
 let backpressureIntervalId: number | null = null;
@@ -682,6 +814,8 @@ let socketOpenedAt = 0;
 let entryPageValidators: string | null = null;
 /** Opens a new session socket with every handler bound; set by initWebsockets. */
 let reopenSessionSocket: (() => void) | null = null;
+/** Initializes the playback audio pipeline for a switch back to the primary display; set by initWebsockets. */
+let resumeAudioForPrimaryDisplay: (() => void) | null = null;
 /**
  * First in-place reconnect after a drop, doubled per attempt up to
  * RECONNECT_MAX_MS: an attempt is one GET while the server is away, so a
@@ -771,6 +905,8 @@ const AUDIO_RELAY_CEILING_MS = 80;
  */
 type AudioPath = 'wide' | 'narrowed' | 'starved';
 const AUDIO_PATH_HOLD_MS = 1000;
+/** How long a socket's sound has to be still before the next one's is taken whatever its packets say. */
+const AUDIO_LINE_OVER_MS = 60;
 const AUDIO_STARVED_CEILING_MS = 270;
 /** When the page's own reader last joined a piece marked starved, and narrowed (the socket worker keeps its own). */
 let pageStarvedAt = -Infinity, pageNarrowedAt = -Infinity;
@@ -835,6 +971,8 @@ let handleResizeUI_globalRef: (() => void) | null = null;
 /** One stripe's decoder and what it is waiting on. */
 interface StripeDecoder {
   decoder: VideoDecoder;
+  /** What the decoder is configured with, once the engine has taken it. */
+  config: VideoDecoderConfig | null;
   /** Chunks that arrived before the decoder was configured. */
   pendingChunks: EncodedVideoChunkInit[];
   width: number;
@@ -849,13 +987,6 @@ interface StripeDecoder {
  * carry, which for a full frame is always 0.
  */
 let vncStripeDecoders: Record<string, StripeDecoder> = {};
-/**
- * A stripe is stale only when it trails the last drawn id by at most this
- * many frames. The id is a uint16, so a larger modular gap means the row sat
- * static for a long time or the id wrapped; drawing such a stripe avoids
- * wedging the row for up to half the id space.
- */
-const JPEG_STRIPE_REORDER_WINDOW = 256;
 let stripeDecodeSoftErrors: Record<string, { count: number; last: number }> = {};
 let wakeLockSentinel: WakeLockSentinel | null = null;
 let currentEncoderMode = 'h264enc';
@@ -871,12 +1002,15 @@ let serverWayland = false;
 let serverFingerScroll = false;
 /** Whether the session takes a pen's pressure, tilt and eraser (the display config's `pen`). */
 let serverPen = false;
+/** Whether the session takes fingers as a touchscreen's contacts (the display config's `touch`). */
+let serverTouch = false;
 /** Whether the session's gamepad slots take a pad's motion (the display config's `gamepad_motion`). */
 let serverGamepadMotion = false;
 /** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
 function streamDensity(): number {
   return streamDensityOf({ useCssScaling, localScale: scalingDPI / 96, manual: window.manual_resolution,
-                           displayId, layouts: latestDisplayLayouts, shared: isSharedMode, wayland: serverWayland });
+                           displayId: sameWindowSecondary ? 'primary' : displayId, layouts: latestDisplayLayouts,
+                           shared: isSharedMode, wayland: serverWayland });
 }
 /** The density the last request was built on; a change re-requests on a secondary. */
 let appliedStreamDensity = 0;
@@ -1029,7 +1163,7 @@ let use_browser_cursors = true;
  */
 function applyEffectiveCursorSetting(): void {
     const userPreference = use_browser_cursors;
-    const isMultiMonitorActive = (displayId === 'display2' || (displayId === 'primary' && isSecondaryDisplayConnected));
+    const isMultiMonitorActive = (displayId !== 'primary' || (displayId === 'primary' && isSecondaryDisplayConnected));
     const finalSetting = isMultiMonitorActive ? true : userPreference;
     if (window.webrtcInput && typeof window.webrtcInput.setUseBrowserCursors === 'function') {
         console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
@@ -1180,22 +1314,36 @@ const authToken = getSessionToken();
  * roles. A session token riding the hash beside it is not part of the keyword.
  */
 const hash = urlFragmentKeyword();
-if (hash.startsWith('#display2')) {
-    displayId = 'display2';
-    const parts = hash.split('-');
-    if (parts.length > 1) {
-        const position = parts[1];
-        if (['left', 'right', 'up', 'down'].includes(position)) {
-            displayPosition = position;
-        }
+const hashDisplay = /^#display([2-9]\d*)(?:-(left|right|up|down|duplicate|shared))?/.exec(hash);
+const hashDisplayShared = hashDisplay?.[2] === 'shared';
+const queryDisplay = queryDisplayId();
+const viewOnlyQuery = queryViewOnly();
+if (hashDisplay) {
+    displayId = `display${hashDisplay[1]}`;
+    if (hashDisplay[2] && !hashDisplayShared) displayPosition = hashDisplay[2];
+} else if (queryDisplay) {
+    displayId = queryDisplay;
+} else if (hash === '') {
+    const stored = selectedDisplayId();
+    if (stored && isDisplayId(stored) && stored !== 'primary') {
+        // A tab that switched displays in place keeps its monitor on reload
+        // without carrying a display keyword in the URL.
+        displayId = stored;
+        displayPosition = 'right';
+        sameWindowSecondary = true;
     }
 }
+audioPausedForSecondary = displayId !== 'primary';
 
+if (viewOnlyQuery) {
+    detectedSharedModeType = 'shared';
+    playerInputTargetIndex = undefined;
+}
 if (authToken) {
     isTokenAuthMode = true;
     console.log("Client is running in Token Authentication mode.");
 } else {
-    if (hash === '#shared') {
+    if (hash === '#shared' || hashDisplayShared) {
         detectedSharedModeType = 'shared';
         playerInputTargetIndex = undefined;
     } else if (hash === '#player2') {
@@ -1218,6 +1366,12 @@ let sharedClientState = 'idle';
 let sharedVideoPaused = false;
 let isSharedMode = detectedSharedModeType !== null;
 /**
+ * Whether this page plays the session's audio. The page a controller streams a
+ * second display on leaves it to the primary's page, open in the same browser;
+ * a viewer hears the session whichever display its link names.
+ */
+const playsAudio = (): boolean => displayId === 'primary' || isSharedMode;
+/**
  * Whether the server executes `cmd,` messages, mirroring its `command_enabled`
  * setting; true until a server_settings payload says otherwise, so a server
  * that never advertises the key leaves commands enabled.
@@ -1227,27 +1381,14 @@ let serverCommandEnabled = true;
 if (isSharedMode) {
   console.log(`Client is running in ${detectedSharedModeType} mode.`);
 }
-if (displayId === 'display2') {
-    console.log("Client is running in Secondary Display mode.");
+if (displayId !== 'primary') {
+    console.log(`Client is running in Secondary Display mode (${displayId}).`);
 }
 window.onload = (): void => {
   'use strict';
 };
 
 const storageAppName = getStorageAppName();
-/**
- * localStorage write that degrades a full or unavailable store to a warning
- * instead of throwing QuotaExceededError into the caller.
- * @param key
- * @param value
- */
-const safeSetItem = (key: string, value: string): void => {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch (e) {
-    console.warn(`Selkies: could not persist '${key}' to localStorage:`, e);
-  }
-};
 
 /**
  * Storage key of the software-decode preference. A hardware H.264 decoder can
@@ -1681,8 +1822,16 @@ function followDecodePace(fps: number | null): void {
     rememberDecodePace(decodePaceStream, fps, livePath);
   }
 }
+/** Whether the page's own decoder, not the video worker's, had the stream at the last second closed. */
+let pagePaced = true;
 setInterval((): void => {
-  if (decodeInWorker || !isVideoEncoder(currentEncoderMode)) return;
+  const pageDecodes = !decodeInWorker || workerDecodeFailed;
+  if (pageDecodes !== pagePaced) {
+    // The decoder taking over starts from the pace asked for, or nothing would lift it.
+    pagePaced = pageDecodes;
+    resetDecodersPace(decodePace);
+  }
+  if (!pageDecodes || !isVideoEncoder(currentEncoderMode)) return;
   const fps = pagePace.second();
   if (fps !== undefined) followDecodePace(fps);
 }, 1000);
@@ -1844,6 +1993,7 @@ function describeClient(): void {
   const decodePathConfirmed = !jpeg && (preferSoftwareDecode || decode.hardware === false || decode.format !== undefined);
   if (decodePathConfirmed) reconcileDecodePacePath(verdict.decoder);
   streamStats.setClient(Object.assign({
+    transport: webTransportOn ? 'webtransport' as const : 'websockets' as const,
     codec: codecOfEncoder(currentEncoderMode) || currentEncoderMode,
     resolution: canvas && canvas.width > 0 ? `${canvas.width}x${canvas.height}` : '',
     sink: currentSink.split(/ \u2014 |; /)[0].replace(/\.$/, ''),
@@ -1938,7 +2088,7 @@ let rateControlMode = 'cbr';
  */
 const prefixedStorageKey = (key: string): string => {
   const prefixedKey = `${storageAppName}_${key}`;
-  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+  return screenScopedKey(key, (displayId !== 'primary' && PER_DISPLAY_SETTINGS.includes(key))
     ? `${prefixedKey}_${displayId}` : prefixedKey);
 };
 /**
@@ -1963,7 +2113,7 @@ const setParam = (key: string, value: number | boolean | string | null | undefin
   if (value === null || value === undefined) {
     window.localStorage.removeItem(finalKey);
   } else {
-    safeSetItem(finalKey, value.toString());
+    storeItem(finalKey, value.toString());
   }
 };
 /** Stores an integer setting; `null` removes the key. */
@@ -1988,21 +2138,20 @@ const setStringParam = (key: string, value: string | number | null | undefined):
 /**
  * An encoder a fallback chose (the pre-flight's JPEG, a refusal-ladder rung, a
  * crash-ladder step) is stored where a pick is, since the payloads and both
- * dashboards' menus read that key, but the pick it replaced is kept under
- * `ENCODER_PICK_KEY` (empty for none) and the tab that took it is marked in
- * its own sessionStorage. The fallback holds for that tab, whose reloads keep
- * it, the crash ladder's among them; any other tab or later visit puts the
- * pick back and decides afresh, so a fallback taken for a fault that has since
- * cleared never outlives the tab that took it. It is sent beside
+ * dashboards' menus read that key, but the pick it replaced is kept under the
+ * `encoderPick` key of `holds` (empty for none) and the tab that took it is
+ * marked in its own sessionStorage. The fallback holds for that tab, whose
+ * reloads keep it, the crash ladder's among them; any other tab or later visit
+ * puts the pick back and decides afresh, so a fallback taken for a fault that
+ * has since cleared never outlives the tab that took it. It is sent beside
  * `encoderFallback`, so the server keeps it to this display and seeds no later
  * page or session with it. The tab's mark says when and why (`fallbackStamp`).
+ * The keys are those of the display the page is on now.
  */
-const HOLD_KEYS = holdKeys(prefixedStorageKey, storageAppName);
-const ENCODER_PICK_KEY = HOLD_KEYS.encoderPick;
-const FALLBACK_TAB_KEY = HOLD_KEYS.fallbackTab;
+const holds = (): HoldKeys => holdKeys(prefixedStorageKey, storageAppName);
 /** Whether the stored encoder is a fallback rather than the user's pick. */
 function encoderIsFallback(): boolean {
-  try { return window.localStorage.getItem(ENCODER_PICK_KEY) !== null; } catch (e) { return false; }
+  try { return window.localStorage.getItem(holds().encoderPick) !== null; } catch (e) { return false; }
 }
 /**
  * Stores `encoder` as this tab's fallback, keeping the pick it replaces.
@@ -2011,20 +2160,18 @@ function encoderIsFallback(): boolean {
  */
 function storeFallbackEncoder(encoder: string, why: string): void {
   try {
-    if (window.localStorage.getItem(ENCODER_PICK_KEY) === null) {
-      safeSetItem(ENCODER_PICK_KEY, getStringParam('encoder', ''));
-    }
-    window.sessionStorage.setItem(FALLBACK_TAB_KEY, fallbackStamp(why));
+    holdSetting(prefixedStorageKey, 'encoder', encoder);
+    keepForReload('sessionStorage', holds().fallbackTab, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
-  setStringParam('encoder', encoder);
 }
 /** Stores `pick` as the user's own encoder, ending any fallback. */
 function storeEncoderPick(pick: string): void {
-  setStringParam('encoder', pick);
   try {
-    window.localStorage.removeItem(ENCODER_PICK_KEY);
-    window.sessionStorage.removeItem(FALLBACK_TAB_KEY);
+    window.localStorage.removeItem(holds().encoderPick);
+    window.sessionStorage.removeItem(holds().fallbackTab);
+    endInTab('localStorage', prefixedStorageKey('encoder'));
   } catch (e) { /* storage unavailable */ }
+  setStringParam('encoder', pick);
 }
 /**
  * Stores the crash ladder's safe values (`CRASH_SAFE_SETTINGS`) for this tab,
@@ -2033,23 +2180,16 @@ function storeEncoderPick(pick: string): void {
  */
 function holdCrashSafeSettings(why: string): void {
   try {
-    for (const [name, value] of Object.entries(CRASH_SAFE_SETTINGS)) {
-      const key = prefixedStorageKey(name);
-      if (window.localStorage.getItem(`${key}_pick`) === null) {
-        safeSetItem(`${key}_pick`, window.localStorage.getItem(key) ?? '');
-      }
-      if (value === null) window.localStorage.removeItem(key);
-      else safeSetItem(key, value);
-    }
-    window.sessionStorage.setItem(FALLBACK_TAB_KEY, fallbackStamp(why));
+    for (const [name, value] of Object.entries(CRASH_SAFE_SETTINGS)) holdSetting(prefixedStorageKey, name, value);
+    keepForReload('sessionStorage', holds().fallbackTab, fallbackStamp(why));
   } catch (e) { /* storage unavailable */ }
 }
 // A tab that holds nothing gets its picks back (lib/held-settings.ts).
 restoreHeldPicks(prefixedStorageKey, storageAppName);
 // A load that inherits its tab's fallback says what it holds and why.
 try {
-  const mark = window.sessionStorage.getItem(FALLBACK_TAB_KEY);
-  const pick = window.localStorage.getItem(ENCODER_PICK_KEY);
+  const mark = window.sessionStorage.getItem(holds().fallbackTab);
+  const pick = window.localStorage.getItem(holds().encoderPick);
   const held = [
     pick !== null ? `the ${getStringParam('encoder', '')} encoder (in place of ${pick || "the server's"})` : '',
     /decoder crash/.test(mark || '') ? "on a decoder crash's safe settings" : '',
@@ -2057,7 +2197,7 @@ try {
   if (mark !== null && held) {
     console.warn(`[fallback] This tab streams ${held} ${readFallbackStamp(mark)}. A new tab or visit puts the picks back.`);
   }
-  const shared = window.sessionStorage.getItem(HOLD_KEYS.displayTab);
+  const shared = window.sessionStorage.getItem(holds().displayTab);
   if (shared !== null) {
     console.warn(`[display] This tab streams with what its display does ${readFallbackStamp(shared)}. A new tab or visit puts the picks back.`);
   }
@@ -2696,9 +2836,14 @@ const createChunkStamp = ${createChunkStamp.toString()};
 const createFrameFit = ${createFrameFit.toString()};
 const fitFrameToStream = createFrameFit();
 const chunkStamp = createChunkStamp();
-const JPEG_STRIPE_REORDER_WINDOW = ${JPEG_STRIPE_REORDER_WINDOW};
 let stripedOn = false, wirePort = null;
-let jpegLastRowId = {}, jpegRowHeights = {}, jpegPending = 0;
+let jpegLastRow = {}, jpegRowHeights = {}, jpegPending = 0;
+// Stripes are numbered as they arrive, which is the order a row's are drawn
+// in: frame ids start over with every stream. Those the page hands over came
+// before any off the wire, so theirs run below zero. jpegEpoch counts the
+// times striped mode ended: a decode begun before the last of them still
+// counts out of jpegPending as it lands, and is never drawn.
+let jpegArrivals = 0, jpegHandedOver = -(2 ** 32), jpegEpoch = 0;
 let stripeBack = null, stripeBackCtx = null;
 let stripeGeomW = 0, stripeGeomH = 0, stripeGeomKnown = false;
 let stripePendingId = null, stripeDirty = false, stripeBottom = false;
@@ -2707,7 +2852,7 @@ let presentedFrames = 0, wireDimsW = 0, wireDimsH = 0;
 const stripeClock = createStripeClock();
 
 function closeStripeState() {
-  jpegLastRowId = {}; jpegRowHeights = {}; jpegPending = 0;
+  jpegLastRow = {}; jpegRowHeights = {}; jpegEpoch++;
   stripePendingId = null; stripeDirty = false; stripeBottom = false;
   if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
 }
@@ -2793,10 +2938,11 @@ function stripeMaybePresent() {
 
 // Draws one decoded stripe at its row offset; always consumes the image. at is
 // when the stripe arrived; the composite dates from its newest.
-function stripeCompose(image, y, h, frameId, at) {
+function stripeCompose(image, y, h, frameId, arrival, at) {
   const w = image.displayWidth !== undefined ? image.displayWidth : image.width;
   if (!stripeEnsureBack(w, y + h)) { try { image.close(); } catch (err) {} return; }
-  stripeBoundary(frameId);
+  // A handed-over row joins the frame the wire is on, if it has begun one.
+  if (arrival > 0 || stripePendingId === null) stripeBoundary(frameId);
   if (at > compositeArrival) compositeArrival = at;
   try { stripeBackCtx.drawImage(image, 0, y); stripeDirty = true; } catch (err) {}
   try { image.close(); } catch (err) {}
@@ -2804,32 +2950,34 @@ function stripeCompose(image, y, h, frameId, at) {
   stripeMaybePresent();
 }
 
-function onJpegStripe(buffer, at) {
+// One stripe off the wire, or one the page took before the divert reached the
+// socket's thread and hands over: it counted that one itself.
+function onJpegStripe(buffer, at, handedOver) {
   if (buffer.byteLength < 7) return;
   const head = new Uint8Array(buffer, 0, 6);
   const frameId = (head[2] << 8) | head[3];
   const y = (head[4] << 8) | head[5];
-  wireChunks++;
-  if (frameId !== wireLastId) { wireFrames++; wireLastId = frameId; }
-  stripeClock.note(frameId);
+  if (!handedOver) {
+    wireChunks++;
+    if (frameId !== wireLastId) { wireFrames++; wireLastId = frameId; }
+    stripeClock.note(frameId);
+  }
   const data = buffer.slice(6);
   if (data.byteLength === 0) return;
+  const arrival = handedOver ? ++jpegHandedOver : ++jpegArrivals, epoch = jpegEpoch;
   const done = (image) => {
     jpegPending--;
+    if (image && epoch !== jpegEpoch) { try { image.close(); } catch (err) {} image = null; }
     if (!image) { stripeMaybePresent(); return; }
-    const last = jpegLastRowId[y];
-    if (last !== undefined) {
-      const behindBy = (last - frameId) & 0xFFFF;
-      if (behindBy > 0 && behindBy <= JPEG_STRIPE_REORDER_WINDOW) {
-        try { image.close(); } catch (err) {}
-        stripeMaybePresent();
-        return;
-      }
+    if (jpegLastRow[y] > arrival) {
+      try { image.close(); } catch (err) {}
+      stripeMaybePresent();
+      return;
     }
-    jpegLastRowId[y] = frameId;
+    jpegLastRow[y] = arrival;
     const h = image.displayHeight !== undefined ? image.displayHeight : image.height;
     jpegRowHeights[y] = h;
-    stripeCompose(image, y, h, frameId, at);
+    stripeCompose(image, y, h, frameId, arrival, at);
   };
   if (typeof ImageDecoder !== 'undefined') {
     let d = null;
@@ -2853,7 +3001,7 @@ function onWire(message) {
   statsBytes += buffer.byteLength;
   if (stripedOn) {
     const type = new Uint8Array(buffer, 0, 1)[0];
-    if (type === 0x03) onJpegStripe(buffer, at);
+    if (type === 0x03) onJpegStripe(buffer, at, false);
     return;
   }
   if (buffer.byteLength < 13) return;
@@ -2926,16 +3074,23 @@ self.onmessage = (e) => {
     wireChromium = !!m.chromium;
     wireAvcc = !!m.avcc;
     wireFullRange = !!m.fullRange;
-    // Another socket: the last one's port is let go, its frames stale, and the
-    // counts start over under the page's generation for this wiring.
-    if (wirePort && wirePort !== m.port) wirePort.onmessage = null;
+    // Another socket: the counts start over under the page's generation for
+    // this wiring, and the last one's port is let go, its frames stale, with
+    // the first message of the new one, up to which its stream may run on.
     wireGen = m.gen || 0;
     wireChunks = 0; wireFrames = 0; wireLastId = -1; presentedFrames = 0;
-    wirePort = m.port;
-    m.port.onmessage = (ev) => onWire(ev.data);
+    wirePort ??= m.port;
+    m.port.onmessage = (ev) => {
+      if (wirePort !== m.port) {
+        if (wirePort) wirePort.onmessage = null;
+        wirePort = m.port;
+      }
+      onWire(ev.data);
+    };
     startWireStats();
     return;
   }
+  if (m.type === 'stripe') { if (stripedOn) onJpegStripe(m.buffer, NaN, true); return; }
   if (m.type === 'tellNextFrame') { tellNextFrame = true; return; }
   if (m.type === 'wireMode') {
     const striped = !!m.striped;
@@ -2957,7 +3112,7 @@ self.onmessage = (e) => {
         // A real geometry change; the server keyframes it, so stale rows go.
         stripeBack = null; stripeBackCtx = null;
         stripeDirty = false; stripePendingId = null;
-        jpegLastRowId = {}; jpegRowHeights = {};
+        jpegLastRow = {}; jpegRowHeights = {};
       }
     }
     stripeGeomKnown = stripeGeomKnown || know;
@@ -3236,11 +3391,21 @@ function updateVideoDivert(force?: boolean): void {
       // The worker decodes now; a page-built decoder would only sit
       // configured behind it until the next resize or reconnect.
       clearAllVncStripeDecoders();
+      // Newest first, whose frame id is the one the worker then acks.
+      for (const buffer of [...jpegStripesTaken.values()].reverse()) handStripeOver(buffer);
       cleanupJpegStripeQueue();
     }
     syncWireGeom();
     activateWorkerSinkDisplay();
   }
+}
+
+/**
+ * Gives the video worker a JPEG stripe that reached the page.
+ * @param buffer The stripe's message, which moves to the worker.
+ */
+function handStripeOver(buffer: ArrayBuffer): void {
+  try { videoWorker?.postMessage({ type: 'stripe', buffer }, [buffer]); } catch (e) { /* respawns fresh */ }
 }
 
 /** Sink descriptions already announced, so a re-handshake never repeats one. */
@@ -3373,6 +3538,7 @@ function ensureVideoWorker(): boolean {
         // last socket's would end a reconnect's wait for its first frame early,
         // and the key frame requests that wait makes.
         if (!streamStarted && m.gen === videoWireGen && m.frames > 0) startStream();
+        if (m.chunks > 0 && m.gen === videoWireGen && startVideoWatchdogTimer !== null) clearStartVideoWatchdog();
         if (videoDivertOn) {
           activateWorkerSinkDisplay();
           checkWorkerSinkAlive();
@@ -4206,6 +4372,128 @@ function sendFullSettingsUpdateToServer(reason: string, picked: string[] | null 
     }
 }
 
+/**
+ * Re-reads the per-display settings from storage after this page switches
+ * displays on the same socket, so the new display starts with its own stored
+ * picks (or fresh defaults) instead of keeping the old display's runtime values.
+ * What another tab held in place of the picks there gives way to them, as it
+ * does on a load.
+ */
+function reloadDisplayScopedSettings(): void {
+  restoreHeldPicks(prefixedStorageKey, storageAppName);
+  framerate = getFloatParam('framerate', 60);
+  video_crf = getIntParam('video_crf', 25);
+  video_fullcolor = getBoolParam('video_fullcolor', false);
+  video_10bit = getBoolParam('video_10bit', false);
+  video_streaming_mode = getBoolParam('video_streaming_mode', false);
+  jpeg_quality = getIntParam('jpeg_quality', 60);
+  paint_over_jpeg_quality = getIntParam('paint_over_jpeg_quality', 90);
+  use_cpu = getBoolParam('use_cpu', false);
+  cpu_encode_threading = getBoolParam('cpu_encode_threading', true);
+  video_paintover_crf = getIntParam('video_paintover_crf', 18);
+  video_paintover_burst_frames = getIntParam('video_paintover_burst_frames', 5);
+  use_paint_over_quality = getBoolParam('use_paint_over_quality', true);
+  currentEncoderMode = getStringParam('encoder', 'h264enc');
+  scaleLocallyManual = getBoolParam('scaleLocallyManual', true);
+  window.manual_resolution = getBoolParam('manual_resolution', false);
+  useCssScaling = getBoolParam('useCssScaling', false);
+  rateControlMode = getStringParam('rate_control_mode', 'cbr');
+  videoBitrate = getIntParam('video_bitrate', 8000);
+  use_browser_cursors = getBoolParam('use_browser_cursors', true);
+  force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
+  manual_width = getIntParam('manual_width', null);
+  manual_height = getIntParam('manual_height', null);
+  scalingDPI = getStringParam('scaling_dpi', null) === null
+    ? autoDeriveDpi()
+    : getIntParam('scaling_dpi', 96);
+}
+
+/** The display the dashboards know the page to stream. */
+let announcedDisplay = displayId;
+
+/**
+ * Tells the dashboards that the page streams another display, once.
+ * @param switched The display the server names, which counts where it is the one the page asked for last.
+ */
+function announceDisplay(switched: string | undefined): void {
+  if (isSharedMode || switched !== displayId || switched === announcedDisplay) return;
+  announcedDisplay = displayId;
+  window.postMessage({ type: 'displayChanged', displayId }, window.location.origin);
+}
+
+/**
+ * Switches this page's stream to another display on the live session socket,
+ * without navigating or adding a display keyword to the URL. The socket keeps
+ * its connection; the server moves its display seat, rebuilds the desktop
+ * layout, and streams the new display from its next keyframe. Only the
+ * displays of a host's own monitors change hands so: elsewhere the server
+ * gives a second display to a page of its own, and this one keeps what it has.
+ * @param target The display to render.
+ * @param position The second display's placement, where asked for.
+ */
+function switchDisplayInPlace(target: string, position?: string): void {
+  if (isSharedMode || clientRole === 'viewer' || target === displayId || !isDisplayId(target)) return;
+  if (lastServerSettings?.server_os?.value !== 'windows') return;
+  if (target !== 'primary' && lastServerSettings.second_screen?.value === false) return;
+  if (!initialSettingsSent || !websocket || websocket.readyState !== WebSocket.OPEN) {
+    console.warn('[websockets] Cannot switch display: the session socket is not open yet.');
+    return;
+  }
+  const previous = displayId;
+  displayId = target;
+  sameWindowSecondary = target !== 'primary';
+  if (target !== 'primary') {
+    displayPosition = position && ['left', 'right', 'up', 'down', 'duplicate'].includes(position)
+      ? position : 'right';
+  } else {
+    displayPosition = 'right';
+  }
+  rememberSelectedDisplay(displayId);
+  // A page opened with a display keyword or query clears it in place; a clean
+  // URL never gains one, and a stored selection carries the switch across reloads.
+  const fragment = urlFragmentKeyword();
+  if (/^#display\d+/.test(fragment) || new URLSearchParams(window.location.search).has('display')) {
+    const { token } = readUrlFragment();
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('display');
+      if (/^#display\d+/.test(fragment)) url.hash = token ? `token=${encodeURIComponent(token)}` : '';
+      window.history.replaceState(window.history.state, '', url.href);
+    } catch (e) { /* history unavailable */ }
+  }
+  reloadDisplayScopedSettings();
+  performServerInitiatedVideoReset(`display switch '${previous}' -> '${displayId}'`);
+  const videoContainer = document.querySelector('.video-container');
+  videoContainer?.classList.add('display-switching');
+  setTimeout((): void => videoContainer?.classList.remove('display-switching'), 1500);
+  if (window.webrtcInput) {
+    window.webrtcInput.displayId = displayId;
+    window.webrtcInput.setDisplayLayouts(latestDisplayLayouts, displayId);
+  }
+  if (displayId !== 'primary') {
+    if (isAudioPipelineActive) {
+      audioPausedForSecondary = true;
+      isAudioPipelineActive = false;
+      window.postMessage({ type: 'pipelineStatusUpdate', audio: false }, window.location.origin);
+      if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: false } });
+      if (websocket.setAudioActive) websocket.setAudioActive(false);
+    }
+  } else if (audioPausedForSecondary && audioEnabled && !workersBlocked()) {
+    audioPausedForSecondary = false;
+    isAudioPipelineActive = true;
+    window.postMessage({ type: 'pipelineStatusUpdate', audio: true }, window.location.origin);
+    if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: true } });
+    if (websocket.setAudioActive) websocket.setAudioActive(true);
+    resumeAudioForPrimaryDisplay?.();
+  } else if (audioPausedForSecondary) {
+    audioPausedForSecondary = false;
+  }
+  sendFullSettingsUpdateToServer(`display switched to '${displayId}'`);
+  applyEffectiveCursorSetting();
+  followStreamDensity();
+  console.log(`[websockets] Display switched from '${previous}' to '${displayId}'.`);
+}
+
 // The desktop follows the page's color scheme as it changes (lib/color-scheme.ts).
 onColorSchemeChange((scheme: string): void => {
     sendFullSettingsUpdateToServer(`color scheme ${scheme}`);
@@ -4213,9 +4501,7 @@ onColorSchemeChange((scheme: string): void => {
 
 // The late keyboard layout hint; the session state it checks lives in this closure.
 void keyboardLayoutProbe.then((layout: string | null): void => {
-    if (layout && initialSettingsSent && !isSharedMode && websocket && websocket.readyState === WebSocket.OPEN) {
-        websocket.send(`SETTINGS,${JSON.stringify({ keyboardLayout: layout })}`);
-    }
+    if (layout) sendFullSettingsUpdateToServer('keyboard layout');
 });
 
 /**
@@ -4283,8 +4569,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
     const dpr = streamDensity();
     reportedStreamDensity = dpr;
     const hasStoredParam = (key: string): boolean => window.localStorage.getItem(prefixedStorageKey(key)) !== null
-        && (!EXPLICIT_ONLY_SETTINGS.includes(key) || postedExplicitOnly.has(key)
-            || window.localStorage.getItem(`${prefixedStorageKey(key)}_explicit_choice`) === 'true');
+        && sendsStored(key);
     const storedEntries: [string, () => unknown][] = [
         ['video_crf', (): number | null => getIntParam('video_crf', 25)],
         ['encoder', (): string => getStringParam('encoder', 'h264enc')],
@@ -4340,7 +4625,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
     const ccStart = recalledCcStart(displayId);
     if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
     settingsToSend['displayScale'] = currentDisplayScale(dpr);
-    if (displayId === 'display2') {
+    if (displayId !== 'primary') {
         settingsToSend['displayPosition'] = displayPosition;
     }
     settingsToSend['audioRedundancy'] = true;
@@ -4470,7 +4755,7 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     return;
   }
   canvasGeomDirty = true;
-  lastDrawnJpegStripeFrameId = {};
+  lastDrawnJpegStripe = {};
 
   if (canvas.width !== internalBufferWidth || canvas.height !== internalBufferHeight) {
     canvas.width = internalBufferWidth;
@@ -4516,8 +4801,8 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     const cssHeight = internalBufferHeight / pixelsPerCss;
     cssWidthStr = `${cssWidth}px`;
     cssHeightStr = `${cssHeight}px`;
-    const topOffset = (containerHeight - cssHeight) / 2;
-    const leftOffset = (containerWidth - cssWidth) / 2;
+    const topOffset = centeredOffset(containerHeight, cssHeight, pixelsPerCss);
+    const leftOffset = centeredOffset(containerWidth, cssWidth, pixelsPerCss);
     topStr = `${topOffset}px`;
     leftStr = `${leftOffset}px`;
 
@@ -4597,7 +4882,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
     console.warn(`Cannot reset canvas style: Invalid stream dimensions ${streamWidth}x${streamHeight}`);
     return;
   }
-  lastDrawnJpegStripeFrameId = {};
+  lastDrawnJpegStripe = {};
   canvasGeomDirty = true;
 
   const dpr = streamDensity();
@@ -4639,7 +4924,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
 /** Resets the backing store and stripe tracking when the server changes the stream size. */
 function setRealizedBuffer(width: number, height: number): void {
   if (!canvas) return;
-  lastDrawnJpegStripeFrameId = {};
+  lastDrawnJpegStripe = {};
   canvasGeomDirty = true;
   canvas.width = width;
   canvas.height = height;
@@ -4668,7 +4953,7 @@ function fitPinnedCanvas(): void {
  * reset the canvas buffer after `stream_resolution` has reconciled it.
  */
 function restylePinnedPrimaryOnInitialServerSettings(isInitialServerSettings: boolean): void {
-  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId === 'display2') {
+  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId !== 'primary') {
     return;
   }
   const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
@@ -4761,6 +5046,7 @@ const initializeUI = (): void => {
   statusDisplayElement = document.createElement('div');
   statusDisplayElement.id = 'status-display';
   statusDisplayElement.className = 'status-bar';
+  statusDisplayElement.setAttribute('role', 'status');
   statusDisplayElement.textContent = 'Connecting...';
   videoContainer.appendChild(statusDisplayElement);
   overlayInput = document.createElement('input');
@@ -4775,6 +5061,7 @@ const initializeUI = (): void => {
   overlayInput.setAttribute('autocapitalize', 'off');
   overlayInput.setAttribute('spellcheck', 'false');
   overlayInput.id = 'overlayInput';
+  nameStream(overlayInput);
   videoContainer.appendChild(overlayInput);
 
   canvas = elementByTag('videoCanvas', 'canvas');
@@ -5139,8 +5426,8 @@ function stripeCompositePresent(): void {
 }
 /** The arrival of the newest stripe in the composite being built, in epoch ms. */
 let compositeArrival = -Infinity;
-/** Newest JPEG-stripe frame id drawn per row offset, so older out-of-order stripes are skipped. */
-let lastDrawnJpegStripeFrameId: Record<string, number> = {};
+/** The newest JPEG stripe drawn per row offset, by `jpegStripesArrived`, so one that decoded after a later one is skipped. */
+let lastDrawnJpegStripe: Record<string, number> = {};
 
 /** Disarms the START_VIDEO watchdog. */
 function clearStartVideoWatchdog(): void {
@@ -5155,6 +5442,21 @@ function clearStartVideoWatchdog(): void {
 function awaitResumedFrame(): void {
   resumedFrame.resumed();
   if (videoWorker) { try { videoWorker.postMessage({ type: 'tellNextFrame' }); } catch (_) {} }
+}
+
+/**
+ * Asks for a viewer's video on a new socket of a tab that shows. It ends the
+ * pause of a hidden tab too: one shown while no socket was open had nowhere to
+ * send its resume.
+ * @param socket
+ */
+function startSharedVideo(socket: SessionSocket): void {
+  if (sharedVideoPaused) {
+    sharedVideoPaused = false;
+    awaitResumedFrame();
+  }
+  socket.send('START_VIDEO');
+  console.log("Shared mode: Sent START_VIDEO after initial STOP_VIDEO.");
 }
 
 /**
@@ -5297,9 +5599,12 @@ const handleDrop = fileUploader.handleDrop;
 /** The session's file dialogs answered from this page (lib/file-dialogs.ts). */
 const fileDialogs = createFileDialogs({ uploader: fileUploader });
 
+/** Whether the server ended this page's session for good (`endForGood`). */
+let sessionOver = false;
+
 /** Requests a screen wake lock so the device does not sleep mid-session. */
 const requestWakeLock = async (): Promise<void> => {
-  if (wakeLockSentinel !== null) return;
+  if (wakeLockSentinel !== null || sessionOver) return;
   if ('wakeLock' in navigator) {
     try {
       wakeLockSentinel = await navigator.wakeLock.request('screen');
@@ -5334,6 +5639,28 @@ const releaseWakeLock = async (): Promise<void> => {
   }
 };
 
+/** Whether a drop took the screen wake lock from a page that held it, which the next socket's MODE takes again. */
+let wakeLockDropped = false;
+
+/** Releases the screen wake lock for a socket that dropped. */
+function dropWakeLock(): void {
+  if (wakeLockSentinel !== null) wakeLockDropped = true;
+  void releaseWakeLock();
+}
+
+/**
+ * Ends what a page whose session is over for good would leave on until it is
+ * closed: the reconnects, the microphone, the webcam, and the screen's wake
+ * lock, which nothing takes again. The page stays, with why it ended.
+ */
+function endForGood(): void {
+  sessionOver = true;
+  stopReconnecting();
+  stopMicrophoneCapture();
+  stopWebcamCapture();
+  void releaseWakeLock();
+}
+
 /**
  * Trailing-edge debounce.
  * @param func
@@ -5360,19 +5687,47 @@ function hideStreamOverlay(keepNotice = false): void {
 }
 
 /**
+ * Whether an input message ends a press that is among the input held: the
+ * release of a key last held as pressed, a gamepad's button or axis back at
+ * rest that was last held away from it, a pointer message with no button
+ * where the last one held has some, or the fingers of a touchscreen (`tc`),
+ * fewer than the last ones held.
+ * @param message
+ * @returns
+ */
+function endsHeldPress(message: string): boolean {
+  const [kind, value, slot, number, amount] = message.split(',');
+  const lastHeld = (same: (held: string[]) => boolean): string[] | undefined => heldInput.map((held) => held.message.split(',')).filter(same).pop();
+  if (kind === 'ku') return lastHeld((held) => (held[0] === 'kd' || held[0] === 'ku') && held[1] === value)?.[0] === 'kd';
+  if (kind === 'js') {
+    if ((value !== 'b' && value !== 'a') || amount !== '0') return false;
+    const control = lastHeld((held) => held[0] === 'js' && held[1] === value && held[2] === slot && held[3] === number);
+    return control !== undefined && control[4] !== '0';
+  }
+  if (kind === 'tc') {
+    const fingers = lastHeld((held) => held[0] === 'tc');
+    return fingers !== undefined && message.split(',').length < fingers.length;
+  }
+  if ((kind !== 'm' && kind !== 'm2') || number !== '0') return false;
+  const pointer = lastHeld((held) => held[0] === 'm' || held[0] === 'm2');
+  return pointer !== undefined && pointer[3] !== '0';
+}
+
+/**
  * Holds an input message for the next socket while a reconnect in place is
  * under way, until `flushHeldInput` sends what was held. Motion collapses
  * while its button mask stays the same and carries no scroll pulse (bits 3
  * to 7): a position replaces the held one and a delta adds to it. A
  * heartbeat (`kh`, `js,h`) is not kept, the next socket's own coming soon
- * enough.
+ * enough. INPUT_HOLD_MS after the drop only the end of a press held before is
+ * still taken (`endsHeldPress`), which would go out and stay down without it.
  * @param message
  * @returns Whether it was held.
  */
 function holdInput(message: string): boolean {
   if (!inputHeldSince || typeof message !== 'string') return false;
   const now = performance.now();
-  if (now - inputHeldSince > INPUT_HOLD_MS) return false;
+  if (now - inputHeldSince > INPUT_HOLD_MS && !endsHeldPress(message)) return false;
   if (message.startsWith('kh,') || message.startsWith('js,h')) return true;
   const last = heldInput[heldInput.length - 1];
   if (last && (message.startsWith('m,') || message.startsWith('m2,'))) {
@@ -5495,15 +5850,19 @@ const initializeInput = (): void => {
   inputInstance.displayId = displayId;
   inputInstance.setFingerScroll(serverFingerScroll);
   inputInstance.setPen(serverPen);
+  inputInstance.setTouch(serverTouch);
   inputInstance.setGamepadMotion(gamepadMotionWanted());
   inputInstance.motionBacklog = (): number => (websocket ? websocket.bufferedAmount : 0);
   inputInstance.setShortcutsEnabled(keyboardShortcuts);
 
-  inputInstance.onmenuhotkey = (): void => {
-    window.postMessage({ type: 'toggleDashboard' }, window.location.origin);
+  inputInstance.onmenuhotkey = (keyboard: boolean): void => {
+    window.postMessage({ type: 'toggleDashboard', keyboard }, window.location.origin);
   };
   inputInstance.ongamepadhotkey = (): void => {
     window.postMessage({ type: 'toggleTouchGamepad' }, window.location.origin);
+  };
+  inputInstance.onkeysreleased = (): void => {
+    window.postMessage({ type: 'keysReleased' }, window.location.origin);
   };
   inputInstance.gamingMode = gamingModeActive;
   inputInstance.ongamingmode = (active: boolean): void => {
@@ -5600,7 +5959,7 @@ const initializeInput = (): void => {
       console.log("handleResizeUI: Auto-resize skipped, manual resolution mode is active.");
       return;
     }
-    if (window.enable_resize === false && displayId !== 'display2') {
+    if (window.enable_resize === false && displayId === 'primary') {
       fitPinnedCanvas();
       return;
     }
@@ -5635,8 +5994,10 @@ const initializeInput = (): void => {
    * dragged to a monitor of another density, an OS scaling change) fires no
    * resize event. While `scaling_dpi` sits on its automatic default it is
    * re-derived too, so the remote UI density follows the display the window
-   * is on. matchMedia resolution queries are one-shot at a given dppx, so
-   * the query is re-armed after each change.
+   * is on. A manual resolution shown exactly is laid out again instead, its
+   * size on the page being its pixels over the ratio. matchMedia resolution
+   * queries are one-shot at a given dppx, so the query is re-armed after
+   * each change.
    */
   const watchDevicePixelRatio = (): void => {
     let mql: MediaQueryList | null = null;
@@ -5646,6 +6007,7 @@ const initializeInput = (): void => {
       seenDpr = window.devicePixelRatio || 1;
       screenWatch?.check();
       maybeFollowDpr();
+      directManualLocalScalingHandler();
       if (typeof handleResizeUI_globalRef === 'function') handleResizeUI_globalRef();
       arm();
     };
@@ -5669,7 +6031,7 @@ const initializeInput = (): void => {
     window.addEventListener('resize', originalWindowResizeHandler);
     const dpr = streamDensity();
     const initialWindowRes = inputInstance.getWindowResolution();
-    const canResize = window.enable_resize !== false || displayId === 'display2';
+    const canResize = window.enable_resize !== false || displayId !== 'primary';
     let [currentAutoWidth, currentAutoHeight] = canResize
       ? capCssForStream(initialWindowRes[0], initialWindowRes[1], dpr)
       : initialWindowRes;
@@ -5716,6 +6078,27 @@ function releaseOutputRoute(): void {
   try { outputRoute.element.pause(); } catch (e) { /* already stopped */ }
   outputRoute.element.srcObject = null;
   outputRoute = null;
+}
+
+/** How long a worklet's processor gets to hear that it ends, in ms: some render quanta of a running context. */
+const WORKLET_END_MS = 50;
+
+/**
+ * Closes an AudioContext its worklet node goes with. Closing alone does not
+ * end the node's processor, and an engine keeps a node whose processor may
+ * still run, its context with it, for the life of the page; so the processor
+ * is told to end first and is given the time to do so, a second in a hidden
+ * tab, whose timers wait that long. It plays nothing from then on, so the
+ * context that takes its place is built meanwhile.
+ * @param context
+ * @param node The context's worklet node, where it got one.
+ */
+async function closeWorkletContext(context: AudioContext, node: AudioWorkletNode | null): Promise<void> {
+  if (node && context.state === 'running') {
+    node.port.postMessage({ type: 'end' });
+    await new Promise((resolve: (value: unknown) => void): number => setTimeout(resolve, WORKLET_END_MS));
+  }
+  if (context.state !== 'closed') await context.close();
 }
 
 /**
@@ -5769,7 +6152,16 @@ async function applyOutputDevice(): Promise<void> {
     return;
   }
   if (!chosen) {
-    console.log("No preferred output device set, using default.");
+    if (!audioContext?.sinkId) {
+      console.log("No preferred output device set, using default.");
+      return;
+    }
+    try {
+      await audioContext.setSinkId('');
+      console.log('Playback AudioContext output set back to the default device.');
+    } catch (err) {
+      console.error(`Error setting the default sink on Playback AudioContext: ${String(errorName(err))}`, err);
+    }
     return;
   }
   if (audioContext) {
@@ -5817,7 +6209,8 @@ function applyGamepadPolling(): void {
  * server_settings payload: the `*_on_start` settings say which pipelines
  * this page starts with. Only a session owner's primary display page is
  * governed (a shared viewer cannot switch video or audio on, and a second
- * display page exists to show its display), and a pipeline the user already
+ * display page exists to show its display; where it goes on to the primary,
+ * audio off at the start stays off there), and a pipeline the user already
  * toggled keeps that choice. Video and audio off are applied before anything
  * was requested, and the server starts neither for this page; audio starts
  * off as well where the page's policy refuses workers (`workersBlocked`),
@@ -5829,10 +6222,6 @@ function applyGamepadPolling(): void {
  */
 function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): void {
   if (isSharedMode) return;
-  if (displayId !== 'primary') {
-    if (!isGamepadEnabled) postSidebarButtonUpdate();
-    return;
-  }
   const setting = (key: string): ServerSettingEntry | null => (serverSettings && serverSettings[key]) || null;
   const startsOn = (key: string, fallback: boolean): boolean => {
     const s = setting(key);
@@ -5843,6 +6232,11 @@ function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): v
     return !!(s && s.value === false && s.locked);
   };
   const untouched = (pipeline: string): boolean => !pipelinesToggledByUser.has(pipeline);
+  if (displayId !== 'primary') {
+    if (untouched('audio') && !startsOn('audio_on_start', true)) audioPausedForSecondary = false;
+    if (!isGamepadEnabled) postSidebarButtonUpdate();
+    return;
+  }
   let sidebarChanged = false;
   if (untouched('video') && !startsOn('video_on_start', true) && isVideoPipelineActive) {
     isVideoPipelineActive = false;
@@ -5924,19 +6318,25 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
   if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
     || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
   switch (message.type) {
+    case 'machineButton':
+      if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`vm,${String(message.value)}`);
+      break;
+    case 'switchDisplay':
+      if (typeof message.displayId === 'string' && isDisplayId(message.displayId)) {
+        switchDisplayInPlace(message.displayId, typeof message.position === 'string' ? message.position : undefined);
+      }
+      break;
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
         currentVolume = Math.max(0, Math.min(1, message.value));
+        playbackMuted = false;
         audioGainNode.gain.setValueAtTime(currentVolume, audioContext!.currentTime);
       }
       break;
     case 'setMute':
       if (typeof message.value === 'boolean' && audioGainNode) {
-        if (message.value === true) {
-          audioGainNode.gain.setValueAtTime(0, audioContext!.currentTime);
-        } else {
-          audioGainNode.gain.setValueAtTime(currentVolume, audioContext!.currentTime);
-        }
+        playbackMuted = message.value;
+        audioGainNode.gain.setValueAtTime(playbackMuted ? 0 : currentVolume, audioContext!.currentTime);
       }
       break;
     case 'sidebarVisibilityChanged':
@@ -5996,7 +6396,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
             sendResolutionToServer(manual_width, manual_height);
             applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
           } else if (!isSharedMode) {
-            if (window.enable_resize !== false || displayId === 'display2') {
+            if (window.enable_resize !== false || displayId !== 'primary') {
               const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
               const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
               sendResolutionToServer(autoWidth, autoHeight);
@@ -6067,7 +6467,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.log("Shared mode: setManualResolution message ignored.");
         break;
       }
-      if (window.enable_resize === false && displayId !== 'display2') {
+      if (window.enable_resize === false && displayId === 'primary') {
         console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
         break;
       }
@@ -6115,7 +6515,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       setIntParam('manual_width', null);
       setIntParam('manual_height', null);
       setBoolParam('manual_resolution', false);
-      if (window.enable_resize !== false || displayId === 'display2') {
+      if (window.enable_resize !== false || displayId !== 'primary') {
         const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
         const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
         resetCanvasStyle(autoWidth, autoHeight);
@@ -6134,7 +6534,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       break;
     case 'settings':
       console.log('Received settings message:', message.settings);
-      handleSettingsMessage(message.settings!);
+      handleSettingsMessage(withoutHeldDerived(prefixedStorageKey, message.settings!, message.derived ?? []), false, true, message.derived);
       break;
     case 'getStats':
       console.log('Received getStats message.');
@@ -6281,6 +6681,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         }
         pipelinesToggledByUser.add('microphone');
         micDemandRefused = false;
+        lastInputDeviceId = undefined;
         if (desiredState) {
           void startMicrophoneCapture();
         } else {
@@ -6505,6 +6906,7 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         return;
     }
     let transferAborted = false;
+    clipboardSends++;
     await sendClipboardChunked(dataBytes, mimeType, {
         worker: clipboardWorker,
         send: (m: string): void => websocket!.send(m),
@@ -6520,7 +6922,7 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         },
         chunkRawBytes: CLIPBOARD_CHUNK_SIZE,
         nextTid: (): number => ++clipboardTransferCounter,
-    });
+    }).finally((): void => { clipboardSends--; });
     if (!isNewest()) {
         skip('replaced by a newer copy', 'clipboardSkipSendFailed');
     } else if (!transferAborted && websocket.readyState === WebSocket.OPEN) {
@@ -6540,8 +6942,10 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
  * IDR beat the reset over the wire.
  * @param settings Keys named as the server knows them.
  * @param [fromServer]
+ * @param [send] Whether the server is told.
+ * @param [derived] The names no user picked, which leave a display shared with its owner as it is.
  */
-function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: boolean, send: boolean = true): void {
+function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: boolean, send: boolean = true, derived: readonly string[] = []): void {
   const storeInt = fromServer ? (): void => {} : setIntParam;
   const storeBool = fromServer ? (): void => {} : setBoolParam;
   const storeString = fromServer ? (): void => {} : setStringParam;
@@ -6764,12 +7168,12 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settingsChanged && send) {
-    sendFullSettingsUpdateToServer('handleSettingsMessage', fromServer ? null : Object.keys(settings));
+    sendFullSettingsUpdateToServer('handleSettingsMessage', fromServer ? null : Object.keys(settings).filter((name) => !derived.includes(name)));
   }
   if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
     if (window.manual_resolution && manual_width != null && manual_height != null) {
       applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
-    } else if (window.enable_resize !== false || displayId === 'display2') {
+    } else if (window.enable_resize !== false || displayId !== 'primary') {
       const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
       const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
       if (send && initialSettingsSent) {
@@ -7157,6 +7561,7 @@ function initWebsockets(): void {
    */
   async function decodeAndQueueJpegStripe(startY: number, jpegData: ArrayBuffer, frameId: number, arrival: number): Promise<void> {
     jpegStripeDecodesPending++;
+    const order = ++jpegStripesArrived;
     try {
       let route = jpegRoute;
       if (!route) {
@@ -7175,7 +7580,7 @@ function initWebsockets(): void {
           return;
         }
       }
-      jpegStripeRenderQueue.push({ image: await JPEG_ROUTES[route](jpegData), startY, frameId, at: arrival });
+      jpegStripeRenderQueue.push({ image: await JPEG_ROUTES[route](jpegData), startY, frameId, order, at: arrival });
       schedulePaintVideoFrame();
     } catch (error) {
       console.error('Error decoding JPEG stripe:', error, 'startY:', startY, 'dataLength:', jpegData.byteLength);
@@ -7264,14 +7669,9 @@ function initWebsockets(): void {
           const segment = jpegStripeRenderQueue.shift();
           if (segment && segment.image) {
             const segFrameId = segment.frameId;
-            const lastDrawn = lastDrawnJpegStripeFrameId[segment.startY];
-            if (segFrameId !== undefined && lastDrawn !== undefined) {
-              const behindBy = (lastDrawn - segFrameId) & 0xFFFF;
-              const isOlder = behindBy > 0 && behindBy <= JPEG_STRIPE_REORDER_WINDOW;
-              if (isOlder) {
-                try { segment.image.close!(); } catch (closeError) { /* ignore */ }
-                continue;
-              }
+            if (lastDrawnJpegStripe[segment.startY] > segment.order) {
+              try { segment.image.close!(); } catch (closeError) { /* ignore */ }
+              continue;
             }
             try {
               if (ready) {
@@ -7289,9 +7689,7 @@ function initWebsockets(): void {
               } else {
                 try { segment.image.close!(); } catch (closeError) { /* ignore */ }
               }
-              if (segFrameId !== undefined) {
-                lastDrawnJpegStripeFrameId[segment.startY] = segFrameId;
-              }
+              lastDrawnJpegStripe[segment.startY] = segment.order;
               jpegPaintedThisFrame = true;
             } catch (e) {
               console.error("[paintVideoFrame] Error drawing JPEG segment:", e, segment);
@@ -7380,6 +7778,8 @@ function initWebsockets(): void {
  * sends with that thread too; Chromium delivers to the worker directly.
  */
 const SOCKET_WORKER_SRC = `
+${webTransportRepairSource.replace(/^export /gm, '')}
+${webTransportSocketSource.replace(/^import .*$/gm, '').replace(/^export /gm, '')}
 let ws = null, audioPort = null, audioOn = true, primary = true;
 let lastTick = 0;
 // When the last pieces came that the server marked as starving the audio
@@ -7424,6 +7824,12 @@ let busySince = -1;
 let receivedBytes = 0;
 // The pieces (0x09) of the message being joined.
 let pieces = [];
+// Whether the socket is a WebTransport session, whose frames are counted and
+// acked as they arrive (onarrival) rather than in their turn; and whether the
+// page closed the socket while one was still being opened.
+let apart = false, closed = false;
+// A trial beside the page's socket, which waits for the page to take it.
+let trial = null;
 let sentSeq = 0, probeSeq = 0, probeMark = -1, probeAt = 0;
 const pings = new Map();
 function send(data) {
@@ -7447,6 +7853,9 @@ function send(data) {
 }
 function buffered() {
   if (!ws) return 0;
+  // A session's own count is right, and its probe would speak for the control
+  // stream alone, not for the webcam's.
+  if (apart) return ws.bufferedAmount;
   const raw = ws.bufferedAmount;
   if (raw < gone) gone = raw;
   const now = performance.now();
@@ -7486,6 +7895,15 @@ function reportBuffered() {
     self.postMessage({ type: 'buffered', amount: left });
     if (left === 0) { clearInterval(bufferedTimer); bufferedTimer = null; }
   }, ${BUFFERED_DRAIN_MS});
+}
+
+// The newest frame's id and when it came, for the acks said on receipt.
+function noteVideo(d) {
+  if (videoAckSource !== 'receive' || d.byteLength <= 6) return;
+  const head = new Uint8Array(d, 0, 4);
+  if (head[0] !== 0x03 && (head[0] !== 0x04 || d.byteLength <= 10)) return;
+  videoLastId = (head[2] << 8) | head[3];
+  videoLastIdAt = performance.now();
 }
 
 function syncVideoAckTimer() {
@@ -7564,13 +7982,72 @@ self.onmessage = (e) => {
   }
   if (m.type === 'open') {
     primary = m.primary !== false;
-    try {
-      ws = new WebSocket(m.url, m.protocols || []);
-    } catch (err) {
-      // Uncaught here, the page would wait on a socket that never opens.
+    const connect = () => {
+      try {
+        ws = new WebSocket(m.url, m.protocols || []);
+      } catch (err) {
+        // Uncaught here, the page would wait on a socket that never opens.
+        self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
+        return;
+      }
+      attach();
+    };
+    if (!m.webtransport) { connect(); return; }
+    // The WebSocket is opened once the session is given up, never beside it:
+    // each would claim the display.
+    const { offer, headers, patience, again } = m.webtransport;
+    const lost = () => { self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false }); };
+    const early = self.early;
+    self.early = undefined;
+    openWebTransport(offer, headers, patience, !!m.webtransport.trial, early).then(({ session, outcome }) => {
+      if (closed) { if (session) session.close(); return; }
+      if (session && m.webtransport.trial) {
+        trial = session;
+        session.onclose = lost;
+      }
+      self.postMessage({ type: 'webtransport', outcome });
+      if (trial) return;
+      if ((outcome === 'unreached' && again) || m.webtransport.trial) { lost(); return; }
+      if (!session) { connect(); return; }
+      start(session);
+    });
+    return;
+  }
+  if (m.type === 'take') {
+    if (!trial) return;
+    const session = trial;
+    session.begin().then(() => { trial = null; start(session); }).catch(() => { if (session.onclose) session.onclose(); });
+    return;
+  }
+  if (!ws) {
+    if (m.type === 'close' && !closed) {
+      closed = true;
+      if (trial) { trial.onclose = null; trial.close(); }
       self.postMessage({ type: 'close', code: 1006, reason: '', wasClean: false });
-      return;
     }
+    return;
+  }
+  if (m.type === 'send') {
+    try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'pagePing') {
+    pings.set(++sentSeq, m.key);
+    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'close') { try { ws.close(m.code, m.reason); } catch (err) {} return; }
+};
+function start(session) {
+  ws = session;
+  apart = true;
+  attach();
+  ws.onopen();
+  session.listen();
+}
+function attach() {
     ws.binaryType = 'arraybuffer';
     sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0; pieces = [];
     pings.clear();
@@ -7580,10 +8057,17 @@ self.onmessage = (e) => {
       self.postMessage({ type: 'close', code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
       ws = null;
     };
+    if (apart) {
+      ws.onarrival = (d, newest) => {
+        receivedBytes += d.byteLength;
+        if (newest) noteVideo(d);
+      };
+      ws.onsilence = (silent) => { self.postMessage({ type: 'silence', silent }); };
+    }
     ws.onmessage = (ev) => {
       let d = ev.data;
       if (d instanceof ArrayBuffer) {
-        receivedBytes += d.byteLength;
+        if (!apart) receivedBytes += d.byteLength;
         // A 0x09 piece: joined back into the message it cut (joinPiece).
         if (d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x09) {
           const flags = new Uint8Array(d, 1, 1)[0];
@@ -7616,11 +8100,7 @@ self.onmessage = (e) => {
       if (videoPort && videoDivert && d instanceof ArrayBuffer && d.byteLength > 6) {
         const t = new Uint8Array(d, 0, 1)[0];
         if (t === 0x03 || (t === 0x04 && d.byteLength > 10)) {
-          if (videoAckSource === 'receive') {
-            const head = new Uint8Array(d, 2, 2);
-            videoLastId = (head[0] << 8) | head[1];
-            videoLastIdAt = performance.now();
-          }
+          if (!apart) noteVideo(d);
           if (at) videoPort.postMessage({ buffer: d, at }, [d]);
           else videoPort.postMessage(d, [d]);
           return;
@@ -7639,22 +8119,7 @@ self.onmessage = (e) => {
         self.postMessage({ type: 'message', data: d, at }, [d]);
       } else self.postMessage({ type: 'message', data: d });
     };
-    return;
-  }
-  if (!ws) return;
-  if (m.type === 'send') {
-    try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
-    reportBuffered();
-    return;
-  }
-  if (m.type === 'pagePing') {
-    pings.set(++sentSeq, m.key);
-    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
-    reportBuffered();
-    return;
-  }
-  if (m.type === 'close') { try { ws.close(m.code, m.reason); } catch (err) {} return; }
-};
+}
 `;
 
 /**
@@ -7674,6 +8139,12 @@ class WorkerWebSocket {
   onmessage: ((ev: SocketMessage) => void) | null;
   onerror: ((ev: object) => void) | null;
   onclose: ((ev: SocketClose) => void) | null;
+  onsilence: ((silent: boolean) => void) | null = null;
+  /** What became of asking for a WebTransport session, and who is told of it in the page's place, as of a socket beside the one in use. */
+  outcome: WebTransportOutcome | null = null;
+  onoutcome: ((outcome: WebTransportOutcome) => void) | null = null;
+  /** Settles `drained`. */
+  _drained: (() => void) | null = null;
   /** Listeners by event type. */
   _listeners: Record<string, ((ev: object) => void)[]>;
   _buffered: number;
@@ -7692,8 +8163,10 @@ class WorkerWebSocket {
    * @param [onBlocked] Called, in place of any event of this socket, when
    *     the page's policy refused the worker before it ever reported
    *     (`workersBlocked`); the owner then reads the socket on the page.
+   * @param [webtransport] What to ask for a WebTransport session with before
+   *     the WebSocket is opened, where the server offers one.
    */
-  constructor(url: string, primary: boolean, protocols: string[] = [], onBlocked?: () => void) {
+  constructor(url: string, primary: boolean, protocols: string[] = [], onBlocked?: () => void, webtransport?: WebTransportAsk) {
     this.readyState = WebSocket.CONNECTING;
     this.binaryType = 'arraybuffer';
     this.onopen = this.onmessage = this.onerror = this.onclose = null;
@@ -7702,7 +8175,9 @@ class WorkerWebSocket {
     const blob = new Blob([SOCKET_WORKER_SRC], { type: 'text/javascript' });
     // Kept until the worker reports: one still to be fetched would find the address gone.
     this._workerURL = URL.createObjectURL(blob);
-    this._worker = new Worker(this._workerURL);
+    const early = takeEarlySession(webtransport);
+    this._worker = early ?? new Worker(this._workerURL);
+    if (early) early.postMessage({ src: this._workerURL });
     let reported = false;
     this._worker.onmessage = (e: MessageEvent<SocketWorkerMessage>): void => {
       if (!reported) URL.revokeObjectURL(this._workerURL);
@@ -7715,7 +8190,19 @@ class WorkerWebSocket {
         return;
       }
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
-      if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
+      if (m.type === 'pagePong') {
+        if (m.key === DRAIN_PING) this._drained?.();
+        else pagePings.answered(m.key);
+        return;
+      }
+      if (m.type === 'webtransport') {
+        this.outcome = m.outcome;
+        if (this.onoutcome) { this.onoutcome(m.outcome); return; }
+        noteOutcome(m.outcome);
+        webTransportOn = m.outcome === 'opened';
+        return;
+      }
+      if (m.type === 'silence') { this.onsilence?.(m.silent); return; }
       if (m.type === 'audioTick') {
         if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
           audioContext.resume().catch((): void => {});
@@ -7751,7 +8238,7 @@ class WorkerWebSocket {
         }
       }, 0);
     };
-    this._worker.postMessage({ type: 'open', url, primary, protocols });
+    this._worker.postMessage({ type: 'open', url, primary, protocols, webtransport });
   }
 
   /**
@@ -7855,7 +8342,7 @@ class WorkerWebSocket {
    * @returns
    */
   setVideoDivert(divert: boolean, ackSource?: string): void {
-    const ack = !!divert && displayId === 'primary' && !isSharedMode;
+    const ack = !!divert && !isSharedMode;
     try { this._worker.postMessage({ type: 'videoState', divert: !!divert, ack, ackSource: ackSource || 'receive' }); } catch (e) { /* closing */ }
   }
 
@@ -7884,6 +8371,18 @@ class WorkerWebSocket {
    * @param key The ping's number on the page.
    */
   ping(key: number): void { this._worker.postMessage({ type: 'pagePing', key }); }
+
+  /**
+   * Waits until the server has taken everything sent before, at most
+   * `GO_OVER_DRAIN_MS`: its echo of a ping comes behind it.
+   */
+  async drained(): Promise<void> {
+    this.ping(DRAIN_PING);
+    await new Promise<void>((resolve) => { this._drained = resolve; setTimeout(resolve, GO_OVER_DRAIN_MS); });
+  }
+
+  /** Takes a trial whose path held: it opens as a page's connection now. */
+  take(): void { this._worker.postMessage({ type: 'take' }); }
 
   /**
    * Queues one message on the socket. An ArrayBuffer is transferred rather
@@ -7947,6 +8446,83 @@ class WorkerWebSocket {
 }
 
   /**
+   * Starts the worker that decodes the audio and connects it to the socket and
+   * to the worklet, which stands already.
+   *
+   * An error nothing in the worker caught ends it, and the worklet, which keeps
+   * its context, is given another one: the socket worker would go on feeding
+   * the line to the one that ended. One that fails again before it has run for
+   * `AUDIO_DECODER_PROVEN_MS` fails on what it is fed, and is not replaced.
+   */
+  function startAudioDecoder(): void {
+    const audioDecoderWorkerBlob = new Blob([audioDecoderWorkerCode], {
+      type: 'application/javascript'
+    });
+    const audioDecoderWorkerURL = URL.createObjectURL(audioDecoderWorkerBlob);
+    const worker = audioDecoderWorker = new Worker(audioDecoderWorkerURL);
+    audioDecoderStartedAt = performance.now();
+    URL.revokeObjectURL(audioDecoderWorkerURL);
+    wireDecoderToWorklet();
+    wireSocketToDecoder();
+    worker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; quiet?: boolean; path?: AudioPath }>): void => {
+      const {
+        type,
+        reason,
+        message
+      } = event.data;
+      if (type === 'decoderInitFailed') {
+        console.error(`[Main] Audio Decoder Worker failed to initialize: ${reason}`);
+      } else if (type === 'decoderError') {
+        console.error(`[Main] Audio Decoder Worker reported error: ${message}`);
+      } else if (type === 'decoderInitialized') {
+        console.log(event.data.wasm
+          ? '[Main] Audio Decoder Worker decodes on libopus in WASM, the engine having no AudioDecoder.'
+          : '[Main] Audio Decoder Worker confirmed its decoder is initialized.');
+      } else if (type === 'decodedAudioData') {
+        const pcmBufferFromWorker = event.data.pcmBuffer;
+        if (pcmBufferFromWorker && audioWorkletProcessorPort && audioContext && audioContext.state === 'running') {
+          if (window.currentAudioBufferDuration < audioRelayCeiling()) {
+            audioWorkletProcessorPort.postMessage(event.data.quiet
+              ? { audioData: pcmBufferFromWorker, quiet: true }
+              : { audioData: pcmBufferFromWorker }, [pcmBufferFromWorker]);
+          }
+        }
+      } else if (type === 'audioPath') {
+        decoderSaysPath = event.data.path ?? 'wide';
+        if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ path: decoderSaysPath });
+      } else if (type === 'audioQuiet') {
+        if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ quiet: true });
+      }
+    };
+    worker.onerror = (error: ErrorEvent): void => {
+      console.error('[Main] Uncaught error in Audio Decoder Worker:', error.message, error);
+      worker.terminate();
+      if (worker !== audioDecoderWorker) return;
+      audioDecoderWorker = null;
+      audioDecoderFailures = performance.now() - audioDecoderStartedAt < AUDIO_DECODER_PROVEN_MS ? audioDecoderFailures + 1 : 1;
+      if (workersBlocked()) return;
+      if (!audioDecodable()) {
+        console.error('[Main] The Audio Decoder Worker failed again after its restart; audio stays off until the page reconnects or is reloaded.');
+      } else if (audioWorkletProcessorPort) {
+        console.warn('[Main] Starting another Audio Decoder Worker.');
+        audioWorkletProcessorPort.postMessage({ path: decoderSaysPath = 'wide' });
+        startAudioDecoder();
+      }
+    };
+    const channels = getAudioChannelCount();
+    worker.postMessage({
+      type: 'init',
+      data: {
+        initialPipelineStatus: isAudioPipelineActive,
+        channels,
+        description: channels > 2 ? buildMultiopusDescription(channels) : null,
+        opusUrl: opusWasmUrl()
+      }
+    });
+    console.log('[Main] Audio Decoder Worker created and init message sent.');
+  }
+
+  /**
    * Builds the playback pipeline: the context, its worklet, and the decoder
    * worker. Nothing is built where the page's policy refuses workers
    * (`workersBlocked`): the decoder runs nowhere else, and a pipeline whose
@@ -7954,7 +8530,7 @@ class WorkerWebSocket {
    * @returns True where a pipeline kept through a reconnect was rewired.
    */
   async function initializeAudio(): Promise<true | undefined> {
-    if (displayId !== 'primary') {
+    if (!playsAudio()) {
         console.log("Secondary display: Audio pipeline initialization skipped.");
         return;
     }
@@ -7964,10 +8540,11 @@ class WorkerWebSocket {
       return;
     }
 
-    if (window.isAudioInitializing) return;
+    if (window.isAudioInitializing || !audioDecodable()) return;
     // Kept through a reconnect in place: only the new socket's line to the decoder is new.
     if (audioDecoderWorker && audioContext && audioContext.state !== 'closed' && audioWorkletNode) {
       wireSocketToDecoder();
+      audioDecoderWorker.postMessage({ type: 'reconnected' });
       return true;
     }
     window.isAudioInitializing = true;
@@ -7984,7 +8561,8 @@ class WorkerWebSocket {
     }
     if (audioContext) {
       console.warn("Closing existing AudioContext during init.");
-      try { await audioContext.close(); } catch (e) { console.error(e); }
+      // Not waited for: what the stream plays until the next context stands is lost.
+      closeWorkletContext(audioContext, audioWorkletNode).catch((e: unknown): void => console.error('Error closing the last playback AudioContext:', e));
       audioContext = null;
       releaseOutputRoute();
       audioWorkletNode = null;
@@ -8079,6 +8657,8 @@ class WorkerWebSocket {
                 // Output RMS accumulator (channel 0), reported with each stats reply.
                 this._levelAcc = 0;
                 this._levelCount = 0;
+                // The highest sample of any channel, reported and started over likewise.
+                this._peak = 0;
 
                 this.enqueue = (buffer, ending) => {
                     const pcmData = new Float32Array(buffer);
@@ -8116,7 +8696,9 @@ class WorkerWebSocket {
                     }
                 };
                 this.port.onmessage = (event) => {
-                    if (event.data.audioData || event.data.quiet || event.data.path !== undefined) {
+                    if (event.data.type === 'end') {
+                        this.ended = true;
+                    } else if (event.data.audioData || event.data.quiet || event.data.path !== undefined) {
                         receive(event.data);
                     } else if (event.data.type === 'pcmPort' && event.data.port) {
                         // The decoder worker's own line in: decoded packets then
@@ -8127,19 +8709,23 @@ class WorkerWebSocket {
                         const level = this._levelCount > 0 ? Math.sqrt(this._levelAcc / this._levelCount) : 0;
                         this._levelAcc = 0;
                         this._levelCount = 0;
+                        const peak = this._peak;
+                        this._peak = 0;
                         this.port.postMessage({
                             type: 'audioBufferSize',
                             size: this.audioBufferQueue.length,
                             durationMs: bufferMillis,
                             underrunSamples: this.underrunSamples,
                             droppedOldest: this.droppedOldest,
-                            level: level
+                            level: level,
+                            peak: peak
                         });
                     }
                 };
             }
 
             process(inputs, outputs, parameters) {
+                if (this.ended) return false;
                 const output = outputs[0];
                 if (!output || !output[0]) {
                     return true;
@@ -8194,6 +8780,7 @@ class WorkerWebSocket {
                         const v = offset < data.length ? data[offset++] * gain : output[0][sampleIndex];
                         output[c][sampleIndex] = v;
                         this.lastOut[c] = v;
+                        if (Math.abs(v) > this._peak) this._peak = Math.abs(v);
                     }
                     const s0 = output[0][sampleIndex];
                     this._levelAcc += s0 * s0;
@@ -8367,7 +8954,7 @@ class WorkerWebSocket {
       });
       audioWorkletProcessorPort = audioWorkletNode.port;
       wireDecoderToWorklet();
-      audioWorkletProcessorPort.onmessage = (event: MessageEvent<{ type: string; size: number; durationMs: number; underrunSamples?: number; droppedOldest?: number; level?: number }>): void => {
+      audioWorkletProcessorPort.onmessage = (event: MessageEvent<{ type: string; size: number; durationMs: number; underrunSamples?: number; droppedOldest?: number; level?: number; peak: number }>): void => {
         if (event.data.type === 'audioBufferSize') {
             window.currentAudioBufferSize = event.data.size;
             window.currentAudioBufferDuration = event.data.durationMs;
@@ -8381,80 +8968,22 @@ class WorkerWebSocket {
               // Output RMS as a 0 to 100 level for the dashboards' audio meter.
               window.currentAudioLevel = Math.min(100, Math.round(event.data.level * 141));
             }
+            peakPlayed = Math.max(peakPlayed, event.data.peak * audioGainNode.gain.value);
+            peakReported?.();
         }
       };
       audioGainNode = audioContext.createGain();
-      audioGainNode.gain.value = currentVolume;
+      audioGainNode.gain.value = playbackMuted ? 0 : currentVolume;
       audioWorkletNode.connect(audioGainNode);
       audioGainNode.connect(audioContext.destination);
       console.log('Playback AudioWorkletProcessor initialized and connected through a GainNode for volume control.');
       await applyOutputDevice();
 
-      const audioDecoderWorkerBlob = new Blob([audioDecoderWorkerCode], {
-        type: 'application/javascript'
-      });
-      const audioDecoderWorkerURL = URL.createObjectURL(audioDecoderWorkerBlob);
-      audioDecoderWorker = new Worker(audioDecoderWorkerURL);
-      URL.revokeObjectURL(audioDecoderWorkerURL);
-      wireDecoderToWorklet();
-      wireSocketToDecoder();
-      audioDecoderWorker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; quiet?: boolean; path?: AudioPath }>): void => {
-        const {
-          type,
-          reason,
-          message
-        } = event.data;
-        if (type === 'decoderInitFailed') {
-          console.error(`[Main] Audio Decoder Worker failed to initialize: ${reason}`);
-        } else if (type === 'decoderError') {
-          console.error(`[Main] Audio Decoder Worker reported error: ${message}`);
-        } else if (type === 'decoderInitialized') {
-          console.log(event.data.wasm
-            ? '[Main] Audio Decoder Worker decodes on libopus in WASM, the engine having no AudioDecoder.'
-            : '[Main] Audio Decoder Worker confirmed its decoder is initialized.');
-        } else if (type === 'decodedAudioData') {
-          const pcmBufferFromWorker = event.data.pcmBuffer;
-          if (pcmBufferFromWorker && audioWorkletProcessorPort && audioContext && audioContext.state === 'running') {
-            if (window.currentAudioBufferDuration < audioRelayCeiling()) {
-              audioWorkletProcessorPort.postMessage(event.data.quiet
-                ? { audioData: pcmBufferFromWorker, quiet: true }
-                : { audioData: pcmBufferFromWorker }, [pcmBufferFromWorker]);
-            }
-          }
-        } else if (type === 'audioPath') {
-          decoderSaysPath = event.data.path ?? 'wide';
-          if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ path: decoderSaysPath });
-        } else if (type === 'audioQuiet') {
-          if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ quiet: true });
-        }
-      };
-      audioDecoderWorker.onerror = (error: ErrorEvent): void => {
-        console.error('[Main] Uncaught error in Audio Decoder Worker:', error.message, error);
-        if (audioDecoderWorker) {
-          audioDecoderWorker.terminate();
-          audioDecoderWorker = null;
-        }
-      };
-      if (audioWorkletProcessorPort) {
-        const initChannels = getAudioChannelCount();
-        audioDecoderWorker.postMessage({
-          type: 'init',
-          data: {
-            initialPipelineStatus: isAudioPipelineActive,
-            channels: initChannels,
-            description: initChannels > 2 ? buildMultiopusDescription(initChannels) : null,
-            opusUrl: opusWasmUrl()
-          }
-        });
-        console.log('[Main] Audio Decoder Worker created and init message sent.');
-      } else {
-        console.error("[Main] audioWorkletProcessorPort is null, cannot initialize audioDecoderWorker correctly.");
-      }
+      // Null where the pipeline was taken down while the output device was set.
+      if (audioWorkletProcessorPort) startAudioDecoder();
     } catch (error) {
       console.error('Error initializing Playback AudioWorklet:', error);
-      if (audioContext && audioContext.state !== 'closed') {
-        void audioContext.close();
-      }
+      if (audioContext) void closeWorkletContext(audioContext, audioWorkletNode);
       audioContext = null;
       releaseOutputRoute();
       audioWorkletNode = null;
@@ -8467,7 +8996,7 @@ class WorkerWebSocket {
 
   /** Reinitializes the audio decoder in its worker, building the whole pipeline first if it is missing. */
   async function initializeDecoderAudio(): Promise<void> {
-    if (workersBlocked()) return;
+    if (!audioDecodable()) return;
     if (audioDecoderWorker) {
       console.log('[Main] Requesting Audio Decoder Worker to reinitialize its decoder.');
       audioDecoderWorker.postMessage({
@@ -8486,11 +9015,11 @@ class WorkerWebSocket {
   let websocketEndpointURL = new URL(`${ws_protocol}${window.location.host}${pathname}`);
   // A token from the page's fragment rides the subprotocols, never the URL.
   const tokenProtocols = sessionTokenProtocols();
+  const wsParams = new URLSearchParams();
   if (isTokenAuthMode) {
-      if (tokenProtocols.length === 0) websocketEndpointURL.search = `?token=${encodeURIComponent(authToken)}`;
+      if (tokenProtocols.length === 0) wsParams.set('token', authToken);
   } else if (isSharedMode) {
       // The role and slot ride as query parameters; a fragment never reaches the server.
-      const wsParams = new URLSearchParams();
       wsParams.set('role', 'viewer');
       if (detectedSharedModeType && detectedSharedModeType.startsWith('player')) {
           const playerSlot = detectedSharedModeType.replace('player', '');
@@ -8498,8 +9027,8 @@ class WorkerWebSocket {
               wsParams.set('slot', playerSlot);
           }
       }
-      websocketEndpointURL.search = wsParams.toString();
   }
+  if ([...wsParams.keys()].length > 0) websocketEndpointURL.search = wsParams.toString();
   // Under /api like the signaling socket, so one proxy rule covers everything.
   websocketEndpointURL.pathname += 'api/websockets';
 
@@ -8528,6 +9057,218 @@ class WorkerWebSocket {
     directReceived = () => received;
     websocket = asSessionSocket(direct);
   };
+  /**
+   * What to ask for a WebTransport session with: nothing in the server's
+   * other mode, on a page that can have none (`webTransportBar`), or once the
+   * network is known not to carry it: an offer came to nothing on a page that
+   * never had a session, or two attempts in a row did on one that had. A
+   * `trial` is what finds that the network carries it after all.
+   */
+  const webTransportAsk = (trial = false): WebTransportAsk | undefined => {
+    if (!trial) webTransportAsked = false;
+    if (!webTransportWanted || webTransportBar() !== null) return undefined;
+    if (!trial && webTransportFailed >= (webTransportOpened ? 2 : 1)) return undefined;
+    const offer = new URL(websocketEndpointURL.href);
+    offer.protocol = location.protocol;
+    offer.pathname = offer.pathname.replace(/websockets$/, 'webtransport');
+    offer.searchParams.delete('token');
+    if (!trial) webTransportAsked = true;
+    return { offer: offer.href, headers: sessionAuthHeaders(), patience: WEBTRANSPORT_PATIENCE_MS, again: webTransportOpened, trial };
+  };
+  /**
+   * Tells the dashboard the server's mode and, where that is WebTransport and
+   * this page streams over the WebSocket, why: `browser` (`webTransportBar`;
+   * outside a secure context nothing streams here, `runPreflightChecks`),
+   * `network` where a session did not open or did not hold, else `none`, as of a server that has none for this page, or a page
+   * whose policy keeps the socket out of a worker.
+   */
+  const tellTransport = (): void => {
+    let reason: string | null = null;
+    if (webTransportWanted && !webTransportOn) {
+      const network = webTransportFailed > 0 || webTransportOutcome === 'unreached';
+      reason = webTransportBar() ?? (network ? 'network' : 'none');
+    }
+    describeClient();
+    window.postMessage({ type: 'streamTransport', mode: webTransportWanted ? 'webtransport' : 'websockets', reason }, window.location.origin);
+  };
+  /**
+   * Follows the server's mode, which it names on every connection and again
+   * when somebody switches it. Another transport takes a new socket, opened as
+   * after a drop: the page keeps its picture and sound, and the server the
+   * display and its capture. A page that cannot have a session stays as it is.
+   */
+  const followTransport = (mode: unknown): void => {
+    if (mode !== 'websockets' && mode !== 'webtransport') return;
+    const wanted = mode === 'webtransport';
+    if (wanted === webTransportWanted) { tellTransport(); return; }
+    webTransportWanted = wanted;
+    webTransportFailed = 0;
+    webTransportOutcome = null;
+    dropBeside();
+    window.__SELKIES_STREAMING_MODE__ = mode;
+    storeStreamMode(mode);
+    const moves = wanted ? webTransportBar() === null && websocket instanceof WorkerWebSocket : webTransportOn;
+    if (!moves) { tellTransport(); return; }
+    console.log(`[websockets] The server streams over ${wanted ? 'WebTransport' : 'the WebSocket'} now; going over to it.`);
+    changingTransport = true;
+    websocket!.close();
+  };
+  /** Keeps what the user chose of the pipelines for the next socket (`resumeCarriedPipelines`), an uplink still starting among it. */
+  const carryPipelines = (): void => {
+    carriedPipelines ??= {
+      // What a hidden tab paused, the user left on.
+      toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive || videoPausedForHiddenTab, audio: isAudioPipelineActive,
+      microphone: isMicrophoneActive || (micPending !== null && !micPending.withdrawn && pipelinesToggledByUser.has('microphone')),
+      webcam: isWebcamActive || (webcamCapture !== null && pipelinesToggledByUser.has('webcam')),
+    };
+  };
+  /** What an attempt at a session came to. */
+  const noteOutcome = (outcome: WebTransportOutcome): void => {
+    webTransportOutcome = outcome;
+    webTransportOpened ||= outcome === 'opened';
+    if (outcome === 'blocked') webTransportFailed++;
+    console.log(`[websockets] ${outcome === 'opened' ? 'Connected over WebTransport' : `No WebTransport session (${outcome})`}.`);
+  };
+  /** A socket being opened beside the one in use, and the timer of the next. */
+  let beside: WorkerWebSocket | null = null;
+  let besideTimer: number | null = null;
+  /** The socket gone over from, whose stream runs on until the next one's begins. */
+  let leaving: SessionSocket | null = null;
+  let leavingTimer: number | null = null;
+  /** Lets go of the socket being opened beside the one in use, and of the plan for one. */
+  const dropBeside = (): void => {
+    if (besideTimer !== null) clearTimeout(besideTimer);
+    besideTimer = null;
+    const last = beside;
+    beside = null;
+    if (last) {
+      last.onopen = last.onclose = last.onoutcome = null;
+      last.close();
+    }
+    // Held for a socket that is not coming.
+    if (inputHeldSince && !reconnectingInPlace && websocket?.readyState === WebSocket.OPEN) flushHeldInput();
+  };
+  /** Ends the socket gone over from. */
+  const endLeaving = (): void => {
+    if (leavingTimer !== null) clearTimeout(leavingTimer);
+    leavingTimer = null;
+    const last = leaving;
+    leaving = null;
+    if (!last) return;
+    last.onmessage = null;
+    last.close();
+  };
+  /**
+   * Opens a socket beside the one in use, which the page goes over to as it opens.
+   * @param ask What to ask for a WebTransport session with; without, it is a WebSocket.
+   * @param missed Called where none opened.
+   */
+  const openBeside = (ask: WebTransportAsk | undefined, missed: () => void): WorkerWebSocket => {
+    const next = new WorkerWebSocket(websocketEndpointURL.href, playsAudio(), tokenProtocols, undefined, ask);
+    beside = next;
+    // Not where another page has taken the session meanwhile.
+    next.onopen = (): void => { if (sessionOver) dropBeside(); else goOver(next); };
+    next.onclose = (): void => { dropBeside(); missed(); };
+    return next;
+  };
+  /**
+   * Plans the trial of a session beside the WebSocket a page fell back to: the
+   * network may carry UDP by then. It touches nothing until it has shown that
+   * its path holds; the input is then held for as long as the WebSocket takes
+   * to hand over what was sent before, so that nothing overtakes it.
+   */
+  const planTrial = (): void => {
+    if (besideTimer !== null || beside || webTransportOn || !webTransportWanted || webTransportBar() !== null || sessionOver) return;
+    // The server offers none, or was not asked yet.
+    if (webTransportOutcome === null || webTransportOutcome === 'none' || webTransportOutcome === 'opened' && !webTransportFailed) return;
+    // Pages of one address that lost it together do not come back together.
+    besideTimer = setTimeout((): void => {
+      besideTimer = null;
+      const last = websocket;
+      if (document.hidden || clipboardSends || reconnectingInPlace || !(last instanceof WorkerWebSocket) || last.readyState !== WebSocket.OPEN) { planTrial(); return; }
+      const ask = webTransportAsk(true);
+      if (!ask) return;
+      webTransportWait = Math.min(2 * webTransportWait, WEBTRANSPORT_TRIAL_MAX_MS);
+      const next = openBeside(ask, planTrial);
+      next.onoutcome = (outcome: WebTransportOutcome): void => {
+        console.log(`[websockets] WebTransport tried again: ${outcome}.`);
+        if (outcome !== 'opened') return;
+        inputHeldSince = performance.now();
+        void last.drained().then((): void => { if (beside === next && !sessionOver) next.take(); });
+      };
+    }, webTransportWait * (1 + Math.random() / 4));
+  };
+  /**
+   * Opens a socket beside a session gone silent, a session where the network
+   * still carries one and else a WebSocket, and lets it go where the session
+   * speaks again first.
+   */
+  const onSilence = (silent: boolean): void => {
+    dropBeside();
+    if (!silent) return;
+    console.log('[websockets] The WebTransport session went silent; opening another connection beside it.');
+    const open = (): void => {
+      openBeside(webTransportAsk(), (): void => { besideTimer = setTimeout((): void => { besideTimer = null; open(); }, BESIDE_AGAIN_MS); }).onoutcome = noteOutcome;
+    };
+    open();
+  };
+  /**
+   * Goes over to a socket that opened beside the one in use, whose picture and
+   * sound run on until the new stream begins (`endLeaving`); its messages are
+   * the new socket's from here on. The microphone and the webcam stop and start
+   * again there, as over a reconnect.
+   */
+  const goOver = (next: WorkerWebSocket): void => {
+    const last = websocket!;
+    beside = null;
+    if (webTransportOn) sessionLeft(1006);
+    else webTransportFailed = 0;
+    webTransportOn = next.outcome === 'opened';
+    webTransportOpened ||= webTransportOn;
+    if (webTransportOn) webTransportOutcome = 'opened';
+    // The network keeps the page off a session, however long the last one had held.
+    else webTransportFailed ||= 1;
+    console.log(`[websockets] Going over to ${webTransportOn ? 'WebTransport' : 'the WebSocket'}.`);
+    endLeaving();
+    leaving = last;
+    leavingTimer = setTimeout(endLeaving, GO_OVER_MS);
+    last.onopen = last.onerror = last.onclose = null;
+    last.onsilence = null;
+    last.onmessage = (event: SocketMessage): void => {
+      const kind = event.data instanceof ArrayBuffer && event.data.byteLength > 0 ? new Uint8Array(event.data, 0, 1)[0] : 0;
+      if (kind === 0x01 || kind === 0x03 || kind === 0x04) onSocketMessage(event);
+    };
+    pageVisibilityWanted = false;
+    pagePings.closed();
+    streamStats.disconnected();
+    incomingClipboard.reset();
+    if (!inputHeldSince) inputHeldSince = performance.now();
+    carryPipelines();
+    if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+    modeSinceOpen = false;
+    wsGzTx = false;
+    streamStarted = false;
+    reconnectingInPlace = true;
+    if (reconnectNoticeTimer !== null) clearTimeout(reconnectNoticeTimer);
+    reconnectNoticeTimer = setTimeout((): void => {
+      reconnectNoticeTimer = null;
+      if (streamStarted) return;
+      endReconnectInPlace();
+      if (isVideoPipelineActive && statusDisplayElement) statusDisplayElement.classList.remove('hidden');
+    }, RECONNECT_NOTICE_MS);
+    websocket = next;
+    wireSessionSocket();
+    bindSessionSocket();
+    websocket.onopen!();
+  };
+  /** Counts how long the session that ended had held: one cut at once counts as failed. */
+  const sessionLeft = (code?: number): void => {
+    webTransportOn = false;
+    const held = performance.now() - socketOpenedAt;
+    if (held >= RECONNECT_STABLE_MS) webTransportFailed = 0;
+    else if (code === 1006) webTransportFailed++;
+    if (held >= WEBTRANSPORT_HELD_MS) webTransportWait = WEBTRANSPORT_TRIAL_MS;
+  };
   /** Wires the decoders' lines into the socket just opened. */
   const wireSessionSocket = (): void => {
     // The socket itself is in a worker, so this handle is what page-side
@@ -8554,13 +9295,13 @@ class WorkerWebSocket {
     try {
       if (!socketWorkerEnabled) throw new Error('socket_worker=false');
       if (workersBlocked()) throw new Error("the page's Content-Security-Policy refuses workers");
-      const candidate: WorkerWebSocket = new WorkerWebSocket(websocketEndpointURL.href, displayId === 'primary', tokenProtocols, (): void => {
+      const candidate: WorkerWebSocket = new WorkerWebSocket(websocketEndpointURL.href, playsAudio(), tokenProtocols, (): void => {
         if (websocket !== candidate) return;
         console.warn("[websockets] the page's Content-Security-Policy refused the socket worker; reading on the page");
         openPageSocket();
         wireSessionSocket();
         bindSessionSocket();
-      });
+      }, webTransportAsk());
       websocket = candidate;
       if (streamStats.open) websocket.setStats!(true);
     } catch (e) {
@@ -8584,7 +9325,8 @@ class WorkerWebSocket {
     // While the divert runs, the socket worker acks the newest id itself, on
     // this same cadence, through a stalled page in Chromium; Gecko and
     // WebKit's Linux ports hold its acks with the page (SOCKET_WORKER_SRC).
-    if (videoDivertOn) return;
+    // The frames of a socket gone over from are nothing the next one counts.
+    if (videoDivertOn || leaving) return;
     if (websocket && websocket.readyState === WebSocket.OPEN) {
       try {
         const fromPresent = currentEncoderMode === 'jpeg' && lastPresentedVideoFrameId !== null;
@@ -8663,6 +9405,26 @@ class WorkerWebSocket {
   };
 
   /**
+   * Starts the session's sound on a page that came back from a second display
+   * (`switchDisplayInPlace`), once the server's settings are here: the pipeline
+   * is built where the page never had one, and its decoder started over where
+   * it did.
+   */
+  resumeAudioForPrimaryDisplay = (): void => {
+    void initializeAudio().then((kept: true | undefined): void => {
+      if (!kept) void initializeDecoderAudio();
+      if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: true } });
+      if (websocket && websocket.readyState === WebSocket.OPEN) {
+        if (serverSettingsReceived) {
+          try { websocket.send('START_AUDIO'); } catch (e) { /* closed */ }
+        } else {
+          pendingInitialAudioStart = true;
+        }
+      }
+    });
+  };
+
+  /**
    * Sends the initial SETTINGS payload (every stored user pick, the client
    * geometry or manual resolution, the `scaling_dpi` the desktop is asked for
    * seeded into this very first payload so the desktop comes up at the right
@@ -8687,6 +9449,7 @@ class WorkerWebSocket {
     pipelinesToggledByUser = carried ? new Set(carried.toggled) : new Set();
     serverSettingsReceived = false;
     pendingInitialAudioStart = false;
+    audioDecoderFailures = 0;
     isVideoPipelineActive = carried && carried.toggled.has('video') ? carried.video : true;
     isAudioPipelineActive = carried && carried.toggled.has('audio') ? carried.audio : (displayId === 'primary');
     if (!isSharedMode) isMicrophoneActive = false;
@@ -8707,13 +9470,14 @@ class WorkerWebSocket {
     // The first answer is the baseline; a later one that differs is a new build.
     void entryPageChanged().then((changed: boolean): void => { if (changed) location.reload(); });
     wsEverOpened = true;
-    try { sessionStorage.removeItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
+    streamModeSettled();
     if (typeof DecompressionStream !== 'undefined') {
       try { websocket!.send('_gz,1'); } catch (e) { /* handshake is best-effort */ }
     }
     // The server's `_ping,<n>` is answered where the socket is read, past proxies that answer
     // a protocol ping themselves.
-    try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ }
+    // Over WebTransport none can stand between, and this page's own code answers its pings.
+    if (!webTransportOn) { try { websocket!.send('_ping,1'); } catch (e) { /* handshake is best-effort */ } }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
     // Pieces (0x09) of a large message are joined back before anything reads them.
@@ -8756,10 +9520,7 @@ class WorkerWebSocket {
             continue;
           }
           if (knownSettings.includes(baseKey)) {
-            if (EXPLICIT_ONLY_SETTINGS.includes(baseKey) && !postedExplicitOnly.has(baseKey)
-                && localStorage.getItem(`${key}_explicit_choice`) !== 'true') {
-              continue;
-            }
+            if (!sendsStored(baseKey)) continue;
             let value: string | boolean | number | null = localStorage.getItem(key);
             if (booleanSettingKeys.includes(baseKey)) {
               value = (value === 'true');
@@ -8803,7 +9564,7 @@ class WorkerWebSocket {
       if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
       settingsToSend['displayScale'] = currentDisplayScale(dpr);
       reportedStreamDensity = dpr;
-      if (displayId === 'display2') {
+      if (displayId !== 'primary') {
           settingsToSend['displayPosition'] = displayPosition;
       }
       settingsToSend['audioRedundancy'] = true;
@@ -8837,6 +9598,8 @@ class WorkerWebSocket {
         const message = `SETTINGS,${settingsJson}`;
         websocket!.send(message);
         initialSettingsSent = true;
+        // The socket may have been cut before the answer to a switch.
+        announceDisplay(displayId);
         // A new socket starts the display unpaced; the pace follows the settings that claim it.
         if (decodePace !== null) sendDecodePace();
         console.log('[websockets] Sent initial settings (resolutions are physical) to server:', settingsToSend);
@@ -8844,6 +9607,8 @@ class WorkerWebSocket {
         console.error('[websockets] Error constructing or sending initial settings:', e);
       }
     } else {
+        // All a viewer's settings may say. Unasked, it is shown the primary.
+        if (displayId !== 'primary') websocket!.send(`SETTINGS,${JSON.stringify({ displayId })}`);
         console.log("Shared mode: WebSocket opened. Waiting for 'MODE websockets' from server to start identification sequence.");
     }
     taggedClipboardFetch.armLegacyWindow(5000);
@@ -8952,12 +9717,12 @@ class WorkerWebSocket {
       }
 
       if (dataTypeByte === 1) {
-        if (displayId !== 'primary') return;
-        
+        if (!playsAudio()) return;
+
         const audioHeaderLength = 2;
         if (arrayBuffer.byteLength < audioHeaderLength) return;
 
-        if ((isAudioPipelineActive || isSharedMode) && !workersBlocked()) {
+        if ((isAudioPipelineActive || isSharedMode) && audioDecodable()) {
           if (audioDecoderWorker) {
             if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
               audioContext.resume().catch((e: unknown): void => console.error("Error resuming audio context", e));
@@ -9019,6 +9784,10 @@ class WorkerWebSocket {
 
         if (canProcessJpeg) {
           if (jpegDataBuffer.byteLength === 0) return;
+          // Under way as the divert turned on.
+          if (videoDivertOn && videoDivertStriped) { handStripeOver(arrayBuffer); return; }
+          jpegStripesTaken.delete(stripe_y_start);
+          jpegStripesTaken.set(stripe_y_start, arrayBuffer);
           void decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival);
         }
 
@@ -9042,7 +9811,7 @@ class WorkerWebSocket {
         const referenceFrameId = dataView.getUint16(10, false);
         const h264Payload = arrayBuffer.slice(EXPECTED_HEADER_LENGTH);
 
-        // A shared viewer sends no SETTINGS, so the stream geometry is learned
+        // A shared viewer asks for no size, so the stream geometry is learned
         // from the frame header itself; the canvas box the sinks mirror follows.
         if (isSharedMode && stripeWidth > 0 && stripeHeight > 0 &&
             (manual_width !== stripeWidth || manual_height !== stripeHeight)) {
@@ -9137,6 +9906,7 @@ class WorkerWebSocket {
                 probePageHardware(decoderConfig);
                 vncStripeDecoders[vncStripeYStart] = {
                     decoder: newStripeDecoder,
+                    config: null,
                     pendingChunks: [],
                     width: stripeWidth,
                     height: stripeHeight,
@@ -9144,12 +9914,13 @@ class WorkerWebSocket {
                     description: description,
                     hasReceivedKeyframe: false
                 };
-                decoderInfo = vncStripeDecoders[vncStripeYStart];
+                const built = decoderInfo = vncStripeDecoders[vncStripeYStart];
 
                 if (!firstConfigAskedAt) firstConfigAskedAt = performance.now();
                 supportedDecoderConfig(decoderConfig)
                     .then((config: VideoDecoderConfig | null): void | Promise<never> => {
                         if (config) {
+                            built.config = config;
                             return newStripeDecoder.configure(config);
                         } else {
                             // The catch below closes the decoder while the map entry still points at it.
@@ -9178,10 +9949,11 @@ class WorkerWebSocket {
                 }
                 if (chunkType === 'key') decoderInfo.hasReceivedKeyframe = true;
                 // A frame naming its reference is let go and named, so the encoder
-                // predicts past it; a key frame is asked for only where that cannot help.
+                // predicts past it; a key frame is asked for only where that cannot help,
+                // and one that finds the decoder behind takes the place of its backlog.
                 const queued = decoderInfo.decoder.decodeQueueSize;
                 const decision = pageGate.decide(chunkType === 'key', vncFrameID, referenceFrameId, queued);
-                pagePace.decided(queued, decision === 'lost' || decision === 'overload');
+                pagePace.decided(queued, decision === 'lost' || decision === 'overload' || decision === 'flush');
                 if (decision === 'lost') {
                     sendLostFrame(vncFrameID);
                     return;
@@ -9190,6 +9962,15 @@ class WorkerWebSocket {
                     decoderInfo.hasReceivedKeyframe = false;
                     requestKeyframe();
                     return;
+                }
+                if (decision === 'flush' && decoderInfo.config) {
+                    try {
+                        decoderInfo.decoder.reset();
+                        decoderInfo.decoder.configure(decoderInfo.config);
+                    } catch (e) {
+                        initiateFallback(asError(e), `stripe_flush_Y=${vncStripeYStart}`);
+                        return;
+                    }
                 }
                 const chunkTimestamp = chunkStamp();
                 const chunkData = {
@@ -9235,6 +10016,10 @@ class WorkerWebSocket {
         streamStats.setConnection(event.data.substring(11) === 'poor');
         return;
       }
+      if (event.data.startsWith('DISPLAY_SWITCHED ')) {
+        announceDisplay(event.data.substring('DISPLAY_SWITCHED '.length).trim());
+        return;
+      }
       if (event.data === 'PAGE_VISIBILITY') {
         pageVisibilityWanted = true;
         reportPageVisibility();
@@ -9260,7 +10045,10 @@ class WorkerWebSocket {
       if (event.data.startsWith('KILL ')) {
         const reason = event.data.substring(5);
         console.error(`Received KILL message from server: ${reason}`);
-        stopReconnecting();
+        // A display the tab went to and the host has no more: its next load opens the primary.
+        // One another page connected to is there to take back.
+        if (sameWindowSecondary && !/ connected\b/.test(reason)) rememberSelectedDisplay('primary');
+        endForGood();
         if (websocket) {
             websocket.onclose = (): void => {};
             websocket.close();
@@ -9326,8 +10114,7 @@ class WorkerWebSocket {
                                 sharedVideoPaused = true;
                                 console.log("Shared mode: hidden on init, leaving video paused.");
                             } else {
-                                websocket.send('START_VIDEO');
-                                console.log("Shared mode: Sent START_VIDEO after initial STOP_VIDEO.");
+                                startSharedVideo(websocket);
                             }
                         }
                     }, 250);
@@ -9389,16 +10176,17 @@ class WorkerWebSocket {
         }
       }
       if (event.data === 'MODE websockets') {
+        const inputKept = inputInitialized;
         modeSinceOpen = true;
         clientMode = 'websockets';
         console.log('[websockets] Switched to websockets mode.');
         status = 'initializing';
-        loadingText = 'Initializing WebSocket mode...';
+        loadingText = `Initializing ${webTransportOn ? 'WebTransport' : 'WebSocket'} mode...`;
         updateStatusDisplay();
 
         if (!isTokenAuthMode) {
             const hash = urlFragmentKeyword();
-            if (hash === '#shared') {
+            if (hash === '#shared' || /^#display[2-9]\d*-shared$/.test(hash) || viewOnlyQuery) {
                 clientRole = 'viewer'; clientSlot = null;
             } else if (hash.startsWith('#player')) {
                 clientRole = 'viewer'; clientSlot = Number.parseInt(hash.substring(7), 10) || null;
@@ -9414,8 +10202,11 @@ class WorkerWebSocket {
             initializeInput();
         }
 
-        clearAllVncStripeDecoders();
-        cleanupJpegStripeQueue();
+        // The last socket's stream may still run, up to the reset of this one's.
+        if (!leaving) {
+            clearAllVncStripeDecoders();
+            cleanupJpegStripeQueue();
+        }
 
         if (!isSharedMode) {
             stopMicrophoneCapture();
@@ -9442,10 +10233,15 @@ class WorkerWebSocket {
           window.webrtcInput.resumePointerEcho();
           // So does the cursor a held pointer lock had composited.
           window.webrtcInput.resumePointerLock();
+          // And the pads its server had associated, let go of with what they held.
+          if (inputKept) window.webrtcInput.resyncGamepads();
         }
 
         if (playButtonElement) playButtonElement.classList.add('hidden');
         if (statusDisplayElement && !reconnectingInPlace) statusDisplayElement.classList.remove('hidden');
+        // A hidden tab may hold none, and takes it as it shows.
+        if (wakeLockDropped && !document.hidden) void requestWakeLock();
+        wakeLockDropped = false;
 
         schedulePaintVideoFrame();
 
@@ -9462,8 +10258,7 @@ class WorkerWebSocket {
                             sharedVideoPaused = true;
                             console.log("Shared mode: hidden on init, leaving video paused.");
                         } else {
-                            websocket.send('START_VIDEO');
-                            console.log("Shared mode: Sent START_VIDEO after initial STOP_VIDEO.");
+                            startSharedVideo(websocket);
                         }
                     }
                 }, 250);
@@ -9522,8 +10317,9 @@ class WorkerWebSocket {
           }
           else if (obj.type === 'server_settings') {
               lastServerSettings = obj.settings;
-              if (displayId !== 'primary' && obj.settings.second_screen && obj.settings.second_screen.value === false) {
+              if (!isSharedMode && displayId !== 'primary' && obj.settings.second_screen && obj.settings.second_screen.value === false) {
                   console.error("The server reports no second display is available. This client will not function.");
+                  if (sameWindowSecondary) rememberSelectedDisplay('primary');
                   if (statusDisplayElement) {
                       statusDisplayElement.textContent = 'Error: A second display is not available on this server.';
                       statusDisplayElement.classList.remove('hidden');
@@ -9533,7 +10329,7 @@ class WorkerWebSocket {
                       websocket.close();
                       pagePings.closed();
                   }
-                  stopReconnecting();
+                  endForGood();
                   return;
               }
               const changes = sanitizeAndStoreSettings(obj.settings);
@@ -9570,6 +10366,9 @@ class WorkerWebSocket {
               // for an unlocked bool keeps the client's persisted value.
               const ce = obj.settings && obj.settings.command_enabled;
               serverCommandEnabled = (ce && typeof ce.value === 'boolean') ? ce.value : true;
+              const so = obj.settings && obj.settings.server_os;
+              window.webrtcInput?.setServerWindows(so?.value === 'windows');
+              window.webrtcInput?.setKeypadKeys(obj.settings?.keypad_keys?.value === true);
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.
@@ -9603,6 +10402,7 @@ class WorkerWebSocket {
               setIntParam('resize_min_short_side', floor);
               clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
               clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
+              keepClipboardCrlf(obj.settings);
               const ebc = obj.settings && obj.settings.enable_binary_clipboard;
               if (ebc && typeof ebc.value === 'boolean') {
                 enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
@@ -9627,7 +10427,10 @@ class WorkerWebSocket {
               // After the gates above, so the one-time initial push honors them.
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
+              // Ahead of its settings, which the dashboards lay the user's picks for the display over.
+              announceDisplay(obj.displayId);
               window.postMessage({ type: 'serverSettings', payload: obj.settings }, window.location.origin);
+              followTransport(obj.settings.mode?.value);
               if (Object.keys(changes).length > 0) {
                   console.log('Client settings were sanitized by server rules. Sending updates back to server:', changes);
                   handleSettingsMessage(changes, true);
@@ -9687,11 +10490,13 @@ class WorkerWebSocket {
             }
           } else if (obj.type === 'print_document') {
             // A second display page is the same browser as the primary one.
-            if (!urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(obj.name, obj.size_bytes);
+            if (displayId === 'primary') void printJobs.announce(obj.name, obj.size_bytes);
           } else if (obj.type === 'file_dialog') {
-            if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(obj);
+            if (displayId === 'primary') fileDialogs.receive(obj);
+          } else if (obj.type === 'clipboard_files') {
+            if (displayId === 'primary' && clipboard_out_enabled) offerCopiedFiles(obj);
           } else if (obj.type === 'media_player') {
-            if (!urlFragmentKeyword().startsWith('#display2')) mediaPlayer.receive(obj);
+            if (displayId === 'primary') mediaPlayer.receive(obj);
           } else if (obj.type === 'pipeline_status') {
             let statusChanged = false;
             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {
@@ -9720,8 +10525,9 @@ class WorkerWebSocket {
          } else if (obj.type === 'stream_resolution') {
            // Another display's resolution would rescale this page's canvas and
            // input mapping; a server without the field only ever sent the primary's.
+           // A viewer is told of the display it is shown alone, which the server picks.
            const resolutionDisplayId = obj.displayId || 'primary';
-           if (resolutionDisplayId !== displayId) {
+           if (!isSharedMode && resolutionDisplayId !== displayId) {
              console.log(`Ignoring stream_resolution for display '${resolutionDisplayId}' (this page renders '${displayId}').`);
            } else if (isSharedMode) {
              if (sharedClientState === 'error' || sharedClientState === 'idle') {
@@ -9751,12 +10557,14 @@ class WorkerWebSocket {
                      canvasContext.setTransform(1, 0, 0, 1, 0, 0);
                      canvasContext.clearRect(0, 0, canvas!.width, canvas!.height);
                    }
+                   pictureCleared(false);
                  }
                } else {
                  console.warn(`Shared mode: Received invalid stream_resolution dimensions: ${obj.width}x${obj.height}`);
                }
              }
            } else {
+             document.querySelector('.video-container')?.classList.remove('display-switching');
              const appliedWidth = Number.parseInt(String(obj.width), 10);
              const appliedHeight = Number.parseInt(String(obj.height), 10);
              if (appliedWidth > 0 && appliedHeight > 0) {
@@ -9771,8 +10579,11 @@ class WorkerWebSocket {
                    bufferWidth === lastRequestedStreamRes[0] && bufferHeight === lastRequestedStreamRes[1];
                if (canvas && bufferWidth > 0 && bufferHeight > 0 &&
                    (canvas.width !== bufferWidth || canvas.height !== bufferHeight)) {
+                 // Frames can come ahead of their size.
+                 const started = Object.keys(vncStripeDecoders).length > 0;
                  clearAllVncStripeDecoders();
-                 if (!window.manual_resolution && window.enable_resize === false && displayId !== 'display2') {
+                 pictureCleared(started);
+                 if (!window.manual_resolution && window.enable_resize === false && displayId === 'primary') {
                    setRealizedBuffer(bufferWidth, bufferHeight);
                    fitPinnedCanvas();
                  } else if (requested) {
@@ -9888,6 +10699,11 @@ class WorkerWebSocket {
               window.webrtcInput.rumble(slot, strong, weak, ms);
             }
             else if (typeof systemMsg.action === 'string' &&
+                systemMsg.action.startsWith('light,') && window.webrtcInput) {
+              const [slot, ...color] = systemMsg.action.split(',').slice(1).map(Number);
+              window.webrtcInput.gamepadLight(slot, color);
+            }
+            else if (typeof systemMsg.action === 'string' &&
                 systemMsg.action.startsWith('pointer,') && window.webrtcInput) {
               window.webrtcInput.onPointerEcho(systemMsg.action);
             }
@@ -9912,11 +10728,12 @@ class WorkerWebSocket {
             const parts = event.data.split(' ');
             const resetDisplayId = parts.length > 1 ? parts[1] : 'primary';
             console.log(`[websockets] Received PIPELINE_RESETTING for display '${resetDisplayId}'.`);
-            if ((isSharedMode && resetDisplayId === 'primary') || (!isSharedMode && resetDisplayId === displayId)) {
+            if (isSharedMode || resetDisplayId === displayId) {
+                endLeaving();
                 performServerInitiatedVideoReset(`PIPELINE_RESETTING from server for display '${resetDisplayId}'`);
 
                 if (isSharedMode) {
-                    console.log(`Shared mode: Primary pipeline reset. Client remains in ready state.`);
+                    console.log(`Shared mode: Pipeline reset. Client remains in ready state.`);
                     sharedClientState = 'ready';
                 } else {
                     console.log(`Display '${displayId}': Video reset complete.`);
@@ -9939,6 +10756,8 @@ class WorkerWebSocket {
                 }
                 serverPen = !!payload.pen;
                 if (window.webrtcInput) window.webrtcInput.setPen(serverPen);
+                serverTouch = !!payload.touch;
+                if (window.webrtcInput) window.webrtcInput.setTouch(serverTouch);
                 serverGamepadMotion = !!payload.gamepad_motion;
                 if (window.webrtcInput) window.webrtcInput.setGamepadMotion(gamepadMotionWanted());
                 if (window.webrtcInput && window.webrtcInput.setDisplayLayouts) {
@@ -9946,7 +10765,7 @@ class WorkerWebSocket {
                 }
                 followStreamDensity();
                 if (displayId === 'primary') {
-                    const secondaryConnected = payload.displays!.includes('display2');
+                    const secondaryConnected = payload.displays!.some((d) => d !== 'primary');
                     if (isSecondaryDisplayConnected !== secondaryConnected) {
                         console.log(`Secondary display connection status changed to: ${secondaryConnected}`);
                         isSecondaryDisplayConnected = secondaryConnected;
@@ -9983,7 +10802,7 @@ class WorkerWebSocket {
             }, 50);
           }
           if (audioContext) {
-            audioContext.close().catch((e: unknown): void => { console.error("Error closing AudioContext on AUDIO_DISABLED:", e); });
+            closeWorkletContext(audioContext, audioWorkletNode).catch((e: unknown): void => { console.error("Error closing AudioContext on AUDIO_DISABLED:", e); });
             audioContext = null;
             releaseOutputRoute();
             audioWorkletNode = null;
@@ -10081,7 +10900,7 @@ class WorkerWebSocket {
   const onSocketError = (event: object): void => {
     console.error('[websockets] Error:', event);
     status = 'error';
-    loadingText = 'WebSocket connection error.';
+    loadingText = `${webTransportOn ? 'WebTransport' : 'WebSocket'} connection error.`;
     updateStatusDisplay();
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);
@@ -10091,7 +10910,7 @@ class WorkerWebSocket {
       clearInterval(backpressureIntervalId);
       backpressureIntervalId = null;
     }
-    void releaseWakeLock();
+    dropWakeLock();
     if (isSharedMode) {
         console.error("Shared mode: WebSocket error. Resetting shared state to 'error'.");
         sharedClientState = 'error';
@@ -10111,6 +10930,10 @@ class WorkerWebSocket {
    */
   const onSocketClose = (event: SocketClose): void => {
     console.log('[websockets] Connection closed', event);
+    const wasOver = webTransportOn ? 'WebTransport' : 'WebSocket';
+    dropBeside();
+    endLeaving();
+    if (webTransportOn) sessionLeft(event.code);
     pageVisibilityWanted = false;
     stillOverlay.reset();
     pagePings.closed();
@@ -10123,7 +10946,7 @@ class WorkerWebSocket {
     if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
     if (event.code === 4001) {
         console.error("Server rejected connection: Invalid token. Disabling reconnect.");
-        stopReconnecting();
+        endForGood();
         loadingText = 'Connection Failed: Invalid Token';
         updateStatusDisplay();
         return;
@@ -10135,13 +10958,13 @@ class WorkerWebSocket {
     const superseded = /superseded/i.test(event.reason || '');
     if (superseded) {
         console.warn("Session superseded by a new connection. Auto-reconnect disabled.");
-        stopReconnecting();
+        endForGood();
     }
     status = 'disconnected';
     modeSinceOpen = false;
     loadingText = superseded
       ? 'Session opened elsewhere. Reload this page to take over.'
-      : 'WebSocket disconnected. Attempting to reconnect...';
+      : `${wasOver} disconnected. Attempting to reconnect...`;
     updateStatusDisplay();
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);
@@ -10153,13 +10976,13 @@ class WorkerWebSocket {
     }
     const inPlace = !superseded && !reconnectByReload;
     // A drop of a socket that had opened starts one; an attempt failing inside it does not.
-    if (inPlace && socketOpenedAt && !reconnectingInPlace) {
+    // One may drop as soon as it opened, as it does where the server names another transport than
+    // this page came back over (`followTransport`): with the settings not here yet, what the last
+    // drop carried stands, and an uplink the user turned on may still be starting.
+    if (inPlace && socketOpenedAt) {
+      carryPipelines();
       reconnectingInPlace = true;
       inputHeldSince = performance.now();
-      carriedPipelines = {
-        toggled: new Set(pipelinesToggledByUser), video: isVideoPipelineActive, audio: isAudioPipelineActive,
-        microphone: isMicrophoneActive, webcam: isWebcamActive,
-      };
     }
     cleanupJpegStripeQueue();
     clearAllVncStripeDecoders();
@@ -10170,7 +10993,7 @@ class WorkerWebSocket {
     isMicrophoneActive = false;
     // What a drop that does not come back soon gives up.
     const teardown = (): void => {
-      void releaseWakeLock();
+      dropWakeLock();
       if (audioDecoderWorker) {
         audioDecoderWorker.postMessage({
           type: 'close'
@@ -10222,8 +11045,9 @@ class WorkerWebSocket {
       streamStarted = false;
       if (statusDisplayElement && !reconnectingInPlace) statusDisplayElement.classList.remove('hidden');
       if (socketOpenedAt && performance.now() - socketOpenedAt >= RECONNECT_STABLE_MS) reconnectAttempts = 0;
-      scheduleReconnect(event.code === 1006 && reconnectAttempts === 0);
+      scheduleReconnect((event.code === 1006 || changingTransport) && reconnectAttempts === 0);
     }
+    changingTransport = false;
     socketOpenedAt = 0;
   };
 
@@ -10233,10 +11057,12 @@ class WorkerWebSocket {
    */
   const bindSessionSocket = (): void => {
     gzipTextSends(websocket!);
-    websocket!.onopen = (): void => { void onSocketOpen(); };
+    audioSocketNew = true;
+    websocket!.onopen = (): void => { void onSocketOpen(); planTrial(); };
     websocket!.onmessage = onSocketMessage;
     websocket!.onerror = onSocketError;
     websocket!.onclose = onSocketClose;
+    websocket!.onsilence = onSilence;
   };
   bindSessionSocket();
   reopenSessionSocket = (): void => {
@@ -10303,10 +11129,11 @@ function reopenInPlace(unasked: boolean = false): void {
   console.log(`[websockets] Reconnecting in place (attempt ${reconnectAttempts}).`);
   reopenSessionSocket!();
   // A path that swallows the handshake holds the socket connecting for minutes.
+  // A WebTransport session asked for first has its own limits ahead of the socket's.
   const sock = websocket;
   setTimeout((): void => {
     if (websocket === sock && sock!.readyState === WebSocket.CONNECTING) sock!.close();
-  }, RECONNECT_OPEN_MS);
+  }, RECONNECT_OPEN_MS + (webTransportAsked ? WEBTRANSPORT_ATTEMPT_MS : 0));
 }
 
 window.addEventListener('online', (): void => {
@@ -10346,18 +11173,12 @@ async function entryPageChanged(): Promise<boolean> {
 /**
  * Reloads the page, the reconnect ladder's last rung. A 409 on the transport
  * endpoint means the server is serving WebRTC, and the stored stream mode is
- * switched first. The switch is tried once per connect cycle, and only if
- * this session never connected, so a client whose stored mode disagrees with
- * the server converges instead of loop-reloading.
+ * switched first (`flipStreamMode`), only if this session never connected.
  * @param res The endpoint's answer (`serverAnswers`).
  * @returns
  */
 function reloadPossiblyFlippingMode(res: Response): void {
-  let flipGuard = null;
-  try { flipGuard = sessionStorage.getItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
-  if (!wsEverOpened && !flipGuard && res.status === 409) {
-    try { sessionStorage.setItem('selkies_mode_flip', '1'); } catch (e) { /* ignore */ }
-    safeSetItem(`${storageAppName}_stream_mode`, 'webrtc');
+  if (!wsEverOpened && res.status === 409 && flipStreamMode('webrtc')) {
     console.warn('[websockets] Server is serving WebRTC (endpoint 409); switching stored mode.');
   }
   location.reload();
@@ -10387,7 +11208,8 @@ function cleanupJpegStripeQueue(): void {
     }
   }
   if (closedCount > 0) console.log(`Cleanup: Closed ${closedCount} JPEG stripe images.`);
-  lastDrawnJpegStripeFrameId = {};
+  jpegStripesTaken.clear();
+  lastDrawnJpegStripe = {};
   stripePendingFrameId = null;
   stripePendingDirty = false;
 }
@@ -10450,11 +11272,12 @@ function buildMultiopusDescription(channels: number): ArrayBuffer | null {
 
 /**
  * Source of the Opus decode worker. It answers `init` (channels and the
- * surround description), `decode`, `reinitialize`, `updatePipelineStatus`,
+ * surround description), `decode`, `reinitialize`, `reconnected` (a new
+ * connection, whichever side holds its socket), `updatePipelineStatus`,
  * and `close`, and posts `decodedAudioData` with interleaved f32 PCM,
- * `decoderInitialized`, `decoderInitFailed`, and `decoderError`; a fatal
- * decoder error is never re-initialized from inside, since a persistent
- * failure would spin, the page drives recovery.
+ * `decoderInitialized`, `decoderInitFailed`, and `decoderError`. A decoder an
+ * error closed is started again by the next packet off the socket's own line,
+ * once in `DECODER_RESTART_MS` at most, and by the next one the page relays.
  *
  * Surround is decoded one elementary stream at a time (`surroundDecoder`):
  * the engines' own multistream decoding either fails outright (WebKit) or
@@ -10472,19 +11295,28 @@ function buildMultiopusDescription(channels: number): ArrayBuffer | null {
  * `init`.
  */
 const audioDecoderWorkerCode = `
+${opusModuleSource.replace(/^export /gm, '')}
   let decoderAudio;
   let pipelineActive = true;
   let currentDecodeQueueSize = 0;
   // libopus-wasm, where the engine has no AudioDecoder, and whether no decoder
   // can be had, which leaves packets undecoded until the page asks again.
   let opusUrl = null;
-  let opusModule = null;
   let decoderUnavailable = false;
+  // A decoder closed by an error is started again by the next packet, though no
+  // sooner than this after its last start, so one that always fails cannot spin.
+  const DECODER_RESTART_MS = 5000;
+  let decoderStartedAt = 0;
   // Set once the page hands over the worklet's line; until then decoded packets
   // go back through the page, which is also the path a worklet-less build takes.
   let pcmPort = null;
   let audioIn = null;
+  // The line the sound comes down, and when it last did: a new socket's takes
+  // over from the last one's with its first packet.
+  let audioLine = null, audioLineAt = -Infinity;
   let lastAudioTs = null;
+  // Set with each socket's port, for the first RED packet off it.
+  let audioSocketNew = false;
   // What the socket reads of the audio's path (AUDIO_PATH_HOLD_MS): told to
   // the worklet as it changes, ahead of the PCM decoded after it.
   let path = 'wide';
@@ -10554,6 +11386,8 @@ const audioDecoderWorkerCode = `
       pos += lens[i];
     }
     blocks.push({ ts: pts, buf: arrayBuffer.slice(pos) });
+    if (audioSocketNew && lastAudioTs !== null && !audioTsNewer(pts, lastAudioTs)) lastAudioTs = null;
+    audioSocketNew = false;
     if (lastAudioTs === null) {
       lastAudioTs = pts;
       return [blocks[blocks.length - 1].buf];
@@ -10731,8 +11565,7 @@ const audioDecoderWorkerCode = `
     };
     dec.ready = (async () => {
       if (!opusUrl) throw new Error('no AudioDecoder and no WASM decoder to fall back on');
-      opusModule = opusModule || import(opusUrl);
-      const opus = await opusModule;
+      const opus = await loadOpus(opusUrl, () => dec.state !== 'closed');
       for (let k = 0; k < streams; k++) {
         decoders.push(await opus.createDecoder({ sampleRate: 48000, channels: head ? (k < coupled ? 2 : 1) : channels }));
       }
@@ -10753,17 +11586,14 @@ const audioDecoderWorkerCode = `
   }
 
   async function initializeDecoderInWorker() {
-    if (decoderAudio && decoderAudio.state !== 'closed') {
-      try { decoderAudio.close(); } catch (e) { /* ignore */ }
-    }
+    // Whatever its state: a surround one reads closed with one of its streams' decoders, the others open.
+    if (decoderAudio) { try { decoderAudio.close(); } catch (e) { /* closed */ } }
     currentDecodeQueueSize = 0;
     endsSound.length = 0;
     quietAfter = 0;
     decoderUnavailable = false;
+    decoderStartedAt = performance.now();
     const onError = (e) => {
-      // A fatal decoder error is not re-initialized from here: a persistent
-      // failure would spin. The page drives recovery with its 'reinitialize'
-      // message, which also re-checks the codec configuration.
       console.error('[AudioWorker] AudioDecoder error:', e.message, e);
       currentDecodeQueueSize = Math.max(0, currentDecodeQueueSize -1);
       endsSound.shift();
@@ -10873,10 +11703,26 @@ const audioDecoderWorkerCode = `
       case 'reinitialize': await initializeDecoderInWorker(); break;
       case 'pcmPort': pcmPort = event.data.port; break;
       case 'audioIn':
-        audioIn = event.data.port;
+        const line = event.data.port;
+        audioIn = line;
+        audioSocketNew = true;
         audioIn.onmessage = (m) => {
+          // The last socket's sound runs on until this one's can be told from
+          // it, by the time its packets name, or it has ended.
+          if (audioLine !== line) {
+            const over = performance.now() - audioLineAt >= ${AUDIO_LINE_OVER_MS};
+            const timed = m.data.buffer.byteLength > 2 && (new Uint8Array(m.data.buffer, 1, 1)[0] & ~${AUDIO_QUIET}) !== 0;
+            if (audioLine && !over && !timed) return;
+            if (audioLine) audioLine.onmessage = null;
+            audioLine = line;
+            audioSocketNew = over;
+          }
+          audioLineAt = performance.now();
           if (m.data.path !== undefined) notePath(m.data.path);
-          if (!decoderAudio || decoderAudio.state !== 'configured') return;
+          if (!decoderAudio || decoderAudio.state !== 'configured') {
+            if (decoderAudio && decoderAudio.state === 'closed' && performance.now() - decoderStartedAt >= DECODER_RESTART_MS) void initializeDecoderInWorker();
+            return;
+          }
           const quiet = (new Uint8Array(m.data.buffer, 1, 1)[0] & ${AUDIO_QUIET}) !== 0;
           if (quiet && m.data.buffer.byteLength <= 2) { forwardQuiet(); return; }
           const frames = extractOpusFrames(m.data.buffer).filter((opus) => opus.byteLength);
@@ -10889,6 +11735,8 @@ const audioDecoderWorkerCode = `
           });
         };
         break;
+      // The network may carry a codec now that was given up on.
+      case 'reconnected': if (decoderUnavailable) await initializeDecoderInWorker(); break;
       case 'updatePipelineStatus': pipelineActive = data.isActive; break;
       case 'close':
         if (decoderAudio && decoderAudio.state !== 'closed') { try { decoderAudio.close(); } catch (e) { /* ignore */ } }
@@ -10931,7 +11779,8 @@ class MicWorkletProcessor extends AudioWorkletProcessor {
     // page's thread is doing. Until it is handed over, the page relays.
     this.out = this.port;
     this.port.onmessage = (e) => {
-      if (e.data && e.data.port) this.out = e.data.port;
+      if (e.data && e.data.type === 'end') this.ended = true;
+      else if (e.data && e.data.port) this.out = e.data.port;
     };
   }
   resample(input) {
@@ -10949,6 +11798,7 @@ class MicWorkletProcessor extends AudioWorkletProcessor {
     return out;
   }
   process(inputs, outputs, parameters) {
+    if (this.ended) return false;
     const input = inputs[0];
     if (input && input[0]) {
       const inputChannelData = this.step === 1 ? input[0] : this.resample(input[0]);
@@ -10982,6 +11832,7 @@ registerProcessor('mic-worklet-processor', MicWorkletProcessor);
  * `opusUrl` of `init`.
  */
 const micEncodeWorkerCode = `
+${opusModuleSource.replace(/^export /gm, '')}
   let encoder = null, tsUs = 0, active = true, wirePort = null, wasm = false;
   // One Opus packet out as a 0x02 frame.
   const send = (opus) => {
@@ -10997,7 +11848,7 @@ const micEncodeWorkerCode = `
   // WebCodecs path asks for, in its default 20 ms frames, which the worklet's
   // render quanta are gathered into here.
   const wasmEncoder = async (url) => {
-    const opus = await import(url);
+    const opus = await loadOpus(url, () => active);
     const enc = await opus.createEncoder({ sampleRate: 24000, channels: 1, frameSize: 480,
       application: opus.Application.RestrictedLowDelay, bitrate: ${MIC_BITRATE} });
     const frame = new Int16Array(enc.frameSize);
@@ -11088,7 +11939,10 @@ function setAudioSessionType(type: string): void {
  * Starts the microphone uplink: getUserMedia at 24 kHz mono with processing
  * on, the capture worklet, and the encode worker whose Opus frames go
  * straight onto the socket, so only encoded bytes cross the wire and the
- * server decodes in pcmflux. Blocked for shared viewers.
+ * server decodes in pcmflux. A track that ends (the device unplugged, its
+ * permission taken back) stops the uplink. Only a device the user picked in the
+ * dashboard is insisted on: the one used last gives way to the default one
+ * (`lastInputDeviceId`). Blocked for shared viewers.
  *
  * @param [askedByServer] The session asked rather than the user, so a refusal
  *   latches instead of raising a dialog.
@@ -11100,47 +11954,44 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     postSidebarButtonUpdate();
     return;
   }
-  if (isMicrophoneActive || micPending || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+  // A request withdrawn is still open until the browser answers it, and holds up no other.
+  if (isMicrophoneActive || (micPending && !micPending.withdrawn) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     if (!isMicrophoneActive) isMicrophoneActive = false;
     postSidebarButtonUpdate();
     return;
   }
   const pending = { withdrawn: false };
-  let constraints;
+  const ask = (deviceId: string | null | undefined): Promise<MediaStream> => navigator.mediaDevices.getUserMedia({
+    audio: {
+      deviceId: deviceId ? { exact: deviceId } : undefined,
+      sampleRate: 24000,
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    },
+    video: false
+  });
+  micPending = pending;
   try {
-    constraints = {
-      audio: {
-        deviceId: preferredInputDeviceId ? {
-          exact: preferredInputDeviceId
-        } : undefined,
-        sampleRate: 24000,
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      },
-      video: false
-    };
     setAudioSessionType('play-and-record');
-    micPending = pending;
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
-    } finally {
-      micPending = null;
-    }
+    const stream = await ask(preferredInputDeviceId ?? lastInputDeviceId).catch((e: unknown): Promise<MediaStream> => {
+      // Not asked for as `ideal`: Chromium opens its default device over that.
+      if (pending.withdrawn || preferredInputDeviceId || !lastInputDeviceId || errorName(e) !== 'OverconstrainedError') throw e;
+      return ask(null);
+    });
     if (pending.withdrawn) {
       stream.getTracks().forEach((track: MediaStreamTrack): void => track.stop());
-      setAudioSessionType('playback');
+      // Another start may be under way by now, and record.
+      if (micPending === pending) setAudioSessionType('playback');
       return;
     }
     micStream = stream;
-    const audioTracks = micStream.getAudioTracks();
-    if (audioTracks.length > 0) {
-      const settings = audioTracks[0].getSettings();
-      if (!preferredInputDeviceId && settings.deviceId) preferredInputDeviceId = settings.deviceId;
-    }
+    const [track] = stream.getAudioTracks();
+    if (track) lastInputDeviceId = track.getSettings().deviceId;
     if (micAudioContext && micAudioContext.state !== 'closed') await micAudioContext.close();
+    // Withdrawn from here on, the stop has let go of all there was.
+    if (pending.withdrawn) return;
     micAudioContext = new AudioContext({
       sampleRate: 24000
     });
@@ -11152,13 +12003,16 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
       // context runs at the stream's, and the capture worklet resamples.
       if (errorName(e) !== 'NotSupportedError') throw e;
       await micAudioContext.close();
+      if (pending.withdrawn) return;
       micAudioContext = new AudioContext();
       micSourceNode = micAudioContext.createMediaStreamSource(micStream);
       console.info(`[Main] Microphone captured at ${micAudioContext.sampleRate} Hz and resampled to 24 kHz, the engine refusing a 24 kHz context.`);
     }
     if (micAudioContext.state === 'suspended') await micAudioContext.resume();
+    if (pending.withdrawn) return;
     if (typeof micWorkletProcessorCode === 'undefined' || !micWorkletProcessorCode) throw new Error("micWorkletProcessorCode undefined");
     await micAudioContext.audioWorklet.addModule(workletModuleURL(micWorkletProcessorCode));
+    if (pending.withdrawn) return;
     micWorkletNode = new AudioWorkletNode(micAudioContext, 'mic-worklet-processor');
     const micEncodeWorkerURL = URL.createObjectURL(new Blob([micEncodeWorkerCode], { type: 'application/javascript' }));
     micEncodeWorker = new Worker(micEncodeWorkerURL);
@@ -11196,21 +12050,30 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     micWorkletNode.port.onmessageerror = (event: MessageEvent): void => console.error("Error from mic worklet:", event);
     micSourceNode.connect(micWorkletNode);
     isMicrophoneActive = true;
-    postSidebarButtonUpdate();
+    const ended = (): void => {
+      if (micStream === stream) stopMicrophoneCapture();
+    };
+    if (track) track.addEventListener('ended', ended);
+    if (track && track.readyState === 'ended') ended();
+    else postSidebarButtonUpdate();
   } catch (error) {
     console.error('Failed to start microphone capture:', error);
     if (!askedByServer && !pending.withdrawn) alert(`Microphone error: ${String(errorName(error))} - ${String(messageOf(error))}`);
     else if (isCaptureRefusal(error)) micDemandRefused = true;
+    // What a later start has by now is its own.
+    if (micPending !== pending) return;
     stopMicrophoneCapture();
     // A refused request leaves the stop above nothing to release.
     setAudioSessionType('playback');
+  } finally {
+    if (micPending === pending) micPending = null;
   }
 }
 
 /**
  * Stops the microphone uplink and releases the stream, worklet, worker, and
- * context; a start still waiting on its permission prompt is withdrawn, so the
- * stream it gets is released at once.
+ * context; a start still under way is withdrawn, so the stream its permission
+ * prompt gives it is released at once.
  */
 function stopMicrophoneCapture(): void {
   if (micPending) micPending.withdrawn = true;
@@ -11224,6 +12087,10 @@ function stopMicrophoneCapture(): void {
   if (micStream) {
     micStream.getTracks().forEach((track: MediaStreamTrack): void => track.stop());
     micStream = null;
+  }
+  if (micAudioContext) {
+    closeWorkletContext(micAudioContext, micWorkletNode).catch((e: unknown): void => console.error('Error closing mic AudioContext:', e));
+    micAudioContext = null;
   }
   if (micWorkletNode) {
     micWorkletNode.port.onmessage = null;
@@ -11243,13 +12110,6 @@ function stopMicrophoneCapture(): void {
       micSourceNode.disconnect();
     } catch (e) {}
     micSourceNode = null;
-  }
-  if (micAudioContext) {
-    if (micAudioContext.state !== 'closed') {
-      micAudioContext.close().catch((e: unknown): void => console.error('Error closing mic AudioContext:', e)).finally((): null => micAudioContext = null);
-    } else {
-      micAudioContext = null;
-    }
   }
   setAudioSessionType('playback');
   if (isMicrophoneActive) {
@@ -11318,6 +12178,8 @@ function startWebcamCapture(askedByServer: boolean = false): void {
         webcamCapture!.bitrate / 8 * WEBCAM_QUEUE_MS / 1000, webcamLastFrameBytes),
     onStateChange: (active: boolean): void => {
       isWebcamActive = active;
+      // The capture also ends by itself, with its track: kept, it would refuse the next start.
+      if (!active) webcamCapture = null;
       postSidebarButtonUpdate();
     },
     onError: (error: Error): void => {
@@ -11384,8 +12246,9 @@ function cleanup(): void {
     window.selkiesTransport = null;
     videoDivertOn = false;
   }
+  mediaPlayer.disconnected();
   if (audioContext) {
-    if (audioContext.state !== 'closed') audioContext.close().catch((e: unknown): void => console.error('Cleanup error:', e));
+    closeWorkletContext(audioContext, audioWorkletNode).catch((e: unknown): void => console.error('Cleanup error:', e));
     audioContext = null;
     releaseOutputRoute();
     audioWorkletNode = null;
@@ -11400,6 +12263,7 @@ function cleanup(): void {
   cleanupJpegStripeQueue();
   clearAllVncStripeDecoders();
   preferredInputDeviceId = null;
+  lastInputDeviceId = undefined;
   preferredOutputDeviceId = null;
   status = 'connecting';
   loadingText = '';
@@ -11470,7 +12334,7 @@ function sendLostFrame(id: number): void {
     }
 }
 
-let lastKeyframeRequestTime = 0;
+let lastKeyframeRequestTime = -Infinity;
 /**
  * Asks the server for an IDR when a decoder waits for its first keyframe
  * (a recreated stripe decoder, a shared viewer joining). The GOP is
@@ -11490,6 +12354,20 @@ function requestKeyframe(replaced = false): void {
         websocket.send("REQUEST_KEYFRAME");
         requests.keyframes++;
     }
+}
+
+/**
+ * Sees to it that a picture just cleared comes back, which a still screen
+ * would not send again on its own: asks for it now where `started` frames were
+ * lost with it, and where nothing has been shown a little later, as the server
+ * drops a request close behind another page's.
+ */
+function pictureCleared(started: boolean): void {
+    const at = performance.now();
+    if (started) requestKeyframe(true);
+    setTimeout((): void => {
+        if (lastVideoOutputAt < at && !document.hidden) requestKeyframe();
+    }, 600);
 }
 
 /**
@@ -11519,7 +12397,9 @@ function restartDecodersForAcceleration(): void {
  * forgets the preference, counts a crash, and reloads: a shared viewer just
  * resyncs, a controller resets its settings to safe defaults for its tab
  * (`holdCrashSafeSettings`), stepping the encoder down for the tab too
- * (`storeFallbackEncoder`) to h264enc and, at three crashes, to jpeg. jpeg mode runs no VideoDecoder, so an error there is
+ * (`storeFallbackEncoder`) to h264enc and, at three crashes, to jpeg. What the
+ * ladder stores outlives its reload in a browser without storage to give too
+ * (`keepForReload`), or it would start over, and reload, for ever. jpeg mode runs no VideoDecoder, so an error there is
  * handover noise from a stream the server has yet to stop and never escalates.
  * @param error
  * @param context Which decoder failed.
@@ -11595,7 +12475,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
     } else {
         let crashCount = Number.parseInt(window.localStorage.getItem(CRASH_COUNT_KEY) || '0');
         crashCount++;
-        safeSetItem(CRASH_COUNT_KEY, crashCount.toString());
+        keepForReload('localStorage', CRASH_COUNT_KEY, crashCount.toString());
         const why = `decoder crash ${crashCount} in this browser (${context}: ${(error && error.message) || error})`;
         let encoder = null;
         if (crashCount >= 3) {
@@ -11605,7 +12485,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
         } else {
             // Un-escalating from jpeg would loop the ladder on builds whose
             // WebCodecs claims H.264 support but fails at decode().
-            safeSetItem(CRASH_COUNT_KEY, '0');
+            keepForReload('localStorage', CRASH_COUNT_KEY, '0');
         }
         if (encoder) storeFallbackEncoder(encoder, why);
         holdCrashSafeSettings(why);
@@ -11654,6 +12534,19 @@ function pinJpegEncoder(): void {
     storeFallbackEncoder('jpeg', 'no WebCodecs VideoDecoder');
 }
 
-onPageLeave(cleanup);
+onPageLeave(cleanup, {
+    peak: async (): Promise<number> => {
+        // The metrics' last report is a second old or more in a hidden page.
+        await new Promise<void>((resolve) => {
+            peakReported = resolve;
+            setTimeout(resolve, METRICS_INTERVAL_MS);
+            audioWorkletProcessorPort?.postMessage({ type: 'getBufferSize' });
+        });
+        const peak = peakPlayed;
+        peakPlayed = 0;
+        return peak;
+    },
+    busy: (): boolean => isMicrophoneActive || fileUploader.busy(),
+});
 window.webrtcInput = null;
 }

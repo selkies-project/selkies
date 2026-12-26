@@ -64,7 +64,8 @@ const RETRY_MAX_MS = 1000;
  * Callbacks are assigned as properties: `onstatus`, `ondebug`, and `onerror`
  * receive messages, `onsdp` an `RTCSessionDescription`, `onice` an
  * `RTCIceCandidate`, `ondisconnect` whether the app should reconnect,
- * `onshowalert` a reason to show the user, `onfatalretry` replaces the
+ * `onshowalert` a reason to show the user and whether it is a verdict on this
+ * client (4000) rather than another's connection, `onfatalretry` replaces the
  * page reload after repeated failures, `resumable` says whether a cut
  * socket's session is worth resuming, and `onresumed` follows a resume.
  */
@@ -174,7 +175,7 @@ export class WebRTCSignaling {
 
     display_position: string;
 
-    onshowalert: ((message: string) => void) | null = null;
+    onshowalert: ((message: string, verdict: boolean) => void) | null = null;
 
     /**
      * @param server Signaling WebSocket URL.
@@ -321,10 +322,14 @@ export class WebRTCSignaling {
         this._scheduleRetry();
     }
 
-    /** Socket error: retries when the socket is already closed, else the close event does. */
+    /**
+     * Socket error: retries a handshake that failed with the socket already
+     * closed. Any other is followed by the close event, which decides, and a
+     * retry beside the reconnect it makes would open a second socket.
+     */
     _onServerError(): void {
         this._setStatus("Connection error, retrying.");
-        if (this._ws_conn!.readyState === this._ws_conn!.CLOSED) {
+        if (this.state === 'connecting' && this._ws_conn!.readyState === this._ws_conn!.CLOSED) {
             this._scheduleRetry();
         }
     }
@@ -447,10 +452,10 @@ export class WebRTCSignaling {
         this._intentional_close = false;
         if (this.ondisconnect !== null) {
             if (event.code === 4000) {
-                if (this.onshowalert !== null) this.onshowalert(event.reason);
+                if (this.onshowalert !== null) this.onshowalert(event.reason, true);
             } else if (event.code === 4001) {
                 if (this.onshowalert !== null) {
-                    this.onshowalert(event.reason || 'Session superseded by a new connection. Reload to take over.');
+                    this.onshowalert(event.reason || 'Session superseded by a new connection. Reload to take over.', false);
                 }
             } else if ((event.code === 1000 || event.code === 1001) && intentional) {
                 this.ondisconnect(false);

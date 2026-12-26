@@ -1457,6 +1457,7 @@ impl DisplayLink {
                     queue_s: queue_s.unwrap_or(0.0),
                     padded: bps > 0.0,
                     back_s: pad.back_s,
+                    arrivals: false,
                     least: crate::ws::relay::PAD_CHUNK_MIN,
                     most: TRAIN_MOST,
                     now,

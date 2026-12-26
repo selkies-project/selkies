@@ -200,8 +200,13 @@ pub fn definitions(capabilities: Capabilities) -> Vec<Definition> {
     if capabilities.shell {
         tools.push(Definition {
             name: "shell",
-            description: "Run a shell command in the session and return its output. It runs as the session's \
-                          user. A graphical program started here keeps running; end its command with `&`.",
+            description: if cfg!(windows) {
+                "Run a command line in `cmd` in the session and return its output. It runs as the session's \
+                 user. Start a graphical program with `start \"\" program`, which does not wait for it."
+            } else {
+                "Run a shell command in the session and return its output. It runs as the session's \
+                 user. A graphical program started here keeps running; end its command with `&`."
+            },
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -248,9 +253,10 @@ pub fn definitions(capabilities: Capabilities) -> Vec<Definition> {
 
 /// The instructions a model works by in a session with `capabilities`.
 pub fn system_prompt(capabilities: Capabilities, date: &str) -> String {
-    let mut prompt = String::from(
-        "You operate a Linux desktop for the user through tools. You cannot see the screen; you read it as \
-         text.\n\n",
+    let system = if cfg!(windows) { "Windows" } else { "Linux" };
+    let mut prompt = format!(
+        "You operate a {system} desktop for the user through tools. You cannot see the screen; you read it \
+         as text.\n\n"
     );
     if capabilities.windows {
         prompt.push_str(

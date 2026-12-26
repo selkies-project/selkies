@@ -95,7 +95,6 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::os::fd::RawFd;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -103,9 +102,9 @@ use parking_lot::Mutex;
 
 pub use super::allowance::{Allowance, TRANSFER_CHUNK_DELAY_BUDGET, Verdict};
 pub use super::gauge::{BESIDE_SHARE, BESIDE_WINDOW, upload_window};
-use super::gauge::{
-    BesideShare, PingCadence, Reading, SmallHold, follow_round_trip, verdict_of, window_step,
-};
+use super::gauge::{BesideShare, PingCadence, Reading, SmallHold, follow_round_trip, verdict_of};
+use super::window::Window;
+pub use super::window::{RawFd, segments};
 
 /// The smallest chunk a gauged transfer moves.
 pub const TRANSFER_CHUNK_MIN_BYTES: usize = 8 * 1024;
@@ -122,224 +121,11 @@ pub const TRANSFER_MIN_GAUGED_BYTES: u64 = 4 * 1024 * 1024;
 /// come back, and the download yields to the stream as to anything else.
 pub const BESIDE_INFLATION_US: u32 = 250_000;
 
-/// The receive window of an upload's socket, held to its allowance at each piece and given
-/// back as it was when the upload ends ([`UplinkGauge::release_window`]): the connection
-/// outlives the request. Not on drop: a request dropped with its connection has no socket
-/// to give back. The listener speaks HTTP/1.1, so the request has its connection to itself,
-/// and its handler runs in the connection's own task, so the descriptor is the connection's
-/// for as long as the window is.
-///
-/// What holds the window is the receive buffer: a socket advertises no more than its buffer
-/// has free, and a buffer the process sized stays that size (`SO_RCVBUF`). The clamp
-/// (`TCP_WINDOW_CLAMP`) is set beside it, at each piece since the kernel moves it with the
-/// buffer; by itself it holds little: the kernel stops lowering a window at four of the
-/// segments the socket announces and rounds it up to the window scale's step. So the window
-/// is held only where the buffer can be it. A kernel that cannot hand a sized buffer's sizing
-/// back (`SO_BUF_LOCK`, Linux 5.14) would keep the connection's later requests at that
-/// size, and its sockets are left alone ([`Window::of`]); and past what the kernel lets a
-/// process size a buffer to (`net.core.rmem_max`), which a fast path with a long round trip
-/// needs, the window is held at that limit, and the upload moves no faster than the limit
-/// over its round trip. Handing the socket back to the kernel there would let the upload
-/// stand the client's first hop full beside the session, or, where the clamp found at its
-/// first piece is small, stall it at that clamp: the kernel raises a clamp only as its
-/// tuning grows the buffer, and does not grow one already past what the clamp lets through.
-struct Window {
-    fd: RawFd,
-    mss: u32,
-    /// The clamp and the receive buffer as found.
-    was: (libc::c_int, libc::c_int),
-    /// The window asked for last, 0 before any.
-    set: u32,
-    /// Whether the receive buffer is held to the window, the kernel's sizing of it off.
-    held: bool,
-    /// The most the kernel has shown it sizes a buffer for, once it has refused a window.
-    most: Option<libc::c_int>,
-}
-
-/// `SO_BUF_LOCK` and its receive bit (Linux 5.14): which of a socket's buffers the process
-/// sized, cleared to hand the sizing back to the kernel.
-pub(crate) const SO_BUF_LOCK: libc::c_int = 72;
-pub(crate) const SOCK_RCVBUF_LOCK: libc::c_int = 2;
-/// Where `struct tcp_info` keeps the least round trip the connection has measured, in
-/// microseconds (`tcpi_min_rtt`, Linux 4.6), all ones before any.
-const TCPI_MIN_RTT: usize = 148;
-/// The segments that brought data (`tcpi_data_segs_in`, Linux 4.6), those of them that came out of
-/// order (`tcpi_rcv_ooopack`, Linux 5.4), and the window last advertised (Linux 6.2).
-const TCPI_DATA_SEGS_IN: usize = 152;
-const TCPI_RCV_OOOPACK: usize = 224;
-const TCPI_RCV_WND: usize = 232;
-
-/// The `u32` fields of `struct tcp_info` at the offsets `at` for the socket `fd`, or `None` where
-/// it is no TCP socket or its kernel's struct ends before one of them.
-fn tcp_info<const N: usize>(fd: RawFd, at: [usize; N]) -> Option<[u32; N]> {
-    let mut info = [0u8; TCPI_RCV_WND + 4];
-    let mut len = libc::socklen_t::try_from(info.len()).ok()?;
-    // SAFETY: getsockopt writes at most `len` bytes into the buffer it is given.
-    let done = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            info.as_mut_ptr().cast(),
-            &raw mut len,
-        )
-    };
-    let told = info.get(..usize::try_from(len).ok()?)?;
-    let mut fields = [0; N];
-    for (field, at) in fields.iter_mut().zip(at) {
-        *field = u32::from_ne_bytes(told.get(at..at + 4)?.try_into().ok()?);
-    }
-    (done == 0).then_some(fields)
-}
-
-/// How many segments with data have arrived on the TCP socket `fd`, and how many of them out of
-/// order, or `None` where its kernel does not count those (before Linux 5.4).
-pub fn segments(fd: RawFd) -> Option<Segments> {
-    let [arrived, disordered] = tcp_info(fd, [TCPI_DATA_SEGS_IN, TCPI_RCV_OOOPACK])?;
-    Some(Segments {
-        arrived,
-        disordered,
-    })
-}
-
 /// A connection's segments with data so far ([`segments`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Segments {
     pub arrived: u32,
     pub disordered: u32,
-}
-
-impl Window {
-    /// The socket's window as it stands and its segment size, or `None` where the
-    /// descriptor is no TCP socket or its kernel cannot hand a buffer's sizing back.
-    fn of(fd: RawFd) -> Option<Window> {
-        let clamp = socket_option(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP)?;
-        let mss = socket_option(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG)?;
-        let buffer = socket_option(fd, libc::SOL_SOCKET, libc::SO_RCVBUF)?;
-        socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK)?;
-        Some(Window {
-            fd,
-            mss: u32::try_from(mss).ok()?,
-            was: (clamp, buffer),
-            set: 0,
-            held: false,
-            most: None,
-        })
-    }
-
-    /// The least round trip the socket's own connection has measured, in seconds: its
-    /// handshake's at the least, from before the upload's first byte.
-    fn least_round_trip(&self) -> Option<f64> {
-        let us = tcp_info(self.fd, [TCPI_MIN_RTT])?[0];
-        (us != u32::MAX).then(|| f64::from(us) / 1e6)
-    }
-
-    /// The window the socket last advertised (`tcpi_rcv_wnd`, Linux 6.2), or `None` where
-    /// the kernel does not tell it. It stays over the window held until what was advertised
-    /// before the hold has been used up.
-    fn offered(&self) -> Option<u32> {
-        Some(tcp_info(self.fd, [TCPI_RCV_WND])?[0])
-    }
-
-    /// Advertise no more than `window` bytes from here on, moved where that differs from
-    /// the window set by an eighth or more, and no more than the most the kernel sizes a
-    /// buffer for once it has refused one.
-    fn hold(&mut self, window: u32) {
-        let window = window_step(self.set, window);
-        let mut wanted = libc::c_int::try_from(window).unwrap_or(libc::c_int::MAX);
-        wanted = self.most.map_or(wanted, |most| wanted.min(most));
-        if wanted > 0 && (window != self.set || !self.held) {
-            // The kernel keeps twice what it is asked for, for its own bookkeeping, and no
-            // more than its limit for a process: short of twice, the buffer is that limit,
-            // which holds the window there and is not asked past again. A buffer the kernel
-            // would not size at all leaves the socket the kernel's.
-            let kept = set_socket_option(self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF, wanted)
-                .then(|| socket_option(self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF))
-                .flatten();
-            match kept {
-                Some(kept) if kept >= wanted.saturating_mul(2) => self.held = true,
-                Some(kept) if kept > 1 => {
-                    wanted = kept / 2;
-                    self.most = Some(wanted);
-                    self.held = true;
-                }
-                _ => {
-                    self.most = Some(0);
-                    self.loosen();
-                }
-            }
-        }
-        if self.held
-            && socket_option(self.fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP) != Some(wanted)
-        {
-            set_socket_option(self.fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, wanted);
-        }
-        self.set = window;
-    }
-
-    /// Hand the socket back to the kernel: the buffer's sizing, which grows it from where it
-    /// stands for what flows, and the clamp as it was found.
-    fn loosen(&mut self) {
-        if let Some(locks) = socket_option(self.fd, libc::SOL_SOCKET, SO_BUF_LOCK) {
-            set_socket_option(
-                self.fd,
-                libc::SOL_SOCKET,
-                SO_BUF_LOCK,
-                locks & !SOCK_RCVBUF_LOCK,
-            );
-        }
-        set_socket_option(
-            self.fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_WINDOW_CLAMP,
-            self.was.0,
-        );
-        self.held = false;
-    }
-
-    /// Give the window back as it was found: the buffer no smaller than it was, or than a
-    /// process may size one (`net.core.rmem_max`, past which only the kernel's own tuning
-    /// grows it back), its sizing the kernel's, the clamp its value. A hold loosened since
-    /// leaves the buffer where it sized it, or where the kernel's tuning has grown it from
-    /// there, which is left as it is.
-    fn release(&mut self) {
-        if self.set == 0 {
-            return;
-        }
-        let smaller = socket_option(self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF)
-            .is_some_and(|buffer| buffer < self.was.1);
-        if self.held || smaller {
-            set_socket_option(self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF, self.was.1 / 2);
-        }
-        self.loosen();
-        self.set = 0;
-    }
-}
-
-/// An int option of a socket, or `None` where the kernel refuses.
-pub(crate) fn socket_option(
-    fd: RawFd,
-    level: libc::c_int,
-    option: libc::c_int,
-) -> Option<libc::c_int> {
-    let mut value: libc::c_int = 0;
-    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).ok()?;
-    // SAFETY: getsockopt writes at most `len` bytes into the int it is given.
-    let done =
-        unsafe { libc::getsockopt(fd, level, option, (&raw mut value).cast(), &raw mut len) };
-    (done == 0).then_some(value)
-}
-
-/// Set an int option of a socket; whether the kernel took it.
-fn set_socket_option(
-    fd: RawFd,
-    level: libc::c_int,
-    option: libc::c_int,
-    value: libc::c_int,
-) -> bool {
-    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4);
-    // SAFETY: setsockopt reads `len` bytes of the int it is given.
-    unsafe { libc::setsockopt(fd, level, option, (&raw const value).cast(), len) == 0 }
 }
 
 /// Seconds on a monotonic clock whose origin is the first call: the pacers' and the gauge's
@@ -478,7 +264,7 @@ impl SmallUploads {
     }
 
     /// A connection whose small uploads without a token found a slow path, `fd`'s window held.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn held(fd: RawFd) -> SmallUploads {
         let uploads = SmallUploads::default();
         let mut path = uploads.begin(&[], true).expect("small");
@@ -909,11 +695,7 @@ impl UplinkGauge {
     /// Whether the allowance, where it stands, warrants a window the kernel lets no process
     /// size a buffer for, so that the upload is held under what its path carries.
     pub fn window_short(&self) -> bool {
-        self.window.as_ref().is_some_and(|window| {
-            window
-                .most
-                .is_some_and(|most| i64::from(window.set) > i64::from(most))
-        })
+        self.window.as_ref().is_some_and(Window::short)
     }
 
     /// Give the upload's socket its window back as it was found, the upload over or no
@@ -1213,6 +995,11 @@ mod tests {
     //! and probes multiplicatively only before the first congestion, an unset cap does not
     //! throttle, chunks follow the rate, and the gauge's verdicts come from timing its own pings.
 
+    #[cfg(target_os = "linux")]
+    use super::super::window::{
+        SO_BUF_LOCK, SOCK_RCVBUF_LOCK, TCPI_RCV_WND, clamped, set_socket_option, socket_option,
+        tcp_info,
+    };
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -1650,6 +1437,7 @@ mod tests {
     }
 
     /// A loopback connection, its accepted side's descriptor first.
+    #[cfg(target_os = "linux")]
     fn connection() -> (RawFd, std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let client = std::net::TcpStream::connect(listener.local_addr().expect("address"));
@@ -1662,12 +1450,63 @@ mod tests {
     }
 
     /// Whether the process holds the socket's receive buffer.
+    #[cfg(target_os = "linux")]
     fn locked(fd: RawFd) -> bool {
         socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK).expect("a socket") & SOCK_RCVBUF_LOCK != 0
     }
 
+    /// A sender faster than the allowance has the window at zero as the allowance moves, and as
+    /// its session leaves: what it still has to send arrives all the same. Only a kernel that
+    /// keeps a window closed whose clamp is set there (Linux 5.15 to 6.6) can hold it up; that
+    /// the clamp is left alone, or raised past the one found, is read on every one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_that_stands_at_zero_opens_again_after_a_hold_and_a_release() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        /// The window the far end last advertised (`tcpi_snd_wnd`, Linux 5.4).
+        const TCPI_SND_WND: usize = 228;
+        for released in [false, true] {
+            let (fd, mut far, mut near) = connection();
+            let clamp = || socket_option(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP);
+            let found = clamp();
+            let mut window = Window::of(fd).expect("a TCP socket");
+            window.hold(100_000);
+            near.set_nonblocking(true).expect("a mode");
+            let (piece, mut sent) = (vec![0; 64 * 1024], 0);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while tcp_info(near.as_raw_fd(), [TCPI_SND_WND]) != Some([0]) {
+                assert!(Instant::now() < deadline, "the window stays open");
+                while let Ok(n) = near.write(&piece) {
+                    sent += n;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let before = clamp();
+            if released {
+                window.release();
+            } else {
+                window.hold(200_000);
+            }
+            let after = clamp();
+            far.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("a timeout");
+            let mut into = vec![0; 64 * 1024];
+            while sent > 0 {
+                sent -= far.read(&mut into).expect("the window opens again");
+            }
+            let left = if released {
+                after > found
+            } else {
+                after == before
+            };
+            assert!(left, "set on a closed window");
+        }
+    }
+
     /// A window held for a connection's next small upload stays only for the same session's,
     /// and only while its path is still known to be slow.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_held_window_is_kept_for_the_same_sessions_small_uploads_alone() {
         let (fd, _accepted, _client) = connection();
@@ -1709,6 +1548,7 @@ mod tests {
     }
 
     /// A small upload with no session to gauge gives a window held for it back.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_small_upload_without_a_session_gives_its_window_back() {
         let (fd, _accepted, _client) = connection();
@@ -1724,6 +1564,7 @@ mod tests {
 
     /// A small upload is cut for a queue neither of the window offered before its hold nor
     /// within what the held window stands by itself.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_small_upload_is_cut_only_for_a_queue_a_cut_can_drain() {
         let (fd, _accepted, _client) = connection();
@@ -1881,6 +1722,7 @@ mod tests {
         assert_eq!(fresh.rate_bps(), 2.0 * start);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_connection_tells_its_segments_where_the_kernel_counts_them() {
         use std::io::{Read, Write};
@@ -1917,6 +1759,7 @@ mod tests {
         assert_eq!(upload_window(f64::MAX, 1.0, 1460), i32::MAX as u32);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_uploads_socket_follows_its_allowance_and_is_given_back() {
         use std::os::fd::AsRawFd;
@@ -1955,7 +1798,7 @@ mod tests {
         let first = window;
         assert_eq!(buffer(), 2 * window);
         assert_eq!(locked(), Some(SOCK_RCVBUF_LOCK));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(window));
+        assert!(clamped(fd, window));
         // A move under an eighth is not worth a call; a larger one is followed.
         gauge.follow(800_000.0);
         assert_eq!(buffer(), 2 * window);
@@ -1970,7 +1813,7 @@ mod tests {
             8 << 20
         ));
         gauge.follow(1_500_000.0);
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(window));
+        assert!(clamped(fd, window));
         // The most the kernel lets a process size a buffer to (`net.core.rmem_max`), read off
         // a socket of its own: a container's view of the sysctl may not hold it.
         let most = {
@@ -1988,7 +1831,7 @@ mod tests {
         let far = 4.0 * f64::from(most) / own;
         gauge.follow(far);
         assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(most));
+        assert!(clamped(fd, most));
         assert!(set_socket_option(
             fd,
             libc::IPPROTO_TCP,
@@ -1997,12 +1840,12 @@ mod tests {
         ));
         gauge.follow(2.0 * far);
         assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(most));
+        assert!(clamped(fd, most));
         // An allowance that fits again is held at its own window.
         gauge.follow(750_000.0);
         assert_eq!(locked(), Some(SOCK_RCVBUF_LOCK));
         assert_eq!(buffer(), 2 * first);
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(first));
+        assert!(clamped(fd, first));
         // An allowance past it again is held at the limit again.
         gauge.follow(2.0 * far);
         assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
@@ -2011,7 +1854,7 @@ mod tests {
         gauge.release_window();
         assert_eq!(locked(), Some(0));
         assert_eq!(buffer(), 2 * (was.1 / 2).min(most));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(was.0));
+        assert!(clamped(fd, was.0));
         gauge.follow(750_000.0);
         assert_eq!(locked(), Some(0), "released is released");
         // No socket, or one that is not TCP, leaves the gauge to its reads alone.

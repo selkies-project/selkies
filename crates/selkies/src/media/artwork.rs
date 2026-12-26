@@ -24,6 +24,7 @@
 //! fails leaves the track without artwork.
 
 use std::io::{Cursor, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -39,7 +40,7 @@ use url::Url;
 /// The longest side of the picture served: what the system's media controls ask for.
 const SIDE: u32 = 512;
 /// The most bytes read of a picture.
-const MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 10 * 1024 * 1024;
 /// The longest side of a picture that is decoded, and the most memory that may take: a square of
 /// that side with transparency.
 const MAX_DIMENSION: u32 = 4096;
@@ -50,9 +51,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const REDIRECTS: usize = 3;
 const JPEG_QUALITY: u8 = 88;
 
-/// The one file read and the one picture decoded at a time, apart, so a file system that hangs
-/// keeps no picture from the web from being shown.
-static READING: Semaphore = Semaphore::const_new(1);
+/// The one file, or application's picture, read and the one picture decoded at a time, apart, so
+/// a file system that hangs keeps no picture from the web from being shown.
+pub(super) static READING: Semaphore = Semaphore::const_new(1);
 static DECODING: Semaphore = Semaphore::const_new(1);
 
 /// A picture as it is served.
@@ -68,18 +69,23 @@ pub struct Picture {
 pub async fn load(address: &str) -> Result<Picture, String> {
     tokio::time::timeout(TIMEOUT, async {
         let data = read(address).await?;
-        one_at_a_time(&DECODING, move || render(&data))
-            .await?
-            .map_err(|e| e.to_string())
+        render_bytes(data).await
     })
     .await
     .map_err(|_| "it took too long".to_string())?
 }
 
+/// The picture as it is served, from the bytes of a file of it.
+pub(super) async fn render_bytes(data: Bytes) -> Result<Picture, String> {
+    one_at_a_time(&DECODING, move || render(&data))
+        .await?
+        .map_err(|e| e.to_string())
+}
+
 /// Run `work` on a blocking thread once the one before it, under the same `turn`, has ended. It
 /// holds its turn itself: given up on, it still ends on its own, while one that waits never
 /// begins.
-async fn one_at_a_time<T: Send + 'static>(
+pub(super) async fn one_at_a_time<T: Send + 'static>(
     turn: &'static Semaphore,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -125,10 +131,11 @@ fn inline(body: &str) -> Result<Bytes, String> {
 
 /// Read a regular file; opened so that a pipe or a device in its place blocks nothing.
 fn read_file(path: PathBuf) -> std::io::Result<Bytes> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::other("it is no regular file"));
@@ -358,23 +365,25 @@ mod tests {
             .unwrap();
         assert_eq!(inline.id, from_file.id);
 
-        for other in [
-            "file:///dev/zero",
-            "file:///",
-            "ftp://example.com/a.png",
-            "art.png",
-        ] {
+        for other in ["ftp://example.com/a.png", "art.png"] {
             assert!(load(other).await.is_err(), "{other}");
         }
-        let pipe = dir.path().join("pipe");
-        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let address = Url::from_file_path(&pipe).unwrap();
-        assert!(
-            load(address.as_str()).await.is_err(),
-            "a pipe is not waited on"
-        );
+        #[cfg(unix)]
+        {
+            for other in ["file:///dev/zero", "file:///"] {
+                assert!(load(other).await.is_err(), "{other}");
+            }
+            let pipe = dir.path().join("pipe");
+            nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let address = Url::from_file_path(&pipe).unwrap();
+            assert!(
+                load(address.as_str()).await.is_err(),
+                "a pipe is not waited on"
+            );
+        }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_link_is_followed_to_a_picture_and_to_nothing_else() {
         let dir = tempfile::tempdir().unwrap();

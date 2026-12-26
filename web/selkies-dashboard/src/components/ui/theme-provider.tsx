@@ -5,6 +5,7 @@
  */
 
 import { createContext, useContext, useEffect, useState } from "react"
+import { storeItem } from "@/utils"
 
 type Theme = "dark" | "light" | "system"
 
@@ -70,7 +71,7 @@ export function ThemeProvider({
     theme,
     resolvedTheme,
     setTheme: (theme: Theme) => {
-      localStorage.setItem(storageKey, theme)
+      storeItem(storageKey, theme)
       setTheme(theme)
     },
   }

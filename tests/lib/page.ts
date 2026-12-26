@@ -127,6 +127,21 @@ export const NO_WEBCODECS_AUDIO_JS = `
 `;
 
 /**
+ * Fails the first request of a context for libopus-wasm, as a network change
+ * does. The engines differ in what they answer the next `import()` of it.
+ * @param context The context, before its page asks.
+ * @returns How many requests failed so far.
+ */
+export async function loseOpusOnce(context: BrowserContext): Promise<() => number> {
+    let failed = 0;
+    await context.route('**/codecs/libopus-wasm/index.js', async (route) => {
+        failed++;
+        await route.abort();
+    }, { times: 1 });
+    return () => failed;
+}
+
+/**
  * An init script running `body` on every page-side send, with the payload in
  * `data`; mutating an ArrayBuffer in place changes what goes out.
  * @param body JavaScript statements, evaluated with `data` in scope.
@@ -191,7 +206,7 @@ const CLIPBOARD_PERMISSIONS: Readonly<Record<Engine, string[]>> = {
  *   with an authenticating TLS proxy can use them and observe whether its
  *   sockets pass, which this option does not promise for any engine.
  *   `prepare` readies the context before the page opens (an init script, a
- *   function exposed to it).
+ *   function exposed to it). `viewport` is the page's size where it matters.
  * @returns The client.
  */
 export async function launchClient(url: string, options: {
@@ -201,10 +216,11 @@ export async function launchClient(url: string, options: {
     httpCredentials?: BrowserContextOptions['httpCredentials'];
     ignoreHTTPSErrors?: boolean;
     prepare?: (context: BrowserContext) => Promise<void>;
+    viewport?: { width: number; height: number };
 } = {}): Promise<Client> {
     const engine = options.engine ?? 'chromium';
     const browser = await launchBrowser(engine);
-    const contextOptions: BrowserContextOptions = { viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 };
+    const contextOptions: BrowserContextOptions = { viewport: options.viewport ?? { width: 1280, height: 720 }, deviceScaleFactor: 1 };
     if (options.httpCredentials !== undefined) contextOptions.httpCredentials = options.httpCredentials;
     if (options.ignoreHTTPSErrors !== undefined) contextOptions.ignoreHTTPSErrors = options.ignoreHTTPSErrors;
     const context = await browser.newContext(contextOptions);

@@ -265,7 +265,12 @@ test('run', async () => {
     };
     for (const [label, ref] of Object.entries(images)) {
         for (const backend of backends) {
-            const env = { TZ: 'UTC', SELKIES_ENABLE_BASIC_AUTH: 'false', SELKIES_WAYLAND: BACKEND_ENV[backend] ?? 'false', ...pairs(process.env.E2E_IMAGE_ENV ?? '') };
+            const env = {
+                TZ: 'UTC', SELKIES_ENABLE_BASIC_AUTH: 'false', SELKIES_WAYLAND: BACKEND_ENV[backend] ?? 'false',
+                // A compositor that cannot reach the GPU would move the session to X11.
+                SELKIES_WAYLAND_X11_FALLBACK: 'false',
+                ...pairs(process.env.E2E_IMAGE_ENV ?? ''),
+            };
             const name = `${prefix}-${label}-${backend}`.toLowerCase().replaceAll('_', '-').slice(0, 63);
             const target = make(ref, name, env, {
                 labels: pairs(process.env.E2E_IMAGE_LABELS ?? ''), gpu, affinity: gpuAffinity(gpu),

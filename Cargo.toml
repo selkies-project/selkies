@@ -8,9 +8,14 @@
 resolver = "3"
 members = [
     "crates/selkies",
+    "crates/selkies-display-agent",
     "crates/selkies-rtc",
     "crates/pixelflux",
     "crates/pcmflux",
+    "crates/selkies-confine",
+    "crates/selkies-winsec",
+    "crates/selkies-pads",
+    "crates/selkies-camera",
     "crates/selkies-wm",
     "crates/selkies-draw",
     "crates/selkies-desktop",
@@ -41,7 +46,7 @@ repository = "https://github.com/selkies-project/selkies"
 
 [workspace.dependencies]
 # The server links pixelflux and pcmflux directly, without either crate's optional Python bridge.
-pixelflux = { path = "crates/pixelflux", default-features = false, features = ["gpl"] }
+pixelflux = { path = "crates/pixelflux", default-features = false, features = ["gpl", "tls"] }
 pcmflux = { path = "crates/pcmflux", default-features = false, features = ["pulse"] }
 
 # Needless clones and collects, buffers behind two pointers, calling conventions that copy, and

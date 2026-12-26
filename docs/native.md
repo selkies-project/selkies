@@ -135,7 +135,7 @@ export PULSE_SERVER="${PULSE_SERVER:-unix:${PULSE_RUNTIME_PATH:-${XDG_RUNTIME_DI
 selkies --public --port=8080 --enable-https=false --https-cert=/etc/ssl/certs/ssl-cert-snakeoil.pem --https-key=/etc/ssl/private/ssl-cert-snakeoil.key --basic-auth-user=user --basic-auth-password=mypasswd --encoder=h264enc --enable-resize=false
 ```
 
-In the default WebSocket mode, `--encoder=` accepts `h264enc` (default), `h265enc`, `vp8enc`, `vp9enc`, and `av1enc` (each hardware NVENC or VA-API where the GPU carries the codec, otherwise the software encoder `pixelflux` was built with — `x264` (or OpenH264 in a GPL-free build), `x265` (or kvazaar in a GPL-free build), libvpx, SVT-AV1), or `jpeg`. Add `--use-cpu=true` to force software encoding. To use the opt-in WebRTC transport instead, add `--mode=webrtc`; the same `--encoder=` knob applies to the full-frame encoders (`h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc`), a browser that declines the codec is answered with H.264, and the striped `jpeg` falls back to the default with a logged warning.
+In the default WebSocket mode, and in WebTransport mode (`--mode=webtransport`, experimental), `--encoder=` accepts `h264enc` (default), `h265enc`, `vp8enc`, `vp9enc`, and `av1enc` (each hardware NVENC or VA-API where the GPU carries the codec, otherwise the software encoder `pixelflux` was built with — `x264` (or OpenH264 in a GPL-free build), `x265` (or kvazaar in a GPL-free build), libvpx, SVT-AV1), or `jpeg`. Add `--use-cpu=true` to force software encoding. To use the opt-in WebRTC transport instead, add `--mode=webrtc`; the same `--encoder=` knob applies to the full-frame encoders (`h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc`), a browser that declines the codec is answered with H.264, and the striped `jpeg` falls back to the default with a logged warning.
 
 `--public` above accepts connections on every interface, IPv4 and IPv6; without it, Selkies listens on the loopback addresses only (`127.0.0.1,::1`), and `--addr=` names particular addresses instead. `--enable-https=false` leaves the web interface on plain HTTP, which browsers accept as a secure context only on `localhost`; the clipboard, gamepads, pointer lock, and the microphone and webcam need one. Setting `--enable-https=true` is the whole switch: the `--https-cert=` and `--https-key=` paths are the `ssl-cert-snakeoil` pair Debian and Ubuntu install, and when they are absent Selkies writes a self-signed pair itself, so nothing has to be prepared. Browsers warn once on a self-signed certificate; a certificate from an authority at those paths, or a reverse proxy terminating TLS in front, avoids the warning.
 
@@ -220,7 +220,7 @@ The [All-In-One Desktop Containers](start.md#desktop-container) support unprivil
 selkies session --session=xfce --public --port=8080 --basic-auth-password=mypasswd
 ```
 
-`selkies qemu` streams a virtual machine instead: it shows the display of a QEMU started with `-display dbus,p2p=yes`, and carries its keyboard, pointer, sound, and text clipboard, with nothing of Selkies in the guest. [Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the QEMU options, libvirt, and containers:
+`selkies qemu` streams a virtual machine instead: it shows the display of a QEMU started with `-display dbus,p2p=yes`, and carries its keyboard, pointer, sound, text clipboard, and the browser's webcam, with nothing of Selkies in the guest. [Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the QEMU options, libvirt, and containers:
 
 ```bash
 selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --basic-auth-password=mypasswd
@@ -307,7 +307,7 @@ sudo mkdir -pm1777 /dev/input
 # The two variables stay set, which is what tells Selkies applications reach
 # the devices through the preload.
 # In the default WebSocket mode, change `--encoder=` to `h265enc`, `vp8enc`, `vp9enc`, `av1enc` or `jpeg` for a different encoder; add `--use-cpu=true` to force software encoding
-# For the WebRTC transport instead, add `--mode=webrtc` (the full-frame encoders stream over WebRTC; `jpeg` is WebSocket-only)
+# For the WebRTC transport instead, add `--mode=webrtc` (the full-frame encoders stream over WebRTC; `jpeg` streams in the other modes alone)
 # DO NOT set `--enable-resize=true` if there is a physical display
 env -u LD_PRELOAD selkies --public --port=8080 --enable-https=false --https-cert=/etc/ssl/certs/ssl-cert-snakeoil.pem --https-key=/etc/ssl/private/ssl-cert-snakeoil.key --basic-auth-user=user --basic-auth-password=mypasswd --encoder=h264enc --enable-resize=false &
 ```

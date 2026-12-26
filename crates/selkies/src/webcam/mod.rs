@@ -26,6 +26,11 @@
 //! ([`VirtualWebcam::ensure`]). Under the `demand` webcam policy the same sinks decide when a
 //! page is asked for its camera at all ([`demand`]).
 //!
+//! On Windows 11 the camera is one Windows makes (`crates/selkies-camera`), where the installer
+//! brought its library ([`host_has_camera`]); elsewhere on Windows the pages are told that there is
+//! none. It is taken out again once no page has sent a picture for [`IDLE`], as a camera that is
+//! unplugged, unless pages are asked on demand, which takes a camera that is there.
+//!
 //! The WebSocket carries one encoded frame per `0x06` message: opcode, codec id, flags,
 //! payload ([`WebcamFrame::parse`]). Besides the keyframe bit the flags byte carries the
 //! frame's upright transform, which the client's encoder leaves out of the bitstream: bits 1-2
@@ -33,11 +38,13 @@
 //! rotation.
 
 pub mod demand;
+#[cfg(windows)]
+mod windows;
 
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use log::{error, info};
@@ -122,9 +129,34 @@ impl<'a> WebcamFrame<'a> {
     }
 }
 
-/// True when the operator locked the webcam off, so no client may feed it.
+/// True when no client may feed the webcam: the operator locked it off, or the host has none.
 pub fn webcam_locked_off() -> bool {
-    webcam_locked_off_in(&settings())
+    webcam_locked_off_in(&settings()) || !host_has_camera()
+}
+
+/// Whether applications of this host can be given a camera. Asked once: on Windows the answer
+/// changes with the installer, which starts the service again.
+#[cfg(windows)]
+pub fn host_has_camera() -> bool {
+    windows::has_camera()
+}
+
+/// Whether applications of this host can be given a camera: the interposer always can.
+#[cfg(not(windows))]
+pub fn host_has_camera() -> bool {
+    true
+}
+
+/// Tell a page in its settings where the host has no camera: `webcam_available` is false, and
+/// nothing starts the webcam by itself.
+pub fn tell_host_camera(payload: &mut serde_json::Map<String, serde_json::Value>, has: bool) {
+    if has {
+        return;
+    }
+    let off = serde_json::json!({"value": false});
+    for name in ["webcam_available", "webcam_on_start", "webcam_on_demand"] {
+        payload.insert(name.into(), off.clone());
+    }
 }
 
 /// [`webcam_locked_off`] against an explicit settings table.
@@ -190,6 +222,13 @@ fn is_mjpeg_format(name: &str) -> bool {
 /// every frame.
 pub const REFORMAT_RECHECK: Duration = Duration::from_secs(5);
 
+/// How long after the last picture of a page the camera of a Windows host stays: a page that is
+/// loaded again, or reconnects, is back within it.
+pub const IDLE: Duration = Duration::from_secs(10);
+/// Floor between two starts of a Windows host's camera after one failed, since each asks the
+/// system's services.
+pub const RESTART: Duration = Duration::from_secs(5);
+
 /// Whether any other process holds `path` open.
 ///
 /// Only this process's own view of `/proc` is available, which in a container is every
@@ -235,6 +274,10 @@ pub struct WebcamConfig {
     pub device_path: String,
     /// Whether to publish a PipeWire node where a daemon is reachable.
     pub pipewire: bool,
+    /// Stop the camera once no picture came for this long; `None` keeps it to the server's end.
+    pub idle: Option<Duration>,
+    /// How long a start that failed keeps the next one off.
+    pub restart: Duration,
 }
 
 impl WebcamConfig {
@@ -244,9 +287,20 @@ impl WebcamConfig {
             socket_path: webcam_socket_path_in(settings),
             width: settings.webcam_width().max(0) as u32,
             height: settings.webcam_height().max(0) as u32,
-            pixel_format: settings.webcam_pixel_format().to_string(),
+            // The camera of a Windows host takes one format, and converts for applications itself.
+            pixel_format: if cfg!(windows) {
+                "NV12".to_string()
+            } else {
+                settings.webcam_pixel_format().to_string()
+            },
             device_path: settings.webcam_device().to_string(),
             pipewire: true,
+            idle: (cfg!(windows) && !demand::on_demand_in(settings, "webcam")).then_some(IDLE),
+            restart: if cfg!(windows) {
+                RESTART
+            } else {
+                Duration::ZERO
+            },
         }
     }
 
@@ -290,6 +344,10 @@ pub struct VirtualWebcam {
     reformat_blocked_logged: AtomicBool,
     reformat_next_check: Mutex<Option<Instant>>,
     device_walk: Mutex<DeviceWalk>,
+    /// When the last picture came, kept only where the camera ends without one.
+    last_push: Mutex<Option<Instant>>,
+    /// Until when a start is not tried again.
+    next_start: Mutex<Option<Instant>>,
     /// Serializes starts, stops, and the re-create decision; held across the blocking
     /// work they run off the runtime, which is why it is tokio's.
     lock: tokio::sync::Mutex<()>,
@@ -317,6 +375,8 @@ impl VirtualWebcam {
             reformat_blocked_logged: AtomicBool::new(false),
             reformat_next_check: Mutex::new(None),
             device_walk: Mutex::new(DeviceWalk::default()),
+            last_push: Mutex::new(None),
+            next_start: Mutex::new(None),
             lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -368,7 +428,12 @@ impl VirtualWebcam {
         let cam = self.camera()?;
         let running = cam.stats().running?;
         if running.clients > 0 {
-            return Some("interposer client".to_string());
+            let reader = if cfg!(windows) {
+                "an application"
+            } else {
+                "interposer client"
+            };
+            return Some(reader.to_string());
         }
         if running.pipewire_streaming {
             return Some("PipeWire consumer".to_string());
@@ -457,19 +522,26 @@ impl VirtualWebcam {
     }
 
     /// Start a camera for `codec`; the caller holds the lock and no camera runs.
-    async fn start_locked(&self, codec: Option<u32>) -> Option<Arc<VirtualCamera>> {
-        let settings = (self.config)().camera_settings(codec);
+    async fn start_locked(self: &Arc<Self>, codec: Option<u32>) -> Option<Arc<VirtualCamera>> {
+        let config = (self.config)();
+        let settings = config.camera_settings(codec);
+        let now = Instant::now();
+        if lock(&self.next_start).is_some_and(|next| now < next) {
+            return None;
+        }
         let cam = Arc::new(VirtualCamera::new());
         let started = {
             let (cam, settings) = (Arc::clone(&cam), settings.clone());
-            tokio::task::spawn_blocking(move || cam.start(&settings)).await
+            tokio::task::spawn_blocking(move || start_camera(&cam, &settings)).await
         };
         let failure = match started {
             Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e.to_string()),
+            Ok(Err(e)) => Some(e),
             Err(e) => Some(e.to_string()),
         };
         if let Some(failure) = failure {
+            *lock(&self.next_start) =
+                (!config.restart.is_zero()).then(|| Instant::now() + config.restart);
             if !self.start_failed_logged.swap(true, Ordering::Relaxed) {
                 error!(target: "webcam", "Virtual webcam start failed: {failure}");
             }
@@ -483,6 +555,20 @@ impl VirtualWebcam {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self.device_walk.lock().unwrap_or_else(|e| e.into_inner()) = DeviceWalk::default();
+        *self.cam.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cam));
+        if let Some(idle) = config.idle {
+            *lock(&self.last_push) = Some(Instant::now());
+            tokio::spawn(stop_idle(Arc::downgrade(self), Arc::downgrade(&cam), idle));
+        }
+        if cfg!(windows) {
+            info!(
+                target: "webcam",
+                "Virtual webcam {}x{} added to this user's cameras",
+                settings.width,
+                settings.height
+            );
+            return Some(cam);
+        }
         let stats = cam.stats();
         let running = stats.running.as_ref();
         let device = cam.device_path();
@@ -496,7 +582,6 @@ impl VirtualWebcam {
             if device.is_empty() { "none" } else { device.as_str() },
             if running.is_some_and(|r| r.pipewire) { "yes" } else { "no" }
         );
-        *self.cam.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cam));
         Some(cam)
     }
 
@@ -511,6 +596,9 @@ impl VirtualWebcam {
         let Some(cam) = self.camera() else {
             return 0;
         };
+        if let Some(last) = &mut *lock(&self.last_push) {
+            *last = Instant::now();
+        }
         match cam.push(data, codec, keyframe, rotation, flip) {
             Ok(flags) => flags,
             Err(e) => {
@@ -540,6 +628,42 @@ impl VirtualWebcam {
     }
 }
 
+/// `mutex`, whatever became of who held it last.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Start `cam` with the sinks of this host.
+fn start_camera(cam: &VirtualCamera, settings: &VirtualCameraSettings) -> Result<(), String> {
+    #[cfg(windows)]
+    return windows::start(cam, settings);
+    #[cfg(not(windows))]
+    cam.start(settings).map_err(|e| e.to_string())
+}
+
+/// Stop `cam` once its webcam has had no picture for `idle`, unless another took its place first.
+async fn stop_idle(webcam: Weak<VirtualWebcam>, cam: Weak<VirtualCamera>, idle: Duration) {
+    let mut wait = idle;
+    loop {
+        tokio::time::sleep(wait).await;
+        let Some(webcam) = webcam.upgrade() else {
+            return;
+        };
+        let _guard = webcam.lock.lock().await;
+        let running = webcam.camera();
+        if !running.is_some_and(|running| std::ptr::eq(Arc::as_ptr(&running), cam.as_ptr())) {
+            return;
+        }
+        let quiet = lock(&webcam.last_push).map_or(idle, |last| last.elapsed());
+        if quiet >= idle {
+            webcam.stop_locked().await;
+            info!(target: "webcam", "Virtual webcam taken out: no page sends its camera");
+            return;
+        }
+        wait = idle - quiet;
+    }
+}
+
 static SHARED: Mutex<Option<Arc<VirtualWebcam>>> = Mutex::new(None);
 
 /// The process-wide webcam (created lazily, started on the first frame).
@@ -557,7 +681,7 @@ pub async fn stop_shared_webcam() {
 }
 
 /// A directory of this process's own for a test camera's socket.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn test_socket_dir(tag: &str) -> std::path::PathBuf {
     tempfile::Builder::new()
         .prefix(&format!("selkies-webcam-{tag}-"))
@@ -567,7 +691,7 @@ fn test_socket_dir(tag: &str) -> std::path::PathBuf {
 }
 
 /// A configuration for a test camera: its own socket, no kernel device, no PipeWire node.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn test_config(dir: &Path, pixel_format: &str) -> WebcamConfig {
     WebcamConfig {
         socket_path: dir.join(WEBCAM_SOCKET_NAME).to_string_lossy().into_owned(),
@@ -576,16 +700,19 @@ pub(crate) fn test_config(dir: &Path, pixel_format: &str) -> WebcamConfig {
         pixel_format: pixel_format.to_string(),
         device_path: String::new(),
         pipewire: false,
+        idle: None,
+        restart: Duration::ZERO,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn test_webcam(dir: &Path, pixel_format: &str) -> Arc<VirtualWebcam> {
     let config = test_config(dir, pixel_format);
     Arc::new(VirtualWebcam::with_config(Arc::new(move || config.clone())))
 }
 
-#[cfg(test)]
+/// The interposer socket and virtual-device fixtures are Linux's.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
@@ -759,6 +886,35 @@ mod tests {
         client
     }
 
+    #[tokio::test]
+    async fn a_virtual_machines_camera_reads_the_ring() {
+        let dir = test_socket_dir("machine");
+        let cam = test_webcam(&dir, "MJPEG");
+        let camera = cam.ensure(Some(CODEC_MJPEG)).await.expect("MJPEG camera");
+        let mut reader = selkies_qemu::webcam::Webcam::connect(&dir.join(WEBCAM_SOCKET_NAME))
+            .await
+            .expect("connected");
+        let format = reader.format();
+        assert_eq!((format.width, format.height), (64, 48));
+        assert_eq!(
+            camera.clients(),
+            0,
+            "a camera that is plugged in is not read"
+        );
+        reader.start().expect("reading");
+        // No page sends its camera, so the device's own black picture comes.
+        let picture = tokio::time::timeout(Duration::from_secs(5), reader.frame())
+            .await
+            .expect("a picture")
+            .expect("the server");
+        assert!(picture.starts_with(&[0xFF, 0xD8]) && picture.ends_with(&[0xFF, 0xD9]));
+        assert_eq!(camera.clients(), 1);
+        reader.stop().await.expect("connected again");
+        wait_for_clients(&camera, 0).await;
+        assert_eq!(camera.clients(), 0);
+        cam.stop().await;
+    }
+
     async fn wait_for_clients(camera: &VirtualCamera, want: usize) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while camera.clients() != want && Instant::now() < deadline {
@@ -813,6 +969,65 @@ mod tests {
         );
         drop(client);
         cam.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_camera_without_pictures_is_taken_out_and_comes_back_with_them() {
+        let dir = test_socket_dir("idle");
+        let idle = Duration::from_millis(300);
+        let config = WebcamConfig {
+            idle: Some(idle),
+            ..test_config(&dir, "auto")
+        };
+        let cam = Arc::new(VirtualWebcam::with_config(Arc::new(move || config.clone())));
+        let first = cam.ensure(Some(CODEC_H264)).await.expect("camera");
+        for _ in 0..8 {
+            tokio::time::sleep(idle / 4).await;
+            cam.push(b"x", CODEC_H264, true, 0, false);
+        }
+        assert!(first.is_running(), "pictures keep it");
+        let by = Instant::now() + Duration::from_secs(5);
+        while cam.camera().is_some() {
+            assert!(Instant::now() < by, "it outlives its pictures");
+            tokio::time::sleep(idle / 10).await;
+        }
+        assert!(!first.is_running());
+        assert!(cam.needs_ensure(Some(CODEC_H264)));
+        assert!(cam.ensure(Some(CODEC_H264)).await.is_some());
+        cam.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_start_that_failed_keeps_the_next_one_off_for_a_while() {
+        let dir = test_socket_dir("restart");
+        let config = Arc::new(Mutex::new(WebcamConfig {
+            width: 0,
+            restart: Duration::from_millis(300),
+            ..test_config(&dir, "auto")
+        }));
+        let read = Arc::clone(&config);
+        let cam = Arc::new(VirtualWebcam::with_config(Arc::new(move || {
+            lock(&read).clone()
+        })));
+        assert!(cam.ensure(None).await.is_none());
+        lock(&config).width = 64;
+        assert!(cam.ensure(None).await.is_none(), "too soon");
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(cam.ensure(None).await.is_some());
+        cam.stop().await;
+    }
+
+    #[test]
+    fn a_page_is_told_only_of_a_host_without_a_camera() {
+        let mut payload = serde_json::Map::new();
+        payload.insert("webcam_on_start".into(), serde_json::json!({"value": true}));
+        let before = payload.clone();
+        tell_host_camera(&mut payload, true);
+        assert_eq!(payload, before);
+        tell_host_camera(&mut payload, false);
+        for name in ["webcam_available", "webcam_on_start", "webcam_on_demand"] {
+            assert_eq!(payload[name], serde_json::json!({"value": false}), "{name}");
+        }
     }
 
     #[test]

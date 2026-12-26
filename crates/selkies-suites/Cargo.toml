@@ -56,3 +56,5 @@ rtc = { version = "=0.21.2", default-features = false, features = ["crypto-aws-l
 # the helper asks, under a certificate authority made for the run, at the server's versions.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The server half of a page's WebSocket, for the harness's own tests (src/server.rs).
+tokio-websockets = { version = "0.13", default-features = false, features = ["server"] }

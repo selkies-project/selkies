@@ -18,6 +18,7 @@ use log::info;
 use pixelflux::CaptureSettings;
 use pixelflux::encoders::{CAPPED_VBV_FRAMES, Codec};
 use pixelflux::sink::CursorImage;
+use pixelflux::vnc::Password;
 
 use super::wayland::wayland_output_id;
 use crate::settings::{self, Settings};
@@ -143,6 +144,8 @@ impl<P: Hash + Eq> CommonFrames<P> {
 pub struct DisplayCapture {
     pub display_id: String,
     pub is_wayland: bool,
+    /// The host's monitor to capture, where the displays are those ([`super::monitor_index`]).
+    pub monitor: Option<u32>,
     pub scale: f64,
     /// The rate frames are captured and encoded at.
     pub framerate: f64,
@@ -240,6 +243,8 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 
     cs.use_paint_over_quality = p.use_paint_over_quality;
     cs.still_lossless = p.lossless_still;
+    cs.still_max_mib =
+        u8::try_from(server.video_png_still_max_mib()).unwrap_or(pixelflux::still::DEFAULT_MAX_MIB);
     cs.paint_over_trigger_frames = 15;
     cs.damage_block_threshold = 10;
     cs.damage_block_duration = 20;
@@ -260,6 +265,13 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     cs.use_wayland = Some(p.is_wayland);
     cs.recording_socket = server.recording_socket().to_string();
     cs.wayland_host_display = server.wayland_host_display().to_string();
+    if p.display_id == crate::core::PRIMARY_DISPLAY && !server.vnc_url().is_empty() {
+        cs.vnc_url = server.vnc_url().to_string();
+        cs.vnc_password = Password::new(server.vnc_password());
+        cs.vnc_username = server.vnc_username().to_string();
+        cs.vnc_certificate = server.vnc_certificate().to_string();
+        cs.vnc_weak_login = server.vnc_weak_login();
+    }
     cs.cursor_size = server.cursor_size() as i32;
     cs.cursor_size_cap = if p.cursor_size_cap_hint > 0 {
         p.cursor_size_cap_hint
@@ -269,6 +281,8 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     if p.is_wayland {
         cs.scale = p.scale;
         cs.display_id = wayland_output_id(Some(&p.display_id));
+    } else if let Some(monitor) = p.monitor {
+        cs.display_id = monitor;
     }
 
     let watermark = server.watermark_path();
@@ -281,8 +295,8 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 
 /// Whether two capture settings agree on everything structural, so a running capture is kept
 /// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth,
-/// the rate-control mode, and whether the still screen's exact pixels are sent. Everything else
-/// applies live.
+/// the rate-control mode, and whether and how many bytes of still tiles may be sent per refresh.
+/// Everything else applies live.
 pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
     a.codec == b.codec
         && a.use_cpu == b.use_cpu
@@ -291,6 +305,7 @@ pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
         && a.video_bit_depth == b.video_bit_depth
         && a.video_cbr_mode == b.video_cbr_mode
         && a.still_lossless == b.still_lossless
+        && a.still_max_mib == b.still_max_mib
 }
 
 /// The cursor payload a client is sent: the PNG as base64, the image's real pixel size (not
@@ -383,6 +398,11 @@ mod tests {
             ..CaptureSettings::default()
         };
         assert!(!structurally_same(&a, &d));
+        let larger = CaptureSettings {
+            still_max_mib: 8,
+            ..CaptureSettings::default()
+        };
+        assert!(!structurally_same(&a, &larger));
         let tiles = CaptureSettings {
             still_lossless: !a.still_lossless,
             ..CaptureSettings::default()
@@ -408,6 +428,7 @@ mod tests {
         let display = DisplayCapture {
             display_id: "display3".into(),
             is_wayland: true,
+            monitor: None,
             scale: 1.5,
             framerate: 72.0,
             display_fps: 0.0,
@@ -428,6 +449,11 @@ mod tests {
             cpu_encode_threading: false,
         };
         populate_capture_settings(&mut cs, &server, &display);
+        assert_eq!(cs.still_max_mib, 4);
+        let raised = Settings::parse(&["--video-png-still-max-mib=8".into()], &|_| None);
+        let mut larger = CaptureSettings::default();
+        populate_capture_settings(&mut larger, &raised, &display);
+        assert_eq!(larger.still_max_mib, 8);
         assert_eq!(cs.codec, Codec::Vp9);
         assert_eq!(cs.target_fps, 72.0);
         assert!(
@@ -458,15 +484,26 @@ mod tests {
         let x11 = DisplayCapture {
             encoder: "h264enc".into(),
             is_wayland: false,
+            monitor: None,
             cursor_size_cap_hint: 96,
             ..display
         };
         let mut cs = CaptureSettings::default();
-        populate_capture_settings(&mut cs, &server, &x11);
+        populate_capture_settings(&mut cs, &raised, &x11);
+        assert_eq!(cs.still_max_mib, 8);
         assert_eq!(cs.codec, Codec::H264);
         assert_eq!(cs.use_wayland, Some(false));
         assert_eq!(cs.cursor_size_cap, 96);
         assert_eq!(cs.display_id, 0, "X11 keeps the default output");
+        let third = DisplayCapture {
+            monitor: Some(crate::display::monitor_index("display3")),
+            ..x11
+        };
+        populate_capture_settings(&mut cs, &server, &third);
+        assert_eq!(
+            cs.display_id, 2,
+            "a host's monitor is captured by its number"
+        );
     }
 
     /// A CRF display under congestion control opens capped, its bitrate the peak; CBR, and a CRF
@@ -476,6 +513,7 @@ mod tests {
         let display = DisplayCapture {
             display_id: "primary".into(),
             is_wayland: false,
+            monitor: None,
             scale: 1.0,
             framerate: 60.0,
             display_fps: 0.0,

@@ -312,6 +312,7 @@ mod tests {
         assert_ne!(tag, web_bundle::etag(b"two"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_bundle_is_listed_by_slash_separated_names_in_order_through_links() {
         let root = crate::http::testing::tempfile_dir("selkies-web-bundle-");
@@ -367,7 +368,12 @@ mod tests {
             assert!(EMBEDDED.is_empty(), "nothing embedded without a bundle");
             return;
         }
-        let listed = web_bundle::files(std::path::Path::new(from)).unwrap();
+        let from = std::path::Path::new(from);
+        // The Windows program is built on Linux, and tested where that bundle is not.
+        if cfg!(windows) && !from.exists() {
+            return;
+        }
+        let listed = web_bundle::files(from).unwrap();
         let names: Vec<&str> = EMBEDDED.files.iter().map(|file| file.name).collect();
         let expected: Vec<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, expected);

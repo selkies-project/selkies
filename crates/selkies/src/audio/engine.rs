@@ -696,7 +696,8 @@ impl AudioEngine {
             .active_red
             .store(red_distance, Ordering::Release);
         info!(target: "audio",
-            "Starting pcmflux audio pipeline: device '{device}', {} bps, {} ch, RED distance {red_distance}.",
+            "Starting pcmflux audio pipeline: device '{}', {} bps, {} ch, RED distance {red_distance}.",
+            capture_settings.device_name.as_deref().unwrap_or("default"),
             capture_settings.opus_bitrate, capture_settings.channels);
 
         let capture = Arc::new(AudioCapture::new());
@@ -854,7 +855,7 @@ async fn enforce_routing(device: String) {
     control.close().await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::audio::install_test_settings;

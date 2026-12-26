@@ -1090,6 +1090,19 @@ export class WebcamCapture {
       };
       // Lets _stopEncodeWorker resolve a probe still being awaited.
       const settle = (): void => { clearTimeout(timer); done(); };
+      // The page reads the camera itself once the worker that read it is gone.
+      const openPageSource = (): void => {
+        if (this._establishing || !this._active || this._generation !== generation) return;
+        this._source = null;
+        void this._openSource(this._track!, generation).then((source: { close: () => void; } | null | undefined): void => {
+          if (this._generation !== generation) {
+            if (source) source.close();
+            return;
+          }
+          this._source = source;
+          if (!source) this._onError(new Error("no frame source for the camera track"));
+        });
+      };
       const drop = (why: string): void => {
         console.warn("[Webcam] encode-worker unavailable, encoding on the page:", why);
         const wasSource = this._workerIsSource;
@@ -1097,17 +1110,7 @@ export class WebcamCapture {
         this._workerIsSource = false;
         try { worker.terminate(); } catch (e) { /* ignore */ }
         done();
-        if (wasSource && !this._establishing && this._active && this._generation === generation) {
-          this._source = null;
-          void this._openSource(this._track!, generation).then((source: { close: () => void; } | null | undefined): void => {
-            if (this._generation !== generation) {
-              if (source) source.close();
-              return;
-            }
-            this._source = source;
-            if (!source) this._onError(new Error("no frame source for the camera track"));
-          });
-        }
+        if (wasSource) openPageSource();
       };
       const timer = setTimeout((): void => drop("probe timeout"), 8000);
       worker.onmessage = (e: MessageEvent<EncodeWorkerMessage>): void => {
@@ -1148,10 +1151,12 @@ export class WebcamCapture {
           this._logPath(m.rate !== undefined
             ? `encode: no codec kept up with the camera (${m.codec} reached ${m.rate} fps against ${this.fps} asked for); encoding JPEG instead`
             : "encode: no codec kept up with the camera; encoding JPEG instead");
+          const wasSource = this._workerIsSource;
           this._stopEncodeWorker();
           this._candidateIndex = this._encoderCandidates.length;
           this._encoderCodecName = "mjpeg";
           done();
+          if (wasSource) openPageSource();
           return;
         }
         if (m.type === "unsupported" || m.type === "error") {

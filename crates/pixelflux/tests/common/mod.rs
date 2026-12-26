@@ -210,8 +210,8 @@ pub mod observer {
 
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
     };
     use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -232,13 +232,17 @@ pub mod observer {
         mapped: Option<Mapped>,
         events: Vec<Event>,
         frames: Vec<Instant>,
+        keyboard: bool,
+        refresh: i32,
     }
 
     struct State {
         shared: Arc<Mutex<Shared>>,
         configured: bool,
         asked: (i32, i32),
+        surface: Option<wl_surface::WlSurface>,
         pointer: Option<wl_pointer::WlPointer>,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
         /// The mapped surface, its buffer, and its size, which a frame is drawn from.
         drawn: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer, i32, i32)>,
         draws: Arc<AtomicBool>,
@@ -264,20 +268,45 @@ pub mod observer {
         shared: Arc<Mutex<Shared>>,
         stop: Arc<AtomicBool>,
         draws: Arc<AtomicBool>,
+        hides: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
+        conn: Option<Connection>,
     }
 
     impl Observer {
         /// Connects to the compositor at `socket`, fullscreen on its `output`th output in
         /// announcement order.
         pub fn start(socket: PathBuf, output: usize) -> Self {
+            let conn = UnixStream::connect(&socket)
+                .map_err(|e| format!("{}: {e}", socket.display()))
+                .and_then(|stream| Connection::from_socket(stream).map_err(|e| e.to_string()));
+            match conn {
+                Ok(conn) => Self::on(Some(conn), output),
+                Err(e) => {
+                    eprintln!("observer: {e}");
+                    Self::on(None, output)
+                }
+            }
+        }
+
+        /// Another window of the same client, fullscreen on the `output`th output; the client
+        /// stays connected until both are dropped.
+        pub fn beside(&self, output: usize) -> Self {
+            Self::on(self.conn.clone(), output)
+        }
+
+        fn on(conn: Option<Connection>, output: usize) -> Self {
             let shared = Arc::new(Mutex::new(Shared::default()));
             let stop = Arc::new(AtomicBool::new(false));
             let draws = Arc::new(AtomicBool::new(false));
+            let hides = Arc::new(AtomicBool::new(false));
             let thread = {
                 let (shared, stop, draws) = (shared.clone(), stop.clone(), draws.clone());
+                let (hides, conn) = (hides.clone(), conn.clone());
                 thread::spawn(move || {
-                    if let Err(e) = run(&socket, output, shared, &stop, draws) {
+                    if let Some(conn) = conn
+                        && let Err(e) = run(&conn, output, shared, &stop, draws, &hides)
+                    {
                         eprintln!("observer: {e}");
                     }
                 })
@@ -286,7 +315,9 @@ pub mod observer {
                 shared,
                 stop,
                 draws,
+                hides,
                 thread: Some(thread),
+                conn,
             }
         }
 
@@ -294,6 +325,21 @@ pub mod observer {
         /// next one's callback requested, and again each time one is answered.
         pub fn draw_on_frame_callbacks(&self) {
             self.draws.store(true, Ordering::Relaxed);
+        }
+
+        /// Has the client unmap its window, keeping it, by a commit without a buffer.
+        pub fn hide(&self) {
+            self.hides.store(true, Ordering::Relaxed);
+        }
+
+        /// Whether the client's window holds the keyboard.
+        pub fn has_keyboard(&self) -> bool {
+            self.shared.lock().expect("the observer").keyboard
+        }
+
+        /// The refresh of its output's current mode in millihertz, 0 before one is announced.
+        pub fn refresh(&self) -> i32 {
+            self.shared.lock().expect("the observer").refresh
         }
 
         /// When each of the client's frame callbacks was answered.
@@ -350,17 +396,14 @@ pub mod observer {
     }
 
     fn run(
-        socket: &PathBuf,
+        conn: &Connection,
         output: usize,
         shared: Arc<Mutex<Shared>>,
         stop: &AtomicBool,
         draws: Arc<AtomicBool>,
+        hides: &AtomicBool,
     ) -> Result<(), String> {
-        let stream =
-            UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
-        let conn = Connection::from_socket(stream).map_err(|e| e.to_string())?;
-        let (globals, mut queue) =
-            registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
+        let (globals, mut queue) = registry_queue_init::<State>(conn).map_err(|e| e.to_string())?;
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals
             .bind(&qh, 1..=4, ())
@@ -397,7 +440,9 @@ pub mod observer {
             shared: shared.clone(),
             configured: false,
             asked: (0, 0),
+            surface: Some(surface.clone()),
             pointer: None,
+            keyboard: None,
             drawn: None,
             draws,
             awaiting: false,
@@ -438,6 +483,12 @@ pub mod observer {
         while !stop.load(Ordering::Relaxed) {
             if state.draws.load(Ordering::Relaxed) && !state.awaiting {
                 state.draw(&qh);
+            }
+            if hides.swap(false, Ordering::Relaxed)
+                && let Some((surface, ..)) = &state.drawn
+            {
+                surface.attach(None, 0, 0);
+                surface.commit();
             }
             conn.flush().map_err(|e| e.to_string())?;
             if let Some(guard) = queue.prepare_read() {
@@ -497,10 +548,54 @@ pub mod observer {
             if let wl_seat::Event::Capabilities {
                 capabilities: WEnum::Value(caps),
             } = event
-                && caps.contains(wl_seat::Capability::Pointer)
-                && state.pointer.is_none()
             {
-                state.pointer = Some(seat.get_pointer(qh, ()));
+                if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+                if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let (surface, held) = match event {
+                wl_keyboard::Event::Enter { surface, .. } => (surface, true),
+                wl_keyboard::Event::Leave { surface, .. } => (surface, false),
+                _ => return,
+            };
+            if state.surface.as_ref() == Some(&surface) {
+                state.shared.lock().expect("the observer").keyboard = held;
+            }
+        }
+    }
+
+    impl Dispatch<wl_output::WlOutput, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Mode {
+                flags: WEnum::Value(flags),
+                refresh,
+                ..
+            } = event
+                && flags.contains(wl_output::Mode::Current)
+            {
+                state.shared.lock().expect("the observer").refresh = refresh;
             }
         }
     }
@@ -626,7 +721,6 @@ pub mod observer {
         wl_shm::WlShm,
         wl_shm_pool::WlShmPool,
         wl_buffer::WlBuffer,
-        wl_surface::WlSurface,
-        wl_output::WlOutput
+        wl_surface::WlSurface
     );
 }

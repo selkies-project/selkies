@@ -116,12 +116,13 @@ export function isCursorData(value: unknown): value is CursorData {
  */
 export function isDisplayConfig(value: unknown): value is DisplayConfig {
 	if (!isRecord(value)) return false;
-	const { displays, layouts, wayland, finger_scroll, pen, gamepad_motion } = value;
+	const { displays, layouts, wayland, finger_scroll, pen, touch, gamepad_motion } = value;
 	return (displays === undefined || (Array.isArray(displays) && displays.every((d: unknown): boolean => typeof d === 'string')))
 		&& (layouts === undefined || layouts === null || isRecord(layouts))
 		&& (wayland === undefined || typeof wayland === 'boolean')
 		&& (finger_scroll === undefined || typeof finger_scroll === 'boolean')
 		&& (pen === undefined || typeof pen === 'boolean')
+		&& (touch === undefined || typeof touch === 'boolean')
 		&& (gamepad_motion === undefined || typeof gamepad_motion === 'boolean');
 }
 
@@ -156,6 +157,8 @@ export interface DisplayConfig {
 	finger_scroll?: boolean;
 	/** Whether the session takes a pen's pressure, tilt and eraser. */
 	pen?: boolean;
+	/** Whether the session takes fingers as a touchscreen's contacts. */
+	touch?: boolean;
 	/** Whether the session's gamepad slots take a pad's motion. */
 	gamepad_motion?: boolean;
 }
@@ -183,12 +186,14 @@ export type DataChannelMessage =
 	| { type: 'display_config_update'; data: DisplayConfig }
 	| { type: 'print_document'; data: PrintDocument }
 	| { type: 'file_dialog'; data: Record<string, unknown> }
+	| { type: 'clipboard_files'; data: Record<string, unknown> }
 	| { type: 'media_player'; data: Record<string, unknown> }
 	| { type: 'cc_rate'; data?: { kbps: number } | null };
 
 /** The messages the server sends whose `data` is an object. */
 const DATA_MESSAGES: readonly string[] = ['pipeline', 'stream_info', 'stream_stats', 'latency_measurement', 'server_settings',
-	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'media_player', 'cursor'];
+	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'clipboard_files',
+	'media_player', 'cursor'];
 /** The messages whose `data` is an object, null, or left out. */
 const OPTIONAL_DATA_MESSAGES: readonly string[] = ['connection', 'system', 'cc_rate', 'ping', 'display_owner', 'page_visibility'];
 /** The clipboard's messages. */
@@ -406,7 +411,11 @@ function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: st
  * `ondisplaysettings`, `ondisplayconfig`, and `onccrate` receive the payload of the data channel
  * message of the same kind, `onconnection` the server's verdict on this
  * page's connection, true while it is poor, `onpagevisibility` the
- * server's ask for this page's visibility (`page_visibility`), and `onstill`
+ * server's ask for this page's visibility (`page_visibility`),
+ * `onmicrophoneended` nothing, when the microphone's track ends by itself
+ * (the device unplugged, its permission taken back), `onuplinkwithheld`
+ * `microphone` or `webcam`, when one that is on has no m-line in a new
+ * connection's offer, the server having locked it off, and `onstill`
  * each of the still screen's updates (lib/still-overlay.ts), which the page
  * asks for with `_still,1` as the channel opens where it is set, and
  * `onsentecho` the number of each `_sent,<n>` the server echoed
@@ -427,6 +436,10 @@ export class WebRTCClient {
     _webcamTransceiver!: RTCRtpTransceiver | null | undefined;
     _webcamStream!: MediaStream | null | undefined;
     _webcamPending!: { withdrawn: boolean } | null | undefined;
+    /** Whether the transceivers above are the current connection's; between a `reset` and the next offer they are the last one's. */
+    _uplinksReserved = false;
+    /** The `webcam_encoder` name the camera was last sent as. */
+    _webcamCodec = 'auto';
     onstatus!: ((...args: [string]) => void) | null;
     ondebug!: ((...args: [string]) => void) | null;
     onerror!: ((...args: [string]) => void) | null;
@@ -459,8 +472,11 @@ export class WebRTCClient {
     ondisplayconfig!: ((config: DisplayConfig) => void) | null;
     onprintdocument!: ((doc: PrintDocument) => void) | null;
     onfiledialog!: ((message: Record<string, unknown>) => void) | null;
+    onclipboardfiles!: ((message: Record<string, unknown>) => void) | null;
     onmediaplayer!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
+    onmicrophoneended!: (() => void) | null;
+    onuplinkwithheld!: ((device: 'microphone' | 'webcam') => void) | null;
     streams!: [kind: string, streams: readonly MediaStream[]][];
 	/**
 	 * @param signaling Signaling connection; its `onsdp` and `onice` are taken over.
@@ -597,10 +613,13 @@ export class WebRTCClient {
 		
 		this.onprintdocument = null;
 		this.onfiledialog = null;
+		this.onclipboardfiles = null;
 		this.onmediaplayer = null;
 
 		
 		this.onccrate = null;
+		this.onmicrophoneended = null;
+		this.onuplinkwithheld = null;
 	}
 
 	/** Forwards a status message to `onstatus`. */
@@ -720,6 +739,7 @@ export class WebRTCClient {
 					const local = this.peerConnection!.localDescription!;
 					const surroundTaken = local.sdp !== plain && local.sdp.indexOf('multiopus') !== -1;
 					this.signaling.sendSDP(surroundTaken && !decodesSurround() ? { type: 'answer', sdp: plain } : local);
+					void this._resumeUplinks();
 				}).catch((e: unknown): void => {
 					this._setError("Error setting local description: " + e);
 				});
@@ -774,12 +794,41 @@ export class WebRTCClient {
 		};
 		this._micTransceiver = reserve(recvonlyMids.audio);
 		this._webcamTransceiver = reserve(recvonlyMids.video);
+		this._uplinksReserved = true;
+	}
+
+	/**
+	 * Sends the microphone and the camera that are on over the connection just
+	 * negotiated, the camera as the codec it was sent as: a `reset` keeps the
+	 * devices open, so nothing prompts again, and the new senders start with no
+	 * track. A track that ended meanwhile is left out, and one the offer has no
+	 * m-line for is told to `onuplinkwithheld`, as nothing would ever send it.
+	 */
+	async _resumeUplinks(): Promise<void> {
+		const resume = async (transceiver: RTCRtpTransceiver | null | undefined, track: MediaStreamTrack | null | undefined): Promise<void> => {
+			if (!transceiver || !track || track.readyState !== 'live' || transceiver.sender.track === track) return;
+			try {
+				await transceiver.sender.replaceTrack(track);
+			} catch (e) {
+				this._setError(`Could not send the ${track.kind} device over the new connection: ${String(e)}`);
+			}
+		};
+		if (this.onuplinkwithheld !== null) {
+			if (this._micStream && !this._micTransceiver) this.onuplinkwithheld('microphone');
+			if (this._webcamStream && !this._webcamTransceiver) this.onuplinkwithheld('webcam');
+		}
+		await resume(this._micTransceiver, this._micStream && this._micStream.getAudioTracks()[0]);
+		await resume(this._webcamTransceiver, this.webcamTrack);
+		if (this._webcamStream) await this.setWebcamCodec(this._webcamCodec);
 	}
 
 	/**
 	 * Enables or disables the microphone: attaches a getUserMedia track to the
 	 * reserved sendonly transceiver (the browser encodes Opus over RTP), or
-	 * detaches and stops it.
+	 * stops it, before anything is waited for, since a dialog may hold the page
+	 * right after the call, and detaches it. Enabled while a reconnect waits for
+	 * its offer, the track goes out with that offer's answer (`_resumeUplinks`),
+	 * as the camera's does.
 	 * @param enabled
 	 * @param deviceId Capture device, the default one when null.
 	 * @returns False when getUserMedia is unavailable;
@@ -787,7 +836,8 @@ export class WebRTCClient {
 	 *     was pending, the stream it got released at once.
 	 * @throws When the server withheld the microphone m-line (the
 	 *     microphone is disabled server-side); raised before prompting for
-	 *     permission so the UI never claims an active mic that streams nothing.
+	 *     permission so the UI never claims an active mic that streams nothing;
+	 *     or when the sender refuses the track, the microphone released again.
 	 */
 	async setMicrophone(enabled: boolean, deviceId: string | null | undefined = null): Promise<boolean | null | undefined> {
 		if (enabled) {
@@ -811,18 +861,28 @@ export class WebRTCClient {
 			}
 			this._micStream = stream;
 			const track = this._micStream!.getAudioTracks()[0];
-			if (this._micTransceiver && this._micTransceiver.sender && track) {
-				await this._micTransceiver.sender.replaceTrack(track);
+			if (track) {
+				track.addEventListener('ended', (): void => {
+					if (this._micStream === stream && this.onmicrophoneended !== null) this.onmicrophoneended();
+				});
+			}
+			if (this._uplinksReserved && this._micTransceiver && this._micTransceiver.sender && track) {
+				try {
+					await this._micTransceiver.sender.replaceTrack(track);
+				} catch (e) {
+					// Kept, a microphone reported as off would go out over the next connection.
+					stream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+					if (this._micStream === stream) this._micStream = null;
+					throw e;
+				}
 			}
 			return true;
 		}
 		if (this._micPending) this._micPending.withdrawn = true;
+		this._micStream?.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+		this._micStream = null;
 		if (this._micTransceiver && this._micTransceiver.sender) {
 			try { await this._micTransceiver.sender.replaceTrack(null); } catch (e) {}
-		}
-		if (this._micStream) {
-			this._micStream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
-			this._micStream = null;
 		}
 		return true;
 	}
@@ -830,11 +890,11 @@ export class WebRTCClient {
 	/**
 	 * Enables or disables the webcam: attaches a getUserMedia video track to
 	 * the reserved sendonly transceiver (the browser encodes H.264, VP8, VP9, H.265, or AV1 over
-	 * RTP and the server's virtual camera decodes it), or detaches and stops
-	 * it. Disabling also deactivates the sender's encodings, because a null or
-	 * ended track alone does not silence every engine (Firefox keeps the
-	 * encoder running on it); enabling re-activates them, all without
-	 * renegotiation.
+	 * RTP and the server's virtual camera decodes it), or stops it, at once as
+	 * the microphone, and detaches it. Disabling also deactivates the sender's
+	 * encodings, because a null or ended track alone does not silence every
+	 * engine (Firefox keeps the encoder running on it); enabling re-activates
+	 * them, all without renegotiation.
 	 * @param enabled
 	 * @param deviceId Camera, the default one when null.
 	 * @param hints Capture hints.
@@ -868,7 +928,7 @@ export class WebRTCClient {
 			}
 			const track = stream.getVideoTracks()[0];
 			try {
-				if (track) {
+				if (track && this._uplinksReserved) {
 					await this._setSenderActive(this._webcamTransceiver.sender, true);
 					await this._webcamTransceiver.sender.replaceTrack(track);
 				}
@@ -883,13 +943,14 @@ export class WebRTCClient {
 			return true;
 		}
 		if (this._webcamPending) this._webcamPending.withdrawn = true;
-		if (this._webcamTransceiver && this._webcamTransceiver.sender) {
-			await this._setSenderActive(this._webcamTransceiver.sender, false);
-			try { await this._webcamTransceiver.sender.replaceTrack(null); } catch (e) {}
-		}
-		if (this._webcamStream) {
-			this._webcamStream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
-			this._webcamStream = null;
+		this._webcamStream?.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+		this._webcamStream = null;
+		const sender = this._webcamTransceiver && this._webcamTransceiver.sender;
+		if (sender) {
+			const sent = sender.track;
+			await this._setSenderActive(sender, false);
+			// A camera turned on again meanwhile is the one to go on sending.
+			if (sender.track === sent) try { await sender.replaceTrack(null); } catch (e) {}
 		}
 		return true;
 	}
@@ -905,6 +966,7 @@ export class WebRTCClient {
 	 * @returns Whether the named codec is what goes out.
 	 */
 	async setWebcamCodec(codec: string): Promise<boolean> {
+		this._webcamCodec = codec;
 		const sender = this._webcamTransceiver && this._webcamTransceiver.sender;
 		if (!sender || !sender.track) return false;
 		const wanted = `video/${String(codec || 'auto').toLowerCase()}`;
@@ -1226,6 +1288,10 @@ export class WebRTCClient {
 		} else if (msg.type === 'file_dialog') {
 			if (this.onfiledialog !== null) {
 				this.onfiledialog(msg.data);
+			}
+		} else if (msg.type === 'clipboard_files') {
+			if (this.onclipboardfiles !== null) {
+				this.onclipboardfiles(msg.data);
 			}
 		} else if (msg.type === 'media_player') {
 			if (this.onmediaplayer !== null) {
@@ -1660,10 +1726,12 @@ export class WebRTCClient {
 	/**
 	 * Resets the connection: forgets the cursor cache, closes the data channel
 	 * and the peer connection, and reconnects, after a three-second pause when
-	 * signaling was not stable.
+	 * signaling was not stable. A microphone or camera that is on stays open for
+	 * the next connection (`_resumeUplinks`).
 	 */
 	reset(): void {
 		this.cursor_cache = new Map();
+		this._uplinksReserved = false;
 
 		var signalState = this.peerConnection!.signalingState;
 		if (this._send_channel !== null && this._send_channel.readyState === "open") {

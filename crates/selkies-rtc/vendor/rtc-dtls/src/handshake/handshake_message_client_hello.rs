@@ -73,6 +73,9 @@ impl fmt::Debug for HandshakeMessageClientHello {
 
 const HANDSHAKE_MESSAGE_CLIENT_HELLO_VARIABLE_WIDTH_START: usize = 34;
 
+/// The longest session ID [RFC5246 Section-7.4.1.2].
+const MAX_SESSION_ID_LENGTH: usize = 32;
+
 impl HandshakeMessageClientHello {
     /// The handshake type that identifies this message on the wire.
     pub fn handshake_type(&self) -> HandshakeType {
@@ -154,8 +157,13 @@ impl HandshakeMessageClientHello {
         let minor = reader.read_u8()?;
         let random = HandshakeRandom::unmarshal(reader)?;
 
-        // Session ID
-        reader.read_u8()?;
+        // Session ID. Sessions are not resumed, so its value does not matter.
+        let session_id_len = reader.read_u8()? as usize;
+        if session_id_len > MAX_SESSION_ID_LENGTH {
+            return Err(Error::ErrLengthMismatch);
+        }
+        let mut session_id = [0u8; MAX_SESSION_ID_LENGTH];
+        reader.read_exact(&mut session_id[..session_id_len])?;
 
         let cookie_len = reader.read_u8()? as usize;
         let mut cookie = vec![0; cookie_len];
