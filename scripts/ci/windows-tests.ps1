@@ -24,6 +24,7 @@ if ($IsWindows) {
     Get-CimInstance Win32_VideoController |
         ForEach-Object { "{0}, {1}x{2}" -f $_.Name, $_.CurrentHorizontalResolution, $_.CurrentVerticalResolution }
 }
+"Media Foundation: $(Test-Path "$env:SystemRoot/System32/mfplat.dll")"
 "files go to $([IO.Path]::GetTempPath())"
 
 # Run $Program but for the tests named in $Without, and give back all it wrote

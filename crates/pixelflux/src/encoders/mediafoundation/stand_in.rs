@@ -448,6 +448,14 @@ fn picture() -> IMFMediaBuffer {
     buffer
 }
 
+/// Whether this Windows is without Media Foundation, an edition's or a server's that has not turned
+/// the feature on: the server has no such encoder there, and the tests of one nothing to stand on.
+fn absent() -> bool {
+    driver_library("mfplat.dll")
+        .inspect_err(|e| eprintln!("skipped, no Media Foundation here: {e}"))
+        .is_err()
+}
+
 /// A queue of Media Foundation's, looked up as [`Library`] does: a Windows without it, or a server
 /// without the feature, starts the other tests.
 fn event_queue() -> IMFMediaEventQueue {
@@ -493,6 +501,9 @@ const WAIT: Duration = Duration::from_millis(200);
 /// stream was set up for that: at the bitrate, with low latency and no key frame of its own.
 #[test]
 fn each_picture_gives_its_unit() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     for manner in [
         Manner::default(),
@@ -544,6 +555,9 @@ fn each_picture_gives_its_unit() {
 /// longer than its first picture may take.
 #[test]
 fn an_encoder_no_live_picture_can_go_through_is_refused() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     let begun = Instant::now();
     for (manner, why) in [
@@ -582,6 +596,9 @@ fn an_encoder_no_live_picture_can_go_through_is_refused() {
 /// given.
 #[test]
 fn an_encoder_that_stops_fails_its_picture() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     for fails in [false, true] {
         let (proven, _) = proven(
@@ -604,6 +621,9 @@ fn an_encoder_that_stops_fails_its_picture() {
 /// runs; an encoder without one refuses it.
 #[test]
 fn a_constant_quality_is_a_quantizer() {
+    if absent() {
+        return;
+    }
     let quantizer = |crf| rate::quantizer(Codec::H264, rate::engine(0x1002), crf);
     let stream = stream(Some(quantizer(25)));
     let (made, state) = proven(Manner::default(), &stream);
@@ -625,6 +645,9 @@ fn a_constant_quality_is_a_quantizer() {
 /// A new bitrate reaches a running stream with its buffer, and one that takes none says so.
 #[test]
 fn a_bitrate_moves_as_the_stream_runs() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     let slower = CaptureSettings {
         video_bitrate_kbps: 1_500,
@@ -657,6 +680,9 @@ fn a_bitrate_moves_as_the_stream_runs() {
 /// An ended stream shuts its encoder down and leaves nothing that refers to it.
 #[test]
 fn an_ended_stream_lets_go_of_its_encoder() {
+    if absent() {
+        return;
+    }
     let (made, state) = encoder(Manner::default());
     let opened = Transform::open(Library::get().unwrap(), made, None, &stream(None)).unwrap();
     drop(opened);
