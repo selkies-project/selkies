@@ -418,10 +418,11 @@ fn activator_rect_for(state: &UiState, safe: [f32; 4], touch: bool, hover_t: f32
 
 /// Draws the tiny draggable morphing pearl orb activator (`"activator"`, `RegionKind::Osd`).
 ///
-/// Resting on desktop, it is a refined low-glare `24x24` px translucent pearl orb (`>= 48x48` px
-/// on touch) with a muted border and minimal resting glow (`alpha <= 20`). Hovering smoothly
-/// brings in a soft rose-lavender-aqua halo as it blooms inward into a `138x32` px pearl glass
-/// capsule showing the session title and live FPS readout.
+/// Resting on desktop, it is a refined low-glare `24x24` px translucent pearl orb; on touch it
+/// paints a compact `30x30` px orb centered inside a generous `48x48` px hit target so it takes
+/// minimal screen real estate while staying effortless to tap. When `activator.auto_hide` fades
+/// `visibility` to `0.0`, painting is skipped while the `48x48` hit target remains active at its
+/// last anchored location so tapping near it wakes and opens the dashboard.
 fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 4]) {
     let focused = aura.focused_id == Some("activator");
     let hover_t = if canvas.is_gpu() {
@@ -435,9 +436,12 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
     if rect[2] < 12.0 || rect[3] < 12.0 {
         return;
     }
-    let radius = rect[3] * 0.5;
-    let cx = rect[0] + rect[2] * 0.5;
-    let cy = rect[1] + rect[3] * 0.5;
+
+    let vis = if aura.state.activator.auto_hide && !aura.state.activator.dragging {
+        aura.state.activator.visibility.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     let rest_top = if aura.theme.dark {
         Color::hex(0x111623).with_alpha(184)
@@ -449,12 +453,12 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
     } else {
         Color::hex(0xeaf0f9).with_alpha(204)
     };
-    let panel_top = ui_kit::lerp_color(rest_top, aura.theme.capsule_top, hover_t);
-    let panel_bot = ui_kit::lerp_color(rest_bot, aura.theme.capsule_bot, hover_t);
-    let bg_solid = panel_top
-        .lerp(panel_bot, 0.5)
+    let panel_top_raw = ui_kit::lerp_color(rest_top, aura.theme.capsule_top, hover_t);
+    let panel_bot_raw = ui_kit::lerp_color(rest_bot, aura.theme.capsule_bot, hover_t);
+    let bg_solid = panel_top_raw
+        .lerp(panel_bot_raw, 0.5)
         .blend_over(aura.palette.bg_canvas);
-    let fg = best_ink(bg_solid, aura.palette);
+    let fg_raw = best_ink(bg_solid, aura.palette);
     let status_col = if aura.state.recording.active {
         aura.theme.rose_danger
     } else {
@@ -464,132 +468,183 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
 
     canvas.begin_region(RegionKind::Osd, "Selkies Activator", rect);
 
-    if canvas.is_gpu() {
-        if hover_t > 0.05 {
-            let t = ((hover_t - 0.05) / 0.95).clamp(0.0, 1.0);
-            let peak = if aura.theme.dark { 52 } else { 36 };
-            let bloom_a = scale_u8(peak, t);
-            canvas.radial_glow(
-                [cx - rect[2] * 0.18, cy],
-                rect[2].max(rect[3]) * 0.62,
-                PEARL_ROSE.with_alpha(bloom_a),
-            );
-            canvas.radial_glow(
-                [cx, cy],
-                rect[2].max(rect[3]) * 0.68,
-                PEARL_VIOLET.with_alpha(bloom_a),
-            );
-            canvas.radial_glow(
-                [cx + rect[2] * 0.18, cy],
-                rect[2].max(rect[3]) * 0.62,
-                PEARL_AQUA.with_alpha(bloom_a.saturating_sub(8)),
-            );
-        } else {
-            let rest_a = if aura.theme.dark { 14 } else { 10 };
-            canvas.radial_glow([cx, cy], rect[3] * 0.58, PEARL_VIOLET.with_alpha(rest_a));
-        }
-        if focused {
-            canvas.focus_glow(rect, radius, 8.0, aura.palette.focus_halo.with_alpha(144));
-        }
-    }
-
-    let rest_border = if aura.theme.dark {
-        Color::rgba(255, 255, 255, 22)
-    } else {
-        Color::rgba(20, 30, 52, 24)
-    };
-    let border_col = if focused {
-        aura.palette.focus_halo
-    } else if aura.state.recording.active {
-        aura.theme.rose_danger.with_alpha(150)
-    } else {
-        ui_kit::lerp_color(rest_border, PEARL_VIOLET.with_alpha(150), hover_t)
-    };
-    let spec_a = scale_u8(aura.theme.specular_alpha, 0.22 + hover_t * 0.65);
-    let shadow = if canvas.is_gpu() {
-        aura.theme
-            .shadow
-            .with_alpha(scale_u8(aura.theme.shadow.a, 0.45 + hover_t * 0.55))
-    } else {
-        Color::TRANSPARENT
-    };
-
-    ui_kit::glass_panel(
-        canvas, rect, radius, panel_top, panel_bot, border_col, spec_a, shadow,
-    );
-
-    if hover_t < 0.25 {
-        // Resting low-glare pearl orb: subtle thin status ring + crisp Selkies glyph (or REC dot).
-        let ring_r = (rect[3] * 0.5 - 2.0).max(7.0);
-        let ring_track = if aura.theme.dark {
-            Color::rgba(255, 255, 255, 18)
-        } else {
-            Color::rgba(20, 30, 52, 18)
-        };
-        let health_frac = if aura.state.recording.active {
-            1.0
-        } else if matches!(aura.state.snapshot.status, ConnectionStatus::Connected) {
-            0.88
-        } else {
-            0.35
-        };
-        canvas.arc_ring(
-            [cx, cy],
-            ring_r,
-            1.5,
-            health_frac,
-            ring_track,
-            status_col.with_alpha(175),
-            if aura.state.recording.active {
-                PEARL_ROSE.with_alpha(175)
-            } else {
-                PEARL_AQUA.with_alpha(175)
-            },
-        );
-
-        if aura.state.recording.active {
-            let pulse = if canvas.is_gpu() {
-                0.72 + 0.28 * (aura.state.motion.pulse_secs * 4.5).sin().abs()
-            } else {
-                1.0
+    if vis > 0.01 {
+        // Keep the touch hit rect `>= 48x48`, while visually drawing a compact `30x30` pearl orb
+        // at rest so mobile screens stay unobstructed.
+        let paint_rect = if aura.metrics.touch && hover_t < 0.25 {
+            let sz = 30.0_f32.min(rect[2]).min(rect[3]);
+            let (_, _, edge) = aura.state.activator.effective_position(UiShellId::Aura);
+            let px = match edge {
+                ActivatorEdge::Left => rect[0] + 2.0,
+                ActivatorEdge::Right => rect[0] + rect[2] - sz - 2.0,
+                _ => rect[0] + (rect[2] - sz) * 0.5,
             };
-            let dot_r = (rect[3] * 0.19).clamp(3.5, 6.5) * pulse;
-            if canvas.is_gpu() {
-                canvas.radial_glow([cx, cy], dot_r * 2.2, aura.theme.rose_danger.with_alpha(80));
+            let py = match edge {
+                ActivatorEdge::Top => rect[1] + 2.0,
+                ActivatorEdge::Bottom => rect[1] + rect[3] - sz - 2.0,
+                _ => rect[1] + (rect[3] - sz) * 0.5,
+            };
+            [px, py, sz, sz]
+        } else {
+            rect
+        };
+        let radius = paint_rect[3] * 0.5;
+        let cx = paint_rect[0] + paint_rect[2] * 0.5;
+        let cy = paint_rect[1] + paint_rect[3] * 0.5;
+
+        let panel_top = panel_top_raw.with_alpha(scale_u8(panel_top_raw.a, vis));
+        let panel_bot = panel_bot_raw.with_alpha(scale_u8(panel_bot_raw.a, vis));
+        let fg = fg_raw.with_alpha(scale_u8(fg_raw.a, vis));
+
+        if canvas.is_gpu() {
+            if hover_t > 0.05 {
+                let t = ((hover_t - 0.05) / 0.95).clamp(0.0, 1.0) * vis;
+                let peak = if aura.theme.dark { 52 } else { 36 };
+                let bloom_a = scale_u8(peak, t);
+                canvas.radial_glow(
+                    [cx - paint_rect[2] * 0.18, cy],
+                    paint_rect[2].max(paint_rect[3]) * 0.62,
+                    PEARL_ROSE.with_alpha(bloom_a),
+                );
+                canvas.radial_glow(
+                    [cx, cy],
+                    paint_rect[2].max(paint_rect[3]) * 0.68,
+                    PEARL_VIOLET.with_alpha(bloom_a),
+                );
+                canvas.radial_glow(
+                    [cx + paint_rect[2] * 0.18, cy],
+                    paint_rect[2].max(paint_rect[3]) * 0.62,
+                    PEARL_AQUA.with_alpha(bloom_a.saturating_sub(8)),
+                );
+            } else {
+                let rest_a = scale_u8(if aura.theme.dark { 14 } else { 10 }, vis);
+                canvas.radial_glow(
+                    [cx, cy],
+                    paint_rect[3] * 0.58,
+                    PEARL_VIOLET.with_alpha(rest_a),
+                );
             }
-            canvas.circle([cx, cy], dot_r, aura.theme.rose_danger);
-        } else {
-            let icon_sz = (rect[3] * 0.48).clamp(10.0, 20.0);
-            canvas.icon(rect, icon_sz, icon::MONITOR, fg);
-        }
-    } else {
-        // Expanded pearl glass capsule ("Selkies · 60 fps").
-        let dot_sz = (rect[3] - 12.0).clamp(14.0, 22.0);
-        let dot_rect = [
-            rect[0] + 8.0,
-            rect[1] + (rect[3] - dot_sz) * 0.5,
-            dot_sz,
-            dot_sz,
-        ];
-        if aura.state.recording.active {
-            let r_center = [dot_rect[0] + dot_sz * 0.5, dot_rect[1] + dot_sz * 0.5];
-            canvas.circle(r_center, 5.0, aura.theme.rose_danger);
-        } else {
-            ui_kit::draw_selkies_mark(canvas, dot_rect, PEARL_ROSE, PEARL_AQUA, PEARL_INK);
+            if focused {
+                canvas.focus_glow(
+                    paint_rect,
+                    radius,
+                    8.0,
+                    aura.palette.focus_halo.with_alpha(scale_u8(144, vis)),
+                );
+            }
         }
 
-        let tx = dot_rect[0] + dot_sz + 7.0;
-        let tw = (rect[0] + rect[2] - tx - 10.0).max(12.0);
-        let font_sz = if aura.metrics.touch { 12.0 } else { 11.0 };
-        let fitted = canvas.fit_text_face(Face::MonoBold, font_sz, &label, tw);
-        let _ = canvas.text_clipped_face(
-            [tx, rect[1] + 2.0, tw, rect[3] - 4.0],
-            font_sz,
-            Face::MonoBold,
-            fg,
-            TextAlign::Left,
-            &fitted,
+        let rest_border = if aura.theme.dark {
+            Color::rgba(255, 255, 255, 22)
+        } else {
+            Color::rgba(20, 30, 52, 24)
+        };
+        let border_base = if focused {
+            aura.palette.focus_halo
+        } else if aura.state.recording.active {
+            aura.theme.rose_danger.with_alpha(150)
+        } else {
+            ui_kit::lerp_color(rest_border, PEARL_VIOLET.with_alpha(150), hover_t)
+        };
+        let border_col = border_base.with_alpha(scale_u8(border_base.a, vis));
+        let spec_a = scale_u8(aura.theme.specular_alpha, (0.22 + hover_t * 0.65) * vis);
+        let shadow = if canvas.is_gpu() {
+            aura.theme
+                .shadow
+                .with_alpha(scale_u8(aura.theme.shadow.a, (0.45 + hover_t * 0.55) * vis))
+        } else {
+            Color::TRANSPARENT
+        };
+
+        ui_kit::glass_panel(
+            canvas, paint_rect, radius, panel_top, panel_bot, border_col, spec_a, shadow,
         );
+
+        if hover_t < 0.25 {
+            // Resting low-glare pearl orb: crisp continuous 360-degree status ring (zero missing
+            // dots) + Selkies glyph (or pulsing REC dot).
+            let ring_inset = 1.5_f32;
+            let ring_rect = [
+                paint_rect[0] + ring_inset,
+                paint_rect[1] + ring_inset,
+                (paint_rect[2] - ring_inset * 2.0).max(8.0),
+                (paint_rect[3] - ring_inset * 2.0).max(8.0),
+            ];
+            let ring_r = ring_rect[3] * 0.5;
+            let ring_alpha = scale_u8(
+                if aura.state.recording.active {
+                    205
+                } else if matches!(aura.state.snapshot.status, ConnectionStatus::Connected) {
+                    175
+                } else {
+                    95
+                },
+                vis,
+            );
+            canvas.outline(ring_rect, ring_r, 1.5, status_col.with_alpha(ring_alpha));
+
+            if aura.state.recording.active {
+                let pulse = if canvas.is_gpu() {
+                    0.72 + 0.28 * (aura.state.motion.pulse_secs * 4.5).sin().abs()
+                } else {
+                    1.0
+                };
+                let dot_r = (paint_rect[3] * 0.19).clamp(3.5, 6.5) * pulse;
+                if canvas.is_gpu() {
+                    canvas.radial_glow(
+                        [cx, cy],
+                        dot_r * 2.2,
+                        aura.theme.rose_danger.with_alpha(scale_u8(80, vis)),
+                    );
+                }
+                canvas.circle(
+                    [cx, cy],
+                    dot_r,
+                    aura.theme.rose_danger.with_alpha(scale_u8(255, vis)),
+                );
+            } else {
+                let icon_sz = (paint_rect[3] * 0.50).clamp(11.0, 18.0);
+                canvas.icon(paint_rect, icon_sz, icon::MONITOR, fg);
+            }
+        } else {
+            // Expanded pearl glass capsule ("Selkies · 60 fps").
+            let dot_sz = (paint_rect[3] - 12.0).clamp(14.0, 22.0);
+            let dot_rect = [
+                paint_rect[0] + 8.0,
+                paint_rect[1] + (paint_rect[3] - dot_sz) * 0.5,
+                dot_sz,
+                dot_sz,
+            ];
+            if aura.state.recording.active {
+                let r_center = [dot_rect[0] + dot_sz * 0.5, dot_rect[1] + dot_sz * 0.5];
+                canvas.circle(
+                    r_center,
+                    5.0,
+                    aura.theme.rose_danger.with_alpha(scale_u8(255, vis)),
+                );
+            } else {
+                ui_kit::draw_selkies_mark(
+                    canvas,
+                    dot_rect,
+                    PEARL_ROSE.with_alpha(scale_u8(255, vis)),
+                    PEARL_AQUA.with_alpha(scale_u8(255, vis)),
+                    PEARL_INK.with_alpha(scale_u8(255, vis)),
+                );
+            }
+
+            let tx = dot_rect[0] + dot_sz + 7.0;
+            let tw = (paint_rect[0] + paint_rect[2] - tx - 10.0).max(12.0);
+            let font_sz = if aura.metrics.touch { 12.0 } else { 11.0 };
+            let fitted = canvas.fit_text_face(Face::MonoBold, font_sz, &label, tw);
+            let _ = canvas.text_clipped_face(
+                [tx, paint_rect[1] + 2.0, tw, paint_rect[3] - 4.0],
+                font_sz,
+                Face::MonoBold,
+                fg,
+                TextAlign::Left,
+                &fitted,
+            );
+        }
     }
 
     canvas.tag_element(
@@ -599,7 +654,7 @@ fn draw_morphing_activator(canvas: &mut Canvas, aura: &AuraCtx<'_>, safe: [f32; 
         rect,
         focused,
         true,
-        Some(fg),
+        Some(fg_raw),
         Some(bg_solid),
     );
     canvas.end_region();
@@ -1508,6 +1563,15 @@ fn mobile_quick_action_chips(
                 dot_color: None,
             });
         }
+        quick.push(ChipSpec {
+            id: "activator:auto_hide",
+            role: ElementRole::Toggle,
+            label: "Auto-Hide".to_owned(),
+            icon_glyph: None,
+            active: aura.state.activator.auto_hide,
+            danger: false,
+            dot_color: None,
+        });
     }
     if aura.r.fullscreen {
         let is_fs = aura.state.snapshot.display_mode == DisplayMode::Fullscreen;

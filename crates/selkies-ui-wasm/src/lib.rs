@@ -375,6 +375,9 @@ pub enum CoreEvent {
         /// Saved snapped activator edge (`"top"`, `"bottom"`, `"left"`, `"right"`, `"free"`).
         #[serde(default)]
         activator_edge: Option<String>,
+        /// Saved auto-hide activator preference (`true` fades pill out after inactivity).
+        #[serde(default)]
+        activator_auto_hide: Option<bool>,
         /// Saved floating stats overlay mode (`0` off, `1` compact, `2` full).
         #[serde(default)]
         stats_mode: Option<u8>,
@@ -908,6 +911,7 @@ impl WasmUi {
                 activator_x,
                 activator_y,
                 activator_edge,
+                activator_auto_hide,
                 stats_mode,
                 stats_x,
                 stats_y,
@@ -935,6 +939,10 @@ impl WasmUi {
                 }
                 if repositioned {
                     self.ui.state.activator.user_positioned = true;
+                }
+                if let Some(auto_hide) = activator_auto_hide {
+                    self.ui.state.activator.auto_hide = auto_hide;
+                    self.ui.state.activator.wake();
                 }
                 if let Some(mode_num) = stats_mode {
                     let mode = StatsOverlayMode::from_u8(mode_num);
@@ -1241,7 +1249,7 @@ pub extern "C" fn selkies_ui_input_captured() -> u32 {
 }
 
 /// Returns the active [`CursorKind`] hint for the host pointer:
-/// `0 = default`, `1 = pointer`, `2 = grab`, `3 = grabbing`, `4 = ew-resize`.
+/// `0 = default`, `1 = pointer`, `2 = grab`, `3 = grabbing`, `4 = ew-resize`, `5 = ns-resize`.
 #[unsafe(no_mangle)]
 pub extern "C" fn selkies_ui_cursor() -> u32 {
     STATE.with(|cell| {
@@ -1257,6 +1265,7 @@ pub extern "C" fn selkies_ui_cursor() -> u32 {
             CursorKind::Grab => 2,
             CursorKind::Grabbing => 3,
             CursorKind::EwResize => 4,
+            CursorKind::NsResize => 5,
         }
     })
 }

@@ -389,159 +389,14 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &PulseCtx<'_>, safe: [f32; 4]) 
     let rect = [x, y, w, h];
 
     let focused = ctx.focused_id == Some("activator");
-    let radius = h * 0.5;
+    let vis = if state.activator.auto_hide && !state.activator.dragging {
+        state.activator.visibility.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let bg_opaque = theme.panel_opaque();
-
-    canvas.begin_region(RegionKind::Osd, "Selkies Activator", rect);
-
-    let rec_pulse = if state.recording.active {
-        0.55 + 0.45 * (state.motion.pulse_secs * 5.0).sin().abs()
-    } else {
-        0.0
-    };
-
-    // Zero resting halo: gentle glow appears ONLY on hover, focus, or active recording.
-    if ctx.is_gpu {
-        if state.recording.active {
-            let halo_r = 16.0 + 18.0 * hover_t;
-            let halo_a = safe_clamp((34.0 + 36.0 * rec_pulse).round(), 0.0, 255.0) as u8;
-            canvas.radial_glow(
-                [x + w * 0.5, y + h * 0.5],
-                halo_r,
-                theme.palette.danger.with_alpha(halo_a),
-            );
-        } else if hover_t > 0.05 {
-            let halo_r = 16.0 + 22.0 * hover_t;
-            let halo_a = safe_clamp((38.0 * hover_t).round(), 0.0, 255.0) as u8;
-            let anchor_x = if edge == ActivatorEdge::Right {
-                x + w - h * 0.5
-            } else {
-                x + h * 0.5
-            };
-            let opposite_x = if edge == ActivatorEdge::Right {
-                x + h * 0.5
-            } else {
-                x + w - h * 0.5
-            };
-            canvas.radial_glow(
-                [anchor_x, y + h * 0.5],
-                halo_r,
-                theme.magenta().with_alpha(halo_a),
-            );
-            if hover_t > 0.2 {
-                canvas.radial_glow(
-                    [opposite_x, y + h * 0.5],
-                    halo_r * 0.85,
-                    theme
-                        .cyan()
-                        .with_alpha(safe_clamp((32.0 * hover_t).round(), 0.0, 255.0) as u8),
-                );
-            }
-        }
-        if focused {
-            canvas.focus_glow(rect, radius, 8.0, theme.cyan().with_alpha(128));
-        }
-    }
-
-    let muted_ring = ui_kit::lerp_color(theme.magenta(), theme.violet, 0.55)
-        .with_alpha(if theme.dark { 96 } else { 112 });
-    let hover_ring = ui_kit::lerp_color(theme.magenta(), theme.cyan(), 0.45).with_alpha(200);
-    let ring_col = if focused {
-        theme.cyan()
-    } else if state.recording.active {
-        theme.palette.danger.with_alpha(205)
-    } else if hover_t > 0.02 {
-        ui_kit::lerp_color(muted_ring, hover_ring, hover_t)
-    } else {
-        muted_ring
-    };
-
-    let spec_a = if theme.dark {
-        safe_clamp((10.0 + 18.0 * hover_t).round(), 0.0, 255.0) as u8
-    } else {
-        safe_clamp((54.0 + 68.0 * hover_t).round(), 0.0, 255.0) as u8
-    };
-    let rest_shadow = Color::rgba(0, 0, 0, if theme.dark { 96 } else { 34 });
-
-    ui_kit::glass_panel(
-        canvas,
-        rect,
-        radius,
-        theme.panel_top,
-        theme.panel_bot,
-        Color::TRANSPARENT,
-        spec_a,
-        if ctx.is_gpu {
-            rest_shadow
-        } else {
-            Color::TRANSPARENT
-        },
-    );
-    canvas.outline(
-        rect,
-        radius,
-        if focused {
-            1.75
-        } else if hover_t > 0.25 {
-            1.35
-        } else {
-            1.0
-        },
-        ring_col,
-    );
-
     let title = state.app_title();
-    let expanded = hover_t >= 0.35 && w >= 88.0;
-    let right_anchored = expanded && edge == ActivatorEdge::Right;
-    let mark_max = (h - 6.0).max(10.0);
-    let mark_sz = if expanded {
-        safe_clamp(h - 10.0, 14.0_f32.min(mark_max), 22.0_f32.min(mark_max))
-    } else {
-        safe_clamp(h - 8.0, 12.0_f32.min(mark_max), 22.0_f32.min(mark_max))
-    };
-    let mark_x = if right_anchored {
-        x + w - mark_sz - 6.0
-    } else if expanded {
-        x + 6.0
-    } else {
-        x + (w - mark_sz) * 0.5
-    };
-    let mark_y = y + (h - mark_sz) * 0.5;
-    let mark_rect = [mark_x, mark_y, mark_sz, mark_sz];
-
-    if state.recording.active {
-        let dot_r = safe_clamp(mark_sz * 0.34, 3.5, 7.5);
-        let dcx = mark_x + mark_sz * 0.5;
-        let dcy = mark_y + mark_sz * 0.5;
-        if ctx.is_gpu {
-            let glow_a = safe_clamp((72.0 + 96.0 * rec_pulse).round(), 0.0, 255.0) as u8;
-            canvas.radial_glow(
-                [dcx, dcy],
-                dot_r * 2.0,
-                theme.palette.danger.with_alpha(glow_a),
-            );
-        }
-        canvas.circle([dcx, dcy], dot_r, theme.palette.danger);
-    } else if expanded {
-        ui_kit::draw_selkies_mark(
-            canvas,
-            mark_rect,
-            theme.magenta(),
-            theme.violet,
-            Color::WHITE,
-        );
-    } else {
-        // Sleek, low-glare obsidian emblem at rest (no bright gradient glow halo).
-        let glyph_ink = safe_ink(
-            ui_kit::lerp_color(theme.palette.text_secondary, theme.pink_hi, 0.38),
-            bg_opaque,
-            &theme.palette,
-        );
-        let icon_sz = safe_clamp(mark_sz * 0.72, 10.0, 18.0);
-        canvas.icon(mark_rect, icon_sz, icons::ui::MONITOR, glyph_ink);
-    }
-
-    let label_ink = safe_ink(
+    let label_ink_raw = safe_ink(
         if state.recording.active {
             theme.palette.danger
         } else {
@@ -551,31 +406,219 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &PulseCtx<'_>, safe: [f32; 4]) 
         &theme.palette,
     );
 
-    let pill_text = if state.recording.active {
-        format!("{title} · REC")
-    } else {
-        format!("{title} · {:.0}", live_fps(state))
-    };
+    canvas.begin_region(RegionKind::Osd, "Selkies Activator", rect);
 
-    if expanded {
-        let (text_x, text_w, align) = if right_anchored {
-            let tx = x + 8.0;
-            let tw = (mark_x - tx - 6.0).max(0.0);
-            (tx, tw, TextAlign::Right)
+    if vis > 0.01 {
+        let scale_a = |a: u8| safe_clamp((f32::from(a) * vis).round(), 0.0, 255.0) as u8;
+        let paint_rect = if ctx.metrics.touch && hover_t < 0.35 {
+            let sz = 30.0_f32.min(rect[2]).min(rect[3]);
+            let px = match edge {
+                ActivatorEdge::Left => rect[0] + 2.0,
+                ActivatorEdge::Right => rect[0] + rect[2] - sz - 2.0,
+                _ => rect[0] + (rect[2] - sz) * 0.5,
+            };
+            let py = match edge {
+                ActivatorEdge::Top => rect[1] + 2.0,
+                ActivatorEdge::Bottom => rect[1] + rect[3] - sz - 2.0,
+                _ => rect[1] + (rect[3] - sz) * 0.5,
+            };
+            [px, py, sz, sz]
         } else {
-            let tx = mark_x + mark_sz + 7.0;
-            let tw = (x + w - tx - 8.0).max(0.0);
-            (tx, tw, TextAlign::Left)
+            rect
         };
-        draw_fitted_face(
+        let [px, py, pw, ph] = paint_rect;
+        let radius = ph * 0.5;
+
+        let rec_pulse = if state.recording.active {
+            0.55 + 0.45 * (state.motion.pulse_secs * 5.0).sin().abs()
+        } else {
+            0.0
+        };
+
+        // Zero resting halo: gentle glow appears ONLY on hover, focus, or active recording.
+        if ctx.is_gpu {
+            if state.recording.active {
+                let halo_r = 16.0 + 18.0 * hover_t;
+                let halo_a =
+                    scale_a(safe_clamp((34.0 + 36.0 * rec_pulse).round(), 0.0, 255.0) as u8);
+                canvas.radial_glow(
+                    [px + pw * 0.5, py + ph * 0.5],
+                    halo_r,
+                    theme.palette.danger.with_alpha(halo_a),
+                );
+            } else if hover_t > 0.05 {
+                let halo_r = 16.0 + 22.0 * hover_t;
+                let halo_a = scale_a(safe_clamp((38.0 * hover_t).round(), 0.0, 255.0) as u8);
+                let anchor_x = if edge == ActivatorEdge::Right {
+                    px + pw - ph * 0.5
+                } else {
+                    px + ph * 0.5
+                };
+                let opposite_x = if edge == ActivatorEdge::Right {
+                    px + ph * 0.5
+                } else {
+                    px + pw - ph * 0.5
+                };
+                canvas.radial_glow(
+                    [anchor_x, py + ph * 0.5],
+                    halo_r,
+                    theme.magenta().with_alpha(halo_a),
+                );
+                if hover_t > 0.2 {
+                    canvas.radial_glow(
+                        [opposite_x, py + ph * 0.5],
+                        halo_r * 0.85,
+                        theme.cyan().with_alpha(scale_a(safe_clamp(
+                            (32.0 * hover_t).round(),
+                            0.0,
+                            255.0,
+                        ) as u8)),
+                    );
+                }
+            }
+            if focused {
+                canvas.focus_glow(
+                    paint_rect,
+                    radius,
+                    8.0,
+                    theme.cyan().with_alpha(scale_a(128)),
+                );
+            }
+        }
+
+        let muted_ring = ui_kit::lerp_color(theme.magenta(), theme.violet, 0.55)
+            .with_alpha(if theme.dark { 96 } else { 112 });
+        let hover_ring = ui_kit::lerp_color(theme.magenta(), theme.cyan(), 0.45).with_alpha(200);
+        let ring_raw = if focused {
+            theme.cyan()
+        } else if state.recording.active {
+            theme.palette.danger.with_alpha(205)
+        } else if hover_t > 0.02 {
+            ui_kit::lerp_color(muted_ring, hover_ring, hover_t)
+        } else {
+            muted_ring
+        };
+        let ring_col = ring_raw.with_alpha(scale_a(ring_raw.a));
+
+        let spec_a = scale_a(if theme.dark {
+            safe_clamp((10.0 + 18.0 * hover_t).round(), 0.0, 255.0) as u8
+        } else {
+            safe_clamp((54.0 + 68.0 * hover_t).round(), 0.0, 255.0) as u8
+        });
+        let rest_shadow = Color::rgba(0, 0, 0, scale_a(if theme.dark { 96 } else { 34 }));
+
+        ui_kit::glass_panel(
             canvas,
-            [text_x, y + 2.0, text_w, (h - 4.0).max(0.0)],
-            if ctx.metrics.touch { 12.0 } else { 11.5 },
-            Face::Bold,
-            label_ink,
-            align,
-            &pill_text,
+            paint_rect,
+            radius,
+            theme.panel_top.with_alpha(scale_a(theme.panel_top.a)),
+            theme.panel_bot.with_alpha(scale_a(theme.panel_bot.a)),
+            Color::TRANSPARENT,
+            spec_a,
+            if ctx.is_gpu {
+                rest_shadow
+            } else {
+                Color::TRANSPARENT
+            },
         );
+        canvas.outline(
+            paint_rect,
+            radius,
+            if focused {
+                1.75
+            } else if hover_t > 0.25 {
+                1.35
+            } else {
+                1.0
+            },
+            ring_col,
+        );
+
+        let expanded = hover_t >= 0.35 && pw >= 88.0;
+        let right_anchored = expanded && edge == ActivatorEdge::Right;
+        let mark_max = (ph - 6.0).max(10.0);
+        let mark_sz = if expanded {
+            safe_clamp(ph - 10.0, 14.0_f32.min(mark_max), 22.0_f32.min(mark_max))
+        } else {
+            safe_clamp(ph - 8.0, 12.0_f32.min(mark_max), 20.0_f32.min(mark_max))
+        };
+        let mark_x = if right_anchored {
+            px + pw - mark_sz - 6.0
+        } else if expanded {
+            px + 6.0
+        } else {
+            px + (pw - mark_sz) * 0.5
+        };
+        let mark_y = py + (ph - mark_sz) * 0.5;
+        let mark_rect = [mark_x, mark_y, mark_sz, mark_sz];
+
+        if state.recording.active {
+            let dot_r = safe_clamp(mark_sz * 0.34, 3.5, 7.5);
+            let dcx = mark_x + mark_sz * 0.5;
+            let dcy = mark_y + mark_sz * 0.5;
+            if ctx.is_gpu {
+                let glow_a =
+                    scale_a(safe_clamp((72.0 + 96.0 * rec_pulse).round(), 0.0, 255.0) as u8);
+                canvas.radial_glow(
+                    [dcx, dcy],
+                    dot_r * 2.0,
+                    theme.palette.danger.with_alpha(glow_a),
+                );
+            }
+            canvas.circle(
+                [dcx, dcy],
+                dot_r,
+                theme.palette.danger.with_alpha(scale_a(255)),
+            );
+        } else if expanded {
+            ui_kit::draw_selkies_mark(
+                canvas,
+                mark_rect,
+                theme.magenta().with_alpha(scale_a(255)),
+                theme.violet.with_alpha(scale_a(255)),
+                Color::WHITE.with_alpha(scale_a(255)),
+            );
+        } else {
+            let glyph_ink = safe_ink(
+                ui_kit::lerp_color(theme.palette.text_secondary, theme.pink_hi, 0.38),
+                bg_opaque,
+                &theme.palette,
+            );
+            let icon_sz = safe_clamp(mark_sz * 0.72, 10.0, 16.0);
+            canvas.icon(
+                mark_rect,
+                icon_sz,
+                icons::ui::MONITOR,
+                glyph_ink.with_alpha(scale_a(glyph_ink.a)),
+            );
+        }
+
+        let pill_text = if state.recording.active {
+            format!("{title} · REC")
+        } else {
+            format!("{title} · {:.0}", live_fps(state))
+        };
+
+        if expanded {
+            let (text_x, text_w, align) = if right_anchored {
+                let tx = px + 8.0;
+                let tw = (mark_x - tx - 6.0).max(0.0);
+                (tx, tw, TextAlign::Right)
+            } else {
+                let tx = mark_x + mark_sz + 7.0;
+                let tw = (px + pw - tx - 8.0).max(0.0);
+                (tx, tw, TextAlign::Left)
+            };
+            draw_fitted_face(
+                canvas,
+                [text_x, py + 2.0, text_w, (ph - 4.0).max(0.0)],
+                if ctx.metrics.touch { 12.0 } else { 11.5 },
+                Face::Bold,
+                label_ink_raw.with_alpha(scale_a(label_ink_raw.a)),
+                align,
+                &pill_text,
+            );
+        }
     }
 
     canvas.tag_element(
@@ -589,7 +632,7 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &PulseCtx<'_>, safe: [f32; 4]) 
         rect,
         focused,
         true,
-        Some(label_ink),
+        Some(label_ink_raw),
         Some(bg_opaque),
     );
     canvas.end_region();
@@ -3687,7 +3730,8 @@ fn tools_tab_content_height(ctx: &PulseCtx<'_>, avail_h: f32, compact: bool) -> 
 
     // 1. Appearance card.
     let can_switch = state.shell_policy.can_switch();
-    let app_rows_h = chip_h + 5.0 + row_h + if can_switch { 5.0 + chip_h } else { 0.0 };
+    let app_rows_h =
+        chip_h + 5.0 + row_h + 5.0 + row_h + if can_switch { 5.0 + chip_h } else { 0.0 };
     let app_card_h = if compact {
         app_rows_h
     } else {
@@ -5324,7 +5368,8 @@ fn draw_tools_tab(
     // 1. APPEARANCE CARD: Direct Translucency (`set:translucency:0..3`), Dark/Light (`theme:toggle`),
     // and policy-gated Theme Switcher (`shell:*`, ONLY when `state.shell_policy.can_switch()`).
     let can_switch = state.shell_policy.can_switch();
-    let app_rows_h = chip_h + 5.0 + row_h + if can_switch { 5.0 + chip_h } else { 0.0 };
+    let app_rows_h =
+        chip_h + 5.0 + row_h + 5.0 + row_h + if can_switch { 5.0 + chip_h } else { 0.0 };
     let app_card_h = if compact {
         app_rows_h
     } else {
@@ -5399,6 +5444,22 @@ fn draw_tools_tab(
                     "Light Theme"
                 },
                 state.theme_dark,
+                font_size,
+            );
+            ay += row_h + 5.0;
+        }
+
+        // Auto-Hide Activator Pill toggle (`activator:auto_hide`).
+        if ay + row_h <= a_limit + 0.5 {
+            draw_toggle_row(
+                canvas,
+                ctx,
+                app_bg,
+                [ax, ay, aw, row_h],
+                "activator:auto_hide",
+                "activator_auto_hide",
+                "Auto-Hide Pill",
+                state.activator.auto_hide,
                 font_size,
             );
             ay += row_h + 5.0;

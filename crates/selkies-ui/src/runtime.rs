@@ -74,6 +74,8 @@ pub enum CursorKind {
     Grabbing = 3,
     /// Horizontal resize cursor over or while dragging a range slider.
     EwResize = 4,
+    /// Vertical resize cursor over or while dragging an interactive scrollbar.
+    NsResize = 5,
 }
 
 /// Active continuous slider drag tracking.
@@ -81,6 +83,15 @@ pub enum CursorKind {
 struct SliderDrag {
     id: String,
     track: [f32; 4],
+}
+
+/// Active interactive scrollbar drag tracking.
+#[derive(Clone, Debug)]
+struct ScrollbarDrag {
+    area: String,
+    track_y: f32,
+    track_h: f32,
+    max_scroll: f32,
 }
 
 /// Returns `true` when `id` identifies a draggable shell activator handle.
@@ -145,6 +156,8 @@ pub struct SelkiesUi {
     dirty: bool,
     last_tree: InspectTree,
     active_slider: Option<SliderDrag>,
+    active_scrollbar: Option<ScrollbarDrag>,
+    hovered_scrollbar: Option<String>,
     elapsed_ms: u64,
 }
 
@@ -176,6 +189,8 @@ impl SelkiesUi {
             dirty: true,
             last_tree: InspectTree::default(),
             active_slider: None,
+            active_scrollbar: None,
+            hovered_scrollbar: None,
             elapsed_ms: 0,
         };
         let _ = ui.inspect();
@@ -273,18 +288,92 @@ impl SelkiesUi {
         &self.last_tree
     }
 
+    /// Returns the interactive right-edge scrollbar grab descriptor at `(x, y)` for the topmost
+    /// active scrollable layer, or `None` if `(x, y)` is outside the scrollbar grab strip or the
+    /// layer does not overflow.
+    fn scrollbar_hit_at(&self, x: f32, y: f32) -> Option<ScrollbarDrag> {
+        let area_name = if self.state.open_dropdown.is_some() {
+            "dropdown"
+        } else if self.state.modal == ModalKind::Apps && self.state.apps.selected_app.is_none() {
+            "apps"
+        } else if self.state.modal == ModalKind::Files {
+            "files"
+        } else if self.state.modal == ModalKind::None && self.state.dashboard_open {
+            "shell"
+        } else {
+            return None;
+        };
+        let area = self.last_tree.scroll_area(area_name)?;
+        let max_scroll = area.max_scroll();
+        if max_scroll <= 0.5 || area.viewport[3] <= 24.0 {
+            return None;
+        }
+        // Generous grab strip spanning 20px inside the right edge plus 10px into the outer margin
+        // so tapping near the scrollbar scrubs scroll instead of clicking settings or dismissing.
+        let grab_rect = [
+            area.viewport[0] + area.viewport[2] - 20.0,
+            area.viewport[1],
+            30.0,
+            area.viewport[3],
+        ];
+        if !rect_contains(grab_rect, x, y) {
+            return None;
+        }
+        let track_y = area.viewport[1] + 4.0;
+        let track_h = (area.viewport[3] - 8.0).max(16.0);
+        Some(ScrollbarDrag {
+            area: area_name.to_owned(),
+            track_y,
+            track_h,
+            max_scroll,
+        })
+    }
+
+    /// Applies a vertical pointer coordinate `y` to an active [`ScrollbarDrag`], scrubbing the
+    /// corresponding [`crate::scroll::ScrollAxis`] 1:1 without triggering inertia or bounce.
+    fn apply_scrollbar_scrub(&mut self, drag: &ScrollbarDrag, y: f32) {
+        let frac = clamp_f32((y - drag.track_y) / drag.track_h.max(1.0), 0.0, 1.0);
+        let target = frac * drag.max_scroll;
+        let axis = match drag.area.as_str() {
+            "dropdown" => &mut self.state.dropdown_scroll,
+            "apps" => &mut self.state.apps_scroll,
+            "files" => &mut self.state.files_scroll,
+            _ => &mut self.state.shell_scroll,
+        };
+        axis.overscroll.reset();
+        axis.pos = target.clamp(0.0, axis.max.max(drag.max_scroll));
+        self.dirty = true;
+    }
+
+    /// Returns `true` when the minimized activator is eligible for auto-hide countdown/fade.
+    fn activator_idle_eligible(&self) -> bool {
+        !self.state.is_in_hub()
+            && !self.state.dashboard_open
+            && self.state.motion.open_spring.current <= 0.01
+            && self.state.modal == ModalKind::None
+            && self.state.open_dropdown.is_none()
+            && !self.state.screen_placement.open
+            && !self.state.activator.dragging
+            && !self.hovered_id.as_deref().is_some_and(is_activator_id)
+    }
+
     /// Classifies pointer coordinates `(x, y)` as pass-through desktop, active UI control, or
     /// dismissible overlay backdrop.
     pub fn hit_test(&self, x: f32, y: f32) -> HitResult {
         if self.state.activator.dragging
             || self.state.stats_overlay.dragging
             || self.active_slider.is_some()
+            || self.active_scrollbar.is_some()
         {
             return HitResult::UiControl;
         }
 
         if !x.is_finite() || !y.is_finite() {
             return HitResult::PassThrough;
+        }
+
+        if self.scrollbar_hit_at(x, y).is_some() {
+            return HitResult::UiControl;
         }
 
         if self.state.open_dropdown.is_some() {
@@ -370,6 +459,9 @@ impl SelkiesUi {
         if self.state.activator.dragging || self.state.stats_overlay.dragging {
             return CursorKind::Grabbing;
         }
+        if self.active_scrollbar.is_some() || self.hovered_scrollbar.is_some() {
+            return CursorKind::NsResize;
+        }
         if self.active_slider.is_some() {
             return CursorKind::EwResize;
         }
@@ -438,17 +530,28 @@ impl SelkiesUi {
     }
 
     /// Returns the next wake delay in milliseconds, or `None` when completely settled with no
-    /// expiring toasts (zero-poll idle invariant).
+    /// expiring toasts or pending auto-hide timers (zero-poll idle invariant).
     pub fn next_wake_ms(&self) -> Option<u32> {
         if let Some(ms) = self.clock.next_wake_ms() {
             return Some(ms);
         }
-        self.state
+        let toast_wake = self
+            .state
             .toasts
             .iter()
             .map(|toast| toast.ttl_ms)
             .min()
-            .map(|ms| ms.max(1))
+            .map(|ms| ms.max(1));
+        let auto_hide_wake = self
+            .state
+            .activator
+            .next_wake_ms(self.activator_idle_eligible());
+        match (toast_wake, auto_hide_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Advances UI animations and toast lifetimes by `dt_ms`, returning `true` when a repaint is
@@ -529,6 +632,15 @@ impl SelkiesUi {
         self.state.tick_toasts(dt_ms);
         let toasts_changed = self.state.toasts.len() != prev_toasts;
 
+        let idle_eligible = self.activator_idle_eligible();
+        let auto_hide_moved = self
+            .state
+            .activator
+            .tick_auto_hide(dt_ms, idle_eligible, is_gpu);
+        if auto_hide_moved && is_gpu {
+            self.clock.mark_active();
+        }
+
         self.elapsed_ms = self.elapsed_ms.saturating_add(u64::from(dt_ms));
         let now_ms = self.elapsed_ms;
         let mut scroll_moved = false;
@@ -544,7 +656,7 @@ impl SelkiesUi {
             self.clock.mark_active();
         }
 
-        if moved || toasts_changed || scroll_moved {
+        if moved || toasts_changed || scroll_moved || auto_hide_moved {
             self.dirty = true;
         }
         self.changed()
@@ -973,6 +1085,11 @@ impl SelkiesUi {
             return Vec::new();
         }
 
+        if let Some(drag) = self.active_scrollbar.clone() {
+            self.apply_scrollbar_scrub(&drag, y);
+            return Vec::new();
+        }
+
         if let Some(slider) = self.active_slider.clone() {
             let frac = clamp_f32((x - slider.track[0]) / slider.track[2].max(1.0), 0.0, 1.0);
             let cmds = widgets::apply_slider_fraction(&slider.id, frac, &mut self.state);
@@ -980,11 +1097,28 @@ impl SelkiesUi {
             return cmds;
         }
 
+        let next_sb = self.scrollbar_hit_at(x, y).map(|s| s.area);
+        if next_sb != self.hovered_scrollbar {
+            self.hovered_scrollbar = next_sb;
+            self.dirty = true;
+        }
+        if self.hovered_scrollbar.is_some() {
+            if self.hovered_id.is_some() {
+                self.hovered_id = None;
+                self.state.hovered_id = None;
+                self.state.motion.set_hovered(None);
+            }
+            return Vec::new();
+        }
+
         let next_hover = self.hit_test_active(x, y).map(|el| el.id.clone());
         if next_hover != self.hovered_id {
             self.hovered_id.clone_from(&next_hover);
             self.state.hovered_id.clone_from(&next_hover);
             let hovering_activator = next_hover.as_deref().is_some_and(is_activator_id);
+            if hovering_activator {
+                self.state.activator.wake();
+            }
             self.state
                 .motion
                 .activator_hover
@@ -1009,6 +1143,7 @@ impl SelkiesUi {
         } else if self.state.dashboard_open {
             self.state.dashboard_open = false;
             self.state.drawer_open = false;
+            self.state.activator.wake();
             self.state.motion.open_spring.set_target(0.0);
             self.state.motion.drawer_spring.set_target(0.0);
             self.keyboard_captured = false;
@@ -1027,6 +1162,12 @@ impl SelkiesUi {
         if !x.is_finite() || !y.is_finite() {
             return Vec::new();
         }
+        if let Some(drag) = self.scrollbar_hit_at(x, y) {
+            self.apply_scrollbar_scrub(&drag, y);
+            self.active_scrollbar = Some(drag);
+            return Vec::new();
+        }
+
         match self.hit_test(x, y) {
             HitResult::BackdropDismiss => return self.dismiss_top_backdrop(),
             HitResult::PassThrough => {
@@ -1043,6 +1184,7 @@ impl SelkiesUi {
         };
 
         if is_activator_id(&hit.id) {
+            self.state.activator.wake();
             self.state.activator.dragging = true;
             self.state.activator.drag_moved = false;
             self.state.activator.drag_start = [x, y];
@@ -1127,6 +1269,12 @@ impl SelkiesUi {
             }];
         }
 
+        if self.active_scrollbar.is_some() {
+            self.active_scrollbar = None;
+            self.dirty = true;
+            return Vec::new();
+        }
+
         if self.active_slider.is_some() {
             self.active_slider = None;
             self.dirty = true;
@@ -1142,9 +1290,14 @@ impl SelkiesUi {
         self.activate_element(&hit)
     }
 
-    /// Handles a touch tap at `(x, y)`, supporting backdrop dismiss, slider jump, and actions.
+    /// Handles a touch tap at `(x, y)`, supporting scrollbar jump, backdrop dismiss, slider jump,
+    /// and actions.
     fn handle_touch_tap(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
         if !x.is_finite() || !y.is_finite() {
+            return Vec::new();
+        }
+        if let Some(drag) = self.scrollbar_hit_at(x, y) {
+            self.apply_scrollbar_scrub(&drag, y);
             return Vec::new();
         }
         match self.hit_test(x, y) {
@@ -1159,6 +1312,9 @@ impl SelkiesUi {
         let Some(hit) = self.hit_test_active(x, y).cloned() else {
             return Vec::new();
         };
+        if is_activator_id(&hit.id) {
+            self.state.activator.wake();
+        }
         if is_slider_element(&hit) {
             self.focused_id = Some(hit.id.clone());
             let frac = clamp_f32((x - hit.rect[0]) / hit.rect[2].max(1.0), 0.0, 1.0);
@@ -1266,6 +1422,7 @@ impl SelkiesUi {
         if self.state.dashboard_open {
             self.state.motion.open_spring.set_target(1.0);
         } else {
+            self.state.activator.wake();
             self.state.drawer_open = false;
             self.state.modal = ModalKind::None;
             self.state.open_dropdown = None;
@@ -1490,6 +1647,7 @@ impl SelkiesUi {
         }
         if !self.state.is_in_hub() && self.state.dashboard_open {
             self.state.dashboard_open = false;
+            self.state.activator.wake();
             self.state.motion.open_spring.set_target(0.0);
             self.keyboard_captured = false;
             self.state.snapshot.input_ownership = InputOwnership::Streaming;

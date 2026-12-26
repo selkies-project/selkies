@@ -894,6 +894,13 @@ impl ActivatorEdge {
     }
 }
 
+/// Idle duration (ms) before an auto-hiding activator begins fading out when closed.
+pub const ACTIVATOR_AUTO_HIDE_DELAY_MS: u32 = 3_000;
+/// Fade-out duration (ms) for an auto-hiding activator on GPU canvases.
+const ACTIVATOR_FADE_OUT_MS: f32 = 320.0;
+/// Fade-in duration (ms) when waking a hidden activator on GPU canvases.
+const ACTIVATOR_FADE_IN_MS: f32 = 160.0;
+
 /// Position and live drag tracking for the minimized shell activator handle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivatorState {
@@ -906,6 +913,16 @@ pub struct ActivatorState {
     /// `true` once the user has manually dragged the activator away from the shell default.
     #[serde(default)]
     pub user_positioned: bool,
+    /// `true` when the minimized activator should fade out after brief inactivity and wake when
+    /// tapped or hovered near its last anchored location.
+    #[serde(default)]
+    pub auto_hide: bool,
+    /// Elapsed idle milliseconds since the last activator interaction while closed.
+    #[serde(skip)]
+    pub idle_ms: u32,
+    /// Current visual opacity factor (`0.0` hidden ..= `1.0` fully visible).
+    #[serde(skip)]
+    pub visibility: f32,
     /// `true` while a pointer drag gesture is active on the activator.
     #[serde(skip)]
     pub dragging: bool,
@@ -930,6 +947,9 @@ impl Default for ActivatorState {
             y_frac: 0.985,
             edge: ActivatorEdge::Bottom,
             user_positioned: false,
+            auto_hide: false,
+            idle_ms: 0,
+            visibility: 1.0,
             dragging: false,
             drag_moved: false,
             drag_start: [0.0; 2],
@@ -940,6 +960,67 @@ impl Default for ActivatorState {
 }
 
 impl ActivatorState {
+    /// Resets the auto-hide idle countdown and wakes the activator back to full visibility.
+    pub fn wake(&mut self) {
+        self.idle_ms = 0;
+        self.visibility = 1.0;
+    }
+
+    /// Advances the auto-hide countdown and fade animation by `dt_ms`, returning `true` when
+    /// visual opacity changed and a repaint is needed.
+    ///
+    /// While counting down the initial [`ACTIVATOR_AUTO_HIDE_DELAY_MS`] delay, opacity stays at
+    /// `1.0` and this returns `false` so zero unnecessary frames render; [`Self::next_wake_ms`]
+    /// returns the remaining delay so hosts sleep on a single timer instead of spinning rAF.
+    pub fn tick_auto_hide(&mut self, dt_ms: u32, idle_eligible: bool, is_gpu: bool) -> bool {
+        if !self.auto_hide || !idle_eligible {
+            self.idle_ms = 0;
+            if self.visibility >= 0.999 {
+                self.visibility = 1.0;
+                return false;
+            }
+            if !is_gpu {
+                self.visibility = 1.0;
+                return true;
+            }
+            let step = (dt_ms as f32) / ACTIVATOR_FADE_IN_MS;
+            self.visibility = (self.visibility + step).min(1.0);
+            return true;
+        }
+
+        if self.idle_ms < ACTIVATOR_AUTO_HIDE_DELAY_MS {
+            self.idle_ms = self
+                .idle_ms
+                .saturating_add(dt_ms)
+                .min(ACTIVATOR_AUTO_HIDE_DELAY_MS);
+            if self.idle_ms < ACTIVATOR_AUTO_HIDE_DELAY_MS {
+                return false;
+            }
+        }
+
+        if self.visibility <= 0.001 {
+            self.visibility = 0.0;
+            return false;
+        }
+        if !is_gpu {
+            self.visibility = 0.0;
+            return true;
+        }
+        let step = (dt_ms as f32) / ACTIVATOR_FADE_OUT_MS;
+        self.visibility = (self.visibility - step).max(0.0);
+        true
+    }
+
+    /// Returns the next wake delay in milliseconds required by auto-hide, or `None` when settled.
+    pub fn next_wake_ms(&self, idle_eligible: bool) -> Option<u32> {
+        if !self.auto_hide || !idle_eligible {
+            return (self.visibility < 0.999).then_some(16);
+        }
+        if self.idle_ms < ACTIVATOR_AUTO_HIDE_DELAY_MS {
+            return Some((ACTIVATOR_AUTO_HIDE_DELAY_MS - self.idle_ms).max(1));
+        }
+        (self.visibility > 0.001).then_some(16)
+    }
     /// Returns the default `(x_frac, y_frac, edge)` anchor for `shell` before the user drags it.
     pub const fn anchor_for_shell(shell: UiShellId) -> (f32, f32, ActivatorEdge) {
         match shell {

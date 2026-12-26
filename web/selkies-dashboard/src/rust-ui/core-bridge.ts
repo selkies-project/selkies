@@ -104,6 +104,7 @@ const TOUCH_GAMEPAD_HOST_DIV_ID = 'touch-gamepad-host';
 
 /** Prefixed localStorage keys for Rust UI overlay preferences. */
 const PREF_ACTIVATOR_KEY = 'rust_ui_activator';
+const PREF_ACTIVATOR_AUTO_HIDE_KEY = 'rust_ui_activator_auto_hide';
 const PREF_STATS_OVERLAY_KEY = 'rust_ui_stats_overlay';
 const PREF_TRANSLUCENCY_KEY = 'rust_ui_translucency';
 const PREF_GAMEPAD_RUMBLE_KEY = 'gamepad_rumble';
@@ -602,6 +603,11 @@ export class CoreBridge {
       if (x !== undefined) prefs.activator_x = x;
       if (y !== undefined) prefs.activator_y = y;
       if (edge) prefs.activator_edge = edge;
+    }
+
+    const rawAutoHide = safeGetStorage(getPrefixedKey(PREF_ACTIVATOR_AUTO_HIDE_KEY));
+    if (rawAutoHide === 'true' || rawAutoHide === 'false') {
+      prefs.activator_auto_hide = rawAutoHide === 'true';
     }
 
     const rawStats = parseJson(safeGetStorage(getPrefixedKey(PREF_STATS_OVERLAY_KEY)));
@@ -1285,6 +1291,10 @@ export class CoreBridge {
     resolutionBatch: { manual?: boolean; width?: number; height?: number },
   ): void {
     switch (key) {
+      case 'activator_auto_hide': {
+        safeSetStorage(getPrefixedKey(PREF_ACTIVATOR_AUTO_HIDE_KEY), String(value === true));
+        return;
+      }
       case 'translucency': {
         const pct = numberOr(value);
         if (pct !== undefined) {
@@ -2018,7 +2028,12 @@ export class CoreBridge {
     this.canvas.style.pointerEvents = 'none';
     this.dashboardRoot.classList.toggle('allow-native-input', true);
     if (captured) {
-      this.canvas.focus({ preventScroll: true });
+      const activeEl = document.activeElement;
+      const textProxyFocused =
+        activeEl instanceof HTMLInputElement && this.dashboardRoot.contains(activeEl);
+      if (!textProxyFocused && !this.bridge.wantsTextInput()) {
+        this.canvas.focus({ preventScroll: true });
+      }
       if (!this.audioDevicesLoaded) {
         void this.enumerateAudioDevices();
       }

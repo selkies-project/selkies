@@ -43,9 +43,11 @@ export const CURSOR_GRAB = 2;
 export const CURSOR_GRABBING = 3;
 /** Horizontal resize cursor hint over or while dragging range sliders. */
 export const CURSOR_EW_RESIZE = 4;
+/** Vertical resize cursor hint over or while dragging interactive scrollbars. */
+export const CURSOR_NS_RESIZE = 5;
 
 /** Cursor icon hint matching `crates/selkies-ui/src/runtime.rs::CursorKind`. */
-export type CursorKind = 0 | 1 | 2 | 3 | 4;
+export type CursorKind = 0 | 1 | 2 | 3 | 4 | 5;
 
 /** Built-in pure-Rust UI shell identifiers. */
 export type RustShellId = 'tactile' | 'aura' | 'vector01' | 'pulse';
@@ -311,6 +313,7 @@ export type WasmEvent =
       activator_x?: number;
       activator_y?: number;
       activator_edge?: string;
+      activator_auto_hide?: boolean;
       stats_mode?: number;
       stats_x?: number;
       stats_y?: number;
@@ -739,7 +742,7 @@ export class WasmUiBridge {
   }
 
   /**
-   * Synchronously returns the active pointer cursor hint (`0..4`).
+   * Synchronously returns the active pointer cursor hint (`0..5`).
    * @returns Cursor icon code.
    */
   cursor(): CursorKind {
@@ -748,6 +751,7 @@ export class WasmUiBridge {
     if (code === CURSOR_GRAB) return CURSOR_GRAB;
     if (code === CURSOR_GRABBING) return CURSOR_GRABBING;
     if (code === CURSOR_EW_RESIZE) return CURSOR_EW_RESIZE;
+    if (code === CURSOR_NS_RESIZE) return CURSOR_NS_RESIZE;
     return CURSOR_DEFAULT;
   }
 

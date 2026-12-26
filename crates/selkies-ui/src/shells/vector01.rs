@@ -422,98 +422,19 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         ),
     };
     let rect = [x, y, w, h];
+    let vis = if ctx.state.activator.auto_hide && !ctx.state.activator.dragging {
+        ctx.state.activator.visibility.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     let rest_fill = if theme.dark {
         Color::hex(0x0a0d13).with_alpha(228)
     } else {
         theme.panel_header_bg
     };
-    let bg_fill = rest_fill.lerp(theme.card_bg, hover_t * 0.55);
-    let bg_opaque = theme.opaque(bg_fill);
-    let cut = if h >= 22.0 && w >= 22.0 { 4.0 } else { 2.5 };
-
-    canvas.begin_region(RegionKind::Osd, "Selkies Activator", rect);
-
-    // Zero bright bloom at rest: gentle cyan glow appears ONLY on hover or keyboard focus.
-    if canvas.is_gpu() && (focused || hover_t > 0.05) {
-        let glow_alpha = if focused {
-            92
-        } else {
-            clamp_f32((58.0 * hover_t).round(), 0.0, 255.0) as u8
-        };
-        let glow_spread = if focused { 6.0 } else { 3.5 + 3.5 * hover_t };
-        canvas.focus_glow(rect, cut, glow_spread, theme.cyan.with_alpha(glow_alpha));
-    }
-
-    canvas.chamfer_rect(rect, cut, bg_fill);
-    let outline_w = if focused { 1.5 } else { 1.0 };
-    let rest_outline = if theme.dark {
-        Color::rgba(148, 163, 184, 56)
-    } else {
-        theme.border_hairline
-    };
-    let outline_col = if focused {
-        theme.cyan.with_alpha(210)
-    } else if hover_t > 0.05 {
-        rest_outline.lerp(theme.cyan.with_alpha(170), hover_t)
-    } else {
-        rest_outline
-    };
-    canvas.chamfer_outline(rect, cut, outline_w, outline_col);
-
-    // Thin muted cyan accent line aligned to the desktop-facing edge; brightens gently on hover.
-    let accent_alpha = if focused {
-        196
-    } else {
-        let base = if theme.dark { 86.0 } else { 122.0 };
-        clamp_f32((base + 114.0 * hover_t).round(), 0.0, 255.0) as u8
-    };
-    let accent_line = theme.cyan.with_alpha(accent_alpha);
-    match edge {
-        ActivatorEdge::Top | ActivatorEdge::Free => {
-            canvas.hairline_h(
-                rect[0] + cut,
-                rect[1] + rect[3] - 1.0,
-                (rect[2] - cut * 2.0).max(2.0),
-                accent_line,
-            );
-        }
-        ActivatorEdge::Bottom => {
-            canvas.hairline_h(
-                rect[0] + cut,
-                rect[1] + 1.0,
-                (rect[2] - cut * 2.0).max(2.0),
-                accent_line,
-            );
-        }
-        ActivatorEdge::Left => {
-            canvas.hairline_v(
-                rect[0] + rect[2] - 1.0,
-                rect[1] + cut,
-                (rect[3] - cut * 2.0).max(2.0),
-                accent_line,
-            );
-        }
-        ActivatorEdge::Right => {
-            canvas.hairline_v(
-                rect[0] + 1.0,
-                rect[1] + cut,
-                (rect[3] - cut * 2.0).max(2.0),
-                accent_line,
-            );
-        }
-    }
-
-    let led_base = if ctx.state.recording.active {
-        theme.crimson
-    } else {
-        theme.emerald
-    };
-    let led_col = if focused || hover_t > 0.1 || ctx.state.recording.active {
-        led_base
-    } else {
-        led_base.with_alpha(178)
-    };
+    let bg_fill_raw = rest_fill.lerp(theme.card_bg, hover_t * 0.55);
+    let bg_opaque = theme.opaque(bg_fill_raw);
     let brand = ctx.brand_upper();
     let fps = live_fps(ctx.state);
     let rtt = live_rtt(ctx.state);
@@ -522,57 +443,176 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
     } else {
         format!("{brand} | {fps:.0}fps | {rtt:.0}ms")
     };
+    let ink_raw = theme.safe_ink(theme.cyan, bg_opaque);
 
-    let ink = theme.safe_ink(theme.cyan, bg_opaque);
-    if w >= 112.0 {
-        let led_pos = [rect[0] + 9.0, rect[1] + rect[3] * 0.5];
-        if canvas.is_gpu() && (focused || hover_t > 0.1) {
-            let glow_a = clamp_f32(
-                (76.0 * hover_t.max(if focused { 0.7 } else { 0.0 })).round(),
-                0.0,
-                255.0,
-            ) as u8;
-            canvas.radial_glow(led_pos, 6.5, led_col.with_alpha(glow_a));
+    canvas.begin_region(RegionKind::Osd, "Selkies Activator", rect);
+
+    if vis > 0.01 {
+        let scale_a = |a: u8| ((f32::from(a) * vis).round().clamp(0.0, 255.0)) as u8;
+        let paint_rect = if is_touch && hover_t < 0.25 {
+            let (pw, ph) = if vertical_edge {
+                (22.0_f32.min(rect[2]), 34.0_f32.min(rect[3]))
+            } else {
+                (34.0_f32.min(rect[2]), 22.0_f32.min(rect[3]))
+            };
+            let px = match edge {
+                ActivatorEdge::Left => rect[0] + 2.0,
+                ActivatorEdge::Right => rect[0] + rect[2] - pw - 2.0,
+                _ => rect[0] + (rect[2] - pw) * 0.5,
+            };
+            let py = match edge {
+                ActivatorEdge::Top => rect[1] + 2.0,
+                ActivatorEdge::Bottom => rect[1] + rect[3] - ph - 2.0,
+                _ => rect[1] + (rect[3] - ph) * 0.5,
+            };
+            [px, py, pw, ph]
+        } else {
+            rect
+        };
+        let cut = if paint_rect[3] >= 22.0 && paint_rect[2] >= 22.0 {
+            4.0
+        } else {
+            2.5
+        };
+        let bg_fill = bg_fill_raw.with_alpha(scale_a(bg_fill_raw.a));
+        let ink = ink_raw.with_alpha(scale_a(ink_raw.a));
+
+        // Zero bright bloom at rest: gentle cyan glow appears ONLY on hover or keyboard focus.
+        if canvas.is_gpu() && (focused || hover_t > 0.05) {
+            let glow_alpha = scale_a(if focused {
+                92
+            } else {
+                clamp_f32((58.0 * hover_t).round(), 0.0, 255.0) as u8
+            });
+            let glow_spread = if focused { 6.0 } else { 3.5 + 3.5 * hover_t };
+            canvas.focus_glow(
+                paint_rect,
+                cut,
+                glow_spread,
+                theme.cyan.with_alpha(glow_alpha),
+            );
         }
-        canvas.circle(led_pos, 2.8, led_col);
-        let text_rect = [
-            rect[0] + 16.0,
-            rect[1] + 2.0,
-            (rect[2] - 21.0).max(0.0),
-            (rect[3] - 4.0).max(0.0),
-        ];
-        let font_sz = if is_touch { 10.5 } else { 9.5 };
-        draw_fitted_text_face(
-            canvas,
-            text_rect,
-            font_sz,
-            Face::MonoBold,
-            ink,
-            TextAlign::Left,
-            &readout,
+
+        canvas.chamfer_rect(paint_rect, cut, bg_fill);
+        let outline_w = if focused { 1.5 } else { 1.0 };
+        let rest_outline = if theme.dark {
+            Color::rgba(148, 163, 184, 56)
+        } else {
+            theme.border_hairline
+        };
+        let outline_col = if focused {
+            theme.cyan.with_alpha(210)
+        } else if hover_t > 0.05 {
+            rest_outline.lerp(theme.cyan.with_alpha(170), hover_t)
+        } else {
+            rest_outline
+        };
+        canvas.chamfer_outline(
+            paint_rect,
+            cut,
+            outline_w,
+            outline_col.with_alpha(scale_a(outline_col.a)),
         );
-    } else if is_touch {
-        // Resting 48x48 touch notch: Selkies icon + subtle status LED dot.
-        let led_pos = [rect[0] + rect[2] - 10.0, rect[1] + 10.0];
-        if canvas.is_gpu() && (focused || hover_t > 0.1) {
-            canvas.radial_glow(led_pos, 6.0, led_col.with_alpha(76));
+
+        let accent_alpha = scale_a(if focused {
+            196
+        } else {
+            let base = if theme.dark { 86.0 } else { 122.0 };
+            clamp_f32((base + 114.0 * hover_t).round(), 0.0, 255.0) as u8
+        });
+        let accent_line = theme.cyan.with_alpha(accent_alpha);
+        match edge {
+            ActivatorEdge::Top | ActivatorEdge::Free => {
+                canvas.hairline_h(
+                    paint_rect[0] + cut,
+                    paint_rect[1] + paint_rect[3] - 1.0,
+                    (paint_rect[2] - cut * 2.0).max(2.0),
+                    accent_line,
+                );
+            }
+            ActivatorEdge::Bottom => {
+                canvas.hairline_h(
+                    paint_rect[0] + cut,
+                    paint_rect[1] + 1.0,
+                    (paint_rect[2] - cut * 2.0).max(2.0),
+                    accent_line,
+                );
+            }
+            ActivatorEdge::Left => {
+                canvas.hairline_v(
+                    paint_rect[0] + paint_rect[2] - 1.0,
+                    paint_rect[1] + cut,
+                    (paint_rect[3] - cut * 2.0).max(2.0),
+                    accent_line,
+                );
+            }
+            ActivatorEdge::Right => {
+                canvas.hairline_v(
+                    paint_rect[0] + 1.0,
+                    paint_rect[1] + cut,
+                    (paint_rect[3] - cut * 2.0).max(2.0),
+                    accent_line,
+                );
+            }
         }
-        canvas.circle(led_pos, 2.8, led_col);
-        canvas.icon(rect, 18.0, icons::ui::SLIDERS, ink);
-    } else if h > w {
-        // Resting 12x40 vertical desktop notch on Left/Right edges: tiny LED + vertical cyan bar.
-        let cx_in = rect[0] + rect[2] * 0.5;
-        let led_pos = [cx_in, rect[1] + 8.5];
-        canvas.circle(led_pos, 2.0, led_col);
-        let bar_h = (rect[3] - 21.0).max(4.0);
-        canvas.fill_rect([cx_in - 1.0, rect[1] + 14.5, 2.0, bar_h], accent_line);
-    } else {
-        // Resting 40x12 horizontal desktop notch on Top/Bottom edges: tiny LED + muted cyan bar.
-        let cy_in = rect[1] + rect[3] * 0.5;
-        let led_pos = [rect[0] + 8.5, cy_in];
-        canvas.circle(led_pos, 2.0, led_col);
-        let bar_w = (rect[2] - 21.0).max(4.0);
-        canvas.fill_rect([rect[0] + 14.5, cy_in - 1.0, bar_w, 2.0], accent_line);
+
+        let led_base = if ctx.state.recording.active {
+            theme.crimson
+        } else {
+            theme.emerald
+        };
+        let led_raw = if focused || hover_t > 0.1 || ctx.state.recording.active {
+            led_base
+        } else {
+            led_base.with_alpha(178)
+        };
+        let led_col = led_raw.with_alpha(scale_a(led_raw.a));
+
+        if paint_rect[2] >= 112.0 {
+            let led_pos = [paint_rect[0] + 9.0, paint_rect[1] + paint_rect[3] * 0.5];
+            if canvas.is_gpu() && (focused || hover_t > 0.1) {
+                let glow_a = scale_a(clamp_f32(
+                    (76.0 * hover_t.max(if focused { 0.7 } else { 0.0 })).round(),
+                    0.0,
+                    255.0,
+                ) as u8);
+                canvas.radial_glow(led_pos, 6.5, led_col.with_alpha(glow_a));
+            }
+            canvas.circle(led_pos, 2.8, led_col);
+            let text_rect = [
+                paint_rect[0] + 16.0,
+                paint_rect[1] + 2.0,
+                (paint_rect[2] - 21.0).max(0.0),
+                (paint_rect[3] - 4.0).max(0.0),
+            ];
+            let font_sz = if is_touch { 10.5 } else { 9.5 };
+            draw_fitted_text_face(
+                canvas,
+                text_rect,
+                font_sz,
+                Face::MonoBold,
+                ink,
+                TextAlign::Left,
+                &readout,
+            );
+        } else if is_touch {
+            // Compact chamfered touch tab (`34x22` / `22x34`) inside the `48x48` hit target.
+            let led_pos = [paint_rect[0] + paint_rect[2] - 6.5, paint_rect[1] + 6.5];
+            canvas.circle(led_pos, 2.2, led_col);
+            canvas.icon(paint_rect, 12.5, icons::ui::SLIDERS, ink);
+        } else if paint_rect[3] > paint_rect[2] {
+            let cx_in = paint_rect[0] + paint_rect[2] * 0.5;
+            let led_pos = [cx_in, paint_rect[1] + 8.5];
+            canvas.circle(led_pos, 2.0, led_col);
+            let bar_h = (paint_rect[3] - 21.0).max(4.0);
+            canvas.fill_rect([cx_in - 1.0, paint_rect[1] + 14.5, 2.0, bar_h], accent_line);
+        } else {
+            let cy_in = paint_rect[1] + paint_rect[3] * 0.5;
+            let led_pos = [paint_rect[0] + 8.5, cy_in];
+            canvas.circle(led_pos, 2.0, led_col);
+            let bar_w = (paint_rect[2] - 21.0).max(4.0);
+            canvas.fill_rect([paint_rect[0] + 14.5, cy_in - 1.0, bar_w, 2.0], accent_line);
+        }
     }
 
     canvas.tag_element(
@@ -582,7 +622,7 @@ fn draw_idle_activator(canvas: &mut Canvas, ctx: &DrawCtx<'_>, safe: [f32; 4]) {
         rect,
         focused,
         true,
-        Some(ink),
+        Some(ink_raw),
         Some(bg_opaque),
     );
     canvas.end_region();
@@ -3097,6 +3137,33 @@ fn draw_tools_primary_section(
         parent_bg,
         [x, y, w, chip_h],
         &tr_items,
+        if is_touch { 10.0 } else { 9.0 },
+    );
+    y += chip_h + GAP;
+
+    // 2b. Auto-Hide Activator Pill toggle (`activator:auto_hide`).
+    let auto_hide_items = [ButtonItem {
+        id: "activator:auto_hide".to_owned(),
+        label: if ctx.state.activator.auto_hide {
+            "AUTO-HIDE PILL: ON".to_owned()
+        } else {
+            "AUTO-HIDE PILL: OFF".to_owned()
+        },
+        icon: None,
+        role: ElementRole::Toggle,
+        active: ctx.state.activator.auto_hide,
+        tone: if ctx.state.activator.auto_hide {
+            ButtonTone::Cyan
+        } else {
+            ButtonTone::Neutral
+        },
+    }];
+    draw_uniform_button_row(
+        canvas,
+        ctx,
+        parent_bg,
+        [x, y, w, chip_h],
+        &auto_hide_items,
         if is_touch { 10.0 } else { 9.0 },
     );
     y += chip_h + GAP;

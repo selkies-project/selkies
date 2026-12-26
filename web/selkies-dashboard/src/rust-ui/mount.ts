@@ -27,6 +27,7 @@ import {
   CURSOR_EW_RESIZE,
   CURSOR_GRAB,
   CURSOR_GRABBING,
+  CURSOR_NS_RESIZE,
   CURSOR_POINTER,
   HIT_BACKDROP_DISMISS,
   HIT_PASS_THROUGH,
@@ -40,6 +41,15 @@ import {
   type WasmPadButton,
   type WasmTransportKind,
 } from './wasm-bridge';
+
+declare global {
+  interface Navigator {
+    readonly virtualKeyboard?: {
+      show?: () => void;
+      hide?: () => void;
+    };
+  }
+}
 
 /** Teardown handle returned by `mountRustUi`. */
 export interface MountedRustUi {
@@ -72,6 +82,7 @@ const CURSOR_CSS: Readonly<Record<CursorKind, string>> = {
   [CURSOR_GRAB]: 'grab',
   [CURSOR_GRABBING]: 'grabbing',
   [CURSOR_EW_RESIZE]: 'ew-resize',
+  [CURSOR_NS_RESIZE]: 'ns-resize',
 };
 
 const KEY_NAME_MAP: Readonly<Record<string, WasmKeyCode>> = {
@@ -194,30 +205,62 @@ function readSafeInsets(): [number, number, number, number] {
   return [px('--sat'), px('--sar'), px('--sab'), px('--sal')];
 }
 
-/** Measures the true visible viewport box, respecting mobile `visualViewport` browser bars. */
+/**
+ * Measures the true visible viewport box, intersecting `window.innerWidth`/`innerHeight`,
+ * `#app`'s live container rect (which tracks `--vh` accurately on Firefox Android when browser
+ * toolbars are visible), and `window.visualViewport` (which tracks software keyboard shrink and
+ * pinch zoom) so the overlay never overflows past the bottom edge in non-fullscreen mobile mode.
+ */
 function readVisualViewportBox(): {
   left: number;
   top: number;
   width: number;
   height: number;
 } {
+  let left = 0;
+  let top = 0;
+  const widths: number[] = [];
+  const heights: number[] = [];
+
+  if (Number.isFinite(window.innerWidth) && window.innerWidth > 0) {
+    widths.push(window.innerWidth);
+  }
+  if (Number.isFinite(window.innerHeight) && window.innerHeight > 0) {
+    heights.push(window.innerHeight);
+  }
+  if (document.documentElement.clientWidth > 0) {
+    widths.push(document.documentElement.clientWidth);
+  }
+  if (document.documentElement.clientHeight > 0) {
+    heights.push(document.documentElement.clientHeight);
+  }
+
+  const appEl = document.getElementById('app');
+  if (appEl) {
+    const ar = appEl.getBoundingClientRect();
+    if (Number.isFinite(ar.width) && ar.width >= 60 && Number.isFinite(ar.height) && ar.height >= 60) {
+      widths.push(ar.width);
+      heights.push(ar.height);
+      if (Number.isFinite(ar.left) && ar.left >= 0) left = ar.left;
+      if (Number.isFinite(ar.top) && ar.top >= 0) top = ar.top;
+    }
+  }
+
   const vv = window.visualViewport;
   if (vv && Number.isFinite(vv.width) && vv.width > 0 && Number.isFinite(vv.height) && vv.height > 0) {
-    return {
-      left: Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0,
-      top: Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0,
-      width: Math.max(1, Math.round(vv.width)),
-      height: Math.max(1, Math.round(vv.height)),
-    };
+    widths.push(vv.width);
+    heights.push(vv.height);
+    if (Number.isFinite(vv.offsetLeft) && vv.offsetLeft > left) {
+      left = vv.offsetLeft;
+    }
+    if (Number.isFinite(vv.offsetTop) && vv.offsetTop > top) {
+      top = vv.offsetTop;
+    }
   }
-  const docW = document.documentElement.clientWidth || window.innerWidth;
-  const docH = document.documentElement.clientHeight || window.innerHeight;
-  return {
-    left: 0,
-    top: 0,
-    width: Math.max(1, Math.round(docW)),
-    height: Math.max(1, Math.round(docH)),
-  };
+
+  const width = widths.length > 0 ? Math.max(1, Math.round(Math.min(...widths))) : 1;
+  const height = heights.length > 0 ? Math.max(1, Math.round(Math.min(...heights))) : 1;
+  return { left: Math.round(left), top: Math.round(top), width, height };
 }
 
 /**
@@ -247,9 +290,14 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   });
   dashboardRoot.appendChild(canvas);
 
-  // Off-screen text proxy used only on touch devices when a pure-Rust search/input field is focused.
+  // Focusable in-viewport search text proxy used on touch devices when a pure-Rust search or
+  // folder-name input is active. Staying inside the visible viewport with non-zero size and
+  // toggling `aria-hidden`/`tabIndex`/`pointerEvents` matches selkies-web-core's virtual keyboard
+  // contract so Firefox Android, Chrome Android, and iOS Safari reliably raise the soft keyboard.
   const mobileTextProxy = document.createElement('input');
-  mobileTextProxy.type = 'text';
+  mobileTextProxy.type = 'search';
+  mobileTextProxy.inputMode = 'search';
+  mobileTextProxy.enterKeyHint = 'search';
   mobileTextProxy.className = 'allow-native-input';
   mobileTextProxy.autocomplete = 'off';
   mobileTextProxy.autocapitalize = 'off';
@@ -258,12 +306,17 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   mobileTextProxy.tabIndex = -1;
   Object.assign(mobileTextProxy.style, {
     position: 'fixed',
-    left: '-9999px',
-    top: '0',
-    width: '1px',
-    height: '1px',
-    opacity: '0',
+    left: '0px',
+    top: '0px',
+    width: '2px',
+    height: '2px',
+    opacity: '0.001',
+    border: '0',
+    padding: '0',
+    caretColor: 'transparent',
+    background: 'transparent',
     pointerEvents: 'none',
+    zIndex: '2051',
     fontSize: '16px',
   });
   dashboardRoot.appendChild(mobileTextProxy);
@@ -339,28 +392,111 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     return [clientX - rect.left, clientY - rect.top];
   };
 
-  /** Focuses or blurs the hidden mobile text input proxy to summon/dismiss the soft keyboard. */
-  const syncMobileKeyboard = (): void => {
-    if (!touchActive) return;
-    if (bridge.wantsTextInput()) {
-      if (document.activeElement !== mobileTextProxy) {
-        mobileTextProxy.value = '';
-        mobileTextProxy.focus({ preventScroll: true });
-      }
-    } else if (document.activeElement === mobileTextProxy) {
-      mobileTextProxy.blur();
+  // Sentinel character kept in `mobileTextProxy` so Android Gboard/SwiftKey Backspace triggers
+  // `beforeinput`/`input` deletion even when the visible Rust search query is empty or mid-edit.
+  const PROXY_SENTINEL = '\u200B';
+  let proxyComposing = false;
+  const resetProxyBuffer = (): void => {
+    mobileTextProxy.value = PROXY_SENTINEL;
+    try {
+      mobileTextProxy.setSelectionRange(1, 1);
+    } catch {
+      // Selection API unsupported on this input mode.
     }
   };
 
-  const onMobileTextInput = (): void => {
-    const text = mobileTextProxy.value;
-    if (!text) return;
-    mobileTextProxy.value = '';
+  /** Focuses or blurs the mobile text input proxy to summon/dismiss the soft keyboard. */
+  const syncMobileKeyboard = (): void => {
+    if (!touchActive) return;
+    const vk = navigator.virtualKeyboard;
+    const useManualVk = !!vk && typeof vk.show === 'function' && !/Android/i.test(navigator.userAgent);
     if (bridge.wantsTextInput()) {
-      coreBridge?.dispatchInput({ kind: 'text_input', text });
+      mobileTextProxy.removeAttribute('aria-hidden');
+      mobileTextProxy.tabIndex = 0;
+      mobileTextProxy.style.pointerEvents = 'auto';
+      if (useManualVk) {
+        mobileTextProxy.setAttribute('virtualkeyboardpolicy', 'manual');
+      }
+      resetProxyBuffer();
+      if (document.activeElement !== mobileTextProxy) {
+        mobileTextProxy.focus({ preventScroll: true });
+      }
+      if (useManualVk && vk) {
+        try {
+          vk.show?.();
+        } catch {
+          // VirtualKeyboard API rejected outside user gesture.
+        }
+      }
+    } else {
+      if (document.activeElement === mobileTextProxy) {
+        mobileTextProxy.blur();
+      }
+      mobileTextProxy.setAttribute('aria-hidden', 'true');
+      mobileTextProxy.tabIndex = -1;
+      mobileTextProxy.style.pointerEvents = 'none';
+      if (useManualVk && vk && typeof vk.hide === 'function') {
+        try {
+          vk.hide();
+        } catch {
+          // Already dismissed.
+        }
+      }
     }
   };
+
+  const flushProxyText = (): void => {
+    const raw = mobileTextProxy.value;
+    if (!raw.includes(PROXY_SENTINEL)) {
+      if (bridge.wantsTextInput()) {
+        coreBridge?.dispatchInput({
+          kind: 'key_press',
+          key: 'backspace',
+          mods: { ctrl: false, shift: false, alt: false, meta: false },
+        });
+      }
+    }
+    const clean = raw.split(PROXY_SENTINEL).join('');
+    resetProxyBuffer();
+    if (clean && bridge.wantsTextInput()) {
+      coreBridge?.dispatchInput({ kind: 'text_input', text: clean });
+    }
+  };
+
+  const onMobileCompositionStart = (): void => {
+    proxyComposing = true;
+  };
+  const onMobileCompositionEnd = (): void => {
+    proxyComposing = false;
+    flushProxyText();
+  };
+  const onMobileBeforeInput = (event: InputEvent): void => {
+    if (event.inputType === 'deleteContentBackward' && !proxyComposing && bridge.wantsTextInput()) {
+      event.preventDefault();
+      coreBridge?.dispatchInput({
+        kind: 'key_press',
+        key: 'backspace',
+        mods: { ctrl: false, shift: false, alt: false, meta: false },
+      });
+      resetProxyBuffer();
+    }
+  };
+  const onMobileTextInput = (): void => {
+    if (proxyComposing) return;
+    flushProxyText();
+  };
+  const onMobileProxyBlur = (): void => {
+    if (!bridge.wantsTextInput()) {
+      mobileTextProxy.setAttribute('aria-hidden', 'true');
+      mobileTextProxy.tabIndex = -1;
+      mobileTextProxy.style.pointerEvents = 'none';
+    }
+  };
+  mobileTextProxy.addEventListener('compositionstart', onMobileCompositionStart);
+  mobileTextProxy.addEventListener('compositionend', onMobileCompositionEnd);
+  mobileTextProxy.addEventListener('beforeinput', onMobileBeforeInput);
   mobileTextProxy.addEventListener('input', onMobileTextInput);
+  mobileTextProxy.addEventListener('blur', onMobileProxyBlur);
 
   // Manage body cursor override strictly while hovering or dragging overlay controls.
   let appliedCursor = '';
@@ -524,6 +660,26 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   window.addEventListener('gamepadconnected', onGamepadConnected);
   window.addEventListener('gamepaddisconnected', onGamepadDisconnected);
 
+  // Hold `touch-action: none` on the root document while the overlay captures input so mobile
+  // compositors (Firefox Android APZ / Chrome Android) never steal vertical drags over sheets,
+  // Apps, or Files for browser pan or pull-to-refresh.
+  let touchActionHeld = false;
+  let prevHtmlTouchAction = '';
+  let prevBodyTouchAction = '';
+  const syncRootTouchAction = (captured: boolean): void => {
+    if (captured && !touchActionHeld) {
+      prevHtmlTouchAction = document.documentElement.style.touchAction;
+      prevBodyTouchAction = document.body.style.touchAction;
+      document.documentElement.style.touchAction = 'none';
+      document.body.style.touchAction = 'none';
+      touchActionHeld = true;
+    } else if (!captured && touchActionHeld) {
+      document.documentElement.style.touchAction = prevHtmlTouchAction;
+      document.body.style.touchAction = prevBodyTouchAction;
+      touchActionHeld = false;
+    }
+  };
+
   coreBridge = new CoreBridge({
     bridge,
     dashboardRoot,
@@ -533,8 +689,12 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     allowedShells,
     initialTransport,
     initialPresetsJson: presetsJson,
-    onCaptureChange: () => {
+    onCaptureChange: (captured) => {
+      syncRootTouchAction(captured);
       syncGamepadPolling();
+      if (!captured) {
+        syncMobileKeyboard();
+      }
     },
   });
   if (document.fullscreenElement) {
@@ -589,6 +749,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
 
   const resizeObserver = new ResizeObserver(syncViewport);
   resizeObserver.observe(document.documentElement);
+  const appContainer = document.getElementById('app');
+  if (appContainer) {
+    resizeObserver.observe(appContainer);
+  }
   window.addEventListener('resize', syncViewport);
   window.addEventListener('orientationchange', syncViewport);
   window.visualViewport?.addEventListener('resize', syncViewport);
@@ -656,10 +820,14 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     }, 50);
   };
 
-  // Single-finger touch tap, direct 1:1 handle/slider drag, and kinetic velocity drag-scroll recognizer.
+  // Single-finger touch tap, direct 1:1 handle/scrollbar/slider drag, and kinetic velocity
+  // drag-scroll recognizer driven primarily by `PointerEvent` (`pointerType === 'touch'`) with
+  // `TouchEvent` blocking and fallback so Firefox Android, Chrome Android, and iOS Safari behave
+  // identically.
   const TOUCH_SCROLL_SLOP_PX = 8;
-  let touchStart: {
+  interface TouchGesture {
     id: number;
+    source: 'pointer' | 'touch';
     startX: number;
     startY: number;
     lastX: number;
@@ -668,7 +836,110 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     hitKind: number;
     sliderCandidate: boolean;
     mode: 'pending' | 'drag' | 'scroll';
-  } | null = null;
+  }
+  let touchStart: TouchGesture | null = null;
+
+  const beginTouchGesture = (id: number, source: 'pointer' | 'touch', x: number, y: number): boolean => {
+    const hit = bridge.hitTest(x, y);
+    if (hit === HIT_PASS_THROUGH) {
+      touchStart = null;
+      return false;
+    }
+
+    armMouseSuppression();
+    let mode: 'pending' | 'drag' | 'scroll' = 'pending';
+    let sliderCandidate = false;
+    if (hit === HIT_UI_CONTROL) {
+      // Probe cursor hint at touch origin: activator, stats handle, and interactive scrollbar
+      // enter immediate 1:1 drag; horizontal sliders disambiguate slide vs. vertical scroll.
+      coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+      const cur = bridge.cursor();
+      if (cur === CURSOR_GRAB || cur === CURSOR_GRABBING || cur === CURSOR_NS_RESIZE) {
+        mode = 'drag';
+        coreBridge?.dispatchInput({ kind: 'pointer_down', x, y, button: 'left' });
+      } else {
+        sliderCandidate = cur === CURSOR_EW_RESIZE;
+        coreBridge?.dispatchInput({ kind: 'touch_down', x, y });
+      }
+    }
+
+    touchStart = {
+      id,
+      source,
+      startX: x,
+      startY: y,
+      lastX: x,
+      lastY: y,
+      captured: true,
+      hitKind: hit,
+      sliderCandidate,
+      mode,
+    };
+    return true;
+  };
+
+  const moveTouchGesture = (x: number, y: number): void => {
+    if (!touchStart?.captured) return;
+    if (touchStart.mode === 'drag') {
+      coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+    } else if (touchStart.mode === 'scroll') {
+      const dx = touchStart.lastX - x;
+      const dy = touchStart.lastY - y;
+      coreBridge?.dispatchInput({ kind: 'scroll', x, y, dx, dy });
+    } else if (touchStart.hitKind === HIT_UI_CONTROL) {
+      const totalDx = x - touchStart.startX;
+      const totalDy = y - touchStart.startY;
+      const dist = Math.hypot(totalDx, totalDy);
+      if (dist >= TOUCH_SCROLL_SLOP_PX) {
+        if (touchStart.sliderCandidate && Math.abs(totalDx) >= Math.abs(totalDy)) {
+          touchStart.mode = 'drag';
+          coreBridge?.dispatchInput({
+            kind: 'pointer_down',
+            x: touchStart.startX,
+            y: touchStart.startY,
+            button: 'left',
+          });
+          coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
+        } else {
+          touchStart.mode = 'scroll';
+          coreBridge?.dispatchInput({
+            kind: 'scroll',
+            x,
+            y,
+            dx: -totalDx,
+            dy: -totalDy,
+          });
+        }
+      }
+    }
+    touchStart.lastX = x;
+    touchStart.lastY = y;
+  };
+
+  const endTouchGesture = (x: number, y: number, canceled: boolean): void => {
+    const start = touchStart;
+    touchStart = null;
+    if (!start?.captured) return;
+
+    if (start.mode === 'drag') {
+      coreBridge?.dispatchInput({
+        kind: 'pointer_up',
+        x: canceled ? -1 : x,
+        y: canceled ? -1 : y,
+        button: 'left',
+      });
+    } else if (start.mode === 'scroll') {
+      coreBridge?.dispatchInput({
+        kind: 'scroll_end',
+        x: canceled ? start.lastX : x,
+        y: canceled ? start.lastY : y,
+      });
+    } else if (!canceled) {
+      coreBridge?.dispatchInput({ kind: 'touch_tap', x, y });
+      syncMobileKeyboard();
+    }
+    shortenMouseSuppression();
+  };
 
   const onPointerDown = (event: PointerEvent): void => {
     const [x, y] = canvasCoords(event.clientX, event.clientY);
@@ -677,7 +948,15 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
         touchActive = true;
         syncViewport();
       }
-      if (bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
+      if (touchStart !== null) {
+        // Multi-touch arrived: finalize active single-finger gesture cleanly.
+        endTouchGesture(touchStart.lastX, touchStart.lastY, true);
+        if (bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+      if (beginTouchGesture(event.pointerId, 'pointer', x, y)) {
         event.stopImmediatePropagation();
       }
       return;
@@ -724,7 +1003,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   const onPointerMove = (event: PointerEvent): void => {
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
-      if (touchStart?.captured || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
+      if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
+        event.stopImmediatePropagation();
+        moveTouchGesture(x, y);
+      } else if (touchStart?.captured || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
         event.stopImmediatePropagation();
       }
       return;
@@ -754,7 +1036,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   const onPointerRawUpdate = (event: Event): void => {
     if (!(event instanceof PointerEvent)) return;
     const [x, y] = canvasCoords(event.clientX, event.clientY);
-    if (activePointerId !== null || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
+    if (activePointerId !== null || touchStart !== null || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
       event.stopImmediatePropagation();
     }
   };
@@ -762,7 +1044,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
   const onPointerUp = (event: PointerEvent): void => {
     const [x, y] = canvasCoords(event.clientX, event.clientY);
     if (event.pointerType === 'touch') {
-      if (touchStart?.captured || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
+      if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
+        event.stopImmediatePropagation();
+        endTouchGesture(x, y, false);
+      } else if (touchStart?.captured || bridge.hitTest(x, y) !== HIT_PASS_THROUGH) {
         event.stopImmediatePropagation();
       }
       return;
@@ -789,6 +1074,13 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
 
   const onPointerCancel = (event: PointerEvent): void => {
     const [x, y] = canvasCoords(event.clientX, event.clientY);
+    if (event.pointerType === 'touch') {
+      if (touchStart?.source === 'pointer' && touchStart.id === event.pointerId) {
+        event.stopImmediatePropagation();
+        endTouchGesture(x, y, true);
+      }
+      return;
+    }
     const ownsDrag = activePointerId === event.pointerId;
     if (ownsDrag) activePointerId = null;
     const hit = bridge.hitTest(x, y);
@@ -846,156 +1138,85 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       touchActive = true;
       syncViewport();
     }
+    // If PointerEvent already claimed this touch, only suppress browser pan/core forwarding.
+    if (touchStart?.source === 'pointer') {
+      if (event.touches.length !== 1) {
+        endTouchGesture(touchStart.lastX, touchStart.lastY, true);
+      }
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      return;
+    }
     if (event.touches.length !== 1) {
       if (touchStart?.captured) {
         event.stopImmediatePropagation();
         event.preventDefault();
-        if (touchStart.mode === 'scroll') {
-          coreBridge?.dispatchInput({ kind: 'scroll_end', x: touchStart.lastX, y: touchStart.lastY });
-        } else if (touchStart.mode === 'drag') {
-          coreBridge?.dispatchInput({ kind: 'pointer_up', x: -1, y: -1, button: 'left' });
-        }
+        endTouchGesture(touchStart.lastX, touchStart.lastY, true);
       }
-      touchStart = null;
       return;
     }
     const t = event.touches[0];
     const [x, y] = canvasCoords(t.clientX, t.clientY);
-    const hit = bridge.hitTest(x, y);
-    const captured = hit !== HIT_PASS_THROUGH;
-    if (!captured) {
-      touchStart = null;
-      return;
+    if (beginTouchGesture(t.identifier, 'touch', x, y)) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
     }
-
-    armMouseSuppression();
-    event.stopImmediatePropagation();
-    event.preventDefault();
-
-    let mode: 'pending' | 'drag' | 'scroll' = 'pending';
-    let sliderCandidate = false;
-    if (hit === HIT_UI_CONTROL) {
-      // Probe cursor hint at touch origin: activator/stats handles enter 2D drag immediately,
-      // while horizontal sliders disambiguate horizontal slide vs. vertical page scroll after slop.
-      coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
-      const cur = bridge.cursor();
-      if (cur === CURSOR_GRAB || cur === CURSOR_GRABBING) {
-        mode = 'drag';
-        coreBridge?.dispatchInput({ kind: 'pointer_down', x, y, button: 'left' });
-      } else {
-        sliderCandidate = cur === CURSOR_EW_RESIZE;
-        coreBridge?.dispatchInput({ kind: 'touch_down', x, y });
-      }
-    }
-
-    touchStart = {
-      id: t.identifier,
-      startX: x,
-      startY: y,
-      lastX: x,
-      lastY: y,
-      captured,
-      hitKind: hit,
-      sliderCandidate,
-      mode,
-    };
   };
 
   const onTouchMove = (event: TouchEvent): void => {
-    if (!touchStart) return;
-    let moved: Touch | null = null;
+    if (!touchStart?.captured) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    if (touchStart.source !== 'touch') return;
     for (let i = 0; i < event.changedTouches.length; i++) {
       const candidate = event.changedTouches[i];
       if (candidate.identifier === touchStart.id) {
-        moved = candidate;
-        break;
+        const [x, y] = canvasCoords(candidate.clientX, candidate.clientY);
+        moveTouchGesture(x, y);
+        return;
       }
-    }
-    if (!moved) return;
-    const [x, y] = canvasCoords(moved.clientX, moved.clientY);
-
-    if (touchStart.captured) {
-      event.stopImmediatePropagation();
-      event.preventDefault();
-      if (touchStart.mode === 'drag') {
-        coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
-      } else if (touchStart.mode === 'scroll') {
-        const dx = touchStart.lastX - x;
-        const dy = touchStart.lastY - y;
-        coreBridge?.dispatchInput({ kind: 'scroll', x, y, dx, dy });
-      } else if (touchStart.hitKind === HIT_UI_CONTROL) {
-        const totalDx = x - touchStart.startX;
-        const totalDy = y - touchStart.startY;
-        const dist = Math.hypot(totalDx, totalDy);
-        if (dist >= TOUCH_SCROLL_SLOP_PX) {
-          if (touchStart.sliderCandidate && Math.abs(totalDx) >= Math.abs(totalDy)) {
-            touchStart.mode = 'drag';
-            coreBridge?.dispatchInput({
-              kind: 'pointer_down',
-              x: touchStart.startX,
-              y: touchStart.startY,
-              button: 'left',
-            });
-            coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
-          } else {
-            touchStart.mode = 'scroll';
-            coreBridge?.dispatchInput({
-              kind: 'scroll',
-              x,
-              y,
-              dx: -totalDx,
-              dy: -totalDy,
-            });
-          }
-        }
-      }
-      touchStart.lastX = x;
-      touchStart.lastY = y;
     }
   };
 
   const onTouchEnd = (event: TouchEvent): void => {
-    if (!touchStart) return;
-    let ended: Touch | null = null;
+    if (touchStart?.source === 'pointer') {
+      event.stopImmediatePropagation();
+      // Preserve trusted user activation on touchend when summoning the mobile soft keyboard.
+      if (!bridge.wantsTextInput()) {
+        event.preventDefault();
+      } else {
+        syncMobileKeyboard();
+      }
+      return;
+    }
+    if (!touchStart) {
+      if (bridge.wantsTextInput()) {
+        syncMobileKeyboard();
+      }
+      return;
+    }
     for (let i = 0; i < event.changedTouches.length; i++) {
       const candidate = event.changedTouches[i];
       if (candidate.identifier === touchStart.id) {
-        ended = candidate;
-        break;
+        const [x, y] = canvasCoords(candidate.clientX, candidate.clientY);
+        event.stopImmediatePropagation();
+        endTouchGesture(x, y, false);
+        if (!bridge.wantsTextInput()) {
+          event.preventDefault();
+        }
+        return;
       }
     }
-    if (!ended) return;
-
-    const [x, y] = canvasCoords(ended.clientX, ended.clientY);
-    const start = touchStart;
-    touchStart = null;
-    if (!start.captured) return;
-
-    event.stopImmediatePropagation();
-    event.preventDefault();
-
-    if (start.mode === 'drag') {
-      coreBridge?.dispatchInput({ kind: 'pointer_up', x, y, button: 'left' });
-    } else if (start.mode === 'scroll') {
-      coreBridge?.dispatchInput({ kind: 'scroll_end', x, y });
-    } else {
-      coreBridge?.dispatchInput({ kind: 'touch_tap', x, y });
-      syncMobileKeyboard();
-    }
-    shortenMouseSuppression();
   };
 
   const onTouchCancel = (event: TouchEvent): void => {
-    const start = touchStart;
-    touchStart = null;
-    if (start?.captured) {
+    if (touchStart?.source === 'pointer') {
       event.stopImmediatePropagation();
-      if (start.mode === 'drag') {
-        coreBridge?.dispatchInput({ kind: 'pointer_up', x: -1, y: -1, button: 'left' });
-      } else if (start.mode === 'scroll') {
-        coreBridge?.dispatchInput({ kind: 'scroll_end', x: start.lastX, y: start.lastY });
-      }
-      shortenMouseSuppression();
+      return;
+    }
+    if (touchStart?.captured) {
+      event.stopImmediatePropagation();
+      endTouchGesture(touchStart.lastX, touchStart.lastY, true);
     }
   };
 
@@ -1039,6 +1260,30 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       !event.isComposing &&
       Array.from(event.key).length === 1;
 
+    // When `mobileTextProxy` owns focus, allow printable input and IME composition to flow through
+    // its native `input`/`compositionend`/`beforeinput` handlers without double-typing.
+    if (event.target === mobileTextProxy) {
+      if (event.key === 'Enter' || event.key === 'Escape') {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        coreBridge?.dispatchInput({
+          kind: 'key_press',
+          key: event.key === 'Enter' ? 'enter' : 'escape',
+          mods,
+        });
+        syncMobileKeyboard();
+      } else if (event.key === 'Backspace' && !proxyComposing) {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        coreBridge?.dispatchInput({ kind: 'key_press', key: 'backspace', mods });
+        resetProxyBuffer();
+      } else {
+        // Stop selkies-web-core from capturing keystrokes while letting the input receive them.
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+
     if (isPrintableText) {
       event.stopImmediatePropagation();
       event.preventDefault();
@@ -1074,6 +1319,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
     dispose(): void {
       disposed = true;
       syncCursor(false);
+      syncRootTouchAction(false);
       clearMouseSuppression();
       if (fullscreenSyncTimer !== null) {
         clearTimeout(fullscreenSyncTimer);
@@ -1091,7 +1337,11 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       window.removeEventListener('orientationchange', syncViewport);
       window.visualViewport?.removeEventListener('resize', syncViewport);
       window.visualViewport?.removeEventListener('scroll', syncViewport);
+      mobileTextProxy.removeEventListener('compositionstart', onMobileCompositionStart);
+      mobileTextProxy.removeEventListener('compositionend', onMobileCompositionEnd);
+      mobileTextProxy.removeEventListener('beforeinput', onMobileBeforeInput);
       mobileTextProxy.removeEventListener('input', onMobileTextInput);
+      mobileTextProxy.removeEventListener('blur', onMobileProxyBlur);
       window.removeEventListener('gamepadconnected', onGamepadConnected);
       window.removeEventListener('gamepaddisconnected', onGamepadDisconnected);
       dprMql?.removeEventListener('change', onDprChange);

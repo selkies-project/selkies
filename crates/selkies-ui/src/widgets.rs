@@ -5954,6 +5954,25 @@ pub fn dispatch_action_with_rect(
                 .set_toggle_target("theme_dark", state.theme_dark);
             return cmds;
         }
+        "activator:auto_hide" => {
+            state.activator.auto_hide = !state.activator.auto_hide;
+            state.activator.wake();
+            let enabled = state.activator.auto_hide;
+            cmds.push(UiCommand::SetSetting {
+                key: "activator_auto_hide".to_owned(),
+                value: Value::Bool(enabled),
+            });
+            state.push_toast(
+                ToastLevel::Info,
+                if enabled {
+                    "Auto-hide pill enabled (tap last spot to wake)"
+                } else {
+                    "Auto-hide pill disabled"
+                },
+                2600,
+            );
+            return cmds;
+        }
         "translucency:cycle" => {
             state.translucency = if state.translucency >= 98 {
                 94

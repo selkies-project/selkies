@@ -523,3 +523,129 @@ fn hidpi_gpu_glyphs_rasterize_at_physical_device_pixel_density() {
         "3x DPR GPU glyphs must rasterize at physical density (1x max_h={max_glyph_h_1x}, 3x max_h={max_glyph_h_3x})"
     );
 }
+
+#[test]
+fn interactive_scrollbar_scrubs_without_dismissing_or_clicking_controls() {
+    use selkies_ui::input::MouseButton;
+    use selkies_ui::runtime::{CursorKind, HitResult};
+
+    let mut ui = make_seeded_mobile_ui();
+    ui.state.dashboard_open = true;
+    ui.state.motion.open_spring.snap(1.0);
+    let _ = ui.switch_shell(UiShellId::Tactile);
+    let _ = ui.resize(DisplayMetrics {
+        width: 844,
+        height: 390,
+        scale: 3.0,
+        insets: [0.0, 0.0, 0.0, 0.0],
+        touch: true,
+        dark_mode: true,
+    });
+    let tree = ui.inspect();
+    let area = tree.scroll_area("shell").expect("shell scroll area");
+    assert!(area.max_scroll() > 50.0);
+
+    // Touching or dragging near the right-edge scrollbar must return UiControl + NsResize,
+    // never dismiss the dashboard, and scrub scroll position smoothly.
+    let sb_x = area.viewport[0] + area.viewport[2] - 4.0;
+    let sb_mid_y = area.viewport[1] + area.viewport[3] * 0.55;
+    let sb_bot_y = area.viewport[1] + area.viewport[3] * 0.90;
+    assert_eq!(ui.hit_test(sb_x, sb_mid_y), HitResult::UiControl);
+    let _ = ui.handle_input(&UiInput::PointerMove {
+        x: sb_x,
+        y: sb_mid_y,
+    });
+    assert_eq!(ui.cursor_kind(), CursorKind::NsResize);
+
+    let _ = ui.handle_input(&UiInput::PointerDown {
+        x: sb_x,
+        y: sb_mid_y,
+        button: MouseButton::Left,
+    });
+    assert!(
+        ui.state.dashboard_open,
+        "scrollbar press must not dismiss dashboard"
+    );
+    let mid_pos = ui.state.shell_scroll.pos;
+    assert!(
+        mid_pos > area.max_scroll() * 0.35,
+        "mid scrub pos={mid_pos}"
+    );
+
+    let _ = ui.handle_input(&UiInput::PointerMove {
+        x: sb_x,
+        y: sb_bot_y,
+    });
+    let bot_pos = ui.state.shell_scroll.pos;
+    assert!(
+        bot_pos > mid_pos,
+        "dragging scrollbar down must advance scroll ({bot_pos} > {mid_pos})"
+    );
+
+    let _ = ui.handle_input(&UiInput::PointerUp {
+        x: sb_x,
+        y: sb_bot_y,
+        button: MouseButton::Left,
+    });
+    assert!(ui.state.dashboard_open);
+}
+
+#[test]
+fn activator_auto_hide_fades_to_zero_poll_idle_and_wakes_on_tap_at_last_location() {
+    for &shell in &UiShellId::ALL {
+        let mut ui = make_seeded_mobile_ui();
+        ui.state.dashboard_open = false;
+        ui.state.motion.open_spring.snap(0.0);
+        ui.state.activator.auto_hide = true;
+        ui.state.activator.wake();
+        let _ = ui.switch_shell(shell);
+        let _ = ui.resize(DisplayMetrics {
+            width: 412,
+            height: 830,
+            scale: 2.625,
+            insets: [0.0, 0.0, 0.0, 0.0],
+            touch: true,
+            dark_mode: true,
+        });
+
+        let initial_tree = ui.inspect();
+        let act_rect = initial_tree
+            .find_id("activator")
+            .expect("activator present")
+            .rect;
+
+        // While counting down idle delay, next_wake_ms returns the remaining delay (no RAF spin).
+        let wake = ui.next_wake_ms().expect("auto-hide timer scheduled");
+        assert!(wake >= 2500, "{shell:?} expected ~3000ms timer, got {wake}");
+
+        // Advance past 3000ms idle + 400ms fade -> reaches visibility 0.0 and zero-poll idle.
+        let _ = ui.tick(3000, true);
+        for _ in 0..30 {
+            let _ = ui.tick(16, true);
+        }
+        assert_eq!(
+            ui.state.activator.visibility, 0.0,
+            "{shell:?} should be hidden"
+        );
+        assert_eq!(
+            ui.next_wake_ms(),
+            None,
+            "{shell:?} hidden auto-hide activator must be zero-poll idle"
+        );
+
+        // Even while invisible, tapping the last anchored location wakes and opens the dashboard.
+        let hidden_frame = ui.draw_gpu();
+        assert!(
+            hidden_frame.commands.is_empty(),
+            "{shell:?} hidden auto-hide activator should emit zero draw commands"
+        );
+        let cx = act_rect[0] + act_rect[2] * 0.5;
+        let cy = act_rect[1] + act_rect[3] * 0.5;
+        let _ = ui.send_input(UiInput::TouchTap { x: cx, y: cy });
+        assert!(
+            ui.state.dashboard_open,
+            "{shell:?} tapping hidden activator at last location must open dashboard"
+        );
+        assert_eq!(ui.state.activator.visibility, 1.0);
+    }
+}
