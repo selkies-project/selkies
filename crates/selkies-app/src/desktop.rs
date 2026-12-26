@@ -33,7 +33,6 @@ use selkies_client_core::input::{
     MOUSE_BUTTON_SECONDARY, ModifierMask, encoder,
 };
 use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, ViewportRect};
-use selkies_ui::batch::{UiFrame, UiTextureFormat, UiTextureUpload};
 use selkies_ui::contract::Rect as UiRect;
 use selkies_ui::contract::{DisplayMode, InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
@@ -67,18 +66,17 @@ use winit::window::{
 use crate::aids::{MediaKeys, Picker, Voice, Wanted, Wishes};
 use crate::audio_io::AudioEngine;
 use crate::awake::Awake;
-#[cfg(not(target_os = "android"))]
 use crate::canvas::{Canvas, Small};
 use crate::chrome::{
     ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge, RgbaImageRef,
     composite_frame,
 };
 use crate::front::{
-    CursorImage, FrontController, FrontMode, Linked, NO_PLACES, RemoteCursorUpdate,
-    SealSkinLaunchConfig, Seen, WindowAction, draw_over, rate_of,
+    FrontController, FrontMode, Linked, NO_PLACES, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
+    WindowAction, draw_over, rate_of,
 };
 use crate::gamepad_io::Gamepads;
-use crate::gpu::{PresentFrame, Presenter, StillSource, VideoSource, VideoZoomState};
+use crate::gpu::{Presenter, VideoZoomState};
 use crate::hold::Hold;
 use crate::keys::{Does, Keys};
 use crate::painter::{LatestPicture, Painter, Steps};
@@ -89,7 +87,6 @@ use crate::surface;
 use crate::vault::{ClientVault, resolve_data_dir};
 
 mod across;
-#[cfg(not(target_os = "android"))]
 mod apart;
 mod beside;
 mod due;
@@ -105,9 +102,6 @@ const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
 
 /// The height of a line of text whose caret nobody told of, in logical pixels.
 const LINE: f32 = 24.0;
-
-/// The texture of the pointer this program draws, far from the interface's own.
-const POINTER_TEXTURE: u32 = u32::MAX;
 
 /// How often the windows are asked whether they can be seen: not every system says it by itself.
 const LOOK_INTERVAL: Duration = Duration::from_millis(250);
@@ -154,10 +148,7 @@ pub struct DesktopLaunchConfig {
 /// Active presentation backend for the primary desktop window.
 enum WindowRenderer {
     /// The graphics card, on a thread of its own.
-    #[cfg(not(target_os = "android"))]
     Canvas(Canvas<Presenter>),
-    /// Hardware-accelerated OpenGL / OpenGL ES presentation (`glutin` + `glow`).
-    Card(Box<Presenter>),
     /// Pure-CPU `softbuffer` presentation fallback.
     Softbuffer(softbuffer::Surface<Arc<Window>, Arc<Window>>),
 }
@@ -202,7 +193,6 @@ struct PrimaryWindow {
     /// Whether other windows cover it.
     covered: bool,
     chrome: ChromeState,
-    cached_ui_frame: Option<UiFrame>,
     ui_surface: Option<CpuSurface>,
     chrome_rgba: Vec<u8>,
     still_scratch: Vec<u8>,
@@ -214,8 +204,6 @@ struct PrimaryWindow {
     cursor_grabbed: bool,
     active_remote_cursor: ActiveRemoteCursor,
     remote_cursor_cache: HashMap<u64, CustomCursor>,
-    /// The pointer's picture the graphics card has.
-    pointer_image: Option<Arc<CursorImage>>,
     applied_cursor: Option<AppliedCursor>,
     next_custom_cursor_id: u64,
 }
@@ -963,42 +951,47 @@ impl DesktopApp {
         &mut self,
         event_loop: &ActiveEventLoop,
         attrs: WindowAttributes,
-    ) -> (Option<Arc<Window>>, Option<WindowRenderer>) {
-        {
-            match Presenter::new(event_loop, attrs.clone()) {
-                Ok((window, card)) => {
-                    log::info!(
-                        target: "desktop",
-                        "the graphics card draws: {} ({})",
-                        card.renderer_name(),
-                        card.version_string(),
-                    );
-                    return (Some(window), Some(WindowRenderer::Card(Box::new(card))));
-                }
-                Err(err) => {
-                    log::info!(
-                        target: "desktop",
-                        "the processor draws: {err}",
-                    );
-                }
+        painter: &Painter,
+    ) -> Option<(Arc<Window>, WindowRenderer)> {
+        match Presenter::new(event_loop, attrs.clone()) {
+            Ok((window, card)) => {
+                log::info!(
+                    target: "desktop",
+                    "the graphics card draws: {} ({})",
+                    card.renderer_name(),
+                    card.version_string(),
+                );
+                let canvas = Canvas::begin(card)
+                    .inspect_err(|error| {
+                        log::error!(target: "desktop", "there is no thread to draw with: {error}");
+                    })
+                    .ok()?;
+                painter.drawn_by(Some(Box::new(canvas.shower())));
+                return Some((window, WindowRenderer::Canvas(canvas)));
+            }
+            Err(err) => {
+                log::info!(
+                    target: "desktop",
+                    "the processor draws: {err}",
+                );
             }
         }
 
         let Ok(raw_win) = event_loop.create_window(attrs) else {
             log::error!(target: "desktop", "failed to create a borderless window");
-            return (None, None);
+            return None;
         };
         let window = Arc::new(raw_win);
         let Ok(ctx) = softbuffer::Context::new(Arc::clone(&window)) else {
             log::error!(target: "desktop", "failed to initialize softbuffer context");
-            return (None, None);
+            return None;
         };
         let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&window)) else {
             log::error!(target: "desktop", "failed to initialize softbuffer surface");
-            return (None, None);
+            return None;
         };
         self.softbuffer_ctx = Some(ctx);
-        (Some(window), Some(WindowRenderer::Softbuffer(surface)))
+        Some((window, WindowRenderer::Softbuffer(surface)))
     }
 
     /// Lets go of the primary window and of all that draws to it.
@@ -1033,12 +1026,10 @@ impl DesktopApp {
             .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
         let side = config.display_position.unwrap_or_default();
         let attrs = self.beside_the_primary(event_loop, attrs, side);
-        let (window, renderer) = self.create_window_and_renderer(event_loop, attrs);
         let painter = Arc::<Painter>::default();
         painter.wake_by(self.waker());
-        #[cfg(not(target_os = "android"))]
-        let renderer = renderer.and_then(|renderer| Self::draw_apart(renderer, &painter));
-        let Some((window, renderer)) = window.zip(renderer) else {
+        let Some((window, renderer)) = self.create_window_and_renderer(event_loop, attrs, &painter)
+        else {
             log::warn!(target: "desktop", "nothing draws the window of {id}");
             return;
         };
@@ -1172,7 +1163,6 @@ impl DesktopApp {
         });
 
         match &mut primary.renderer {
-            #[cfg(not(target_os = "android"))]
             WindowRenderer::Canvas(canvas) => {
                 let bar = chrome_ref.is_some().then(|| Small {
                     pixels: std::mem::take(&mut primary.chrome_rgba),
@@ -1180,59 +1170,6 @@ impl DesktopApp {
                     height: ch,
                 });
                 apart::hand(canvas, &mut self.front, size, video_zoom, bar);
-            }
-            WindowRenderer::Card(card) => {
-                if self.front.ui.changed() || primary.cached_ui_frame.is_none() {
-                    primary.cached_ui_frame = Some(self.front.ui.draw_gpu());
-                }
-                let live = self.front.latest_video.as_deref().map(VideoSource::Frame);
-                let video = if self.front.mode == FrontMode::Streaming || video_zoom.is_some() {
-                    live.or_else(|| {
-                        video_zoom.as_ref()?;
-                        let (_, preview) = self.front.ui.state.hub_session_preview(
-                            &self.front.ui.state.hub.transition.session_id_or_app_id,
-                        )?;
-                        Some(VideoSource::Preview(RgbaImageRef {
-                            pixels: &preview.rgba,
-                            width: preview.width,
-                            height: preview.height,
-                        }))
-                    })
-                } else {
-                    None
-                };
-                let still_ref = (self.front.mode == FrontMode::Streaming
-                    || (video_zoom.is_some() && self.front.latest_video.is_some()))
-                .then(|| StillSource::New(&self.front.still_overlay));
-                let pointer = self.front.pointer_drawn();
-                let drawn = primary.cached_ui_frame.as_mut().zip(pointer.as_ref()).map(
-                    |(frame, (image, place))| {
-                        lay_pointer(frame, image, *place, &mut primary.pointer_image);
-                    },
-                );
-                let present_res = card.present(PresentFrame {
-                    fb_width: size.width,
-                    fb_height: size.height,
-                    logical_width: self.front.ui.metrics.width,
-                    logical_height: self.front.ui.metrics.height,
-                    video,
-                    still_overlay: still_ref,
-                    ui_frame: primary.cached_ui_frame.as_ref(),
-                    chrome_rgba: chrome_ref,
-                    video_zoom,
-                });
-                if let Err(err) = present_res {
-                    log::warn!(target: "desktop", "the graphics card does not draw: {err}");
-                }
-                // Texture uploads and releases are consumed on the frame they are emitted; clear
-                // them so video-only redraws reuse the cached draw commands without re-uploading.
-                if let Some(cached) = primary.cached_ui_frame.as_mut() {
-                    if drawn.is_some() {
-                        cached.commands.remove(0);
-                    }
-                    cached.uploads.clear();
-                    cached.releases.clear();
-                }
             }
             WindowRenderer::Softbuffer(surface) => {
                 let (Some(nw), Some(nh)) =
@@ -1303,7 +1240,6 @@ impl DesktopApp {
             width: cw,
             height: ch,
         });
-        #[cfg(not(target_os = "android"))]
         if matches!(sec.renderer, WindowRenderer::Canvas(_)) {
             let bar = chrome_ref.is_some().then(|| Small {
                 pixels: std::mem::take(&mut sec.chrome_rgba),
@@ -1315,25 +1251,7 @@ impl DesktopApp {
         }
         let newest = sec.newest.lock().clone();
         let surface = match &mut sec.renderer {
-            #[cfg(not(target_os = "android"))]
             WindowRenderer::Canvas(_) => return,
-            WindowRenderer::Card(card) => {
-                let drawn = card.present(PresentFrame {
-                    fb_width: size.width,
-                    fb_height: size.height,
-                    logical_width: size.width,
-                    logical_height: size.height,
-                    video: newest.as_deref().map(VideoSource::Frame),
-                    still_overlay: Some(StillSource::New(&sec.still_overlay)),
-                    ui_frame: None,
-                    chrome_rgba: chrome_ref,
-                    video_zoom: None,
-                });
-                if let Err(err) = drawn {
-                    log::warn!(target: "desktop", "the graphics card does not draw: {err}");
-                }
-                return;
-            }
             WindowRenderer::Softbuffer(surface) => surface,
         };
         if surface.resize(nw, nh).is_err() {
@@ -1371,7 +1289,6 @@ impl DesktopApp {
             WindowEvent::Occluded(covered) => {
                 if let Some(p) = self.primary.as_mut() {
                     p.covered = covered;
-                    #[cfg(not(target_os = "android"))]
                     if let WindowRenderer::Canvas(canvas) = &p.renderer {
                         canvas.cover(covered);
                     }
@@ -1384,9 +1301,6 @@ impl DesktopApp {
             WindowEvent::Resized(phys) => {
                 self.placed = true;
                 if let Some(p) = self.primary.as_mut() {
-                    if let WindowRenderer::Card(card) = &mut p.renderer {
-                        card.resize(phys.width, phys.height);
-                    }
                     let scale = p.window.scale_factor() as f32;
                     let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
                         .round()
@@ -1885,7 +1799,6 @@ impl DesktopApp {
     fn put_away(&mut self) {
         let now = Instant::now();
         self.away = true;
-        #[cfg(not(target_os = "android"))]
         self.rest(true);
         self.front.seen.gone(now);
         self.front.look(false, None, now);
@@ -2014,7 +1927,6 @@ impl DesktopApp {
             }
             WindowEvent::Occluded(covered) => {
                 sec.covered = covered;
-                #[cfg(not(target_os = "android"))]
                 if let WindowRenderer::Canvas(canvas) = &sec.renderer {
                     canvas.cover(covered);
                 }
@@ -2229,7 +2141,6 @@ impl ApplicationHandler for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.follow_opened();
         (self.away, self.looked) = (false, None);
-        #[cfg(not(target_os = "android"))]
         self.rest(false);
         if let Some(p) = &self.primary {
             p.window.request_redraw();
@@ -2253,11 +2164,9 @@ impl ApplicationHandler for DesktopApp {
         );
         let attrs = opened_at(attrs, place::first(kept.as_ref(), &areas)).with_maximized(maximized);
 
-        let (window, renderer) = self.create_window_and_renderer(event_loop, attrs);
-        #[cfg(not(target_os = "android"))]
-        let renderer =
-            renderer.and_then(|renderer| Self::draw_apart(renderer, &self.front.painter));
-        let Some((window, renderer)) = window.zip(renderer) else {
+        let painter = Arc::clone(&self.front.painter);
+        let Some((window, renderer)) = self.create_window_and_renderer(event_loop, attrs, &painter)
+        else {
             self.windowless = true;
             event_loop.exit();
             return;
@@ -2304,7 +2213,6 @@ impl ApplicationHandler for DesktopApp {
             renderer,
             covered: false,
             chrome,
-            cached_ui_frame: None,
             ui_surface: None,
             chrome_rgba: Vec::new(),
             still_scratch: Vec::new(),
@@ -2315,7 +2223,6 @@ impl ApplicationHandler for DesktopApp {
             cursor_grabbed: false,
             active_remote_cursor: ActiveRemoteCursor::Default,
             remote_cursor_cache: HashMap::new(),
-            pointer_image: None,
             applied_cursor: None,
             next_custom_cursor_id: 1,
         });
@@ -2490,7 +2397,6 @@ impl ApplicationHandler for DesktopApp {
         self.tend_clipboard(now);
 
         self.process_window_actions(event_loop);
-        #[cfg(not(target_os = "android"))]
         self.guard_camera(now);
         if let Some(p) = &mut self.primary
             && p.chrome.camera != self.front.has_camera()
@@ -2593,40 +2499,6 @@ fn run(
         ));
     }
     Ok(app)
-}
-
-/// Puts the pointer's `image` at `place` under all of the interface in `frame`, as its first command;
-/// `known` is the picture the graphics card has.
-pub(crate) fn lay_pointer(
-    frame: &mut UiFrame,
-    image: &Arc<CursorImage>,
-    place: [f32; 4],
-    known: &mut Option<Arc<CursorImage>>,
-) {
-    if !known
-        .as_ref()
-        .is_some_and(|known| Arc::ptr_eq(known, image))
-    {
-        frame.uploads.push(UiTextureUpload::Full {
-            id: POINTER_TEXTURE,
-            width: image.width,
-            height: image.height,
-            format: UiTextureFormat::Rgba8,
-            pixels: image.pixels.clone(),
-        });
-        *known = Some(Arc::clone(image));
-    }
-    let mut laid = UiFrame::new();
-    laid.push_image(
-        place,
-        [0.0, 0.0, 1.0, 1.0],
-        0.0,
-        [255; 4],
-        POINTER_TEXTURE,
-        false,
-        [0.0; 4],
-    );
-    frame.commands.splice(0..0, laid.commands);
 }
 
 /// Has a window open where it is told to, or where the system puts it. On a phone the window is

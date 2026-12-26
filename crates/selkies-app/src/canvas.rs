@@ -45,19 +45,26 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
-use selkies_ui::batch::UiFrame;
+use selkies_ui::batch::{UiFrame, UiTextureFormat, UiTextureUpload};
 
 use crate::chrome::RgbaImageRef;
-use crate::desktop::lay_pointer;
 use crate::front::CursorImage;
 use crate::gpu::{PresentFrame, StillSource, VideoSource, VideoZoomState};
 use crate::painter::LatestPicture;
 
-/// How long the window's thread waits for this one to let go of the window.
-const PATIENCE: Duration = Duration::from_secs(2);
+/// How long the window's thread waits for this one to let go of the window. Android takes the window
+/// away as soon as the program returns, and ends one that draws on: there is no limit there.
+const PATIENCE: Option<Duration> = if cfg!(target_os = "android") {
+    None
+} else {
+    Some(Duration::from_secs(2))
+};
 
 /// How long a layout may wait to be drawn before the thread counts as standing.
 const LATE: Duration = Duration::from_secs(1);
+
+/// The texture of the pointer this program draws, far from the interface's own.
+const POINTER_TEXTURE: u32 = u32::MAX;
 
 /// What draws to a window.
 ///
@@ -236,7 +243,7 @@ pub struct Canvas<D: Draws + 'static> {
     desk: Arc<Desk>,
     back: Receiver<Carried<D>>,
     thread: JoinHandle<()>,
-    patience: Duration,
+    patience: Option<Duration>,
     /// Whether the interface was handed over once.
     has_interface: bool,
 }
@@ -250,7 +257,7 @@ impl<D: Draws + 'static> Canvas<D> {
         Self::with_patience(draws, PATIENCE)
     }
 
-    fn with_patience(draws: D, patience: Duration) -> std::io::Result<Self> {
+    fn with_patience(draws: D, patience: Option<Duration>) -> std::io::Result<Self> {
         let desk = Arc::new(Desk::default());
         let (give, back) = channel();
         draws.leave_thread();
@@ -305,12 +312,12 @@ impl<D: Draws + 'static> Canvas<D> {
             }
             waiting.rested &= rests;
         });
-        let until = Instant::now() + PATIENCE;
+        let until = self.patience.map(|patience| Instant::now() + patience);
         let mut waiting = self.desk.waiting.lock();
         while rests && !waiting.rested && !self.thread.is_finished() {
             let slice = Instant::now() + Duration::from_millis(100);
             self.desk.rested.wait_until(&mut waiting, slice);
-            if Instant::now() >= until {
+            if until.is_some_and(|until| Instant::now() >= until) {
                 log::warn!(target: "desktop", "the graphics card does not come to rest");
                 return;
             }
@@ -327,7 +334,11 @@ impl<D: Draws + 'static> Canvas<D> {
 impl<D: Draws + 'static> Drop for Canvas<D> {
     fn drop(&mut self) {
         self.desk.change(|waiting| waiting.stay = Stay::Leaves);
-        if self.back.recv_timeout(self.patience).err() == Some(RecvTimeoutError::Timeout) {
+        let Some(patience) = self.patience else {
+            let _ = self.back.recv();
+            return;
+        };
+        if self.back.recv_timeout(patience).err() == Some(RecvTimeoutError::Timeout) {
             self.desk.change(|waiting| waiting.stay = Stay::Abandoned);
             log::warn!(target: "desktop", "the graphics card does not let go of the window");
         }
@@ -423,6 +434,40 @@ impl Shown {
         }
         drawn
     }
+}
+
+/// Puts the pointer's `image` at `place` under all of the interface in `frame`, as its first command;
+/// `known` is the picture the graphics card has.
+fn lay_pointer(
+    frame: &mut UiFrame,
+    image: &Arc<CursorImage>,
+    place: [f32; 4],
+    known: &mut Option<Arc<CursorImage>>,
+) {
+    if !known
+        .as_ref()
+        .is_some_and(|known| Arc::ptr_eq(known, image))
+    {
+        frame.uploads.push(UiTextureUpload::Full {
+            id: POINTER_TEXTURE,
+            width: image.width,
+            height: image.height,
+            format: UiTextureFormat::Rgba8,
+            pixels: image.pixels.clone(),
+        });
+        *known = Some(Arc::clone(image));
+    }
+    let mut laid = UiFrame::new();
+    laid.push_image(
+        place,
+        [0.0, 0.0, 1.0, 1.0],
+        0.0,
+        [255; 4],
+        POINTER_TEXTURE,
+        false,
+        [0.0; 4],
+    );
+    frame.commands.splice(0..0, laid.commands);
 }
 
 #[cfg(test)]

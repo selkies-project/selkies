@@ -104,7 +104,7 @@ impl Drop for Fake {
 
 fn begin(patience: Duration) -> (Canvas<Fake>, Arc<Seen>) {
     let seen = Arc::<Seen>::default();
-    let canvas = Canvas::with_patience(Fake(Arc::clone(&seen)), patience);
+    let canvas = Canvas::with_patience(Fake(Arc::clone(&seen)), Some(patience));
     (canvas.expect("a thread"), seen)
 }
 

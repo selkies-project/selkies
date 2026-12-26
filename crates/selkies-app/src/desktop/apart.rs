@@ -8,31 +8,8 @@
 
 use super::*;
 use crate::canvas::Scene;
-use crate::painter::Painter;
 
 impl DesktopApp {
-    /// Has a window drawn by a thread of its own, where the graphics card draws it. `painter` is the
-    /// window's side that its decoder sees.
-    pub(super) fn draw_apart(
-        renderer: WindowRenderer,
-        painter: &Painter,
-    ) -> Option<WindowRenderer> {
-        let WindowRenderer::Card(card) = renderer else {
-            return Some(renderer);
-        };
-        match Canvas::begin(*card) {
-            Ok(canvas) => {
-                let shower = Box::new(canvas.shower());
-                painter.drawn_by(Some(shower));
-                Some(WindowRenderer::Canvas(canvas))
-            }
-            Err(error) => {
-                log::error!(target: "desktop", "there is no thread to draw with: {error}");
-                None
-            }
-        }
-    }
-
     /// Has nothing drawn while the program is put away. Returns once that is so.
     pub(super) fn rest(&self, rests: bool) {
         let primary = self.primary.as_ref().map(|p| &p.renderer);
