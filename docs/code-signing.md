@@ -3,7 +3,9 @@ title: Code signing policy
 description: Who may sign the Windows files of Selkies, with whose certificate, and what the program sends where.
 ---
 
-Windows releases use the [SignPath Foundation](https://signpath.org) for code signing: free code signing provided by [SignPath.io](https://signpath.io), certificate by SignPath Foundation. The project is applying for it, and the Windows files are **not signed until it is accepted**; a release says so once its files are. Until then, [check where a file comes from](windows.md#download-and-install) with `gh attestation verify`.
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
+
+Windows releases use the SignPath Foundation for code signing. The project is applying for it, and the Windows files are **not signed until it is accepted**; a release says so once its files are. Until then, [check where a file comes from](windows.md#download-and-install) with `gh attestation verify`.
 
 The Windows program and its installer are built from the tagged source by the project's public [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). Each release is then approved for signing by hand.
 
