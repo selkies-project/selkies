@@ -1767,6 +1767,33 @@ async fn the_reconnect_grace_holds_the_display_then_tears_it_down() {
     assert!(!rig.primary_capture().is_capturing_now());
 }
 
+/// A page that closes its connection as the link is switched goes over with its keys held; a tab
+/// shut then, a role changed, and a page that closes later let them go.
+#[tokio::test]
+async fn a_page_a_switch_moves_keeps_its_keys_held() {
+    for (code, after, released) in [
+        (1005, 0.0, 0),
+        (1000, 0.04, 0),
+        (1001, 0.0, 1),
+        (4002, 0.0, 1),
+        (1005, 0.06, 1),
+    ] {
+        let rig = Rig::new();
+        let mut owner = rig.owner("a").await;
+        settle().await;
+        rig.service.expect_back();
+        advance(after);
+        owner.client().set_closed(Some(code));
+        owner.conn.teardown().await;
+        assert_eq!(
+            *rig.input.released.lock(),
+            released,
+            "closed with {code} after {after} s"
+        );
+        reset_clock();
+    }
+}
+
 #[tokio::test]
 async fn a_page_back_within_the_grace_claims_the_display_warm() {
     let rig = Rig::new();

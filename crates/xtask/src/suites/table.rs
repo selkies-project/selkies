@@ -507,7 +507,7 @@ pub static SUITES: &[Suite] = &[
         tier: "e2e",
         timeout: 900,
         selectors: &[
-            "session", "secure", "https", "fallback", "silence", "switch", "hop", "choice",
+            "session", "secure", "https", "fallback", "silence", "switch", "held", "hop", "choice",
         ],
         name: None,
     },

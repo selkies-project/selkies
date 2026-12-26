@@ -32,6 +32,8 @@
 //           capture, and the sound running on; to WebRTC and back a page loads
 //           itself again; a port taken by another program is said to have
 //           failed and leaves the mode as it was.
+// held:     a key and a mouse button held as the mode changes, either way, stay
+//           held, and are let go as the user lets go.
 // hop:      a page away while the mode changed comes back over the transport it
 //           knew and goes over at once: the sound its user switched off stays
 //           off, and the microphone switched on is on.
@@ -64,6 +66,7 @@ const OPENED = '[websockets] Connected over WebTransport.';
 const BLOCKED = '[websockets] No WebTransport session (blocked).';
 const NONE = '[websockets] No WebTransport session (none).';
 const REJECTED = 'Server rejected connection: Invalid token. Disabling reconnect.';
+const SHIFT_L = 0xffe1;
 /** The samples of one 10 ms audio packet: a busy host's scheduling costs a few, a lost packet all. */
 const PACKET = 480;
 /** A viewport under the still screen's own size, so every page's first frame is a whole one. */
@@ -390,6 +393,33 @@ test.describe('webtransport', () => {
             pulseUnload(tone);
             for (const holder of holders) holder.close();
         }
+        res.finish();
+    });
+
+    test('held', async () => {
+        const res = new Checks('webtransport-held');
+        const { url } = await host.start({ label: 'held', env: DASHBOARD });
+        const { page } = await open(url);
+        res.check('a page streams', await waitWsVideo(page, 30) !== null);
+        await page.mouse.move(400, 300);
+        await page.keyboard.down('Shift');
+        await page.mouse.down();
+        const held = async (): Promise<[boolean | null, string]> => [await host.keyHeld(SHIFT_L), (await host.buttonsHeld()).join()];
+        res.check('a key and a button are held', await until(async () => (await held()).join() === 'true,1'), await held());
+        for (const mode of ['webtransport', 'websockets']) {
+            await fetch(`${url}/api/switch`, { method: 'POST', body: JSON.stringify({ mode }) });
+            const over = async (): Promise<boolean> => {
+                const { sessions } = fields(await (await fetch(`${url}/api/sessions`)).json());
+                return Array.isArray(sessions) && sessions.length === 1 && fields(sessions[0]).transport === mode;
+            };
+            res.check(`the page goes over to ${mode}`, await until(over, 10_000));
+            // Past the time a display waits for its page.
+            await sleep(4000);
+            res.check('both are held on', (await held()).join() === 'true,1', await held());
+        }
+        await page.mouse.up();
+        await page.keyboard.up('Shift');
+        res.check('until the user lets go', await until(async () => (await held()).join() === 'false,'), await held());
         res.finish();
     });
 
