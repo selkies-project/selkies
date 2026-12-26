@@ -81,6 +81,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::clipboard_io::ClipboardBridge;
 use crate::keep::{downloads, keep};
+use crate::place::WindowPlace;
 use crate::sent;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
@@ -713,6 +714,14 @@ impl FrontController {
     #[must_use]
     pub fn runtime(&self) -> Arc<Runtime> {
         Arc::clone(&self.runtime)
+    }
+
+    /// Keeps where the window is, for the next start.
+    pub fn keep_window(&mut self, place: Option<WindowPlace>) {
+        if self.vault.prefs.window != place {
+            self.vault.prefs.window = place;
+            let _ = self.vault.save_prefs();
+        }
     }
 
     /// Returns the human-readable window title for borderless chrome.

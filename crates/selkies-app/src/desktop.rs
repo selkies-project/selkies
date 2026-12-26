@@ -71,7 +71,7 @@ use selkies_ui::state::ModalKind;
 use selkies_ui::theme::{ShellPalette, ThemeMode, Translucency};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton,
     MouseScrollDelta, Touch, TouchPhase, WindowEvent,
@@ -104,6 +104,7 @@ use crate::gamepad_io::GamepadEngine;
     target_family = "wasm"
 )))]
 use crate::gpu_gl::{GlPresentFrame, GlPresenter, VideoZoomState};
+use crate::place::{self, WindowPlace};
 use crate::seamless::SeamlessHost;
 use crate::vault::{ClientVault, resolve_data_dir};
 
@@ -359,6 +360,10 @@ struct DesktopApp {
     last_tick: Instant,
     last_clipboard_poll: Instant,
     prev_mode: FrontMode,
+    /// Where the window was when it was last neither maximized nor out of sight.
+    place: Option<WindowPlace>,
+    /// Whether it was moved or sized since.
+    placed: bool,
     /// The system's own dialogs for files.
     picker: Picker,
     /// How the user asked the system to go easy on them.
@@ -398,6 +403,7 @@ impl DesktopApp {
 
         let mut front = FrontController::new(vault, metrics, crate::app_info().capabilities)
             .map_err(DesktopError::Init)?;
+        let kept = front.vault.prefs.window;
 
         if let Some(shell) = launch.shell {
             front.set_active_shell(shell);
@@ -426,6 +432,9 @@ impl DesktopApp {
             last_tick: Instant::now(),
             last_clipboard_poll: Instant::now(),
             prev_mode,
+            place: kept,
+            // The first look at it is due once it is there.
+            placed: true,
             picker: Picker::new(wake.clone()),
             wishes: Wishes::new(wake.clone()),
             media_keys: MediaKeys::new(wake.clone()),
@@ -810,6 +819,28 @@ impl DesktopApp {
         (Some(window), Some(WindowRenderer::Softbuffer(surface)))
     }
 
+    /// Where a window for another display opens: on a monitor the first one is not on, where there
+    /// is one, and else beside its corner.
+    fn beside_primary(&self, event_loop: &ActiveEventLoop) -> Option<place::Opening> {
+        let window = &self.primary.as_ref()?.window;
+        let here = window.current_monitor();
+        let free = event_loop
+            .available_monitors()
+            .find(|m| self.secondaries.is_empty() && here.is_some() && Some(m) != here.as_ref());
+        let corner = window.outer_position().ok().map(|at| (at.x, at.y));
+        let area = place::area_of(&free.or(here)?);
+        Some(area.beside(corner))
+    }
+
+    /// Keeps where the window is for the next start, as it is about to go or to be left.
+    fn keep_place(&mut self) {
+        let Some(p) = self.primary.as_ref() else {
+            return;
+        };
+        let place = place::now(&p.window, self.place);
+        self.front.keep_window(place);
+    }
+
     /// Open a window for a display beside the primary, and its connection.
     fn open_display(&mut self, event_loop: &ActiveEventLoop, mut config: ClientConfig) {
         let id = config.display_id.clone();
@@ -818,7 +849,8 @@ impl DesktopApp {
             .with_title(&title)
             .with_decorations(false)
             .with_resizable(true)
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+            .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
+        let attrs = opened_at(attrs, self.beside_primary(event_loop));
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -1115,7 +1147,9 @@ impl DesktopApp {
                 self.secondaries.clear();
                 event_loop.exit();
             }
+            WindowEvent::Moved(_) => self.placed = true,
             WindowEvent::Resized(phys) => {
+                self.placed = true;
                 if let Some(p) = self.primary.as_mut() {
                     #[cfg(not(any(
                         target_os = "android",
@@ -1183,6 +1217,7 @@ impl DesktopApp {
                 self.front.send_files(folder, vec![path]);
             }
             WindowEvent::Focused(false) => {
+                self.keep_place();
                 let hides = self.front.ui.state.on("hide_on_blur");
                 if hides && self.front.mode == FrontMode::Streaming {
                     self.front.ui.state.covered = true;
@@ -1841,10 +1876,13 @@ impl ApplicationHandler for DesktopApp {
             .with_resizable(true)
             // It is shown once a screen reader can be told of it.
             .with_visible(false)
-            .with_inner_size(LogicalSize::new(
-                DEFAULT_WINDOW_WIDTH,
-                DEFAULT_WINDOW_HEIGHT,
-            ));
+            .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
+        let kept = self.front.vault.prefs.window;
+        let attrs = opened_at(
+            attrs,
+            place::first(kept.as_ref(), &place::areas(event_loop)),
+        )
+        .with_maximized(kept.is_some_and(|kept| kept.maximized));
 
         let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
         let Some((window, renderer)) = window.zip(renderer) else {
@@ -1974,6 +2012,10 @@ impl ApplicationHandler for DesktopApp {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.keep_place();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let dt_ms = u32::try_from(now.saturating_duration_since(self.last_tick).as_millis())
@@ -1981,6 +2023,11 @@ impl ApplicationHandler for DesktopApp {
             .min(100);
         self.last_tick = now;
 
+        if std::mem::take(&mut self.placed)
+            && let Some(p) = self.primary.as_ref()
+        {
+            self.place = place::now(&p.window, self.place);
+        }
         self.take_picked();
         self.take_wishes();
         self.work_player();
@@ -2119,6 +2166,19 @@ fn run(mut builder: EventLoopBuilder<()>, config: DesktopLaunchConfig) -> Result
         ));
     }
     Ok(())
+}
+
+/// Has a window open where it is told to, or where the system puts it.
+fn opened_at(attrs: WindowAttributes, opening: Option<place::Opening>) -> WindowAttributes {
+    let Some(place::Opening { at, size }) = opening else {
+        return attrs.with_inner_size(LogicalSize::new(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+        ));
+    };
+    attrs
+        .with_inner_size(PhysicalSize::new(size.0, size.1))
+        .with_position(PhysicalPosition::new(at.0, at.1))
 }
 
 /// Marks a window as the program's, for the taskbar: on Linux the name of its desktop entry

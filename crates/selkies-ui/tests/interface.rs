@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use selkies_ui::contract::{SessionRole, UiCommand, UiShellId};
+use selkies_ui::contract::{
+    ClientCapabilities, ConnectionStatus, SessionRole, UiCommand, UiShellId,
+};
 use selkies_ui::i18n::Locale;
 use selkies_ui::input::{DisplayMetrics, KeyCode, Modifiers, MouseButton, UiInput, ViewportPreset};
 use selkies_ui::inspect::LayoutLintKind;
@@ -477,4 +479,49 @@ fn a_changed_certificate_is_trusted_only_after_a_second_step() {
     assert!(trust(&mut ui).is_empty(), "not at once");
     let _ = press(&mut ui, "certificate:sure");
     assert_eq!(trust(&mut ui), [json!("trust")]);
+}
+
+#[test]
+fn a_window_without_a_title_bar_is_moved_and_closed_from_the_hub_under_a_dialog_too() {
+    for look in LOOKS {
+        for (width, height) in [(1280, 720), (640, 480), (320, 240)] {
+            let metrics = DisplayMetrics {
+                width,
+                height,
+                ..ViewportPreset::Desktop720p.metrics()
+            };
+            let mut ui = asked(look, metrics, false);
+            ui.state.snapshot.capabilities = ClientCapabilities::desktop_native();
+            ui.state.snapshot.status = ConnectionStatus::Disconnected;
+            ui.rebuild();
+            let header = ui.scene().parts.iter().flat_map(|part| &part.items);
+            let mut header = header.filter(|item| item.node.id == "hub_header");
+            let [x, y, _, height] = header.next().expect("a header").rect;
+            let at = (x + 2.0, y + height / 2.0);
+            let down = |ui: &mut SelkiesUi| {
+                ui.handle_input(&UiInput::PointerDown {
+                    x: at.0,
+                    y: at.1,
+                    button: MouseButton::Left,
+                })
+            };
+            // In the smallest window the dialog has all the room.
+            if width >= 640 {
+                assert_eq!(down(&mut ui), [UiCommand::WindowStartDrag], "{look}");
+            }
+            assert!(ui.state.certificate.is_some(), "it is still asked about");
+
+            ui.state.certificate = None;
+            ui.rebuild();
+            for (id, does) in [
+                ("hub:win_min", UiCommand::WindowMinimize),
+                ("hub:win_max", UiCommand::WindowToggleMaximize),
+                ("hub:win_close", UiCommand::WindowClose),
+            ] {
+                let button = ui.scene().find(id).expect("a button").rect;
+                assert!(button[0] >= 0.0 && button[0] + button[2] <= metrics.width as f32);
+                assert_eq!(press(&mut ui, id), [does], "{look}");
+            }
+        }
+    }
 }

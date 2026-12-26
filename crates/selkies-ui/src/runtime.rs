@@ -854,6 +854,10 @@ impl SelkiesUi {
             return Vec::new();
         }
         match self.hit_test(x, y) {
+            // A dialog leaves the window its header, so that it can be moved all the same.
+            HitResult::BackdropDismiss if self.on_window_header(y) => {
+                return self.press_header(x, y);
+            }
             HitResult::BackdropDismiss => return self.step_back(true),
             HitResult::PassThrough => {
                 self.keyboard_captured = false;
@@ -895,16 +899,25 @@ impl SelkiesUi {
             self.drag = Drag::Figures([x - part.rect[0], y - part.rect[1]]);
             return Vec::new();
         }
-        let caps = self.state.snapshot.capabilities;
-        let header = part.items.iter().find(|item| item.node.id == "hub_header");
-        let on_header = header.is_some_and(|item| y <= item.rect[1] + item.rect[3]);
-        if !on_header
-            || !caps.is_native
-            || caps.is_mobile
-            || self.state.snapshot.display_mode == DisplayMode::Fullscreen
-        {
-            return Vec::new();
+        if part.items.iter().any(|item| item.node.id == "hub_header") && self.on_window_header(y) {
+            return self.press_header(x, y);
         }
+        Vec::new()
+    }
+
+    /// Whether the hub's header is that high, and the window's to be moved by.
+    fn on_window_header(&self, y: f32) -> bool {
+        let caps = self.state.snapshot.capabilities;
+        let mut items = self.scene.parts.iter().flat_map(|part| &part.items);
+        let header = items.find(|item| item.node.id == "hub_header");
+        header.is_some_and(|item| y <= item.rect[1] + item.rect[3])
+            && caps.is_native
+            && !caps.is_mobile
+            && self.state.snapshot.display_mode != DisplayMode::Fullscreen
+    }
+
+    /// Presses the window's header: it is moved by it, and pressed twice it is maximized.
+    fn press_header(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
         let twice = self.header_pressed.is_some_and(|(at, px, py)| {
             self.elapsed_ms.saturating_sub(at) <= 450 && (x - px).hypot(y - py) <= DRAG_AFTER
         });

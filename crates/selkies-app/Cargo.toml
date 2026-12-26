@@ -55,6 +55,9 @@ glutin = "0.32.3"
 glutin-winit = "0.5.0"
 glow = "0.16"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 winit = { version = "0.30.13", features = ["android-native-activity"] }
