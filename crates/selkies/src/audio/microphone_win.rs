@@ -22,6 +22,7 @@
 //! [`MicWrite::Refused`], when the settings lock the microphone off or it has nowhere to go.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 use pcmflux::{AudioPlayback, AudioPlaybackSettings};
@@ -40,6 +41,10 @@ pub fn microphone_playback_settings() -> AudioPlaybackSettings {
         ..AudioPlaybackSettings::default()
     }
 }
+
+/// How long after a playback that did not start or that failed the next packet opens another. There
+/// are fifty a second, and a host without a sound device refuses each.
+const RETRY: Duration = Duration::from_secs(2);
 
 /// Why a playback did not start.
 enum NoPlayback {
@@ -70,8 +75,8 @@ pub enum MicWrite {
     Written,
     /// The microphone is off for this session: the settings lock it off, or it has nowhere to go.
     Refused,
-    /// Dropped for now: an empty packet, a playback that failed to start (retried on the
-    /// next packet), or one that failed mid-stream and reopens on the next packet.
+    /// Dropped for now: an empty packet, or a playback that failed to start or mid-stream, which
+    /// a packet opens again after a moment.
     Skipped,
 }
 
@@ -80,6 +85,7 @@ pub struct MicrophoneUplink {
     engine: Arc<AudioEngine>,
     peer: String,
     playback: Option<Arc<AudioPlayback>>,
+    retry_at: Option<Instant>,
     /// The only endpoint is the one that is recorded.
     echoes: bool,
 }
@@ -92,6 +98,7 @@ impl MicrophoneUplink {
             engine,
             peer: peer.to_string(),
             playback: None,
+            retry_at: None,
             echoes: false,
         }
     }
@@ -148,8 +155,10 @@ impl MicrophoneUplink {
             return MicWrite::Skipped;
         }
         if self.playback.is_none() {
-            // Published only after a successful start, so a failed one is retried on the next
-            // packet.
+            if self.retry_at.is_some_and(|at| Instant::now() < at) {
+                return MicWrite::Skipped;
+            }
+            // Published only after a successful start, so a failed one is tried again.
             let playback = Arc::new(AudioPlayback::new());
             let (starting, captured, channels) = (
                 playback.clone(),
@@ -171,6 +180,7 @@ impl MicrophoneUplink {
                 }
                 Err(NoPlayback::Failed(e)) => {
                     error!(target: "audio", "Rust mic playback error: {e}");
+                    self.retry_at = Some(Instant::now() + RETRY);
                     return MicWrite::Skipped;
                 }
             }
@@ -182,7 +192,8 @@ impl MicrophoneUplink {
             Ok(()) => MicWrite::Written,
             Err(e) => {
                 error!(target: "audio", "Rust mic playback error: {e}");
-                // Torn down so the next packet reopens a fresh stream.
+                self.retry_at = Some(Instant::now() + RETRY);
+                // Torn down, for a later packet to open a fresh stream.
                 if let Some(dead) = self.playback.take() {
                     let _ = tokio::task::spawn_blocking(move || dead.stop()).await;
                 }
@@ -216,6 +227,17 @@ mod tests {
         let s = microphone_playback_settings();
         assert_eq!((s.sample_rate, s.channels, s.latency_ms), (24000, 1, 40));
         assert!(s.validate().is_ok());
+    }
+
+    /// A device nobody has is asked for once and not with every packet.
+    #[tokio::test]
+    async fn a_playback_that_does_not_start_is_left_alone_for_a_moment() {
+        install_test_settings();
+        let engine = AudioEngine::new(Framing::Headered);
+        let mut uplink = MicrophoneUplink::new(engine, "test-peer");
+        uplink.retry_at = Some(Instant::now() + RETRY);
+        assert_eq!(uplink.write(&[0xfc, 0xff, 0xfe]).await, MicWrite::Skipped);
+        assert!(uplink.playback.is_none(), "not opened");
     }
 
     #[tokio::test]
