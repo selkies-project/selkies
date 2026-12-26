@@ -1458,7 +1458,7 @@ mod tests {
     /// A sender faster than the allowance has the window at zero as the allowance moves, and as
     /// its session leaves: what it still has to send arrives all the same. Only a kernel that
     /// keeps a window closed whose clamp is set there (Linux 5.15 to 6.6) can hold it up; that
-    /// the clamp is left alone is read on every one.
+    /// the clamp is left alone, or raised past the one found, is read on every one.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_window_that_stands_at_zero_opens_again_after_a_hold_and_a_release() {
@@ -1469,6 +1469,7 @@ mod tests {
         for released in [false, true] {
             let (fd, mut far, mut near) = connection();
             let clamp = || socket_option(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP);
+            let found = clamp();
             let mut window = Window::of(fd).expect("a TCP socket");
             window.hold(100_000);
             near.set_nonblocking(true).expect("a mode");
@@ -1494,7 +1495,12 @@ mod tests {
             while sent > 0 {
                 sent -= far.read(&mut into).expect("the window opens again");
             }
-            assert!(released || after == before, "set on a closed window");
+            let left = if released {
+                after > found
+            } else {
+                after == before
+            };
+            assert!(left, "set on a closed window");
         }
     }
 
