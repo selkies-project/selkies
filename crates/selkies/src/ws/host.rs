@@ -380,9 +380,10 @@ pub trait Webcam: Send + Sync {
     /// read-only viewers may not, and nobody may when it is locked off.
     fn uplink_allowed(&self, is_viewer: bool, collaborator: bool) -> bool;
 
-    /// Hand one whole `0x06` message to the camera with its payload sliced in place, never
-    /// copied; whether the camera wants a key frame, or `None` when the frame was not taken.
-    async fn push(&self, message: Bytes) -> Option<bool>;
+    /// Hand one whole `0x06` message of `page` to the camera with its payload sliced in place,
+    /// never copied; whether the camera wants a key frame, or `None` when the frame was not taken,
+    /// as while the camera shows another page's.
+    async fn push(&self, page: &str, message: Bytes) -> Option<bool>;
 
     /// Attach `port` to every demand watch the settings turn on and re-route the answer.
     async fn demand_sync(&self, port: Arc<dyn DemandTransport>);

@@ -259,9 +259,12 @@ impl Webcam for SharedWebcam {
         webcam_uplink_allowed(role)
     }
 
-    async fn push(&self, message: Bytes) -> Option<bool> {
+    async fn push(&self, page: &str, message: Bytes) -> Option<bool> {
         let frame = WebcamFrame::parse(&message)?;
         let camera = shared_webcam();
+        if !camera.takes(page) {
+            return None;
+        }
         if camera.needs_ensure(Some(frame.codec)) {
             camera.ensure(Some(frame.codec)).await?;
         }

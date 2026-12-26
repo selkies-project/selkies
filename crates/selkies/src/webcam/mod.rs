@@ -31,6 +31,9 @@
 //! none. It is taken out again once no page has sent a picture for [`IDLE`], as a camera that is
 //! unplugged, unless pages are asked on demand, which takes a camera that is there.
 //!
+//! The pictures are one page's at a time ([`VirtualWebcam::takes`]), since every page that captures
+//! sends here and one decoder makes a mixture of two encoders' frames.
+//!
 //! The WebSocket carries one encoded frame per `0x06` message: opcode, codec id, flags,
 //! payload ([`WebcamFrame::parse`]). Besides the keyframe bit the flags byte carries the
 //! frame's upright transform, which the client's encoder leaves out of the bitstream: bits 1-2
@@ -48,6 +51,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use log::{error, info};
+use pixelflux::webcam::decode::{Codec, sniff_keyframe};
 use pixelflux::webcam::{VirtualCamera, VirtualCameraSettings};
 
 use crate::core::Role;
@@ -222,6 +226,8 @@ fn is_mjpeg_format(name: &str) -> bool {
 /// every frame.
 pub const REFORMAT_RECHECK: Duration = Duration::from_secs(5);
 
+/// How long after its last picture a page keeps the camera from the others.
+pub const HOLD: Duration = demand::WEBCAM_RELEASE;
 /// How long after the last picture of a page the camera of a Windows host stays: a page that is
 /// loaded again, or reconnects, is back within it.
 pub const IDLE: Duration = Duration::from_secs(10);
@@ -330,12 +336,20 @@ struct DeviceWalk {
     checked_at: Option<Instant>,
 }
 
+/// The page whose pictures the camera shows.
+struct Shown {
+    page: demand::Page,
+    last: Instant,
+    /// Whether a key frame of it came.
+    keyed: bool,
+}
+
 /// Lazy owner of the process-wide `pixelflux` virtual camera.
 ///
 /// The camera is started on the first frame rather than at server start, so sessions that
 /// never enable the webcam pay nothing; a start failure is logged once and retried on a later
 /// frame. The hot path, [`VirtualWebcam::push`] and [`VirtualWebcam::needs_ensure`] on a
-/// running camera, takes one read lock and no allocation.
+/// running camera, takes a few uncontended locks and no allocation.
 pub struct VirtualWebcam {
     config: ConfigSource,
     cam: RwLock<Option<Arc<VirtualCamera>>>,
@@ -344,6 +358,7 @@ pub struct VirtualWebcam {
     reformat_blocked_logged: AtomicBool,
     reformat_next_check: Mutex<Option<Instant>>,
     device_walk: Mutex<DeviceWalk>,
+    shown: Mutex<Option<Shown>>,
     /// When the last picture came, kept only where the camera ends without one.
     last_push: Mutex<Option<Instant>>,
     /// Until when a start is not tried again.
@@ -375,6 +390,7 @@ impl VirtualWebcam {
             reformat_blocked_logged: AtomicBool::new(false),
             reformat_next_check: Mutex::new(None),
             device_walk: Mutex::new(DeviceWalk::default()),
+            shown: Mutex::new(None),
             last_push: Mutex::new(None),
             next_start: Mutex::new(None),
             lock: tokio::sync::Mutex::new(()),
@@ -585,9 +601,43 @@ impl VirtualWebcam {
         Some(cam)
     }
 
+    /// Whether the camera takes a picture `page` sends now: any page's until one sends, and then
+    /// that one's alone until it has sent nothing for [`HOLD`].
+    pub fn takes(&self, page: &str) -> bool {
+        self.takes_at(page, Instant::now())
+    }
+
+    /// [`Self::takes`] at the time `now`.
+    fn takes_at(&self, page: &str, now: Instant) -> bool {
+        let mut shown = lock(&self.shown);
+        match &mut *shown {
+            Some(shown) if shown.page == page => shown.last = now,
+            Some(shown) if now.duration_since(shown.last) < HOLD => return false,
+            other => {
+                *other = Some(Shown {
+                    page: page.to_string(),
+                    last: now,
+                    keyed: false,
+                });
+            }
+        }
+        true
+    }
+
+    /// Whether the decoder can read this frame of the page the camera shows: not before a key
+    /// frame of that page, since what the decoder has until then is another's.
+    fn readable(&self, data: &[u8], codec: u32, keyframe: bool) -> bool {
+        let key = || Codec::from_id(codec).and_then(|codec| sniff_keyframe(codec, data));
+        lock(&self.shown).as_mut().is_none_or(|shown| {
+            shown.keyed = shown.keyed || keyframe || key() == Some(true);
+            shown.keyed
+        })
+    }
+
     /// Hands one encoded frame to the camera; returns its flags (the `KEYFRAME_WANTED` bit).
     ///
-    /// A camera that is not running yet (`ensure` pending) drops the frame silently.
+    /// A camera that is not running yet (`ensure` pending) drops the frame silently. Whose frame
+    /// it is, the caller has settled with [`Self::takes`].
     ///
     /// Args:
     ///     rotation: Clockwise degrees (0/90/180/270) that make the decoded frame upright.
@@ -598,6 +648,9 @@ impl VirtualWebcam {
         };
         if let Some(last) = &mut *lock(&self.last_push) {
             *last = Instant::now();
+        }
+        if !self.readable(data, codec, keyframe) {
+            return VirtualCamera::KEYFRAME_WANTED;
         }
         match cam.push(data, codec, keyframe, rotation, flip) {
             Ok(flags) => flags,
@@ -833,6 +886,37 @@ mod tests {
         assert!(VirtualWebcam::keyframe_wanted(
             VirtualCamera::KEYFRAME_WANTED
         ));
+        cam.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_camera_shows_one_page_until_it_stops() {
+        let cam = test_webcam(&test_socket_dir("pages"), "auto");
+        let camera = cam.ensure(Some(CODEC_H264)).await.expect("camera started");
+        let decoded = || camera.stats().pushed;
+        let send = |page: &str, keyframe, at| {
+            cam.takes_at(page, at).then(|| {
+                VirtualWebcam::keyframe_wanted(cam.push(b"x", CODEC_H264, keyframe, 0, false))
+            })
+        };
+        let start = Instant::now();
+        assert!(send("first", true, start).is_some());
+        assert_eq!(send("second", true, start + HOLD / 2), None);
+        assert!(send("first", false, start + HOLD / 2).is_some());
+        assert_eq!(send("second", true, start + HOLD), None);
+        assert_eq!(decoded(), 2, "the first page's frames alone");
+
+        let stopped = start + HOLD * 3 / 2;
+        assert_eq!(
+            send("second", false, stopped),
+            Some(true),
+            "it takes over with a key frame"
+        );
+        assert_eq!(decoded(), 2);
+        assert!(send("second", true, stopped).is_some());
+        assert!(send("second", false, stopped).is_some());
+        assert_eq!(send("first", true, stopped), None);
+        assert_eq!(decoded(), 4);
         cam.stop().await;
     }
 

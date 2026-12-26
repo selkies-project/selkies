@@ -726,7 +726,8 @@ impl Connection {
         if data.len() <= WEBCAM_HEADER_LEN {
             return;
         }
-        if self.service.deps.webcam.push(data).await == Some(true) {
+        let page = self.client.id.to_string();
+        if self.service.deps.webcam.push(&page, data).await == Some(true) {
             self.client.reply(Frame::text("WEBCAM_KEYFRAME"));
         }
     }

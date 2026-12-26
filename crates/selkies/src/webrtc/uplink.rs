@@ -210,6 +210,9 @@ fn on_webcam(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
         let Some(codec) = codec.filter(|_| !frame.data.is_empty()) else {
             return;
         };
+        if !webcam.takes(peer) {
+            return;
+        }
         if state.codec.as_deref() != Some(name) {
             state.codec = Some(name.to_string());
             info!(target: "webcam", "Webcam uplink carries {name}.");
