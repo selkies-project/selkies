@@ -310,6 +310,11 @@ impl Drop for H264EncoderWrapper {
     }
 }
 
+/// The threads x264 paces a frame for at a constant rate, however many slices it codes one in
+/// (`H264EncoderWrapper::new`).
+#[cfg(feature = "gpl")]
+const X264_RATE_THREADS: i32 = 4;
+
 #[cfg(feature = "gpl")]
 impl H264EncoderWrapper {
     /// Open an x264 encoder tuned for real-time screen streaming, or `None` on failure.
@@ -362,6 +367,12 @@ impl H264EncoderWrapper {
     /// 8. **`frame_num`**: x264 counts it in sixteen values for that buffer, and a loss covering
     ///    the frame where it wraps costs a key frame (`ReferenceWindow`), so the stream carries it
     ///    a byte wider (`WideFrameNum`): 4096 values, one such frame in 68 s at 60 fps.
+    /// 9. **More than four slices**: at a constant rate each slice may run over its plan by a share
+    ///    of the free buffer, which x264 divides by its threads, so in eight a page at rest was
+    ///    sharpened in one large frame and two empty ones in turn. The rate tolerance, a factor on
+    ///    that share, grows with the slices, and each may run over by what one of four may
+    ///    (`X264_RATE_THREADS`). Without it a page at rest at 5120x2880 and 20 Mbit/s in 4:4:4 stood
+    ///    1 dB lower after ten seconds than in four slices.
     ///
     /// The `x264_encoder_open` call is serialized under `X264_OPEN_CLOSE_LOCK` because it mutates
     /// libx264 global state.
@@ -572,6 +583,9 @@ impl H264EncoderWrapper {
             param.analyse.i_me_range = x264_me_range();
 
             param.i_threads = threads;
+            if threads > X264_RATE_THREADS {
+                param.rc.f_rate_tolerance = threads as f32 / X264_RATE_THREADS as f32;
+            }
             param.b_repeat_headers = 1;
             param.b_annexb = 1;
             param.i_log_level = codec_sys::x264::X264_LOG_NONE;
@@ -2259,11 +2273,11 @@ pub fn encode_cpu_from(
     // OpenH264 sizes its own buffer, so only x264 reads the VBV.
     #[cfg_attr(not(feature = "gpl"), allow(unused_variables))]
     let (video_bitrate, video_vbv) = rate_control(settings);
-    #[cfg(feature = "gpl")]
-    let cleanup_vbv = cleanup_vbv_kbit(settings, video_bitrate).max(video_vbv);
     // x264 runs the H.264 thread policy, as OpenH264 does internally.
     #[cfg(feature = "gpl")]
     let h264_threads = crate::encoders::session::h264_fullframe_threads(settings, width, height);
+    #[cfg(feature = "gpl")]
+    let cleanup_vbv = cleanup_vbv_kbit(settings, video_bitrate, h264_threads).max(video_vbv);
     // A frame of x264's slices, one a thread, that refines nothing.
     #[cfg(feature = "gpl")]
     let empty_bytes = crate::encoders::codec::VIDEO_HEADER_LEN
@@ -3111,10 +3125,13 @@ pub fn stripe_count(height: i32, codec: Codec) -> usize {
 #[cfg(feature = "gpl")]
 const CLEANUP_VBV_FRAMES: f64 = 4.0;
 
-/// The buffer, in kbit, of an x264 session at `bitrate_kbps` while it is cleaned up
-/// (`CLEANUP_VBV_FRAMES`).
+/// The buffer, in kbit, of an x264 session of `threads` slices at `bitrate_kbps` while it is
+/// cleaned up (`CLEANUP_VBV_FRAMES`), smaller by as much as the slices are more than
+/// `X264_RATE_THREADS`: each may run over its plan by what one of four may, and together they go
+/// as many times further past it. In the whole buffer a 3840x2160 page at rest at 8 Mbit/s in
+/// 4:4:4 queued for up to 95 ms on a link of that rate in eight slices and 48 in four.
 #[cfg(feature = "gpl")]
-fn cleanup_vbv_kbit(settings: &CaptureSettings, bitrate_kbps: i32) -> i32 {
+fn cleanup_vbv_kbit(settings: &CaptureSettings, bitrate_kbps: i32, threads: i32) -> i32 {
     let frames = crate::encoders::vbv_bits(
         (bitrate_kbps as u32).saturating_mul(1000),
         settings.target_fps,
@@ -3123,7 +3140,8 @@ fn cleanup_vbv_kbit(settings: &CaptureSettings, bitrate_kbps: i32) -> i32 {
     ) / 1000;
     let seconds =
         (f64::from(bitrate_kbps.max(0)) * crate::pipeline::CLEANUP_FRAME_S).round() as u32;
-    frames.max(seconds).max(1) as i32
+    let most = frames.max(seconds).max(1) as i32;
+    most.saturating_mul(X264_RATE_THREADS) / threads.max(X264_RATE_THREADS)
 }
 
 /// Frames of the target a constant-rate x264 session is given as its buffer where the caller
@@ -4848,7 +4866,7 @@ mod qp_bound_sweep {
         let mut picture = vec![0u8; W * H];
         for i in 0..SCROLL + STILL {
             if i == SCROLL {
-                enc.reconfigure_rate(KBPS, super::cleanup_vbv_kbit(&settings, KBPS), 60.0);
+                enc.reconfigure_rate(KBPS, super::cleanup_vbv_kbit(&settings, KBPS, 4), 60.0);
             }
             let y = if i < SCROLL {
                 text_luma(i)
@@ -4877,6 +4895,74 @@ mod qp_bound_sweep {
         }
         let psnr = mean_psnr(std::slice::from_ref(&picture), std::slice::from_ref(&still));
         assert!(psnr > 35.0, "a still screen refined to {psnr:.1} dB");
+    }
+
+    /// A page that comes to rest at a constant rate is sharpened in frames no larger in eight slices
+    /// than in four. The tenth largest is read: how far the slices run over their plans also turns
+    /// on when each is coded, and on a busy machine a few frames come out larger.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_paces_a_still_screen_in_eight_slices_as_in_four() {
+        const KBPS: i32 = 500;
+        const SCROLL: usize = 30;
+        const STILL: usize = 600;
+        let settings = CaptureSettings {
+            target_fps: 60.0,
+            video_cbr_mode: true,
+            video_bitrate_kbps: KBPS,
+            ..Default::default()
+        };
+        let (_, session_vbv) = super::rate_control(&settings);
+        let (u, v) = (vec![128u8; W * H / 4], vec![128u8; W * H / 4]);
+        let still = text_luma(SCROLL);
+        // Bytes of the tenth largest frame once the scroll is out.
+        let large = |threads: i32| {
+            let mut enc = H264EncoderWrapper::new(
+                W as i32,
+                H as i32,
+                25,
+                false,
+                60.0,
+                threads,
+                true,
+                KBPS,
+                session_vbv,
+                0,
+                0,
+            )
+            .expect("x264 init");
+            let mut sizes = Vec::with_capacity(STILL);
+            for i in 0..SCROLL + STILL {
+                if i == SCROLL {
+                    let vbv = super::cleanup_vbv_kbit(&settings, KBPS, threads).max(session_vbv);
+                    enc.reconfigure_rate(KBPS, vbv, 60.0);
+                }
+                let scrolled = (i < SCROLL).then(|| text_luma(i));
+                let mut out = Vec::new();
+                enc.encode_with_headers(
+                    scrolled.as_ref().unwrap_or(&still),
+                    &u,
+                    &v,
+                    W as i32,
+                    (W / 2) as i32,
+                    (W / 2) as i32,
+                    i as u16,
+                    i == 0,
+                    true,
+                    &mut out,
+                );
+                if i >= SCROLL + 15 {
+                    sizes.push(out.len());
+                }
+            }
+            sizes.sort_unstable();
+            sizes[sizes.len() - 10]
+        };
+        let (four, eight) = (large(4), large(8));
+        assert!(
+            eight * 10 < four * 13,
+            "a page at rest takes frames of {eight} bytes in eight slices and of {four} in four"
+        );
     }
 
     /// A rate and a floor moved before the same frame both reach it: x264 stages a reconfigure on
