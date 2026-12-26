@@ -21,6 +21,8 @@
 //! question only from a peer that has a clipboard, so the bridge says that it has one even where
 //! none is carried; what the guest copies is then neither asked for nor taken.
 
+use std::collections::VecDeque;
+
 use bytes::Bytes;
 
 use super::protocol::{
@@ -32,8 +34,9 @@ const CLIPBOARD: u8 = 0;
 /// The selection nobody uses, asked for to hear how far the agent is with a file.
 const SECONDARY: u8 = 2;
 /// How much of a file goes before the agent is asked how far it is, and how many answers may be
-/// out. It logs a line for each.
-const ASK_AFTER: u64 = 64 * 1024 * 1024;
+/// out. It logs a line for each. What is copied on the host waits behind as much of the file, so
+/// that is no more than a slow disk writes in a second or two.
+const ASK_AFTER: u64 = 8 * 1024 * 1024;
 const MOST_ASKED: u8 = 2;
 /// Unwritten messages past which nothing more is read, as the guest is not reading either.
 const CONGESTED: usize = 8;
@@ -92,6 +95,8 @@ pub enum Event {
     Copied(Option<Copied>),
     /// The agent is further with the file under way.
     Further,
+    /// The agent took the host's copy, which was behind the file.
+    Offered,
     /// The file under way ended: the guest has it, or does not for the reason given.
     File(Result<(), &'static str>),
 }
@@ -101,6 +106,15 @@ enum Owner {
     None,
     Host,
     Guest,
+}
+
+/// What the agent was asked for the unused selection behind, and answers in turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    /// Bytes of the file with this id.
+    File(u32),
+    /// The host's copy.
+    Copy,
 }
 
 /// The file under way.
@@ -144,6 +158,8 @@ pub struct Peer {
     offered: Option<Copied>,
     /// What the guest was asked for.
     asked: Option<Kind>,
+    /// The answers that are out for the selection nobody uses.
+    behind: VecDeque<Behind>,
     file: Option<File>,
     files: u32,
 }
@@ -162,6 +178,7 @@ impl Peer {
             host: None,
             offered: None,
             asked: None,
+            behind: VecDeque::new(),
             file: None,
             files: 0,
         };
@@ -232,9 +249,14 @@ impl Peer {
                 selection: SECONDARY,
                 ..
             } => {
-                if let Some(file) = self.file.as_mut().filter(|file| file.out > 0) {
-                    file.out -= 1;
-                    events.push(Event::Further);
+                let file = self.file.as_mut().filter(|file| file.out > 0);
+                match (self.behind.pop_front(), file) {
+                    (Some(Behind::Copy), _) => events.push(Event::Offered),
+                    (Some(Behind::File(id)), Some(file)) if id == file.id => {
+                        file.out -= 1;
+                        events.push(Event::Further);
+                    }
+                    _ => {}
                 }
             }
             _ if !self.clipboard => {}
@@ -317,6 +339,7 @@ impl Peer {
         self.unanswered = self.unanswered.saturating_add(1);
         self.owner = Owner::None;
         self.asked = None;
+        self.behind.clear();
         let fields = [1_u32.to_le_bytes(), can.0.to_le_bytes()].concat();
         self.writer.push(kind::CAPABILITIES, &fields, Bytes::new());
     }
@@ -367,19 +390,41 @@ impl Peer {
         self.host = copied;
     }
 
-    /// The host's clipboard now has `copied`, or nothing that is carried.
-    pub fn copied(&mut self, copied: Option<Copied>) {
+    /// The host's clipboard now has `copied`, or nothing that is carried. Whether the agent says
+    /// when it has heard of that ([`Event::Offered`]), as it does behind a file.
+    pub fn copied(&mut self, copied: Option<Copied>) -> bool {
         self.host = copied.filter(|copied| copied.data.len() <= MAX_COPY);
         self.offered = None;
         if !(self.ready() && self.clipboard) {
-            return;
+            return false;
         }
         if self.host.is_some() {
             self.grab();
         } else if self.owner == Owner::Host {
             self.owner = Owner::None;
             self.about(CLIPBOARD, kind::RELEASE, None, Bytes::new());
+        } else {
+            return false;
         }
+        let behind = self
+            .file
+            .as_ref()
+            .is_some_and(|file| file.says && file.begun);
+        if behind {
+            self.ask_behind(Behind::Copy);
+        }
+        behind
+    }
+
+    /// Asks for the selection nobody uses, to hear when the agent has come to here.
+    fn ask_behind(&mut self, what: Behind) {
+        self.behind.push_back(what);
+        self.about(
+            SECONDARY,
+            kind::REQUEST,
+            Some(Kind::Text as u32),
+            Bytes::new(),
+        );
     }
 
     /// Moves the guest's pointer.
@@ -461,10 +506,10 @@ impl Peer {
             file.since = 0;
             file.out += 1;
         }
+        let id = file.id;
         self.writer.push(kind::FILE_DATA, &fields, data);
         if ask {
-            let text = Some(Kind::Text as u32);
-            self.about(SECONDARY, kind::REQUEST, text, Bytes::new());
+            self.ask_behind(Behind::File(id));
         }
     }
 
@@ -475,6 +520,7 @@ impl Peer {
             return false;
         };
         (file.says, file.out) = (false, 0);
+        self.behind.clear();
         true
     }
 
@@ -899,19 +945,30 @@ mod tests {
             peer
         };
         let mut peer = start(true, LINUX);
-        assert_eq!(pass(&mut peer), 128);
+        assert_eq!(pass(&mut peer), 16);
         // The answer to a paste is another's.
         say(&mut peer, kind::CLIPBOARD, &[0, 0], b"");
         assert_eq!(pass(&mut peer), 0);
         say(&mut peer, kind::CLIPBOARD, &[2, 0], b"");
-        assert_eq!(pass(&mut peer), 64);
+        assert_eq!(pass(&mut peer), 8);
         // One that never answers does not end it.
         assert!(peer.go_on() && !peer.go_on());
         assert_eq!(pass(&mut peer), 1000);
         // An agent that is one program takes no more than it writes.
         assert_eq!(pass(&mut start(true, WINDOWS)), 1000);
         // Nor is a clipboard that is off a reason to fill a guest's memory.
-        assert_eq!(pass(&mut start(false, LINUX)), 128);
+        assert_eq!(pass(&mut start(false, LINUX)), 16);
+
+        // A copy behind it is heard of in its turn, and only there.
+        let mut peer = start(true, LINUX);
+        assert!(!peer.copied(Some(text("before any of it"))));
+        peer.write(&mut Vec::new(), usize::MAX);
+        assert_eq!(pass(&mut peer), 16);
+        assert!(peer.copied(Some(text("behind"))));
+        for expected in [Event::Further, Event::Further, Event::Offered] {
+            assert_eq!(say(&mut peer, kind::CLIPBOARD, &[2, 0], b""), [expected]);
+        }
+        assert_eq!(say(&mut peer, kind::CLIPBOARD, &[2, 0], b""), []);
     }
 
     #[test]

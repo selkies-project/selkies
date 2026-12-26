@@ -1200,6 +1200,7 @@ impl InputDriver {
             InputEvent::Clipboard(event) => {
                 if let Some(agent) = self.agent.as_ref() {
                     agent.copied(event);
+                    agent.heard_of_copy().await;
                     tokio::time::sleep(GUEST_SETTLE).await;
                 } else if let Some(bridge) = self.clipboard.as_ref()
                     && let Err(error) = bridge.handle_wayland_event(event).await
