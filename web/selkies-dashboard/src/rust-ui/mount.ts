@@ -268,9 +268,10 @@ function readVisualViewportBox(): {
 /**
  * Mounts the pure-Rust WebAssembly UI overlay into `dashboardRoot`.
  * @param dashboardRoot `#dashboard-root` container created by `main.tsx`.
+ * @param onOpen Called when the interface opens, and when it shuts.
  * @returns Handle whose `dispose()` removes the overlay and all listeners.
  */
-export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRustUi> {
+export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boolean) => void): Promise<MountedRustUi> {
   const initialBox = readVisualViewportBox();
   const canvas = document.createElement('canvas');
   canvas.id = 'selkies-rust-ui-canvas';
@@ -564,6 +565,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement): Promise<MountedRu
       spoken.sync();
     },
     onCaptureChange: (captured) => {
+      onOpen(captured);
       syncRootTouchAction(captured);
       syncGamepadPolling();
     },

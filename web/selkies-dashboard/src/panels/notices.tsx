@@ -160,3 +160,13 @@ export function ConnectionIndicator() {
     </div>
   );
 }
+
+/** The mark and the toaster together, where the page draws them itself. */
+export function PageNotices() {
+  return (
+    <>
+      <ConnectionIndicator />
+      <Toaster />
+    </>
+  );
+}

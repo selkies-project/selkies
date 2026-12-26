@@ -24,6 +24,9 @@ use crate::icons::ui as icon;
 use crate::state::{PageTool, UiState};
 use crate::tree::{Act, Node, Tone, What, clean};
 
+/// How many notices show at once.
+const MOST_NOTICES: usize = 4;
+
 /// One of the views the panels are split over.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum View {

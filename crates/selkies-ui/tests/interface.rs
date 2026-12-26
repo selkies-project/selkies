@@ -16,7 +16,7 @@ use selkies_ui::layout::{Ground, Placed};
 use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
-use selkies_ui::state::FileEntry;
+use selkies_ui::state::{CertificateAsk, FileEntry};
 use serde_json::{Value, json};
 
 const LOOKS: [UiShellId; 4] = UiShellId::ALL;
@@ -403,4 +403,78 @@ fn more_contrast_leaves_no_text_soft_and_nothing_to_see_through() {
             }
         }
     }
+}
+
+/// An interface that asks about a certificate.
+fn asked(look: UiShellId, metrics: DisplayMetrics, changed: bool) -> SelkiesUi {
+    let mut ui = open(look, metrics);
+    ui.state.certificate = Some(CertificateAsk {
+        address: "desk.example:8443".to_owned(),
+        fingerprint: format!("sha256:{}", "0a1b2c3d".repeat(8)),
+        changed,
+        sure: false,
+    });
+    ui.rebuild();
+    ui
+}
+
+/// The answers to the question among the commands.
+fn answers(commands: &[UiCommand]) -> Vec<Value> {
+    set(commands, "certificate").into_iter().collect()
+}
+
+#[test]
+fn a_certificate_is_asked_about_whole_on_every_device_and_refused_by_default() {
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            for changed in [false, true] {
+                let place = format!("{look} {} changed={changed}", preset.as_str());
+                let mut ui = asked(look, preset.metrics(), changed);
+                let shown: String = (0..4)
+                    .filter_map(|line| ui.scene().find(&format!("certificate:line:{line}")))
+                    .map(|item| item.node.name.replace(':', ""))
+                    .collect();
+                assert_eq!(shown, "0A1B2C3D".repeat(8), "{place}");
+                let cut = [LayoutLintKind::FocusOccluded];
+                let found = ui.inspect().lints();
+                let found = found.iter().find(|lint| !cut.contains(&lint.kind));
+                assert!(found.is_none(), "{place}: {found:?}");
+
+                assert_eq!(
+                    ui.focused_id.as_deref(),
+                    Some("certificate:cancel"),
+                    "{place}"
+                );
+                for refuse in [KeyCode::Enter, KeyCode::Space, KeyCode::Escape] {
+                    assert_eq!(answers(&key(&mut ui, refuse)), [json!("cancel")], "{place}");
+                }
+                assert_eq!(answers(&press(&mut ui, "modal:close")), [json!("cancel")]);
+                // What is under it can neither be pressed nor reached.
+                let under = ui
+                    .scene()
+                    .open()
+                    .find(|item| item.node.id.starts_with("tab:"));
+                assert!(under.is_none(), "{place}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_certificate_is_trusted_only_after_a_second_step() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let mut ui = asked(UiShellId::Aura, metrics, false);
+    assert_eq!(
+        answers(&press(&mut ui, "certificate:trust")),
+        [json!("trust")]
+    );
+
+    let mut ui = asked(UiShellId::Aura, metrics, true);
+    let trust = |ui: &mut SelkiesUi| {
+        let id = "certificate:trust".to_owned();
+        answers(&ui.handle_input(&UiInput::Use { id }))
+    };
+    assert!(trust(&mut ui).is_empty(), "not at once");
+    let _ = press(&mut ui, "certificate:sure");
+    assert_eq!(trust(&mut ui), [json!("trust")]);
 }

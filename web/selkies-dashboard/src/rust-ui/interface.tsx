@@ -16,12 +16,16 @@ import { useHideOnBlur } from "@/state/hide-on-blur";
 import { useMediaPlayer, usePlayerChoices } from "@/state/media-player";
 import { useSettings } from "@/state/settings-context";
 import { useDisplayChoices } from "@/panels/tools";
+import { VirtualKeyboardButton } from "@/panels/gamepads";
+import { PageNotices } from "@/panels/notices";
+import { usePageNotices } from "./page-notices";
 import { mountRustUi, type MountedRustUi } from "./mount";
 
 /** Mounts the interface and hands it the state after every render. */
 export default function RustInterface() {
   const place = React.useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = React.useState<MountedRustUi | null>(null);
+  const [open, setOpen] = React.useState(false);
   const { resolvedTheme, setTheme } = useTheme();
   const session = {
     dashboard: useDashboard(),
@@ -30,6 +34,7 @@ export default function RustInterface() {
     player: useMediaPlayer(),
     players: usePlayerChoices(),
     displays: useDisplayChoices(),
+    notices: usePageNotices(mounted !== null),
     dark: resolvedTheme === "dark",
     setTheme,
   };
@@ -38,7 +43,7 @@ export default function RustInterface() {
     if (!place.current) return undefined;
     let gone = false;
     let held: MountedRustUi | null = null;
-    mountRustUi(place.current).then((made) => {
+    mountRustUi(place.current, setOpen).then((made) => {
       if (gone) {
         made.dispose();
         return;
@@ -56,8 +61,14 @@ export default function RustInterface() {
   React.useEffect(() => { mounted?.update(session); });
 
   return (
-    <div ref={place}>
-      <div id={TOUCH_GAMEPAD_HOST_DIV_ID} />
-    </div>
+    <>
+      <div ref={place}>
+        <div id={TOUCH_GAMEPAD_HOST_DIV_ID} />
+      </div>
+      {/* Kept while it is not seen, so that it is where it was dragged to once the interface shuts. */}
+      <div hidden={open}><VirtualKeyboardButton /></div>
+      {/* Until the interface is there to draw them, and where it does not start at all. */}
+      {!mounted && <PageNotices />}
+    </>
   );
 }

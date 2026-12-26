@@ -224,6 +224,9 @@ impl SelkiesUi {
         if !self.state.open_list.is_empty() {
             return format!("list:{}", self.state.open_list);
         }
+        if let Some(asked) = &self.state.certificate {
+            return format!("certificate:{}", asked.fingerprint);
+        }
         if let Some(asked) = self.state.file_prompts.first() {
             return format!("prompt:{}", asked.id);
         }
@@ -287,6 +290,9 @@ impl SelkiesUi {
             |item: &Placed| !matches!(item.node.id.as_str(), "modal:close" | "close_dashboard");
         self.focused_id = if front.is_empty() {
             None
+        } else if front.starts_with("certificate:") {
+            // What a key pressed for something else may do is to leave it untrusted.
+            first(&|item: &Placed| item.node.id == "certificate:cancel")
         } else if front.starts_with("list:") {
             first(&picked).or_else(|| first(&body))
         } else if matches!(front.as_str(), "open" | "hub") {
@@ -1160,6 +1166,11 @@ impl SelkiesUi {
         let state = &mut self.state;
         if !state.open_list.is_empty() {
             state.open_list.clear();
+        } else if state.certificate.is_some() {
+            // Beside the question nothing is answered either.
+            if !beside {
+                return vec![act::refuse_certificate()];
+            }
         } else if let Some(asked) = state.file_prompts.first() {
             // An application waits for the answer: beside its question nothing is answered.
             if !beside {

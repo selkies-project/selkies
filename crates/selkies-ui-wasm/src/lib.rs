@@ -36,9 +36,9 @@ use selkies_ui::runtime::{CursorKind, HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     ActivatorEdge, AppEntry, AppJobInfo, AudioDeviceEntry, AudioDevicesState, ClipboardState,
-    Device, FileEntry, GamepadSnapshot, MediaPlayerInfo, ModalKind, PageFigures, PageTool,
-    StatsOverlayMode, StreamPipelineInfo, TelemetrySample, ToastLevel, Told, TouchGamepadProfile,
-    UiState, ViewerGrantEntry,
+    Device, FileEntry, GamepadSnapshot, MediaPlayerInfo, ModalKind, PageFigures, PageNotice,
+    PageTool, StatsOverlayMode, StreamPipelineInfo, TelemetrySample, ToastLevel, Told,
+    TouchGamepadProfile, UiState, ViewerGrantEntry,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -253,6 +253,16 @@ pub enum CoreEvent {
     Picks {
         /// The values by the settings' keys.
         values: Map<String, Value>,
+    },
+    /// The page's own notices, the newest last.
+    PageNotices {
+        /// Them.
+        notices: Vec<PageNotice>,
+    },
+    /// Whether the server finds the connection poor.
+    PoorConnection {
+        /// Whether it does.
+        poor: bool,
     },
     /// What the page itself can do.
     PageTools {
@@ -889,6 +899,16 @@ impl WasmUi {
                 for (key, value) in values {
                     self.ui.state.settings.set_client_override(key, value, true);
                 }
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::PageNotices { notices } => {
+                self.ui.state.page_notices = notices;
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::PoorConnection { poor } => {
+                self.ui.state.poor_connection = poor;
                 self.ui.mark_dirty();
                 true
             }

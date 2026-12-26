@@ -7,7 +7,7 @@
 //! overview some looks open on.
 
 use super::{Make, session, stream};
-use crate::contract::{ConnectionStatus, DisplayMode, SessionRole, TransportKind};
+use crate::contract::{ConnectionStatus, DisplayMode, SessionRole, TransportKind, UiCommand};
 use crate::icons::ui as icon;
 use crate::state::{ToastLevel, UiState};
 use crate::tree::{Act, Node, Tone, What, Width, clean};
@@ -77,16 +77,19 @@ pub fn tools(state: &UiState) -> Vec<Node> {
     if !viewer && caps.supports_seamless {
         let on = state.snapshot.display_mode == DisplayMode::Seamless;
         let act = if on { "mode:windowed" } else { "mode:seamless" };
-        out.push(
-            Node::chip(
-                "mode:seamless",
-                make.words("display.seamless"),
-                on,
-                Act::named(act),
-            )
-            .with_icon(icon::LAYERS)
-            .sharing(108.0),
-        );
+        let mut chip = Node::chip(
+            "mode:seamless",
+            make.words("display.seamless"),
+            on,
+            Act::named(act),
+        )
+        .with_icon(icon::LAYERS)
+        .sharing(108.0);
+        if let Some(reason) = state.seamless_refusal.as_ref().filter(|_| !on) {
+            chip = chip.with_hint(make.t.t(&crate::rules::seamless_key(reason)));
+            chip.disabled = true;
+        }
+        out.push(chip);
     }
     out
 }
@@ -259,6 +262,9 @@ pub fn strip(state: &UiState) -> Vec<Node> {
     ]
 }
 
+/// How wide the mark that takes a notice away is: a finger can hit it.
+const CLOSER: f32 = 48.0;
+
 /// The notices, each with the name of its part.
 pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
     let make = Make::new(state);
@@ -293,5 +299,29 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
         }
         ("toast", node)
     }));
+    out.extend(state.page_notices.iter().map(|notice| {
+        let good = match notice.level {
+            ToastLevel::Info => None,
+            ToastLevel::Success => Some(true),
+            ToastLevel::Warn | ToastLevel::Error => Some(false),
+        };
+        let id = format!("notice:{}", notice.id);
+        let mut node = Node::new(id.clone(), clean(&notice.message), What::Status { good });
+        if !notice.action.is_empty() {
+            let act = Act::Run(UiCommand::UsePageNotice(notice.id.clone()));
+            let button = Node::button(format!("{id}:use"), clean(&notice.action), act);
+            node.children
+                .push(button.with_tone(Tone::Primary).sharing(100.0));
+        }
+        if notice.closable {
+            let act = Act::Run(UiCommand::ClosePageNotice(notice.id.clone()));
+            let button = Node::button(format!("{id}:close"), make.words("common.close"), act);
+            node.children
+                .push(button.with_icon(icon::CLOSE).wide(Width::Own(CLOSER)));
+        }
+        ("toast", node)
+    }));
+    let over = out.len().saturating_sub(super::MOST_NOTICES);
+    out.drain(..over);
     out
 }

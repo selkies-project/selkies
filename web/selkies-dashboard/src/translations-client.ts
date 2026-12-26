@@ -118,6 +118,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "Pair",
             badAddress: "That is not an address of a host.",
         },
+        certificate: {
+            newTitle: "Unknown server",
+            newSays: "Nobody has vouched for this server's certificate, and nothing has been sent to it. Trust it only if this fingerprint is the one the server itself shows.",
+            changedTitle: "Warning: another certificate",
+            changedSays: "This server showed another certificate before. Somebody may be in between, able to read and change all you send. Nothing has been sent yet.",
+            fingerprint: "SHA-256 fingerprint",
+            sure: "I know why it changed",
+            trust: "Trust and connect",
+        },
+        transport: {
+            everybody: "Picking another one switches everybody in the session.",
+        },
+        screens: {
+            allOpen: "All {count} displays of the session are open.",
+        },
+        seamless: {
+            no_places: "On a Wayland desktop, start the client with --seamless for this mode.",
+            not_connected: "No session is connected.",
+            viewer: "Only who controls the session can show its windows.",
+            no_window_manager: "This session runs a desktop of its own, whose windows cannot be taken out.",
+            secondary_display: "Only the first display's windows can be shown.",
+            too_many_clients: "Too many clients show this session's windows already.",
+            unsupported: "This session cannot show its windows as windows of their own.",
+        },
     },
     es: {
         audio: {
@@ -222,6 +246,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Código de emparejamiento",
             pair: "Emparejar",
             badAddress: "Esa no es la dirección de un equipo.",
+        },
+        certificate: {
+            newTitle: "Servidor desconocido",
+            newSays: "Nadie ha avalado el certificado de este servidor y no se le ha enviado nada. Confíe en él solo si esta huella es la que muestra el propio servidor.",
+            changedTitle: "Advertencia: otro certificado",
+            changedSays: "Este servidor mostró antes otro certificado. Puede haber alguien en medio, capaz de leer y cambiar todo lo que envíe. Aún no se ha enviado nada.",
+            fingerprint: "Huella SHA-256",
+            sure: "Sé por qué cambió",
+            trust: "Confiar y conectar",
+        },
+        transport: {
+            everybody: "Elegir otro lo cambia para todos en la sesión.",
+        },
+        screens: {
+            allOpen: "Las {count} pantallas de la sesión están abiertas.",
+        },
+        seamless: {
+            no_places: "En un escritorio Wayland, inicie el cliente con --seamless para este modo.",
+            not_connected: "No hay ninguna sesión conectada.",
+            viewer: "Solo quien controla la sesión puede mostrar sus ventanas.",
+            no_window_manager: "Esta sesión usa su propio escritorio, cuyas ventanas no se pueden separar.",
+            secondary_display: "Solo se pueden mostrar las ventanas de la primera pantalla.",
+            too_many_clients: "Demasiados clientes muestran ya las ventanas de esta sesión.",
+            unsupported: "Esta sesión no puede mostrar sus ventanas por separado.",
         },
     },
     zh_cn: {
@@ -328,6 +376,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "配对",
             badAddress: "这不是主机地址。",
         },
+        certificate: {
+            newTitle: "未知的服务器",
+            newSays: "没有任何机构为此服务器的证书担保，也尚未向它发送任何内容。仅当此指纹与服务器自身显示的指纹一致时才信任它。",
+            changedTitle: "警告：证书已更换",
+            changedSays: "此服务器以前出示的是另一份证书。可能有人在中间，能够读取和更改您发送的所有内容。尚未发送任何内容。",
+            fingerprint: "SHA-256 指纹",
+            sure: "我知道更换的原因",
+            trust: "信任并连接",
+        },
+        transport: {
+            everybody: "选择其他方式会为会话中的所有人切换。",
+        },
+        screens: {
+            allOpen: "会话的全部 {count} 个显示器均已打开。",
+        },
+        seamless: {
+            no_places: "在 Wayland 桌面上，请使用 --seamless 启动客户端以使用此模式。",
+            not_connected: "未连接任何会话。",
+            viewer: "只有控制会话的人才能显示其窗口。",
+            no_window_manager: "此会话运行自己的桌面，其窗口无法单独取出。",
+            secondary_display: "只能显示第一个显示器的窗口。",
+            too_many_clients: "已有太多客户端显示此会话的窗口。",
+            unsupported: "此会话无法将其窗口显示为独立窗口。",
+        },
     },
     zh_tw: {
         audio: {
@@ -432,6 +504,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "配對碼",
             pair: "配對",
             badAddress: "這不是主機位址。",
+        },
+        certificate: {
+            newTitle: "未知的伺服器",
+            newSays: "沒有任何機構為此伺服器的憑證擔保，也尚未向它傳送任何內容。只有在此指紋與伺服器本身顯示的指紋一致時才信任它。",
+            changedTitle: "警告：憑證已更換",
+            changedSays: "此伺服器先前出示的是另一份憑證。可能有人在中間，能夠讀取和更改您傳送的所有內容。尚未傳送任何內容。",
+            fingerprint: "SHA-256 指紋",
+            sure: "我知道更換的原因",
+            trust: "信任並連線",
+        },
+        transport: {
+            everybody: "選擇其他方式會為工作階段中的所有人切換。",
+        },
+        screens: {
+            allOpen: "工作階段的全部 {count} 個顯示器都已開啟。",
+        },
+        seamless: {
+            no_places: "在 Wayland 桌面上，請以 --seamless 啟動用戶端以使用此模式。",
+            not_connected: "未連線任何工作階段。",
+            viewer: "只有控制工作階段的人才能顯示其視窗。",
+            no_window_manager: "此工作階段執行自己的桌面，其視窗無法單獨取出。",
+            secondary_display: "只能顯示第一個顯示器的視窗。",
+            too_many_clients: "已有太多用戶端顯示此工作階段的視窗。",
+            unsupported: "此工作階段無法將其視窗顯示為獨立視窗。",
         },
     },
     hi: {
@@ -538,6 +634,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "पेयर करें",
             badAddress: "यह किसी होस्ट का पता नहीं है।",
         },
+        certificate: {
+            newTitle: "अज्ञात सर्वर",
+            newSays: "इस सर्वर के प्रमाणपत्र की किसी ने पुष्टि नहीं की है, और इसे कुछ भी भेजा नहीं गया है। इस पर तभी भरोसा करें जब यह फ़िंगरप्रिंट वही हो जो सर्वर स्वयं दिखाता है।",
+            changedTitle: "चेतावनी: दूसरा प्रमाणपत्र",
+            changedSays: "इस सर्वर ने पहले दूसरा प्रमाणपत्र दिखाया था। हो सकता है कोई बीच में हो, जो आपके भेजे हर डेटा को पढ़ और बदल सकता हो। अभी कुछ नहीं भेजा गया है।",
+            fingerprint: "SHA-256 फ़िंगरप्रिंट",
+            sure: "मुझे पता है कि यह क्यों बदला",
+            trust: "भरोसा करें और जुड़ें",
+        },
+        transport: {
+            everybody: "दूसरा चुनने पर सत्र के सभी लोगों के लिए बदल जाता है।",
+        },
+        screens: {
+            allOpen: "सत्र के सभी {count} डिस्प्ले खुले हैं।",
+        },
+        seamless: {
+            no_places: "Wayland डेस्कटॉप पर इस मोड के लिए क्लाइंट को --seamless के साथ शुरू करें।",
+            not_connected: "कोई सत्र जुड़ा नहीं है।",
+            viewer: "केवल सत्र को नियंत्रित करने वाला ही उसकी विंडो दिखा सकता है।",
+            no_window_manager: "यह सत्र अपना डेस्कटॉप चलाता है, जिसकी विंडो अलग नहीं की जा सकतीं।",
+            secondary_display: "केवल पहले डिस्प्ले की विंडो दिखाई जा सकती हैं।",
+            too_many_clients: "बहुत सारे क्लाइंट पहले से इस सत्र की विंडो दिखा रहे हैं।",
+            unsupported: "यह सत्र अपनी विंडो अलग-अलग नहीं दिखा सकता।",
+        },
     },
     pt: {
         audio: {
@@ -642,6 +762,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Código de pareamento",
             pair: "Parear",
             badAddress: "Esse não é o endereço de um host.",
+        },
+        certificate: {
+            newTitle: "Servidor desconhecido",
+            newSays: "Ninguém garantiu o certificado deste servidor, e nada foi enviado a ele. Confie nele somente se esta impressão digital for a que o próprio servidor mostra.",
+            changedTitle: "Aviso: outro certificado",
+            changedSays: "Este servidor mostrou outro certificado antes. Pode haver alguém no meio, capaz de ler e alterar tudo o que você envia. Nada foi enviado ainda.",
+            fingerprint: "Impressão digital SHA-256",
+            sure: "Sei por que mudou",
+            trust: "Confiar e conectar",
+        },
+        transport: {
+            everybody: "Escolher outro muda para todos na sessão.",
+        },
+        screens: {
+            allOpen: "As {count} telas da sessão estão abertas.",
+        },
+        seamless: {
+            no_places: "Em uma área de trabalho Wayland, inicie o cliente com --seamless para este modo.",
+            not_connected: "Nenhuma sessão conectada.",
+            viewer: "Só quem controla a sessão pode mostrar as janelas dela.",
+            no_window_manager: "Esta sessão usa uma área de trabalho própria, cujas janelas não podem ser separadas.",
+            secondary_display: "Só as janelas da primeira tela podem ser mostradas.",
+            too_many_clients: "Clientes demais já mostram as janelas desta sessão.",
+            unsupported: "Esta sessão não pode mostrar suas janelas separadamente.",
         },
     },
     fr: {
@@ -748,6 +892,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "Associer",
             badAddress: "Ce n'est pas l'adresse d'un hôte.",
         },
+        certificate: {
+            newTitle: "Serveur inconnu",
+            newSays: "Personne ne s'est porté garant du certificat de ce serveur, et rien ne lui a été envoyé. Ne lui faites confiance que si cette empreinte est celle que le serveur affiche lui-même.",
+            changedTitle: "Attention : un autre certificat",
+            changedSays: "Ce serveur présentait un autre certificat auparavant. Quelqu'un s'est peut-être interposé et peut lire et modifier tout ce que vous envoyez. Rien n'a encore été envoyé.",
+            fingerprint: "Empreinte SHA-256",
+            sure: "Je sais pourquoi il a changé",
+            trust: "Faire confiance et se connecter",
+        },
+        transport: {
+            everybody: "En choisir un autre le change pour toute la session.",
+        },
+        screens: {
+            allOpen: "Les {count} écrans de la session sont ouverts.",
+        },
+        seamless: {
+            no_places: "Sur un bureau Wayland, lancez le client avec --seamless pour ce mode.",
+            not_connected: "Aucune session n'est connectée.",
+            viewer: "Seul celui qui contrôle la session peut en afficher les fenêtres.",
+            no_window_manager: "Cette session a son propre bureau, dont les fenêtres ne peuvent pas être détachées.",
+            secondary_display: "Seules les fenêtres du premier écran peuvent être affichées.",
+            too_many_clients: "Trop de clients affichent déjà les fenêtres de cette session.",
+            unsupported: "Cette session ne peut pas afficher ses fenêtres séparément.",
+        },
     },
     ru: {
         audio: {
@@ -852,6 +1020,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Код сопряжения",
             pair: "Связать",
             badAddress: "Это не адрес узла.",
+        },
+        certificate: {
+            newTitle: "Неизвестный сервер",
+            newSays: "Никто не поручился за сертификат этого сервера, и ему ничего не отправлено. Доверяйте ему, только если этот отпечаток совпадает с тем, что показывает сам сервер.",
+            changedTitle: "Внимание: другой сертификат",
+            changedSays: "Раньше этот сервер показывал другой сертификат. Возможно, кто-то находится посередине и может читать и изменять всё, что вы отправляете. Пока ничего не отправлено.",
+            fingerprint: "Отпечаток SHA-256",
+            sure: "Я знаю, почему он изменился",
+            trust: "Доверять и подключиться",
+        },
+        transport: {
+            everybody: "Выбор другого переключит всех в сеансе.",
+        },
+        screens: {
+            allOpen: "Открыты все экраны сеанса ({count}).",
+        },
+        seamless: {
+            no_places: "На рабочем столе Wayland запустите клиент с --seamless для этого режима.",
+            not_connected: "Нет подключённого сеанса.",
+            viewer: "Окна сеанса может показать только тот, кто им управляет.",
+            no_window_manager: "В этом сеансе свой рабочий стол, окна которого нельзя вынести отдельно.",
+            secondary_display: "Можно показать окна только первого экрана.",
+            too_many_clients: "Окна этого сеанса уже показывает слишком много клиентов.",
+            unsupported: "Этот сеанс не может показать свои окна отдельно.",
         },
     },
     de: {
@@ -958,6 +1150,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "Koppeln",
             badAddress: "Das ist keine Adresse eines Hosts.",
         },
+        certificate: {
+            newTitle: "Unbekannter Server",
+            newSays: "Niemand bürgt für das Zertifikat dieses Servers, und es wurde nichts an ihn gesendet. Vertrauen Sie ihm nur, wenn dieser Fingerabdruck der ist, den der Server selbst anzeigt.",
+            changedTitle: "Warnung: ein anderes Zertifikat",
+            changedSays: "Dieser Server hat zuvor ein anderes Zertifikat gezeigt. Möglicherweise steht jemand dazwischen und kann alles lesen und ändern, was Sie senden. Noch wurde nichts gesendet.",
+            fingerprint: "SHA-256-Fingerabdruck",
+            sure: "Ich weiß, warum es sich geändert hat",
+            trust: "Vertrauen und verbinden",
+        },
+        transport: {
+            everybody: "Eine andere Wahl gilt für alle in der Sitzung.",
+        },
+        screens: {
+            allOpen: "Alle {count} Bildschirme der Sitzung sind geöffnet.",
+        },
+        seamless: {
+            no_places: "Auf einem Wayland-Desktop muss der Client für diesen Modus mit --seamless gestartet werden.",
+            not_connected: "Keine Sitzung ist verbunden.",
+            viewer: "Nur wer die Sitzung steuert, kann ihre Fenster zeigen.",
+            no_window_manager: "Diese Sitzung hat einen eigenen Desktop, dessen Fenster sich nicht herauslösen lassen.",
+            secondary_display: "Nur die Fenster des ersten Bildschirms können gezeigt werden.",
+            too_many_clients: "Zu viele Clients zeigen bereits die Fenster dieser Sitzung.",
+            unsupported: "Diese Sitzung kann ihre Fenster nicht einzeln zeigen.",
+        },
     },
     tr: {
         audio: {
@@ -1062,6 +1278,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Eşleştirme kodu",
             pair: "Eşleştir",
             badAddress: "Bu bir sunucu adresi değil.",
+        },
+        certificate: {
+            newTitle: "Bilinmeyen sunucu",
+            newSays: "Bu sunucunun sertifikasına kimse kefil olmadı ve ona hiçbir şey gönderilmedi. Yalnızca bu parmak izi sunucunun kendi gösterdiğiyle aynıysa güvenin.",
+            changedTitle: "Uyarı: farklı sertifika",
+            changedSays: "Bu sunucu daha önce başka bir sertifika göstermişti. Araya giren biri gönderdiğiniz her şeyi okuyup değiştirebilir. Henüz hiçbir şey gönderilmedi.",
+            fingerprint: "SHA-256 parmak izi",
+            sure: "Neden değiştiğini biliyorum",
+            trust: "Güven ve bağlan",
+        },
+        transport: {
+            everybody: "Başka birini seçmek oturumdaki herkes için değiştirir.",
+        },
+        screens: {
+            allOpen: "Oturumun {count} ekranının tümü açık.",
+        },
+        seamless: {
+            no_places: "Wayland masaüstünde bu mod için istemciyi --seamless ile başlatın.",
+            not_connected: "Bağlı oturum yok.",
+            viewer: "Pencereleri yalnızca oturumu denetleyen gösterebilir.",
+            no_window_manager: "Bu oturum kendi masaüstünü kullanıyor; pencereleri ayrılamaz.",
+            secondary_display: "Yalnızca ilk ekranın pencereleri gösterilebilir.",
+            too_many_clients: "Bu oturumun pencerelerini zaten çok fazla istemci gösteriyor.",
+            unsupported: "Bu oturum pencerelerini ayrı ayrı gösteremez.",
         },
     },
     it: {
@@ -1168,6 +1408,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "Associa",
             badAddress: "Non è l'indirizzo di un host.",
         },
+        certificate: {
+            newTitle: "Server sconosciuto",
+            newSays: "Nessuno ha garantito per il certificato di questo server e non gli è stato inviato nulla. Fidati solo se questa impronta è quella mostrata dal server stesso.",
+            changedTitle: "Attenzione: un altro certificato",
+            changedSays: "Questo server mostrava prima un altro certificato. Qualcuno potrebbe essersi messo in mezzo, in grado di leggere e modificare tutto ciò che invii. Non è stato ancora inviato nulla.",
+            fingerprint: "Impronta SHA-256",
+            sure: "So perché è cambiato",
+            trust: "Fidati e connetti",
+        },
+        transport: {
+            everybody: "Sceglierne un altro lo cambia per tutti nella sessione.",
+        },
+        screens: {
+            allOpen: "Tutti i {count} schermi della sessione sono aperti.",
+        },
+        seamless: {
+            no_places: "Su un desktop Wayland, avvia il client con --seamless per questa modalità.",
+            not_connected: "Nessuna sessione connessa.",
+            viewer: "Solo chi controlla la sessione può mostrarne le finestre.",
+            no_window_manager: "Questa sessione usa un proprio desktop, le cui finestre non si possono staccare.",
+            secondary_display: "Si possono mostrare solo le finestre del primo schermo.",
+            too_many_clients: "Troppi client mostrano già le finestre di questa sessione.",
+            unsupported: "Questa sessione non può mostrare le sue finestre separatamente.",
+        },
     },
     nl: {
         audio: {
@@ -1272,6 +1536,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Koppelcode",
             pair: "Koppelen",
             badAddress: "Dat is geen adres van een host.",
+        },
+        certificate: {
+            newTitle: "Onbekende server",
+            newSays: "Niemand staat in voor het certificaat van deze server en er is niets naartoe gestuurd. Vertrouw het alleen als deze vingerafdruk dezelfde is als die de server zelf toont.",
+            changedTitle: "Waarschuwing: een ander certificaat",
+            changedSays: "Deze server toonde eerder een ander certificaat. Mogelijk zit er iemand tussen die alles wat u verstuurt kan lezen en wijzigen. Er is nog niets verstuurd.",
+            fingerprint: "SHA-256-vingerafdruk",
+            sure: "Ik weet waarom het is veranderd",
+            trust: "Vertrouwen en verbinden",
+        },
+        transport: {
+            everybody: "Een andere keuze geldt voor iedereen in de sessie.",
+        },
+        screens: {
+            allOpen: "Alle {count} schermen van de sessie zijn open.",
+        },
+        seamless: {
+            no_places: "Start op een Wayland-bureaublad de client met --seamless voor deze modus.",
+            not_connected: "Er is geen sessie verbonden.",
+            viewer: "Alleen wie de sessie bestuurt kan de vensters tonen.",
+            no_window_manager: "Deze sessie heeft een eigen bureaublad waarvan de vensters niet los te maken zijn.",
+            secondary_display: "Alleen de vensters van het eerste scherm kunnen worden getoond.",
+            too_many_clients: "Te veel clients tonen de vensters van deze sessie al.",
+            unsupported: "Deze sessie kan de vensters niet afzonderlijk tonen.",
         },
     },
     ar: {
@@ -1378,6 +1666,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "اقتران",
             badAddress: "هذا ليس عنوان مضيف.",
         },
+        certificate: {
+            newTitle: "خادم غير معروف",
+            newSays: "لم يضمن أحد شهادة هذا الخادم، ولم يُرسل إليه شيء. ثق به فقط إذا كانت هذه البصمة هي نفسها التي يعرضها الخادم.",
+            changedTitle: "تحذير: شهادة أخرى",
+            changedSays: "أظهر هذا الخادم شهادة أخرى من قبل. قد يكون هناك من يتوسط الاتصال ويستطيع قراءة كل ما ترسله وتغييره. لم يُرسل شيء بعد.",
+            fingerprint: "بصمة SHA-256",
+            sure: "أعرف سبب تغيّرها",
+            trust: "الوثوق والاتصال",
+        },
+        transport: {
+            everybody: "اختيار غيره يبدّله لكل من في الجلسة.",
+        },
+        screens: {
+            allOpen: "كل شاشات الجلسة ({count}) مفتوحة.",
+        },
+        seamless: {
+            no_places: "على سطح مكتب Wayland، شغّل العميل مع ‎--seamless لهذا الوضع.",
+            not_connected: "لا توجد جلسة متصلة.",
+            viewer: "لا يمكن إظهار نوافذ الجلسة إلا لمن يتحكم بها.",
+            no_window_manager: "تشغّل هذه الجلسة سطح مكتب خاصًا بها لا يمكن فصل نوافذه.",
+            secondary_display: "يمكن إظهار نوافذ الشاشة الأولى فقط.",
+            too_many_clients: "يعرض عدد كبير جدًا من العملاء نوافذ هذه الجلسة بالفعل.",
+            unsupported: "لا يمكن لهذه الجلسة إظهار نوافذها منفصلة.",
+        },
     },
     ko: {
         audio: {
@@ -1482,6 +1794,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "페어링 코드",
             pair: "페어링",
             badAddress: "호스트 주소가 아닙니다.",
+        },
+        certificate: {
+            newTitle: "알 수 없는 서버",
+            newSays: "이 서버의 인증서를 보증한 곳이 없으며, 서버에 아무것도 보내지 않았습니다. 이 지문이 서버가 직접 표시하는 지문과 같을 때만 신뢰하세요.",
+            changedTitle: "경고: 다른 인증서",
+            changedSays: "이 서버는 이전에 다른 인증서를 제시했습니다. 누군가 중간에서 보내는 모든 내용을 읽고 바꿀 수 있습니다. 아직 아무것도 보내지 않았습니다.",
+            fingerprint: "SHA-256 지문",
+            sure: "바뀐 이유를 알고 있음",
+            trust: "신뢰하고 연결",
+        },
+        transport: {
+            everybody: "다른 것을 고르면 세션의 모든 사람에게 적용됩니다.",
+        },
+        screens: {
+            allOpen: "세션의 화면 {count}개가 모두 열려 있습니다.",
+        },
+        seamless: {
+            no_places: "Wayland 데스크톱에서는 이 모드를 쓰려면 --seamless로 클라이언트를 시작하세요.",
+            not_connected: "연결된 세션이 없습니다.",
+            viewer: "세션을 제어하는 사람만 창을 표시할 수 있습니다.",
+            no_window_manager: "이 세션은 자체 데스크톱을 실행하므로 창을 따로 꺼낼 수 없습니다.",
+            secondary_display: "첫 번째 화면의 창만 표시할 수 있습니다.",
+            too_many_clients: "이미 너무 많은 클라이언트가 이 세션의 창을 표시하고 있습니다.",
+            unsupported: "이 세션은 창을 따로 표시할 수 없습니다.",
         },
     },
     ja: {
@@ -1588,6 +1924,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "ペアリング",
             badAddress: "ホストのアドレスではありません。",
         },
+        certificate: {
+            newTitle: "不明なサーバー",
+            newSays: "このサーバーの証明書を保証する者はなく、サーバーにはまだ何も送信していません。このフィンガープリントがサーバー自身の表示と一致する場合にのみ信頼してください。",
+            changedTitle: "警告: 別の証明書",
+            changedSays: "このサーバーは以前、別の証明書を提示していました。何者かが間に入り、送信内容をすべて読んだり書き換えたりできる可能性があります。まだ何も送信していません。",
+            fingerprint: "SHA-256 フィンガープリント",
+            sure: "変わった理由を知っている",
+            trust: "信頼して接続",
+        },
+        transport: {
+            everybody: "別の方式を選ぶと、セッションの全員が切り替わります。",
+        },
+        screens: {
+            allOpen: "セッションの {count} 画面がすべて開いています。",
+        },
+        seamless: {
+            no_places: "Wayland デスクトップでは、このモードには --seamless を付けてクライアントを起動してください。",
+            not_connected: "接続中のセッションはありません。",
+            viewer: "セッションを操作している人だけがウィンドウを表示できます。",
+            no_window_manager: "このセッションは独自のデスクトップを使用しており、ウィンドウを取り出せません。",
+            secondary_display: "最初の画面のウィンドウだけを表示できます。",
+            too_many_clients: "すでに多くのクライアントがこのセッションのウィンドウを表示しています。",
+            unsupported: "このセッションはウィンドウを個別に表示できません。",
+        },
     },
     vi: {
         audio: {
@@ -1692,6 +2052,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Mã ghép nối",
             pair: "Ghép nối",
             badAddress: "Đó không phải địa chỉ của máy chủ.",
+        },
+        certificate: {
+            newTitle: "Máy chủ lạ",
+            newSays: "Không ai bảo đảm cho chứng chỉ của máy chủ này, và chưa có gì được gửi tới nó. Chỉ tin cậy nếu dấu vân tay này đúng là dấu do chính máy chủ hiển thị.",
+            changedTitle: "Cảnh báo: chứng chỉ khác",
+            changedSays: "Trước đây máy chủ này đưa ra chứng chỉ khác. Có thể có người ở giữa, đọc và sửa được mọi thứ bạn gửi. Chưa có gì được gửi.",
+            fingerprint: "Dấu vân tay SHA-256",
+            sure: "Tôi biết vì sao nó thay đổi",
+            trust: "Tin cậy và kết nối",
+        },
+        transport: {
+            everybody: "Chọn cách khác sẽ đổi cho mọi người trong phiên.",
+        },
+        screens: {
+            allOpen: "Cả {count} màn hình của phiên đều đang mở.",
+        },
+        seamless: {
+            no_places: "Trên màn hình Wayland, hãy khởi động máy khách với --seamless để dùng chế độ này.",
+            not_connected: "Không có phiên nào được kết nối.",
+            viewer: "Chỉ người điều khiển phiên mới hiển thị được các cửa sổ.",
+            no_window_manager: "Phiên này chạy màn hình riêng, không thể tách cửa sổ của nó ra.",
+            secondary_display: "Chỉ hiển thị được cửa sổ của màn hình đầu tiên.",
+            too_many_clients: "Đã có quá nhiều máy khách hiển thị cửa sổ của phiên này.",
+            unsupported: "Phiên này không thể hiển thị các cửa sổ riêng lẻ.",
         },
     },
     th: {
@@ -1798,6 +2182,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "จับคู่",
             badAddress: "นี่ไม่ใช่ที่อยู่ของโฮสต์",
         },
+        certificate: {
+            newTitle: "เซิร์ฟเวอร์ที่ไม่รู้จัก",
+            newSays: "ไม่มีใครรับรองใบรับรองของเซิร์ฟเวอร์นี้ และยังไม่ได้ส่งอะไรไป เชื่อถือเฉพาะเมื่อลายนิ้วมือนี้ตรงกับที่เซิร์ฟเวอร์แสดงเอง",
+            changedTitle: "คำเตือน: ใบรับรองอื่น",
+            changedSays: "ก่อนหน้านี้เซิร์ฟเวอร์นี้แสดงใบรับรองอื่น อาจมีคนอยู่ตรงกลางที่อ่านและแก้ไขทุกอย่างที่คุณส่งได้ ยังไม่ได้ส่งอะไรไป",
+            fingerprint: "ลายนิ้วมือ SHA-256",
+            sure: "ฉันรู้ว่าทำไมจึงเปลี่ยน",
+            trust: "เชื่อถือและเชื่อมต่อ",
+        },
+        transport: {
+            everybody: "การเลือกแบบอื่นจะเปลี่ยนให้ทุกคนในเซสชัน",
+        },
+        screens: {
+            allOpen: "จอทั้ง {count} จอของเซสชันเปิดอยู่แล้ว",
+        },
+        seamless: {
+            no_places: "บนเดสก์ท็อป Wayland ให้เริ่มไคลเอนต์ด้วย --seamless เพื่อใช้โหมดนี้",
+            not_connected: "ไม่มีเซสชันที่เชื่อมต่ออยู่",
+            viewer: "เฉพาะผู้ควบคุมเซสชันเท่านั้นที่แสดงหน้าต่างได้",
+            no_window_manager: "เซสชันนี้ใช้เดสก์ท็อปของตัวเอง จึงแยกหน้าต่างออกมาไม่ได้",
+            secondary_display: "แสดงได้เฉพาะหน้าต่างของจอแรก",
+            too_many_clients: "มีไคลเอนต์แสดงหน้าต่างของเซสชันนี้มากเกินไปแล้ว",
+            unsupported: "เซสชันนี้แสดงหน้าต่างแยกกันไม่ได้",
+        },
     },
     fil: {
         audio: {
@@ -1903,6 +2311,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pair: "I-pair",
             badAddress: "Hindi iyan address ng host.",
         },
+        certificate: {
+            newTitle: "Hindi kilalang server",
+            newSays: "Walang nagpatunay sa certificate ng server na ito, at wala pang naipadala rito. Pagkatiwalaan lang ito kung ang fingerprint na ito ang mismong ipinapakita ng server.",
+            changedTitle: "Babala: ibang certificate",
+            changedSays: "Ibang certificate ang ipinakita ng server na ito dati. Maaaring may nasa gitna na kayang basahin at baguhin ang lahat ng ipinapadala mo. Wala pang naipadala.",
+            fingerprint: "SHA-256 fingerprint",
+            sure: "Alam ko kung bakit ito nagbago",
+            trust: "Pagkatiwalaan at kumonekta",
+        },
+        transport: {
+            everybody: "Kapag pumili ng iba, lilipat ang lahat sa session.",
+        },
+        screens: {
+            allOpen: "Bukas na ang lahat ng {count} display ng session.",
+        },
+        seamless: {
+            no_places: "Sa Wayland desktop, simulan ang client gamit ang --seamless para sa mode na ito.",
+            not_connected: "Walang nakakonektang session.",
+            viewer: "Ang may kontrol lang sa session ang makakapagpakita ng mga window nito.",
+            no_window_manager: "May sariling desktop ang session na ito, at hindi maihihiwalay ang mga window nito.",
+            secondary_display: "Ang mga window lang ng unang display ang maipapakita.",
+            too_many_clients: "Masyado nang maraming client ang nagpapakita ng mga window ng session na ito.",
+            unsupported: "Hindi maipapakita ng session na ito nang hiwalay ang mga window nito.",
+        },
     },
     da: {
         audio: {
@@ -2007,6 +2439,30 @@ export const clientTranslations: Record<string, Dictionary> = {
             pairCode: "Parringskode",
             pair: "Par",
             badAddress: "Det er ikke adressen på en vært.",
+        },
+        certificate: {
+            newTitle: "Ukendt server",
+            newSays: "Ingen har sagt god for denne servers certifikat, og intet er sendt til den. Stol kun på den, hvis dette fingeraftryk er det, serveren selv viser.",
+            changedTitle: "Advarsel: et andet certifikat",
+            changedSays: "Denne server viste før et andet certifikat. Nogen kan være imellem og kan læse og ændre alt, hvad du sender. Intet er sendt endnu.",
+            fingerprint: "SHA-256-fingeraftryk",
+            sure: "Jeg ved, hvorfor det er ændret",
+            trust: "Stol på og forbind",
+        },
+        transport: {
+            everybody: "Vælges en anden, skifter alle i sessionen.",
+        },
+        screens: {
+            allOpen: "Alle sessionens {count} skærme er åbne.",
+        },
+        seamless: {
+            no_places: "På et Wayland-skrivebord skal klienten startes med --seamless til denne tilstand.",
+            not_connected: "Ingen session er forbundet.",
+            viewer: "Kun den, der styrer sessionen, kan vise dens vinduer.",
+            no_window_manager: "Denne session har sit eget skrivebord, hvis vinduer ikke kan tages ud.",
+            secondary_display: "Kun den første skærms vinduer kan vises.",
+            too_many_clients: "For mange klienter viser allerede denne sessions vinduer.",
+            unsupported: "Denne session kan ikke vise sine vinduer hver for sig.",
         },
     },
 };

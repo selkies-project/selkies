@@ -26,7 +26,7 @@ import { Apps } from "@/panels/apps";
 import { FilesDialog } from "@/panels/files";
 import { FileDialogPrompt } from "@/panels/file-dialogs";
 import { VirtualKeyboardButton } from "@/panels/gamepads";
-import { ConnectionIndicator, Notices, Toaster } from "@/panels/notices";
+import { Notices, PageNotices } from "@/panels/notices";
 import { ViewerControls } from "@/panels/viewer-controls";
 import { ScreenPlacement } from "@/panels/screen-placement";
 import { SettingsProvider } from "@/state/settings-context";
@@ -35,6 +35,13 @@ import { useBarPrefs } from "@/layouts/actions";
 import { DesktopColorScheme } from "@/panels/appearance";
 import { HideOnBlur } from "@/panels/hide-on-blur";
 import { hostMonitorPanels } from "@/panels/host-monitors";
+
+/** The notices, unless the interface the server chose is there and draws them (`rust-ui/interface.tsx`). */
+function Spoken({ interface: Interface }: Pick<AppProps, "interface">) {
+  const d = useDashboard();
+  const drawn = Interface && d.renderable.chrome && (!d.isViewer || d.isViewShare);
+  return drawn ? null : <PageNotices />;
+}
 
 /** The layout and what sits beside it, read from the shared state. */
 function Chrome({ interface: Interface }: Pick<AppProps, "interface">) {
@@ -54,7 +61,6 @@ function Chrome({ interface: Interface }: Pick<AppProps, "interface">) {
       <>
         <Interface />
         {d.isViewer && <ViewerControls />}
-        <VirtualKeyboardButton />
         {monitors && d.dialog === "displays" && !d.isViewer && !d.isViewShare && <monitors.Manager open onClose={d.closeDialog} />}
       </>
     );
@@ -93,10 +99,9 @@ export default function App({ dashboardRoot, interface: Interface }: AppProps) {
         <SettingsProvider>
           <TooltipProvider>
             {ReactDOM.createPortal(<><Chrome interface={Interface} />{monitors && <monitors.Grid />}</>, dashboardRoot)}
-            <ConnectionIndicator />
             <Notices />
             <FileDialogPrompt />
-            <Toaster />
+            <Spoken interface={Interface} />
           </TooltipProvider>
         </SettingsProvider>
       </DashboardProvider>

@@ -532,6 +532,10 @@ pub enum UiCommand {
     Diagnostics(String),
     /// Uses one of the page's own tools, by its id.
     PageTool(String),
+    /// Presses the button of one of the page's own notices, by its id.
+    UsePageNotice(String),
+    /// Takes one of them away.
+    ClosePageNotice(String),
     /// Puts text on this device's clipboard.
     CopyText(String),
     /// Copies a session sharing link for `slot` (`"shared"`, `"player2"`, `"player3"`,

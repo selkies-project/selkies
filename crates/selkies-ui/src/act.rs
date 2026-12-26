@@ -83,6 +83,14 @@ pub fn press(node: &Node, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand>
     }
 }
 
+/// The answer that leaves the certificate the user is asked about untrusted.
+pub fn refuse_certificate() -> UiCommand {
+    UiCommand::SetSetting {
+        key: "certificate".to_owned(),
+        value: json!("cancel"),
+    }
+}
+
 /// Moves the slider `node` to `at` of its track.
 pub fn slide(node: &Node, at: f32, state: &mut UiState) -> Vec<UiCommand> {
     match &node.act {
@@ -239,6 +247,12 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
             state.set_text("find", "");
         }
         "modal:diagnostics" => state.modal = ModalKind::Diagnostics,
+        "certificate:sure" => {
+            if let Some(asked) = &mut state.certificate {
+                asked.sure = !asked.sure;
+            }
+        }
+        "modal:close" if state.certificate.is_some() => return vec![refuse_certificate()],
         "modal:close" => {
             let asked = state.file_prompts.first().map(|asked| asked.id.clone());
             close_all(state);

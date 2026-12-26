@@ -23,6 +23,7 @@ import { getPrefixedKey, storeItem, storedBool, type ServerSettings } from '@/ut
 import type { PlayerChoice, PlayerState } from '../../../selkies-web-core/lib/media-player.ts';
 import { numberOr, stringOr } from '../../../selkies-web-core/lib/narrow.ts';
 import { isMacDesktop } from '../../../selkies-web-core/lib/util.ts';
+import type { PageNotices } from './page-notices';
 import type { WasmDevice } from './wasm-bridge';
 
 /** What the interface shows of the page, taken anew whenever any of it changes. */
@@ -36,6 +37,8 @@ export interface Session {
   players: PlayerChoice[];
   /** The host's displays, where the page can switch between them. */
   displays: DisplayChoice[];
+  /** What the page has to say, and what can be done about it. */
+  notices: PageNotices;
 }
 
 /** The frame rate that follows the display, as it is stored and sent. */

@@ -6,10 +6,12 @@
 //! What opens over everything else: the files, the apps, finding a control, a file an application
 //! asks for, the side a second screen goes, and the diagnostics.
 
+use serde_json::json;
+
 use super::{Make, View};
 use crate::contract::UiCommand;
 use crate::icons::ui as icon;
-use crate::state::{AppEntry, AppJobInfo, FileEntry, ModalKind, UiState};
+use crate::state::{AppEntry, AppJobInfo, CertificateAsk, FileEntry, ModalKind, UiState};
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
 
 /// What is open over the interface.
@@ -29,6 +31,9 @@ pub struct Dialog {
 /// The dialog that is open, if one is.
 pub fn dialog(state: &UiState) -> Option<Dialog> {
     let make = Make::new(state);
+    if let Some(asked) = &state.certificate {
+        return Some(certificate(&make, asked));
+    }
     if state.screen_placement.open {
         return Some(sides(&make));
     }
@@ -109,6 +114,93 @@ fn sides(make: &Make<'_>) -> Dialog {
         head: Vec::new(),
         body,
         foot: Vec::new(),
+    }
+}
+
+/// A fingerprint as it is compared by eye: pairs of digits, eight to a line, as a server's own tools
+/// write them.
+fn fingerprint_lines(fingerprint: &str) -> Vec<String> {
+    let digits = fingerprint.rsplit(':').next().unwrap_or_default();
+    let whole = digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    if !whole {
+        // Not one this knows how to group: shown as it is, never cut to what fits.
+        return vec![clean(fingerprint)];
+    }
+    let digits = digits.to_ascii_uppercase();
+    let pairs: Vec<&str> = (0..64).step_by(2).map(|at| &digits[at..at + 2]).collect();
+    pairs.chunks(8).map(|line| line.join(":")).collect()
+}
+
+/// Whether to trust a certificate nobody has vouched for. One that took the place of a trusted one
+/// is a warning, and is trusted only after the user has said they know why.
+fn certificate(make: &Make<'_>, asked: &CertificateAsk) -> Dialog {
+    let answer = |word: &str| {
+        Act::Run(UiCommand::SetSetting {
+            key: "certificate".to_owned(),
+            value: json!(word),
+        })
+    };
+    let address = clean(&asked.address);
+    let (title, says, prose) = if asked.changed {
+        (
+            "certificate.changedTitle",
+            "certificate.changedSays",
+            Prose::Alarm,
+        )
+    } else {
+        ("certificate.newTitle", "certificate.newSays", Prose::Body)
+    };
+    let mut body = vec![
+        Node::text("certificate:address", address, Prose::Heading),
+        Node::text("certificate:says", make.t.t(says), prose),
+        Node::text(
+            "certificate:kind",
+            make.t.t("certificate.fingerprint"),
+            Prose::Body,
+        ),
+    ];
+    let lines = fingerprint_lines(&asked.fingerprint);
+    body.extend(
+        lines
+            .into_iter()
+            .enumerate()
+            .map(|(at, line)| Node::text(format!("certificate:line:{at}"), line, Prose::Console)),
+    );
+    let mut trust = Node::button(
+        "certificate:trust",
+        make.words("certificate.trust"),
+        answer("trust"),
+    )
+    .sharing(180.0);
+    if asked.changed {
+        body.push(
+            Node::new(
+                "certificate:sure",
+                make.words("certificate.sure"),
+                What::Switch { on: asked.sure },
+            )
+            .acting(Act::named("certificate:sure")),
+        );
+        trust.disabled = !asked.sure;
+        if asked.sure {
+            trust = trust.with_tone(Tone::Danger);
+        }
+    }
+    Dialog {
+        title: make.words(title),
+        size: [480.0, 560.0],
+        head: Vec::new(),
+        body,
+        foot: vec![
+            Node::button(
+                "certificate:cancel",
+                make.words("fileDialog.cancel"),
+                answer("cancel"),
+            )
+            .with_tone(Tone::Primary)
+            .sharing(120.0),
+            trust,
+        ],
     }
 }
 

@@ -255,6 +255,17 @@ function isField(value: unknown): value is WasmField {
   }) && 'rect' in value && Array.isArray(value.rect) && value.rect.length === 4;
 }
 
+/** A notice of the page's own (`PageNotice` in `crates/selkies-ui/src/state.rs`). */
+export interface WasmPageNotice {
+  id: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  message: string;
+  /** What its button is called, or empty where it has none. */
+  action: string;
+  /** Whether the user can take it away. */
+  closable: boolean;
+}
+
 /** Something the page itself can do (`PageTool` in `crates/selkies-ui/src/state.rs`). */
 export interface WasmPageTool {
   /** The card it belongs to. */
@@ -372,6 +383,8 @@ export type WasmEvent =
   | { type: 'place_screen'; open: boolean }
   | { type: 'touch_gamepad'; open: boolean }
   | { type: 'page_tools'; tools: WasmPageTool[] }
+  | { type: 'page_notices'; notices: WasmPageNotice[] }
+  | { type: 'poor_connection'; poor: boolean }
   | { type: 'ease'; reduced_motion: boolean; text_scale: number; more_contrast: boolean; less_glass: boolean }
   | {
       type: 'recording';

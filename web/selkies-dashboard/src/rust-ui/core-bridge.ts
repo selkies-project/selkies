@@ -191,6 +191,7 @@ export class CoreBridge {
   private readonly unsubCoreMessage: () => void;
   private readonly tellFigures = (): void => {
     figureEvents().forEach((event) => { this.tell(event); });
+    this.tellConnection();
   };
 
   /**
@@ -250,6 +251,8 @@ export class CoreBridge {
     this.tell({ type: 'place_screen', open: d.placements !== null });
     this.tell({ type: 'touch_gamepad', open: d.touchGamepad });
     this.tell({ type: 'page_tools', tools: pageTools(session) });
+    this.tell({ type: 'page_notices', notices: session.notices.list });
+    this.tellConnection();
     this.tell({
       type: 'audio_devices',
       inputs: s.audioInputDevices.map(({ deviceId, label }) => ({ id: deviceId, label })),
@@ -361,6 +364,12 @@ export class CoreBridge {
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     if (this.wakeTimerId !== null) clearTimeout(this.wakeTimerId);
     delete window.__selkiesUiAgent;
+  }
+
+  /** Says whether the server finds the connection poor, where the page is to show it. */
+  private tellConnection(): void {
+    const poor = window.stream_client?.connection === 'poor' && this.session?.dashboard.renderable.connectionIndicator === true;
+    this.tell({ type: 'poor_connection', poor });
   }
 
   /** Says how the user asked the device to go easy on them. */
@@ -548,6 +557,8 @@ export class CoreBridge {
       case 'copy_share_link':
         this.copy(`${shareablePageURL()}#${word('slot')}`);
         break;
+      case 'use_page_notice': this.session?.notices.use(stringOr(data) ?? ''); break;
+      case 'close_page_notice': this.session?.notices.close(stringOr(data) ?? ''); break;
       case 'page_tool': if (this.session) runPageTool(this.session, stringOr(data) ?? ''); break;
       case 'copy_text': this.copy(stringOr(data) ?? ''); break;
       case 'diagnostics': this.handDiagnostics(data === 'copy'); break;

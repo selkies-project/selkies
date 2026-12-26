@@ -23,7 +23,7 @@ const ELEMENTS: Readonly<Record<string, readonly [keyof HTMLElementTagNameMap, s
   group: ['div', 'group'],
   heading: ['div', 'heading'],
   text: ['div', ''],
-  alert: ['div', 'status'],
+  alert: ['div', ''],
   image: ['div', 'img'],
   button: ['button', ''],
   toggle: ['button', ''],
@@ -57,6 +57,8 @@ export class SpokenInterface {
   private readonly canvas: HTMLCanvasElement;
   private readonly send: (input: WasmUiInput) => void;
   private readonly root: HTMLDivElement;
+  /** What is said at once. It is there all along: a screen reader does not say what a region holds as it comes up. */
+  private readonly live: HTMLDivElement;
   private readonly elements = new Map<string, HTMLElement>();
   private timer: number | null = null;
 
@@ -76,7 +78,10 @@ export class SpokenInterface {
       position: 'fixed', inset: '0', overflow: 'clip', opacity: '0', pointerEvents: 'none', zIndex: '2049',
     });
     canvas.setAttribute('aria-hidden', 'true');
-    canvas.before(this.root);
+    this.live = document.createElement('div');
+    this.live.setAttribute('role', 'status');
+    Object.assign(this.live.style, { position: 'fixed', width: '1px', height: '1px', overflow: 'clip', opacity: '0', pointerEvents: 'none' });
+    canvas.before(this.root, this.live);
     this.root.addEventListener('focusin', (event) => { this.focused(event.target); });
     this.root.addEventListener('input', (event) => { this.slid(event.target); });
   }
@@ -85,6 +90,7 @@ export class SpokenInterface {
   dispose(): void {
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.root.remove();
+    this.live.remove();
   }
 
   /** Has the elements follow the interface, once it has settled. */
@@ -127,6 +133,9 @@ export class SpokenInterface {
     const words = this.bridge.words();
     if (!words) return;
     const left = new Set(this.elements.keys());
+    // A notice is said as it comes, not at every percent of what it tells of.
+    const news = words.said.filter((node) => node.role === 'alert' && !left.has(node.id)).map((node) => node.name);
+    if (news.length > 0) this.live.textContent = news.join('. ');
     const open: { depth: number; element: HTMLElement; next: ChildNode | null }[] = [
       { depth: -1, element: this.root, next: this.root.firstChild },
     ];

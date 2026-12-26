@@ -172,10 +172,14 @@ pub fn words(scene: &Scene) -> Vec<Said> {
             } else {
                 Role::Region
             },
-            name: heading
-                .next()
-                .map(|node| node.name.clone())
-                .unwrap_or_default(),
+            // A notice is all there is on its part, which has nothing to add to it.
+            name: match part.ground {
+                Ground::Popup => String::new(),
+                _ => heading
+                    .next()
+                    .map(|node| node.name.clone())
+                    .unwrap_or_default(),
+            },
             value: String::new(),
             hint: String::new(),
             rect: part.rect,

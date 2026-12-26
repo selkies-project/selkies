@@ -17,6 +17,10 @@ use crate::tree::{Act, Node, What, clean};
 pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
     let format = [
         transport(make),
+        transport(make).map(|_| {
+            let says = make.t.t("transport.everybody");
+            Node::text("transport:everybody", says, crate::tree::Prose::Body)
+        }),
         make.choice("encoder", "sections.video.encoderLabel", known_as),
         make.select(
             "webcam_encoder",
@@ -206,15 +210,22 @@ pub(super) fn display(make: &Make<'_>) -> Vec<Node> {
     .flatten()
     .collect();
     if make.s.renderable().second_screen && !make.s.is_secondary_display {
-        shown.push(
-            Node::button(
-                "display2:open_picker",
-                make.words("sections.screen.addScreenButton"),
-                Act::named("display2:open_picker"),
-            )
-            .with_hint(make.t.t("sections.screen.addScreenTitle"))
-            .with_icon(icon::MONITOR),
-        );
+        let mut add = Node::button(
+            "display2:open_picker",
+            make.words("sections.screen.addScreenButton"),
+            Act::named("display2:open_picker"),
+        )
+        .with_hint(make.t.t("sections.screen.addScreenTitle"))
+        .with_icon(icon::MONITOR);
+        if let Some((open, most)) = make.s.screens
+            && open >= most
+        {
+            add.disabled = true;
+            add.hint = make
+                .t
+                .t_fmt("screens.allOpen", &[("count", &most.to_string())]);
+        }
+        shown.push(add);
     }
     let mut size = Vec::new();
     if make.s.shown("resolution") {

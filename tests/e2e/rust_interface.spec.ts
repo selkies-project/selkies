@@ -180,6 +180,25 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await page.keyboard.press('Escape');
         res.check('and then the panels', await shows(page, 'close_dashboard', true));
 
+        const say = (payload: Record<string, unknown>): Promise<unknown> => ev(page,
+            `window.postMessage(${JSON.stringify({ type: 'fileUpload', payload: { fileName: 'letter.txt', ...payload } })}, location.origin)`);
+        const said = page.locator('.selkies-ui-words [data-id="notice:letter.txt"]');
+        const notice = (): Promise<string> => said.textContent({ timeout: 5000 }).then((words) => words ?? '', () => '');
+        await say({ status: 'progress', progress: 40 });
+        res.check('a notice of the page is the interface\'s to draw', /letter\.txt.*40/.test(await notice())
+            && await page.locator('[data-sonner-toast]').count() === 0, await notice());
+        res.check('and a screen reader is told of it', /letter\.txt/.test(await page.locator('[role="status"]').allTextContents().then((all) => all.join(' '))));
+        await say({ status: 'error', message: 'no room' });
+        await sleep(300);
+        res.check('it changes in its place', /no room/.test(await notice()), await notice());
+        await press(page, 'notice:letter.txt:close');
+        await sleep(400);
+        res.check('and goes when it is closed', await said.count() === 0);
+        await say({ status: 'end' });
+        res.check('one that is over is said', /letter\.txt/.test(await notice()));
+        await sleep(5000);
+        res.check('and goes by itself', await said.count() === 0);
+
         await page.keyboard.press('Control+Shift+KeyM');
         res.check('Ctrl+Shift+M opens it', await shows(page, 'close_dashboard'));
         await page.mouse.click(20, 20);
@@ -219,6 +238,8 @@ async function phone(host: Host): Promise<Checks> {
             const [left, top, width, height] = (await find(page, id))?.rect ?? [0, 0, 0, 0];
             await page.touchscreen.tap(left + width / 2, top + height / 2);
         };
+        const keyboard = page.locator('.virtual-keyboard-button');
+        res.check('nothing of the page lies over it', !(await keyboard.isVisible()));
         res.check('the soft keys are there', await shows(page, 'tool:hold:ControlLeft'));
         await tap('tool:hold:ControlLeft');
         res.check('one is held', await sent(page, 'kd,65507'));
@@ -226,6 +247,10 @@ async function phone(host: Host): Promise<Checks> {
         res.check('and the next goes with it', await sent(page, 'kd,65289') && await sent(page, 'ku,65289'));
         await tap('tool:hold:ControlLeft');
         res.check('until it is let go', await sent(page, 'ku,65507'));
+        await tap('close_dashboard');
+        await shows(page, 'close_dashboard', true);
+        await sleep(300);
+        res.check('shut, the keyboard button is back', await keyboard.isVisible());
         await ctx.close();
     } finally {
         await browser.close();

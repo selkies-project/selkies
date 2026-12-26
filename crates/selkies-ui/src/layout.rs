@@ -211,6 +211,11 @@ impl Scene {
     }
 }
 
+/// Whether what can be done about a notice stands at the end of its line, rather than below it.
+const fn is_beside(node: &Node) -> bool {
+    matches!(node.width, Width::Own(_))
+}
+
 /// The nodes from one to another that stand in one row, and how wide each is.
 struct Row {
     from: usize,
@@ -609,23 +614,36 @@ impl<'a> Flow<'a> {
                 }
             }
             What::Status { .. } => {
-                let lines = lines(
-                    Face::Regular,
-                    look.body(),
-                    &node.name,
-                    width - look.px(48.0),
-                    4,
-                )
-                .len();
-                let own = if node.children.is_empty() {
+                let (beside, below): (Vec<&Node>, Vec<&Node>) =
+                    node.children.iter().partition(|child| is_beside(child));
+                let room = width - look.px(48.0) - self.beside(&beside);
+                let least = if beside.is_empty() {
+                    0.0
+                } else {
+                    control + look.px(4.0)
+                };
+                let lines = lines(Face::Regular, look.body(), &node.name, room, 4).len();
+                let own = if below.is_empty() {
                     0.0
                 } else {
                     control + look.gap()
                 };
-                (lines as f32 * look.body() * 1.4 + look.px(20.0)).max(look.px(40.0)) + own
+                (lines as f32 * look.body() * 1.4 + look.px(20.0))
+                    .max(look.px(40.0))
+                    .max(least)
+                    + own
             }
             What::Code { .. } => width.min(look.px(240.0)),
         }
+    }
+
+    /// How wide what stands at the end of a notice's first line is.
+    fn beside(&self, nodes: &[&Node]) -> f32 {
+        let wide = |node: &&Node| match node.width {
+            Width::Own(wide) => wide,
+            _ => 0.0,
+        };
+        nodes.iter().map(wide).sum()
     }
 
     /// The face and size of a text.
@@ -683,7 +701,23 @@ impl<'a> Flow<'a> {
                 let own = self.stack_height(&children, w);
                 self.stack(children, x, y + h - own, w);
             }
-            What::Item { tile: true, .. } | What::Status { .. } if !children.is_empty() => {
+            What::Status { .. } if !children.is_empty() => {
+                let (beside, below): (Vec<Node>, Vec<Node>) =
+                    children.into_iter().partition(is_beside);
+                let mut right = x + w - look.px(6.0);
+                for child in beside {
+                    let Width::Own(wide) = child.width else {
+                        continue;
+                    };
+                    let high = look.control();
+                    right -= wide;
+                    self.place(child, [right, y + look.px(2.0), wide, high]);
+                }
+                let inset = look.px(12.0);
+                let own = self.stack_height(&below, w - inset * 2.0);
+                self.stack(below, x + inset, y + h - own - inset, w - inset * 2.0);
+            }
+            What::Item { tile: true, .. } if !children.is_empty() => {
                 let inset = look.px(12.0);
                 let own = self.stack_height(&children, w - inset * 2.0);
                 self.stack(children, x + inset, y + h - own - inset, w - inset * 2.0);

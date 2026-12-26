@@ -136,6 +136,23 @@ fn numbers(allowed: Option<&Vec<Value>>) -> Vec<u32> {
         .collect()
 }
 
+/// The reasons a server or this device gives for not showing the session's windows as windows of
+/// their own, each a string of the dictionary's `seamless`.
+const SEAMLESS_REASONS: [&str; 6] = [
+    "no_places",
+    "not_connected",
+    "viewer",
+    "no_window_manager",
+    "secondary_display",
+    "too_many_clients",
+];
+
+/// The key of the words for such a reason; one this does not know is said in general.
+pub fn seamless_key(reason: &str) -> String {
+    let known = SEAMLESS_REASONS.iter().find(|known| **known == reason);
+    format!("seamless.{}", known.unwrap_or(&"unsupported"))
+}
+
 impl UiState {
     /// What the derived settings are derived from, now.
     pub fn context(&self) -> ConditionalContext {

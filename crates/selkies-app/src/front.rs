@@ -1399,8 +1399,10 @@ impl FrontController {
                         .try_send(SessionCommand::DownloadFolder(path));
                 }
             }
-            // A window has no tools of a page.
-            UiCommand::PageTool(_) => {}
+            // A window has no tools or notices of a page.
+            UiCommand::PageTool(_)
+            | UiCommand::UsePageNotice(_)
+            | UiCommand::ClosePageNotice(_) => {}
             UiCommand::Machine(what) => self.send_control(format!("vm,{what}")),
             UiCommand::CopyText(text) => self.pending_actions.push(WindowAction::CopyText(text)),
             UiCommand::Diagnostics(what) => self.hand_diagnostics(&what),

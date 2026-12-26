@@ -923,6 +923,37 @@ pub enum ModalKind {
     Diagnostics,
 }
 
+/// A server's certificate nobody has vouched for, which the user is asked about before anything is
+/// sent to that server. The host that hands it in takes it out again with the answer, the setting
+/// `certificate` as `trust` or `cancel`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CertificateAsk {
+    /// The host's name or address, and its port, as they were connected to.
+    pub address: String,
+    /// The certificate's SHA-256 fingerprint in hexadecimal, with or without `sha256:` before it.
+    pub fingerprint: String,
+    /// Whether another certificate was trusted there before.
+    pub changed: bool,
+    /// Whether the user said they know why it changed, without which it cannot be trusted.
+    pub sure: bool,
+}
+
+/// A notice of the page's own, which the page shows and takes away.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PageNotice {
+    /// Its id, by which it is used and closed.
+    pub id: String,
+    /// How grave it is.
+    pub level: ToastLevel,
+    /// What it says.
+    pub message: String,
+    /// What its button is called, or empty where it has none.
+    pub action: String,
+    /// Whether the user can take it away.
+    pub closable: bool,
+}
+
 /// Something the page itself can do, rather than the session: showing another display, or
 /// pressing a key a phone's keyboard lacks.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1899,6 +1930,19 @@ pub struct UiState {
     /// What the host's device can do.
     #[serde(default)]
     pub device: Device,
+    /// The certificate the user is asked about.
+    #[serde(skip)]
+    pub certificate: Option<CertificateAsk>,
+    /// Why the session's windows cannot be windows of their own now, as the last part of a key of
+    /// the dictionary's `seamless`, or `None` where they can.
+    #[serde(skip)]
+    pub seamless_refusal: Option<String>,
+    /// How many displays of the session are open here, and how many it can have.
+    #[serde(skip)]
+    pub screens: Option<(usize, usize)>,
+    /// The page's own notices, the newest last.
+    #[serde(skip)]
+    pub page_notices: Vec<PageNotice>,
     /// What the page itself can do.
     #[serde(default)]
     pub page_tools: Vec<PageTool>,
@@ -2039,6 +2083,10 @@ impl UiState {
             toasts: Vec::new(),
             locale: Locale::En,
             device: Device::default(),
+            certificate: None,
+            seamless_refusal: None,
+            screens: None,
+            page_notices: Vec::new(),
             page_tools: Vec::new(),
             media_players: Vec::new(),
             asked: String::new(),
