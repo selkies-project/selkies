@@ -531,10 +531,12 @@ pub(super) fn run(
                 thread::sleep(left.min(LONGEST_WAIT));
                 continue;
             }
-            // Another monitor may be the primary in place of one that was taken away.
+            // The primary may be another monitor by now, and the one it was still be there: Windows
+            // arranges them anew as one comes or goes, the host's own for a moment where the page's
+            // is exchanged for one of another size.
             if id == 0
-                && monitors::on(&device).is_none()
                 && let Some(primary) = monitors::at(id)
+                && primary.device != device
             {
                 device = primary.device;
                 _claim = monitors::Claim::new(&device);
