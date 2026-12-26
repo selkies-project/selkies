@@ -12,7 +12,7 @@ use selkies_ui::contract::{SessionRole, UiCommand, UiShellId};
 use selkies_ui::i18n::Locale;
 use selkies_ui::input::{DisplayMetrics, KeyCode, Modifiers, MouseButton, UiInput, ViewportPreset};
 use selkies_ui::inspect::LayoutLintKind;
-use selkies_ui::layout::Placed;
+use selkies_ui::layout::{Ground, Placed};
 use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
@@ -373,6 +373,33 @@ fn a_screen_reader_is_told_the_name_of_all_that_can_be_used() {
                     said.iter().any(|node| node.id == *id),
                     "{look}: {id} is not told of"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn more_contrast_leaves_no_text_soft_and_nothing_to_see_through() {
+    for look in LOOKS {
+        for dark in [true, false] {
+            let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+            ui.state.theme_dark = dark;
+            ui.state.more_contrast = true;
+            ui.rebuild();
+            let place = format!("{look} dark={dark}");
+            let wrong = ui.inspect().lints();
+            let soft = wrong
+                .iter()
+                .find(|lint| lint.kind == LayoutLintKind::LowContrast);
+            assert!(soft.is_none(), "{place}: {soft:?}");
+            let picture = ui.draw_cpu();
+            for part in &ui.scene().parts {
+                if part.ground == Ground::Panel {
+                    let [x, y, w, h] = part.rect;
+                    let (x, y) = (x + w * 0.5, y + h - 6.0);
+                    let ink = picture.pixel(x as u32, y as u32).expect("on the window");
+                    assert_eq!(ink.a, 255, "{place}: {}", part.id);
+                }
             }
         }
     }

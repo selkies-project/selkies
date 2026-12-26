@@ -115,7 +115,19 @@ impl Look {
         } else {
             ThemeMode::Light
         };
-        let palette = ShellPalette::for_shell(shell, mode, grade_of(state.translucency));
+        let grade = if state.more_contrast || state.less_glass {
+            Translucency::Opaque
+        } else {
+            grade_of(state.translucency)
+        };
+        let mut palette = ShellPalette::for_shell(shell, mode, grade);
+        if state.more_contrast {
+            // No text is softer than another, and every control has an edge that is seen.
+            palette.text_secondary = palette.text_primary;
+            palette.text_muted = palette.text_primary;
+            palette.border_subtle = palette.text_primary.with_alpha(170);
+            palette.border_strong = palette.text_primary;
+        }
         let pair = |dark_ones: [u32; 2], light_ones: [u32; 2]| {
             (if dark { dark_ones } else { light_ones }).map(Color::hex)
         };

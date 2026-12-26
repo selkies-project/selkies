@@ -372,7 +372,7 @@ export type WasmEvent =
   | { type: 'place_screen'; open: boolean }
   | { type: 'touch_gamepad'; open: boolean }
   | { type: 'page_tools'; tools: WasmPageTool[] }
-  | { type: 'ease'; reduced_motion: boolean; text_scale: number }
+  | { type: 'ease'; reduced_motion: boolean; text_scale: number; more_contrast: boolean; less_glass: boolean }
   | {
       type: 'recording';
       active: boolean;

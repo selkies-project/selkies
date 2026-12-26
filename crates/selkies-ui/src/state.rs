@@ -938,7 +938,8 @@ pub struct PageTool {
     pub on: Option<bool>,
 }
 
-/// A file, or a place for one, that an application in the session asks for.
+/// A file, or a place for one, that an application in the session asks for. The host that hands it
+/// in takes it out again with [`UiCommand::AnswerFilePrompt`], which carries only its id.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FilePrompt {
@@ -1928,6 +1929,12 @@ pub struct UiState {
     /// Whether the picture is hidden while the window has not got the keyboard.
     #[serde(skip)]
     pub covered: bool,
+    /// Whether the user asked the device for more contrast.
+    #[serde(skip)]
+    pub more_contrast: bool,
+    /// Whether the user asked the device for less that can be seen through.
+    #[serde(skip)]
+    pub less_glass: bool,
     /// The stream's figures as a page has them, or `None` in a native program, which has its own.
     #[serde(default)]
     pub told: Option<PageFigures>,
@@ -2043,6 +2050,8 @@ impl UiState {
             poor_connection: false,
             told: None,
             covered: false,
+            more_contrast: false,
+            less_glass: false,
             activator: ActivatorState::default(),
             stats_overlay: StatsOverlayState::default(),
             stream_info: StreamPipelineInfo::default(),

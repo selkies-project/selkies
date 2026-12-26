@@ -175,8 +175,9 @@ export class CoreBridge {
   /** What was last told of each kind, so that what did not change is not told again. */
   private readonly told = new Map<string, string>();
   private lastCaptured = false;
-  /** Whether the user asked the device for less motion. */
-  private readonly stillness = window.matchMedia('(prefers-reduced-motion: reduce)');
+  /** What the user may have asked the device for: less motion, more contrast, less glass. */
+  private readonly wishes = ['(prefers-reduced-motion: reduce)', '(prefers-contrast: more)', '(prefers-reduced-transparency: reduce)']
+    .map((query) => window.matchMedia(query));
   private lastStatsActive = false;
   private lastMediaPanelOpen = false;
   private filesCwd = '';
@@ -210,7 +211,7 @@ export class CoreBridge {
 
     this.unsubCoreMessage = onCoreMessage((message) => { this.hear(message); });
     window.addEventListener(STATS_EVENT, this.tellFigures);
-    this.stillness.addEventListener('change', this.tellEase);
+    this.wishes.forEach((wish) => { wish.addEventListener('change', this.tellEase); });
     window.__selkiesUiAgent = (cmd: string): string => {
       const reply = this.bridge.agentDispatch(cmd);
       this.settle();
@@ -354,7 +355,7 @@ export class CoreBridge {
     this.unsubCoreMessage();
     this.apps.dispose();
     window.removeEventListener(STATS_EVENT, this.tellFigures);
-    this.stillness.removeEventListener('change', this.tellEase);
+    this.wishes.forEach((wish) => { wish.removeEventListener('change', this.tellEase); });
     if (this.lastStatsActive) postToCore({ type: 'statsOpen', open: false });
     if (this.lastMediaPanelOpen) postToCore({ type: 'mediaPanelOpen', open: false });
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
@@ -364,7 +365,8 @@ export class CoreBridge {
 
   /** Says how the user asked the device to go easy on them. */
   private readonly tellEase = (): void => {
-    this.tell({ type: 'ease', reduced_motion: this.stillness.matches, text_scale: textScale() });
+    const [still, contrast, solid] = this.wishes.map((wish) => wish.matches);
+    this.tell({ type: 'ease', reduced_motion: still, text_scale: textScale(), more_contrast: contrast, less_glass: solid });
     this.scheduleFrame();
   };
 

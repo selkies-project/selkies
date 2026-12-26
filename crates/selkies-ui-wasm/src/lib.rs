@@ -289,6 +289,10 @@ pub enum CoreEvent {
         reduced_motion: bool,
         /// How much larger than usual text is to be.
         text_scale: f32,
+        /// Whether there is to be more contrast.
+        more_contrast: bool,
+        /// Whether less is to be seen through.
+        less_glass: bool,
     },
     /// Enqueues a transient toast banner in the active UI shell.
     Toast {
@@ -924,7 +928,11 @@ impl WasmUi {
             CoreEvent::Ease {
                 reduced_motion,
                 text_scale,
+                more_contrast,
+                less_glass,
             } => {
+                self.ui.state.more_contrast = more_contrast;
+                self.ui.state.less_glass = less_glass;
                 self.ui.set_reduced_motion(reduced_motion);
                 self.ui.state.text_scale = text_scale;
                 true

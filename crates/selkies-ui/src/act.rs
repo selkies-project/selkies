@@ -77,9 +77,6 @@ pub fn press(node: &Node, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand>
             {
                 state.toasts.retain(|toast| toast.id != id);
             }
-            if let UiCommand::AnswerFilePrompt { id, .. } = command {
-                state.file_prompts.retain(|asked| asked.id != *id);
-            }
             vec![command.clone()]
         }
         Act::Named(name) => named(name, rect, state),
@@ -246,7 +243,6 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
             let asked = state.file_prompts.first().map(|asked| asked.id.clone());
             close_all(state);
             if let Some(id) = asked {
-                state.file_prompts.remove(0);
                 return vec![UiCommand::AnswerFilePrompt {
                     id,
                     answer: "cancel".to_owned(),
