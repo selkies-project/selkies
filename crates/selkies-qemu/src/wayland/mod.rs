@@ -20,11 +20,12 @@ mod surface;
 mod tests;
 
 use std::io::ErrorKind;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use log::info;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
@@ -139,6 +140,7 @@ async fn run_session(
             readable = async_fd.readable() => {
                 let mut ready = readable.map_err(|error| format!("wait for Wayland socket: {error}"))?;
                 match read_guard.read() {
+                    Ok(0) if !has_input(async_fd.get_ref()) => ready.clear_ready(),
                     Ok(_) => {}
                     Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
                         ready.clear_ready();
@@ -204,6 +206,16 @@ async fn run_session(
             }
         }
     }
+}
+
+/// Whether there is anything to read from `socket`, or an end or a fault of it to find out about.
+///
+/// Read through libwayland, which another crate of the same build can choose for this one, an
+/// empty socket is a read of no events rather than an error. The readiness Tokio remembers has to
+/// go then as well, or the session's loop never waits again.
+fn has_input(socket: &OwnedFd) -> bool {
+    let mut polled = [PollFd::new(socket, PollFlags::IN)];
+    !matches!(poll(&mut polled, Some(&Timespec::default())), Ok(0))
 }
 
 /// What a reader of the host's clipboard read, or nothing where it failed.
