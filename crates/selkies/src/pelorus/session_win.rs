@@ -24,6 +24,7 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE, DwmGetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION, RGN_ERROR};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -33,12 +34,13 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed,
-    PostMessageW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
-    ShowWindowAsync, WINDOW_EX_STYLE, WM_CLOSE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindowVisible, IsZoomed, PostMessageW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SetForegroundWindow, ShowWindowAsync, WINDOW_EX_STYLE, WM_CLOSE, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::surfaces::Shell;
 use super::{TREE_BUDGET, Unreadable};
@@ -87,12 +89,24 @@ unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
     true.into()
 }
 
+/// The most windows walked, since one that moves in the stack meanwhile may be met again.
+const MOST_WALKED: usize = 10_000;
+
 /// Every top-level window of the desktop, top of the stack first.
 fn windows() -> Vec<HWND> {
     let mut found: Vec<HWND> = Vec::new();
     // SAFETY: the callback runs within the call, on the vector it borrows.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut found) as isize)) };
-    found
+    // It leaves out what the shell has above the programs: the Start menu, the search, and the
+    // taskbar while one of them is open. The search for a window by name goes through these too.
+    // SAFETY: each call names a window or none, and one that has gone ends the walk.
+    let below = |last| unsafe { FindWindowExW(None, last, PCWSTR::null(), PCWSTR::null()) }.ok();
+    let mut all: Vec<HWND> = std::iter::successors(below(None), |last| below(Some(*last)))
+        .take(MOST_WALKED)
+        .filter(|window| !found.contains(window))
+        .collect();
+    all.append(&mut found);
+    all
 }
 
 /// What the compositor says of a window.
@@ -189,13 +203,26 @@ fn view(window: HWND, outputs: &[OutputInfo], own: u32) -> Option<WindowView> {
     let through = style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT);
     let helper =
         title.is_empty() && window_type == WindowType::Normal && style.contains(WS_EX_TOOLWINDOW);
-    let bounds = attribute(window, DWMWA_EXTENDED_FRAME_BOUNDS).or_else(|| {
+    let whole = || {
         let mut bounds = RECT::default();
         // SAFETY: the call writes the rectangle it is handed.
         unsafe { GetWindowRect(window, &mut bounds) }.ok()?;
-        Some(bounds)
-    });
-    let rect = rect(bounds?);
+        Some(rect(bounds))
+    };
+    // Outside its region a window is neither seen nor clicked: the Start menu's window spans the
+    // monitor, and the region of the search is empty while it takes the keys for the Start menu.
+    let mut region = RECT::default();
+    // SAFETY: the call writes the rectangle it is handed.
+    let rect = match unsafe { GetWindowRgnBox(window, &mut region) } {
+        NULLREGION => return None,
+        RGN_ERROR => attribute(window, DWMWA_EXTENDED_FRAME_BOUNDS)
+            .map(rect)
+            .or_else(whole)?,
+        _ => {
+            let (at, seen) = (whole()?, rect(region));
+            Rect::new(at.x + seen.x, at.y + seen.y, seen.w, seen.h)
+        }
+    };
     if through || helper || rect.w <= 0 || rect.h <= 0 || pid == own {
         return None;
     }
