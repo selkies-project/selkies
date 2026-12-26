@@ -17,7 +17,9 @@
 //! Linux's agent is two programs, the first of which takes all there is and keeps in the guest's
 //! memory what the second has not written yet: a large file for a slow disk would fill that. So
 //! after so many bytes it is asked for a selection nobody uses, which the second program answers,
-//! in its turn, with nothing, and no more is sent than two answers are out for.
+//! in its turn, with nothing, and no more is sent than two answers are out for. It takes such a
+//! question only from a peer that has a clipboard, so the bridge says that it has one even where
+//! none is carried; what the guest copies is then neither asked for nor taken.
 
 use bytes::Bytes;
 
@@ -226,6 +228,15 @@ impl Peer {
             }
             _ if !self.ready() => {}
             FromGuest::File { id, status } => self.file_status(id, status, events),
+            FromGuest::Copy {
+                selection: SECONDARY,
+                ..
+            } => {
+                if let Some(file) = self.file.as_mut().filter(|file| file.out > 0) {
+                    file.out -= 1;
+                    events.push(Event::Further);
+                }
+            }
             _ if !self.clipboard => {}
             FromGuest::Grab {
                 selection: CLIPBOARD,
@@ -268,15 +279,6 @@ impl Peer {
                     (!data.is_empty() && asked.fits(&data)).then_some(Copied { kind: asked, data });
                 events.push(Event::Copied(copied));
             }
-            FromGuest::Copy {
-                selection: SECONDARY,
-                ..
-            } => {
-                if let Some(file) = self.file.as_mut().filter(|file| file.out > 0) {
-                    file.out -= 1;
-                    events.push(Event::Further);
-                }
-            }
             // A program in the guest waits for the answer, so there is always one.
             FromGuest::Request { selection, kind } => {
                 let copied = self.offered.as_ref().filter(|copied| {
@@ -296,11 +298,11 @@ impl Peer {
     fn ask(&mut self) {
         let mut can = Capabilities::MOUSE_STATE
             .and(Capabilities::REPLY)
-            .and(Capabilities::FILE_ERRORS);
+            .and(Capabilities::FILE_ERRORS)
+            .and(Capabilities::CLIPBOARD_BY_DEMAND)
+            .and(Capabilities::SELECTION);
         if self.clipboard {
             can = can
-                .and(Capabilities::CLIPBOARD_BY_DEMAND)
-                .and(Capabilities::SELECTION)
                 .and(Capabilities::GRAB_SERIAL)
                 .and(Capabilities::NO_RELEASE_ON_REGRAB);
         }
@@ -410,7 +412,7 @@ impl Peer {
             taken: false,
             left: size,
             begun: false,
-            says: self.clipboard && self.guest.has(Capabilities::SELECTION),
+            says: self.guest.has(Capabilities::SELECTION),
             since: 0,
             out: 0,
         });
@@ -746,11 +748,13 @@ mod tests {
         let mut peer = Peer::new(false);
         let hello = heard(&mut peer);
         let can = Capabilities(u32::from_le_bytes(hello[0].1[4..].try_into().unwrap()));
-        assert!(!can.has(Capabilities::CLIPBOARD_BY_DEMAND) && !can.has(Capabilities::SELECTION));
+        // Without these the agent would not say how far it is with a file.
+        assert!(can.has(Capabilities::CLIPBOARD_BY_DEMAND) && can.has(Capabilities::SELECTION));
         say(&mut peer, kind::CAPABILITIES, &[0, LINUX.0], b"");
         peer.copied(Some(text("secret")));
         say(&mut peer, kind::REQUEST, &[0, 1], b"");
         assert_eq!(say(&mut peer, kind::GRAB, &[0, 0, 1], b""), []);
+        assert_eq!(say(&mut peer, kind::CLIPBOARD, &[0, 1], b"unasked"), []);
         assert_eq!(heard(&mut peer), []);
     }
 
@@ -870,7 +874,8 @@ mod tests {
         assert_eq!(pass(&mut peer), 1000);
         // An agent that is one program takes no more than it writes.
         assert_eq!(pass(&mut start(true, WINDOWS)), 1000);
-        assert_eq!(pass(&mut start(false, LINUX)), 1000);
+        // Nor is a clipboard that is off a reason to fill a guest's memory.
+        assert_eq!(pass(&mut start(false, LINUX)), 128);
     }
 
     #[test]
