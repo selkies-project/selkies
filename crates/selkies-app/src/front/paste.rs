@@ -12,6 +12,11 @@
 //! touches, which would otherwise reach the session with the paste's Control still down and change
 //! where it lands. The pointer goes on moving.
 //!
+//! A pen and the contacts of fingers are told of many times a second, and the queue to the session,
+//! which all of it goes to at once, takes only so much and drops the rest. So of their long way
+//! behind a paste the first [`WAY`] places are kept, and after them only the newest of each time that
+//! what is down changes: a stroke may lose its shape, and never its end.
+//!
 //! Where the copy does not get there, or takes too long, the paste is dropped and the rest goes.
 
 use std::collections::VecDeque;
@@ -24,6 +29,9 @@ use crate::clipboard_io::Way;
 
 /// The longest a paste is held.
 pub(super) const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The most places of pens and fingers that are held one by one.
+const WAY: usize = 100;
 
 /// The keys that change what another means, by their keysyms: both sides of each.
 const SHIFT: [u32; 2] = [0xffe1, 0xffe2];
@@ -113,6 +121,26 @@ fn is_done(verb: &str) -> bool {
     matches!(kind, "kd" | "ku" | "kr" | "co" | "tc" | "pn" | "sf" | "sfe")
 }
 
+/// What is down by a verb that tells of a pen or of every finger, after the verb's kind: the pen's
+/// flags and the buttons of its barrel, or whether fingers were canceled and the numbers of the rest.
+fn down_by_hand(verb: &str) -> Option<Vec<&str>> {
+    let mut parts = verb.split(',');
+    let kind = parts.next()?;
+    let mut down = vec![kind];
+    match kind {
+        "pn" => down.extend(parts.skip(6)),
+        "tc" => {
+            down.push(parts.next()?);
+            // A finger's number is followed by its place, and the last is the message's own.
+            let fingers: Vec<_> = parts.collect();
+            let (fingers, _) = fingers.as_chunks::<3>();
+            down.extend(fingers.iter().map(|[number, ..]| number));
+        }
+        _ => return None,
+    }
+    Some(down)
+}
+
 impl<T: Clone + PartialEq> Held<T> {
     /// Whether one of these is down.
     fn holds(&self, keys: &[u32]) -> bool {
@@ -195,6 +223,18 @@ impl<T: Clone + PartialEq> Held<T> {
         }
         if !is_done(&verb) {
             return Some((to, verb));
+        }
+        if let Some(down) = down_by_hand(&verb) {
+            let places = self.verbs.iter();
+            let places = places.filter(|(_, held)| down_by_hand(held).is_some());
+            if places.count() >= WAY
+                && let Some((other, held)) = self.verbs.back_mut()
+                && *other == to
+                && down_by_hand(held) == Some(down)
+            {
+                *held = verb;
+                return None;
+            }
         }
         self.verbs.push_back((to, verb));
         None
@@ -390,6 +430,82 @@ mod tests {
         assert_eq!(hand(&mut held, "m2,7,8,5,0"), "m2,7,8,4,0");
         assert_eq!(due(&mut held, Way::Clear).0, [V, "m2,0,0,5,0"]);
         assert_eq!(held.pressed(&0), 5);
+    }
+
+    /// The session's queue takes 256 verbs, so that no stroke may be held as more.
+    #[test]
+    fn a_pens_strokes_behind_a_held_paste_end_as_they_did() {
+        let pen = |x: usize, down: bool| {
+            let pressure = if down { 0.5 } else { 0.0 };
+            format!("pn,{x},7,{pressure},0.00,0.00,0.00,{},0", u8::from(down))
+        };
+        for (way, first) in [(Way::Clear, Some(V)), (Way::Lost, None)] {
+            let mut held = Held::default();
+            // One that began before is held as it is, and lifts behind the paste.
+            assert!(pass(&mut held, &pen(1, true), true));
+            assert!(pass(&mut held, "kd,65507", true));
+            assert!(!pass(&mut held, V, true));
+            for x in 2..2000 {
+                assert!(!pass(&mut held, &pen(x, true), true));
+            }
+            assert!(!pass(&mut held, &pen(2000, false), true));
+            for x in 3000..4000 {
+                assert!(!pass(&mut held, &pen(x, true), true));
+            }
+            assert!(!pass(&mut held, &pen(4000, false), true));
+            assert!(!pass(&mut held, "ku,65507", true));
+
+            let (gone, _) = due(&mut held, way);
+            assert!(gone.len() < 120, "{} verbs", gone.len());
+            let second = pen(2, true);
+            assert_eq!(
+                gone.first().map(String::as_str),
+                first.or(Some(second.as_str()))
+            );
+            let ends = [
+                pen(1999, true),
+                pen(2000, false),
+                pen(3999, true),
+                pen(4000, false),
+                "ku,65507".to_owned(),
+            ];
+            assert_eq!(gone[gone.len() - ends.len()..], ends);
+            assert!(pass(&mut held, &pen(4001, true), true), "and the next goes");
+        }
+    }
+
+    #[test]
+    fn fingers_behind_a_held_paste_are_lifted_as_they_were() {
+        let mut held = holding();
+        let mut number = 0;
+        let mut say = |held: &mut Held<u8>, fingers: &str| {
+            number += 1;
+            let verb = format!("tc,{fingers},{number}");
+            assert!(!pass(held, &verb, true), "{verb}");
+            verb
+        };
+        let mut ends = Vec::new();
+        for x in 0..1000 {
+            say(&mut held, &format!("0,4,{x},9"));
+        }
+        for x in 0..999 {
+            say(&mut held, &format!("0,4,7,9,5,{x},9"));
+        }
+        ends.push(say(&mut held, "0,4,7,9,5,999,9"));
+        // One lifts and another lands where it was: as many as before, and not the same.
+        ends.push(say(&mut held, "0,5,999,9"));
+        for x in 0..999 {
+            say(&mut held, &format!("0,5,{x},9,6,7,9"));
+        }
+        ends.push(say(&mut held, "0,5,999,9,6,7,9"));
+        ends.push(say(&mut held, "0,6,7,9"));
+        ends.push(say(&mut held, "1"));
+
+        let (gone, _) = due(&mut held, Way::Clear);
+        assert!(gone.len() < 120, "{} verbs", gone.len());
+        assert_eq!(gone[0], V);
+        assert_eq!(gone[1], "tc,0,4,0,9,1", "the first places are kept");
+        assert_eq!(gone[gone.len() - ends.len()..], ends);
     }
 
     #[test]
