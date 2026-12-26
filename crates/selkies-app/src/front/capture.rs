@@ -170,8 +170,8 @@ pub(super) struct Capture {
     /// The size the server gives its programs a camera of, which this one is asked for as it is
     /// opened.
     wish: Wish,
-    /// What the way to the server has room for, in bits a second, which begins anew with each
-    /// connection.
+    /// What the way to the server has room for, in bits a second, as the transport says it: a
+    /// connection that is another one begins anew.
     room: u32,
     /// The server's settings were read once in this session.
     settled: bool,
@@ -213,8 +213,7 @@ impl Capture {
     }
 
     /// Tells the camera's thread that the connection is another one.
-    fn renewed(&mut self) {
-        self.room = START_BITRATE;
+    fn renewed(&self) {
         if let Some(uplink) = &self.uplink {
             uplink.renewed();
         }

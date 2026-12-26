@@ -9,7 +9,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use selkies_client_core::{AuthConfig, ClientConfig, ClientCoreError};
+use selkies_client_core::{AuthConfig, ClientConfig, ClientCoreError, TransportChoice};
 use selkies_ui::contract::ClientCapabilities;
 use selkies_ui::input::ViewportPreset;
 use serde_json::json;
@@ -322,6 +322,27 @@ fn the_camera_stays_open_while_the_connection_is_found_again() {
         .front
         .apply_session_update(changed(ConnectionStatus::Failed));
     stage.camera(false);
+}
+
+/// The interface hears of a choice, or of a silence that ended, over the connection it had, whose
+/// way goes on being known.
+#[test]
+fn what_there_is_room_for_holds_until_another_connection_says_otherwise() {
+    let mut stage = Stage::new();
+    stage.says("WEBCAM_BITRATE 2100000");
+    let in_use = InUse {
+        wire: Wire::WebSocket,
+        mode: "webtransport".to_owned(),
+        choice: TransportChoice::Automatic,
+        reason: Some("network".to_owned()),
+    };
+    stage.hears(SessionUpdate::InUse(in_use));
+    for status in [ConnectionStatus::Reconnecting, ConnectionStatus::Connected] {
+        stage.hears(SessionUpdate::ConnectionChanged(status));
+    }
+    assert_eq!(stage.front.capture.room, 2_100_000);
+    stage.says("WEBCAM_BITRATE 800000");
+    assert_eq!(stage.front.capture.room, 800_000);
 }
 
 #[test]

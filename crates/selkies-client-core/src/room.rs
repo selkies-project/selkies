@@ -23,7 +23,7 @@ pub const START: u32 = 800_000;
 /// How often the way is looked at.
 pub(crate) const EVERY: Duration = Duration::from_millis(500);
 /// The queue that tells that the link is too narrow, in milliseconds.
-const QUEUE_MS: f64 = 40.0;
+pub(crate) const QUEUE_MS: f64 = 40.0;
 /// Below this in bits a second no camera is sent.
 const CAMERA: f64 = 100_000.0;
 /// What is left of what arrived, or of the bitrate where that is not known, so that the queue
@@ -35,7 +35,7 @@ const STILL_LESS: f64 = 0.85;
 const STILL_LESS_UNTOLD: f64 = 0.7;
 /// A queue this long in milliseconds is no router's, but lies in the buffers of this device: it is
 /// the camera's own, and nothing is left to wait for.
-const DEEP: f64 = 500.0;
+pub(crate) const DEEP: f64 = 500.0;
 const DEEP_LESS: f64 = 0.9;
 /// By how much more arrives than the bitrate while a queue empties.
 const EMPTYING: f64 = 1.2;
@@ -108,6 +108,11 @@ impl Default for Room {
 }
 
 impl Room {
+    /// Whether the last look found a queue.
+    pub const fn answers(&self) -> bool {
+        self.answers > 0
+    }
+
     /// Takes in a look; the bitrate for the camera, where it is another now.
     pub fn look(&mut self, look: Look) -> Option<u32> {
         let before = std::mem::replace(&mut self.queue, look.queue);

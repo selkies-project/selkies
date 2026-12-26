@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 
 use crate::http::SelkiesHttpClient;
 use crate::input::encoder;
+use crate::room;
 use crate::rtc;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
 use crate::types::{
@@ -892,6 +893,10 @@ impl Supervisor {
         let last = std::mem::replace(&mut self.current, next);
         let until = tokio::time::Instant::now() + LEAVING;
         self.leaving = Some((last.open.session, until));
+        // What it has room for is not known yet, whatever the last one had. Told here and by nothing
+        // else, as only a connection that is another one finds it out anew.
+        let begins = format!("WEBCAM_BITRATE {}", room::START);
+        self.say(TransportEvent::ControlText(begins)).await;
         self.read();
     }
 

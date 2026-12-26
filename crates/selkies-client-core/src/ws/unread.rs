@@ -12,13 +12,16 @@
 //! What lies in this device's buffers counts as what lies in a router does, on every system alike. The
 //! time over the least of the last [`FLOOR`] is the queue [`Room`] is told of.
 //!
+//! One packet that is lost and sent again makes an echo late as well, on a link with all the room
+//! there is. So a queue is one that two pings in a row have met, or one too deep for that.
+//!
 //! The way back is in that time too. The server holds the queue of its picture short by itself, and
 //! where one stands there all the same it is not answered for ever ([`Room`]).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::room::{EVERY, Look, Room};
+use crate::room::{DEEP, EVERY, Look, QUEUE_MS, Room};
 
 /// The first number of these pings; the others of a session stay below it.
 const PINGS: u64 = 1 << 52;
@@ -63,6 +66,8 @@ pub struct Unread {
     /// How long the last answer took, and when the last frame was written.
     took: Duration,
     wrote: Instant,
+    /// The last ping, where it was late and no queue was made of it yet.
+    late: Option<u64>,
     next: u64,
 }
 
@@ -79,6 +84,7 @@ impl Unread {
             times: VecDeque::new(),
             took: Duration::ZERO,
             wrote: now,
+            late: None,
             next: PINGS,
         }
     }
@@ -97,7 +103,7 @@ impl Unread {
             let floor = self.floor().unwrap_or(age);
             // An answer that is no later yet than the last says nothing new.
             if age > self.took.max(floor + LATE) && now - self.looked >= EVERY {
-                calls.bitrate = self.look(age - floor, None, now);
+                calls.bitrate = self.look(asked.number, age - floor, None, now);
             }
         } else if now - self.before.0 >= EVERY {
             self.asked = Some(Asked {
@@ -129,7 +135,7 @@ impl Unread {
         let floor = self.floor().unwrap_or(took);
         let (since, read) = std::mem::replace(&mut self.read, (now, asked.written));
         let came = rate(asked.written - read, now - since);
-        let bitrate = self.look(took - floor, came.filter(|_| self.in_order), now);
+        let bitrate = self.look(number, took - floor, came.filter(|_| self.in_order), now);
         self.before = (asked.at, asked.written);
         (true, bitrate)
     }
@@ -138,7 +144,14 @@ impl Unread {
         self.times.iter().map(|(_, took)| *took).min()
     }
 
-    fn look(&mut self, queue: Duration, came: Option<f64>, now: Instant) -> Option<u32> {
+    /// Has the room look at the queue that the ping `number` met.
+    fn look(
+        &mut self,
+        number: u64,
+        queue: Duration,
+        came: Option<f64>,
+        now: Instant,
+    ) -> Option<u32> {
         let sent = rate(self.written - self.before.1, now - self.before.0);
         let time = now - std::mem::replace(&mut self.looked, now);
         let look = Look {
@@ -149,6 +162,14 @@ impl Unread {
             ..Look::default()
         };
         log::debug!("the way of the camera: {look:?}");
+        if (QUEUE_MS..DEEP).contains(&look.queue)
+            && !self.room.answers()
+            && self.late.is_none_or(|late| late == number)
+        {
+            self.late = Some(number);
+            return None;
+        }
+        self.late = None;
         self.room.look(look)
     }
 }
@@ -164,14 +185,20 @@ mod tests {
     use crate::room::START;
 
     /// A camera at 30 pictures a second on a link of `rate` bits a second and 20 ms, for `seconds`:
-    /// how long what is written then waits, by the picture, and the last bitrate.
-    fn over(in_order: bool, link: f64, seconds: u32) -> (Vec<Duration>, f64) {
+    /// how long what is written then waits, and the bitrate, by the picture. Of a thousand echoes
+    /// `late` come 60 to 400 ms later than that, as after a loss.
+    fn over(in_order: bool, link: f64, seconds: u32, late: u32) -> (Vec<Duration>, Vec<f64>) {
+        let mut seed = 1_u32;
+        let mut chance = |of: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 12) % of
+        };
         let begun = Instant::now();
         let mut unread = Unread::new(in_order, begun);
         let mut bitrate = f64::from(START);
         let mut free = begun;
         let mut echo: Option<(u64, Instant)> = None;
-        let mut waits = Vec::new();
+        let (mut waits, mut rates) = (Vec::new(), Vec::new());
         for picture in 0..seconds * 30 {
             let now = begun + Duration::from_secs(1) * picture / 30;
             if let Some((number, _)) = echo.take_if(|(_, at)| *at <= now) {
@@ -189,31 +216,51 @@ mod tests {
             bitrate = calls.bitrate.map_or(bitrate, f64::from);
             free = free.max(now);
             waits.push(free - now);
+            rates.push(bitrate.min(2_500_000.0));
             if let Some(number) = calls.ping {
-                echo = Some((number, free + Duration::from_millis(20)));
+                let more = if chance(1000) < late {
+                    60 + chance(340)
+                } else {
+                    0
+                };
+                echo = Some((number, free + Duration::from_millis(u64::from(20 + more))));
             }
             free += Duration::from_secs_f64(bytes as f64 * 8.0 / link);
         }
-        (waits, bitrate)
+        (waits, rates)
     }
 
     #[test]
     fn a_wide_link_carries_the_whole_camera() {
         for in_order in [true, false] {
-            let (_, bitrate) = over(in_order, 100_000_000.0, 20);
-            assert!(bitrate >= 2_500_000.0, "{bitrate}");
+            let (_, rates) = over(in_order, 100_000_000.0, 20, 0);
+            assert_eq!(rates.last(), Some(&2_500_000.0));
+        }
+    }
+
+    #[test]
+    fn echoes_that_a_loss_made_late_wear_nothing_down() {
+        for (late, least) in [(30, 2_300_000.0), (100, 2_000_000.0)] {
+            for in_order in [true, false] {
+                let (_, rates) = over(in_order, 100_000_000.0, 900, late);
+                let full = rates.iter().position(|rate| *rate >= 2_500_000.0);
+                assert!(full.is_some_and(|at| at < 40 * 8), "{late}: {full:?}");
+                let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+                assert!(mean > least, "{late}, {in_order}: {mean}");
+            }
         }
     }
 
     #[test]
     fn little_waits_on_a_narrow_one() {
         for in_order in [true, false] {
-            let (mut waits, bitrate) = over(in_order, 1_500_000.0, 120);
+            let (mut waits, rates) = over(in_order, 1_500_000.0, 120, 0);
             waits.sort();
             let [half, most] = [waits.len() / 2, waits.len() * 95 / 100].map(|at| waits[at]);
             assert!(half < Duration::from_millis(60), "{half:?}");
             assert!(most < Duration::from_millis(150), "{most:?}");
-            assert!(bitrate > 900_000.0, "{bitrate}");
+            let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+            assert!(mean > 800_000.0, "{mean}");
         }
     }
 

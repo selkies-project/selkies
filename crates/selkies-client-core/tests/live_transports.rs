@@ -76,6 +76,8 @@ fn run(program: &str, args: &[&str]) -> Running {
 struct Network {
     /// Of each thousand datagrams, those that are lost.
     loses: AtomicU32,
+    /// Of a thousand pieces of TCP's way up, those that are lost once.
+    stalls: AtomicU32,
     /// The bits a second that go up, where that is limited. What does not fit waits up to [`QUEUE`], as
     /// in a router. Past it a datagram is lost, and a connection over TCP is read no further.
     narrow: AtomicU64,
@@ -89,6 +91,14 @@ struct Network {
     instead: OnceLock<SocketAddr>,
     /// What the clients sent over TCP, each connection's first bytes.
     sent: Mutex<Vec<Vec<u8>>>,
+}
+
+/// Whether it is one of the `of` in a thousand.
+fn by_chance(of: &AtomicU32, state: &mut u64) -> bool {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state % 1000 < u64::from(of.load(Ordering::Relaxed))
 }
 
 /// The longest a datagram waits for a narrow link.
@@ -117,11 +127,7 @@ impl Network {
     }
 
     fn drops(&self, state: &mut u64) -> bool {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        self.udp_gone.load(Ordering::Relaxed)
-            || *state % 1000 < u64::from(self.loses.load(Ordering::Relaxed))
+        self.udp_gone.load(Ordering::Relaxed) || by_chance(&self.loses, state)
     }
 
     fn cut(&self) {
@@ -213,6 +219,7 @@ impl Network {
         let climbs = async {
             let mut up = vec![0; 4096];
             let mut free = Instant::now();
+            let mut state = 88_172_645_463_325_252;
             while let Ok(len @ 1..) = from_client.read(&mut up).await {
                 {
                     let sent = &mut self.sent.lock().unwrap()[number];
@@ -224,6 +231,10 @@ impl Network {
                     let takes = S.mul_f64(len as f64 * 8.0 / narrow as f64);
                     free = free.max(Instant::now()) + takes;
                     tokio::time::sleep_until(free.into()).await;
+                }
+                // What is lost is sent again a round trip later, and all behind it waits.
+                if by_chance(&self.stalls, &mut state) {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
                 if to_server.write_all(&up[..len]).await.is_err() {
                     break;
@@ -903,7 +914,9 @@ async fn over_webtransport() {
     client.works(&mut desk, "lossy").await;
     desk.network.loses.store(0, Ordering::Relaxed);
 
-    // The user's own choice, which leaves the server and everybody else where they are.
+    // The user's own choice, which leaves the server and everybody else where they are. What the new
+    // connection has room for is found out anew.
+    client.room = 1;
     client
         .client
         .choose(TransportChoice::WebSockets)
@@ -911,6 +924,7 @@ async fn over_webtransport() {
         .unwrap();
     client.on(Wire::WebSocket, 5 * S).await;
     client.works(&mut desk, "chosen").await;
+    assert_eq!(client.room, START_BITRATE);
     client
         .client
         .choose(TransportChoice::Automatic)
@@ -1673,6 +1687,27 @@ async fn a_camera_on_a_narrow_uplink(mut desk: Desk, wire: Wire) {
 #[ignore = "needs a server, an X server and a sound server"]
 async fn a_camera_on_a_narrow_uplink_websocket() {
     a_camera_on_a_narrow_uplink(Desk::new("websockets").await, Wire::WebSocket).await;
+}
+
+/// An uplink with all the room there is that loses a packet now and then, whose camera stays whole.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_camera_on_a_lossy_uplink_websocket() {
+    let mut desk = Desk::new("websockets").await;
+    let mut client = desk.client().await;
+    client.on(Wire::WebSocket, S).await;
+    client.works(&mut desk, "wide").await;
+    desk.network.stalls.store(10, Ordering::Relaxed);
+    let camera = Some(Filming::new(client.camera_bitrate()));
+    client
+        .types_beside(&mut desk, 15 * S, camera, "lossy, a camera")
+        .await;
+    let camera = Some(Filming::new(client.camera_bitrate()));
+    client
+        .types_beside(&mut desk, 20 * S, camera, "lossy, later")
+        .await;
+    assert_eq!(client.camera_bitrate(), DEFAULT_BITRATE);
+    client.client.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
