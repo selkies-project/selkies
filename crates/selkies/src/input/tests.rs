@@ -3121,6 +3121,40 @@ async fn text_a_hosts_layout_spells_is_typed_on_its_keys_where_nothing_else_take
     h.disconnect().await;
 }
 
+/// With physical keys on, a host gets nothing but its layout's keys, in a program's own
+/// compositor or not: a letter its layout lacks on the key a US keyboard has it on, a Hangul
+/// syllable as the keys it is made of, text the same way, and what has no key left out.
+#[tokio::test]
+async fn with_physical_keys_a_host_gets_keys_and_nothing_else() {
+    for separate in [false, true] {
+        let seat = Arc::new(FakeSeat::host("fr"));
+        *seat.host_text.lock().unwrap() = Some(Vec::new());
+        *seat.fake_input.lock().unwrap() = Some(Vec::new());
+        let cfg = InputConfig {
+            is_wayland: true,
+            physical_keys: true,
+            ..Default::default()
+        };
+        let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+        set_topology(&h, separate);
+        h.start_tasks();
+        // 가, then ê, 無, and a.
+        send(&h, &["kd,16821248", "ku,16821248", "kd,234", "ku,234"], A).await;
+        send(&h, &["kd,16807169", "ku,16807169", "kd,97", "ku,97"], A).await;
+        assert_eq!(
+            seat_presses(&seat),
+            [27, 45, 34, 26, 24],
+            "r and k, the circumflex and e, a; separate: {separate}"
+        );
+        send(&h, &["co,end,가無a"], A).await;
+        until(|| seat.injected().len() == 6).await;
+        assert_eq!(seat_presses(&seat), [27, 45, 24], "separate: {separate}");
+        assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
+        assert_eq!(*seat.fake_input.lock().unwrap(), Some(Vec::new()));
+        h.disconnect().await;
+    }
+}
+
 /// With physical keys on, keys passing to a host are placed in the host's own keymap, with
 /// nothing bound there: `!` is the French key left of the right Shift, never Shift and the key
 /// that has it on the seat's US keymap.

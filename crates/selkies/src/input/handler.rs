@@ -964,11 +964,14 @@ impl Dispatcher {
             return;
         }
         let text = std::mem::take(buffer);
+        if self.cfg.physical_keys && self.type_with_host_keys(&text).await {
+            return;
+        }
         match self.wl_type_text(&text).await {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
         }
-        if self.type_with_host_keys(&text).await {
+        if !self.cfg.physical_keys && self.type_with_host_keys(&text).await {
             return;
         }
         match self.host_type_text(&text).await {
@@ -1998,22 +2001,26 @@ impl Dispatcher {
     /// Type `text` with the keys and dead keys of the host's own layout, all of it or none;
     /// whether it was. For a host that neither has its keymap set nor takes keysyms of text
     /// (Mutter before 50, a portal's session), and none under a held Ctrl, Alt or Super, which
-    /// would make shortcuts of it.
+    /// would make shortcuts of it; with [`InputConfig::physical_keys`] for every host, what has
+    /// no key left out.
     async fn type_with_host_keys(&self, text: &str) -> bool {
         if !self.keys_on_host().await {
             return false;
         }
-        let spelled = {
-            let st = self.state.lock();
-            !st.action_held() && st.wl_keymap_owner.as_ref().is_some_and(|o| o.spells(text))
-        };
-        if !spelled || self.host_type_text("").await.is_ok() || self.fake_input_ready().await {
-            return false;
+        if !self.cfg.physical_keys {
+            let spelled = {
+                let st = self.state.lock();
+                !st.action_held() && st.wl_keymap_owner.as_ref().is_some_and(|o| o.spells(text))
+            };
+            if !spelled || self.host_type_text("").await.is_ok() || self.fake_input_ready().await {
+                return false;
+            }
         }
         let mut st = self.state.lock();
+        let neutralize = !st.action_held();
         st.wl_keymap_owner
             .as_mut()
-            .is_some_and(|owner| match owner.type_text(text, true) {
+            .is_some_and(|owner| match owner.type_text(text, neutralize) {
                 Ok(typed) => typed,
                 Err(e) => {
                     debug!(target: "input", "text not typed with the host's keys: {e}");

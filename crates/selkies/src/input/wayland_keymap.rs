@@ -335,16 +335,16 @@ impl WaylandKeymapOwner {
         self.map.contains_key(&keysym) || self.elsewhere.contains_key(&keysym)
     }
 
-    /// Whether [`Self::press`] has keys for this keysym: those [`Self::resolves`] finds, and
-    /// under [`Self::physical`] also those [`Self::physical_places`] finds.
+    /// Whether [`Self::press`] settles this keysym on a host: those [`Self::resolves`] finds, and
+    /// with physical keys every one, since what has no key is left out there rather than sent
+    /// another way.
     pub fn presses(&self, keysym: u32) -> bool {
-        self.resolves(keysym) || (self.us.is_some() && !self.physical_places(keysym).is_empty())
+        self.us.is_some() || self.resolves(keysym)
     }
 
-    /// Whether the keys of a host spell all of `text`: each character with a key of its own or
-    /// a dead key and the key after it.
+    /// Whether the keys of a host settle all of `text`, each character as [`Self::presses`].
     pub fn spells(&self, text: &str) -> bool {
-        self.host && text.chars().all(|ch| self.resolves(self.text_keysym(ch)))
+        self.host && text.chars().all(|ch| self.presses(self.text_keysym(ch)))
     }
 
     /// The keysym to type `ch` by: its layout's own where the layout has it, else the universal
@@ -734,6 +734,13 @@ impl WaylandKeymapOwner {
             return self.inject(kc, 1);
         }
         let mut place = self.map.get(&keysym).copied();
+        if place.is_none() && self.host && !neutralize {
+            place = self.elsewhere.get(&keysym).copied();
+            if place.is_none() {
+                log::debug!(target: "input", "no layout of the host has a key for a chord; left out");
+                return Ok(());
+            }
+        }
         if place.is_none() && self.us.is_some() {
             let mut places = self.physical_places(keysym);
             place = places.pop();
@@ -742,13 +749,6 @@ impl WaylandKeymapOwner {
                 return Ok(());
             }
             self.tap_places(&places, neutralize)?;
-        }
-        if place.is_none() && self.host && !neutralize {
-            place = self.elsewhere.get(&keysym).copied();
-            if place.is_none() {
-                log::debug!(target: "input", "no layout of the host has a key for a chord; left out");
-                return Ok(());
-            }
         }
         if place.is_none() && self.host {
             let places = self.spelled(keysym);
