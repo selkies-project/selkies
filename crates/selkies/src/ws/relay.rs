@@ -1583,8 +1583,14 @@ impl VideoRelay {
 
     /// The owner's frames left out for want of room on its paced path within `span` seconds:
     /// stream that stands behind the path as what waits here does, to the display's steer.
+    /// Zero once the path has had room for `VIDEO_RELAY_LEFT_OUT_SECONDS`: what a lost segment
+    /// held up is through by then, and the frames left out meanwhile stand behind nothing.
     pub fn left_out_frames(&self, span: f64) -> usize {
-        self.inner.lock().left_out_since(now(), span)
+        let (mut inner, at) = (self.inner.lock(), now());
+        if inner.left_out_since(at, VIDEO_RELAY_LEFT_OUT_SECONDS) == 0 {
+            return 0;
+        }
+        inner.left_out_since(at, span)
     }
 
     pub fn lost_first(&self) -> Option<u16> {
@@ -2377,6 +2383,11 @@ mod tests {
         r.drained();
         assert!(r.relay.waits(), "which is stream waiting, to the writer");
         advance(VIDEO_RELAY_LEFT_OUT_SECONDS + 0.01);
+        assert_eq!(
+            r.relay.left_out_frames(1.0),
+            0,
+            "the path has had room since"
+        );
         assert!(!r.relay.waits(), "until none was left out for a while");
     }
 
