@@ -71,7 +71,8 @@ use super::twcc::TwccReceiver;
 const MAX_MISORDER: u16 = 100;
 /// Sources tracked at most; a packet from another past these is dropped.
 pub const SOURCES_MAX: usize = 64;
-/// The audio jitter buffer lets a packet out as the one this many after it arrives.
+/// The audio jitter buffer lets a packet out as the one this many after it arrives, but for a
+/// receiver that is [`RtpReceiver::prompt`].
 const AUDIO_CAPACITY: u16 = 16;
 const AUDIO_PREFETCH: u16 = 4;
 /// The video one holds as many as a NACK reaches back: a frame of more packets than it holds can
@@ -298,7 +299,8 @@ pub struct JitterFrame {
 /// told by its marker bit on a video track (RFC 6184 5.1, RFC 7741 4.1) or by a packet of the
 /// next frame. On an audio track every packet is a frame, let out as the one `prefetch` after it
 /// arrives: a hole is passed over in its turn, since nothing repairs it but the packets behind it
-/// (RED), and waiting on longer would only silence them and leave the track that much later.
+/// (RED), and waiting on longer would only silence them and leave the track that much later. With a
+/// `prefetch` of none a packet is let out as it arrives, and one that comes behind a later one is not.
 pub struct JitterBuffer {
     capacity: u16,
     origin: Option<u16>,
@@ -347,9 +349,12 @@ impl JitterBuffer {
             }
         }
         if !self.is_video {
-            let frames = self.play_out((delta + 1).saturating_sub(self.prefetch));
+            let ahead = self.play_out((delta + 1).saturating_sub(self.prefetch));
+            if self.prefetch == 0 {
+                return (dropped, sounds([packet]));
+            }
             self.packets[(seq % self.capacity) as usize] = Some(packet);
-            return (dropped, frames);
+            return (dropped, ahead);
         }
         if delta >= self.capacity {
             // Remove just enough frames to fit the received packets.
@@ -401,16 +406,11 @@ impl JitterBuffer {
             return Vec::new();
         };
         self.origin = Some(origin.wrapping_add(count));
-        (0..count.min(self.capacity))
-            .filter_map(|i| self.packets[(origin.wrapping_add(i) % self.capacity) as usize].take())
-            .map(|packet| JitterFrame {
-                codec: packet.codec,
-                data: packet.data,
-                timestamp: packet.timestamp,
-                after_loss: false,
-            })
-            .filter(|frame| !frame.data.is_empty())
-            .collect()
+        sounds(
+            (0..count.min(self.capacity)).filter_map(|i| {
+                self.packets[(origin.wrapping_add(i) % self.capacity) as usize].take()
+            }),
+        )
     }
 
     fn remove_frames(&mut self) -> Vec<JitterFrame> {
@@ -502,6 +502,20 @@ impl JitterBuffer {
     }
 }
 
+/// The packets of an audio track as the frames they are.
+fn sounds(packets: impl IntoIterator<Item = Buffered>) -> Vec<JitterFrame> {
+    packets
+        .into_iter()
+        .filter(|packet| !packet.data.is_empty())
+        .map(|packet| JitterFrame {
+            codec: packet.codec,
+            data: packet.data,
+            timestamp: packet.timestamp,
+            after_loss: false,
+        })
+        .collect()
+}
+
 /// A complete encoded frame of an uplink, undecoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceivedFrame {
@@ -562,6 +576,15 @@ impl RtpReceiver {
             map: HeaderExtensionsMap::new(),
             rtcp: VecDeque::new(),
         }
+    }
+
+    /// Lets every audio packet out as it arrives, for a player that keeps its own reserve.
+    #[must_use]
+    pub fn prompt(mut self) -> Self {
+        if self.is_audio {
+            self.jitter = JitterBuffer::new(AUDIO_CAPACITY, 0, false);
+        }
+        self
     }
 
     /// Start receiving with the negotiated parameters.
@@ -1162,6 +1185,23 @@ mod tests {
         }
         let codecs: Vec<Codec> = out.iter().map(|f| f.codec).collect();
         assert_eq!(codecs, [Codec::Red, Codec::Opus, Codec::Red]);
+    }
+
+    #[test]
+    fn a_prompt_receiver_lets_each_sound_out_as_it_arrives_and_none_twice() {
+        let mut r = RtpReceiver::new("audio").prompt();
+        r.start(&params("audio/opus", 96, 48000));
+        let mut twcc = TwccReceiver::new();
+        let mut out = Vec::new();
+        // Two that come behind a later one, one twice, and one after a hole longer than the buffer.
+        for seq in [0u16, 1, 3, 2, 3, 4, 60, 59, 61] {
+            let start = 65533u16;
+            let payload = Bytes::from_static(&[1]);
+            let p = packet(96, start.wrapping_add(seq), 480 * u32::from(seq), payload);
+            let came = r.handle_rtp(p, 0, 0.0, &mut twcc);
+            out.extend(came.iter().map(|f| (f.rtp_timestamp / 480, seq)));
+        }
+        assert_eq!(out, [(0, 0), (1, 1), (3, 3), (4, 4), (60, 60), (61, 61)]);
     }
 
     #[test]

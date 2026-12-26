@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 use tokio_websockets::{CloseCode, Message};
 
 use super::awaited::{Awaited, Due};
-use super::messages::{self, picture, said, samples, sound, verbs};
+use super::messages::{self, PAUSE, Pauses, picture, said, samples, sound, verbs};
 use super::motion::{Motion, Say};
 use super::signaling::{Signal, Signaling};
 use crate::decode::{Abilities, StreamFormat};
@@ -317,6 +317,7 @@ pub(super) struct Peer {
     /// The bytes of the camera since its way was last looked at.
     filmed: usize,
     hears: bool,
+    pauses: Pauses,
     awaited: Awaited,
 }
 
@@ -436,6 +437,7 @@ impl Peer {
             frames: 0,
             filmed: 0,
             hears: config.display_id == PRIMARY_DISPLAY_ID,
+            pauses: Pauses::default(),
             awaited: Awaited::default(),
         };
         peer.tracks(&session);
@@ -504,7 +506,7 @@ impl Peer {
                     .collect(),
                 mux_id: transceiver.mid.clone(),
             };
-            let mut receiver = RtpReceiver::new(kind);
+            let mut receiver = RtpReceiver::new(kind).prompt();
             receiver.start(&parameters);
             receiver.set_rtcp_ssrc(transceiver.ssrc);
             let encodings = parameters.encodings.iter();
@@ -718,6 +720,7 @@ impl Peer {
         let Ok(packet) = RtpPacket::parse(data, r.receiver.header_extensions()) else {
             return;
         };
+        let number = packet.sequence_number;
         let arrival_ms = ((now - arrived.elapsed().as_secs_f64()) * 1000.0) as i64;
         let frames = r
             .receiver
@@ -727,14 +730,20 @@ impl Peer {
             self.paced.send_rtcp(&compound, now);
         }
         for frame in &frames {
-            self.frame(track, frame);
+            self.frame(track, number, frame);
         }
     }
 
-    fn frame(&mut self, track: Track, frame: &ReceivedFrame) {
+    /// Hands on a frame, which the packet of this `number` completed.
+    fn frame(&mut self, track: Track, number: u16, frame: &ReceivedFrame) {
         let message = match track {
             Track::Sound if !self.hears => return,
-            Track::Sound => sound(frame),
+            Track::Sound => {
+                if self.pauses.before(number, frame) {
+                    self.hand(Message::binary(&PAUSE[..]));
+                }
+                sound(frame)
+            }
             Track::Picture => {
                 self.awaited.done();
                 self.frames = self.frames.wrapping_add(1);

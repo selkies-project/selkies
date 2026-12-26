@@ -16,7 +16,7 @@ use selkies_rtc::rtp::codecs::{self, Codec};
 use serde_json::{Map, Value, json};
 
 use crate::types::{EncodedVideoFrame, VideoCodec};
-use crate::ws::protocol::{OPCODE_AUDIO, encode_video_frame};
+use crate::ws::protocol::{AUDIO_QUIET, OPCODE_AUDIO, encode_video_frame};
 
 /// The longest part of a clipboard payload a message holds, in base64.
 const CLIPBOARD_PART: usize = 1 << 20;
@@ -174,14 +174,61 @@ pub fn picture(frame: &ReceivedFrame, frame_id: u16) -> Option<Bytes> {
     .ok()
 }
 
-/// A packet of the audio track as the WebSocket's message: Opus alone, or RED behind the count of its
-/// redundant blocks and its time, its own block headers as they came.
+/// The mark of a pause in the sound, as the WebSocket carries it.
+pub const PAUSE: [u8; 2] = [OPCODE_AUDIO, AUDIO_QUIET];
+
+/// The Opus of an audio packet itself, behind the redundant blocks where it is RED.
+fn primary(frame: &ReceivedFrame) -> Option<&[u8]> {
+    let mut data = &frame.data[..];
+    if frame.codec != Codec::Red {
+        return Some(data);
+    }
+    let mut before = 0;
+    while let [flag, _, high, low, rest @ ..] = data
+        && flag & 0x80 != 0
+    {
+        before += usize::from(high & 3) << 8 | usize::from(*low);
+        data = rest;
+    }
+    data.get(1 + before..)
+}
+
+/// Tells the pauses of the server, which sends nothing while it is silent and says so over the
+/// WebSocket alone, from packets that were lost: the numbers of the packets go on over a pause, and
+/// their time does not.
+#[derive(Debug, Default)]
+pub struct Pauses {
+    /// The number and the time the next packet has where nothing is missing, and the length of the
+    /// last one.
+    next: Option<(u16, u32, u32)>,
+}
+
+impl Pauses {
+    /// Whether the server paused before `frame`, the packet of this `number`.
+    pub fn before(&mut self, number: u16, frame: &ReceivedFrame) -> bool {
+        let at = frame.rtp_timestamp;
+        let length = primary(frame).and_then(samples);
+        let next = length.map(|long| (number.wrapping_add(1), at.wrapping_add(long), long));
+        let Some((due, due_at, long)) = std::mem::replace(&mut self.next, next) else {
+            return false;
+        };
+        let lost = u32::from(number.wrapping_sub(due)) * long;
+        at.wrapping_sub(due_at).cast_signed() > lost.cast_signed()
+    }
+}
+
+/// A packet of the audio track as the WebSocket's message: RED behind the count of its redundant
+/// blocks and its time, its own block headers as they came. Opus alone goes as RED too, behind an
+/// empty block, since only that form carries the time by which a lost packet is known.
 pub fn sound(frame: &ReceivedFrame) -> Option<Bytes> {
     let data = &frame.data;
-    let mut out = BytesMut::with_capacity(6 + data.len());
+    let mut out = BytesMut::with_capacity(11 + data.len());
     out.put_u8(OPCODE_AUDIO);
     if frame.codec != Codec::Red {
-        out.put_u8(0);
+        // One block, a sample before the packet and 0 bytes long, then the packet's own header.
+        out.put_u8(1);
+        out.put_u32(frame.rtp_timestamp);
+        out.put_slice(&[0x80, 0, 1 << 2, 0, 0]);
         out.put_slice(data);
         return Some(out.freeze());
     }
@@ -328,6 +375,7 @@ mod tests {
         };
         let plain = read(&received(Codec::Opus, &[0xf8, 1, 2])).expect("read");
         assert_eq!(plain[0].data, [0xf8, 1, 2][..]);
+        assert_eq!((plain.len(), plain[0].timestamp), (1, Some(48_000)));
         // One redundant block of two bytes, 960 samples before the primary's three.
         let red = [
             0x80 | 111,
@@ -360,6 +408,29 @@ mod tests {
         assert_eq!(said(json!({"framerate": {"value": 60}})), Some(false));
         let other = json!({"type": "clipboard-msg", "data": {"content": "server_settings"}});
         assert_eq!(machine_away(&other.to_string()), None);
+    }
+
+    #[test]
+    fn a_pause_is_told_from_lost_packets() {
+        // Packets of 20 ms, as plain Opus and as RED behind a block of two bytes.
+        let red = [0x80 | 111, 15, 0, 2, 111, 9, 9, 0xf8, 7];
+        for (codec, data) in [(Codec::Opus, &[0xf8, 1][..]), (Codec::Red, &red)] {
+            let mut pauses = Pauses::default();
+            let mut before = |number: u16, packets: u32| {
+                let mut frame = received(codec, data);
+                frame.rtp_timestamp = 0xffff_f000u32.wrapping_add(packets * 960);
+                pauses.before(number, &frame)
+            };
+            assert!(!before(65_534, 0), "the first says nothing");
+            assert!(!before(65_535, 1));
+            assert!(before(0, 60), "none missing, and later than due");
+            assert!(!before(2, 62), "one lost");
+            assert!(before(5, 90), "two lost, and a pause");
+            assert!(!before(6, 3), "the sender started over");
+        }
+        let mut pauses = Pauses::default();
+        assert!(!pauses.before(1, &received(Codec::Red, &[0x80, 0])));
+        assert!(!pauses.before(9, &received(Codec::Opus, &[0xf8])));
     }
 
     #[test]

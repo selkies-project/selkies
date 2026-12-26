@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rustls::pki_types::PrivateKeyDer;
-use selkies_client_core::audio::{OpusAudioDecoder, OpusMicEncoder};
+use selkies_client_core::audio::{Ear, OpusAudioDecoder, OpusMicEncoder};
 use selkies_client_core::camera::{
     CameraEncoder, Coded, DEFAULT_BITRATE, Matrix, RawFormat, RawPicture, START_BITRATE,
 };
@@ -85,6 +85,8 @@ struct Network {
     /// Counted up as every connection over TCP is cut; none is taken while `tcp_gone`.
     cuts: AtomicU64,
     tcp_gone: AtomicBool,
+    /// Nothing the server sends over TCP is passed on, until it all is.
+    tcp_held: AtomicBool,
     /// The ports datagrams are taken from, where not all are.
     from: OnceLock<RangeInclusive<u16>>,
     /// What answers over TCP in the server's place, once something does.
@@ -241,7 +243,17 @@ impl Network {
                 }
             }
         };
-        let falls = tokio::io::copy(&mut from_server, &mut to_client);
+        let falls = async {
+            let mut down = vec![0; 65_536];
+            while let Ok(len @ 1..) = from_server.read(&mut down).await {
+                while self.tcp_held.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if to_client.write_all(&down[..len]).await.is_err() {
+                    break;
+                }
+            }
+        };
         let cut = async {
             while self.cuts.load(Ordering::Relaxed) == cuts {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -249,7 +261,7 @@ impl Network {
         };
         tokio::select! {
             () = climbs => {}
-            _ = falls => {}
+            () = falls => {}
             () = cut => {}
         }
     }
@@ -280,6 +292,8 @@ struct Watched {
     client: Arc<Carrier>,
     video: AutoVideoDecoder,
     audio: OpusAudioDecoder,
+    /// The sound as a device would play it.
+    sound: Ear,
     seen: Seen,
     /// The displays the server last said are attached.
     displays: Vec<String>,
@@ -296,6 +310,7 @@ impl Watched {
             client: Arc::new(client),
             video: AutoVideoDecoder::new(),
             audio: OpusAudioDecoder::new_48k_stereo().expect("an Opus decoder"),
+            sound: Ear::default(),
             seen: Seen::default(),
             displays: Vec::new(),
             host: HostDisplays::default(),
@@ -304,6 +319,12 @@ impl Watched {
     }
 
     async fn take(&mut self, event: TransportEvent) {
+        match &event {
+            TransportEvent::ServerSettings(settings) => self.sound.told(settings),
+            TransportEvent::AudioPacket(packet) => self.sound.hear(packet),
+            TransportEvent::PacingHint(hint) => self.sound.hint(*hint),
+            _ => {}
+        }
         let seen = &mut self.seen;
         match event {
             TransportEvent::VideoFrame(frame) => {
@@ -986,6 +1007,116 @@ async fn over_webrtc() {
     eprintln!("  on WebRTC after {took:?}");
     client.works(&mut desk, "peeragain").await;
     client.client.close().await.unwrap();
+}
+
+/// A device that takes 10 ms of the sound at a time, and what it heard of the tone.
+struct Device {
+    heard: Arc<Mutex<Vec<(f32, usize)>>>,
+    on: Arc<AtomicBool>,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.on.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Device {
+    fn to(sound: Ear) -> Device {
+        let device = Device {
+            heard: Arc::default(),
+            on: Arc::new(AtomicBool::new(true)),
+        };
+        let (heard, on) = (Arc::clone(&device.heard), Arc::clone(&device.on));
+        std::thread::spawn(move || {
+            let begun = Instant::now();
+            for piece in 1u32.. {
+                if !on.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut out = [0.0f32; 480 * 2];
+                sound.play(|player| player.map(|player| player.pull(&mut out)));
+                let power: f32 = out
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|frame| frame[0] * frame[0])
+                    .sum();
+                let held = sound.stats().held;
+                heard.lock().unwrap().push(((power / 480.0).sqrt(), held));
+                let next = begun + piece * Duration::from_millis(10);
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        });
+        device
+    }
+
+    /// The milliseconds in which less than half of the tone was heard since the last look, and how
+    /// many waited to be played in the last second.
+    fn told(&self, what: &str) -> (usize, usize) {
+        let heard = std::mem::take(&mut *self.heard.lock().unwrap());
+        // The tone's own level is 9000 of 32768 at its peak.
+        let weak = heard.iter().filter(|(level, _)| *level < 0.097).count() * 10;
+        let last = &heard[heard.len().saturating_sub(100)..];
+        let waits = last.iter().map(|(_, held)| held).sum::<usize>() / last.len().max(1);
+        eprintln!(
+            "  {what}: {weak} ms weak of {}, {waits} ms wait",
+            heard.len() * 10
+        );
+        (weak, waits)
+    }
+}
+
+/// The tone goes on without a hole, over a path that loses packets too, and a path that stood still
+/// for two seconds leaves no delay behind.
+async fn sounds_whole(mode: &str) {
+    let desk = match mode {
+        "webrtc" => Desk::of_webrtc(&[]).await,
+        mode => Desk::new(mode).await,
+    };
+    let mut client = desk.client().await;
+    let device = Device::to(client.sound.clone());
+    client.watch(3 * S).await;
+    device.told("begun");
+    client.watch(8 * S).await;
+    let (weak, waits) = device.told("clean");
+    assert!(weak <= 160 && waits <= 50, "clean");
+
+    desk.network.loses.store(10, Ordering::Relaxed);
+    client.watch(8 * S).await;
+    let (weak, waits) = device.told("1 % lost");
+    assert!(weak <= 240 && waits <= 80, "1 % lost");
+    desk.network.loses.store(0, Ordering::Relaxed);
+
+    desk.network.tcp_held.store(true, Ordering::Relaxed);
+    desk.network.udp_gone.store(true, Ordering::Relaxed);
+    client.watch(2 * S).await;
+    desk.network.tcp_held.store(false, Ordering::Relaxed);
+    desk.network.udp_gone.store(false, Ordering::Relaxed);
+    client.watch(3 * S).await;
+    device.told("two seconds of nothing");
+    client.watch(6 * S).await;
+    let (weak, waits) = device.told("after them");
+    assert!(weak <= 160 && waits <= 80, "after them");
+    client.client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn sounds_whole_websocket() {
+    sounds_whole("websockets").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn sounds_whole_webtransport() {
+    sounds_whole("webtransport").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn sounds_whole_webrtc() {
+    sounds_whole("webrtc").await;
 }
 
 /// A network without a path for WebRTC is said with the way out, which the client then takes.
