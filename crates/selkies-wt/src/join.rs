@@ -8,7 +8,8 @@
 //! its parity, and what the parity does not cover asked for again ([`crate::repair`] cuts them).
 //!
 //! Every field of a shard is the peer's word. Nothing is set aside for what a header announces, only
-//! for the shards that came, and [`HELD_MAX`] bounds those of all messages together.
+//! for the shards that came, and [`HELD_MAX`] bounds those of all messages together, the tables they
+//! are sorted into among them.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -23,7 +24,10 @@ const REORDER: Duration = Duration::from_millis(4);
 pub const MESSAGE_MAX: usize = 32 * 1024 * 1024;
 /// The messages put together at once; past it a peer sends nonsense.
 const MESSAGES_MAX: u32 = 512;
-/// The bytes of shards held for messages that are not whole yet.
+/// What a place in a block's table takes, and a block in a message's.
+const PLACE: usize = size_of::<Option<Bytes>>();
+const BLOCK: usize = size_of::<Option<Block>>();
+/// The bytes held for messages that are not whole yet.
 pub const HELD_MAX: usize = 64 * 1024 * 1024;
 /// The path's round trip until a shard says it.
 const ROUND_TRIP: Duration = Duration::from_millis(100);
@@ -154,9 +158,17 @@ impl Joiner {
             return Ok(None);
         }
         message.controls = controls;
+        let mut size = 0;
         if message.blocks.len() <= block {
+            size += (block + 1 - message.blocks.len()) * BLOCK;
             message.blocks.resize_with(block + 1, || None);
         }
+        if message.blocks[block].is_none() {
+            size += have * PLACE;
+        }
+        // Counted before a shard can be let go: its tables are there all the same.
+        message.held += size;
+        self.held += size;
         let slot = message.blocks[block].get_or_insert_with(|| Block {
             data: vec![None; have],
             parity: Vec::new(),
@@ -170,7 +182,8 @@ impl Joiner {
         }
         slot.reached = slot.reached.max(place + 1);
         let bytes = datagram.slice(SHARD_HEADER..);
-        let size = bytes.len();
+        // The shard keeps all of its datagram.
+        let size = datagram.len();
         if let Some(lost) = slot.data.get_mut(place) {
             if lost.is_some() {
                 return Ok(None);
@@ -477,6 +490,28 @@ mod tests {
     }
 
     #[test]
+    fn the_tables_of_blocks_of_which_little_came_count_as_held() {
+        let now = Instant::now();
+        let mut joiner = Joiner::default();
+        let mut came = 0;
+        let ended = (0..2 * MESSAGES_MAX).find_map(|number| {
+            (0..=255).find_map(|block| {
+                // One byte for each block, which is said to have as many places as one can.
+                let mut shard = vec![OPCODE_SHARD];
+                for word in [number, 0, MESSAGE_MAX as u32] {
+                    shard.extend(word.to_be_bytes());
+                }
+                shard.extend([block, 0, BLOCK_MAX as u8, 0]);
+                shard.resize(SHARD_HEADER + 1, 0);
+                came += shard.len();
+                joiner.push(&shard.into(), now).err()
+            })
+        });
+        assert_eq!(ended, Some(JoinError::Full));
+        assert!(came < HELD_MAX / 50, "after {came} bytes");
+    }
+
+    #[test]
     fn a_message_is_whole_in_any_order_and_once() {
         let now = Instant::now();
         for len in [1, 10, ROOM, 14_321, 400_000] {
@@ -648,6 +683,9 @@ mod tests {
             }
         }
         assert_eq!(ended, Err(JoinError::Full));
-        assert!(joiner.held <= HELD_MAX + 60_000);
+        assert!(
+            joiner.held <= HELD_MAX + 70_000,
+            "a shard and its table over"
+        );
     }
 }
