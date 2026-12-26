@@ -41,7 +41,9 @@ use selkies_ui::contract::{Rect, SeamlessWindowKind, SeamlessWindowMeta, WmActio
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{
+    CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId, WindowLevel,
+};
 
 use crate::front::FrontController;
 
@@ -53,6 +55,11 @@ const GEOMETRY_PERIOD: Duration = Duration::from_millis(16);
 
 /// How often the windows are asked whether their user minimized them, which nothing reports.
 const MINIMIZED_PERIOD: Duration = Duration::from_millis(500);
+
+/// How deep into a window that draws its own frame its edges can be pulled, and how far along
+/// them its corners reach, in logical pixels.
+const EDGE: f64 = 4.0;
+const CORNER: f64 = 14.0;
 
 /// The left button in the pointer's button mask.
 const LEFT: u32 = MOUSE_BUTTON_PRIMARY;
@@ -80,11 +87,28 @@ struct LocalWindow {
     shown: bool,
     /// Whether the window has the session's pointer as it is now.
     has_cursor: bool,
+    /// The edge the pointer is over ([`LocalWindow::edge_at`]).
+    edge: Option<DragEdge>,
 }
 
 impl LocalWindow {
     fn is_popup(&self) -> bool {
         is_popup(self.meta.kind)
+    }
+
+    /// The edge under a point of the window that pulls it to another size here. A program that
+    /// draws its own frame has its edges in the shadow around it, which is not shown, so the rim
+    /// of the window stands in for them; one framed by the session has them in the picture.
+    fn edge_at(&self, x: f64, y: f64) -> Option<DragEdge> {
+        let meta = &self.meta;
+        if self.is_popup() || !meta.undecorated || meta.maximized || meta.fullscreen {
+            return None;
+        }
+        edge_at(
+            (x, y),
+            (f64::from(self.size.0), f64::from(self.size.1)),
+            self.window.scale_factor(),
+        )
     }
 
     /// Notes where the window stands; anywhere but where it was put is its user's doing.
@@ -215,7 +239,11 @@ impl SeamlessHost {
 
     /// Has `apply` give the pointer's shape to every window that lacks it.
     pub fn set_cursor(&mut self, apply: impl Fn(&Window)) {
-        for local in self.windows.values_mut().filter(|w| !w.has_cursor) {
+        for local in self
+            .windows
+            .values_mut()
+            .filter(|w| !w.has_cursor && w.edge.is_none())
+        {
             local.has_cursor = true;
             apply(&local.window);
         }
@@ -336,6 +364,7 @@ impl SeamlessHost {
                 minimized_at: now,
                 shown: false,
                 has_cursor: false,
+                edge: None,
             },
         );
     }
@@ -613,6 +642,19 @@ impl SeamlessHost {
                 front.send_control(release);
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let edge = local
+                    .edge_at(position.x, position.y)
+                    .filter(|_| self.buttons == 0);
+                if edge != local.edge {
+                    local.edge = edge;
+                    match edge {
+                        Some(edge) => {
+                            local.window.set_cursor_visible(true);
+                            local.window.set_cursor(CursorIcon::from(direction(edge)));
+                        }
+                        None => local.has_cursor = false,
+                    }
+                }
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "a pointer's place on a desktop is far inside an i32"
@@ -624,6 +666,17 @@ impl SeamlessHost {
                     rect.y.saturating_add(y).clamp(0, limit.1 - 1),
                 );
                 self.send_pointer(front);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if local.edge.is_some() => {
+                if let Some(edge) = local.edge
+                    && let Err(error) = local.window.drag_resize_window(direction(edge))
+                {
+                    log::debug!(target: "desktop", "the desktop takes no drag: {error}");
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let bit = match button {
@@ -676,6 +729,29 @@ fn physical(rect: Rect) -> PhysicalSize<u32> {
         u32::try_from(rect.w).unwrap_or(1).max(1),
         u32::try_from(rect.h).unwrap_or(1).max(1),
     )
+}
+
+/// The edge or corner of a window of `size` under a point, for a display of `scale`.
+fn edge_at(at: (f64, f64), size: (f64, f64), scale: f64) -> Option<DragEdge> {
+    let (rim, corner) = (EDGE * scale, CORNER * scale);
+    let side = |at: f64, size: f64, reach: f64| (at < reach, at >= size - reach);
+    let (left, right) = side(at.0, size.0, rim);
+    let (top, bottom) = side(at.1, size.1, rim);
+    if !(left || right || top || bottom) {
+        return None;
+    }
+    let (left, right) = side(at.0, size.0, if top || bottom { corner } else { rim });
+    let (top, bottom) = side(at.1, size.1, if left || right { corner } else { rim });
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => DragEdge::TopLeft,
+        (true, _, _, true) => DragEdge::TopRight,
+        (_, true, true, _) => DragEdge::BottomLeft,
+        (_, true, _, true) => DragEdge::BottomRight,
+        (true, ..) => DragEdge::Top,
+        (_, true, ..) => DragEdge::Bottom,
+        (_, _, true, _) => DragEdge::Left,
+        _ => DragEdge::Right,
+    })
 }
 
 const fn direction(edge: DragEdge) -> ResizeDirection {
@@ -760,4 +836,30 @@ fn platform(
     attributes
         .with_accepts_first_mouse(true)
         .with_has_shadow(popup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rim_of_a_window_pulls_it_and_the_rest_does_not() {
+        let at = |x, y| edge_at((x, y), (200.0, 100.0), 1.0);
+        assert_eq!(at(100.0, 50.0), None);
+        assert_eq!(at(100.0, 1.0), Some(DragEdge::Top));
+        assert_eq!(at(199.0, 50.0), Some(DragEdge::Right));
+        assert_eq!(at(1.0, 50.0), Some(DragEdge::Left));
+        assert_eq!(at(100.0, 98.0), Some(DragEdge::Bottom));
+        assert_eq!(at(1.0, 10.0), Some(DragEdge::TopLeft));
+        assert_eq!(at(190.0, 99.0), Some(DragEdge::BottomRight));
+        assert_eq!(
+            at(10.0, 10.0),
+            None,
+            "a corner reaches along the rim, not inward"
+        );
+        assert_eq!(
+            edge_at((6.0, 50.0), (200.0, 100.0), 2.0),
+            Some(DragEdge::Left)
+        );
+    }
 }
