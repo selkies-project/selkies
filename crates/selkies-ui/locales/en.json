@@ -359,7 +359,7 @@
  "sections.printing.saveButton": "Save",
  "sections.printing.title": "Printing",
  "sections.screen.addScreenButton": "Add Screen +",
- "sections.screen.addScreenTitle": "Add a second screen",
+ "sections.screen.addScreenTitle": "Add a screen",
  "sections.screen.antiAliasingLabel": "Anti-aliasing",
  "sections.screen.displayButton": "Display {n}",
  "sections.screen.displayGridButton": "Grid",

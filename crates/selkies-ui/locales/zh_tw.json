@@ -359,7 +359,7 @@
  "sections.printing.saveButton": "儲存",
  "sections.printing.title": "列印",
  "sections.screen.addScreenButton": "新增顯示器 +",
- "sections.screen.addScreenTitle": "新增第二顯示器",
+ "sections.screen.addScreenTitle": "新增一個顯示器",
  "sections.screen.antiAliasingLabel": "反鋸齒",
  "sections.screen.displayButton": "顯示器 {n}",
  "sections.screen.displayGridButton": "格狀",

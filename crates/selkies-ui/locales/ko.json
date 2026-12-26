@@ -359,7 +359,7 @@
  "sections.printing.saveButton": "저장",
  "sections.printing.title": "인쇄",
  "sections.screen.addScreenButton": "화면 추가 +",
- "sections.screen.addScreenTitle": "두 번째 화면 추가",
+ "sections.screen.addScreenTitle": "화면 추가",
  "sections.screen.antiAliasingLabel": "안티에일리어싱",
  "sections.screen.displayButton": "디스플레이 {n}",
  "sections.screen.displayGridButton": "그리드",

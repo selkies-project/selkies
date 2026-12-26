@@ -362,7 +362,7 @@
  "sections.printing.saveButton": "Сохранить",
  "sections.printing.title": "Печать",
  "sections.screen.addScreenButton": "Добавить экран +",
- "sections.screen.addScreenTitle": "Добавить второй экран",
+ "sections.screen.addScreenTitle": "Добавить экран",
  "sections.screen.antiAliasingLabel": "Сглаживание",
  "sections.screen.displayButton": "Экран {n}",
  "sections.screen.displayGridButton": "Сетка",

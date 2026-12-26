@@ -359,7 +359,7 @@
  "sections.printing.saveButton": "保存",
  "sections.printing.title": "打印",
  "sections.screen.addScreenButton": "添加屏幕 +",
- "sections.screen.addScreenTitle": "添加第二个屏幕",
+ "sections.screen.addScreenTitle": "添加一个屏幕",
  "sections.screen.antiAliasingLabel": "抗锯齿",
  "sections.screen.displayButton": "显示器 {n}",
  "sections.screen.displayGridButton": "网格",
