@@ -13,7 +13,7 @@ On Windows the server streams the desktop of the signed-in user through Win32. A
 
 - Windows 10 or 11 on x64. The program of a release brings every library it needs. One you build yourself with MSVC may need the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 - A sound output for the desktop's audio. A machine without sound hardware needs a virtual one; see [Windows drivers](windows-drivers.md).
-- Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Virtual monitors and printing each need a driver of their own, and gamepads one that you have to choose; see [Windows drivers](windows-drivers.md).
+- Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Virtual monitors need a driver of their own, gamepads one that you have to choose, and printing [a command](windows-drivers.md#printing) that uses the driver of Windows; see [Windows drivers](windows-drivers.md).
 
 Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
 
@@ -45,7 +45,7 @@ Once a removal has begun to take these, breaking it off does not bring them back
 
 What is kept of another user stays too, since the installer does not reach into other profiles. Have each run `"C:\Program Files\Selkies\selkies.exe" service forget` before you remove it, or delete `%LOCALAPPDATA%\Selkies` by hand.
 
-Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed, then `selkies.exe service forget`, and delete the program.
+Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed and `selkies.exe printer uninstall` where the printer was, then `selkies.exe service forget`, and delete the program.
 
 ### What it changes on the computer
 
@@ -58,7 +58,7 @@ The installer adds only this:
 | Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
 | `selkies-camera.dll` in the same folder, and its class under `HKLM\Software\Classes\CLSID` | Only if you tick it, or name `Camera` | With its removal |
 
-It installs no driver, no sound or display device, and no certificate into Windows' store. The server, once it runs:
+It installs no driver, no printer, no sound or display device, and no certificate into Windows' store. `selkies.exe printer install`, which you run yourself, makes a printer and its port, and `printer uninstall` removes both. The server, once it runs:
 
 - keeps its own files in `%LOCALAPPDATA%\Selkies` of the user, listed under [Files](#files);
 - keeps the display on while a page streams, and makes a virtual monitor the primary display where a driver for one is installed, until the last page leaves ([Displays](#displays));
@@ -164,7 +164,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Touch | A touchscreen of ten contacts, from Windows 10 version 1809 on, while the page is in [direct touch](usage.md#touch); the mouse before it |
 | Clipboard | Text, HTML, and images both ways. What the page uploads can be pasted in Explorer, and files copied from the upload folder are offered to the page as downloads |
 | Gamepads | None by default, which the page says. With the unmaintained kernel driver ViGEmBus, [if you choose it](windows-drivers.md#gamepads), one Xbox 360 controller per slot, with rumble; a DualShock 4 with its gyroscope, accelerometer, touchpad button, and light bar while a page with motion (the touch gamepad of a phone or tablet) drives the slot, from ViGEmBus 1.17 on |
-| Printing | PDF documents a printer writes into the session's spool directory |
+| Printing | What is printed to the printer **Selkies**, once an administrator has made it with [`selkies.exe printer install`](windows-drivers.md#printing). No printer is there by itself |
 | Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
 | Media players | What Windows' own media controls show, from Windows 10 version 1809 on: the track, its artwork, play, pause, next, previous, seeking, shuffle, and repeat, as far as the application takes them, without its volume |
 | Agent interface | With `--pelorus`, the desktop as text for a model or a script, as on Linux: its windows, their controls as the programs tell them to UI Automation, clicks and keys on them, and the Start menu's applications to start. A program that hangs is named so and holds up no other. What runs as administrator tells nothing to a server without those rights. Windows on another virtual desktop are left out |

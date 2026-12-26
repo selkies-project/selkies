@@ -53,6 +53,8 @@ pub mod upload;
 pub mod upload_socket;
 #[cfg_attr(windows, path = "window_win.rs")]
 pub(crate) mod window;
+#[cfg(windows)]
+pub(crate) mod winspool;
 
 /// The route suites read the Unix tree the confinement was built around: symlinks, a FIFO,
 /// and the Unix file mode.

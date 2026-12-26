@@ -277,6 +277,13 @@
   that is there. All of these bytes are read in safe Rust (`src/lib.rs`, `xbox.rs`, `dualshock4.rs`; fuzzed by
   `gamepad_driver`), and the C code around it (`driver/driver.c`) takes no index or length from them. A pad left behind
   by a server that ended, another account let in, and a crash of the host are defects.
+- The printer of Windows (`selkies printer install`, `crates/selkies/src/commands/printer.rs`) is made by an administrator
+  for one user, from the driver Windows has. Its port is a file in that user's print spool, which the spooler writes with
+  the rights of whoever prints, and with those of SYSTEM where it was started again while a document waited. The path is
+  taken from Windows' own list of profiles, never from the environment, and refused where a link leads out of the
+  profile; a link laid there later is the spooler's to refuse. The printer's list lets in that user, SYSTEM, and the
+  Administrators. Another account that can read a printed document, a port outside the profile it is made for, and a
+  printer or port that outlives the product are defects.
 - ViGEmBus, which makes the gamepads on Windows where `gamepad_driver` names it, is an unmaintained kernel driver: a
   weakness in it is one of the whole machine, and none will be fixed. So the server is never the reason it is there or
   is used: it brings none, opens it for the operator's setting alone, which no page changes, and a build that uses one

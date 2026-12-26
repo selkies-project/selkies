@@ -14,7 +14,7 @@ The server installs no driver. Each driver below goes on the machine that hosts 
 | Virtual monitors of the sizes in a list | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) |
 | A virtual monitor whose size you choose in Windows | [usbmmidd](#usbmmidd) |
 | A virtual monitor of the page's exact size | [SudoVDA](#sudovda), which we do not advise |
-| Printing | A printer that writes PDF files into a directory |
+| Printing | None beside Windows' own; see [Printing](#printing) |
 
 ## Gamepads
 
@@ -81,4 +81,16 @@ The driver removes the monitor by itself a few seconds after a server that crash
 
 ## Printing
 
-The server announces each PDF document that appears in the spool directory (`--print-spool-path`). Set up a printer that writes its documents there. No printer is created on Windows.
+The PDF driver that comes with Windows is enough. In a prompt started as administrator, make the printer once:
+
+```
+selkies.exe printer install
+selkies.exe printer uninstall
+```
+
+What you then print to **Selkies**, from any program, opens in the page as [on Linux](usage.md#printing). The printer is for one user, by default the one who runs the command: `--user ACCOUNT` names another, whose server has to have run once, and running it again for another account moves the printer to that one. Other accounts, SYSTEM and the Administrators aside, can neither print to it nor read the documents. `uninstall` removes the printer, its port, and the documents that wait in it, whoever it is for, and removing Selkies does the same.
+
+- The server has to run while you print. Without one, each document takes the place of the one before, and the last alone reaches the page.
+- Documents printed right after one another arrive one by one. One that waits its turn can be shown as an error in the printer's queue, and Windows tries it again after a few seconds.
+- Where the command finds no driver, turn on **Microsoft Print to PDF** under **Turn Windows features on or off**.
+- The printer writes into `%LOCALAPPDATA%\Selkies\print` and nowhere else, so leave `--print-spool-path` alone. With another printer that writes PDF files by itself, point that setting at its folder instead: every PDF document that appears there goes to the page.

@@ -143,6 +143,7 @@ windows = { version = '0.62', features = [
     'Win32_Globalization',
     'Win32_Graphics_Dwm',
     'Win32_Graphics_Gdi',
+    'Win32_Graphics_Printing',
     'Win32_Networking_WinSock',
     'Win32_Security',
     'Win32_Storage_FileSystem',
@@ -172,6 +173,10 @@ windows = { version = '0.62', features = [
     'Win32_UI_Shell_Common',
     'Win32_UI_WindowsAndMessaging',
 ] }
+
+# A test prints as any program does.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = '0.62', features = ['Win32_Storage_Xps'] }
 
 [features]
 ## Writes one line per frame sent to `$BASELINE_FRAME_LOG`, what the comparison benchmark reads; a
