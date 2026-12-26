@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rustls::pki_types::PrivateKeyDer;
 use selkies_client_core::audio::{OpusAudioDecoder, OpusMicEncoder};
 use selkies_client_core::carrier::Carrier;
 use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder};
@@ -39,7 +40,7 @@ use selkies_client_core::monitors::displays_of;
 use selkies_client_core::tls::sha256_fingerprint;
 use selkies_client_core::{
     AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, MemoryPinStore, NativeTransport,
-    TlsPinStore, TlsPolicy, TransportChoice, TransportEvent, Wire,
+    TlsPinStore, TlsPolicy, TransportChoice, TransportEvent, UntrustedCertificate, Wire,
 };
 use selkies_ui::contract::ConnectionStatus;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -72,6 +73,8 @@ struct Network {
     tcp_gone: AtomicBool,
     /// The ports datagrams are taken from, where not all are.
     from: OnceLock<RangeInclusive<u16>>,
+    /// What answers over TCP in the server's place, once something does.
+    instead: OnceLock<SocketAddr>,
     /// What the clients sent over TCP, each connection's first bytes.
     sent: Mutex<Vec<Vec<u8>>>,
 }
@@ -150,6 +153,7 @@ impl Network {
     }
 
     async fn carry(self: Arc<Self>, mut client: TcpStream, server: SocketAddr) {
+        let server = self.instead.get().copied().unwrap_or(server);
         let Ok(mut server) = TcpStream::connect(server).await else {
             return;
         };
@@ -198,6 +202,7 @@ struct Seen {
     last: Option<Instant>,
     copied: String,
     statuses: Vec<ConnectionStatus>,
+    asked: Option<UntrustedCertificate>,
 }
 
 struct Watched {
@@ -253,6 +258,7 @@ impl Watched {
             }
             TransportEvent::ClipboardText { text, .. } => seen.copied = text,
             TransportEvent::ConnectionChanged(status) => seen.statuses.push(status),
+            TransportEvent::UntrustedCertificate(certificate) => seen.asked = Some(certificate),
             TransportEvent::InUse(in_use) => eprintln!("  in use: {in_use:?}"),
             TransportEvent::Notice(notice) => eprintln!("  notice: {notice}"),
             TransportEvent::ControlText(text) => {
@@ -799,11 +805,66 @@ async fn behind_its_own_certificate(mode: &str, wire: Wire) {
     // Trusted as the command line does it.
     desk.config.auth = AuthConfig::None;
     desk.config.tls_policy = TlsPolicy::SystemRoots;
-    desk.config.tls_fingerprint = Some(certificate.fingerprint);
+    desk.config.tls_fingerprint = Some(certificate.fingerprint.clone());
     let mut client = desk.client().await;
     client.on(wire, S).await;
     client.works(&mut desk, "trusted").await;
     client.client.close().await.unwrap();
+
+    // Trusted as the window does it. Then the connection is lost, and what is at the address when it
+    // is looked for again has another certificate.
+    store.set_pin(&certificate.host_key(), certificate.fingerprint);
+    desk.config.tls_policy = TlsPolicy::Tofu { store };
+    desk.config.tls_fingerprint = None;
+    let mut client = desk.client().await;
+    client.on(wire, S).await;
+    let (other, fingerprint) = somebody_else().await;
+    client.seen = Seen::default();
+    desk.network.cut();
+    let lost = |w: &Watched| w.seen.statuses.contains(&ConnectionStatus::Reconnecting);
+    client.until(15 * S, lost).await.expect("noticed");
+    desk.network.instead.set(other).unwrap();
+    desk.network.sent.lock().unwrap().clear();
+    // Over TCP alone: a session over UDP would find the server it is with again, and go on.
+    desk.network.tcp_gone.store(false, Ordering::Relaxed);
+    let asked = client.until(60 * S, |w| w.seen.asked.is_some()).await;
+    eprintln!("  asked again after {:?}", asked.expect("a question"));
+    let asked = client.seen.asked.take().unwrap();
+    assert!(asked.changed, "it is not the one that was trusted");
+    assert_eq!(asked.fingerprint, fingerprint);
+    // Unanswered, it is not tried again either.
+    client.until(3 * S, |_| false).await;
+    assert_eq!(client.seen.statuses.last(), Some(&ConnectionStatus::Failed));
+    client_sent_a_hello_alone(&desk.network.sent.lock().unwrap());
+}
+
+/// A server with a certificate of its own that takes every connection, and that certificate's
+/// fingerprint.
+async fn somebody_else() -> (SocketAddr, String) {
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).expect("made");
+    let fingerprint = sha256_fingerprint(made.cert.der());
+    let key = PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let accepting = acceptor.accept(client);
+            tokio::spawn(async move {
+                if let Ok(mut taken) = accepting.await {
+                    let _ = taken.read_to_end(&mut Vec::new()).await;
+                }
+            });
+        }
+    });
+    (at, fingerprint)
 }
 
 /// Of each connection, one TLS record of the handshake in the clear, the hello, and after it no more
