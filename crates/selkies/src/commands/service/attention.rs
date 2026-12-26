@@ -6,15 +6,18 @@
 
 //! Ctrl+Alt+Del, which no program sends as keys: Windows takes it from the keyboard, or from a
 //! service that calls `SendSAS`, where the machine's policy "Disable or enable software Secure
-//! Attention Sequence" lets services do so.
+//! Attention Sequence" lets services do so. The call of a service reaches the session at the
+//! machine's own monitor, and that of a process which runs as SYSTEM in a Remote Desktop session the
+//! session it is in.
 //!
-//! A machine without that policy lets none. The service then sets it for the length of the call and
-//! takes it away again, a service that did not live to do so as it starts the next time
-//! ([`recover`]). Where an administrator set it, it stays as it is, and where that leaves
-//! services out, nothing is pressed.
+//! A machine without that policy lets none. The process that presses then sets it for the length of
+//! the call and takes it away again. What one that did not live to do so has left, the service takes
+//! away as it starts and whenever a helper has ended ([`recover`]). Where an administrator set it, it
+//! stays as it is, and where that leaves services out, nothing is pressed.
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, HMODULE};
-use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+use std::sync::{Mutex, PoisonError};
+
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -34,6 +37,10 @@ const SERVICES: u32 = 1;
 /// Where the service notes that the policy is its own doing: only an administrator writes there.
 const OWN_KEY: PCWSTR = w!(r"Software\Selkies");
 const OWN_VALUE: PCWSTR = w!("SetSoftwareSASGeneration");
+
+/// Held by a press of this process, which [`recover`] waits for: the registry does not say whose the
+/// policy is.
+static PRESSING: Mutex<()> = Mutex::new(());
 
 /// Whether `policy`, as an administrator set it or not, is to be set for the call.
 fn to_be_set(policy: Option<u32>) -> Result<bool, Refusal> {
@@ -109,8 +116,10 @@ impl Drop for Allowed {
     }
 }
 
-/// Take the policy away that a service which ended within the call left set.
+/// Take the policy away that a process which ended within the call left set. A press of this process
+/// ends first; one of a helper that goes on would lose it.
 pub fn recover() {
+    let _pressing = PRESSING.lock().unwrap_or_else(PoisonError::into_inner);
     if read(OWN_KEY, OWN_VALUE) == Ok(Some(SERVICES)) {
         drop(Allowed);
     }
@@ -126,24 +135,19 @@ fn library() -> Option<unsafe extern "system" fn(BOOL)> {
     }
 }
 
-/// Press Ctrl+Alt+Del in the session of `token`, which is the service's own token for one: Windows
-/// sends it to the session of who the caller acts as.
+/// Press Ctrl+Alt+Del, as the process itself: a thread that acts as somebody else, even as the
+/// service in another session, opens nothing.
 ///
 /// # Errors
 /// The policy leaves services out, or Windows refused. Windows does not say whether it was taken.
-pub fn press(token: HANDLE) -> Result<(), Refusal> {
+pub fn press() -> Result<(), Refusal> {
     let send = library().ok_or(Refusal::Failed)?;
+    let _pressing = PRESSING.lock().unwrap_or_else(PoisonError::into_inner);
     let _allowed = to_be_set(read(KEY, VALUE)?)?
         .then(Allowed::new)
         .transpose()?;
-    // SAFETY: the token is open, this thread is the service's own again before it goes on, and the
-    // caller is no user.
-    unsafe {
-        ImpersonateLoggedOnUser(token).map_err(|_| Refusal::Failed)?;
-        send(false.into());
-        // A thread that stayed another's would act as that from then on.
-        RevertToSelf().expect("the thread is the service's again");
-    }
+    // SAFETY: the function's documented signature, and the caller is no user.
+    unsafe { send(false.into()) };
     Ok(())
 }
 
@@ -173,6 +177,15 @@ mod tests {
         std::mem::forget(Allowed::new().unwrap());
         assert_eq!(policy(), Ok(Some(SERVICES)));
         recover();
+        assert_eq!(policy(), Ok(None));
+        // Not from under a press of this process.
+        let pressing = PRESSING.lock().unwrap_or_else(PoisonError::into_inner);
+        let allowed = Allowed::new().unwrap();
+        let recovering = std::thread::spawn(recover);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(policy(), Ok(Some(SERVICES)));
+        drop((allowed, pressing));
+        recovering.join().unwrap();
         assert_eq!(policy(), Ok(None));
         // An administrator's own is not the service's to take away.
         write(KEY, VALUE, 2).unwrap();

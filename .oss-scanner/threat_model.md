@@ -306,8 +306,9 @@
   input is on the desktop `Winlogon`, looked at before every batch; keys and buttons down are released on that desktop
   and pictures end as it goes. Pictures lie in memory without a name whose list is SYSTEM's, and the server's handles only read it and signal.
   Ctrl+Alt+Del goes on to the service as one byte, the only one its pipe to the service carries and that pipe not its
-  output, any other ending the helper. It goes at most every two seconds, pressed or refused, from a controller alone,
-  and is in the Application log; the policy it needs is set for the call only where no administrator configured one. The server
+  output, any other ending the helper. In a Remote Desktop session, which the service's call does not reach, the helper
+  presses it itself. It goes at most every two seconds, pressed or refused, from a controller alone, and is in the
+  Application log; the policy it needs is set for the call only where no administrator configured one. The server
   speaks only to a pipe SYSTEM owns, and lets its owner identify and not impersonate it.
   So a server an attacker took over has what the person at the keyboard has and no more: it sees and answers prompts for
   administrator rights and the lock screen, which with an administrator's session is a way to administrator rights,
