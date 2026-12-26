@@ -1408,8 +1408,9 @@ impl FrontController {
         }
     }
 
-    /// Updates primary display logical geometry and sends a Selkies `r,<w>x<h>` resize request
-    /// when streaming.
+    /// Updates primary display logical geometry and sends a Selkies `r,<w>x<h>` resize request to
+    /// the session. One that still connects gets it too: an address given at the start is dialed
+    /// before there is a window whose size it could open at.
     pub fn on_window_resized(&mut self, logical_w: u32, logical_h: u32, scale_factor: f32) {
         let mut metrics = self.ui.metrics;
         metrics.width = logical_w.max(1);
@@ -1429,7 +1430,7 @@ impl FrontController {
         );
 
         let own_size = self.ui.state.on("manual_resolution");
-        if self.mode == FrontMode::Streaming && self.seamless.desktop.is_none() && !own_size {
+        if self.seamless.desktop.is_none() && !own_size {
             let (ew, eh) = self.topology.primary().aligned_stream_size();
             self.send_control(encoder::resize(ew, eh));
         }
@@ -4568,6 +4569,41 @@ mod tests {
 
     /// Seamless mode is asked for once it can be had, over again on another connection or where a
     /// change is missing, and says why where it cannot be.
+    #[test]
+    fn a_window_that_opens_while_the_session_connects_gives_it_its_size() {
+        let dir = TempDirGuard::new("size-while-connecting");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::mobile_native(),
+        )
+        .expect("create front controller");
+        front.on_window_resized(300, 500, 1.0);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::new(Mutex::new(None)),
+        });
+        front.mode = FrontMode::Connecting;
+        front.on_window_resized(412, 915, 2.0);
+        let mut sizes = Vec::new();
+        while let Ok(command) = cmd_rx.try_recv() {
+            if let SessionCommand::SendControl(verb) = command
+                && verb.starts_with("r,")
+            {
+                sizes.push(verb);
+            }
+        }
+        assert_eq!(sizes, ["r,824x1830"]);
+    }
+
     #[test]
     fn seamless_mode_follows_the_server_and_says_why_it_cannot() {
         const FULL: &str =
