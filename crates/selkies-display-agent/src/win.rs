@@ -224,8 +224,18 @@ pub fn display_of(adapter: (u32, i32), target: u32) -> Option<String> {
     source_gdi_name(path.sourceInfo.adapterId, path.sourceInfo.id)
 }
 
+/// How long Windows keeps a layout.
+#[derive(Clone, Copy, PartialEq)]
+enum Keep {
+    /// Until the user's session ends, however that and the program that applied it do: the sign-in
+    /// screen and the next session have the layout Windows saved.
+    Session,
+    /// In its database, from which it arranges the same monitors again.
+    Saved,
+}
+
 /// Move the named sources to the given desktop positions in one CCD apply.
-fn set_positions(targets: &[(String, i32, i32)]) -> Result<(), String> {
+fn set_positions(targets: &[(String, i32, i32)], keep: Keep) -> Result<(), String> {
     let mut config = query_ccd()?;
     let mut moved = false;
     for mode in &mut config.modes {
@@ -248,14 +258,12 @@ fn set_positions(targets: &[(String, i32, i32)]) -> Result<(), String> {
     if !moved {
         return Err("no display paths matched the requested positions".to_string());
     }
+    let mut flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    if keep == Keep::Saved {
+        flags |= SDC_SAVE_TO_DATABASE;
+    }
     // SAFETY: the call reads the two arrays, each passed with its length.
-    let ret = unsafe {
-        SetDisplayConfig(
-            Some(&config.paths),
-            Some(&config.modes),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE,
-        )
-    };
+    let ret = unsafe { SetDisplayConfig(Some(&config.paths), Some(&config.modes), flags) };
     if ret != 0 {
         return Err(format!("SetDisplayConfig failed with WIN32_ERROR {ret}"));
     }
@@ -267,7 +275,7 @@ fn set_positions(targets: &[(String, i32, i32)]) -> Result<(), String> {
 /// One CCD apply: the new primary's source mode takes the origin and every other
 /// source shifts by the new primary's old offset, so relative layout is preserved
 /// and exactly one output sits at the origin — the primary.
-pub fn promote(name: &str) -> Result<(), String> {
+fn promote(name: &str, keep: Keep) -> Result<(), String> {
     let outputs = enumerate();
     let new_primary = outputs
         .iter()
@@ -287,7 +295,7 @@ pub fn promote(name: &str) -> Result<(), String> {
             }
         })
         .collect();
-    set_positions(&targets)?;
+    set_positions(&targets, keep)?;
     let after = enumerate();
     if after
         .iter()
@@ -424,9 +432,9 @@ pub fn use_virtual(state_path: &Path) -> Result<String, String> {
     Ok(format!("primary is now {}", virtual_output.name))
 }
 
-/// Make the display `name` the primary one, after saving the layout at `state_path` where one is
-/// given and none is saved; whether it was not the primary already. A layout without a primary
-/// display is none to come back to.
+/// Make the display `name` the primary one for this session, after saving the layout at `state_path`
+/// where one is given and none is saved; whether it was not the primary already. A layout without a
+/// primary display is none to come back to.
 pub fn make_primary(name: &str, state_path: Option<&Path>) -> Result<bool, String> {
     let outputs = enumerate();
     if outputs
@@ -442,13 +450,14 @@ pub fn make_primary(name: &str, state_path: Option<&Path>) -> Result<bool, Strin
     {
         save(outputs, state_path)?;
     }
-    promote(name)?;
+    promote(name, Keep::Session)?;
     Ok(true)
 }
 
 /// Put the saved layout back: saved primary first, then every dynamic output's
-/// saved position and mode. Physical outputs are never mode-set; the promotion
-/// already renormalized their positions. A dynamic output the driver re-enumerated
+/// saved position and mode, in Windows' database too, where an older version left its own
+/// promotion. Physical outputs are never mode-set; the promotion already renormalized their
+/// positions. A dynamic output the driver re-enumerated
 /// under a new name is skipped, and the snapshot is removed after the restore.
 pub fn restore(state_path: &Path) -> Result<String, String> {
     let snapshot = saved(state_path)?;
@@ -456,7 +465,7 @@ pub fn restore(state_path: &Path) -> Result<String, String> {
         .primary_name()
         .ok_or_else(|| "snapshot has no primary output".to_string())?
         .to_string();
-    promote(&primary)?;
+    promote(&primary, Keep::Saved)?;
     let available = enumerate();
     for rec in &snapshot.outputs {
         if !rec.primary
@@ -465,7 +474,7 @@ pub fn restore(state_path: &Path) -> Result<String, String> {
                 .iter()
                 .any(|output| same_device_name(&output.name, &rec.name))
         {
-            set_positions(&[(rec.name.clone(), rec.x, rec.y)])?;
+            set_positions(&[(rec.name.clone(), rec.x, rec.y)], Keep::Saved)?;
             set_mode_transient(&rec.name, rec.width, rec.height, rec.refresh_hz)?;
         }
     }

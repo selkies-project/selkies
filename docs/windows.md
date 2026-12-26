@@ -184,4 +184,4 @@ The scale of a monitor is the one Windows' display settings give it. No program 
 
 **Manage displays** lists the monitors with the adapter and the size of each. Where a Virtual Display Driver is installed it also changes how many virtual monitors there are and the modes they offer, which rewrites the driver's settings and restarts it. The settings before the change are kept beside them. Only a controller can open it.
 
-While a client is connected, a virtual monitor is the primary display. The layout before that is saved first and restored once the last client leaves, and a monitor made for the page goes then.
+While a client is connected, a virtual monitor is the primary display. The layout before that is saved first and restored once the last client leaves, and a monitor made for the page goes then. If the computer is locked at that moment, its lock screen stays on the virtual monitor, and the layout is restored once it is unlocked. Windows drops the change as the session ends, so the next sign-in is on your own monitors.

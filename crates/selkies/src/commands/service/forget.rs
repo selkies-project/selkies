@@ -37,7 +37,7 @@ pub(super) fn forget() -> Result<String, String> {
         return Ok("nothing is kept of this user".to_string());
     }
     // A layout a server left behind is put back while it is known.
-    crate::display::win32_display::restore_left_layout();
+    crate::display::win32_display::restore_left_layout(false);
     let kept =
         remove(&dir).map_err(|error| format!("{} could not be cleared: {error}", dir.display()))?;
     Ok(if kept {

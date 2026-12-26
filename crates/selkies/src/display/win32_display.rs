@@ -15,6 +15,7 @@
 
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use log::{debug, info, warn};
 use parking_lot::Mutex;
@@ -31,6 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use super::{Layout, Layouts};
+use crate::input::windows_link::input_is_out_of_reach;
+
+/// How often [`keep_layout`] looks at the displays.
+const LAYOUT_LOOK: Duration = Duration::from_secs(1);
 
 /// This server's hold on the saved layout ([`hold_layout`]).
 static LAYOUT_HOLD: Mutex<Option<std::fs::File>> = Mutex::new(None);
@@ -38,6 +43,10 @@ static LAYOUT_HOLD: Mutex<Option<std::fs::File>> = Mutex::new(None);
 /// Whether a display agent snapshot on disk belongs to this session's promotion (or a prior
 /// server's), so restoring it when the session ends puts the user's saved layout back.
 static VIRTUAL_SNAPSHOT_OWNED: AtomicBool = AtomicBool::new(false);
+
+/// Held while the primary display changes: what pages ask for and [`keep_layout`] take turns. It
+/// tells whether that thread runs.
+static KEEPER: Mutex<bool> = Mutex::new(false);
 
 /// One enumerated display: its Win32 device name and current mode.
 #[derive(Clone, Debug, PartialEq)]
@@ -697,15 +706,24 @@ pub fn ensure_virtual_primary() {
     if super::sudovda_device::available() {
         return;
     }
+    let mut keeper = KEEPER.lock();
     if outputs()
         .iter()
         .any(|output| output.primary && is_dynamic_output(&output.name))
     {
         if layout_saved() {
             VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+            start_keeper(&mut keeper);
         }
         return;
     }
+    if promote_driver_output() {
+        start_keeper(&mut keeper);
+    }
+}
+
+/// Make the Virtual Display Driver's output the primary display, and tell whether it is.
+fn promote_driver_output() -> bool {
     match agent("use-virtual", selkies_display_agent::win::use_virtual) {
         Ok(reply) => {
             if reply.contains("already primary") {
@@ -715,6 +733,7 @@ pub fn ensure_virtual_primary() {
                 VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
                 info!(target: "display", "Virtual Display Driver output made primary: {reply}");
             }
+            true
         }
         Err(error) => {
             if error.contains("no Virtual Display Driver output") {
@@ -722,6 +741,7 @@ pub fn ensure_virtual_primary() {
             } else {
                 warn!(target: "display", "Virtual Display Driver output could not be made primary: {error}");
             }
+            false
         }
     }
 }
@@ -733,11 +753,13 @@ pub fn ensure_virtual_primary() {
 /// Windows did not take it.
 pub fn make_primary(name: &str, save: bool) -> Result<(), String> {
     use selkies_display_agent::win::{default_state_path, make_primary};
+    let mut keeper = KEEPER.lock();
     let state = default_state_path()?;
     if make_primary(name, save.then_some(state.as_path()))? {
         info!(target: "display", "Virtual monitor {name} is the primary display.");
         if save && layout_saved() {
             VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+            start_keeper(&mut keeper);
         }
     }
     Ok(())
@@ -746,11 +768,14 @@ pub fn make_primary(name: &str, save: bool) -> Result<(), String> {
 /// Restore the physical layout snapshotted by [`ensure_virtual_primary`] after the last client
 /// leaves, and take the monitor made for this server away.
 pub fn restore_virtual_primary() {
-    restore_saved_layout();
+    restore_saved_layout(&mut KEEPER.lock());
     super::sudovda_device::remove();
 }
 
-fn restore_saved_layout() {
+/// Put the saved layout back where this server is to. Windows lets no program of the user's change
+/// it while the sign-in, the lock screen, or a prompt for administrator rights is on the screen, so
+/// the layout then waits for the user's desktop, in this server's hold.
+fn restore_saved_layout(keeper: &mut bool) {
     let owned = VIRTUAL_SNAPSHOT_OWNED.swap(false, Ordering::AcqRel);
     if !owned {
         return;
@@ -760,6 +785,12 @@ fn restore_saved_layout() {
         Ok(reply) => {
             info!(target: "display", "Virtual Display Driver session restored the saved layout: {reply}")
         }
+        Err(error) if input_is_out_of_reach() => {
+            debug!(target: "display", "Windows refused the saved layout: {error}");
+            info!(target: "display", "The saved display layout is put back once the user's desktop is on the screen.");
+            start_keeper(keeper);
+            return;
+        }
         Err(error) => warn!(
             target: "display",
             "Virtual Display Driver saved layout could not be restored: {error}"
@@ -768,14 +799,69 @@ fn restore_saved_layout() {
     LAYOUT_HOLD.lock().take();
 }
 
+/// Start [`keep_layout`] where it does not run.
+fn start_keeper(running: &mut bool) {
+    if !*running {
+        *running = true;
+        std::thread::spawn(keep_layout);
+    }
+}
+
+/// Look after the layout until it is put back. While a page has a virtual monitor, that is made the
+/// primary display again where Windows arranged the monitors from its own database, which it does
+/// as one comes or goes. A layout that waits for the user's desktop is put back on it.
+fn keep_layout() {
+    loop {
+        std::thread::sleep(LAYOUT_LOOK);
+        if input_is_out_of_reach() {
+            continue;
+        }
+        let mut keeper = KEEPER.lock();
+        if VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire) {
+            if virtual_stays_primary() {
+                continue;
+            }
+        } else if LAYOUT_HOLD.lock().is_some() {
+            VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+            restore_saved_layout(&mut keeper);
+            continue;
+        }
+        *keeper = false;
+        return;
+    }
+}
+
+/// Whether a virtual monitor is the primary display, made that again where it was not. A page that
+/// duplicates the displays has them as they are, and so has a driver that is just reloading.
+fn virtual_stays_primary() -> bool {
+    let mut virtuals = outputs();
+    virtuals.retain(|output| is_dynamic_output(&output.name));
+    if virtuals.is_empty()
+        || virtuals.iter().any(|output| output.primary)
+        || selkies_display_agent::win::is_cloned()
+    {
+        return true;
+    }
+    let own = |output: &&Output| super::sudovda_device::owns(&output.name);
+    match virtuals.iter().find(own) {
+        Some(output) => selkies_display_agent::win::make_primary(&output.name, None).is_ok(),
+        None => promote_driver_output(),
+    }
+}
+
 /// At a start, put back the layout a server that crashed, or that Windows ended, left behind: the
 /// user's own monitors would otherwise stay demoted until a client came and left. One another
-/// server still holds is that server's.
-pub fn restore_left_layout() {
+/// server still holds is that server's. A program that does not `stay` leaves one that Windows
+/// refuses now to the next server.
+pub fn restore_left_layout(stay: bool) {
+    let mut keeper = KEEPER.lock();
     if layout_saved() {
         info!(target: "display", "The last server ended without putting the display layout back.");
         VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
-        restore_saved_layout();
+        restore_saved_layout(&mut keeper);
+        if !stay {
+            LAYOUT_HOLD.lock().take();
+        }
     }
 }
 
