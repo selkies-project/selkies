@@ -2045,8 +2045,8 @@ impl WsService {
     /// The client settings snapshot as it applies to one display: the boot payload patched with
     /// what the display streams with, since clients key their wire-format demux off its encoder,
     /// plus `ws_max_message_bytes`, `second_screen` and `ui_sidebar_show_apps` as effective
-    /// availability, and `gamepads_available` and `webcam_available` where
-    /// the host has none.
+    /// availability, `gamepads_available` and `webcam_available` where the host has none, and
+    /// `machine_trouble` where the display is another machine's whose picture is away.
     pub(crate) fn settings_payload_for_display(&self, display_id: &str) -> Map<String, Json> {
         let mut payload = settings().client_payload();
         let mut live = {
@@ -2075,6 +2075,9 @@ impl WsService {
             payload.insert("gamepads_available".into(), json!({"value": false}));
         }
         crate::webcam::tell_host_camera(&mut payload, crate::webcam::host_has_camera());
+        if let Some(trouble) = self.deps.display.machine_trouble() {
+            payload.insert("machine_trouble".into(), json!({"value": trouble}));
+        }
         let (available, _) = self.second_screen_availability();
         if !available
             && let Some(Json::Object(entry)) = payload.get_mut("second_screen")
@@ -2127,6 +2130,14 @@ impl WsService {
             *pages.entry(client.remote.ip()).or_insert(0) += 1;
         }
         self.st.lock().moving = (pages, now() + self.timings.reconnect_grace_s);
+    }
+
+    /// `vnc`: connect to the machine the display shows, which refused the last connection.
+    pub(crate) async fn connect_machine_again(&self) {
+        self.deps.display.connect_again();
+        self.reconfigure_displays().await;
+        // Also where it was refused just as before, since the page waits for a word.
+        self.tell_settings().await;
     }
 
     /// Announce the server's settings to every page, after a change that is no display's own.

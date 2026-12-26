@@ -221,6 +221,14 @@ pub trait Display: Send + Sync {
         false
     }
 
+    /// What keeps that machine's picture away, as the settings tell the pages (`machine_trouble`).
+    fn machine_trouble(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Let the next capture connect to that machine though it refused the last one.
+    fn connect_again(&self) {}
+
     /// The host's monitors, how many there are, where the displays are those.
     async fn host_monitor_count(&self) -> Option<usize> {
         None

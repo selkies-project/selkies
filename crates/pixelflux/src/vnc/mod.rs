@@ -87,6 +87,7 @@ use crate::encoders::reference::ReferenceReport;
 use crate::report::StreamReport;
 use crate::sink::{ClipboardSink, Delivery, FrameSink};
 use crate::{CaptureSettings, Error, LiveTunables, SHUTDOWN, join_within};
+use handshake::Failure;
 use screen::Screen;
 use tls::Trust;
 use transport::Target;
@@ -153,6 +154,8 @@ struct Controls {
     report: Arc<StreamReport>,
     /// Why the capture failed, or what a running one is getting over.
     error: Mutex<Option<String>>,
+    /// The kind of it, where it is the server's.
+    trouble: Mutex<Option<Trouble>>,
     clipboard: Mutex<Option<Arc<dyn ClipboardSink>>>,
     /// The size last asked of the server, for each connection to ask for.
     wanted_size: Mutex<Option<(u16, u16)>>,
@@ -184,6 +187,7 @@ impl Controls {
             codec: AtomicU32::new(u32::MAX),
             report: StreamReport::new("vnc"),
             error: Mutex::default(),
+            trouble: Mutex::default(),
             clipboard: Mutex::default(),
             wanted_size: Mutex::default(),
             screen: Screen::default(),
@@ -210,6 +214,10 @@ impl Controls {
 
     fn set_error(&self, why: Option<String>) {
         *lock(&self.error) = why;
+    }
+
+    fn set_trouble(&self, trouble: Option<Trouble>) {
+        *lock(&self.trouble) = trouble;
     }
 
     /// Ask the server for a framebuffer of `size`, or without one for the size last asked for,
@@ -501,6 +509,31 @@ impl Drop for Ended {
     }
 }
 
+/// What keeps a server's picture away, in kinds that name neither it nor the login: any page may be
+/// told them. The words beside them (`ScreenCapture::capture_state`) are for the operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// It cannot be reached, and is tried again.
+    Away,
+    /// It refused the login, or asks for one that is not set.
+    Login,
+    /// It showed no certificate the settings take.
+    Certificate,
+    /// It refused the connection, or speaks nothing this client does.
+    Refused,
+}
+
+impl From<&Failure> for Trouble {
+    /// The kind of a failure after which the server is not tried again.
+    fn from(failure: &Failure) -> Self {
+        match failure {
+            Failure::Login(_) => Self::Login,
+            Failure::Certificate(_) => Self::Certificate,
+            _ => Self::Refused,
+        }
+    }
+}
+
 /// The remote machine a VNC capture shows, to be driven (`ScreenCapture::remote`). It holds no
 /// lock of the capture and never waits for the server, so an input thread keeps one. What is sent
 /// while the connection is down, or after the capture stopped, goes nowhere: each call returns
@@ -531,6 +564,13 @@ impl Remote {
     /// may refuse, and one that changes sizes for nobody is not asked; the picture says what it is.
     pub fn resize(&self, width: u16, height: u16) -> bool {
         width > 0 && height > 0 && self.0.ask_size(Some((width, height)))
+    }
+
+    /// What keeps the server's picture away; None while the connection stands, and once a stop
+    /// ended the attempts to reach it. A refusal outlasts the capture it ended.
+    pub fn trouble(&self) -> Option<Trouble> {
+        let trouble = *lock(&self.0.trouble);
+        trouble.filter(|trouble| *trouble != Trouble::Away || !self.0.stopped())
     }
 
     /// The picture's size, None before the first update.

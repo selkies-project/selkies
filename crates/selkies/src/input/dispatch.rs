@@ -686,6 +686,7 @@ impl Dispatcher {
                 self.host.pointer_visible(on).await;
             }
             "REQUEST_KEYFRAME" => self.host.request_keyframe(&display).await,
+            "vnc" => self.host.connect_machine_again().await,
             _ => {
                 warn!(target: "input", "Unknown data channel message: {}", msg.chars().take(100).collect::<String>())
             }

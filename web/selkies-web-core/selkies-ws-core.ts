@@ -214,6 +214,7 @@ import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
 import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
+import { machineTroubleOf, showMachineTrouble } from './lib/machine-trouble.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
 installAuthGuard();
@@ -2433,12 +2434,36 @@ const playStream = (): void => {
   console.log("playStream called in WebSocket mode - UI elements hidden.");
 };
 
+/** What keeps the picture of the machine this session shows away (`machineTroubleOf`). */
+let machineTrouble: string | null = null;
+
+/** Asks for another connection to a machine that refused; the settings that follow say how it went. */
+const connectMachineAgain = (): void => {
+  followMachineTrouble(null);
+  if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send('vnc');
+};
+
 /**
- * Shows `loadingText`, or else the sentence-cased `status` word (the internal
- * value stays lower-case for comparisons).
+ * Takes what a settings payload says of the machine, over its last picture too.
+ * @param trouble What `machineTroubleOf` read.
+ */
+const followMachineTrouble = (trouble: string | null): void => {
+  if (trouble === machineTrouble) return;
+  machineTrouble = trouble;
+  updateStatusDisplay();
+  if (!trouble && streamStarted) hideStreamOverlay(codecRefusalUnanswerable);
+};
+
+/**
+ * Shows what keeps the machine's picture away, else `loadingText`, or else the
+ * sentence-cased `status` word (the internal value stays lower-case for
+ * comparisons).
  */
 const updateStatusDisplay = (): void => {
-  if (statusDisplayElement) {
+  if (statusDisplayElement && machineTrouble) {
+    const mayAsk = !isSharedMode && clientRole !== 'viewer';
+    showMachineTrouble(statusDisplayElement, machineTrouble, mayAsk ? connectMachineAgain : null);
+  } else if (statusDisplayElement) {
     const _statusText = loadingText || status;
     statusDisplayElement.textContent = _statusText ? _statusText.charAt(0).toUpperCase() + _statusText.slice(1) : _statusText;
   }
@@ -10332,6 +10357,7 @@ class WorkerWebSocket {
                   endForGood();
                   return;
               }
+              followMachineTrouble(machineTroubleOf(obj.settings));
               const changes = sanitizeAndStoreSettings(obj.settings);
               if (typeof window['encoder'] === 'string' && window['encoder'] !== currentEncoderMode) {
                   const newEnc = window['encoder'];
