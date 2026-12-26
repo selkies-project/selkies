@@ -1123,9 +1123,12 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       return;
     }
 
+    // While the interface is shut, Ctrl+Shift+P is the session's, whose editors open their own palette with it.
+    const captured = bridge.inputCaptured();
     const isGlobalChord =
       isMenuToggleChord ||
-      (mods.ctrl &&
+      (captured &&
+        mods.ctrl &&
         mods.shift &&
         key !== null &&
         typeof key !== 'string' &&
@@ -1139,7 +1142,6 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
         return;
       }
     }
-    const captured = bridge.inputCaptured();
     if (!isGlobalChord && !captured) return;
 
     const isPrintableText =

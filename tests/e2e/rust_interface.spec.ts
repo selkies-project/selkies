@@ -9,8 +9,9 @@
 // is stored and sent as the dashboard stores and sends it and is there again
 // after a reload, what the server locks is not offered, files are listed,
 // found by typing, and put in new folders, and a viewer is offered nothing of
-// the session's. Opening it asks for no microphone, and where its module does
-// not load the usual dashboard comes up. The interface is one canvas, so a control is found through
+// the session's. Opening it asks for no microphone, a chord it does not have
+// while it is shut reaches the session alone, and where its module does not
+// load the usual dashboard comes up. The interface is one canvas, so a control is found through
 // the interface's own agent (`window.__selkiesUiAgent`) and pressed where it
 // is, with the browser's own pointer.
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -142,6 +143,9 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await ev(page, 'window.__wireSent.length = 0');
         await page.keyboard.press('q');
         res.check('shut, a key is the session\'s', await sent(page, 'kd,') || await sent(page, 'kc,'));
+        await ev(page, 'window.__wireSent.length = 0');
+        await page.keyboard.press('Control+Shift+KeyP');
+        res.check('Ctrl+Shift+P is the session\'s', await sent(page, 'kd,80') && !(await find(page, 'close_dashboard')));
 
         res.check('a press on the handle opens it', await open(page));
         await ev(page, 'window.__wireSent.length = 0');
