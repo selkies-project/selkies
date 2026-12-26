@@ -147,7 +147,7 @@ pub(super) fn choose<'a>(
         .iter()
         .map(String::as_str)
         .chain([default])
-        .find(|endpoint| *endpoint != recorded)
+        .find(|endpoint| !endpoint.eq_ignore_ascii_case(recorded))
 }
 
 #[cfg(test)]
@@ -180,6 +180,7 @@ mod tests {
         assert_eq!(choose(&cables, "speakers", "speakers"), Some("cable"));
         assert_eq!(choose(&cables, "cable", "cable"), Some("second"));
         assert_eq!(choose(&cables[..1], "cable", "cable"), None);
+        assert_eq!(choose(&cables[..1], "CABLE", "cable"), None);
         assert_eq!(choose(&cables[..1], "cable", "speakers"), Some("speakers"));
         assert_eq!(choose(&[], "speakers", "speakers"), None);
         assert_eq!(choose(&[], "", "speakers"), Some("speakers"));

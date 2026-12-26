@@ -13,16 +13,21 @@
  * in flight), and the silent frame that ends the sound reach the worklet's
  * port in that order, the last one marked quiet; and that the socket's word that
  * the server paces a path starving the audio reaches the worklet once each time
- * it changes, in order with the PCM; and that every decoder, a stereo
+ * it changes, in order with the PCM; that a new socket's audio is decoded where
+ * the server's count started over, with nothing decoded twice where it runs on;
+ * and that every decoder, a stereo
  * stream's and each elementary stream's of a surround one, is configured with
  * the OpusHead of its mono or stereo stream, without which WebKit's GStreamer
- * decoder fails every packet.
+ * decoder fails every packet. A decoder an error closed is started again, once in
+ * five seconds at most. The page's side runs too: a worker that ends on
+ * an error it did not catch is followed by another, unless it had run for less
+ * than a minute since the one before it did.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import vm from 'node:vm';
-import { CORE, readSource, workerSource } from './core_source.ts';
+import { CORE, declaration, literal, readSource, workerSource } from './core_source.ts';
 
 let passed = 0;
 let failed = 0;
@@ -61,6 +66,11 @@ interface StandInFrame {
 }
 
 const toWorklet: ToWorklet[] = [];
+/** Ends the newest decoder with an error. */
+let breakDecoder = (): void => {};
+let decodersMade = 0;
+/** The decoders not closed yet. */
+const open = new Set<object>();
 // The description of each configure, in order.
 const configured: (ArrayBuffer | undefined)[] = [];
 const scope: WorkerScope = { postMessage() {}, onmessage: null, close() {} };
@@ -73,7 +83,13 @@ Object.assign(globalThis, {
   AudioDecoder: class {
     output: (frame: StandInFrame) => void;
     state = 'unconfigured';
-    constructor({ output }: { output: (frame: StandInFrame) => void }) { this.output = output; }
+    constructor({ output, error }: { output: (frame: StandInFrame) => void; error: (e: Error) => void }) {
+      this.output = output;
+      // What WebCodecs does with a packet it cannot decode: the decoder closes and says so.
+      open.add(this);
+      breakDecoder = (): void => { this.state = 'closed'; open.delete(this); error(new Error('injected')); };
+      decodersMade++;
+    }
     static isConfigSupported(): Promise<{ supported: boolean }> { return Promise.resolve({ supported: true }); }
     configure(config: { description?: ArrayBuffer }): void {
       configured.push(config.description);
@@ -87,7 +103,7 @@ Object.assign(globalThis, {
         close() {},
       }), 5);
     }
-    close(): void { this.state = 'closed'; }
+    close(): void { this.state = 'closed'; open.delete(this); }
   },
 });
 vm.runInThisContext(workerSource(readSource(CORE), 'audioDecoderWorkerCode'), { filename: 'audio-decoder-worker.js' });
@@ -129,6 +145,30 @@ check('the path reaches the worklet once as it changes, in order with the PCM',
   JSON.stringify(told) === JSON.stringify(['path:starved', 'audio', 'audio', 'path:wide', 'audio']),
   `[${told.map((s) => `'${s}'`).join(', ')}]`);
 
+// A server started again counts from zero, and a page can miss the packet without
+// redundancy its capture opens with. A capture that ran on through the cut counts on.
+/** A packet whose one redundant frame is the 10 ms before `pts`. */
+const red = (pts: number): number[] => {
+  const field = (480 << 10) | 2;
+  return [0x01, 1, pts >>> 24, (pts >>> 16) & 255, (pts >>> 8) & 255, pts & 255, 0, field >> 16, (field >> 8) & 255, field & 255, 0, 0xfc, 1, 0xfc, 1, 2];
+};
+/** The PCM the worker puts out for packets at `ptss` on a new socket. */
+async function decodedOn(ptss: number[]): Promise<number> {
+  message({ type: 'audioIn', port: audioIn });
+  toWorklet.length = 0;
+  ptss.forEach((pts) => { send(red(pts)); });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  return toWorklet.filter((m) => m.audioData).length;
+}
+const HOUR = 48000 * 3600;
+await decodedOn([HOUR, HOUR + 480]);
+const onward = await decodedOn([HOUR + 960, HOUR + 1440]);
+const recovered = await decodedOn([HOUR + 2400]);
+const restarted = await decodedOn([48000, 48480, 48960]);
+check('a new socket of the same capture decodes what is new, a lost frame off the redundancy with it',
+  onward === 2 && recovered === 2, `${onward} and ${recovered}`);
+check('a new socket of a restarted server decodes from its first packet', restarted === 3, String(restarted));
+
 /** A description read as an OpusHead: its channels where it is a family-0 head at 48 kHz with no pre-skip, else what it is. */
 const head = (description: ArrayBuffer | undefined): string => {
   if (!description) return 'none';
@@ -148,5 +188,81 @@ surround.set([0, 4, 1, 2, 3, 5], 21);
 await message({ type: 'init', data: { initialPipelineStatus: true, channels: 6, description: surround.buffer } });
 check('each elementary stream of 5.1 is configured with the OpusHead of its stereo or mono stream',
   configured.map(head).join(',') === 'head:2,head:2,head:1,head:1', configured.map(head).join(','));
+
+// A decoder that closes on an error, with audio still coming from the socket.
+{
+  await message({ type: 'init', data: { initialPipelineStatus: true, channels: 2 } });
+  const now = performance.now.bind(performance);
+  let later = 0;
+  performance.now = () => now() + later;
+  toWorklet.length = 0;
+  /** The decoders made and the packets that sound once the decoder fails and `count` more packets come. */
+  const packetsAfterError = async (count: number): Promise<[number, number]> => {
+    const made = decodersMade;
+    toWorklet.length = 0;
+    console.error = (): void => {};
+    breakDecoder();
+    for (let i = 0; i < count; i++) {
+      send([0x01, 0x00, 0xfc, 5]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return [decodersMade - made, toWorklet.filter((m) => m.audioData).length];
+  };
+  later += 5000;
+  const [made, heard] = await packetsAfterError(4);
+  check('a decoder closed by an error is started again by the next packet, and the ones behind it sound', made === 1 && heard === 3, `${made} ${heard}`);
+  const [again, none] = await packetsAfterError(4);
+  check('one that fails again at once is not', again === 0 && none === 0, `${again} ${none}`);
+  later += 5000;
+  const made2 = decodersMade;
+  send([0x01, 0x00, 0xfc, 5]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  check('until five seconds after its start', decodersMade - made2 === 1, String(decodersMade - made2));
+}
+
+// A surround decoder one of whose streams' own failed lets go of the others.
+await message({ type: 'init', data: { initialPipelineStatus: true, channels: 6, description: surround.buffer } });
+breakDecoder();
+await message({ type: 'reinitialize' });
+check('a surround decoder started again leaves none of the last one open', open.size === 4, String(open.size));
+
+/** What the page starts for the decoder's worker, as far as the checks drive it. */
+class PageWorker {
+  static made: PageWorker[] = [];
+  ended = false;
+  onerror: ((e: { message: string }) => void) | null = null;
+  constructor() { PageWorker.made.push(this); }
+  postMessage(): void {}
+  terminate(): void { this.ended = true; }
+}
+const lines: string[] = [];
+let clock = 0;
+const core = readSource(CORE);
+const page: unknown = vm.runInThisContext(`(function (Worker, performance, console, lines) {
+  let audioDecoderWorker = null, audioDecoderStartedAt = 0, audioDecoderFailures = 0, decoderSaysPath = 'starved', isAudioPipelineActive = true;
+  const audioDecoderWorkerCode = '', audioWorkletProcessorPort = { postMessage: (m) => lines.push('path:' + m.path) };
+  const workersBlocked = () => false, getAudioChannelCount = () => 2, opusWasmUrl = () => '';
+  const wireDecoderToWorklet = () => lines.push('worklet'), wireSocketToDecoder = () => lines.push('socket');
+  const AUDIO_DECODER_PROVEN_MS = ${literal(core, 'AUDIO_DECODER_PROVEN_MS')}, audioDecodable = ${literal(core, 'audioDecodable')};
+  ${declaration(core, 'startAudioDecoder')}
+  startAudioDecoder();
+})`);
+if (typeof page !== 'function') throw new Error('startAudioDecoder is not a script');
+Reflect.apply(page, undefined, [PageWorker, { now: () => clock }, { log() {}, warn() {}, error() {} }, lines]);
+/** The newest worker throws after it ran for `seconds`; the workers made since. */
+const failAfter = (seconds: number): number => {
+  clock += seconds * 1000;
+  const { length } = PageWorker.made;
+  PageWorker.made.at(-1)?.onerror?.({ message: 'injected' });
+  return PageWorker.made.length - length;
+};
+lines.length = 0;
+const first = failAfter(5);
+check('another worker takes the place of one that threw, on both its lines, its path the wide one it starts with',
+  first === 1 && lines.join() === 'path:wide,worklet,socket' && PageWorker.made[0].ended, `${first} [${lines.join()}]`);
+const proven = [failAfter(61), failAfter(61)];
+check('and of one that ran for a minute since', proven.join() === '1,1', proven.join());
+const again = failAfter(59);
+check('and of none that threw sooner', again === 0 && PageWorker.made.every((w) => w.ended), String(again));
 console.log(`[audio-decoder-worker] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

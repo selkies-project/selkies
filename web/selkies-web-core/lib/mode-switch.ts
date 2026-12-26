@@ -6,10 +6,13 @@
 
 /**
  * The transport switch the dashboard runs, from its mode menu and from
- * the notice the WebRTC core raises when its media path keeps failing.
+ * the notice the WebRTC core raises when its media path keeps failing, and the
+ * transport the page's next load starts, which it finds also in a browser
+ * without storage to give (`keepForReload`).
  * @module
  */
-import { getRoutePrefix } from './util.ts';
+import { getRoutePrefix, getStorageAppName } from './util.ts';
+import { dropKept, keepForReload, keptForReload } from './page-storage.ts';
 import { sessionAuthHeaders } from './session-token.ts';
 
 declare global {
@@ -19,6 +22,41 @@ declare global {
 }
 
 const MASTER_TOKEN_KEY = 'selkies_master_token';
+/** Says that this tab turned to the transport the server serves and has not connected since. */
+const FLIP_KEY = 'selkies_mode_flip';
+const streamModeKey = (): string => `${getStorageAppName()}_stream_mode`;
+
+/**
+ * Stores the transport the page's next load starts.
+ * @param mode `websockets`, `webtransport`, or `webrtc`.
+ */
+export function storeStreamMode(mode: string): void {
+  keepForReload('localStorage', streamModeKey(), mode);
+}
+
+/** The transport stored last, null for none. */
+export function storedStreamMode(): string | null {
+  return keptForReload('localStorage', streamModeKey());
+}
+
+/**
+ * Stores the transport the server serves, where its endpoint refused this
+ * page's own (409). Once per connect cycle: a client whose stored mode
+ * disagrees with the server converges instead of turning back and forth.
+ * @param mode The other transport.
+ * @returns Whether it was stored; false where the tab turned already.
+ */
+export function flipStreamMode(mode: string): boolean {
+  if (keptForReload('sessionStorage', FLIP_KEY) !== null) return false;
+  keepForReload('sessionStorage', FLIP_KEY, '1');
+  storeStreamMode(mode);
+  return true;
+}
+
+/** Ends the cycle `flipStreamMode` keeps to one turn: the page connected. */
+export function streamModeSettled(): void {
+  dropKept('sessionStorage', FLIP_KEY);
+}
 
 /**
  * Asks the server to swap transports through `/api/switch`, then posts

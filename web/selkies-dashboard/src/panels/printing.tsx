@@ -8,7 +8,7 @@ import { useState, useEffect } from "react";
 import { Download, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SwitchRow } from "@/panels/controls";
-import { getPrefixedKey, getPrintJobs, isMobileClient, PrintJob } from "@/utils";
+import { getPrefixedKey, getPrintJobs, isMobileClient, PrintJob, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -41,7 +41,7 @@ export function Printing() {
     const toggle = () => {
         const value = !automatic;
         setAutomatic(value);
-        localStorage.setItem(getPrefixedKey("print_auto"), String(value));
+        storeItem(getPrefixedKey("print_auto"), String(value));
         window.postMessage({ type: 'settings', settings: { print_auto: value } }, window.location.origin);
     };
 
@@ -49,12 +49,12 @@ export function Printing() {
         <div className="flex w-full min-w-[260px] flex-col gap-3 p-2">
             <SwitchRow id="printAutoToggle" label={t('sections.printing.automaticLabel')} title={t('sections.printing.automaticDetails')}
                 checked={automatic} onToggle={toggle} />
-            {jobs.map((job) => (
+            {jobs.map((job, index) => (
                 <div key={job.url} className="print-job flex items-center gap-2">
-                    <span className="flex-1 truncate text-sm" title={job.name}>{job.name}</span>
+                    <span id={`printJob${index}`} className="flex-1 truncate text-sm" title={job.name}>{job.name}</span>
                     {!isMobileClient && (
                         <Button variant="outline" size="icon" title={t('sections.printing.printButton')}
-                            aria-label={t('sections.printing.printButton')}
+                            aria-label={t('sections.printing.printButton')} id={`printJob${index}Print`} aria-labelledby={`printJob${index}Print printJob${index}`}
                             onClick={() => window.postMessage({ type: 'printRequest', url: job.url }, window.location.origin)}>
                             <Printer className="h-4 w-4" />
                         </Button>
@@ -70,6 +70,8 @@ export function Printing() {
                                 target={isMobileClient ? '_blank' : undefined}
                                 title={t('sections.printing.saveButton')}
                                 aria-label={t('sections.printing.saveButton')}
+                                id={`printJob${index}Save`}
+                                aria-labelledby={`printJob${index}Save printJob${index}`}
                             />
                         }
                     >

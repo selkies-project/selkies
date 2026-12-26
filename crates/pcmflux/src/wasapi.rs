@@ -23,13 +23,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NOT_FOUND, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
-    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-    WAVEFORMATEXTENSIBLE_0, eMultimedia, eRender,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, DEVICE_STATEMASK_ALL,
+    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eAll,
+    eMultimedia, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -41,7 +44,7 @@ use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
     WaitForSingleObject,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::capture::{DEVICE_WAIT_TRIES, RECONNECT_TRIES, START_TRIES};
 use crate::{
@@ -188,13 +191,24 @@ impl From<String> for OpenError {
     }
 }
 
-/// The render endpoint named, or the default one.
+/// The render endpoint named, or the default one. A named one is taken from the list of all, with
+/// its ID as Windows writes it: `GetDevice` takes one in capitals too, as the Device Manager shows
+/// it, but no other program can play into an endpoint that is recorded under that.
 fn endpoint(enumerator: &IMMDeviceEnumerator, name: Option<&str>) -> Result<IMMDevice, OpenError> {
     match name {
         Some(name) => {
-            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            // SAFETY: `wide` is NUL-terminated and outlives the call.
-            unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }.map_err(|e| OpenError {
+            // SAFETY: calls on live interfaces.
+            let named = unsafe {
+                enumerator
+                    .EnumAudioEndpoints(eAll, DEVICE_STATE(DEVICE_STATEMASK_ALL))
+                    .and_then(|all| {
+                        (0..all.GetCount()?)
+                            .filter_map(|index| all.Item(index).ok())
+                            .find(|device| endpoint_id(device).eq_ignore_ascii_case(name))
+                            .ok_or_else(|| ERROR_NOT_FOUND.to_hresult().into())
+                    })
+            };
+            named.map_err(|e| OpenError {
                 reason: format!("no audio endpoint '{name}': {e}"),
                 absent: true,
             })
@@ -290,6 +304,8 @@ struct Stream {
     client: IAudioClient,
     event: Event,
     enumerator: IMMDeviceEnumerator,
+    /// The ID of its endpoint; empty where it records them all.
+    endpoint: String,
     /// The default endpoint this stream follows; `None` for one opened by name.
     follows: Option<String>,
     checked: Instant,
@@ -309,7 +325,9 @@ impl Stream {
         // SAFETY: a call on a live interface.
         let client = unsafe { device.Activate(CLSCTX_ALL, None) }
             .map_err(|e| format!("audio client unavailable: {e}"))?;
-        Self::on(client, flags, format, latency_ms, enumerator, follows)
+        let mut stream = Self::on(client, flags, format, latency_ms, enumerator, follows)?;
+        stream.endpoint = endpoint_id(&device);
+        Ok(stream)
     }
 
     /// A stream of `client` in `format`, which the engine converts to its own mix format, opened
@@ -345,6 +363,7 @@ impl Stream {
                 client,
                 event,
                 enumerator,
+                endpoint: String::new(),
                 follows,
                 checked: Instant::now(),
             })
@@ -592,12 +611,13 @@ pub(crate) fn capture_sessions(
                     attempts.opened(inner);
                     elog!(
                         "[pcmflux] Recording what plays: {}, {} Hz, {} channels, {} kbps",
-                        settings.device_name.as_deref().unwrap_or(
+                        settings.device_name.as_ref().map_or(
                             if own_sound_left_out(None, settings.channels) {
                                 "all but this process"
                             } else {
                                 "the default endpoint"
-                            }
+                            },
+                            |_| &open.stream.endpoint
                         ),
                         settings.sample_rate,
                         settings.channels,
@@ -786,6 +806,19 @@ mod tests {
             assert_eq!({ format.SubFormat }, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
             assert_eq!({ format.dwChannelMask }, speakers);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a WASAPI render endpoint"]
+    fn an_endpoint_named_in_capitals_is_opened_under_its_own_id() {
+        let _com = Com::new().expect("COM");
+        let enumerator = enumerator().expect("the enumerator");
+        let id = |name| match endpoint(&enumerator, name) {
+            Ok(device) => endpoint_id(&device),
+            Err(e) => panic!("{}", e.reason),
+        };
+        let own = id(None);
+        assert_eq!(id(Some(&own.to_ascii_uppercase())), own);
     }
 
     #[test]

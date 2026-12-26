@@ -198,18 +198,33 @@ function AppIcon({ app, src, className }: { app: App; src: string; className?: s
 
 /**
  * The icon of a job's state: a spinner while it runs, a clock while it waits,
- * and how it ended after.
+ * and how it ended after, with the state in words for a screen reader.
  * @param props The job.
- * @returns The icon.
+ * @returns The icon and its words.
  */
 function JobStateIcon({ job }: { job: AppJob }) {
+    const said = (icon: React.ReactNode, key: string) => <>{icon}<span className="sr-only">{t(key)}</span></>;
     switch (job.state) {
-        case 'queued': return <Clock className="size-4 shrink-0 text-muted-foreground" />;
-        case 'running': return <Loader2 className="size-4 shrink-0 animate-spin text-primary" />;
-        case 'done': return <Check className="size-4 shrink-0 text-primary" />;
-        case 'failed': return <CircleAlert className="size-4 shrink-0 text-destructive" />;
-        default: return <Ban className="size-4 shrink-0 text-muted-foreground" />;
+        case 'queued': return said(<Clock className="size-4 shrink-0 text-muted-foreground" />, 'apps.jobQueued');
+        case 'running': return said(<Loader2 className="size-4 shrink-0 animate-spin text-primary" />, 'apps.jobRunning');
+        case 'done': return said(<Check className="size-4 shrink-0 text-primary" />, 'apps.jobDone');
+        case 'failed': return said(<CircleAlert className="size-4 shrink-0 text-destructive" />, 'apps.jobFailed');
+        default: return said(<Ban className="size-4 shrink-0 text-muted-foreground" />, 'apps.jobCanceled');
     }
+}
+
+/**
+ * A job's download progress as a thin bar.
+ * @param props The job, how far it is in percent, and where the bar sits.
+ * @returns The bar.
+ */
+function JobProgress({ job, percent, className }: { job: AppJob; percent: number; className: string }) {
+    return (
+        <div role="progressbar" aria-label={jobLabel(job)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}
+            className={cn("overflow-hidden rounded-full bg-muted", className)}>
+            <div className="h-full bg-primary transition-[width]" style={{ width: `${percent}%` }} />
+        </div>
+    );
 }
 
 /**
@@ -222,7 +237,7 @@ function JobHeader({ job }: { job: AppJob }) {
     const finished = jobFinished(job);
     return (
         <div className="flex min-w-0 items-center gap-2">
-            <JobStateIcon job={job} />
+            <span aria-live="polite" className="relative shrink-0"><JobStateIcon job={job} /></span>
             <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-center gap-2">
                     <Clip className="text-sm font-medium">{jobLabel(job)}</Clip>
@@ -230,11 +245,7 @@ function JobHeader({ job }: { job: AppJob }) {
                         <span className="shrink-0 font-mono text-[0.625rem] text-destructive">{job.code}</span>
                     )}
                 </div>
-                {job.progress !== null && !finished && (
-                    <div className="mt-1 h-1 overflow-hidden rounded-full bg-muted">
-                        <div className="h-full bg-primary transition-[width]" style={{ width: `${job.progress}%` }} />
-                    </div>
-                )}
+                {job.progress !== null && !finished && <JobProgress job={job} percent={job.progress} className="mt-1 h-1" />}
             </div>
             <Button
                 variant="ghost"
@@ -272,6 +283,9 @@ function JobConsole({ job }: { job: AppJob }) {
             {text && (
                 <pre
                     ref={scroller}
+                    role="region"
+                    aria-label={jobLabel(job)}
+                    tabIndex={0}
                     onScroll={(event) => {
                         const node = event.currentTarget;
                         pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 8;
@@ -564,7 +578,7 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                             </div>
                         )}
                         {error && (
-                            <div className="flex flex-col items-center justify-center gap-4 py-16 text-center">
+                            <div role="alert" className="flex flex-col items-center justify-center gap-4 py-16 text-center">
                                 <span className="flex size-11 items-center justify-center rounded-full bg-destructive/10">
                                     <CircleAlert className="size-5 text-destructive" />
                                 </span>
@@ -641,47 +655,47 @@ const parsedData = { include: Array.isArray(listed) ? listed.filter(isApp) : [] 
                                 </div>
                             ) : (
                                 <div key="grid" className="grid grid-cols-3 gap-3 animate-in fade-in-0 duration-300 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
-                                    {filteredApps.length > 0 ? (
-                                        filteredApps.map(app => {
-                                            const job = jobForApp(apps, app.name);
-                                            const pending = job && !jobFinished(job) ? job : null;
-                                            return (
-                                                <Card
-                                                    key={app.name}
-                                                    size="sm"
-                                                    className="group/tile relative cursor-pointer transition-colors hover:bg-accent/50 hover:ring-primary/30 [content-visibility:auto] [contain-intrinsic-size:auto_7rem]"
-                                                    onClick={() => setSelectedApp(app)}
-                                                >
-                                                    {pending ? (
-                                                        <span className="absolute top-1.5 right-1.5">
-                                                            <JobStateIcon job={pending} />
-                                                        </span>
-                                                    ) : isAppInstalled(app.name) && (
-                                                        <span className="absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
-                                                            <Check className="size-2.5" />
-                                                            <span className="sr-only">{t('appsModal.installedBadge')}</span>
-                                                        </span>
-                                                    )}
-                                                    <CardContent className="flex flex-col items-center gap-2">
-                                                        <AppIcon app={app} src={catalog.icon(app.icon)} className="size-10 object-contain" />
-                                                        <CardTitle className="line-clamp-2 text-center text-xs group-hover/tile:text-primary">
-                                                            {app.full_name}
-                                                        </CardTitle>
-                                                    </CardContent>
-                                                    {pending?.progress != null && (
-                                                        <div className="absolute inset-x-2 bottom-1.5 h-0.5 overflow-hidden rounded-full bg-muted">
-                                                            <div className="h-full bg-primary transition-[width]" style={{ width: `${pending.progress}%` }} />
-                                                        </div>
-                                                    )}
-                                                </Card>
-                                            );
-                                        })
-                                    ) : (
-                                        <div className="col-span-full flex flex-col items-center justify-center gap-3 py-16 text-center">
-                                            <SearchX className="size-8 text-muted-foreground/50" />
-                                            <p className="text-muted-foreground">{t('appsModal.noAppsFound')}</p>
-                                        </div>
-                                    )}
+                                    {filteredApps.map(app => {
+                                        const job = jobForApp(apps, app.name);
+                                        const pending = job && !jobFinished(job) ? job : null;
+                                        return (
+                                            <Card
+                                                key={app.name}
+                                                size="sm"
+                                                className="group/tile relative cursor-pointer transition-colors hover:bg-accent/50 hover:ring-primary/30 [content-visibility:auto] [contain-intrinsic-size:auto_7rem]"
+                                                onClick={() => setSelectedApp(app)}
+                                            >
+                                                {/* What the keyboard and a screen reader press: its click is the tile's own. */}
+                                                <button type="button" aria-label={app.full_name} aria-describedby={`app-state-${app.name}`}
+                                                    className="pointer-events-none absolute inset-0 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring" />
+                                                {pending ? (
+                                                    <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5">
+                                                        <JobStateIcon job={pending} />
+                                                    </span>
+                                                ) : isAppInstalled(app.name) && (
+                                                    <span id={`app-state-${app.name}`} className="absolute top-1.5 right-1.5 flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                                                        <Check className="size-2.5" />
+                                                        <span className="sr-only">{t('appsModal.installedBadge')}</span>
+                                                    </span>
+                                                )}
+                                                <CardContent className="flex flex-col items-center gap-2">
+                                                    <AppIcon app={app} src={catalog.icon(app.icon)} className="size-10 object-contain" />
+                                                    <CardTitle className="line-clamp-2 text-center text-xs group-hover/tile:text-primary">
+                                                        {app.full_name}
+                                                    </CardTitle>
+                                                </CardContent>
+                                                {pending?.progress != null && <JobProgress job={pending} percent={pending.progress} className="absolute inset-x-2 bottom-1.5 h-0.5" />}
+                                            </Card>
+                                        );
+                                    })}
+                                    <div aria-live="polite" className="contents">
+                                        {filteredApps.length === 0 && (
+                                            <div className="col-span-full flex flex-col items-center justify-center gap-3 py-16 text-center">
+                                                <SearchX className="size-8 text-muted-foreground/50" />
+                                                <p className="text-muted-foreground">{t('appsModal.noAppsFound')}</p>
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
                             )
                         )}

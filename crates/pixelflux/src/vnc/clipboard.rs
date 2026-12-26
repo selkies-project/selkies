@@ -9,7 +9,8 @@
 //! negative length.
 //!
 //! The protocol's messages carry Latin-1 alone, so a server that has only those gets every other
-//! character as a question mark. An extended message carries UTF-8 in a zlib stream, and its
+//! character as a question mark. Some that have no extension send UTF-8 all the same, which is
+//! told from Latin-1 by being valid ([`plain_text`]). An extended message carries UTF-8 in a zlib stream, and its
 //! sender may ask before it sends: each side says which formats and how large a text it takes
 //! unasked (*caps*), a text within that goes at once (*provide*), and a larger one is announced
 //! (*notify*) for the other side to ask for (*request*) when somebody pastes. This client takes
@@ -74,8 +75,8 @@ pub enum Word {
 }
 
 /// Read a ServerCutText past its type and padding; None for one of no use here, or with a text
-/// too long to hand on.
-pub fn read(from: &mut impl Read) -> Result<Option<Told>, String> {
+/// too long to hand on. `extension` is whether the server said that it has the extended messages.
+pub fn read(from: &mut impl Read, extension: bool) -> Result<Option<Told>, String> {
     let length = i32::from_be_bytes(wire::array(from)?);
     let size = length.unsigned_abs();
     if size > MAX_SKIPPED {
@@ -88,10 +89,22 @@ pub fn read(from: &mut impl Read) -> Result<Option<Told>, String> {
         wire::skip(from, u64::from(size))?;
         return Ok(None);
     }
-    let mut latin = vec![0; size as usize];
-    wire::fill(from, &mut latin)?;
-    let text = latin.into_iter().map(char::from).collect();
-    Ok(Some(Told::Text(text)))
+    let mut bytes = vec![0; size as usize];
+    wire::fill(from, &mut bytes)?;
+    Ok(Some(Told::Text(plain_text(bytes, extension))))
+}
+
+/// The text of a message of the protocol's own, which is Latin-1. A server without the extension
+/// may hand on its desktop's UTF-8 as it is: a text that is valid UTF-8 is read as that, since
+/// Latin-1 that happens to be takes an accented capital followed by a sign or a control character
+/// at every letter outside ASCII. One with the extension has it for such a text, and means
+/// Latin-1 here.
+fn plain_text(bytes: Vec<u8>, extension: bool) -> String {
+    let latin = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect();
+    if extension {
+        return latin(bytes);
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| latin(e.into_bytes()))
 }
 
 /// Read an extended message of `size` bytes.
@@ -291,7 +304,7 @@ mod tests {
     fn told(length: i32, body: &[u8]) -> Result<Option<Told>, String> {
         let wire = [&length.to_be_bytes()[..], body, b"!"].concat();
         let mut from = &wire[..];
-        let told = read(&mut from)?;
+        let told = read(&mut from, true)?;
         assert_eq!(from, b"!", "the next message begins where this one ended");
         Ok(told)
     }
@@ -323,6 +336,29 @@ mod tests {
         let (flags, sizes) = sent(&answer);
         assert_eq!((flags, sizes), (ALL, &MAX_TEXT.to_be_bytes()[..]));
         clipboard
+    }
+
+    #[test]
+    fn utf_8_from_a_server_without_the_extension_is_read_as_that() {
+        let plain = |bytes: &[u8], extension: bool| {
+            let wire = [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat();
+            match read(&mut &wire[..], extension).unwrap() {
+                Some(Told::Text(text)) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        for text in ["tab\n", "\u{fc}ber", "\u{d55c}\u{ae00} \u{1f600}", ""] {
+            assert_eq!(plain(text.as_bytes(), false), text);
+        }
+        // Latin-1 is seldom valid UTF-8, and stays what it is.
+        for (latin, text) in [
+            (&b"\xfcber"[..], "\u{fc}ber"),
+            (b"\xe9t\xe9", "\u{e9}t\u{e9}"),
+            (b"\xc4\xd6\xdc \xdf", "\u{c4}\u{d6}\u{dc} \u{df}"),
+        ] {
+            assert_eq!(plain(latin, false), text);
+        }
+        assert_eq!(plain("\u{fc}".as_bytes(), true), "\u{c3}\u{bc}");
     }
 
     #[test]
@@ -358,7 +394,10 @@ mod tests {
         for length in [i32::MIN, -3, -1, i32::MAX, MAX_SKIPPED as i32 + 1] {
             assert!(told(length, &[0; 8]).is_err(), "{length}");
         }
-        assert!(read(&mut &(-100i32).to_be_bytes()[..]).is_err(), "cut");
+        assert!(
+            read(&mut &(-100i32).to_be_bytes()[..], true).is_err(),
+            "cut"
+        );
     }
 
     #[test]

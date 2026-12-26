@@ -26,11 +26,12 @@
  * @module
  */
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { ChevronDown, ChevronUp, Hand } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { BarLogo, FloatingToolPanels, GamingButton, MainButtons, SettingsPopup, SoftKeysPanel, Tool, ToolboxMenu, TouchButtons } from "@/panels/toolbox";
 import { t } from "@/i18n";
-import { useActions, useBarState } from "../actions";
+import { useActions, useBarState, useKeyboardHandover } from "../actions";
 import { barStyle, popupStyle, usePlacement } from "./model";
 
 /** The bar, its menu, and the panels hanging from it. */
@@ -38,7 +39,13 @@ export default function ToolbarLayout() {
   const bar = useBarState();
   const { softKeys } = useActions();
   const barRef = React.useRef<HTMLDivElement>(null);
+  const buttonsRef = useKeyboardHandover<HTMLDivElement>(!bar.collapsed);
   const placement = usePlacement(barRef);
+  // The tab goes as it is pressed: the keyboard's press (a click of no pointer) takes the focus on to the bar.
+  const showBar = (event: React.MouseEvent) => {
+    flushSync(() => bar.setCollapsed(false));
+    if (event.detail === 0) buttonsRef.current?.querySelector("button")?.focus();
+  };
 
   return (
     <>
@@ -46,7 +53,7 @@ export default function ToolbarLayout() {
         style={barStyle(placement, bar.collapsed)}>
         {/* Tighter on a phone, where the touch buttons join the bar: smaller buttons, and the logo left to the
             menu's footer there. */}
-        <div className="flex items-center gap-1 px-1 py-2 max-sm:[--bar-button:1.5rem] sm:gap-1.5 sm:px-2">
+        <div ref={buttonsRef} data-hotkey-entry={!bar.collapsed || undefined} className={`flex items-center gap-1 px-1 py-2 max-sm:[--bar-button:1.5rem] sm:gap-1.5 sm:px-2 ${bar.collapsed ? "" : "folds-on-hotkey"}`}>
           <div className="flex min-w-0 flex-wrap items-center gap-1 sm:gap-1.5">
             <BarLogo className="pr-1" />
             <ToolboxMenu open={bar.menuOpen} onOpenChange={bar.onMenuOpenChange} />
@@ -54,7 +61,8 @@ export default function ToolbarLayout() {
             <GamingButton />
             <TouchButtons bar={bar} />
           </div>
-          <Button variant="secondary" size="icon-sm" className="size-(--bar-button) cursor-grab touch-none select-none active:cursor-grabbing" aria-label={t('topMenu.dragHandle')} title={t('topMenu.dragHandle')}
+          {/* The pointer's alone, so no stop of Tab. */}
+          <Button tabIndex={-1} variant="secondary" size="icon-sm" className="size-(--bar-button) cursor-grab touch-none select-none active:cursor-grabbing" aria-label={t('topMenu.dragHandle')} title={t('topMenu.dragHandle')}
             onPointerDown={placement.begin}>
             <Hand className="size-4" />
           </Button>
@@ -63,7 +71,7 @@ export default function ToolbarLayout() {
 
         {/* What stays in view while the bar is up behind the top edge: a tab hanging from it that brings it back. */}
         {bar.collapsed && (
-          <button type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} onClick={() => bar.setCollapsed(false)}
+          <button type="button" aria-label={t('topMenu.showToolbar')} title={t('topMenu.showToolbar')} onClick={showBar}
             className="absolute top-full left-1/2 flex h-6 w-16 -translate-x-1/2 items-center justify-center rounded-b-md border border-t-0 bg-background text-muted-foreground hover:text-foreground">
             <ChevronDown className="size-4" />
           </button>

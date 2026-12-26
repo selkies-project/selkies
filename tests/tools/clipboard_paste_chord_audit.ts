@@ -82,9 +82,11 @@ let readPermission: PermissionState | null = null;
 const COPIED = 'a large copy';
 /** Reads the local clipboard. */
 let readText = (): Promise<string> => Promise.resolve(COPIED);
+let platform = 'Linux x86_64';
 Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    get: () => (readPermission === null ? { clipboard: { readText: (): Promise<string> => readText() } } : {
+    get: () => (readPermission === null ? { platform, clipboard: { readText: (): Promise<string> => readText() } } : {
+        platform,
         permissions: {
             query: () => Promise.resolve({ state: readPermission, addEventListener: () => {} }),
         },
@@ -92,7 +94,7 @@ Object.defineProperty(globalThis, 'navigator', {
 });
 
 const {
-    createClipboardGestures, createClipboardSync, createDeferredClipboardWriter, createLocalClipboardSender,
+    createClipboardGestures, createClipboardSync, createDeferredClipboardWriter, createLocalClipboardSender, keepClipboardCrlf,
 } = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
 const { WebRTCClient } = await import('../../web/selkies-web-core/lib/webrtc.ts');
@@ -140,7 +142,7 @@ function press(ev: FakeKey | KeyboardEvent): void {
 }
 
 /** Gestures wired on a fresh window, with a read that waits on `hold`. */
-function wire({ isChromium = true, hold = null, permission = null }: { isChromium?: boolean; hold?: ReturnType<typeof gate> | null; permission?: PermissionState | null } = {}):
+function wire({ isChromium = true, hold = null, permission = null, binary = false }: { isChromium?: boolean; hold?: ReturnType<typeof gate> | null; permission?: PermissionState | null; binary?: boolean } = {}):
     { reads: number[]; sent: unknown[]; unwire: () => void } {
     listeners.length = 0;
     replayed.length = 0;
@@ -159,7 +161,7 @@ function wire({ isChromium = true, hold = null, permission = null }: { isChromiu
         canSync: () => true,
         canRead: () => true,
         canWrite: () => true,
-        binaryEnabled: () => false,
+        binaryEnabled: () => binary,
         getSendInFlight: () => null,
         writer: createDeferredClipboardWriter(),
         readLocalClipboard: () => {
@@ -327,6 +329,49 @@ for (const permission of ['granted', 'prompt'] as const) {
           `sent=${JSON.stringify(sent)} prevented=${pastePrevented}`);
     unwire();
 }
+
+// A paste event with a picture in it: an office application's text carries one of itself beside its
+// markup, where a copied picture's markup is only its img tag.
+Object.assign(globalThis, { DOMParser: class {
+    parseFromString(html: string) { return { body: { textContent: html.replace(/<[^>]*>/g, '') } }; }
+} });
+for (const [label, html, text, want] of [
+    ['text copied from an office application goes as text', '<p>Quarterly report</p>', 'Quarterly report', 'Quarterly report'],
+    ['a picture copied from a page goes as the picture', '<img src="a.png" alt="A chart">', 'https://example.com/a.png', 'bytes:9'],
+    ['a picture alone goes as the picture', '', '', 'bytes:9'],
+    ['a picture beside markup alone goes as the picture', '<p>Quarterly report</p>', '', 'bytes:9'],
+]) {
+    const { sent, unwire } = wire({ isChromium: false, binary: true });
+    const png = { type: 'image/png', arrayBuffer: () => Promise.resolve(new ArrayBuffer(9)) };
+    const data: Record<string, string> = { 'text/html': html, 'text/plain': text };
+    const paste = {
+        type: 'paste',
+        clipboardData: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => png }], getData: (type: string) => data[type] ?? '' },
+        preventDefault() {},
+    };
+    for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
+    await settle();
+    const got = sent.map((s) => (s instanceof ArrayBuffer ? `bytes:${s.byteLength}` : s));
+    check(`by the paste event, ${label}`, got.length === 1 && got[0] === want, JSON.stringify(got));
+    unwire();
+}
+
+for (const [on, keeps, want] of [['Win32', false, 'ls\npwd'], ['Win32', true, 'ls\r\npwd'], ['Linux x86_64', false, 'ls\r\npwd']] as const) {
+    platform = on;
+    keepClipboardCrlf({ clipboard_crlf: { value: keeps } });
+    const { sent, unwire } = wire({ permission: 'denied' });
+    await settle();
+    const paste = {
+        type: 'paste', clipboardData: { items: [], getData: (type: string) => (type === 'text/plain' ? 'ls\r\npwd' : '') }, preventDefault() {},
+    };
+    for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
+    await settle();
+    check(`by a Chromium paste event on ${on}${keeps ? ', for a session that keeps them' : ''}, text with CRLF line ends goes ${want === 'ls\npwd' ? 'with LF' : 'as it is'}`,
+          sent.length === 1 && sent[0] === want, JSON.stringify(sent));
+    unwire();
+}
+platform = 'Linux x86_64';
+keepClipboardCrlf({});
 
 /** Gestures on the real sender and clipboard state, over a line on which each send takes until its gate is released. */
 function session(isChromium: boolean, pasteHoldMaxMs?: number): { line: ReturnType<typeof gate>[]; clipboardSync: ClipboardSync; focus: () => void; unwire: () => void } {

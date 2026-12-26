@@ -86,7 +86,7 @@ Object.assign(globalThis, {
 });
 Object.assign(globalThis, {
     document: {
-        createElement: () => ({ style: {}, getContext: () => ({}) }) satisfies StandIn<HTMLCanvasElement>,
+        createElement: () => ({ style: {}, getContext: () => ({}), remove() {} }) satisfies StandIn<HTMLCanvasElement>,
         body: { appendChild() {} },
         getElementById: () => null,
         pointerLockElement: null,
@@ -1327,6 +1327,9 @@ const placements = (sent: Sent): string[] => sent.filter(([, m]) => m.startsWith
     const left = leftTransitions(sent).map(([, s]) => s).join(',');
     check('one-finger scroll off: a drag holds the left button and scrolls nothing',
           left === 'down,up' && n.down + n.up + n.left + n.right === 0, `${left} ${JSON.stringify(n)}`);
+    const held = sent.filter(([, m]) => m.startsWith('m,') && m.split(',')[3] === '1').map(([, m]) => m.split(',').slice(1, 3).join(','));
+    check('one-finger scroll off: the drag takes hold where the finger landed, and goes on where the finger is',
+          held[0] === '400,500' && held[1] === '400,490' && held.at(-1) === '400,250', held.slice(0, 3).join(' '));
 }
 {
     const { input, sent } = makeInput(true);

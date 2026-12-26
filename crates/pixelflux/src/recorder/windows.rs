@@ -751,6 +751,7 @@ mod tests {
     /// Every monitor of the desktop is recorded into a file of its own, from its start to its
     /// stop.
     #[test]
+    #[ignore = "requires an interactive Windows desktop; records every monitor"]
     fn desktop_recording_writes_fragmented_mp4() {
         let path =
             std::env::temp_dir().join(format!("selkies-recorder-{}.mp4", std::process::id()));

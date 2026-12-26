@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Password;
+use super::session::MIN_BACKOFF;
 use crate::sink::{CursorImage, Frame};
 use crate::{CaptureSettings, Error, ScreenCapture};
 
@@ -27,6 +28,7 @@ enum Heard {
     /// Whether the pointer is the client's to draw.
     Encodings {
         cursor: bool,
+        alpha: bool,
     },
     Request {
         incremental: bool,
@@ -75,17 +77,28 @@ impl Peer {
 
 impl<S: Read + Write> Peer<S> {
     fn shake(&mut self, size: (u16, u16)) {
+        self.greet();
+        self.init(size);
+    }
+
+    /// Agree on the protocol, and let the client in without a password.
+    fn greet(&mut self) {
         self.send(b"RFB 003.008\n");
         assert_eq!(self.take::<12>(), *b"RFB 003.008\n");
         self.send(&[1, 1]);
         assert_eq!(self.take(), [1]);
         self.send(&[0; 4]);
-        self.init(size);
     }
 
-    fn init(&mut self, (width, height): (u16, u16)) {
+    fn init(&mut self, size: (u16, u16)) {
+        self.init_named(size, "");
+    }
+
+    fn init_named(&mut self, (width, height): (u16, u16), name: &str) {
         assert_eq!(self.take(), [1], "the desktop is shared");
-        self.send(&[&width.to_be_bytes()[..], &height.to_be_bytes(), &[0; 20]].concat());
+        self.send(&[&width.to_be_bytes()[..], &height.to_be_bytes(), &[0; 16]].concat());
+        self.send(&(name.len() as u32).to_be_bytes());
+        self.send(name.as_bytes());
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -114,9 +127,10 @@ impl<S: Read + Write> Peer<S> {
             [2] => {
                 let [_, high, low] = self.take();
                 let list = self.take_vec(usize::from(u16::from_be_bytes([high, low])) * 4);
-                let cursor = (-239i32).to_be_bytes();
+                let has = |wanted: i32| list.chunks(4).any(|e| e == wanted.to_be_bytes());
                 Heard::Encodings {
-                    cursor: list.chunks(4).any(|encoding| encoding == cursor),
+                    cursor: has(-239),
+                    alpha: has(-314),
                 }
             }
             [3] => {
@@ -235,7 +249,11 @@ fn a_servers_picture_streams_and_follows_its_changes_and_its_size() {
     starting.join().unwrap().unwrap();
     assert!(capture.is_capturing());
     assert_eq!(peer.hear(), Heard::PixelFormat);
-    assert_eq!(peer.hear(), Heard::Encodings { cursor: true });
+    let encodings = Heard::Encodings {
+        cursor: true,
+        alpha: true,
+    };
+    assert_eq!(peer.hear(), encodings);
     let request = |incremental, size| Heard::Request { incremental, size };
     assert_eq!(peer.hear(), request(false, (160, 96)));
 
@@ -286,6 +304,17 @@ fn a_lost_server_is_connected_to_again_and_its_picture_kept_meanwhile() {
     capture.stop_capture().unwrap();
 }
 
+/// Watch `listener` for twice the wait before a second attempt, which fails the test as it comes.
+fn nobody_connects(listener: &TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    let until = Instant::now() + 2 * MIN_BACKOFF;
+    while Instant::now() < until {
+        let kind = listener.accept().map_err(|e| e.kind());
+        assert!(matches!(kind, Err(ErrorKind::WouldBlock)), "{kind:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_refused_password_fails_the_start_with_the_reason_and_is_not_tried_again() {
     let (listener, mut settings) = listen("tcp");
@@ -303,13 +332,24 @@ fn a_refused_password_fails_the_start_with_the_reason_and_is_not_tried_again() {
     assert!(error.contains("refused the password: wrong"), "{error}");
     assert!(!error.contains("hunter2"));
     assert!(!capture.is_capturing());
-    listener.set_nonblocking(true).unwrap();
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        ErrorKind::WouldBlock,
-        "no second attempt"
+    nobody_connects(&listener);
+}
+
+/// Such a server may be holding the address off for passwords it refused.
+#[test]
+fn a_server_that_turns_the_first_connection_away_is_not_tried_again() {
+    let (listener, settings) = listen("tcp");
+    let capture = Arc::new(ScreenCapture::new());
+    let (starting, _frames) = start(&capture, settings);
+    let mut peer = Peer::connected(&listener);
+    peer.send(b"RFB 003.008\n\0\0\0\0\x08too many");
+    let error = starting.join().unwrap().unwrap_err().to_string();
+    assert!(
+        error.contains("refused the connection: too many"),
+        "{error}"
     );
+    assert!(!capture.is_capturing());
+    nobody_connects(&listener);
 }
 
 /// What a client's `public` value and the server's own `secret` agree on, as long as `prime`.
@@ -418,14 +458,32 @@ fn a_stop_ends_a_start_whose_server_says_nothing() {
     assert!(!capture.is_capturing());
 }
 
+/// As a page opened on the console of a machine that is started after it.
 #[test]
-fn a_url_without_a_server_fails_the_start() {
+fn a_server_that_is_not_up_yet_is_shown_once_it_is_at_the_size_asked_for() {
     let (listener, settings) = listen("tcp");
+    let address = listener.local_addr().unwrap();
     drop(listener);
     let capture = Arc::new(ScreenCapture::new());
-    let (starting, _frames) = start(&capture, settings);
-    let error = starting.join().unwrap().unwrap_err().to_string();
-    assert!(error.contains("cannot connect"), "{error}");
+    let (starting, frames) = start(&capture, settings);
+    starting.join().unwrap().unwrap();
+    let (state, why) = capture.capture_state(0);
+    assert_eq!(state, "running");
+    assert!(why.is_some_and(|why| why.contains("cannot connect")));
+    let remote = capture.remote().unwrap();
+    assert!(!remote.resize(100, 100), "nobody takes it yet");
+
+    let listener = TcpListener::bind(address).unwrap();
+    let mut peer = Peer::accept(&listener, (64, 64));
+    let mut screen = [0; 20];
+    screen[0] = 1;
+    peer.update([0, 0, 64, 64], -308, &screen);
+    let (_, size) = peer.hear_until(|m| matches!(m, Heard::Size(..)));
+    assert_eq!(size, Heard::Size(100, 100));
+    peer.paint((64, 64), [0, 200, 0]);
+    await_color(&frames, 64, [0, 200, 0]);
+    assert_eq!(capture.capture_state(0), ("running".to_string(), None));
+    capture.stop_capture().unwrap();
 }
 
 #[test]
@@ -589,9 +647,35 @@ fn the_cursor_and_the_clipboard_pass_beside_the_picture() {
 
     // With the pointer drawn into the picture the server is told to paint it.
     capture.set_cursor_rendering(true).unwrap();
-    let (_, encodings) = peer.hear_until(|m| matches!(m, Heard::Encodings { cursor: false }));
-    assert_eq!(encodings, Heard::Encodings { cursor: false });
+    let painted = Heard::Encodings {
+        cursor: false,
+        alpha: false,
+    };
+    peer.hear_until(|m| *m == painted);
     capture.stop_capture().unwrap();
+}
+
+#[test]
+fn qemu_is_not_asked_for_the_pointer_whose_colors_it_exchanges() {
+    for (name, alpha) in [("QEMU (guest)", false), ("QEMU", false), ("desk:1", true)] {
+        let (listener, settings) = listen("tcp");
+        let capture = Arc::new(ScreenCapture::new());
+        let (starting, _frames) = start(&capture, settings);
+        let mut peer = Peer::connected(&listener);
+        peer.greet();
+        peer.init_named((64, 64), name);
+        starting.join().unwrap().unwrap();
+        let (_, heard) = peer.hear_until(|m| matches!(m, Heard::Encodings { .. }));
+        assert_eq!(
+            heard,
+            Heard::Encodings {
+                cursor: true,
+                alpha
+            },
+            "{name}"
+        );
+        capture.stop_capture().unwrap();
+    }
 }
 
 /// The server's word that it has fences and continuous updates.
@@ -657,6 +741,24 @@ fn a_text_beyond_latin_1_crosses_both_ways() {
     let back = copied.recv_timeout(PATIENCE).unwrap();
     assert_eq!(back[0].1, text.as_bytes());
     capture.stop_capture().unwrap();
+}
+
+/// As a bridge does while its machine is off, and for a ticket that ran out.
+#[test]
+fn a_bridge_is_asked_again_unless_it_refuses_who_asks() {
+    let (listener, mut settings) = listen("ws");
+    settings.vnc_url.push_str("/vm/vnc");
+    let capture = Arc::new(ScreenCapture::new());
+    let (starting, _frames) = start(&capture, settings);
+    let mut off = Peer::connected(&listener);
+    off.send(b"HTTP/1.1 503 Service Unavailable\r\n\r\n");
+    starting.join().unwrap().unwrap();
+    assert!(capture.is_capturing());
+    let mut refusing = Peer::connected(&listener);
+    refusing.send(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+    await_that("the end", || !capture.is_capturing());
+    let why = capture.capture_state(0).1.unwrap();
+    assert!(why.contains("403 Forbidden"), "{why}");
 }
 
 #[test]

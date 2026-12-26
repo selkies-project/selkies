@@ -43,16 +43,16 @@ import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { StatsSection } from "@/panels/stats";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
-import { useActions, useChromeEvents, type Action } from "../actions";
+import { useActions, useChromeEvents, useKeyboardHandover, type Action } from "../actions";
 import "./sidebar.css";
 
 /** Height of the handle in pixels, which its drag keeps inside the window. */
 const HANDLE_HEIGHT = 60;
 
-/** One tile of the stream row: a stream's toggle. */
-function Tile({ active, label, onClick, children }: { active: boolean; label: string; onClick: () => void; children: React.ReactNode }) {
+/** One tile of the stream row: a stream's toggle, named by the stream, as its state is told by `aria-pressed`; what a press does, or why there is none, is its hover text. */
+function Tile({ active, disabled, label, title, onClick, children }: { active: boolean; disabled?: boolean; label: string; title: string; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button type="button" className="action-button" aria-pressed={active} aria-label={label} title={label} onClick={onClick}>
+    <button type="button" className="action-button" aria-pressed={active} disabled={disabled} aria-label={label} title={title} onClick={onClick}>
       {children}
     </button>
   );
@@ -145,6 +145,7 @@ export default function SidebarLayout() {
   // Hidden for a plain viewer and in gaming mode; a view-only share keeps the display switcher.
   const viewerShare = d.isViewer && d.isViewShare;
   const shown = open && (!d.isViewer || viewerShare) && !d.isGamingMode;
+  const drawer = useKeyboardHandover<HTMLElement>(shown);
   useChromeEvents({ open: shown, onToggle: () => setOpen((value) => !value), onFullscreen: () => setOpen(false) });
 
   const onHandleDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -162,6 +163,12 @@ export default function SidebarLayout() {
     const state = drag.current;
     drag.current = null;
     if (state && !state.moved) setOpen((value) => !value);
+  };
+  // The keyboard's press. The pointer's leaves the focus where it is (`onMouseDown`), in the stream.
+  const onHandleKey = (event: React.KeyboardEvent) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    if (!event.repeat) setOpen((value) => !value);
   };
 
   const toggleSection = (name: string) => setSections((state) => ({ ...state, [name]: !state[name] }));
@@ -193,12 +200,13 @@ export default function SidebarLayout() {
   return (
     <>
       {(!d.isViewer || viewerShare) && !d.isGamingMode && (
-        <div className="toggle-handle sidebar-skin fixed z-[2010]" style={{ top: handleTop }} role="button" aria-label={handleLabel} title={handleLabel}
-          onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}>
+        <div className={`toggle-handle sidebar-skin fixed z-[2010] ${shown ? "folds-on-hotkey" : ""}`} data-hotkey-entry={shown || undefined} style={{ top: handleTop }} role="button" tabIndex={0} aria-expanded={shown} aria-label={handleLabel} title={handleLabel}
+          onKeyDown={onHandleKey} onMouseDown={(event) => event.preventDefault()}
+          onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={() => { drag.current = null; }}>
           <div className="toggle-indicator" />
         </div>
       )}
-      <aside className={`sidebar z-[2000] ${shown ? "is-open" : ""}`} aria-hidden={!shown}>
+      <aside ref={drawer} className={`sidebar z-[2000] ${shown ? "is-open folds-on-hotkey" : ""}`} aria-hidden={!shown}>
         <header className="sidebar-header">
           <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t("projectLinkTitled", { title: d.uiTitle })}>
             {d.uiShowLogo && <SelkiesLogo width={30} height={30} />}
@@ -211,11 +219,14 @@ export default function SidebarLayout() {
 
         {actions.streams.length > 0 && (
           <div className="sidebar-action-buttons">
-            {actions.streams.map((stream) => (
-              <Tile key={stream.id} active={stream.on(d)} label={t(stream.on(d) ? stream.disable : stream.enable)} onClick={() => stream.toggle(d)}>
-                <stream.icon />
-              </Tile>
-            ))}
+            {actions.streams.map((stream) => {
+              const missing = stream.missing?.(d.renderable) ?? null;
+              return (
+                <Tile key={stream.id} active={stream.on(d)} disabled={missing !== null} label={t(missing ?? (stream.input ? "topMenu.gamepadInput" : stream.label))} title={t(missing ?? (stream.on(d) ? stream.disable : stream.enable))} onClick={() => stream.toggle(d)}>
+                  <stream.icon />
+                </Tile>
+              );
+            })}
           </div>
         )}
 
@@ -228,12 +239,12 @@ export default function SidebarLayout() {
             <div className="sidebar-action-buttons display-switcher">
               {displayChoices.length > 0 && (
                 <Menu>
-                  <MenuTrigger className="action-button display-switch-trigger" aria-label={t('sections.screen.displaySwitcherTitle')} title={t('sections.screen.displaySwitcherTitle')}>
+                  <MenuTrigger className="action-button display-switch-trigger" aria-label={`${t('sections.screen.displaySwitcherTitle')}: ${label}`} title={t('sections.screen.displaySwitcherTitle')}>
                     <span className="display-switch-content">
                       {d.gridView ? <LayoutGrid className="size-4" /> : <Monitor className="size-4" />}
                       <span>{label}</span>
                     </span>
-                    <ChevronDown className="size-4 opacity-70" aria-hidden />
+                    <ChevronDown className="size-4 opacity-80" aria-hidden />
                   </MenuTrigger>
                   <MenuPopup align="start" className="sidebar-skin sidebar-menu-popup display-switcher-menu">
                     {displayChoices.map((choice) => {
@@ -242,7 +253,7 @@ export default function SidebarLayout() {
                       return (
                         <div key={choice.id} className="display-switcher-row">
                           <MenuItem className={active ? "display-switcher-item is-active" : "display-switcher-item"}
-                            title={choice.label} onClick={() => d.switchDisplay(choice.id)}>
+                            aria-current={active || undefined} title={choice.label} onClick={() => d.switchDisplay(choice.id)}>
                             <Monitor className="size-4" />
                             <Clip>{choice.label}</Clip>
                           </MenuItem>

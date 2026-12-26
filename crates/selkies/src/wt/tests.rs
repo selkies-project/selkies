@@ -195,8 +195,21 @@ impl Served {
         &self,
         offer: &Json,
         origin: Option<&str>,
-        (endpoint, conn): (quinn::Endpoint, quinn::Connection),
+        quic: (quinn::Endpoint, quinn::Connection),
     ) -> (u16, Option<Page>) {
+        match self.try_out(offer, origin, quic).await {
+            (status, Some(trial)) => (status, Some(trial.begin().await)),
+            (status, None) => (status, None),
+        }
+    }
+
+    /// The CONNECT alone, whose session has no control stream yet.
+    pub async fn try_out(
+        &self,
+        offer: &Json,
+        origin: Option<&str>,
+        (endpoint, conn): (quinn::Endpoint, quinn::Connection),
+    ) -> (u16, Option<Trial>) {
         let mut settings = Settings::default();
         settings.enable_webtransport(1);
         let mut h3 = conn.open_uni().await.unwrap();
@@ -220,6 +233,37 @@ impl Served {
         if status != 200 {
             return (status.as_u16(), None);
         }
+        let trial = Trial {
+            conn,
+            session: send,
+            held: (endpoint, h3, theirs, recv),
+        };
+        (200, Some(trial))
+    }
+
+    pub async fn page(&self, role: Role, query: &str) -> Page {
+        let offer = self.offered(role, query).await;
+        let (status, page) = self.connect(&offer, Some(ORIGIN)).await;
+        assert_eq!(status, 200);
+        page.unwrap()
+    }
+}
+
+/// What a page holds of its session until it opens the control stream.
+pub struct Trial {
+    pub conn: quinn::Connection,
+    session: quinn::SendStream,
+    held: Held,
+}
+
+impl Trial {
+    /// Open the control stream, which makes the server take the page.
+    pub async fn begin(self) -> Page {
+        let Trial {
+            conn,
+            session: send,
+            held,
+        } = self;
         let session = VarInt::try_from(quinn::VarInt::from(send.id()).into_inner()).unwrap();
         let (mut control, reader) = conn.open_bi().await.unwrap();
         let mut head = BytesMut::new();
@@ -232,19 +276,20 @@ impl Served {
             reader,
             frames: Reader::new(1 << 20),
             session: send,
-            _held: (endpoint, h3, theirs, recv),
+            _held: held,
         };
         page.say(Kind::Pong, b"").await;
-        (200, Some(page))
-    }
-
-    pub async fn page(&self, role: Role, query: &str) -> Page {
-        let offer = self.offered(role, query).await;
-        let (status, page) = self.connect(&offer, Some(ORIGIN)).await;
-        assert_eq!(status, 200);
-        page.unwrap()
+        page
     }
 }
+
+/// The endpoint and the streams that stay open for as long as the connection does.
+type Held = (
+    quinn::Endpoint,
+    quinn::SendStream,
+    quinn::RecvStream,
+    quinn::RecvStream,
+);
 
 /// A page's end of a session.
 pub struct Page {
@@ -254,12 +299,7 @@ pub struct Page {
     frames: Reader,
     /// The page's end of its CONNECT.
     pub session: quinn::SendStream,
-    _held: (
-        quinn::Endpoint,
-        quinn::SendStream,
-        quinn::RecvStream,
-        quinn::RecvStream,
-    ),
+    _held: Held,
 }
 
 impl Page {
@@ -476,4 +516,24 @@ async fn a_message_over_the_limit_ends_the_session() {
     page.control.write_all(&head).await.unwrap();
     let closed = tokio::time::timeout(Duration::from_secs(5), page.conn.closed()).await;
     assert!(closed.is_ok(), "the server ends the connection");
+}
+
+/// A page tries the path of a session before it takes it, which costs nobody else anything.
+#[tokio::test]
+async fn a_trial_is_answered_and_known_to_nobody() {
+    let served = served();
+    let offer = served.offered(Role::Controller, "").await;
+    let quic = served.quic(&offer, served.addr, transport()).await;
+    let (status, trial) = served.try_out(&offer, Some(ORIGIN), quic).await;
+    assert_eq!(status, 200);
+    let trial = trial.unwrap();
+    for _ in 0..3 {
+        let ping = Bytes::from_static(&[0, 0x0B]);
+        trial.conn.send_datagram(ping.clone()).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), trial.conn.read_datagram());
+        assert_eq!(answer.await.expect("an answer").unwrap(), ping);
+    }
+    assert!(served.rig.service.clients().is_empty(), "no page yet");
+    trial.begin().await.text("MODE").await;
+    assert_eq!(served.rig.service.clients().len(), 1);
 }

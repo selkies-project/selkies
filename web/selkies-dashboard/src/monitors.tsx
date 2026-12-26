@@ -12,6 +12,7 @@
  * other host's page loads any of it, and none asks for a file after it opened.
  * @module
  */
+import "../../selkies-web-core/lib/page-storage.ts";
 import { DisplayGrid } from "./panels/display-grid";
 import { DisplayManagerDialog } from "./panels/display-manager";
 import { registerHostMonitorPanels } from "./panels/host-monitors";

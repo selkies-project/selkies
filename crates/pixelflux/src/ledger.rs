@@ -19,16 +19,18 @@
 //! at most so many a frame, taken in turn from where the last plan stopped so a large set is
 //! refined across frames rather than in one, and marks them clean once coded. A whole frame
 //! coded at the paint-over quality cleans every block it did not see change; a key frame at the
-//! rate control's quality leaves every block unclean. A block that held still and is clean is
-//! constant (`BlockLedger::constant`): a frame of the rate control's may code it as a skip
-//! without analysis (`FrameEncoder::constant_blocks`), since its reference already holds it at
-//! the cleanup's quality. A block coded while a capped constant quality's peak bound it is
+//! rate control's quality leaves every block unclean, and a frame that predicts from before a
+//! block was cleaned leaves that block unclean (`BlockLedger::predicted`). A block that held still
+//! and is clean is constant (`BlockLedger::constant`): a frame of the rate control's may code it
+//! as a skip without analysis (`FrameEncoder::constant_blocks`), since its reference already holds
+//! it at the cleanup's quality. A block coded while a capped constant quality's peak bound it is
 //! coarse (`BlockLedger::coded`), never clean; once the peak lets go, the coarse blocks that held
 //! still are coded again at the session's own quality, so many a frame (`BlockLedger::refresh`,
 //! `RefreshPace`), the rest of them waiting as skips. Nothing reads pixels: the damage source
 //! did the detection, and a source that over-reports (a client damaging its whole surface)
 //! only refines less, never wrongly.
 
+use crate::encoders::reference::Reference;
 use crate::geometry::{Physical, Rectangle};
 
 /// The side of a block in pixels: an H.264 or VP8 macroblock. An encoder whose quantizer map is
@@ -290,6 +292,9 @@ pub struct BlockLedger {
     still: Vec<u16>,
     /// Whether each block's last coding was at the paint-over quality or finer.
     clean: Vec<bool>,
+    /// The id of the last frame each block went into unclean (`predicted`): the one a clean block
+    /// came out clean in, whatever cleaned it.
+    cleaned_in: Vec<u16>,
     /// Whether each block was refined (`refined`) since it last changed: coded at the target a
     /// key-frame cleanup reaches, which a refresh at the paint-over quality does not.
     refined: Vec<bool>,
@@ -332,6 +337,7 @@ impl BlockLedger {
             rows,
             still: vec![0; cols * rows],
             clean: vec![false; cols * rows],
+            cleaned_in: vec![0; cols * rows],
             refined: vec![false; cols * rows],
             coarse: vec![false; cols * rows],
             coarse_key: vec![false; cols * rows],
@@ -409,10 +415,39 @@ impl BlockLedger {
     }
 
     /// The frame just coded the whole region at the rate control's quality where it was clean
-    /// (a key frame a consumer asked for): every block is unclean again.
+    /// (a key frame, whether a consumer asked for it or a loss left the session no reference):
+    /// every block is unclean again.
     pub fn coarsened(&mut self) {
         self.clean.fill(false);
         self.refined.fill(false);
+    }
+
+    /// The frame `id` was just coded from `reference`. A block that came out clean only after
+    /// that one is coded from the picture before its cleaning, at the rate control's quality, and
+    /// is unclean again: the frame that predicts past a loss does that, and one that predicts from
+    /// an older frame every consumer holds. A key frame, which a session codes unasked where a loss
+    /// left it no reference, does it to every block. A report of a loss says nothing here, since
+    /// the encoder may already predict past it. Told of each frame ahead of the blocks it cleaned.
+    pub fn predicted(&mut self, id: u16, reference: Reference) {
+        let reach = match reference {
+            Reference::Frame(reference) => id.wrapping_sub(reference),
+            Reference::None => {
+                self.coarsened();
+                0
+            }
+            Reference::Untracked => 0,
+        };
+        // Predicted from the frame before it, as nearly every frame is, it holds every cleaning.
+        if reach > 1 {
+            let blocks = self.clean.iter_mut().zip(&mut self.refined);
+            for ((clean, refined), &cleaned_in) in blocks.zip(&self.cleaned_in) {
+                *clean &= id.wrapping_sub(cleaned_in) >= reach;
+                *refined &= *clean;
+            }
+        }
+        for (cleaned_in, &clean) in self.cleaned_in.iter_mut().zip(&self.clean) {
+            *cleaned_in = if clean { *cleaned_in } else { id };
+        }
     }
 
     /// The frame just coded the whole region at the paint-over quality or finer: every block
@@ -866,6 +901,35 @@ mod tests {
         ledger.cleaned();
         ledger.coarsened();
         assert_eq!(ledger.plan(1, 8, usize::MAX).unwrap().count, 4);
+    }
+
+    /// A frame that predicts from before a block was cleaned codes it from the picture it had
+    /// then, so the block is unclean again. One that predicts from the frame the block was cleaned
+    /// in, or from a later one, leaves it clean however far back that is, across the wrap of the
+    /// ids too. One that predicts from nothing leaves every block unclean.
+    #[test]
+    fn a_frame_predicting_from_before_a_cleaning_leaves_the_block_unclean() {
+        let from = Reference::Frame;
+        let left = rect(0, 0, 16, 16);
+        let mut ledger = BlockLedger::new(32, 16);
+        ledger.frame([&left]);
+        ledger.predicted(65530, from(65529));
+        ledger.cleaned();
+        ledger.frame([]);
+        ledger.predicted(2, from(1));
+        ledger.cleaned();
+        ledger.predicted(20, from(2));
+        assert!(ledger.settled(), "both are in the picture it predicts from");
+        ledger.predicted(21, from(0));
+        assert!(!ledger.clean[0], "cleaned in frame 2, after frame 0");
+        assert!(ledger.clean[1], "cleaned in frame 65530, before it");
+        ledger.predicted(22, from(65529));
+        assert_eq!(ledger.plan(1, 8, usize::MAX).unwrap().count, 2);
+        ledger.cleaned();
+        ledger.predicted(23, from(22));
+        assert!(ledger.settled(), "once");
+        ledger.predicted(24, Reference::None);
+        assert_eq!(ledger.plan(1, 8, usize::MAX).unwrap().count, 2, "a key");
     }
 
     #[test]

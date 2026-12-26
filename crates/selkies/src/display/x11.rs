@@ -14,7 +14,8 @@
 //! many times would otherwise run out of slots. So the first connection of a process reaps
 //! the records its predecessors left, and when that takes the live mode with it (the
 //! screen reverts), it recreates that mode at once: a brief revert on a restart, no slot
-//! ever held by a finished process.
+//! ever held by a finished process. No other connection retains anything: one opened for a
+//! single task (`seat_desktop_windows_blocking`) would cost a slot each time.
 //!
 //! The connection carries a blocking timeout (`TimedStream`): an alive-but-unresponsive X
 //! server (driver hang, a foreign client's server grab) would otherwise block these
@@ -242,8 +243,8 @@ impl ModeSet {
 type Result<T> = std::result::Result<T, DisplayError>;
 
 impl X11 {
-    /// Connect to the display `DISPLAY` names, with the blocking timeout, keeping the
-    /// connection's resources past its close.
+    /// Connect to the display `DISPLAY` names, with the blocking timeout. The server drops
+    /// what the connection made as it closes, and its client slot with it.
     fn connect(timeout: Duration) -> Result<X11> {
         let parsed = parse_display::parse_display(None)
             .map_err(|e| DisplayError::Connection(format!("DISPLAY: {e}")))?;
@@ -271,16 +272,12 @@ impl X11 {
                         .get(screen_index)
                         .ok_or_else(|| DisplayError::Connection("no such screen".into()))?
                         .root;
-                    let x = X11 {
+                    return Ok(X11 {
                         conn,
                         root,
                         atoms: HashMap::new(),
                         grab_depth: 0,
-                    };
-                    x.conn
-                        .set_close_down_mode(CloseDown::RETAIN_TEMPORARY)?
-                        .check()?;
-                    return Ok(x);
+                    });
                 }
                 Err(e) => last = Some(e),
             }
@@ -289,6 +286,15 @@ impl X11 {
             last.map(|e| e.to_string())
                 .unwrap_or_else(|| "no address to connect to".into()),
         ))
+    }
+
+    /// Keep what this connection makes past its close, at the price of a client slot until
+    /// the next [`X11::reap_retained_predecessors`]: for the one that owns the modes alone.
+    fn retain(&self) -> Result<()> {
+        self.conn
+            .set_close_down_mode(CloseDown::RETAIN_TEMPORARY)?
+            .check()?;
+        Ok(())
     }
 
     /// Intern `name`, cached.
@@ -1610,6 +1616,7 @@ pub fn with_x11<T>(f: impl FnOnce(&mut X11) -> Result<T>) -> Result<T> {
     let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         let mut x = X11::connect(BLOCKING_TIMEOUT)?;
+        x.retain()?;
         x.sync()?;
         x.note_configured_refresh();
         x.reap_retained_predecessors();

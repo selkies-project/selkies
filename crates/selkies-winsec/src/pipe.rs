@@ -41,7 +41,7 @@ use windows::core::HSTRING;
 use crate::acl::{self, Descriptor, Intruder, SYSTEM};
 use crate::os_error;
 
-/// The most a message of either side takes in the pipe's buffers.
+/// The room for messages in the pipe's buffers. A longer one is written as the other end reads it.
 pub const MESSAGE: usize = 16 * 1024;
 
 /// What a client may do with a [`Listener`]'s pipe: read, write, and look at it. Making an instance
@@ -212,7 +212,27 @@ impl Listener {
     /// # Errors
     /// The pipe takes no more clients.
     pub fn serve_one<T>(&self, serve: impl FnOnce(&Connection) -> T) -> io::Result<Option<T>> {
-        let connected = self.0.run(None, |pipe, state| {
+        self.serve_next(None, serve)
+    }
+
+    /// [`Listener::serve_one`] that waits until `by` and no longer; `None` where nobody came.
+    ///
+    /// # Errors
+    /// The pipe takes no more clients.
+    pub fn serve_one_until<T>(
+        &self,
+        by: Instant,
+        serve: impl FnOnce(&Connection) -> T,
+    ) -> io::Result<Option<T>> {
+        self.serve_next(Some(by), serve)
+    }
+
+    fn serve_next<T>(
+        &self,
+        by: Option<Instant>,
+        serve: impl FnOnce(&Connection) -> T,
+    ) -> io::Result<Option<T>> {
+        let connected = self.0.run(by, |pipe, state| {
             // SAFETY: `run` waits the operation out.
             match unsafe { ConnectNamedPipe(pipe, Some(state)) } {
                 Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => {
@@ -226,6 +246,7 @@ impl Listener {
             Ok(_) => Some(serve(&self.0)),
             // It came and went before it was waited for.
             Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA.0 as i32) => None,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
             Err(error) => return Err(error),
         };
         // SAFETY: the pipe is this value's own.
@@ -357,6 +378,20 @@ mod tests {
         let server = std::thread::spawn(move || listener.serve_one(|c| c.client()).unwrap());
         let _client = connect(&name, &[], soon()).unwrap();
         assert_eq!(server.join().unwrap().unwrap().unwrap(), std::process::id());
+    }
+
+    #[test]
+    fn a_listener_that_waited_in_vain_serves_the_next_client() {
+        let name = named("vain");
+        let listener = Listener::bind(&name, &acl::current_user().unwrap()).unwrap();
+        let by = Instant::now() + Duration::from_millis(50);
+        assert!(listener.serve_one_until(by, |_| ()).unwrap().is_none());
+        // The system waits in whole milliseconds
+        assert!(Instant::now() + Duration::from_millis(1) >= by);
+        let server = std::thread::spawn(move || listener.serve_one_until(soon(), |c| c.client()));
+        let _client = connect(&name, &[], soon()).unwrap();
+        let served = server.join().unwrap().unwrap().unwrap();
+        assert_eq!(served.unwrap(), std::process::id());
     }
 
     #[test]

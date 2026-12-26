@@ -90,15 +90,23 @@ impl Machine {
         Some((width.into(), height.into()))
     }
 
+    /// Whether nothing shows the machine, or what does cannot reach it just now.
+    fn away(&self) -> bool {
+        let capture = self.capture.lock().upgrade();
+        capture
+            .filter(|capture| capture.is_capturing())
+            .is_none_or(|capture| capture.capture_state(0).1.is_some())
+    }
+
     /// [`Self::size`] with the scale of an output, waited for: a capture just started has shown
-    /// nothing yet. Blocking.
+    /// nothing yet. Not for a machine that is away. Blocking.
     pub fn shown_size(&self) -> Option<(i32, i32, f64)> {
         let until = Instant::now() + FIRST_UPDATE;
         loop {
             if let Some((width, height)) = self.size() {
                 return Some((width, height, 1.0));
             }
-            if self.remote().is_none() || Instant::now() >= until {
+            if self.away() || Instant::now() >= until {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(5));

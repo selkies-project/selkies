@@ -42,6 +42,7 @@
  * @module
  */
 import * as React from "react";
+import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { ArrowUp, ChevronRight, Loader2, Moon, Plus, Settings2, Square, Sun, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -52,7 +53,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useTheme } from "@/components/ui/theme-provider";
-import { t } from "@/i18n";
+import { t, tn } from "@/i18n";
 import { listModels, type ModelConfig, type ModelList } from "@/pelorus/api";
 import { conversationFor, describeCall, type Exchange, type Step } from "@/pelorus/conversation";
 import { useFollowEnd } from "@/pelorus/follow";
@@ -61,6 +62,7 @@ import logoUrl from "@/pelorus/logo.svg";
 import { unseal, useHeld } from "@/pelorus/keys";
 import { listingKey, useModelNames } from "@/pelorus/names";
 import { Choice, ModelPicker } from "@/pelorus/pickers";
+import { isSendKey, useDraft } from "@/pelorus/prompt";
 import { ModelSettings } from "@/pelorus/settings";
 
 /** What this browser keeps of the person's own choices. */
@@ -126,19 +128,44 @@ function BarModelPicker({ base, config, value, onChange }: { base: string; confi
   return <ModelPicker className="order-first w-full md:order-none md:w-72" value={value} names={names} onChange={(model) => onChange(model || config.model)} />;
 }
 
+/** The picture shown full size, and what it shows. */
+interface Enlarged {
+  source: string;
+  label: string;
+}
+
 /** A picture of the screen, small in the account and full size on a press. */
-function Shot({ image, type, label, onOpen, wide }: { image: string; type: "jpeg" | "png"; label: string; onOpen: (source: string) => void; wide?: boolean }) {
+function Shot({ image, type, label, onOpen, wide }: { image: string; type: "jpeg" | "png"; label: string; onOpen: (shot: Enlarged) => void; wide?: boolean }) {
   const source = `data:image/${type};base64,${image}`;
   return (
     <button type="button" className={`block w-full cursor-zoom-in overflow-hidden rounded-md border border-border ${wide ? "" : "max-w-3xl"}`}
-      title={label} onClick={() => onOpen(source)}>
+      title={label} onClick={() => onOpen({ source, label })}>
       <img className="block w-full" alt={label} src={source} loading="lazy" />
     </button>
   );
 }
 
+/**
+ * A picture at full size over the page, a dialog all of which is the button
+ * that closes it: a press anywhere, Enter, Space, or Escape, which hand the
+ * focus back to the small one.
+ */
+function EnlargedShot({ shot, onClose }: { shot: Enlarged; onClose: () => void }) {
+  return (
+    <DialogPrimitive.Root open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Popup aria-label={shot.label} className="fixed inset-0 z-[3000] bg-black/85 outline-none">
+          <DialogPrimitive.Close aria-label={t("common.close")} className="flex size-full cursor-zoom-out items-center justify-center p-4 outline-none">
+            <img className="max-h-full max-w-full rounded-md" alt="" src={shot.source} />
+          </DialogPrimitive.Close>
+        </DialogPrimitive.Popup>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  );
+}
+
 /** One step: its reasoning, what the model said, and its tool calls with what each returned. */
-function StepView({ step, onOpen }: { step: Step; onOpen: (source: string) => void }) {
+function StepView({ step, onOpen }: { step: Step; onOpen: (shot: Enlarged) => void }) {
   return (
     <div className="flex flex-col gap-1.5 border-b border-border py-2 last:border-b-0">
       <div className="text-xs font-semibold tracking-wide text-primary uppercase">{t("pelorus.step", { number: step.number })}</div>
@@ -163,7 +190,7 @@ function StepView({ step, onOpen }: { step: Step; onOpen: (source: string) => vo
 }
 
 /** One task: the message, the screen before, the steps under their toggle, and the answer with the screen after. */
-function ExchangeView({ exchange, onOpen }: { exchange: Exchange; onOpen: (source: string) => void }) {
+function ExchangeView({ exchange, onOpen }: { exchange: Exchange; onOpen: (shot: Enlarged) => void }) {
   const [open, setOpen] = React.useState<boolean | null>(null);
   const shown = open ?? exchange.running;
   return (
@@ -180,7 +207,7 @@ function ExchangeView({ exchange, onOpen }: { exchange: Exchange; onOpen: (sourc
           <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
             aria-expanded={shown} onClick={() => setOpen(!shown)}>
             <ChevronRight className={`size-3 transition-transform ${shown ? "rotate-90" : ""}`} />
-            {t("pelorus.thoughtProcess")} · {t("pelorus.steps", { count: exchange.steps.length })}
+            {t("pelorus.thoughtProcess")} · {tn("pelorus.steps", exchange.steps.length)}
             {exchange.running && <Loader2 className="ml-auto size-3.5 animate-spin" />}
           </button>
           {shown && <div className="border-t border-border px-3">{exchange.steps.map((step) => <StepView key={step.number} step={step} onOpen={onOpen} />)}</div>}
@@ -218,7 +245,7 @@ function TabLabel({ base, id, number, active, closable, onSelect, onClose }: { b
   const title = exchanges[0]?.prompt ?? t("pelorus.chat", { number });
   return (
     <div className={`flex max-w-56 shrink-0 items-center gap-1 border-b-2 px-3 py-2 text-xs ${active ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
-      <button type="button" className="truncate" onClick={onSelect} title={title}>{title}</button>
+      <button type="button" className="truncate" aria-current={active} onClick={onSelect} title={title}>{title}</button>
       {running && <Loader2 className="size-3 shrink-0 animate-spin" />}
       {closable && <button type="button" className="shrink-0 rounded p-0.5 hover:bg-muted hover:text-destructive" onClick={onClose} title={t("pelorus.closeTab")} aria-label={t("pelorus.closeTab")}><X className="size-3" /></button>}
     </div>
@@ -230,10 +257,10 @@ function TabLabel({ base, id, number, active, closable, onSelect, onClose }: { b
  * names a model or an effort of its own, so a run under the lock leaves out the choices this
  * browser remembers from an unlocked session, which its bar no longer shows to clear.
  */
-function Pane({ base, id, list, config, model, effort, client, onOpen }: { base: string; id: number; list: ModelList; config: string; model: string; effort: string; client: ClientSettings; onOpen: (source: string) => void }) {
+function Pane({ base, id, list, config, model, effort, client, onOpen }: { base: string; id: number; list: ModelList; config: string; model: string; effort: string; client: ClientSettings; onOpen: (shot: Enlarged) => void }) {
   const conversation = conversationFor(base, String(id));
   const { exchanges, running } = React.useSyncExternalStore(conversation.subscribe, conversation.read);
-  const [prompt, setPrompt] = React.useState("");
+  const [prompt, setPrompt] = useDraft(conversation);
   const { scroller, content, stick } = useFollowEnd(exchanges);
 
   const selected = list.models.find((m) => m.id === config);
@@ -259,7 +286,7 @@ function Pane({ base, id, list, config, model, effort, client, onOpen }: { base:
   return (
     <>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
-        <div ref={content} className="mx-auto flex w-full max-w-[1800px] flex-col gap-6 px-6 py-6">
+        <div ref={content} role="log" aria-label={t("pelorus.title")} className="mx-auto flex w-full max-w-[1800px] flex-col gap-6 px-6 py-6">
           {exchanges.length === 0 && (
             <div className="mx-auto mt-[12vh] flex max-w-lg flex-col items-center gap-4 text-center">
               <PelorusMark size={88} />
@@ -275,12 +302,12 @@ function Pane({ base, id, list, config, model, effort, client, onOpen }: { base:
         </div>
       </div>
       <div className="px-4 pb-4 sm:px-6">
-        {held === false && <p className="mx-auto mb-2 w-full max-w-4xl rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{t("pelorus.heldElsewhere")}</p>}
+        {held === false && <p role="alert" className="mx-auto mb-2 w-full max-w-4xl rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{t("pelorus.heldElsewhere")}</p>}
         <div className="mx-auto flex w-full max-w-4xl items-end gap-2 rounded-2xl border border-border bg-card p-2 shadow-sm focus-within:border-ring">
           <Textarea className="max-h-64 min-h-14 flex-1 resize-none border-0 bg-transparent text-base shadow-none focus-visible:ring-0 md:text-sm dark:bg-transparent" rows={2} value={prompt} placeholder={t("pelorus.placeholder")} aria-label={t("pelorus.placeholder")}
             onChange={(event) => setPrompt(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (isSendKey(event.nativeEvent)) {
                 event.preventDefault();
                 void send();
               }
@@ -298,7 +325,7 @@ function Pane({ base, id, list, config, model, effort, client, onOpen }: { base:
 
 /** Renders the page; reads and writes only the Pelorus API under `base`. */
 export function PelorusPage({ base }: { base: string }) {
-  const { theme, setTheme } = useTheme();
+  const { resolvedTheme, setTheme } = useTheme();
   const [list, setList] = React.useState<ModelList | null>(null);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [choices, setChoices] = React.useState<Choices>(() => loadStored(CHOICES_KEY, { config: "", effort: "", models: {} }));
@@ -306,7 +333,7 @@ export function PelorusPage({ base }: { base: string }) {
   const [active, setActive] = React.useState(1);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [client, setClient] = React.useState<ClientSettings>(() => loadStored(CLIENT_KEY, CLIENT_DEFAULTS));
-  const [enlarged, setEnlarged] = React.useState<string | null>(null);
+  const [enlarged, setEnlarged] = React.useState<Enlarged | null>(null);
   const nextTab = React.useRef(2);
 
   const apply = React.useCallback((next: ModelList) => {
@@ -347,7 +374,7 @@ export function PelorusPage({ base }: { base: string }) {
 
   const themeToggle = (
     <Button variant="ghost" size="icon-sm" className="relative" aria-label={t("toggleThemeTitle")} title={t("toggleThemeTitle")}
-      onClick={() => setTheme(theme === "light" ? "dark" : "light")}>
+      onClick={() => setTheme(resolvedTheme === "light" ? "dark" : "light")}>
       <Sun className="size-4 scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" />
       <Moon className="absolute size-4 scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" />
     </Button>
@@ -464,11 +491,7 @@ export function PelorusPage({ base }: { base: string }) {
         </DialogContent>
       </Dialog>
 
-      {enlarged && (
-        <div className="fixed inset-0 z-[3000] flex cursor-zoom-out items-center justify-center bg-black/85 p-4" role="dialog" aria-modal="true" onClick={() => setEnlarged(null)}>
-          <img className="max-h-full max-w-full rounded-md" alt="" src={enlarged} />
-        </div>
-      )}
+      {enlarged && <EnlargedShot shot={enlarged} onClose={() => setEnlarged(null)} />}
     </div>
   );
 }

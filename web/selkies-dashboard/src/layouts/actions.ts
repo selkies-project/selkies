@@ -17,10 +17,11 @@
  * @module
  */
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { Crosshair, Gamepad2, Gauge, Hand, Keyboard, Maximize, Touchpad } from "lucide-react";
 import { STREAMS, type StreamSpec } from "@/panels/catalog";
-import { useDashboard } from "@/state/dashboard";
-import { getPrefixedKey, onCoreMessage } from "@/utils";
+import { useDashboard, type DashboardState } from "@/state/dashboard";
+import { getPrefixedKey, onCoreMessage, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -47,7 +48,7 @@ export interface Action {
 
 /** What every layout may place. A control the session or the client rules out is null, or left out. */
 export interface Actions {
-  /** The stream switches this page may use; none on a second display's page. */
+  /** The stream switches this page may use; on a second display's page, those `carriedOver` alone. */
   streams: StreamSpec[];
   /** A touch client's own, once the page has seen a touch: the touch gamepad (on the primary's page, where the host has gamepads). */
   touchGamepad: Action | null;
@@ -67,6 +68,15 @@ export interface Actions {
   cite: boolean;
 }
 
+/**
+ * Whether a page that went to another of a host's monitors in place took along
+ * a switch the user turned on the primary: the video off, or a capture on,
+ * which would otherwise have no way back there.
+ */
+function carriedOver({ id, on }: StreamSpec, d: DashboardState): boolean {
+  return d.renderable.secondScreenDuplicate && (id === "video" ? !on(d) : (id === "microphone" || id === "webcam") && on(d));
+}
+
 /** The controls this page offers now; see `Actions`. */
 export function useActions(): Actions {
   const d = useDashboard();
@@ -76,7 +86,7 @@ export function useActions(): Actions {
   const touch = d.isTouch && interactive;
   const gaming = t("gamingModeTitle");
   return {
-    streams: primary && interactive && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r)) : [],
+    streams: interactive && r.coreButtons ? STREAMS.filter((stream) => stream.allowed(r) && (primary || carriedOver(stream, d))) : [],
     touchGamepad: touch && primary && r.hostGamepads ? {
       className: "touch-gamepad-button", label: t("topMenu.touchGamepad"), title: t("topMenu.touchGamepad"),
       icon: Gamepad2, active: d.touchGamepad, run: d.toggleTouchGamepad,
@@ -114,12 +124,29 @@ export function useActions(): Actions {
 export interface ChromeEvents {
   /** Whether its chrome is open over the stream now, which the core is told. */
   open: boolean;
-  /** Ctrl+Shift+M, owned by the core: show or hide the chrome. */
+  /** Ctrl+Shift+M, owned by the core: show or hide the chrome. With Alt it leads the keyboard in, and shows the chrome only where it is folded. */
   onToggle: () => void;
   /** Gaming mode starting: the chrome steps out of the game's way. */
   onGamingMode?: () => void;
   /** The page entering fullscreen, from any source: the user lands in the session. */
   onFullscreen?: () => void;
+}
+
+/**
+ * Gives the keyboard to the chrome: to the element marked
+ * `data-hotkey-entry`, which it is while the chrome is out, or the first
+ * button in it. The stream takes every key, Tab with them, so the hotkey with
+ * Alt is the way in for a user without a pointer; pressed again it hands the
+ * keyboard back, which the core does (`folds-on-hotkey`). The hotkey alone
+ * leaves the keyboard to the stream, whose user types on beside the open
+ * chrome.
+ * @param show Brings the chrome out where it is folded.
+ */
+function enterFromHotkey(show: () => void): void {
+  const find = () => document.querySelector<HTMLElement>("[data-hotkey-entry]");
+  if (!find()) flushSync(show);
+  const entry = find();
+  (entry?.tabIndex === 0 ? entry : entry?.querySelector("button"))?.focus({ preventScroll: true });
 }
 
 /**
@@ -133,7 +160,10 @@ export function useChromeEvents(events: ChromeEvents): void {
   React.useEffect(() => { latest.current = events; });
   React.useEffect(() => {
     const offMessages = onCoreMessage((message) => {
-      if (message.type === "toggleDashboard") latest.current.onToggle();
+      if (message.type === "toggleDashboard") {
+        if (message.keyboard) enterFromHotkey(() => latest.current.onToggle());
+        else latest.current.onToggle();
+      }
       if (message.type === "gamingModeUpdate" && message.active) latest.current.onGamingMode?.();
     });
     const onFullscreen = () => { if (document.fullscreenElement) latest.current.onFullscreen?.(); };
@@ -144,6 +174,28 @@ export function useChromeEvents(events: ChromeEvents): void {
     };
   }, []);
   React.useEffect(() => { reportChromeOpen(events.open); }, [events.open, reportChromeOpen]);
+}
+
+/**
+ * Keeps the keyboard out of a part of the chrome while it is folded away. It
+ * stays mounted, to slide, so it is made inert; the focus is handed to the
+ * stream first where the part held it, since a key pressed in a dashboard
+ * control is not the session's. Where Ctrl+Shift+M folds it, the input core
+ * does that with the chord itself, by the `folds-on-hotkey` class.
+ * @param shown Whether the part is out.
+ * @returns The ref for its element.
+ */
+export function useKeyboardHandover<T extends HTMLElement>(shown: boolean): React.RefObject<T | null> {
+  const part = React.useRef<T>(null);
+  React.useLayoutEffect(() => {
+    const element = part.current;
+    if (!element) return;
+    if (!shown && element.contains(document.activeElement)) {
+      document.getElementById("overlayInput")?.focus({ preventScroll: true });
+    }
+    element.inert = !shown;
+  }, [shown]);
+  return part;
 }
 
 /** How see-through the layout's panels are: solid, light, medium, or strong. */
@@ -193,8 +245,8 @@ const barPrefsListeners = new Set<() => void>();
 /** Replaces both preferences, keeps the keys, and wakes every reader. */
 function writeBarPrefs(next: ChromePrefs): void {
   barPrefs = next;
-  localStorage.setItem(getPrefixedKey("bar_strip"), String(next.barStrip));
-  localStorage.setItem(getPrefixedKey("bar_translucency"), String(next.translucency));
+  storeItem(getPrefixedKey("bar_strip"), String(next.barStrip));
+  storeItem(getPrefixedKey("bar_translucency"), String(next.translucency));
   barPrefsListeners.forEach((listener) => listener());
 }
 

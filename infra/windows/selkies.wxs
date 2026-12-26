@@ -20,11 +20,13 @@
 
   The service is made by the program's own `service install`, with its checks,
   privileges, and restarts, and only where there is none, so an upgrade keeps the
-  arguments of the one that is there. A service that runs a copy from elsewhere is
-  refused: no upgrade would reach what runs there as SYSTEM. Everything else is the
-  installer's own tables, which it can roll back: StopServices ends the service
-  before a file is touched, and DeleteServices removes it with the product, but not
-  with the old product of an upgrade.
+  arguments of the one that is there. One made beside the firewall rule is told to
+  answer other computers (ServiceReach): a server listens on the loopback addresses
+  alone unless it is told otherwise, and no rule opens those. A service that runs a
+  copy from elsewhere is refused: no upgrade would reach what runs there as SYSTEM.
+  Everything else is the installer's own tables, which it can roll back: StopServices
+  ends the service before a file is touched, and DeleteServices removes it with the
+  product, but not with the old product of an upgrade.
 
   The gamepad driver is a feature of its own as well, only in an installer that is given
   one, which no release is (crates/selkies-pads/README.md): msi.sh cuts out what lies
@@ -33,6 +35,12 @@
   trust the publisher, and nobody is there to answer while an installer runs as SYSTEM,
   so `selkies pads install` does it. Removing the feature or the product takes the
   driver out of Windows, which asks nothing.
+
+  The camera is a feature of its own too: a library that Windows' Camera Frame Server
+  loads (crates/selkies-camera), and the class it finds it by. Both are files and keys
+  of the installer's own tables, so removing the feature or the product takes them out.
+  A service has the library open while an application uses the camera; the installer
+  then moves the file aside, and Windows deletes it with the next restart.
 
   Any user may have an installed product repaired, which Windows Installer does as
   SYSTEM. So a repair runs no program: it leaves the service and the rule alone
@@ -110,6 +118,12 @@
           <Component Id="FirewallChosen" Guid="d23ea8eb-91e8-4150-8fb5-25f38ca0aad6" Win64="yes">
             <RegistryValue Root="HKLM" Key="Software\Selkies\Setup" Name="Firewall" Type="integer" Value="1" KeyPath="yes" />
           </Component>
+          <Component Id="Camera" Guid="0602dfb3-ae58-46f3-b435-5db312b600d3" Win64="yes">
+            <File Id="camera.dll" Name="selkies-camera.dll" Source="$(var.Files)/selkies-camera.dll" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}" Type="string" Value="Selkies Virtual Camera" />
+            <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}\InprocServer32" Type="string" Value="[#camera.dll]" />
+            <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}\InprocServer32" Name="ThreadingModel" Type="string" Value="Both" />
+          </Component>
           <!-- gamepads -->
           <Directory Id="DriverFolder" Name="driver">
             <Component Id="Gamepads" Guid="db8dc461-bced-4277-acf7-f53ed5716707" Win64="yes">
@@ -142,6 +156,9 @@
       <Feature Id="Firewall" Title="Firewall rule" Level="2" AllowAdvertise="no">
         <ComponentRef Id="FirewallChosen" />
       </Feature>
+      <Feature Id="Camera" Title="Camera" Level="2" AllowAdvertise="no">
+        <ComponentRef Id="Camera" />
+      </Feature>
       <!-- gamepads -->
       <Feature Id="Gamepads" Title="Gamepad driver" Level="2" AllowAdvertise="no">
         <ComponentRef Id="Gamepads" />
@@ -152,11 +169,14 @@
     <!-- What runs as SYSTEM is named by its full path, in the system's folder or in this one -->
     <CustomAction Id="NameSc" Property="ScExe" Value="[System64Folder]sc.exe" />
     <CustomAction Id="NameNetsh" Property="NetshExe" Value="[System64Folder]netsh.exe" />
+    <!-- HTTPS alone: without it a browser plays no stream of another computer, and the password
+         would cross the network in the clear -->
+    <CustomAction Id="NameReach" Property="ServiceReach" Value="--public --enable-https" />
 
     <CustomAction Id="UndoService" FileKey="selkies.exe" ExeCommand="service uninstall"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="InstallService" FileKey="selkies.exe"
-                  ExeCommand="service install --basic-auth-password-file AppData\Local\Selkies\password.txt"
+                  ExeCommand="service install [ServiceReach] --basic-auth-password-file AppData\Local\Selkies\password.txt"
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="RemoveService" FileKey="selkies.exe" ExeCommand="service uninstall"
                   Execute="deferred" Impersonate="no" Return="check" />
@@ -198,6 +218,7 @@
       <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
+      <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- gamepads -->
@@ -234,6 +255,8 @@
           <Publish Event="Remove" Value="Service" Condition="NOT WITHSERVICE AND NOT REPLACED" />
           <Publish Event="AddLocal" Value="Firewall" Condition="WITHFIREWALL AND NOT REPLACED" />
           <Publish Event="Remove" Value="Firewall" Condition="NOT WITHFIREWALL AND NOT REPLACED" />
+          <Publish Event="AddLocal" Value="Camera" Condition="WITHCAMERA AND NOT REPLACED" />
+          <Publish Event="Remove" Value="Camera" Condition="NOT WITHCAMERA AND NOT REPLACED" />
           <!-- gamepads -->
           <Publish Event="AddLocal" Value="Gamepads" Condition="WITHGAMEPADS AND NOT REPLACED" />
           <Publish Event="Remove" Value="Gamepads" Condition="NOT WITHGAMEPADS AND NOT REPLACED" />
@@ -251,41 +274,49 @@
         <Control Id="Description" Type="Text" X="25" Y="23" Width="290" Height="15" Transparent="yes" NoPrefix="yes"
                  Text="Streams this desktop to a web browser. Experimental." />
         <!-- no gamepads -->
-        <Control Id="Where" Type="Text" X="25" Y="60" Width="320" Height="25" NoPrefix="yes"
-                 Text="It is installed for every user of this computer, in [InstallFolder]" />
-        <Control Id="Kept" Type="Text" X="25" Y="95" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
-                 ShowCondition="REPLACED"
-                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are." />
-        <Control Id="Service" Type="CheckBox" X="25" Y="95" Width="320" Height="17" Property="WITHSERVICE" CheckBoxValue="1"
-                 HideCondition="REPLACED" Text="Start it when somebody signs in (a service)" />
-        <Control Id="ServiceText" Type="Text" X="37" Y="113" Width="308" Height="25" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="It streams the desktop of whoever is signed in, once that user has set a password." />
-        <Control Id="Firewall" Type="CheckBox" X="25" Y="145" Width="320" Height="17" Property="WITHFIREWALL" CheckBoxValue="1"
-                 HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
-        <Control Id="FirewallText" Type="Text" X="37" Y="163" Width="308" Height="25" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="The rule is for this program alone, in networks that Windows has as private." />
-        <Control Id="Changes" Type="Text" X="25" Y="193" Width="320" Height="38" NoPrefix="yes"
-                 Text="It adds no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
-        <!-- end of no gamepads -->
-        <!-- gamepads -->
-        <Control Id="Where" Type="Text" X="25" Y="54" Width="320" Height="17" NoPrefix="yes"
+        <Control Id="Where" Type="Text" X="25" Y="56" Width="320" Height="17" NoPrefix="yes"
                  Text="It is installed for every user of this computer, in [InstallFolder]" />
         <Control Id="Kept" Type="Text" X="25" Y="76" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
                  ShowCondition="REPLACED"
                  Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are." />
-        <Control Id="Service" Type="CheckBox" X="25" Y="72" Width="320" Height="14" Property="WITHSERVICE" CheckBoxValue="1"
+        <Control Id="Service" Type="CheckBox" X="25" Y="78" Width="320" Height="14" Property="WITHSERVICE" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Start it when somebody signs in (a service)" />
-        <Control Id="ServiceText" Type="Text" X="37" Y="87" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+        <Control Id="ServiceText" Type="Text" X="37" Y="92" Width="308" Height="12" NoPrefix="yes" HideCondition="REPLACED"
                  Text="It streams the desktop of whoever is signed in, once that user has set a password." />
-        <Control Id="Firewall" Type="CheckBox" X="25" Y="112" Width="320" Height="14" Property="WITHFIREWALL" CheckBoxValue="1"
+        <Control Id="Firewall" Type="CheckBox" X="25" Y="108" Width="320" Height="14" Property="WITHFIREWALL" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
-        <Control Id="FirewallText" Type="Text" X="37" Y="127" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="The rule is for this program alone, in networks that Windows has as private." />
-        <Control Id="Gamepads" Type="CheckBox" X="25" Y="152" Width="320" Height="14" Property="WITHGAMEPADS" CheckBoxValue="1"
-                 HideCondition="REPLACED" Text="Bring the driver for gamepads" />
-        <Control Id="GamepadsText" Type="Text" X="37" Y="167" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="Install it afterwards with selkies pads install, as administrator: Windows asks whether to trust its publisher." />
+        <Control Id="FirewallText" Type="Text" X="37" Y="122" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="For this program alone, in networks that Windows has as private. The page of the service is then at https://[ComputerName]:8080, here too." />
+        <Control Id="Camera" Type="CheckBox" X="25" Y="150" Width="320" Height="14" Property="WITHCAMERA" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Bring a camera for applications (Windows 11)" />
+        <Control Id="CameraText" Type="Text" X="37" Y="164" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="On Windows 11, applications then find the webcam of whoever is connected beside the others, while it is sent." />
         <Control Id="Changes" Type="Text" X="25" Y="194" Width="320" Height="38" NoPrefix="yes"
+                 Text="It adds no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
+        <!-- end of no gamepads -->
+        <!-- gamepads -->
+        <Control Id="Where" Type="Text" X="25" Y="48" Width="320" Height="17" NoPrefix="yes"
+                 Text="It is installed for every user of this computer, in [InstallFolder]" />
+        <Control Id="Kept" Type="Text" X="25" Y="76" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="REPLACED"
+                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are." />
+        <Control Id="Service" Type="CheckBox" X="25" Y="62" Width="320" Height="14" Property="WITHSERVICE" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Start it when somebody signs in (a service)" />
+        <Control Id="ServiceText" Type="Text" X="37" Y="76" Width="308" Height="12" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="It streams the desktop of whoever is signed in, once that user has set a password." />
+        <Control Id="Firewall" Type="CheckBox" X="25" Y="89" Width="320" Height="14" Property="WITHFIREWALL" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
+        <Control Id="FirewallText" Type="Text" X="37" Y="103" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="For this program alone, in networks that Windows has as private. The page of the service is then at https://[ComputerName]:8080, here too." />
+        <Control Id="Camera" Type="CheckBox" X="25" Y="127" Width="320" Height="14" Property="WITHCAMERA" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Bring a camera for applications (Windows 11)" />
+        <Control Id="CameraText" Type="Text" X="37" Y="141" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="On Windows 11, applications then find the webcam of whoever is connected beside the others, while it is sent." />
+        <Control Id="Gamepads" Type="CheckBox" X="25" Y="165" Width="320" Height="14" Property="WITHGAMEPADS" CheckBoxValue="1"
+                 HideCondition="REPLACED" Text="Bring the driver for gamepads" />
+        <Control Id="GamepadsText" Type="Text" X="37" Y="179" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+                 Text="Install it afterwards with selkies pads install, as administrator: Windows asks whether to trust its publisher." />
+        <Control Id="Changes" Type="Text" X="25" Y="203" Width="320" Height="30" NoPrefix="yes"
                  Text="It installs no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
         <!-- end of gamepads -->
       </Dialog>

@@ -13,7 +13,8 @@
  * @module
  */
 import * as React from "react";
-import { getPrefixedKey } from "@/utils";
+import { useFocusReturn } from "@/lib/focus-return";
+import { getPrefixedKey, storeItem } from "@/utils";
 import { type Fraction, isFraction, place, useAnchorDrag, useElementSize, useViewport } from "@/panels/anchor";
 
 const MARGIN = 16;
@@ -38,11 +39,12 @@ export function FloatingPanel({ initial, storageKey, className, children }: Floa
     } catch { /* unreadable: the default stands */ }
     return initial;
   });
+  useFocusReturn("[data-floating-panel]");
   const viewport = useViewport();
   const size = useElementSize(ref, { width: 300, height: 200 });
   const position = place(anchor, viewport, size, MARGIN);
   const { dragging, begin } = useAnchorDrag(setAnchor, viewport, size, MARGIN, (last) => {
-    if (storageKey && last) localStorage.setItem(getPrefixedKey(storageKey), JSON.stringify(last));
+    if (storageKey && last) storeItem(getPrefixedKey(storageKey), JSON.stringify(last));
   });
 
   const onPointerDown = (event: React.PointerEvent) => {
@@ -55,7 +57,7 @@ export function FloatingPanel({ initial, storageKey, className, children }: Floa
   // would also set a transition on every property, and a drag would then
   // trail the pointer by that long.
   return (
-    <div ref={ref} onPointerDown={onPointerDown} className={`fixed z-[2050] flex flex-col animate-in fade-in zoom-in-95 ${className ?? ""}`}
+    <div ref={ref} data-floating-panel onPointerDown={onPointerDown} className={`fixed z-[2050] flex flex-col animate-in fade-in zoom-in-95 ${className ?? ""}`}
       style={{ left: position.x, top: position.y, maxHeight: `calc(100dvh - ${position.y}px - 1rem)`, cursor: dragging ? "grabbing" : undefined }}>
       {children}
     </div>

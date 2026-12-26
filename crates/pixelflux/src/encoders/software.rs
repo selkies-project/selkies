@@ -2863,6 +2863,9 @@ pub fn encode_cpu_from(
                         }
                         stripe_state.left_coarse |= enc.last_qp().is_some_and(|q| q > video_po_crf.max(0) as u32);
                         let capped = enc.coded_capped();
+                        stripe_state
+                            .ledger
+                            .predicted(frame_counter, enc.last_reference());
                         stripe_state.ledger.coded(capped, force_idr);
                         if let Some((now, _, _, _)) = refresh.as_ref().filter(|_| !capped) {
                             stripe_state.ledger.refreshed(now);

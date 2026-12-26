@@ -21,10 +21,10 @@ use windows::Win32::Media::MediaFoundation::{
     IMFSample, IMFShutdown, IMFShutdown_Impl, IMFTransform, IMFTransform_Impl,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput, METransformNeedInput,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateEventQueue,
-    MFSHUTDOWN_COMPLETED, MFSHUTDOWN_STATUS, MFT_INPUT_STREAM_INFO, MFT_MESSAGE_TYPE,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_TRANSFORM_ASYNC_UNLOCK, MFSHUTDOWN_COMPLETED, MFSHUTDOWN_STATUS,
+    MFT_INPUT_STREAM_INFO, MFT_MESSAGE_TYPE, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_Quality,
 };
 use windows::Win32::System::Com::IStream;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -38,6 +38,7 @@ use super::transform::{Stream, Transform};
 use crate::CaptureSettings;
 use crate::capturer::fit::Size;
 use crate::encoders::codec::{Codec, FRAME_DELTA, FRAME_KEY};
+use crate::encoders::driver_library;
 use crate::encoders::sps::fixtures::VCE_SPS;
 
 const PPS: &[u8] = &[0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80];
@@ -447,13 +448,36 @@ fn picture() -> IMFMediaBuffer {
     buffer
 }
 
+/// Whether this Windows is without Media Foundation, an edition's or a server's that has not turned
+/// the feature on: the server has no such encoder there, and the tests of one nothing to stand on.
+fn absent() -> bool {
+    driver_library("mfplat.dll")
+        .inspect_err(|e| eprintln!("skipped, no Media Foundation here: {e}"))
+        .is_err()
+}
+
+/// A queue of Media Foundation's, looked up as [`Library`] does: a Windows without it, or a server
+/// without the feature, starts the other tests.
+fn event_queue() -> IMFMediaEventQueue {
+    let library = driver_library("mfplat.dll").unwrap();
+    let mut queue = std::ptr::null_mut();
+    // SAFETY: the signature is the system header's, and the call writes one reference, taken here.
+    unsafe {
+        let create: libloading::Symbol<
+            unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> HRESULT,
+        > = library.get(b"MFCreateEventQueue\0").unwrap();
+        create(&mut queue).unwrap();
+        IMFMediaEventQueue::from_raw(queue)
+    }
+}
+
 /// An encoder of that manner and what it is told.
 fn encoder(manner: Manner) -> (IMFTransform, Arc<Mutex<State>>) {
     let library = Library::get().unwrap();
     let state = Arc::<Mutex<State>>::default();
     let made = StandIn {
         library,
-        queue: unsafe { MFCreateEventQueue() }.unwrap(),
+        queue: event_queue(),
         attributes: library.media_type().unwrap().cast().unwrap(),
         manner,
         state: state.clone(),
@@ -477,6 +501,9 @@ const WAIT: Duration = Duration::from_millis(200);
 /// stream was set up for that: at the bitrate, with low latency and no key frame of its own.
 #[test]
 fn each_picture_gives_its_unit() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     for manner in [
         Manner::default(),
@@ -528,6 +555,9 @@ fn each_picture_gives_its_unit() {
 /// longer than its first picture may take.
 #[test]
 fn an_encoder_no_live_picture_can_go_through_is_refused() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     let begun = Instant::now();
     for (manner, why) in [
@@ -566,6 +596,9 @@ fn an_encoder_no_live_picture_can_go_through_is_refused() {
 /// given.
 #[test]
 fn an_encoder_that_stops_fails_its_picture() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     for fails in [false, true] {
         let (proven, _) = proven(
@@ -588,6 +621,9 @@ fn an_encoder_that_stops_fails_its_picture() {
 /// runs; an encoder without one refuses it.
 #[test]
 fn a_constant_quality_is_a_quantizer() {
+    if absent() {
+        return;
+    }
     let quantizer = |crf| rate::quantizer(Codec::H264, rate::engine(0x1002), crf);
     let stream = stream(Some(quantizer(25)));
     let (made, state) = proven(Manner::default(), &stream);
@@ -609,6 +645,9 @@ fn a_constant_quality_is_a_quantizer() {
 /// A new bitrate reaches a running stream with its buffer, and one that takes none says so.
 #[test]
 fn a_bitrate_moves_as_the_stream_runs() {
+    if absent() {
+        return;
+    }
     let stream = stream(None);
     let slower = CaptureSettings {
         video_bitrate_kbps: 1_500,
@@ -641,6 +680,9 @@ fn a_bitrate_moves_as_the_stream_runs() {
 /// An ended stream shuts its encoder down and leaves nothing that refers to it.
 #[test]
 fn an_ended_stream_lets_go_of_its_encoder() {
+    if absent() {
+        return;
+    }
     let (made, state) = encoder(Manner::default());
     let opened = Transform::open(Library::get().unwrap(), made, None, &stream(None)).unwrap();
     drop(opened);

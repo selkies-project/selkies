@@ -58,12 +58,6 @@ use crate::remote::link::RemoteLink;
 use crate::session_screens::app_jobs::{JobOp, Refused};
 use crate::session_screens::{AppCompositor, AppsRunner, JobHost};
 
-/// Ctrl+V and Shift+Insert: the keysym pasted and the modifiers either needs held.
-pub const PASTE_CHORDS: &[(u32, [u32; 2])] = &[
-    (0x76, [0xFFE3, 0xFFE4]),
-    (0x56, [0xFFE3, 0xFFE4]),
-    (0xFF63, [0xFFE1, 0xFFE2]),
-];
 /// Bound on waiting for a queued Wayland reset: the worker drains key work in client order,
 /// each item a bounded compositor round trip at most.
 const WL_RESET_WAIT: Duration = Duration::from_secs(5);

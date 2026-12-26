@@ -37,7 +37,9 @@ import { ButtonGroup } from "@/components/ui/button-group";
 import { Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuSeparator, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SelkiesLogo } from "@/components/logo";
+import { useFocusReturn } from "@/lib/focus-return";
 import { cn } from "@/lib/utils";
+import { dialogShown } from "@/lib/dialog-shown";
 import { useActions, type BarState } from "@/layouts/actions";
 import { LayoutToggle, ThemeToggle, TranslucencyToggle } from "@/panels/appearance";
 import { PANELS, shownFloats, usePanelContext } from "@/panels/catalog";
@@ -111,7 +113,7 @@ export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec;
               {item.separatorBefore && <MenuSeparator />}
               {item.iconAction ? (
                 <div className="tool-menu-row">
-                  <MenuItem className="screen-mode-item" onClick={item.run} title={item.label}>
+                  <MenuItem className="screen-mode-item" aria-current={item.current || undefined} onClick={item.run} title={item.label}>
                     <Clip>{item.label}</Clip>
                   </MenuItem>
                   <MenuItem className="screen-mode-item tool-menu-icon-action size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
@@ -120,7 +122,7 @@ export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec;
                   </MenuItem>
                 </div>
               ) : (
-                <MenuItem className="screen-mode-item" onClick={item.run} title={item.label}>
+                <MenuItem className="screen-mode-item" aria-current={item.current || undefined} onClick={item.run} title={item.label}>
                   <Clip>{item.label}</Clip>
                 </MenuItem>
               )}
@@ -139,10 +141,10 @@ export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec;
 
 
 /** One stream switch of the overflow menu: its icon and name before the switch. */
-function StreamSwitch({ checked, onToggle, label, children }: { checked: boolean; onToggle: () => void; label: string; children: React.ReactNode }) {
+function StreamSwitch({ checked, onToggle, label, missing, children }: { checked: boolean; onToggle: () => void; label: string; missing: string | null; children: React.ReactNode }) {
   return (
-    <MenuCheckboxItem variant="switch" checked={checked} onCheckedChange={onToggle} title={label}>
-      <span className="flex min-w-0 items-center gap-2">{children}<Clip>{label}</Clip></span>
+    <MenuCheckboxItem variant="switch" checked={checked} disabled={missing !== null} onCheckedChange={onToggle} title={missing ?? label}>
+      <span className="flex min-w-0 items-center gap-2">{children}<Clip>{missing ?? label}</Clip></span>
     </MenuCheckboxItem>
   );
 }
@@ -189,9 +191,10 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
       <MenuPopup align="start" side={side} sideOffset={15}>
         {streams.length > 0 && (
           <>
-            {streams.map((stream) => (
-              <StreamSwitch key={stream.id} checked={stream.on(d)} onToggle={() => stream.toggle(d)} label={t(stream.label)}><stream.icon /></StreamSwitch>
-            ))}
+            {streams.map((stream) => {
+              const missing = stream.missing?.(r) ?? null;
+              return <StreamSwitch key={stream.id} checked={stream.on(d)} onToggle={() => stream.toggle(d)} label={t(stream.label)} missing={missing && t(missing)}><stream.icon /></StreamSwitch>;
+            })}
             <MenuSeparator />
           </>
         )}
@@ -260,11 +263,17 @@ interface SettingsPopupProps {
  * phase so the key does not reach the stream as well.
  * @param props Whether it is open, how it closes, and where it sits.
  */
-export function SettingsPopup({ open, onClose, barRef, style, className }: SettingsPopupProps) {
+export function SettingsPopup({ open, ...props }: SettingsPopupProps) {
+  return open ? <OpenSettings {...props} /> : null;
+}
+
+/** `SettingsPopup` while it is open. */
+function OpenSettings({ onClose, barRef, style, className }: Omit<SettingsPopupProps, "open">) {
   const panelRef = React.useRef<HTMLDivElement>(null);
 
+  useFocusReturn("[data-settings-popup]");
+
   React.useEffect(() => {
-    if (!open) return undefined;
     const onDown = (event: MouseEvent) => {
       const target = event.target instanceof Node ? event.target : null;
       const element = target instanceof Element ? target : null;
@@ -272,7 +281,7 @@ export function SettingsPopup({ open, onClose, barRef, style, className }: Setti
       onClose();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || dialogShown()) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -283,11 +292,10 @@ export function SettingsPopup({ open, onClose, barRef, style, className }: Setti
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [open, onClose, barRef]);
+  }, [onClose, barRef]);
 
-  if (!open) return null;
   return (
-    <div ref={panelRef} className={cn("fixed z-[2020] w-fit animate-in fade-in", className)} style={style}>
+    <div ref={panelRef} data-settings-popup className={cn("folds-on-hotkey fixed z-[2020] w-fit animate-in fade-in", className)} style={style}>
       <SettingsCard />
     </div>
   );

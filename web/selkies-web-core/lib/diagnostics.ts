@@ -27,6 +27,9 @@ const MAX_STATS_SAMPLES = 30;
 /** Maximum length of a single captured console message. */
 const MAX_MESSAGE_CHARS = 512;
 
+/** How long the server's half may take, in milliseconds; past it the bundle goes without. */
+const SERVER_TIMEOUT_MS = 10000;
+
 /** One captured browser console warning, error, or uncaught failure. */
 export interface ConsoleIssue {
     level: 'warn' | 'error';
@@ -154,7 +157,8 @@ export async function collectDiagnosticsBundle(options?: {
         const url = `${prefix}/api/diagnostics`;
         try {
             const headers: Record<string, string> = { Accept: 'application/json', ...sessionAuthHeaders() };
-            const res = await doFetch(url, { method: 'GET', headers, credentials: 'same-origin' });
+            const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(SERVER_TIMEOUT_MS) : undefined;
+            const res = await doFetch(url, { method: 'GET', headers, credentials: 'same-origin', signal });
             if (res.ok) {
                 server = await res.json();
             } else {

@@ -10,7 +10,7 @@
  * from free-form text and captured console warnings/errors; the console ring
  * buffer stays bounded and idempotent; and `collectDiagnosticsBundle` merges
  * server JSON, transport diagnostics, decoder probes, and existing page stats
- * while tolerating HTTP failures or missing hooks.
+ * while tolerating HTTP failures, a server that never answers, or missing hooks.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -37,7 +37,10 @@ for (let i = 0; i < 45; i++) {
   samples.push({ fps: 60 - (i % 5), mbps: 4.5, rtt_ms: 12 });
 }
 
+const store = { length: 0, getItem: () => null, setItem: () => undefined, removeItem: () => undefined };
 const mockWindow: StandIn<Window> = {
+  localStorage: store,
+  sessionStorage: store,
   location: standIn<Location>({ pathname: '/selkies/', hash: '' }),
   devicePixelRatio: 2,
   innerWidth: 1920,
@@ -61,11 +64,7 @@ const mockWindow: StandIn<Window> = {
 
 Object.assign(globalThis, {
   window: mockWindow,
-  sessionStorage: {
-    getItem: () => null,
-    setItem: () => undefined,
-    removeItem: () => undefined,
-  },
+  sessionStorage: store,
 });
 
 const diag = await import('../../web/selkies-web-core/lib/diagnostics.ts');
@@ -196,6 +195,27 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
   check('failing transport hook is scrubbed and does not abort export',
     !transportJson.includes('leak_me') && transportJson.includes('token=[redacted]'),
     transportJson);
+}
+
+// 5. A server that never answers ends at the request's own time limit.
+{
+  mockWindow.selkiesCollectTransportDiagnostics = undefined;
+  const limits: number[] = [];
+  AbortSignal.timeout = (ms: number): AbortSignal => { limits.push(ms); return AbortSignal.abort(new DOMException('signal timed out', 'TimeoutError')); };
+  const never = (_input: string, init?: RequestInit): Promise<Response> => new Promise((_resolve, reject) => {
+    if (init?.signal?.aborted) reject(new Error(String(init.signal.reason)));
+  });
+  const bundle = await Promise.race([collectDiagnosticsBundle({ fetchFn: never }),
+    new Promise<null>((resolve) => { setTimeout(() => resolve(null), 200); })]);
+  check('a server that never answers does not hold the export', bundle !== null && JSON.stringify(bundle.server).includes('TimeoutError')
+    && limits.length === 1 && limits[0] >= 5000, JSON.stringify([bundle?.server, limits]));
+}
+
+// 6. An engine without AbortSignal.timeout (Chrome before 103) has the server's half too.
+{
+  Reflect.deleteProperty(AbortSignal, 'timeout');
+  const bundle = await collectDiagnosticsBundle({ fetchFn: (): Promise<Response> => Promise.resolve(new Response('{"version":"1"}')) });
+  check("an engine without AbortSignal.timeout has the server's half", JSON.stringify(bundle.server) === '{"version":"1"}', JSON.stringify(bundle.server));
 }
 
 console.warn = originalWarn;

@@ -1350,6 +1350,9 @@ mod tests {
     /// Without the owner, whom only SYSTEM may name.
     #[test]
     fn a_users_program_watches_a_server_with_a_helper_and_does_not_reach_into_it() {
+        use windows::Win32::Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueW, SE_DEBUG_NAME, TOKEN_PRIVILEGES,
+        };
         use windows::Win32::System::Threading::{
             OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION,
             PROCESS_VM_READ, PROCESS_VM_WRITE,
@@ -1370,6 +1373,17 @@ mod tests {
                 list: Some(&list),
             })
             .unwrap();
+        // An administrator's shell may hand down the privilege that opens every process there is.
+        let mut privilege = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        // SAFETY: the calls read and write the one privilege, and the token is held open.
+        unsafe {
+            LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut privilege.Privileges[0].Luid).unwrap();
+            let token = HANDLE(token.as_raw_handle());
+            AdjustTokenPrivileges(token, false, Some(&privilege), 0, None, None).unwrap();
+        }
         let may = |rights| {
             // SAFETY: the process is held open, so the number is its own, and the handle is closed.
             unsafe { OpenProcess(rights, false, started.number) }

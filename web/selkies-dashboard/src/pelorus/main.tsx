@@ -13,6 +13,7 @@
  * carries the token there, since this page's own address holds none.
  * @module
  */
+import "../../../selkies-web-core/lib/page-storage.ts";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { ThemeProvider } from "@/components/ui/theme-provider";

@@ -21,6 +21,7 @@ import * as React from "react";
 import { Keyboard, Vibrate } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ActionButton, SwitchRow, Clip } from "@/panels/controls";
+import { type Corner, keepInWindow, useViewport } from "@/panels/anchor";
 import { useDashboard } from "@/state/dashboard";
 import { getPrefixedKey, isMobileClient, onCoreMessage } from "@/utils";
 import { t } from "@/i18n";
@@ -159,8 +160,8 @@ const isCoarsePointer = () => coarsePointer?.matches ?? false;
 /** Pointer travel in pixels before a press on the keyboard button is a drag rather than a tap. */
 const DRAG_THRESHOLD = 10;
 
-/** Where a floating button starts, in pixels from the window's bottom right corner. */
-export type Corner = { right: number; bottom: number };
+/** The keyboard button's size, its `size-9`. */
+const KEYBOARD_BUTTON = { width: 36, height: 36 };
 
 /**
  * The button that raises the virtual keyboard, in its own click, while the
@@ -175,7 +176,8 @@ export type Corner = { right: number; bottom: number };
  */
 export function VirtualKeyboardButton({ start = { right: 16, bottom: 16 } }: { start?: Corner }) {
   const d = useDashboard();
-  const [place, setPlace] = React.useState(start);
+  const [corner, setCorner] = React.useState(start);
+  const place = keepInWindow(corner, useViewport(), KEYBOARD_BUTTON);
   const drag = React.useRef({ pointerId: -1, moved: false, x: 0, y: 0, right: 0, bottom: 0 });
   const onPointerDown = (e: React.PointerEvent) => {
     drag.current = { pointerId: e.pointerId, moved: false, x: e.clientX, y: e.clientY, ...place };
@@ -188,7 +190,7 @@ export function VirtualKeyboardButton({ start = { right: 16, bottom: 16 } }: { s
     const dy = e.clientY - from.y;
     if (!from.moved && Math.abs(dx) <= DRAG_THRESHOLD && Math.abs(dy) <= DRAG_THRESHOLD) return;
     from.moved = true;
-    setPlace({ right: from.right - dx, bottom: from.bottom - dy });
+    setCorner({ right: from.right - dx, bottom: from.bottom - dy });
   };
   const onPointerUp = () => { drag.current.pointerId = -1; };
   const onClick = () => {

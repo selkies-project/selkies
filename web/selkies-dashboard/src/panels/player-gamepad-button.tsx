@@ -6,7 +6,7 @@
 
 import React from "react";
 import { t } from "@/i18n";
-import type { Corner } from "@/panels/gamepads";
+import { type Corner, keepInWindow, useViewport } from "@/panels/anchor";
 import { usePhysicalGamepad } from "@/state/physical-gamepad";
 import { computeRenderableSettings, isMobileClient, onCoreMessage, serverSettingsOf } from "@/utils";
 
@@ -38,6 +38,7 @@ interface PlayerGamepadButtonProps {
 const TOUCH_GAMEPAD_HOST_DIV_ID = "touch-gamepad-host";
 /** Pointer travel in pixels before a press counts as a drag rather than a click. */
 const DRAG_THRESHOLD = 10;
+const BUTTON = { width: 60, height: 60 };
 
 /** How long the notice stands over the stream, in milliseconds. */
 const NOTICE_MS = 10000;
@@ -58,7 +59,7 @@ export function NoGamepadsNotice() {
     if (!shown) return null;
     return (
         <p
-            role="status"
+            role="alert"
             className="no-gamepads-notice"
             style={{
                 position: 'fixed',
@@ -106,16 +107,21 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
         return () => window.removeEventListener("touchstart", detectTouch);
     }, [hasDetectedTouch]);
 
-    // Without a dashboard around it, the page hears of the host here.
+    // Without a dashboard around it, the page hears of the host here, what the core said before included.
     const [hostGamepads, setHostGamepads] = React.useState(true);
-    React.useEffect(() => onCoreMessage((message) => {
-        if (message.type === "serverSettings") {
-            setHostGamepads(computeRenderableSettings(serverSettingsOf(message.payload)).hostGamepads);
-        }
-    }), []);
+    React.useEffect(() => {
+        const off = onCoreMessage((message) => {
+            if (message.type === "serverSettings") {
+                setHostGamepads(computeRenderableSettings(serverSettingsOf(message.payload)).hostGamepads);
+            }
+        });
+        if (!isControlled) delete window.__SELKIES_EARLY__;
+        return off;
+    }, [isControlled]);
 
     const physicalPad = usePhysicalGamepad();
-    const [buttonPosition, setButtonPosition] = React.useState(start);
+    const [corner, setCorner] = React.useState(start);
+    const buttonPosition = keepInWindow(corner, useViewport(), BUTTON);
     const dragInfo = React.useRef({
         isDragging: false,
         hasDragged: false,
@@ -172,7 +178,7 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
         }
 
         if (dragInfo.current.hasDragged) {
-            setButtonPosition({
+            setCorner({
                 bottom: dragInfo.current.initialBottom - dy,
                 right: dragInfo.current.initialRight - dx,
             });
@@ -219,8 +225,8 @@ export default function PlayerGamepadButton({ touchOnly = false, isActive, onTog
                 bottom: `${buttonPosition.bottom}px`,
                 touchAction: 'none',
                 zIndex: 10000,
-                width: '60px',
-                height: '60px',
+                width: `${BUTTON.width}px`,
+                height: `${BUTTON.height}px`,
                 borderRadius: '50%',
                 backgroundColor: 'rgba(0, 0, 0, 0.6)',
                 border: '2px solid rgba(255, 255, 255, 0.7)',

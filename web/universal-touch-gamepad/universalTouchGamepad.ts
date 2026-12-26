@@ -24,7 +24,12 @@
  * `profiles` table (8-bit, 16-bit, modern); the pick persists under the
  * `universalTouchGamepad_currentProfile` localStorage key. Buttons are hit
  * tested per cluster so a finger sliding between neighbors re-targets
- * without lifting; a short, still tap on a stick clicks L3/R3.
+ * without lifting; a short, still tap on a stick clicks L3/R3. A touch whose
+ * end goes elsewhere (the app switched, a gesture the system took) holds
+ * nothing: a page blurred or hidden lets go of every control, and the next
+ * touch on a control forgets one no longer on the surface. A finger that is
+ * still down then, on a page blurred beside another window, has its control
+ * again as it moves.
  * @module
  */
 import type { RumbleActuator } from '../selkies-web-core/lib/gamepad.ts';
@@ -204,6 +209,8 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
     let activeTouchControls: TouchControl[] = [];
     let buttonElementsToTrack: Record<string, ButtonTrack> = {};
     let analogTriggersToTrack: Record<number, TriggerTrack> = {};
+    /** Puts each control of the live overlay at rest and forgets the touches on it. */
+    let controlReleases: Array<() => void> = [];
 
     let gamepadControlsOverlayElement: HTMLDivElement | null = null;
     let settingsIconElement: HTMLDivElement | null = null;
@@ -363,6 +370,27 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
             gamepadState.connected = true;
             dispatchGamepadEvent("gamepadconnected");
         }
+    }
+
+    /**
+     * Lets go of every control, as fingers lifting would: once the page is
+     * blurred or hidden, or its layout replaced, their ends may go elsewhere.
+     */
+    function releaseControls() {
+        controlReleases.forEach(release => { release(); });
+    }
+
+    /**
+     * Whether a touch a control tracks is still on the surface as another
+     * lands: one whose end went elsewhere is not.
+     */
+    function isTouchDown(event: TouchEvent, identifier: number): boolean {
+        return Array.from(event.touches).some(touch => touch.identifier === identifier);
+    }
+
+    /** Whether an event is of the touch `identifier`; no event is of null. */
+    function isTouchChanged(event: TouchEvent, identifier: number | null): boolean {
+        return Array.from(event.changedTouches).some(touch => touch.identifier === identifier);
     }
 
     /** Disconnects the pad and releases every tracked button and trigger visual. */
@@ -568,6 +596,8 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
             buttonElementsToTrack = {};
             analogTriggersToTrack = {};
             activeTouchControls = [];
+            releaseControls();
+            controlReleases = [];
         }
 
         if (profile.joysticks) {
@@ -603,11 +633,14 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                 if (!isPreview) {
                     activeTouchControls.push({ element: base, type: 'joystick', config: joyConfig });
                     let activeTouchId: number | null = null;
+                    /** The touch `releaseControls` took the stick from, which may still be down. */
+                    let droppedTouchId: number | null = null;
                     
                     const onJoystickTouchStart = (e: TouchEvent) => { 
                         e.preventDefault(); e.stopPropagation(); base.classList.add('pressed');
-                        if (activeTouchId !== null && e.changedTouches[0].identifier !== activeTouchId) return;
+                        if (activeTouchId !== null && e.changedTouches[0].identifier !== activeTouchId && isTouchDown(e, activeTouchId)) return;
                         activeTouchId = e.changedTouches[0].identifier;
+                        droppedTouchId = null;
                         base.dataset.touchStartTime = String(Date.now());
                         base.dataset.touchInitialClientX = String(e.changedTouches[0].clientX);
                         base.dataset.touchInitialClientY = String(e.changedTouches[0].clientY);
@@ -615,7 +648,13 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                         updateStick(e.changedTouches[0], base, handle, baseSizeUnscaled, handleRelSizeFactor);
                     };
                     const onJoystickTouchMove = (e: TouchEvent) => { 
-                        e.preventDefault(); e.stopPropagation(); if (activeTouchId === null) return;
+                        e.preventDefault(); e.stopPropagation();
+                        if (activeTouchId === null && base.isConnected && isTouchChanged(e, droppedTouchId)) {
+                            activeTouchId = droppedTouchId;
+                            droppedTouchId = null;
+                            base.classList.add('pressed');
+                        }
+                        if (activeTouchId === null) return;
                         for (let i = 0; i < e.changedTouches.length; i++) {
                             if (e.changedTouches[i].identifier === activeTouchId) {
                                 updateStick(e.changedTouches[i], base, handle, baseSizeUnscaled, handleRelSizeFactor);
@@ -633,6 +672,22 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                             }
                         }
                     };
+                    /** Centers the stick and forgets the touch that held it. */
+                    const releaseStick = () => {
+                        base.classList.remove('pressed');
+                        const currentBaseSizeScaled = base.getBoundingClientRect().width;
+                        const currentHandleSizeScaled = currentBaseSizeScaled * handleRelSizeFactor;
+                        handle.style.left = `${(currentBaseSizeScaled - currentHandleSizeScaled) / 2}px`;
+                        handle.style.top = `${(currentBaseSizeScaled - currentHandleSizeScaled) / 2}px`;
+                        updateGamepadAxis(joyConfig.axes[0], 0); updateGamepadAxis(joyConfig.axes[1], 0);
+                        activeTouchId = null;
+                        Object.assign(base.dataset, { touchStartTime: '0', movedSignificant: "false", touchInitialClientX: '0', touchInitialClientY: '0' });
+                    };
+                    controlReleases.push(() => {
+                        if (activeTouchId === null) return;
+                        droppedTouchId = activeTouchId;
+                        releaseStick();
+                    });
                     const onJoystickTouchEnd = (e: TouchEvent) => { 
                         e.preventDefault(); e.stopPropagation(); base.classList.remove('pressed');
                         if (activeTouchId === null) return;
@@ -646,13 +701,7 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                                     updateGamepadButton(clickButtonIndex, true);
                                     setTimeout(() => { updateGamepadButton(clickButtonIndex, false); }, STICK_BUTTON_PRESS_DURATION);
                                 }
-                                const currentBaseSizeScaled = base.getBoundingClientRect().width;
-                                const currentHandleSizeScaled = currentBaseSizeScaled * handleRelSizeFactor;
-                                handle.style.left = `${(currentBaseSizeScaled - currentHandleSizeScaled) / 2}px`;
-                                handle.style.top = `${(currentBaseSizeScaled - currentHandleSizeScaled) / 2}px`;
-                                updateGamepadAxis(joyConfig.axes[0], 0); updateGamepadAxis(joyConfig.axes[1], 0);
-                                activeTouchId = null;
-                                Object.assign(base.dataset, { touchStartTime: '0', movedSignificant: "false", touchInitialClientX: '0', touchInitialClientY: '0' });
+                                releaseStick();
                                 break;
                             }
                         }
@@ -702,29 +751,49 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                 Object.assign(trigger.style, triggerStyles);
                 parentEl.appendChild(trigger);
                 activeTouchControls.push({ element: trigger, type: 'analogTrigger', config: triggerConfig });
-                analogTriggersToTrack[triggerConfig.buttonIndex] = { element: trigger, fillElement: fillElement, config: triggerConfig, activeTouchId: null };
+                const triggerTrack: TriggerTrack = { element: trigger, fillElement: fillElement, config: triggerConfig, activeTouchId: null };
+                analogTriggersToTrack[triggerConfig.buttonIndex] = triggerTrack;
                 let activeId: number | null = null;
+                /** The touch `releaseControls` took the trigger from, which may still be down. */
+                let droppedId: number | null = null;
                 trigger.addEventListener('touchstart', (e: TouchEvent) => { 
-                    e.preventDefault(); e.stopPropagation(); if (activeId !== null && e.changedTouches[0].identifier !== activeId) return;
+                    e.preventDefault(); e.stopPropagation(); if (activeId !== null && e.changedTouches[0].identifier !== activeId && isTouchDown(e, activeId)) return;
                     activeId = e.changedTouches[0].identifier; trigger.classList.add('pressed');
-                    analogTriggersToTrack[triggerConfig.buttonIndex].activeTouchId = activeId;
+                    droppedId = null;
+                    triggerTrack.activeTouchId = activeId;
                     updateAnalogTriggerVisuals(triggerConfig.buttonIndex, e.changedTouches[0].clientY, true);
                 }, { passive: false });
                 trigger.addEventListener('touchmove', (e: TouchEvent) => { 
-                    e.preventDefault(); e.stopPropagation(); if (activeId === null) return;
+                    e.preventDefault(); e.stopPropagation();
+                    if (activeId === null && trigger.isConnected && isTouchChanged(e, droppedId)) {
+                        activeId = triggerTrack.activeTouchId = droppedId;
+                        droppedId = null;
+                        trigger.classList.add('pressed');
+                    }
+                    if (activeId === null) return;
                     for (let i = 0; i < e.changedTouches.length; i++) {
                         if (e.changedTouches[i].identifier === activeId) {
                             updateAnalogTriggerVisuals(triggerConfig.buttonIndex, e.changedTouches[i].clientY, true); break;
                         }
                     }
                 }, { passive: false });
+                /** Empties the trigger and forgets the touch that held it. */
+                const releaseTrigger = () => {
+                    activeId = null; trigger.classList.remove('pressed');
+                    triggerTrack.activeTouchId = null;
+                    fillElement.style.height = '0%';
+                    updateGamepadButton(triggerConfig.buttonIndex, false, 0);
+                };
+                controlReleases.push(() => {
+                    if (activeId === null) return;
+                    droppedId = activeId;
+                    releaseTrigger();
+                });
                 const onTriggerEnd = (e: TouchEvent) => {
                     e.preventDefault(); e.stopPropagation(); if (activeId === null) return;
                     for (let i = 0; i < e.changedTouches.length; i++) {
                         if (e.changedTouches[i].identifier === activeId) {
-                            activeId = null; trigger.classList.remove('pressed');
-                            analogTriggersToTrack[triggerConfig.buttonIndex].activeTouchId = null;
-                            updateAnalogTriggerVisuals(triggerConfig.buttonIndex, 0, false); break;
+                            releaseTrigger(); break;
                         }
                     }
                 };
@@ -773,7 +842,14 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                 parentEl.appendChild(button);
                 
                 if (!isPreview) {
-                    buttonElementsToTrack[btnConfig.id] = { element: button, config: btnConfig, activeTouchIds: new Set() };
+                    const activeTouchIds = new Set<number>();
+                    buttonElementsToTrack[btnConfig.id] = { element: button, config: btnConfig, activeTouchIds };
+                    controlReleases.push(() => {
+                        if (activeTouchIds.size === 0) return;
+                        activeTouchIds.clear();
+                        button.classList.remove('pressed');
+                        updateGamepadButton(btnConfig.index, false);
+                    });
                 }
             });
         }
@@ -823,6 +899,16 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                             });
                         }
                     } else {
+                        if (event.type === 'touchstart') {
+                            buttonsInThisCluster.forEach(({ element, config, activeTouchIds }) => {
+                                if (activeTouchIds.size === 0) return;
+                                activeTouchIds.forEach(id => { if (!isTouchDown(event, id)) activeTouchIds.delete(id); });
+                                if (activeTouchIds.size === 0) {
+                                    element.classList.remove('pressed');
+                                    updateGamepadButton(config.index, false);
+                                }
+                            });
+                        }
                         for (let i = 0; i < touches.length; i++) {
                             const touch = touches[i];
                             const x = touch.clientX;
@@ -979,7 +1065,9 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
 
             previewBox.addEventListener('click', () => {
                 currentProfileName = profileKey;
-                localStorage.setItem('universalTouchGamepad_currentProfile', currentProfileName);
+                try {
+                    localStorage.setItem('universalTouchGamepad_currentProfile', currentProfileName);
+                } catch { /* a full store: the pick lasts as long as the page */ }
                 hideProfileSelector();
                 if (isGamepadVisible) {
                     renderMainGamepadUI();
@@ -1050,6 +1138,8 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
         if (gamepadControlsOverlayElement) {
             gamepadControlsOverlayElement.innerHTML = ''; 
             gamepadControlsOverlayElement.style.display = 'none';
+            // The light is the pad's, which ends here; the next one is told its own.
+            gamepadControlsOverlayElement.style.removeProperty('--pad-light');
         }
         hideProfileSelector();
         isGamepadVisible = false;
@@ -1129,6 +1219,10 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
         }
     }
     window.addEventListener('message', onPadMessage);
+    window.addEventListener('blur', releaseControls);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') releaseControls();
+    });
 
     overrideGamepadAPI();
     console.log(GAMEPAD_ID + " library loaded. Send 'TOUCH_GAMEPAD_SETUP' message to initialize.");

@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $folder = Join-Path $env:ProgramFiles 'Selkies'
 $first = (Get-Item "$Media/*.msi").FullName
 $second = (Get-Item "$Later/*.msi").FullName
+$camera = 'HKLM:\Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}'
 $log = Join-Path ([IO.Path]::GetTempPath()) 'selkies-msi.log'
 
 function Assert([bool]$holds, [string]$what) {
@@ -39,6 +40,7 @@ function Assert-Gone {
     Assert ($null -eq (Get-Installed)) 'no service is left'
     Assert ((Get-Rules).Count -eq 0) 'no firewall rule is left'
     Assert (-not (Test-Path 'HKLM:\Software\Selkies')) 'no key is left'
+    Assert (-not (Test-Path $camera)) 'the class of the camera is gone'
     Assert (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Selkies password.lnk'))) 'no shortcut is left'
 }
 
@@ -65,6 +67,10 @@ Invoke-Installer "/i `"$first`""
 foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
 Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'
+Assert (-not (Test-Path $camera) -and -not (Test-Path "$folder\selkies-camera.dll")) 'nobody asked for the camera'
+Invoke-Installer "/i `"$first`" ADDLOCAL=Service"
+$path = (Get-Installed).PathName
+Assert ($path -notmatch '--public') "the service alone answers this computer alone: $path"
 Invoke-Installer "/x `"$first`""
 Assert-Gone
 
@@ -72,8 +78,15 @@ Invoke-Installer "/i `"$first`" ADDLOCAL=ALL"
 $service = Get-Installed
 Assert ($service.State -eq 'Running') 'the service runs'
 Assert ($service.PathName.StartsWith("`"$folder\selkies.exe`" ")) "its path is quoted: $($service.PathName)"
+Assert ((Get-Item "$camera\InprocServer32").GetValue('') -eq "$folder\selkies-camera.dll") 'the class of the camera names its library'
+Assert ((Get-Item "$camera\InprocServer32").GetValue('ThreadingModel') -eq 'Both') 'and any thread may use it'
+Assert-Fields "$folder\selkies-camera.dll"
+$made = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('95F8F9F6-9056-4F2E-9038-F9480ABCF663', $true))
+Assert ($null -ne $made) 'COM makes the camera out of it'
+[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($made)
 $rules = Get-Rules
 Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
+Assert ($service.PathName -match ' --public --enable-https ') 'the service beside them answers other computers, over HTTPS'
 foreach ($rule in $rules) {
     $program = ($rule | Get-NetFirewallApplicationFilter).Program
     Assert ($rule.Profile -eq 'Private' -and $rule.Direction -eq 'Inbound' -and $program -eq "$folder\selkies.exe") `
@@ -101,11 +114,14 @@ $service = Get-Installed
 Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
 Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
 Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
+Assert (Test-Path $camera) 'and the camera'
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
 Invoke-Installer "/i `"$first`"" 1603
 Assert ((Get-Installed).State -eq 'Running') 'an older version is refused and changes nothing'
 Invoke-Installer "/i `"$second`" REMOVE=Service"
 Assert ($null -eq (Get-Installed)) 'the service alone is removed'
+Invoke-Installer "/i `"$second`" ADDLOCAL=Service"
+Assert ((Get-Installed).PathName -match ' --public --enable-https ') 'one made beside rules that are there answers other computers too'
 # What a server started by hand leaves: a rule Windows made as it asked, which has the path in lower
 # case, and what is kept of the user
 $rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe".ToLower(); Direction = 'Inbound'; Action = 'Block' }

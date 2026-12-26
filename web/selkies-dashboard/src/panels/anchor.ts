@@ -76,6 +76,21 @@ export function fractionOf(point: Point, viewport: Size, size: Size, margin = 0)
   };
 }
 
+/** An element's place in pixels from the window's bottom right corner. */
+export type Corner = { right: number; bottom: number };
+
+/**
+ * `corner` moved as little as keeps an element of `size` within `viewport`, for
+ * one kept in pixels: a window that shrank or turned leaves it in reach, and
+ * one that turns back finds it where it was.
+ */
+export function keepInWindow(corner: Corner, viewport: Size, size: Size): Corner {
+  return {
+    right: Math.max(0, Math.min(corner.right, viewport.width - size.width)),
+    bottom: Math.max(0, Math.min(corner.bottom, viewport.height - size.height)),
+  };
+}
+
 /** Whether `value` is a stored fraction, both axes within 0 to 1. */
 export function isFraction(value: unknown): value is Fraction {
   if (!hasFields(value, { x: 'number', y: 'number' })) return false;
@@ -88,7 +103,8 @@ export function isFraction(value: unknown): value is Fraction {
  * captures the pointer (one that outruns the element lands on the stream,
  * where the core adopts the held button) and keeps its offset from
  * `position`; every move then places the element at the pointer less that
- * offset, and the release ends the drag, handing `onEnd` the last place.
+ * offset, and the release ends the drag, handing `onEnd` the last place, as
+ * does the system taking the touch for a gesture of its own (`pointercancel`).
  * @param setAnchor Takes each new place.
  * @param viewport The window's size.
  * @param size The element's size.
@@ -114,9 +130,11 @@ export function useAnchorDrag(setAnchor: (fraction: Fraction) => void, viewport:
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", up);
+    document.addEventListener("pointercancel", up);
     return () => {
       document.removeEventListener("pointermove", move);
       document.removeEventListener("pointerup", up);
+      document.removeEventListener("pointercancel", up);
     };
   }, [dragging, viewport, size, margin, setAnchor]);
   const begin = (event: React.PointerEvent, position: Point) => {

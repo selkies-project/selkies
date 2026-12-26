@@ -40,7 +40,7 @@ use crate::audio::{AudioEngine, AudioPacket};
 use crate::display::capture::{DisplayCapture as CaptureParams, populate_capture_settings};
 use crate::settings::{encoder_for_codec, settings};
 use crate::stats::StreamWatch;
-use crate::webrtc::media::{VideoClock, encoded_frame};
+use crate::webrtc::media::{SizeNotice, VideoClock, encoded_frame};
 use crate::webrtc::peer::AudioSample;
 use crate::ws::host::CaptureHandle;
 use crate::ws::protocol::fps_label;
@@ -345,6 +345,7 @@ impl PixelPipeline {
         let display = self.live.lock().config.display_id.clone();
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut size = SizeNotice::default();
             loop {
                 match rx.recv().await {
                     Ok(batch) => {
@@ -353,6 +354,9 @@ impl PixelPipeline {
                             host.still(&display, &batch.still);
                         }
                         for frame in &batch.frames {
+                            if let Some(notice) = size.check(&frame.data) {
+                                warn!(target: "webrtc", "Display '{display}': {notice}");
+                            }
                             let mapped = encoded_frame(frame, &mut clock.lock());
                             let Some(mapped) = mapped else { continue };
                             if mapped.keyframe

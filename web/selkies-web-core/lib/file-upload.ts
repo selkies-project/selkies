@@ -57,12 +57,14 @@ export interface FileUploader {
   uploadFileObject: (file: File, pathToSend: string, endpoint?: string) => Promise<void>;
   /** Opens the hidden file picker; a `requestFileUpload` event whose `detail.directory` names a directory under the file-manager root sends the picked files there rather than to the root. */
   handleRequestFileUpload: (event?: CustomEvent) => void;
-  /** Uploads the picker's files sequentially. */
+  /** Uploads the picker's files sequentially; one that fails is reported and the rest still go. */
   handleFileInputChange: (event: Event) => Promise<void>;
   /** Sets the drop effect. */
   handleDragOver: (ev: DragEvent) => void;
   /** Uploads dropped files and directory trees sequentially. */
   handleDrop: (ev: DragEvent) => Promise<void>;
+  /** Whether a file is on its way up. */
+  busy: () => boolean;
   /** Ends an upload on credit with the page, whose worker a browser that holds the page would let run on. */
   leave: () => void;
 }
@@ -86,6 +88,8 @@ const isDirectoryEntry = (entry: FileSystemEntry): entry is FileSystemDirectoryE
  */
 export function createFileUploader({ canUpload = () => true }: FileUploaderOptions = {}): FileUploader {
     let operationInFlight = false;
+    /** The files on their way up, a file dialog's among them, which is no operation of its own. */
+    let sending = 0;
     /** Whether a file goes on credit: once the server offers it, until a socket or its worker is refused. */
     let creditOffered = false;
     /** The worker the last upload on credit ran in, kept a moment for the next. */
@@ -209,6 +213,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             post({ status, fileName: pathToSend, fileSize: file.size, ...extra });
         const percentOf = (sentBytes: number): number => (file.size > 0)
             ? Math.min(100, Math.round((sentBytes / file.size) * 100)) : 0;
+        sending++;
         try {
             const url = new URL(endpoint, window.location.href).href;
             if (creditOffered && endpoint === UPLOAD_ENDPOINT && file.size >= UPLOAD_CREDIT_BYTES) {
@@ -252,6 +257,8 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             const msg = messageOf(error) || `error during upload of ${pathToSend}: ${String(error)}`;
             report('error', { message: msg });
             throw error;
+        } finally {
+            sending--;
         }
     }
 
@@ -332,12 +339,13 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         try {
             for (let i = 0; i < files.length; i++) {
                 const file = files[i];
-                await uploadFileObject(file, directory ? `${directory}/${file.name}` : file.name);
+                const pathToSend = directory ? `${directory}/${file.name}` : file.name;
+                try {
+                    await uploadFileObject(file, pathToSend);
+                } catch (error) {
+                    console.error(`Error uploading ${pathToSend}: ${messageOf(error) || String(error)}`);
+                }
             }
-        } catch (error) {
-            const errorMsg = `An error occurred during the file input upload process: ${messageOf(error) || String(error)}`;
-            console.error(errorMsg);
-            post({ status: 'error', fileName: 'N/A', message: errorMsg });
         } finally {
             target.value = '';
             operationInFlight = false;
@@ -392,6 +400,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         handleFileInputChange,
         handleDragOver,
         handleDrop,
+        busy: () => sending > 0,
         leave,
     };
 }

@@ -42,6 +42,7 @@
  * @module
  */
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { Bug, Check, ChevronDown, ChevronUp, CircleCheck, Copy, Dot, Download, Mic, TriangleAlert, Video } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -50,7 +51,7 @@ import { FloatingPanel } from "@/panels/floating-panel";
 import { SectionAccordion, SectionItem } from "@/panels/section-accordion";
 import { meterLabel, snapshotGauges, snapshotMeters, snapshotRows, snapshotStrip, snapshotTiles, useCopyReport, useDiagnosticsBundle, useStatsFramerate, useStatsGraphs, useStreamSnapshot, type DiagnosticsDialogState, type GaugeSpec, type GraphData, type Snapshot, type Status, type StatusMarkComponent } from "@/panels/stats-data";
 import { graphPath } from "../../../selkies-web-core/lib/stream-stats-view.ts";
-import { getPrefixedKey } from "@/utils";
+import { getPrefixedKey, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 const GRAPH_WIDTH = 240;
@@ -210,7 +211,7 @@ function StatTiles({ skin, tiles, Mark }: { skin: TilesSkin; tiles: ReturnType<t
     <div className={skin.root}>
       {tiles.map((tile) => (
         <div key={tile.key} className={`${skin.tile} ${tile.warn ? skin.warn : skin.calm ?? ""}`} title={tile.warn ? t("sections.stats.overshoot") : undefined}>
-          <b className={skin.value}>{tile.warn && <Mark status="warn" />}{tile.value}</b>
+          <b className={skin.value}>{tile.warn && <><Mark status="warn" /><span className="sr-only">{t("sections.stats.overshoot")}</span></>}{tile.value}</b>
           {tile.detail && <small className={skin.detail}>{tile.detail}</small>}
           <span className={skin.label}>{t(`sections.stats.tiles.${tile.key}`, tile.label)}</span>
         </div>
@@ -331,18 +332,18 @@ function Uplinks({ latest }: { latest: Snapshot["latest"] }) {
   if (!latest || !(latest.mic || latest.webcam)) return null;
   return (
     <div className="flex flex-col gap-1 text-muted-foreground pointer-events-none">
-      {latest.mic && <div className="flex items-center gap-1.5"><Mic className="h-3.5 w-3.5" aria-label="mic" />{latest.mic}</div>}
-      {latest.webcam && <div className="flex items-center gap-1.5"><Video className="h-3.5 w-3.5" aria-label="webcam" />{latest.webcam}</div>}
+      {latest.mic && <div className="flex items-center gap-1.5"><Mic role="img" className="h-3.5 w-3.5" aria-label={t("topMenu.microphone")} />{latest.mic}</div>}
+      {latest.webcam && <div className="flex items-center gap-1.5"><Video role="img" className="h-3.5 w-3.5" aria-label={t("topMenu.webcam")} />{latest.webcam}</div>}
     </div>
   );
 }
 
 /** A header button with its tooltip. */
-function HeaderButton({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
+function HeaderButton({ label, onClick, children, ref }: { label: string; onClick: (event: React.MouseEvent) => void; children: React.ReactNode; ref?: React.Ref<HTMLButtonElement> }) {
   return (
     <Tooltip>
       <TooltipTrigger render={
-        <Button variant="ghost" size="sm" className="h-7 w-7 p-0 min-w-0 pointer-events-auto" onClick={onClick} aria-label={label} />
+        <Button ref={ref} variant="ghost" size="sm" className="h-7 w-7 p-0 min-w-0 pointer-events-auto" onClick={onClick} aria-label={label} />
       }>
         {children}
       </TooltipTrigger>
@@ -364,7 +365,8 @@ function DiagnosticsDialog({ diag }: { diag: DiagnosticsDialogState }) {
           <DialogTitle>{t("sections.stats.diagnosticsTitle")}</DialogTitle>
           <DialogDescription>{t("sections.stats.diagnosticsPrivacyNote")}</DialogDescription>
         </DialogHeader>
-        <div className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3">
+        {/* A stop of Tab, so the keyboard scrolls it. */}
+        <div role="region" aria-label={t("sections.stats.diagnosticsTitle")} tabIndex={0} className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3">
           <pre className="whitespace-pre-wrap break-words font-mono text-xs text-foreground">
             {diag.loading ? t("sections.stats.diagnosticsLoading") : diag.bundleText}
           </pre>
@@ -397,6 +399,7 @@ function DiagnosticsDialog({ diag }: { diag: DiagnosticsDialogState }) {
  */
 export function StreamStats({ bar }: { bar?: boolean }) {
   const [detailed, setDetailed] = React.useState(() => localStorage.getItem(getPrefixedKey("stats_detailed")) === "true");
+  const toggleRef = React.useRef<HTMLButtonElement>(null);
   const framerate = useStatsFramerate();
   const snapshot = useStreamSnapshot(true);
   const graphs = useStatsGraphs(snapshot, framerate);
@@ -409,10 +412,12 @@ export function StreamStats({ bar }: { bar?: boolean }) {
     return <BarStrip snapshot={snapshot} />;
   }
 
+  // Each view draws the button anew, so the keyboard's press (a click of no pointer) takes the focus over to the next.
   const toggle = (
-    <HeaderButton label={detailed ? t("stats.compactView") : t("stats.detailedView")} onClick={() => {
-      localStorage.setItem(getPrefixedKey("stats_detailed"), String(!detailed));
-      setDetailed(!detailed);
+    <HeaderButton ref={toggleRef} label={detailed ? t("stats.compactView") : t("stats.detailedView")} onClick={(event) => {
+      storeItem(getPrefixedKey("stats_detailed"), String(!detailed));
+      flushSync(() => setDetailed(!detailed));
+      if (event.detail === 0) toggleRef.current?.focus();
     }}>
       {detailed ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
     </HeaderButton>

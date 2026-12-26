@@ -104,7 +104,7 @@ const flatten = (table: Fields, prefix = "", out: string[] = []): string[] => {
 
 // Dotted and single-segment keys alike; runtime-built keys cannot be resolved
 // statically and are counted separately rather than reported as failures.
-const KEY = /\b(?:t|tl)\(\s*(['"])([^'"\n]+)\1/g;
+const KEY = /\b(?:t|tl|tn)\(\s*(['"])([^'"\n]+)\1/g;
 
 const unresolved: Record<string, string[]> = {};
 let keys = 0;
@@ -174,6 +174,10 @@ check("a label ends in a colon in every locale or in none", !Object.keys(punctua
     `${enKeys.length} keys x ${LOCALES.length} locales`);
 check("every stats figure has a label to translate", !tiles.unlabeled.length,
   tiles.unlabeled.slice(0, 4).join(", ") || `${tiles.shown} figures`);
+// A chord written out names keys, which every keyboard labels alike; anything else in one is a word, for the translator.
+const words = [...readFileSync(join(DASHBOARD, "src/panels/shortcuts.tsx"), "utf8").matchAll(/combo: "([^"]*)"/g)]
+  .flatMap(([, combo]) => combo.split(" + ")).filter((key) => !/^(Ctrl|Alt|Shift|Cmd|[A-Z])$/.test(key));
+check("a chord is written in keys and translated words", !words.length, words.join(", "));
 check("a browser tag reads the dictionary written for it", !Object.keys(misrouted).length,
   first(misrouted, (tag, got) => `${tag} -> ${got}`) || `${Object.keys(ROUTES).length} tags`);
 // The page's language is the one on screen: the browser's tag where a dictionary is written for it, else English.
@@ -187,6 +191,26 @@ for (const [tag, want] of Object.entries(PAGE_LANGS)) {
 }
 check("the page language is the one shown", !Object.keys(mislabeled).length,
   first(mislabeled, (tag, got) => `${tag} -> lang="${got}"`) || `${Object.keys(PAGE_LANGS).length} tags`);
+
+// A counted phrase is worded for its number: singular, dual, and the plurals a language keeps apart.
+const COUNTED: Record<string, Record<number, string>> = {
+  "en": { 0: "0 steps", 1: "1 step", 2: "2 steps" }, "fr": { 0: "0 étape", 1: "1 étape", 2: "2 étapes" },
+  "ru": { 1: "1 шаг", 3: "3 шага", 5: "5 шагов", 11: "11 шагов", 21: "21 шаг", 22: "22 шага" },
+  "ar": { 1: "خطوة واحدة", 2: "خطوتان", 3: "3 خطوات", 11: "11 خطوة", 100: "100 خطوة" },
+  "fil": { 1: "1 hakbang", 4: "4 na hakbang" }, "ko": { 1: "1단계", 2: "2단계" }, "pl": { 1: "1 step", 2: "2 steps" },
+};
+const miscounted: string[] = [];
+for (const [tag, forms] of Object.entries(COUNTED)) {
+  Object.defineProperty(globalThis, "navigator", { value: { language: tag }, configurable: true });
+  const { tn } = freshModule<typeof import("../../web/selkies-dashboard/src/i18n.ts")>(
+    await import(`${pathToFileURL(resolve(`${DASHBOARD}/src/i18n.ts`)).href}?count=${tag}`), ["tn"]);
+  for (const [count, want] of Object.entries(forms)) {
+    const got = tn("pelorus.steps", Number(count));
+    if (got !== want) miscounted.push(`${tag} ${count} -> ${got}`);
+  }
+}
+check("a counted phrase takes the form of its number", !miscounted.length,
+  miscounted.slice(0, 4).join(", ") || `${Object.keys(COUNTED).length} languages`);
 
 console.log(`[i18n] ${passed}/${passed + failed} passed`);
 process.exit(failed ? 1 : 0);

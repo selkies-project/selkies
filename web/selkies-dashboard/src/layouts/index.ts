@@ -34,7 +34,7 @@
 import * as React from "react";
 import { CircleDot, PanelLeft, PanelTop } from "lucide-react";
 import { FloatingStats, StreamStrip } from "@/panels/stats";
-import { getPrefixedKey } from "@/utils";
+import { getPrefixedKey, storeItem } from "@/utils";
 import EdgeLayout from "./edge";
 import SidebarLayout from "./sidebar";
 import ToolbarLayout from "./toolbar";
@@ -101,5 +101,5 @@ export function resolveLayout(serverValue: string | null, allowed: string[] | nu
 
 /** Stores a pick, which outranks the server's default on this browser. */
 export function storeLayout(id: string): void {
-  localStorage.setItem(getPrefixedKey(STORAGE_KEY), id);
+  storeItem(getPrefixedKey(STORAGE_KEY), id);
 }

@@ -29,8 +29,9 @@ import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.t
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
 import { screenScopedKey } from "../../selkies-web-core/lib/screen-scaling.ts";
+import { storeItem } from "../../selkies-web-core/lib/page-storage.ts";
 
-export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
+export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName, storeItem };
 
 /**
  * Union of both streaming cores' `PER_DISPLAY_SETTINGS` lists so the
@@ -60,7 +61,7 @@ export let displayId: string =
 export let isSecondaryDisplay = displayId !== 'primary';
 
 /** Updates the display-scoped storage keys and visibility flags after an in-place switch. */
-export function setPageDisplayId(next: string): void {
+function setPageDisplayId(next: string): void {
   if (!isDisplayId(next)) return;
   displayId = next;
   isSecondaryDisplay = next !== 'primary';
@@ -152,6 +153,9 @@ if (typeof window !== 'undefined') {
   onCoreMessage((message) => {
     if (message.type === 'serverSettings') {
       lastServerSettings = serverSettingsOf(message.payload);
+    } else if (message.type === 'displayChanged' && typeof message.displayId === 'string') {
+      // Before any panel reads what is stored for the display.
+      setPageDisplayId(message.displayId);
     } else if (message.type === 'clipboardContentUpdate' && typeof message.text === 'string') {
       lastClipboardContent = { text: message.text, truncated: message.truncated === true,
         secret: message.secret === true };
@@ -211,6 +215,12 @@ export function isSettingRenderable(setting: ServerSetting | undefined): boolean
   return true;
 }
 
+/** How many displays the host says it has, up to the eight a page offers: two where it says nothing. */
+export function hostDisplayCount(serverSettings: ServerSettings | null): number {
+  const reported = Number(serverSettings?.display_count?.value);
+  return Number.isFinite(reported) && reported >= 1 ? Math.min(8, Math.trunc(reported)) : 2;
+}
+
 /** Every visibility flag the panels and layouts read, from `computeRenderableSettings`. */
 export type Renderable = Record<string, boolean>;
 
@@ -243,6 +253,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.shortcuts = shown('ui_sidebar_show_shortcuts');
   // A host without a gamepad driver says so, and only then: its pads would do nothing.
   r.hostGamepads = s.gamepads_available?.value !== false;
+  // A Windows host without Selkies' camera says so: the webcam would reach no application.
+  r.hostWebcam = s.webcam_available?.value !== false;
   // Hides the gamepad preview only, never the gamepad input toggle.
   r.gamepads = shown('ui_sidebar_show_gamepads');
   r.chrome = shown('ui_show_sidebar');
@@ -304,7 +316,7 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.microphoneToggle = isSettingRenderable(s.microphone_enabled);
   r.audioInputDevice = r.microphoneToggle || s.microphone_enabled?.value === true;
   r.webcamToggle = isSettingRenderable(s.webcam_enabled) && shown('ui_sidebar_show_webcam');
-  r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle;
+  r.webcamEncoder = isSettingRenderable(s.webcam_encoder) && r.webcamToggle && r.hostWebcam;
   r.gamepadToggle = isSettingRenderable(s.gamepad_enabled) && r.hostGamepads;
 
   r.enableRateControl = shown('enable_rate_control');

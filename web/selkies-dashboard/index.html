@@ -33,7 +33,42 @@
       window.__SELKIES_STATUS__ = Promise.resolve().then(function () {
         return fetch('api/status', { credentials: 'same-origin', signal: AbortSignal.timeout ? AbortSignal.timeout(2000) : undefined });
       }).then(function (r) { if (r.ok) return r.json(); throw new Error('status: ' + r.status); })
-        .catch(function (e) { console.warn('Error detecting initial mode: ' + e); });</script>
+        .catch(function (e) { console.warn('Error detecting initial mode: ' + e); });
+      // Where that is WebTransport, the owner's session is opened while the core still loads, in a worker the core then
+      // loads its socket into: a session cannot move to another. Whatever is missing, the core opens one as ever.
+      window.__SELKIES_STATUS__.then(function (status) {
+        var agent = navigator.userAgent;
+        if (!status || status.current_mode !== 'webtransport' || location.search || location.hash || !window.isSecureContext
+          || !window.WebTransport || (/AppleWebKit\//.test(agent) && !/Chrom(e|ium)\//.test(agent))) return;
+        var offer = new URL('api/webtransport', document.baseURI).href;
+        var worker = new Worker(URL.createObjectURL(new Blob(['(' + function () {
+          // A policy may let a page start workers and those load nothing.
+          importScripts(URL.createObjectURL(new Blob([''], { type: 'text/javascript' })));
+          self.onmessage = function (e) {
+            if (e.data.src) { importScripts(e.data.src); return; }
+            var page = new URL(e.data.offer), early = self.early = { at: performance.now() };
+            early.session = fetch(page, { method: 'POST', cache: 'no-store' }).then(function (r) { return r.status === 200 ? r.json() : null; }).then(function (o) {
+              if (!o || !o.ticket) return null;
+              early.at = performance.now();
+              var session = new WebTransport('https://' + (o.port ? page.hostname + ':' + o.port : page.host) + '/' + o.ticket, {
+                serverCertificateHashes: o.hashes.map(function (h) {
+                  return { algorithm: 'sha-256', value: Uint8Array.from(h.match(/../g), function (b) { return parseInt(b, 16); }) };
+                }), congestionControl: 'low-latency' });
+              session.ready.catch(function () {});
+              session.closed.catch(function () {});
+              return session;
+            }).catch(function () { return null; });
+          };
+          self.postMessage('ready');
+        } + ')()'], { type: 'text/javascript' })));
+        // It asks once it is known to the core, or not at all where the core was quicker.
+        worker.onmessage = function () {
+          if (window.__SELKIES_SESSION__ === null) { worker.terminate(); return; }
+          window.__SELKIES_SESSION__ = { worker: worker, offer: offer };
+          worker.postMessage({ offer: offer });
+        };
+        worker.onerror = function (e) { e.preventDefault(); };
+      }).catch(function () {});</script>
     <script vite-ignore type="module" async fetchpriority="high" src="selkies-core.js"></script>
     <script type="module" src="src/main.tsx"></script>
   </body>

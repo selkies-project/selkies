@@ -443,6 +443,8 @@ async fn block(checks: &mut Checks, b: Block<'_>) {
         "SELKIES_WAYLAND".into(),
         if b.wayland { "true" } else { "false" }.into(),
     );
+    // A compositor that cannot reach the GPU would move the session to X11.
+    env.insert("SELKIES_WAYLAND_X11_FALLBACK".into(), "false".into());
     env.insert(
         "XDG_DATA_DIRS".into(),
         data_dir(&root, kind, &record).display().to_string(),
@@ -707,6 +709,7 @@ async fn restart(checks: &mut Checks, wayland: bool) {
     }
     env.insert("XDG_RUNTIME_DIR".into(), runtime.display().to_string());
     env.insert("SELKIES_WAYLAND".into(), wayland.to_string());
+    env.insert("SELKIES_WAYLAND_X11_FALLBACK".into(), "false".into());
     let command = desktop.display().to_string();
     let (mut child, _, pid) = match start(&["--session", &command], &env, &log, false).await {
         Ok(started) => started,

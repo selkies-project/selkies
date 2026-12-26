@@ -44,20 +44,23 @@ jobs:
         shell: pwsh
         run: crates/selkies-pads/driver/build.ps1 package
       - name: Sign the catalog with a certificate of this run
-        # The key is never exported, and goes with this machine
-        shell: pwsh
+        # The key is never exported, and goes with this machine. Windows' own PowerShell: another
+        # may reach the certificate's module through it, and hands back a copy without the key
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Selkies, for one run of its tests' `
             -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(2)
           $signed = Set-AuthenticodeSignature package/selkies-pads.cat $certificate -HashAlgorithm SHA256
           if (-not $signed.SignerCertificate) { throw "the catalog was not signed: $($signed.StatusMessage)" }
-          Export-Certificate $certificate -FilePath package/throwaway.cer | Out-Null
+          Export-Certificate -Cert $certificate -FilePath package/throwaway.cer | Out-Null
           Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
       - name: Build the tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # A Windows with nothing installed has no C runtime for the program to find
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
           $built = cargo test --locked -p selkies-pads --features client --test installed --no-run --message-format json
           if ($LASTEXITCODE -ne 0) { throw 'the tests do not build' }
           $program = $built | ConvertFrom-Json | Where-Object executable | Select-Object -Last 1 -ExpandProperty executable
@@ -91,8 +94,24 @@ jobs:
           name: gamepad-driver-for-tests
           path: package
       - name: Install the driver, use every gamepad, and remove it
+        timeout-minutes: 10
         shell: pwsh
         run: crates/selkies-pads/driver/tests/check.ps1 package package/installed.exe
+      - name: What Windows wrote about it
+        # A step of its own, so that one that hangs is told of too
+        if: failure()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          pnputil.exe /enum-devices /class System /drivers /services /stack /interfaces /properties |
+            Out-String -Stream | Select-String -Context 0, 60 'SELKIESPADS' | Select-Object -First 1
+          pnputil.exe /enum-devices /problem
+          Get-Content "$env:SystemRoot\INF\setupapi.dev.log" -Tail 300
+          foreach ($log in 'Microsoft-Windows-DriverFrameworks-UserMode/Operational', 'Microsoft-Windows-Kernel-PnP/Configuration') {
+            Get-WinEvent $log -MaxEvents 60 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message
+          }
+          Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = 1, 2, 3; StartTime = (Get-Date).AddMinutes(-15) } `
+            -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Id, Message
 
   server:
     name: Server and installer that use it

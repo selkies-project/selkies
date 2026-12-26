@@ -587,6 +587,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an interactive Windows desktop; reads the primary monitor"]
     fn a_monitors_pictures_come_at_the_size_asked_for_until_the_painter_ends() {
         static ENDS: AtomicUsize = AtomicUsize::new(0);
         let order = order();
@@ -619,6 +620,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an interactive Windows desktop; reads the primary monitor"]
     fn a_picture_that_is_read_is_not_written() {
         let order = order();
         let painter = painter(order).unwrap();
