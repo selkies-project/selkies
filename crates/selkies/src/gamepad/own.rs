@@ -11,14 +11,15 @@
 //! Each [`Gamepad`] opens the device for itself and plugs its gamepad in through that handle, so the
 //! gamepad goes with it, also where the server is killed. Where the driver ends the gamepad, as the
 //! machine sleeps or the driver is exchanged, the handle goes at once, since Windows does not start
-//! a device again while one is open, and the gamepad is plugged in again as soon as that works. The
-//! reports are made here, of the state the slot keeps; the driver holds each to the size and the
-//! number of its gamepad's.
+//! a device again while one is open, and the gamepads are plugged in again as soon as that works, in
+//! the order of their slots ([`Ended`]). The reports are made here, of the state the slot keeps; the
+//! driver holds each to the size and the number of its gamepad's.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -40,6 +41,9 @@ const AGAIN_MS: u32 = 3000;
 /// The one slot a gamepad uses of its handle's.
 const SLOT: u8 = 0;
 
+/// The session's gamepads the driver ended.
+static ENDED: Ended<Arc<Shared>> = Ended(Mutex::new(BTreeMap::new()));
+
 /// Whether the driver is installed and running.
 pub(super) fn installed() -> bool {
     device::interface(INTERFACE).is_some()
@@ -54,12 +58,12 @@ pub(super) enum Controller {
 impl Controller {
     /// Make a gamepad of our own driver, as [`vigem::Controller::open`] does one of that bus.
     pub(super) fn open_own(
-        _index: usize,
+        index: usize,
         kind: Kind,
         outputs: Arc<Outputs>,
         state: &State,
     ) -> Result<Self, String> {
-        Gamepad::open(kind, outputs, state).map(Self::Own)
+        Gamepad::open(index, kind, outputs, state).map(Self::Own)
     }
 
     /// Make one of ViGEmBus.
@@ -89,6 +93,54 @@ impl Controller {
     }
 }
 
+/// Gamepads the driver ended, by their slots, until they are plugged in again.
+struct Ended<T>(Mutex<BTreeMap<usize, T>>);
+
+impl<T> Ended<T> {
+    /// Wait until `gamepad`, which is the one of slot `index`, is plugged in again; false where
+    /// `end` is signaled first.
+    ///
+    /// The thread of each waits here, and the first that has waited `wait_ms` plugs all of them in
+    /// where the driver is `there`, in the order of their slots: Windows numbers controllers as they
+    /// come, and a game takes the first. One that is refused holds up none after it and is tried
+    /// again the next time.
+    fn wait_for(
+        &self,
+        index: usize,
+        gamepad: T,
+        end: &OwnedHandle,
+        wait_ms: u32,
+        there: impl Fn() -> bool,
+        plug: impl Fn(&T) -> Result<(), String>,
+    ) -> bool {
+        self.lock().insert(index, gamepad);
+        loop {
+            // SAFETY: the event is open until the gamepad is gone, which waits for this thread.
+            let waited = unsafe { WaitForSingleObject(HANDLE(end.as_raw_handle()), wait_ms) };
+            let mut ended = self.lock();
+            if waited == WAIT_OBJECT_0 {
+                ended.remove(&index);
+                return false;
+            }
+            // Asked once for all, or the second could find a driver that was not there for the first.
+            if ended.contains_key(&index) && there() {
+                ended.retain(|_, gamepad| {
+                    plug(gamepad)
+                        .inspect_err(|error| log::debug!(target: "gamepad", "{error}"))
+                        .is_err()
+                });
+            }
+            if !ended.contains_key(&index) {
+                return true;
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<usize, T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// One gamepad of our own driver.
 pub(super) struct Gamepad {
     shared: Arc<Shared>,
@@ -99,6 +151,8 @@ pub(super) struct Gamepad {
 
 /// What the slot and the listener have of a gamepad.
 struct Shared {
+    /// The slot it is for, which has one gamepad at a time.
+    index: usize,
     kind: Kind,
     /// The handle it is plugged in through, none while the driver does not have it.
     held: Mutex<Option<Arc<File>>>,
@@ -190,21 +244,19 @@ impl Shared {
     }
 
     /// Relay what games set until `end`, and plug the gamepad in again whenever the driver ended it.
-    fn serve(&self, end: &OwnedHandle, outputs: &Outputs) {
+    fn serve(self: &Arc<Self>, end: &OwnedHandle, outputs: &Outputs) {
         while self.listen(end, outputs) {
             self.let_go();
             log::warn!(target: "gamepad", "Selkies' gamepad driver ended a gamepad; it is plugged in again once that works");
-            loop {
-                // SAFETY: the event is open until the gamepad is gone, which waits for this thread.
-                if unsafe { WaitForSingleObject(HANDLE(end.as_raw_handle()), AGAIN_MS) }
-                    == WAIT_OBJECT_0
-                {
-                    return;
-                }
-                match self.plug() {
-                    Ok(()) => break,
-                    Err(error) => log::debug!(target: "gamepad", "{error}"),
-                }
+            if !ENDED.wait_for(
+                self.index,
+                self.clone(),
+                end,
+                AGAIN_MS,
+                installed,
+                |ended| ended.plug(),
+            ) {
+                return;
             }
             log::info!(target: "gamepad", "A gamepad is back");
         }
@@ -237,9 +289,15 @@ impl Shared {
 }
 
 impl Gamepad {
-    /// A new gamepad of `kind` at the state `state`, whose outputs go to `outputs`.
-    fn open(kind: Kind, outputs: Arc<Outputs>, state: &State) -> Result<Self, String> {
+    /// A new gamepad of `kind` for slot `index` at the state `state`, whose outputs go to `outputs`.
+    fn open(
+        index: usize,
+        kind: Kind,
+        outputs: Arc<Outputs>,
+        state: &State,
+    ) -> Result<Self, String> {
         let shared = Arc::new(Shared {
+            index,
             kind,
             held: Mutex::default(),
             last: Mutex::new(*state),
@@ -282,5 +340,52 @@ fn controls(now: &State) -> xbox::Controls {
         triggers: [pad.left_trigger, pad.right_trigger],
         left: [pad.left_x, pad.left_y],
         right: [pad.right_x, pad.right_y],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The driver ends all four at once, and their threads hear of it in any order. That of slot 2
+    /// is refused every time.
+    #[test]
+    fn gamepads_come_back_in_the_order_of_their_slots_past_one_that_does_not() {
+        let ended = Ended(Mutex::new(BTreeMap::new()));
+        let plugged = Mutex::new(Vec::new());
+        // SAFETY: the event is this value's alone from here on.
+        let end = unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0)
+        };
+        let wait = |index: usize| {
+            ended.wait_for(
+                index,
+                index,
+                &end,
+                200,
+                || true,
+                |index| {
+                    if *index == 2 {
+                        return Err("refused".to_string());
+                    }
+                    plugged.lock().unwrap().push(*index);
+                    Ok(())
+                },
+            )
+        };
+        std::thread::scope(|scope| {
+            let threads = [3, 2, 1, 0].map(|index| {
+                let thread = scope.spawn(move || wait(index));
+                std::thread::sleep(Duration::from_millis(20));
+                thread
+            });
+            let [third, refused, first, zeroth] = threads;
+            assert!([third, first, zeroth].map(|thread| thread.join().unwrap()) == [true; 3]);
+            // SAFETY: the event is open.
+            unsafe { SetEvent(HANDLE(end.as_raw_handle())) }.unwrap();
+            assert!(!refused.join().unwrap());
+        });
+        assert_eq!(*plugged.lock().unwrap(), [0, 1, 3]);
+        assert!(ended.lock().is_empty());
     }
 }
