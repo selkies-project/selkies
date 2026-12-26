@@ -308,6 +308,34 @@ impl SecondaryWindow {
     }
 }
 
+/// What each key held was pressed as. A key's release is reported as what it would type by then,
+/// so a `$` whose Shift goes up first ends as a `4`; sent on as that, it would leave the session
+/// holding the `$` and taking the next press of the key for its repeat.
+#[derive(Debug, Default)]
+struct HeldKeys(HashMap<PhysicalKey, (GrabKey, u32)>);
+
+impl HeldKeys {
+    /// What to send a key's change as, `now` being what it types at the moment.
+    fn name(
+        &mut self,
+        key: PhysicalKey,
+        state: ElementState,
+        repeat: bool,
+        now: Option<(GrabKey, u32)>,
+    ) -> Option<(GrabKey, u32)> {
+        match state {
+            ElementState::Pressed if repeat && self.0.contains_key(&key) => {
+                self.0.get(&key).copied()
+            }
+            ElementState::Pressed => {
+                self.0.insert(key, now?);
+                now
+            }
+            ElementState::Released => self.0.remove(&key).or(now),
+        }
+    }
+}
+
 /// `winit` multi-window application handler driving [`FrontController`].
 struct DesktopApp {
     launch: DesktopLaunchConfig,
@@ -320,6 +348,8 @@ struct DesktopApp {
     last_tick: Instant,
     last_clipboard_poll: Instant,
     prev_mode: FrontMode,
+    /// What each key held was pressed as.
+    held_keys: HeldKeys,
     /// The session's windows as local ones, while seamless mode is on.
     seamless: Option<SeamlessHost>,
     /// Whether the controls were open, which in seamless mode brings this window back.
@@ -371,6 +401,7 @@ impl DesktopApp {
             last_tick: Instant::now(),
             last_clipboard_poll: Instant::now(),
             prev_mode,
+            held_keys: HeldKeys::default(),
             seamless: None,
             controls_open: false,
         })
@@ -1037,6 +1068,7 @@ impl DesktopApp {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.held_keys.0.clear();
                 if let Some(kr) = self.front.grab.on_focus_lost() {
                     self.front.send_control(kr);
                 }
@@ -1322,7 +1354,12 @@ impl DesktopApp {
         // escape chord (default Ctrl+Alt+G) is guaranteed to work even during full keyboard grab.
         if self.front.mode == FrontMode::Streaming
             && !self.front.ui.wants_keyboard_capture()
-            && let Some((grab_key, keysym)) = map_winit_key_to_grab_and_keysym(event)
+            && let Some((grab_key, keysym)) = self.held_keys.name(
+                event.physical_key,
+                event.state,
+                event.repeat,
+                map_winit_key_to_grab_and_keysym(event),
+            )
         {
             let transition = match event.state {
                 ElementState::Pressed => KeyTransition::Down,
@@ -1744,6 +1781,9 @@ impl ApplicationHandler for DesktopApp {
         } else if self.secondaries.contains_key(&window_id) {
             self.handle_secondary_event(window_id, event);
         } else if let Some(host) = self.seamless.as_mut().filter(|h| h.owns(window_id)) {
+            if matches!(event, WindowEvent::Focused(false)) {
+                self.held_keys.0.clear();
+            }
             match event {
                 WindowEvent::KeyboardInput { event, .. } => self.handle_primary_key_event(&event),
                 WindowEvent::ModifiersChanged(mods) => {
@@ -2179,5 +2219,23 @@ mod tests {
     #[test]
     fn a_window_has_the_programs_icon() {
         assert!(window_icon().is_some());
+    }
+
+    #[test]
+    fn a_key_is_released_as_what_it_was_pressed_as() {
+        let key = PhysicalKey::Code(WinitKeyCode::Digit4);
+        let dollar = Some((GrabKey::Char('$'), 0x24));
+        let four = Some((GrabKey::Char('4'), 0x34));
+        let mut held = HeldKeys::default();
+        let (down, up) = (ElementState::Pressed, ElementState::Released);
+        assert_eq!(held.name(key, down, false, dollar), dollar);
+        assert_eq!(held.name(key, down, true, four), dollar);
+        assert_eq!(held.name(key, up, false, four), dollar);
+        assert_eq!(held.name(key, down, false, four), four);
+        assert_eq!(held.name(key, up, false, None), four);
+        assert_eq!(held.name(key, up, false, four), four);
+        // A release that went elsewhere leaves nothing behind.
+        assert_eq!(held.name(key, down, false, dollar), dollar);
+        assert_eq!(held.name(key, down, false, four), four);
     }
 }
