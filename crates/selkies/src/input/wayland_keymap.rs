@@ -717,7 +717,7 @@ impl WaylandKeymapOwner {
             let mut places = self.physical_places(keysym);
             place = places.pop();
             if place.is_none() {
-                log::debug!(target: "input", "no key of the layout types keysym {keysym:#x}; left out");
+                log::debug!(target: "input", "no key of the layout types a character; left out");
                 return Ok(());
             }
             self.tap_places(&places, neutralize)?;
@@ -725,14 +725,14 @@ impl WaylandKeymapOwner {
         if place.is_none() && self.host && !neutralize {
             place = self.elsewhere.get(&keysym).copied();
             if place.is_none() {
-                log::debug!(target: "input", "no layout of the host has a key for chorded keysym {keysym:#x}; left out");
+                log::debug!(target: "input", "no layout of the host has a key for a chord; left out");
                 return Ok(());
             }
         }
         if place.is_none() && self.host {
             let places = self.spelled(keysym);
             if places.is_empty() {
-                log::debug!(target: "input", "the host's layout has no key for keysym {keysym:#x}; left out");
+                log::debug!(target: "input", "the host's layout has no key for a character; left out");
             }
             return self.tap_places(&places, neutralize);
         }

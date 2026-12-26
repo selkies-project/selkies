@@ -1070,7 +1070,7 @@ impl Dispatcher {
                                 }
                             });
                         if !resolves && on_host && chorded {
-                            debug!(target: "input", "the host's layout has no key for chorded keysym {keysym:#x}; left out");
+                            debug!(target: "input", "no layout of the host has a key for a chord; left out");
                             return;
                         }
                         if !resolves {

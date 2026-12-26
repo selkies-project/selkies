@@ -1849,6 +1849,8 @@ fn seat_keymap_text(state: &mut AppState) -> String {
     };
     keyboard.with_xkb_state(state, |context| match context.xkb().lock() {
         Ok(guard) => {
+            // SAFETY: the keymap is only read, while the guard is held, and no reference to it
+            // outlives this block.
             let keymap = unsafe { guard.keymap() };
             keymap.get_as_string(smithay::input::keyboard::xkb::KEYMAP_FORMAT_TEXT_V1)
         }
