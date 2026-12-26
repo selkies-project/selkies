@@ -1013,6 +1013,7 @@ fn wayland_encode_loop<B: WlPayload>(
                     &settings,
                     &decision,
                     crate::pipeline::EncoderQuality::of(encoder),
+                    (f.frame_id, encoder.last_reference()),
                     outcome.as_ref().map_or(0, Vec::len),
                     bound,
                     encoder.coded_capped(),
@@ -6669,6 +6670,7 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 cmd,
                 ThreadCommand::KeyboardKey { .. }
                     | ThreadCommand::KeyboardKeys { .. }
+                    | ThreadCommand::TypeHostText { .. }
                     | ThreadCommand::PointerMotion { .. }
                     | ThreadCommand::PointerRelativeMotion { .. }
                     | ThreadCommand::PointerButton { .. }
@@ -7322,6 +7324,10 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
             ThreadCommand::SyncSeat { reply } => {
                 let _ = state.dh.flush_clients();
                 let _ = reply.send(());
+            }
+            ThreadCommand::TypeHostText { text, reply } => {
+                let typed = state.host.as_ref().is_some_and(|h| h.type_text(&text));
+                let _ = reply.send(typed);
             }
             ThreadCommand::Barrier { reply } => {
                 // The shutdown path fences on this after its StopCaptures:

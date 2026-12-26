@@ -16,6 +16,7 @@
 import { H264_ANNEXB_SAMPLE, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS, TEN_BIT_SAMPLES, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor } from './wire-codecs.ts';
 import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
+import { outlastsPage } from './page-storage.ts';
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
 /** A FIFO queue over an array. */
@@ -576,6 +577,11 @@ export function randomId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Whether this page is an app on an iPhone's or iPad's Home Screen, which Safari's apps on a Mac, without a touch screen, are not. */
+export function homeScreenApp(): boolean {
+  return Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
+}
+
 /**
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
@@ -585,19 +591,15 @@ export function randomId(): string {
  * is that app's alone. Such an app has one page, and closing it can leave that
  * page running, sound and all, with no event to tell it: opened again, the app
  * takes the place of the page it left rather than joining beside it.
- * @returns Null where the tab has no storage.
+ * @returns Null where the browser keeps nothing for the tab: an id of one load
+ * would make each reload another page, joining beside the socket it left.
  */
 export function pageTabId(): string | null {
   const key = 'selkies_tab_id';
   try {
-    const homeScreenApp = Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
-    const store = homeScreenApp ? window.localStorage : window.sessionStorage;
-    let id = store.getItem(key);
-    if (!id) {
-      id = randomId();
-      store.setItem(key, id);
-    }
-    return id;
+    const store = homeScreenApp() ? 'localStorage' : 'sessionStorage';
+    if (!window[store].getItem(key)) window[store].setItem(key, randomId());
+    return outlastsPage(store, key) ? window[store].getItem(key) : null;
   } catch (e) {
     return null;
   }

@@ -92,9 +92,14 @@ async fn flip_under_a_page(wayland: bool) {
             "scaling_dpi": 96, "displayPosition": "right",
         })
     ));
-    server
-        .settle(0, "Stream settings active", Duration::from_secs(5))
-        .await;
+    // The encoder states its settings after the pass that starts the capture on X11 and within it
+    // on Wayland, where a switch that lands in that pass has none of its own to be seen in.
+    for started in [
+        "Stream settings active",
+        "Display reconfiguration finished successfully",
+    ] {
+        server.settle(0, started, Duration::from_secs(5)).await;
+    }
     let mut outputs = false;
     if !wayland {
         outputs = has_pluggable_outputs(&test_display());

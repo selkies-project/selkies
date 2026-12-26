@@ -20,11 +20,13 @@
 
   The service is made by the program's own `service install`, with its checks,
   privileges, and restarts, and only where there is none, so an upgrade keeps the
-  arguments of the one that is there. A service that runs a copy from elsewhere is
-  refused: no upgrade would reach what runs there as SYSTEM. Everything else is the
-  installer's own tables, which it can roll back: StopServices ends the service
-  before a file is touched, and DeleteServices removes it with the product, but not
-  with the old product of an upgrade.
+  arguments of the one that is there. One made beside the firewall rule is told to
+  answer other computers (ServiceReach): a server listens on the loopback addresses
+  alone unless it is told otherwise, and no rule opens those. A service that runs a
+  copy from elsewhere is refused: no upgrade would reach what runs there as SYSTEM.
+  Everything else is the installer's own tables, which it can roll back: StopServices
+  ends the service before a file is touched, and DeleteServices removes it with the
+  product, but not with the old product of an upgrade.
 
   The gamepad driver is a feature of its own as well, only in an installer that is given
   one, which no release is (crates/selkies-pads/README.md): msi.sh cuts out what lies
@@ -152,11 +154,14 @@
     <!-- What runs as SYSTEM is named by its full path, in the system's folder or in this one -->
     <CustomAction Id="NameSc" Property="ScExe" Value="[System64Folder]sc.exe" />
     <CustomAction Id="NameNetsh" Property="NetshExe" Value="[System64Folder]netsh.exe" />
+    <!-- HTTPS alone: without it a browser plays no stream of another computer, and the password
+         would cross the network in the clear -->
+    <CustomAction Id="NameReach" Property="ServiceReach" Value="--public --enable-https" />
 
     <CustomAction Id="UndoService" FileKey="selkies.exe" ExeCommand="service uninstall"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="InstallService" FileKey="selkies.exe"
-                  ExeCommand="service install --basic-auth-password-file AppData\Local\Selkies\password.txt"
+                  ExeCommand="service install [ServiceReach] --basic-auth-password-file AppData\Local\Selkies\password.txt"
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="RemoveService" FileKey="selkies.exe" ExeCommand="service uninstall"
                   Execute="deferred" Impersonate="no" Return="check" />
@@ -198,6 +203,7 @@
       <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
+      <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- gamepads -->
@@ -263,7 +269,7 @@
         <Control Id="Firewall" Type="CheckBox" X="25" Y="145" Width="320" Height="17" Property="WITHFIREWALL" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
         <Control Id="FirewallText" Type="Text" X="37" Y="163" Width="308" Height="25" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="The rule is for this program alone, in networks that Windows has as private." />
+                 Text="For this program alone, in networks that Windows has as private. The page of the service is then at https://[ComputerName]:8080, here too." />
         <Control Id="Changes" Type="Text" X="25" Y="193" Width="320" Height="38" NoPrefix="yes"
                  Text="It adds no driver, no sound or display device, and no other autostart. While a page streams, the display stays on and a virtual monitor may become the primary one. Remove it under Apps in Windows' settings." />
         <!-- end of no gamepads -->
@@ -280,7 +286,7 @@
         <Control Id="Firewall" Type="CheckBox" X="25" Y="112" Width="320" Height="14" Property="WITHFIREWALL" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
         <Control Id="FirewallText" Type="Text" X="37" Y="127" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="The rule is for this program alone, in networks that Windows has as private." />
+                 Text="For this program alone, in networks that Windows has as private. The page of the service is then at https://[ComputerName]:8080, here too." />
         <Control Id="Gamepads" Type="CheckBox" X="25" Y="152" Width="320" Height="14" Property="WITHGAMEPADS" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Bring the driver for gamepads" />
         <Control Id="GamepadsText" Type="Text" X="37" Y="167" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"

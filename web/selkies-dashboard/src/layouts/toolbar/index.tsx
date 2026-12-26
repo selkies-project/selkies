@@ -30,7 +30,7 @@ import { ChevronDown, ChevronUp, Hand } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { BarLogo, FloatingToolPanels, GamingButton, MainButtons, SettingsPopup, SoftKeysPanel, Tool, ToolboxMenu, TouchButtons } from "@/panels/toolbox";
 import { t } from "@/i18n";
-import { useActions, useBarState } from "../actions";
+import { useActions, useBarState, useKeyboardHandover } from "../actions";
 import { barStyle, popupStyle, usePlacement } from "./model";
 
 /** The bar, its menu, and the panels hanging from it. */
@@ -38,6 +38,7 @@ export default function ToolbarLayout() {
   const bar = useBarState();
   const { softKeys } = useActions();
   const barRef = React.useRef<HTMLDivElement>(null);
+  const buttonsRef = useKeyboardHandover<HTMLDivElement>(!bar.collapsed);
   const placement = usePlacement(barRef);
 
   return (
@@ -46,7 +47,7 @@ export default function ToolbarLayout() {
         style={barStyle(placement, bar.collapsed)}>
         {/* Tighter on a phone, where the touch buttons join the bar: smaller buttons, and the logo left to the
             menu's footer there. */}
-        <div className="flex items-center gap-1 px-1 py-2 max-sm:[--bar-button:1.5rem] sm:gap-1.5 sm:px-2">
+        <div ref={buttonsRef} className={`flex items-center gap-1 px-1 py-2 max-sm:[--bar-button:1.5rem] sm:gap-1.5 sm:px-2 ${bar.collapsed ? "" : "folds-on-hotkey"}`}>
           <div className="flex min-w-0 flex-wrap items-center gap-1 sm:gap-1.5">
             <BarLogo className="pr-1" />
             <ToolboxMenu open={bar.menuOpen} onOpenChange={bar.onMenuOpenChange} />

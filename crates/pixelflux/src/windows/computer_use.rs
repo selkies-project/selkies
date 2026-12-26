@@ -570,6 +570,7 @@ mod tests {
 
     /// A click goes where it is told, and a screenshot is the size it says.
     #[test]
+    #[ignore = "requires an interactive Windows desktop; moves the mouse pointer"]
     fn the_desktop_is_moved_on_and_read() {
         let reply = action(r#"{"action":"mouse_move","coordinate":[123,45]}"#).unwrap();
         assert!(reply.contains("\"ok\""), "{reply}");

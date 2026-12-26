@@ -11,6 +11,7 @@ import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
 import { minify } from "html-minifier-next"
 import { defineConfig, loadEnv, type ConfigEnv, type Plugin } from "vite"
+import { pageReload } from "../selkies-web-core/lib/page-reload.ts"
 
 // The build's statistics go to Codecov's bundle analysis where CI hands it the
 // upload token. The plugin is typed for Rollup, whose hooks Vite's bundler runs as they are:
@@ -71,7 +72,7 @@ export default ({ mode }: ConfigEnv) => {
   return defineConfig({
     // Relative asset URLs so the dist works when served under a subfolder prefix.
     base: '',
-    plugins: [monitorsPage(), react(), tailwindcss(), minifyHtml(), ...bundleAnalysis("selkies-dashboard")],
+    plugins: [monitorsPage(), react(), tailwindcss(), pageReload(), minifyHtml(), ...bundleAnalysis("selkies-dashboard")],
     resolve: {
       alias: {
         "@": path.resolve(import.meta.dirname, "./src"),

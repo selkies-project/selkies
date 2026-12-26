@@ -202,6 +202,12 @@ pub enum ThreadCommand {
     SyncSeat {
         reply: std::sync::mpsc::Sender<()>,
     },
+    /// Type text on the host of a host capture as keys, after the keys queued before it,
+    /// binding what its layout lacks; replies whether the host takes text that way.
+    TypeHostText {
+        text: String,
+        reply: std::sync::mpsc::Sender<bool>,
+    },
     /// Reply with the smithay keyboard's keymap as an XKB_KEYMAP_FORMAT_TEXT_V1 string so a
     /// consumer (selkies) can build its reverse keysym map from the IDENTICAL keymap.
     GetXkbKeymap {
@@ -961,6 +967,25 @@ impl Compositor {
         reply_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|e| Error::Compositor(format!("Seat sync not answered: {e}")))
+    }
+
+    /// Type `text` on the host of a host capture as keys, after the keys injected before it.
+    /// [`Error::Unavailable`] where the host takes no text that way: no host capture, or a
+    /// host whose keymap cannot be set.
+    pub fn type_text_host(&self, text: &str) -> Result<(), Error> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
+        self.send(ThreadCommand::TypeHostText {
+            text: text.to_string(),
+            reply: reply_tx,
+        })
+        .map_err(|e| Error::Compositor(format!("Failed to type text on the host: {e}")))?;
+        match reply_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Unavailable(
+                "the host's keymap cannot be set for text".into(),
+            )),
+            Err(e) => Err(Error::Compositor(format!("Host text not answered: {e}"))),
+        }
     }
 
     /// Debug/verification readback of the seat keyboard: `(pressed_keycodes, modifier_mask)`

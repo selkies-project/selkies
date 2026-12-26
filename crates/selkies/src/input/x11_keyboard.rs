@@ -1033,6 +1033,8 @@ pub(crate) mod testing {
         pub pointer: Mutex<(i16, i16, u16)>,
         /// The screen a pen's tablet spans; None for a server without one.
         pub tablet: Option<(u16, u16)>,
+        /// Whether it holds digits and signs.
+        pub holds_signs: bool,
         /// Whether its wheel turns by less than a notch.
         pub fine_wheel: bool,
         /// The screen of a server that reads the kernel's devices; None for an Xvfb.
@@ -1059,6 +1061,7 @@ pub(crate) mod testing {
                 start: Mutex::new(Instant::now()),
                 pointer: Mutex::new((0, 0, 0)),
                 tablet: None,
+                holds_signs: false,
                 fine_wheel: false,
                 hotplugs: None,
                 switched_off: AtomicBool::new(false),
@@ -1167,6 +1170,10 @@ pub(crate) mod testing {
 
         fn fake_button(&self, button: u8, down: bool) {
             self.recorded.lock().unwrap().buttons.push((button, down));
+        }
+
+        fn holds_signs(&self) -> bool {
+            self.holds_signs
         }
 
         fn turns_wheel_in_fractions(&self) -> bool {

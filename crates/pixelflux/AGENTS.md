@@ -358,7 +358,9 @@ one window no longer holds the text around it at motion quality. x264's sessions
 macroblock quantizer offsets applied as given (`rc.b_qp_offsets`, below), NVENC's H.264, HEVC, and AV1 through the QP delta map under the rate control, and libvpx's
 VP8 through its region-of-interest map, x265 through its per-block quantizer offsets, kvazaar
 through its map of a delta a tree block, and VA-API's H.264 through the driver's regions of
-interest, a region a run of blocks along a row and at most ten steps finer than the frame, on X11 (XShm, the shared framebuffer, DRI3) and Wayland; a
+interest, a region a run of blocks along a row, at a constant rate at most ten steps finer than
+the frame and never under quantizer 7, the lowest an H.264 picture is coded at there
+(`h264::MIN_QP`), on X11 (XShm, the shared framebuffer, DRI3) and Wayland; a
 constant rate whose frames already run over it refines nothing. NvFBC, whose driver says only
 that a frame is new, VP9, which skips a block whose source has not changed whatever its
 quantizer, VA-API's HEVC, whose regions Intel's iHD codes into a worse picture, SVT-AV1, and the

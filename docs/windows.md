@@ -22,9 +22,11 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 Download `selkies-<version>-x86_64.msi` from the [release](https://github.com/selkies-project/selkies/releases/latest) and open it. It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for two things, both off unless you tick them:
 
 - **Start it when somebody signs in** installs [the service](#as-a-service), with the server on port 8080.
-- **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. Without it only a browser on the same computer reaches the server, until Windows asks about a server you start by hand.
+- **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. The service installed with it answers them (`--public`), over HTTPS alone (`--enable-https`), without which a browser plays no stream of another computer. Without the rule only a browser on the same computer reaches the server, until Windows asks about a server you start by hand with `--public`.
 
 The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. Within a minute the page is at `http://localhost:8080`. Sign in with the name of your Windows account.
+
+Where you let private networks reach it, the page is at `https://localhost:8080` instead, and for other computers at `https://<name or address of this one>:8080`. Type the `https://`, since plain HTTP gets no answer there. The browser warns that the connection is not private, or that something does not look right, because the server made the certificate itself: choose **Advanced**. On another computer, open the certificate with the link you find there, and compare its SHA-256 fingerprint with the one you see the same way at `https://localhost:8080` on the computer itself. If they differ, something else answers: do not go on. If they are the same, choose **Continue to** or **Proceed to** the address, and sign in.
 
 The files are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. Check that the file is the one the project built:
 
@@ -76,7 +78,7 @@ msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall /qn
 
 Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
 
-An upgrade keeps them and needs no `ADDLOCAL`; `REMOVE=Service` or `REMOVE=Firewall` takes one back. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The installer takes no password, since its log holds what it is given.
+An upgrade keeps them and needs no `ADDLOCAL`; `REMOVE=Service` or `REMOVE=Firewall` takes one back. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
 
 The folder is fixed, because the service runs what is in it as SYSTEM. For the same reason the installer refuses a `C:\Program Files\Selkies` that it did not make itself: remove a service that runs from there, move the folder elsewhere, and start again.
 
@@ -89,7 +91,7 @@ selkies.exe service password
 selkies.exe --port 8080 --basic-auth-password-file "%LOCALAPPDATA%\Selkies\password.txt"
 ```
 
-The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it.
+The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it. The second answers browsers on the same computer; `--public --enable-https` opens it to others.
 
 Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
 
@@ -107,7 +109,7 @@ icacls C:\selkies\tokens.json /inheritance:r /grant:r "%USERNAME%:F" "*S-1-5-18:
 
 ### As a service
 
-The service starts the server when somebody signs in, and again when it fails. The installer sets it up with the server's defaults. To choose the arguments yourself, or without the installer, use a prompt started as administrator, with Selkies in a folder only administrators may change:
+The service starts the server when somebody signs in, and again when it fails. The installer sets it up with the server's defaults, and with `--public --enable-https` where private networks may reach it. To choose the arguments yourself, or without the installer, use a prompt started as administrator, with Selkies in a folder only administrators may change:
 
 ```
 selkies.exe service install --port 8080 --basic-auth-password-file AppData\Local\Selkies\password.txt
@@ -151,7 +153,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Screen | Any monitor of the host, one stream each |
 | Encoders | NVENC on NVIDIA; H.264, H.265, and AV1 through Media Foundation where the driver of an AMD, Intel, or Qualcomm GPU brings an encoder of them; the software encoders of the build elsewhere |
 | Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
-| Desktop audio | What every playback device plays, or the one alone that `--audio-device-name` names by its endpoint ID |
+| Desktop audio | What every playback device plays (before Windows 11 and with surround sound the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
 | Microphone | Played into a virtual cable, which applications record |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |

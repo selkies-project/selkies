@@ -27,6 +27,7 @@ enum Heard {
     /// Whether the pointer is the client's to draw.
     Encodings {
         cursor: bool,
+        alpha: bool,
     },
     Request {
         incremental: bool,
@@ -75,17 +76,28 @@ impl Peer {
 
 impl<S: Read + Write> Peer<S> {
     fn shake(&mut self, size: (u16, u16)) {
+        self.greet();
+        self.init(size);
+    }
+
+    /// Agree on the protocol, and let the client in without a password.
+    fn greet(&mut self) {
         self.send(b"RFB 003.008\n");
         assert_eq!(self.take::<12>(), *b"RFB 003.008\n");
         self.send(&[1, 1]);
         assert_eq!(self.take(), [1]);
         self.send(&[0; 4]);
-        self.init(size);
     }
 
-    fn init(&mut self, (width, height): (u16, u16)) {
+    fn init(&mut self, size: (u16, u16)) {
+        self.init_named(size, "");
+    }
+
+    fn init_named(&mut self, (width, height): (u16, u16), name: &str) {
         assert_eq!(self.take(), [1], "the desktop is shared");
-        self.send(&[&width.to_be_bytes()[..], &height.to_be_bytes(), &[0; 20]].concat());
+        self.send(&[&width.to_be_bytes()[..], &height.to_be_bytes(), &[0; 16]].concat());
+        self.send(&(name.len() as u32).to_be_bytes());
+        self.send(name.as_bytes());
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -114,9 +126,10 @@ impl<S: Read + Write> Peer<S> {
             [2] => {
                 let [_, high, low] = self.take();
                 let list = self.take_vec(usize::from(u16::from_be_bytes([high, low])) * 4);
-                let cursor = (-239i32).to_be_bytes();
+                let has = |wanted: i32| list.chunks(4).any(|e| e == wanted.to_be_bytes());
                 Heard::Encodings {
-                    cursor: list.chunks(4).any(|encoding| encoding == cursor),
+                    cursor: has(-239),
+                    alpha: has(-314),
                 }
             }
             [3] => {
@@ -235,7 +248,11 @@ fn a_servers_picture_streams_and_follows_its_changes_and_its_size() {
     starting.join().unwrap().unwrap();
     assert!(capture.is_capturing());
     assert_eq!(peer.hear(), Heard::PixelFormat);
-    assert_eq!(peer.hear(), Heard::Encodings { cursor: true });
+    let encodings = Heard::Encodings {
+        cursor: true,
+        alpha: true,
+    };
+    assert_eq!(peer.hear(), encodings);
     let request = |incremental, size| Heard::Request { incremental, size };
     assert_eq!(peer.hear(), request(false, (160, 96)));
 
@@ -589,9 +606,35 @@ fn the_cursor_and_the_clipboard_pass_beside_the_picture() {
 
     // With the pointer drawn into the picture the server is told to paint it.
     capture.set_cursor_rendering(true).unwrap();
-    let (_, encodings) = peer.hear_until(|m| matches!(m, Heard::Encodings { cursor: false }));
-    assert_eq!(encodings, Heard::Encodings { cursor: false });
+    let painted = Heard::Encodings {
+        cursor: false,
+        alpha: false,
+    };
+    peer.hear_until(|m| *m == painted);
     capture.stop_capture().unwrap();
+}
+
+#[test]
+fn qemu_is_not_asked_for_the_pointer_whose_colors_it_exchanges() {
+    for (name, alpha) in [("QEMU (guest)", false), ("QEMU", false), ("desk:1", true)] {
+        let (listener, settings) = listen("tcp");
+        let capture = Arc::new(ScreenCapture::new());
+        let (starting, _frames) = start(&capture, settings);
+        let mut peer = Peer::connected(&listener);
+        peer.greet();
+        peer.init_named((64, 64), name);
+        starting.join().unwrap().unwrap();
+        let (_, heard) = peer.hear_until(|m| matches!(m, Heard::Encodings { .. }));
+        assert_eq!(
+            heard,
+            Heard::Encodings {
+                cursor: true,
+                alpha
+            },
+            "{name}"
+        );
+        capture.stop_capture().unwrap();
+    }
 }
 
 /// The server's word that it has fences and continuous updates.

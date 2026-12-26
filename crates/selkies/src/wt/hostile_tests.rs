@@ -47,8 +47,8 @@ fn eager() -> quinn::TransportConfig {
     transport
 }
 
-/// A relay in front of the server, which counts what comes back, can move to another port, and
-/// can lose everything for a while.
+/// A relay in front of the server, which counts what comes back, can move to another port, can
+/// lose everything for a while, and can deliver out of order.
 struct Relay {
     addr: SocketAddr,
     back: Arc<AtomicUsize>,
@@ -58,6 +58,8 @@ struct Relay {
     holes: Arc<AtomicUsize>,
     /// The largest packet of the server's so far.
     largest: Arc<AtomicUsize>,
+    /// Every fifth of the server's packets comes a few milliseconds after those sent behind it.
+    jumbled: Arc<AtomicBool>,
 }
 
 /// Relay to `server`; past `most` datagrams of the client's nothing goes on.
@@ -76,28 +78,30 @@ async fn relay_late(server: SocketAddr, most: usize, late: Duration) -> Relay {
     let (count, moving, night) = (back.clone(), moved.clone(), dark.clone());
     let largest = Arc::new(AtomicUsize::new(0));
     let (left, most_back) = (holes.clone(), largest.clone());
+    let jumbled = Arc::new(AtomicBool::new(false));
+    let jumbling = jumbled.clone();
     tokio::spawn(async move {
         let mut up = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let mut client = None;
-        let send = |socket: &Arc<UdpSocket>, data: &[u8], to: SocketAddr| {
+        let send = |socket: &Arc<UdpSocket>, data: &[u8], to: SocketAddr, more: Duration| {
             if night.load(Ordering::Relaxed) {
                 return;
             }
             let (socket, data) = (socket.clone(), data.to_vec());
             tokio::spawn(async move {
-                tokio::time::sleep(late).await;
+                tokio::time::sleep(late + more).await;
                 let _ = socket.send_to(&data, to).await;
             });
         };
         let (mut a, mut b) = (vec![0u8; 65536], vec![0u8; 65536]);
-        let mut sent = 0;
+        let (mut sent, mut returned) = (0, 0);
         loop {
             tokio::select! {
                 Ok((n, from)) = front.recv_from(&mut a) => {
                     client = Some(from);
                     sent += 1;
                     if sent <= most {
-                        send(&up, &a[..n], server);
+                        send(&up, &a[..n], server, Duration::ZERO);
                     }
                 }
                 Ok((n, _)) = up.recv_from(&mut b) => {
@@ -109,8 +113,11 @@ async fn relay_late(server: SocketAddr, most: usize, late: Duration) -> Relay {
                         left.store(holes - 1, Ordering::Relaxed);
                     }
                     let hole = counts && holes % 2 == 0;
+                    returned += 1;
+                    let overtaken = jumbling.load(Ordering::Relaxed) && returned % 5 == 0;
+                    let more = Duration::from_millis(if overtaken { 5 } else { 0 });
                     if let Some(client) = client.filter(|_| !hole) {
-                        send(&front, &b[..n], client);
+                        send(&front, &b[..n], client, more);
                     }
                 }
                 () = moving.notified() => {
@@ -126,6 +133,7 @@ async fn relay_late(server: SocketAddr, most: usize, late: Duration) -> Relay {
         dark,
         holes,
         largest,
+        jumbled,
     }
 }
 
@@ -246,12 +254,13 @@ async fn a_refusal_nobody_reads_still_ends_the_connection() {
     assert!(ended.is_ok(), "still open");
 }
 
-/// A viewer who only asks cannot spend the tickets of everybody else.
+/// A viewer who only asks cannot spend the tickets of everybody else, not with more asks than
+/// there is room for (`TICKETS_MAX`).
 #[tokio::test]
 async fn one_who_only_asks_takes_no_other_pages_ticket() {
     let served = served();
     let controllers = served.offered(Role::Controller, "").await;
-    for _ in 0..1000 {
+    for _ in 0..300 {
         served.offered(Role::Viewer, "").await;
     }
     let (status, _) = served.connect(&controllers, Some(ORIGIN)).await;
@@ -475,6 +484,17 @@ async fn a_page_that_reads_nothing_is_let_go() {
     assert!(client.aborted(), "still waited for");
 }
 
+/// What the server takes a session's end for, once it has seen it.
+async fn close_code(client: &crate::ws::client::Client) -> Option<u16> {
+    let ended = async {
+        while client.close_code().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let _ = timeout(Duration::from_secs(10), ended).await;
+    client.close_code()
+}
+
 /// A close reaches the page, with its code, though frames were on their way, and the server takes
 /// the end for the close it asked for: a cut would leave the page's keys down.
 #[tokio::test]
@@ -504,8 +524,7 @@ async fn a_close_amid_frames_is_read_and_remembered() {
         "ended before the page did"
     );
     page.conn.close(0u32.into(), b"");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(client.close_code(), Some(4002));
+    assert_eq!(close_code(&client).await, Some(4002));
 }
 
 /// What a page's end says of it: a tab that closes says goodbye, one that means to come back does
@@ -525,8 +544,7 @@ async fn a_goodbye_is_told_from_a_cut() {
             None => page.conn.close(0u32.into(), b""),
             Some(code) => page.end(code).await,
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(client.close_code(), told, "{code:?}");
+        assert_eq!(close_code(&client).await, told, "{code:?}");
     }
 }
 
@@ -664,4 +682,38 @@ async fn what_a_burst_of_losses_took_comes_again() {
         }
     });
     assert!(all.await.is_ok(), "all of it comes");
+}
+
+/// A path that delivers out of order loses nothing by it, so the server pays for no parity, which
+/// it adds for the loss it measures.
+#[tokio::test]
+async fn packets_out_of_order_are_not_taken_for_lost() {
+    let served = served();
+    let offer = served.offered(Role::Viewer, "").await;
+    let relay = relay_late(served.addr, usize::MAX, Duration::from_millis(100)).await;
+    let quic = served.quic(&offer, relay.addr, transport()).await;
+    let (_, page) = served.ask_for_session(&offer, Some(ORIGIN), quic).await;
+    let mut page = page.unwrap();
+    page.text("server_settings").await;
+    relay.jumbled.store(true, Ordering::Relaxed);
+    let client = served.client();
+    let frame: Vec<u8> = [4u8, 1, 0, 9].into_iter().chain([7; 20_000]).collect();
+    let (mut data, mut parity) = (0u32, 0u32);
+    for left in (0..40).rev() {
+        client.fire(Out::Binary(frame.clone().into()));
+        // After the last frame a round trip and a half, for what of it and of those before it is
+        // still on its way.
+        let read = Duration::from_millis(if left == 0 { 300 } else { 33 });
+        let until = tokio::time::Instant::now() + read;
+        while let Ok(datagram) = tokio::time::timeout_at(until, page.conn.read_datagram()).await {
+            let body = datagram.unwrap().slice(1..);
+            if body[0] == OPCODE_SHARD {
+                // The shard's place in its block, and how many of the block's are data.
+                let (place, of) = (body[14], body[15]);
+                *(if place < of { &mut data } else { &mut parity }) += 1;
+            }
+        }
+    }
+    assert!(data > 100, "{data} shards of data came");
+    assert_eq!(parity, 0, "shards of parity beside {data} of data");
 }

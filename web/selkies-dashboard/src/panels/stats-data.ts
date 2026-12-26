@@ -24,6 +24,7 @@ import { seriesOf, streamMeters, streamReport, streamRows, streamStrip, streamTi
 import { collectDiagnosticsBundle, formatDiagnosticsBundle } from "../../../selkies-web-core/lib/diagnostics.ts";
 import { useSettings } from "@/state/settings-context";
 import { t } from "@/i18n";
+import { copyText } from "@/lib/copy-text";
 
 /** What one read of the core's state holds. */
 export interface Snapshot {
@@ -35,7 +36,7 @@ export interface Snapshot {
   latest: StreamSample | null;
   /** Every second since the stats opened, appended to in place. */
   history: StreamSample[];
-  /** The history's length at the read, which is what changes between reads. */
+  /** The history's length at the read. */
   length: number;
 }
 
@@ -210,11 +211,10 @@ export interface GraphData {
  * @param framerate The configured frame rate, the floor of the fps axis.
  */
 export function useStatsGraphs(snapshot: Snapshot | null, framerate: number): Record<"fps" | "mbps" | "rtt", GraphData> {
-  const history = snapshot ? snapshot.history : null;
-  const length = snapshot ? snapshot.length : 0;
   return React.useMemo(() => {
-    // The history array is appended to in place, so what changes is its length.
-    const samples = (history || []).slice(0, length);
+    // The history is appended to in place and, full, drops its oldest, so each
+    // read is its own series: neither the array nor its length tells them apart.
+    const samples = snapshot ? snapshot.history.slice(0, snapshot.length) : [];
     const fps = seriesOf(samples, "fps");
     const encoded = seriesOf(samples, "encoded_fps");
     const mbps = seriesOf(samples, "mbps");
@@ -230,7 +230,7 @@ export function useStatsGraphs(snapshot: Snapshot | null, framerate: number): Re
       mbps: { series: [{ name: "", values: mbps }], max: axisTop(1, mbps) },
       rtt: { series: [{ name: "", values: rtt }], max: axisTop(20, rtt) },
     };
-  }, [history, length, framerate]);
+  }, [snapshot, framerate]);
 }
 
 /**
@@ -241,13 +241,10 @@ export function useStatsGraphs(snapshot: Snapshot | null, framerate: number): Re
 export function useCopyReport(snapshot: Snapshot | null): { copied: boolean; copy: () => Promise<void> } {
   const [copied, setCopied] = React.useState(false);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(streamReport(snapshot?.info ?? null, snapshot?.client ?? null, snapshot?.latest ?? null));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch (e) {
-      console.warn("Could not copy the stats:", e);
-    }
+    const report = streamReport(snapshot?.info ?? null, snapshot?.client ?? null, snapshot?.latest ?? null);
+    if (!await copyText(report, t("sections.stats.title"))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
   };
   return { copied, copy };
 }
@@ -293,14 +290,9 @@ export function useDiagnosticsBundle(): DiagnosticsDialogState {
   const close = () => setOpen(false);
 
   const copyBundle = async () => {
-    if (!bundleText) return;
-    try {
-      await navigator.clipboard.writeText(bundleText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch (e) {
-      console.warn("Could not copy diagnostics:", e);
-    }
+    if (!bundleText || !await copyText(bundleText, t("sections.stats.diagnosticsTitle"))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
   };
 
   const downloadBundle = () => {
@@ -321,13 +313,14 @@ export function useDiagnosticsBundle(): DiagnosticsDialogState {
 }
 
 /**
- * The frame rate the stats read their fps against: the configured one, else
- * 60 where the setting names none.
+ * The frame rate the stats read their fps against: the configured one, the
+ * display's own where that is asked for, else 60 where the setting names none.
  * @returns The frame rate in frames per second.
  */
 export function useStatsFramerate(): number {
-  const { framerate } = useSettings();
-  return framerate > 0 ? framerate : 60;
+  const { framerate, framerateFollows, displayFramerate } = useSettings();
+  const asked = framerateFollows && displayFramerate ? displayFramerate : framerate;
+  return asked > 0 ? asked : 60;
 }
 
 /** A row's state; its mark carries it as a shape as well as a color. */

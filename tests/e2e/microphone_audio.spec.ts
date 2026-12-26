@@ -15,7 +15,8 @@
 // source that exists; with WebCodecs audio taken away the WebSocket uplink
 // encodes on libopus in WASM, and where the engine refuses a 24 kHz context
 // for the stream (Firefox before 148) it captures at its own rate and
-// resamples, and either way must carry the tone alike. The operator lock
+// resamples, and either way must carry the tone alike, as it must where the
+// first request for libopus failed. The operator lock
 // (`microphone_enabled=false|locked`) must withhold the uplink on both
 // transports. Audio is independent of the capture backend, so the blocks run
 // against the X test display only.
@@ -33,7 +34,7 @@ import { Checks } from '../lib/checks.ts';
 import { onPath } from '../lib/desktop.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
-import { NO_WEBCODECS_AUDIO_JS } from '../lib/page.ts';
+import { loseOpusOnce, NO_WEBCODECS_AUDIO_JS } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 // What WebKit's mock microphone mostly carries; it takes no file of its own.
@@ -142,7 +143,7 @@ function toneFile(): string {
     return wav;
 }
 
-async function transportBlock(host: Host, res: Checks, mode: string, wasm: boolean, fixedRate: boolean, engine: 'chromium' | 'webkit'): Promise<void> {
+async function transportBlock(host: Host, res: Checks, mode: string, wasm: boolean, fixedRate: boolean, engine: 'chromium' | 'webkit', lost: boolean): Promise<void> {
     const wav = toneFile();
     unloadLeftMic();
     const { url } = await host.start({ label: res.block, mode });
@@ -153,11 +154,19 @@ async function transportBlock(host: Host, res: Checks, mode: string, wasm: boole
             page.on('console', (m) => said.push(m.text()));
             res.check('stream up', Boolean(await waitVideo(page, mode)));
             const before = sources().filter((s) => s.endsWith(VIRTUAL_MIC));
+            // The speakers' worker has the codec: the request that fails is the microphone's
+            if (lost) for (const until = Date.now() + 10_000; !said.some((t) => t.includes('decodes on libopus in WASM')) && Date.now() < until;) await sleep(100);
+            const failed = lost ? await loseOpusOnce(page.context()) : null;
             await toggle(page, true);
             res.check('microphone reports active', await waitStatus(page, true), JSON.stringify(await statuses(page)));
             const aboutMic = (): string[] => said.filter((t) => t.includes('icrophone')).slice(0, 3);
             if (fixedRate) res.check("the capture fell back on the engine's rate and resamples", said.some((t) => t.includes('resampled to 24 kHz')), aboutMic());
-            if (wasm) res.check('the encode worker fell back on libopus in WASM', said.some((t) => t.includes('Microphone encodes Opus on libopus in WASM')), aboutMic());
+            if (wasm) {
+                const fellBack = (): boolean => said.some((t) => t.includes('Microphone encodes Opus on libopus in WASM'));
+                for (const until = Date.now() + 10_000; !fellBack() && Date.now() < until;) await sleep(100);
+                res.check('the encode worker fell back on libopus in WASM', fellBack(), aboutMic());
+            }
+            if (failed) res.check('the first request for the codec failed', failed() === 1, failed());
             const source = await virtualMicSource();
             res.check('virtual microphone source provisioned on first mic data', source !== null && before.length === 0, `${source ?? 'None'} (before: ${JSON.stringify(before)})`);
             if (source) {
@@ -208,10 +217,11 @@ async function lockedBlock(host: Host, res: Checks): Promise<void> {
     }
 }
 
-const BLOCKS: Record<string, { mode: string; wasm: boolean; rate: boolean; engine: 'chromium' | 'webkit' }> = {
+const BLOCKS: Record<string, { mode: string; wasm: boolean; rate: boolean; engine: 'chromium' | 'webkit'; lost?: boolean }> = {
     websockets: { mode: 'websockets', wasm: false, rate: false, engine: 'chromium' },
     'websockets-wasm': { mode: 'websockets', wasm: true, rate: false, engine: 'chromium' },
     'websockets-wasm-webkit': { mode: 'websockets', wasm: true, rate: false, engine: 'webkit' },
+    'websockets-wasm-lost': { mode: 'websockets', wasm: true, rate: false, engine: 'chromium', lost: true },
     'websockets-rate': { mode: 'websockets', wasm: false, rate: true, engine: 'chromium' },
     webrtc: { mode: 'webrtc', wasm: false, rate: false, engine: 'chromium' },
 };
@@ -220,14 +230,14 @@ for (const which of [...Object.keys(BLOCKS), 'locked']) {
     test(which, async () => {
         const b = BLOCKS[which];
         const name = which === 'locked' ? 'microphone-audio-locked'
-            : `microphone-audio-${b.mode}${b.wasm ? '-wasm' : ''}${b.rate ? '-rate' : ''}${b.engine === 'chromium' ? '' : `-${b.engine}`}`;
+            : `microphone-audio-${b.mode}${b.wasm ? '-wasm' : ''}${b.lost ? '-lost' : ''}${b.rate ? '-rate' : ''}${b.engine === 'chromium' ? '' : `-${b.engine}`}`;
         const res = new Checks(name);
         const host = new Host(suiteOf(import.meta.filename));
         try {
             const missing = ['pactl', 'parec'].find((tool) => onPath(tool) === null);
             if (missing) res.skip('the suite', `${missing} is not installed`);
             else if (which === 'locked') await lockedBlock(host, res);
-            else await transportBlock(host, res, b.mode, b.wasm, b.rate, b.engine);
+            else await transportBlock(host, res, b.mode, b.wasm, b.rate, b.engine, b.lost === true);
         } finally {
             await host.close();
         }

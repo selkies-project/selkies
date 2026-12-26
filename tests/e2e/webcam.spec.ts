@@ -27,6 +27,7 @@ import type { Engine } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host, runtimeDir } from '../lib/host.ts';
+import { launchMic } from '../lib/microphone.ts';
 import { wireHookJs } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 import {
@@ -688,6 +689,49 @@ async function ondemandBlock(host: Host, res: Checks): Promise<void> {
     }
 }
 
+// Counts the page's camera requests, and ends the last camera's track the way
+// the engine does once the device is gone.
+const UNPLUG_JS = `(() => {
+  const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  window.__camAsked = 0;
+  navigator.mediaDevices.getUserMedia = async (want) => {
+    window.__camAsked++;
+    const stream = await ask(want);
+    const [track] = stream.getVideoTracks();
+    window.__unplug = () => { track.stop(); track.dispatchEvent(new Event('ended')); };
+    return stream;
+  };
+  window.__camStatus = [];
+  window.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'sidebarButtonStatusUpdate' && e.data.webcam !== undefined) window.__camStatus.push(!!e.data.webcam);
+  });
+})()`;
+
+/** A camera that goes away reports the webcam off, and the control turns on the one that comes back. */
+async function unpluggedBlock(host: Host, res: Checks): Promise<void> {
+    for (const mode of ['websockets', 'webrtc']) {
+        const { url } = await start(host, `unplugged-${mode}`, mode, env({}));
+        const [browser, page, errors] = await launchMic(url, mode);
+        try {
+            await page.context().grantPermissions(['camera']);
+            res.check(`${mode}: stream up`, Boolean(await waitVideo(page, mode)));
+            await js(page, UNPLUG_JS);
+            await toggle(page, true);
+            res.check(`${mode}: webcam reports active`, await waitStatus(page, true), await statusText(page));
+            await js(page, 'window.__unplug()');
+            res.check(`${mode}: an ended camera reports the webcam off`, await waitStatus(page, false, 5), await statusText(page));
+            await toggle(page, true);
+            res.check(`${mode}: the control turns it on again`, await waitStatus(page, true, 5), await statusText(page));
+            const asked = await js(page, 'window.__camAsked');
+            res.check(`${mode}: the camera was asked for once each time`, asked === 2, asked);
+            res.check(`${mode}: no page errors`, errors.length === 0, errors.join('; ').slice(0, 200));
+        } finally {
+            await browser.close();
+            await host.stop();
+        }
+    }
+}
+
 const BLOCKS: Record<string, [string, (host: Host, res: Checks) => Promise<void>]> = {
     websockets: ['webcam-websockets', (h, res) => transportBlock(h, res, 'websockets')],
     webrtc: ['webcam-webrtc', (h, res) => transportBlock(h, res, 'webrtc')],
@@ -703,6 +747,18 @@ const BLOCKS: Record<string, [string, (host: Host, res: Checks) => Promise<void>
     encoderpref: ['webcam-encoderpref', encoderprefBlock],
     fullcolor: ['webcam-fullcolor', fullcolorBlock],
 };
+
+// The engine's own fake camera, which no interposer has to be built for.
+test('unplugged', async () => {
+    const res = new Checks('webcam-unplugged');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await unpluggedBlock(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 for (const [which, [block, run]] of Object.entries(BLOCKS)) {
     test(which, async () => {

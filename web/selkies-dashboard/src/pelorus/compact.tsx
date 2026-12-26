@@ -30,12 +30,13 @@
 import * as React from "react";
 import { ArrowUp, ChevronRight, ExternalLink, Loader2, Square, SquarePen } from "lucide-react";
 import { cn } from "cn";
-import { t } from "@/i18n";
+import { t, tn } from "@/i18n";
 import { listModels, type ModelConfig } from "@/pelorus/api";
 import { conversationFor, describeCall, type Exchange } from "@/pelorus/conversation";
 import { useFollowEnd } from "@/pelorus/follow";
 import { unseal, useHeld } from "@/pelorus/keys";
 import { Inline, Markdown } from "@/pelorus/markdown";
+import { isSendKey, useDraft } from "@/pelorus/prompt";
 
 interface PelorusCompactProps {
   /** The API's address, the prefixed `/api/pelorus`. */
@@ -62,7 +63,7 @@ function CompactExchange({ exchange }: { exchange: Exchange }) {
           <button type="button" className="flex items-center gap-1 self-start rounded px-1 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
             aria-expanded={shown} onClick={() => setOpen(!shown)}>
             <ChevronRight className={cn("size-3 transition-transform", shown && "rotate-90")} />
-            {t("pelorus.steps", { count: exchange.steps.length })}
+            {tn("pelorus.steps", exchange.steps.length)}
             {exchange.running && <Loader2 className="size-3 animate-spin" />}
           </button>
           {shown && (
@@ -106,7 +107,7 @@ function CompactExchange({ exchange }: { exchange: Exchange }) {
 export function PelorusCompact({ base, popoutHref }: PelorusCompactProps) {
   const conversation = conversationFor(base);
   const { exchanges, running } = React.useSyncExternalStore(conversation.subscribe, conversation.read);
-  const [prompt, setPrompt] = React.useState("");
+  const [prompt, setPrompt] = useDraft(conversation);
   const [config, setConfig] = React.useState<ModelConfig | undefined>();
   const held = useHeld(config?.sealed ?? "");
   const { scroller, content, stick } = useFollowEnd(exchanges);
@@ -162,7 +163,7 @@ export function PelorusCompact({ base, popoutHref }: PelorusCompactProps) {
           className="max-h-none! min-h-0! w-full resize-none! border-0! bg-transparent! px-2.5! pt-2! pb-0.5! font-sans! text-[13px]! leading-[18px]! text-foreground shadow-none! outline-none placeholder:text-muted-foreground"
           onChange={(event) => setPrompt(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            if (isSendKey(event.nativeEvent)) {
               event.preventDefault();
               void send();
             }

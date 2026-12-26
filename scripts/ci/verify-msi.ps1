@@ -65,6 +65,9 @@ Invoke-Installer "/i `"$first`""
 foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
 Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'
+Invoke-Installer "/i `"$first`" ADDLOCAL=Service"
+$path = (Get-Installed).PathName
+Assert ($path -notmatch '--public') "the service alone answers this computer alone: $path"
 Invoke-Installer "/x `"$first`""
 Assert-Gone
 
@@ -74,6 +77,7 @@ Assert ($service.State -eq 'Running') 'the service runs'
 Assert ($service.PathName.StartsWith("`"$folder\selkies.exe`" ")) "its path is quoted: $($service.PathName)"
 $rules = Get-Rules
 Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
+Assert ($service.PathName -match ' --public --enable-https ') 'the service beside them answers other computers, over HTTPS'
 foreach ($rule in $rules) {
     $program = ($rule | Get-NetFirewallApplicationFilter).Program
     Assert ($rule.Profile -eq 'Private' -and $rule.Direction -eq 'Inbound' -and $program -eq "$folder\selkies.exe") `
@@ -106,6 +110,8 @@ Invoke-Installer "/i `"$first`"" 1603
 Assert ((Get-Installed).State -eq 'Running') 'an older version is refused and changes nothing'
 Invoke-Installer "/i `"$second`" REMOVE=Service"
 Assert ($null -eq (Get-Installed)) 'the service alone is removed'
+Invoke-Installer "/i `"$second`" ADDLOCAL=Service"
+Assert ((Get-Installed).PathName -match ' --public --enable-https ') 'one made beside rules that are there answers other computers too'
 # What a server started by hand leaves: a rule Windows made as it asked, which has the path in lower
 # case, and what is kept of the user
 $rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe".ToLower(); Direction = 'Inbound'; Action = 'Block' }

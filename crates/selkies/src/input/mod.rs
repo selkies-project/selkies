@@ -14,7 +14,9 @@
 //! cooldowns that re-probe the top rung rather than latching into a fallback:
 //!
 //! - Wayland keyboard: the compositor seat keymap ([`wayland_keymap::WaylandKeymapOwner`]),
-//!   then the in-process `zwp_virtual_keyboard` client pixelflux runs, then the keysyms of
+//!   then the in-process `zwp_virtual_keyboard` client pixelflux runs, then on a host capture
+//!   of a Mutter that takes `SetKeymap` the host's own keymap with spare keys bound to what its
+//!   layout lacks, typed over EIS (pixelflux's `wayland::eiclient`), then the keysyms of
 //!   KWin's `org_kde_kwin_fake_input` (version 6), which KWin presses on its own keymap's keys
 //!   or a temporary one's, then a data-control clipboard paste, which only a toolkit honoring
 //!   the paste chord takes: the whole text without the fake input, else only the characters

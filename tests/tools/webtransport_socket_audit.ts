@@ -268,6 +268,12 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
     await outcome(offered, Mute),
     await outcome(offered, undefined),
   ].join() === 'unreached,none,blocked,blocked');
+
+  const timeout = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
+  Reflect.deleteProperty(AbortSignal, 'timeout');
+  const without = await outcome(offered, Session);
+  if (timeout) Object.defineProperty(AbortSignal, 'timeout', timeout);
+  check('a browser without AbortSignal.timeout gets its session', without === 'opened', without);
 }
 
 {

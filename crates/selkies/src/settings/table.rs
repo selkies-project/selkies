@@ -611,7 +611,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "manual_width",
         kind: Kind::Int,
         default: "0",
-        help: "Lock width to a fixed value. Setting this forces manual resolution mode.",
+        help: "Lock width to a fixed value. Setting this forces manual resolution mode. H.264 over WebRTC shows in Chromium up to 4096x2304 (36,864 macroblocks) only.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -738,6 +738,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Bool,
         default: "True",
         help: "Whether the page puts what the session copies on the browser's clipboard, where the page holds no pick of its own: the dashboard's \"Receive from session\" switch starts there. Clients may override per user unless the value is locked, which also hides the switch. `enable_clipboard` still bounds the direction: a direction it refuses stays closed whatever this says.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "clipboard_crlf",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Send text copied on Windows to the session with the CRLF line ends Windows keeps it with. By default it arrives with LF, as programs on a Linux desktop write it: a terminal runs an empty line after each CRLF, and an editor shows the carriage return. A Windows guest's programs need the CRLF, so selkies qemu turns this on; turn it off there for a Linux guest. Text copied on any other system is sent as it is either way.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1409,7 +1423,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "audio_device_name",
         kind: Kind::Str,
         default: "output.monitor",
-        help: "Audio device name for pcmflux capture.",
+        help: "Audio device name for pcmflux capture. Unset by default on Windows, which records what every playback device plays, or what the default one plays before Windows 11 and with surround sound; the endpoint ID of one records that one alone.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3358,6 +3372,10 @@ impl Settings {
 
     pub fn clipboard_seamless(&self) -> BoolSetting {
         self.bool_setting("clipboard_seamless")
+    }
+
+    pub fn clipboard_crlf(&self) -> BoolSetting {
+        self.bool_setting("clipboard_crlf")
     }
 
     pub fn keyboard_shortcuts(&self) -> BoolSetting {

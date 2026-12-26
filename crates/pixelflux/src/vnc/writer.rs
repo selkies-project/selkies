@@ -89,6 +89,8 @@ pub struct Peer {
     pacing: Mutex<Pacing>,
     clipboard: Mutex<Clipboard>,
     sizing: Mutex<Sizing>,
+    /// The server may send its pointer with transparency.
+    alpha_cursor: bool,
     /// When the picture last changed, on the capture clock.
     pub changed_ns: AtomicI64,
     /// The picture changed several times within a second.
@@ -136,6 +138,15 @@ struct Sizing {
 }
 
 impl Peer {
+    /// The server whose screen has `name`. QEMU sends a pointer with transparency with its red and
+    /// blue exchanged, so it is asked for the one with a mask alone.
+    pub fn named(name: &str) -> Self {
+        Self {
+            alpha_cursor: !name.starts_with("QEMU"),
+            ..Self::default()
+        }
+    }
+
     fn sizing(&self) -> MutexGuard<'_, Sizing> {
         self.sizing.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -385,7 +396,7 @@ fn write(
         Outbound::Continuous => message::continuous_updates(width, height),
         Outbound::Fence(fence) => message::fence(fence),
         Outbound::Encodings => {
-            to.write_all(&message::set_encodings(draws_cursor))?;
+            to.write_all(&message::set_encodings(draws_cursor, peer.alpha_cursor))?;
             // The pointer has to come off the picture, or onto it.
             message::update_request(false, width, height)
         }

@@ -99,19 +99,39 @@ export function resolutionScalingDpi(width: number, height: number): number {
 export const STREAM_SIDE_CAP = 4080;
 
 /**
- * `width` x `height` scaled by one factor so that neither side exceeds `cap`,
- * floored to whole pixels; a size within the cap comes back as it is. Both
- * sides scale together, so the stream keeps the window's aspect ratio.
+ * The 16x16 macroblocks an H.264 picture may hold over WebRTC: level 5.2's,
+ * as in 4096x2304. Chromium drops the headers of a larger one as they arrive
+ * in RTP, whatever its decoder takes, so the page would ask for key frames
+ * without end and show none.
+ */
+export const H264_RTP_MACROBLOCKS = 36864;
+
+/**
+ * `width` x `height` scaled by one factor so that neither side exceeds `cap`
+ * and the picture holds at most `macroblocks`, floored to whole pixels; a size
+ * within both comes back as it is. Both sides scale together, so the stream
+ * keeps the window's aspect ratio.
  * @param width
  * @param height
  * @param cap The largest side, in the same units as the size.
+ * @param macroblocks The most 16x16 blocks, a partial one counted whole; for a size in stream pixels.
  * @returns The width and the height.
  */
-export function capStreamSize(width: number, height: number, cap: number = STREAM_SIDE_CAP): [number, number] {
-  const scale = Math.min(1, cap / width, cap / height);
-  if (!(scale < 1)) return [width, height];
+export function capStreamSize(width: number, height: number, cap: number = STREAM_SIDE_CAP,
+                              macroblocks = Infinity): [number, number] {
+  let scale = Math.min(1, cap / width, cap / height);
   // The 1e-9 epsilon keeps `width * (cap / width)` from landing 1 ULP below
   // `cap` (e.g. 4079.9999999999995 -> 4079) and dropping an alignment step.
+  const blocks = (side: number): number => Math.ceil(Math.floor(side * scale + 1e-9) / 16);
+  if (blocks(width) * blocks(height) > macroblocks) {
+    scale = Math.min(scale, Math.sqrt(macroblocks * 256 / (width * height)));
+    // The area fits by now and its partial blocks may not: down to the next
+    // scale at which either side gives up a block.
+    while (blocks(width) * blocks(height) > macroblocks) {
+      scale = Math.max((blocks(width) - 1) * 16 / width, (blocks(height) - 1) * 16 / height);
+    }
+  }
+  if (!(scale < 1)) return [width, height];
   return [
     Math.min(cap, Math.floor(width * scale + 1e-9)),
     Math.min(cap, Math.floor(height * scale + 1e-9)),
@@ -119,26 +139,29 @@ export function capStreamSize(width: number, height: number, cap: number = STREA
 }
 
 /**
- * Scales CSS dimensions down together when `density` times either side exceeds
- * `cap`, capping in stream pixels first so fractional densities do not lose
- * stream pixels to an early CSS floor, then dividing back to CSS pixels.
+ * Scales CSS dimensions down together when `density` times the size exceeds
+ * `cap` on either side or `macroblocks`, capping in stream pixels first so
+ * fractional densities do not lose stream pixels to an early CSS floor, then
+ * dividing back to CSS pixels.
  * @param width Uncapped CSS width.
  * @param height Uncapped CSS height.
  * @param density Stream pixels per CSS pixel (`streamDensity()`).
  * @param cap Maximum stream side in pixels.
- * @returns The CSS width and height whose scaled size fits within `cap`.
+ * @param macroblocks The most macroblocks of the stream (`capStreamSize`).
+ * @returns The CSS width and height whose scaled size fits within both.
  */
 export function capCssForStream(
   width: number,
   height: number,
   density: number,
   cap: number = STREAM_SIDE_CAP,
+  macroblocks = Infinity,
 ): [number, number] {
   if (!(density > 0) || !(width > 0 && height > 0)) return [width, height];
   const rawW = width * density;
   const rawH = height * density;
-  if (rawW <= cap && rawH <= cap) return [width, height];
-  const [cappedW, cappedH] = capStreamSize(rawW, rawH, cap);
+  const [cappedW, cappedH] = capStreamSize(rawW, rawH, cap, macroblocks);
+  if (cappedW === rawW && cappedH === rawH) return [width, height];
   // The epsilon keeps a `(px / density) * density` round-trip from landing
   // 1 ULP below `cappedW` / `cappedH` and dropping an alignment step.
   return [(cappedW + 1e-9) / density, (cappedH + 1e-9) / density];

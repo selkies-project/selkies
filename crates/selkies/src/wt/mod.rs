@@ -80,6 +80,9 @@ const PAGE_DATAGRAMS: usize = 64 * 1024;
 /// (`ws::client::SEND_STALL_SECONDS`).
 const IDLE: Duration = Duration::from_secs(10);
 const KEEP_ALIVE: Duration = Duration::from_secs(2);
+/// How many round trips after it was sent a packet counts as lost once a later one has arrived. The
+/// quarter is for paths that deliver out of order, as TCP allows them (RFC 8985).
+const LOST_AFTER: f32 = 1.25;
 /// How often a port in use is tried again, and after how long each time.
 const REBINDS: usize = 20;
 const REBIND_AFTER: Duration = Duration::from_millis(100);
@@ -210,6 +213,11 @@ fn transport(path: Arc<Path>) -> quinn::TransportConfig {
         // that drops large packets and shrinks them, and what the page then asks for again, cut to
         // the larger size, fits none.
         .mtu_discovery_config(None)
+        // Time alone tells a lost packet from a late one. By count, three later ones having arrived,
+        // each packet of a frame that others of it overtake would be lost: they leave together. The
+        // window and the parity would then answer to a loss the path does not have.
+        .packet_threshold(u32::MAX)
+        .time_threshold(LOST_AFTER)
         // The guess QUIC times a handshake by, its own being 333 ms: a packet lost of it is sent
         // again after three times as long, and a page waits little over a second for its session.
         .initial_rtt(Duration::from_millis(100))

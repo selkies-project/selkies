@@ -29,8 +29,9 @@ import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.t
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
 import { screenScopedKey } from "../../selkies-web-core/lib/screen-scaling.ts";
+import { storeItem } from "../../selkies-web-core/lib/page-storage.ts";
 
-export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
+export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName, storeItem };
 
 /**
  * Union of both streaming cores' `PER_DISPLAY_SETTINGS` lists so the

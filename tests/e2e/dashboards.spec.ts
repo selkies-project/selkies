@@ -15,7 +15,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Browser, BrowserContext, Locator, Page } from '@playwright/test';
+import type { Browser, BrowserContext, Locator, Page, Route } from '@playwright/test';
 import { chromium, test } from '@playwright/test';
 
 import { BROWSER_ARGS, launchBrowser, launchChromium, type Engine } from '../lib/browsers.ts';
@@ -23,11 +23,12 @@ import { Checks } from '../lib/checks.ts';
 import {
     BAR_MENU_TRIGGERS, barCloseMenus, barClosePanel, barGamepadPanel, barMenuText, barOpenMenuItem, barShow, barTool, CHROME,
     closeDialogs, EDGE_BUTTON, EDGE_FAN, EDGE_MORE, edgeCloseFan, edgeFanOpen, edgeFanPage, edgeOpenFan, isEdge,
-    openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarMenuItem,
+    openBarSettingsTab, openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarMenuItem,
     sidebarMenuClose, sidebarOpen, sidebarSection, switchOn, waitChunk,
 } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { WIRE_TAP_JS } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
@@ -2503,6 +2504,575 @@ async function layoutToggleBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** A page of the sidebar layout whose messages to the server are kept (`sentKeys`), streaming. */
+const tappedSidebar = (host: Host, label: string, run: (page: Page) => Promise<void>): Promise<void> => tapped(host, label, 'default', run);
+
+/** The same in any layout. */
+async function tapped(host: Host, label: string, layout: string, run: (page: Page) => Promise<void>): Promise<void> {
+    const url = await dashboardServer(host, label, layout);
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await run(page);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+}
+
+/** The key messages the page has sent so far. */
+const sentKeys = (page: Page): Promise<string[]> =>
+    ev<string[]>(page, "(window.__wireSent || []).filter((d) => typeof d === 'string' && /^k[du],/.test(d))");
+
+/** The diagnostics dialog has the keyboard while it is open: Escape shuts it, and the session gets no key. */
+async function dialogKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('dialog-keys');
+    await tappedSidebar(host, 'dialog-keys', async (page) => {
+        await sidebarSection(page, 'Stats');
+        await page.locator('.sidebar button:has-text("Export diagnostics")').click();
+        const dialog = page.locator('[role="dialog"]');
+        await dialog.waitFor({ timeout: 5000 });
+        await sleep(500);
+        const mark = (await sentKeys(page)).length;
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Escape');
+        await sleep(800);
+        const sent = (await sentKeys(page)).slice(mark);
+        res.check('Escape shuts the diagnostics dialog', (await dialog.count()) === 0);
+        res.check('and no key pressed in it reaches the session', sent.length === 0, sent);
+    });
+    return res;
+}
+
+/** The drawer folded by its chord gives up the keyboard: the next key is the session's, and Tab finds nothing in it. */
+async function hiddenSidebarKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('hidden-sidebar-keys');
+    await tappedSidebar(host, 'hidden-sidebar-keys', async (page) => {
+        await sidebarOpen(page);
+        await page.locator('.sidebar-section-header').first().focus();
+        // Hears the chord after the client has, in the same task.
+        await ev(page, "window.addEventListener('keydown', (e) => { if (e.code === 'KeyM') window.__focusAtChord ??= document.activeElement?.id; }, true)");
+        await page.keyboard.press('Control+Shift+M');
+        const sliding = await ev<number>(page, "document.querySelector('.sidebar').getBoundingClientRect().right");
+        const mark = (await sentKeys(page)).length;
+        await page.keyboard.press('a');
+        await sleep(800);
+        const sent = (await sentKeys(page)).slice(mark);
+        const at = await ev<{ id: string; right: number; open: boolean }>(page,
+            "(() => { const s = document.querySelector('.sidebar'); return { id: document.activeElement?.id, right: s.getBoundingClientRect().right, open: s.classList.contains('is-open') }; })()");
+        res.check('the chord folds the drawer, which slides out', !at.open && sliding > 0 && at.right <= 0, [sliding, at]);
+        res.check('the next key reaches the session', sent.includes('kd,97') && sent.includes('ku,97'), sent);
+        res.check('the stream has the focus', at.id === 'overlayInput', at.id);
+        const atChord = await ev<string>(page, 'window.__focusAtChord');
+        res.check('from the chord on, before the drawer moves', atChord === 'overlayInput', atChord);
+        const reachable = await ev<boolean>(page,
+            "(() => { const b = document.querySelector('.sidebar-section-header'); b.focus(); return document.activeElement === b; })()");
+        res.check('nothing in the hidden drawer takes the focus', !reachable);
+        await page.keyboard.press('Control+Shift+M');
+        await sleep(800);
+        await page.locator('.sidebar-section-header').first().focus();
+        res.check('and the drawer opened again does', await ev<boolean>(page, "document.activeElement?.closest('.sidebar.is-open') !== null"));
+    });
+    return res;
+}
+
+/** The toolbar folded away, by its button or by the chord, leaves the keyboard to the session: it stays mounted behind its edge. */
+async function hiddenToolbarKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('hidden-toolbar-keys');
+    await tapped(host, 'hidden-toolbar-keys', 'wish', async (page) => {
+        const hide = page.locator('.toolbar button[aria-label="Hide toolbar"]');
+        /** What the letter typed right after `fold` puts on the wire. */
+        const typedAfter = async (fold: () => Promise<void>): Promise<string[]> => {
+            await fold();
+            const mark = (await sentKeys(page)).length;
+            await page.keyboard.press('a');
+            await sleep(800);
+            return (await sentKeys(page)).slice(mark);
+        };
+        const byButton = await typedAfter(async () => { await hide.click(); await sleep(500); });
+        res.check('hidden by its button, it leaves the next key to the session', byButton.includes('kd,97'), byButton);
+        await page.locator('.toolbar button[aria-label="Show toolbar"]').click();
+        await sleep(500);
+        await hide.focus();
+        res.check('shown again, its buttons take the focus', await ev<boolean>(page, "document.activeElement?.closest('.toolbar') !== null"));
+        const byChord = await typedAfter(() => page.keyboard.press('Control+Shift+M'));
+        res.check('and so by the chord, the key typed right after it', byChord.includes('kd,97'), byChord);
+    });
+    return res;
+}
+
+/** The stats' graphs go on past the history's cap, where a new sample pushes the oldest out and the length stays. */
+async function longStatsBlock(host: Host): Promise<Checks> {
+    const res = new Checks('long-stats');
+    await tappedSidebar(host, 'long-stats', async (page) => {
+        await sidebarSection(page, 'Stats');
+        await sleep(1500);
+        await ev(page, "(() => { const h = window.stream_stats.history; while (h.length < 600) h.push({ t: Date.now(), fps: h.length % 50, mbps: h.length % 7, rtt_ms: h.length % 9 }); })()");
+        await sleep(2500);
+        const lines = "[...document.querySelectorAll('.sidebar path[class*=\"series-1\"]')].map((p) => p.getAttribute('d'))";
+        const before = await ev<string[]>(page, lines);
+        await sleep(2500);
+        const after = await ev<string[]>(page, lines);
+        res.check('with ten minutes of history the graphs still move', before.length === 3 && before.every((d, i) => d !== after[i]),
+            [before.length, before.map((d, i) => d !== after[i])]);
+    });
+    return res;
+}
+
+/**
+ * Answers the file manager's listings in the server's place: a folder that
+ * cannot be read, one that takes two seconds, one that takes as long to fail,
+ * and one named like a member of every object.
+ */
+async function standInFolders(page: Page): Promise<void> {
+    const entry = (path: string, dir: boolean) => ({ name: path.split('/').at(-1), path, is_dir: dir, size: dir ? null : 1, mtime: '2026-01-01T00:00:00Z' });
+    await page.route('**/api/file-manager/browse**', async (route) => {
+        const path = new URL(route.request().url()).searchParams.get('path') ?? '';
+        if (path === 'locked') return route.fulfill({ status: 403, json: { status: 'error', message: 'Permission denied' } });
+        if (path === 'slow' || path === 'late') await sleep(2000);
+        if (path === 'late') return route.fulfill({ status: 500, json: { status: 'error', message: 'Too late' } });
+        const entries = path ? [entry(`${path}/inside.txt`, false)] : ['locked', 'slow', 'late', 'constructor'].map((name) => entry(name, true));
+        return route.fulfill({ json: { status: 'ok', entries } });
+    });
+}
+
+/** Open the file manager's dialog from the sidebar. */
+async function openFileManager(page: Page): Promise<Locator> {
+    await sidebarSection(page, 'Files');
+    await page.locator('.sidebar button:has-text("Download Files")').click();
+    const dialog = page.locator('[role="dialog"]');
+    await dialog.getByRole('button', { name: 'locked' }).first().waitFor({ timeout: 5000 });
+    return dialog;
+}
+
+/** A folder that fails to list says so by itself: its parent lists again, in the file manager and in an application's prompt. */
+async function failedFolderBlock(host: Host): Promise<Checks> {
+    const res = new Checks('failed-folder');
+    await tappedSidebar(host, 'failed-folder', async (page) => {
+        await standInFolders(page);
+        const denied = page.locator('[role="dialog"]').getByText('Permission denied');
+        const manager = await openFileManager(page);
+        await manager.getByRole('button', { name: 'locked' }).first().click();
+        await denied.waitFor({ timeout: 5000 });
+        await manager.getByRole('button', { name: 'Go back' }).click();
+        await sleep(500);
+        res.check("the file manager's error goes with the folder it is about", (await denied.count()) === 0 && (await manager.getByText('slow').count()) > 0);
+        await manager.getByRole('button', { name: 'late' }).first().click();
+        await manager.getByRole('button', { name: 'Go back' }).click();
+        await manager.getByRole('button', { name: 'locked' }).first().click();
+        await sleep(2500);
+        res.check('and stays while another folder fails after it', (await denied.count()) === 1 && (await manager.getByText('Loading...').count()) === 0);
+        await page.keyboard.press('Escape');
+        await manager.waitFor({ state: 'detached', timeout: 5000 });
+        await post(page, { type: 'fileDialog', request: { id: 'e2e', mode: 'open', title: '', name: '', multiple: false, directory: false, accept: [], accept_label: '' } });
+        await page.getByRole('button', { name: 'Session files' }).click();
+        await page.getByRole('option', { name: 'locked/' }).click();
+        await denied.waitFor({ timeout: 5000 });
+        await page.getByRole('button', { name: 'Up', exact: true }).click();
+        await sleep(500);
+        res.check('the prompt lists the folder above one that failed', (await denied.count()) === 0 && (await page.getByRole('option').count()) === 4);
+    });
+    return res;
+}
+
+/** A folder still on its way reads as loading, not as empty, and a folder named like a member of every object lists as any other. */
+async function folderLoadingBlock(host: Host): Promise<Checks> {
+    const res = new Checks('folder-loading');
+    await tappedSidebar(host, 'folder-loading', async (page) => {
+        await standInFolders(page);
+        const manager = await openFileManager(page);
+        await manager.getByRole('button', { name: 'slow' }).first().click();
+        await sleep(500);
+        res.check('a folder on its way shows as loading', (await manager.getByText('Loading...').count()) === 1 && (await manager.getByText('This folder is empty.').count()) === 0);
+        await manager.getByText('inside.txt').waitFor({ timeout: 5000 });
+        await manager.getByRole('button', { name: 'Go back' }).click();
+        await manager.getByRole('button', { name: 'constructor' }).first().click();
+        await sleep(800);
+        res.check('a folder named constructor lists', (await manager.getByText('inside.txt').count()) === 1, await page.locator('#dashboard-root > *').count());
+    });
+    return res;
+}
+
+/** The browser's audio devices as the page finds them: `__plug` connects one, `__unplug` takes one away, `__allow` grants what the prompt was dismissed for. */
+const AUDIO_DEVICES_JS = `(() => {
+    const listed = ['Desk']; let allowed = false; let asked = 0;
+    const devices = navigator.mediaDevices;
+    const named = () => listed.flatMap((name) => ['audioinput', 'audiooutput'].map((kind) =>
+        ({ kind, groupId: '', deviceId: allowed ? name + kind : '', label: allowed ? name + ' ' + kind : '' })));
+    devices.getUserMedia = () => { asked++; return allowed ? Promise.resolve(new MediaStream()) : Promise.reject(new DOMException('dismissed', 'NotAllowedError')); };
+    devices.enumerateDevices = () => Promise.resolve(named());
+    window.__allow = () => { allowed = true; };
+    window.__plug = (name) => { listed.push(name); devices.dispatchEvent(new Event('devicechange')); };
+    window.__unplug = (name) => { listed.splice(listed.indexOf(name), 1); devices.dispatchEvent(new Event('devicechange')); };
+    window.__asked = () => asked;
+})();`;
+
+/** The audio pickers follow the devices: a permission given after a dismissed prompt, and a headset connected later, with no further prompt. */
+async function audioDevicesBlock(host: Host): Promise<Checks> {
+    const res = new Checks('audio-devices');
+    await tappedSidebar(host, 'audio-devices', async (page) => {
+        await ev(page, AUDIO_DEVICES_JS);
+        await sidebarSection(page, 'Audio');
+        const input = page.locator('#audioInputSelect');
+        await sleep(500);
+        res.check('a dismissed prompt leaves the pickers disabled', await input.isDisabled());
+        await ev(page, 'window.__allow()');
+        await sidebarSection(page, 'Audio', false);
+        await sidebarSection(page, 'Audio');
+        await sleep(500);
+        const options = (): Promise<string[]> => input.locator('option').allTextContents();
+        res.check('the panel opened again after the permission lists the devices', !(await input.isDisabled()) && (await options()).some((o) => o.startsWith('Desk')), await options());
+        await ev(page, "window.__plug('Headset')");
+        await sleep(500);
+        res.check('a headset connected while it is open is listed', (await options()).some((o) => o.startsWith('Headset')), await options());
+        await ev(page, "window.__unplug('Headset')");
+        await sleep(500);
+        res.check('and one taken away is not', !(await options()).some((o) => o.startsWith('Headset')), await options());
+        const asked = await ev<number>(page, 'window.__asked()');
+        res.check('and the microphone was asked for once', asked === 1, asked);
+    });
+    return res;
+}
+
+/** Fills a store of the page until it takes nothing more, before any script of the page runs. */
+const fullStorageJs = (store: 'localStorage' | 'sessionStorage'): string => `if (!${store}.getItem('fill0')) {
+    for (let size = 1 << 20, n = 0; size >= 1; ) {
+        try { ${store}.setItem('fill' + n, 'x'.repeat(size)); n++; } catch { size >>= 1; }
+    }
+}`;
+/** Firefox's preferences with cookies blocked, where both stores throw as they are read. */
+const NO_STORAGE_PREFS = { 'network.cookie.cookieBehavior': 2 };
+
+/**
+ * A browser without storage to give keeps the dashboard, and a switch in it
+ * reaches the server: one whose store is full, or `refused`, Firefox with
+ * cookies blocked, where `localStorage` throws as it is read.
+ */
+async function noStorageBlock(host: Host, layout: string, refused = false): Promise<Checks> {
+    const name = `${refused ? 'refused' : 'full'}-storage-${layout}`;
+    const res = new Checks(name);
+    const url = await dashboardServer(host, name, layout, 'websockets', { SELKIES_RATE_CONTROL_MODE: 'crf' });
+    try {
+        const browser = refused ? await launchBrowser('firefox', NO_STORAGE_PREFS) : await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            if (!refused) await ctx.addInitScript({ content: fullStorageJs('localStorage') });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await sleep(5000);
+            const taken = await ev<string>(page, "(() => { try { localStorage.setItem('probe', 'x'.repeat(4096)); return localStorage.getItem('probe') ? 'kept' : 'lost'; } catch (e) { return e.name; } })()");
+            const chrome = await page.locator(CHROME).count();
+            res.check('the dashboard stays on the page', chrome > 0, [chrome, taken]);
+            if (layout === 'default' && chrome) {
+                await sidebarSection(page, 'Video');
+                await page.locator('#usePaintOverQualityToggle').click();
+                await sleep(1500);
+                const sent = await ev<string[]>(page, "(window.__wireSent || []).filter((d) => typeof d === 'string' && d.startsWith('SETTINGS,') && d.includes('use_paint_over_quality'))");
+                res.check('and a switch applies', sent.at(-1)?.includes('"use_paint_over_quality":false') === true, sent.at(-1)?.slice(0, 200));
+            }
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/**
+ * A browser without storage to give (`refused`, or full) and the reloads a
+ * page asks for itself: one whose requests stay 401 stops after two, and one
+ * that starts the transport the server does not serve turns to the other.
+ */
+async function reloadWithoutStorageBlock(host: Host, refused: boolean): Promise<Checks> {
+    const name = `${refused ? 'refused' : 'full'}-storage-reload`;
+    const res = new Checks(name);
+    const url = await dashboardServer(host, name, 'default', 'webrtc');
+    const browser = refused ? await launchBrowser('firefox', NO_STORAGE_PREFS) : await launchChromium();
+    /** Opens a page whose question for the server's transport is answered as `status` says, and lists the transport each of its loads starts. */
+    const open = async (ctx: BrowserContext, status: (route: Route) => Promise<void>): Promise<{ modes: string[]; close: () => Promise<void> }> => {
+        if (!refused) for (const store of ['localStorage', 'sessionStorage'] as const) await ctx.addInitScript({ content: fullStorageJs(store) });
+        await ctx.route('**/api/status', status);
+        const page = await ctx.newPage();
+        const modes: string[] = [];
+        page.on('console', (m) => {
+            const mode = /Streaming mode determined to be: (\w+)/.exec(m.text());
+            if (mode) modes.push(mode[1]);
+        });
+        await page.goto(url, { waitUntil: 'commit' });
+        return { modes, close: () => ctx.close() };
+    };
+    try {
+        const asking = await modeContext(browser, 'webrtc');
+        await asking.addInitScript({ content: "addEventListener('load', () => setTimeout(() => fetch('api/status'), 1000))" });
+        const walled = await open(asking, (route) => route.fulfill({ status: 401 }));
+        await sleep(15_000);
+        const loads = walled.modes.length;
+        await sleep(3000);
+        res.check('a page whose requests stay 401 reloads twice and stops', loads === 3 && walled.modes.length === 3, walled.modes);
+        await walled.close();
+        const other = await open(await browser.newContext(), (route) => route.abort());
+        for (const until = Date.now() + 20_000; Date.now() < until && other.modes.at(-1) !== 'webrtc';) await sleep(250);
+        await sleep(5000);
+        res.check('a page that starts the other transport turns to the one served', other.modes.join() === 'websockets,webrtc', other.modes);
+        await other.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+/** The origin the plain HTTP check opens the page under, which no browser takes for a secure one as it does localhost. */
+const PLAIN_HOST = 'plain.test';
+
+/**
+ * The copy buttons on a page served over plain HTTP, where the browser has no
+ * clipboard interface: a sharing link and the diagnostics' JSON land on the
+ * clipboard, and a copy the browser refuses says so.
+ */
+async function plainHttpCopyBlock(host: Host): Promise<Checks> {
+    const res = new Checks('copy-plain-http');
+    const url = await dashboardServer(host, 'copy-plain-http', 'default', 'websockets', { SELKIES_ENABLE_SHARING: 'true' });
+    try {
+        const browser = await launchChromium([`--host-resolver-rules=MAP ${PLAIN_HOST} 127.0.0.1`]);
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(url).origin });
+            // The clipboard is the browser's, so a page of a secure origin reads what the plain one copied.
+            const reader = await ctx.newPage();
+            await reader.route('**/*', (route) => route.fulfill({ contentType: 'text/html', body: '<p>reader</p>' }));
+            await reader.goto(url);
+            const copied = async (page: Page): Promise<string> => {
+                await reader.bringToFront();
+                const text = await reader.evaluate(() => navigator.clipboard.readText());
+                await page.bringToFront();
+                return text;
+            };
+            const page = await ctx.newPage();
+            await page.goto(url.replace(/\/\/[^:/]+/, `//${PLAIN_HOST}`), { waitUntil: 'load' });
+            await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
+            const plain = await ev<boolean>(page, 'isSecureContext === false && navigator.clipboard === undefined');
+            await sidebarSection(page, 'Sharing');
+            const link = page.locator('.sidebar .copy-button').first();
+            await link.click();
+            await sleep(500);
+            const shared = await copied(page);
+            res.check('a sharing link is copied', plain && shared.includes(PLAIN_HOST) && shared.endsWith('#shared'), [plain, shared]);
+            await sidebarSection(page, 'Stats');
+            await page.locator('.sidebar button:has-text("Export diagnostics")').click();
+            const json = page.locator('[role="dialog"] button:has-text("Copy JSON")');
+            await json.click({ timeout: 15_000 });
+            const said = await page.locator('[role="dialog"] button:has-text("Copied")').count();
+            await sleep(500);
+            const bundle = await copied(page);
+            const shown = await page.locator('[role="dialog"] pre').innerText();
+            res.check('and so is the JSON in its dialog, which stays open', said === 1 && bundle.length > 100 && bundle === shown, [said, bundle.length, shown.length]);
+            await page.keyboard.press('Escape');
+            await sleep(500);
+            await ev(page, 'document.execCommand = () => false');
+            await sidebarSection(page, 'Sharing');
+            await link.click();
+            const failure = page.locator('[data-sonner-toast]:has-text("Copy Failed")');
+            res.check('a copy that is refused says so', await failure.first().waitFor({ timeout: 4000 }).then(() => true, () => false));
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/**
+ * Text typed in the clipboard box of a bar layout's menu goes to the session
+ * as the menu shuts, whatever shuts it.
+ */
+async function typedClipboardBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`typed-clipboard-${layout}`);
+    const url = await dashboardServer(host, `typed-clipboard-${layout}`, layout);
+    try {
+        const browser = await launchChromium();
+        try {
+            const page = await (await modeContext(browser, 'websockets')).newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await ev(page, "window.__uiTexts = []; window.addEventListener('message', (e) => { if (e.data?.type === 'clipboardUpdateFromUI') window.__uiTexts.push(e.data.text); })");
+            const area = page.locator('#dashboardClipboardTextarea');
+            for (const [by, shut] of [
+                ['Escape', () => page.keyboard.press('Escape')],
+                ['a click outside', () => page.mouse.click(720, 700)],
+                ['the hotkey', () => page.keyboard.press('Control+Shift+M')],
+            ] as const) {
+                const text = `typed before ${by}`;
+                const open = await barOpenMenuItem(page, 'Clipboard');
+                await area.click();
+                await area.fill(text);
+                await shut();
+                await sleep(1000);
+                const [sent, left] = [await ev<string[]>(page, 'window.__uiTexts'), await area.count()];
+                res.check(`${by} sends the text typed in the box`, open && sent.at(-1) === text, [open, left, sent]);
+                await barCloseMenus(page);
+            }
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/** The sidebar's handle by keyboard: focusable, it opens and folds the drawer; pressed by the mouse, it leaves the stream its focus. */
+async function handleKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('handle-keys');
+    await tappedSidebar(host, 'handle-keys', async (page) => {
+        const handle = page.locator('.toggle-handle').first();
+        const open = async (): Promise<boolean> => (await page.locator('.sidebar.is-open').count()) > 0;
+        await ev(page, "document.getElementById('overlayInput').focus()");
+        await sidebarOpen(page);
+        await sidebarClose(page);
+        const mark = (await sentKeys(page)).length;
+        await page.keyboard.press('a');
+        await sleep(500);
+        res.check('after a click on the handle the keys go to the session', (await sentKeys(page)).slice(mark).includes('kd,97'));
+        await handle.focus();
+        const typed = (await sentKeys(page)).length;
+        await page.keyboard.press('Enter');
+        await sleep(500);
+        res.check('Enter on the handle opens the drawer', await open() && await handle.getAttribute('aria-expanded') === 'true');
+        await page.keyboard.press('Space');
+        await sleep(500);
+        res.check('Space folds it', !(await open()) && await handle.getAttribute('aria-expanded') === 'false');
+        const sent = (await sentKeys(page)).slice(typed);
+        res.check('and neither key reaches the session', sent.length === 0, sent);
+    });
+    return res;
+}
+
+/** The second screen's arrows by keyboard: each is named by its side, and Escape dismisses them without reaching the session. */
+async function secondScreenKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('second-screen-keys');
+    await tappedSidebar(host, 'second-screen-keys', async (page) => {
+        await ev(page, 'window.open = () => null');
+        await openScreenSettings(page, 'default');
+        await page.locator('.sidebar button:has-text("Add Screen")').click();
+        const arrows = page.locator('.screen-placement-overlay button');
+        await arrows.first().waitFor({ timeout: 5000 });
+        const names = await arrows.evaluateAll((all) => all.map((arrow) => arrow.getAttribute('aria-label')));
+        res.check('each arrow is named by its side', names.length > 0 && names.every((name) => ['Above', 'Below', 'Left', 'Right'].includes(name ?? '')), names);
+        const mark = (await sentKeys(page)).length;
+        res.check('the first has the focus', await arrows.first().evaluate((arrow) => arrow === document.activeElement));
+        await page.keyboard.press('Escape');
+        await sleep(500);
+        const sent = (await sentKeys(page)).slice(mark);
+        res.check('Escape dismisses them', await arrows.count() === 0);
+        res.check('and does not reach the session', sent.length === 0, sent);
+    });
+    // Asked from the edge button's fan, which stays open under them.
+    await tapped(host, 'second-screen-fan', 'edge', async (page) => {
+        await ev(page, 'window.open = () => null');
+        await barOpenMenuItem(page, 'Add a second screen');
+        const arrows = page.locator('.screen-placement-overlay button');
+        await arrows.first().waitFor({ timeout: 5000 });
+        await page.keyboard.press('Escape');
+        await sleep(500);
+        res.check('over the edge button\'s fan the first Escape dismisses them too', await arrows.count() === 0);
+    });
+    await tapped(host, 'second-screen-card', 'wish', async (page) => {
+        await ev(page, 'window.open = () => null');
+        const add = 'button:has-text("Add Screen")';
+        await openBarSettingsTab(page, 'Resolution', add);
+        await page.locator(add).first().click();
+        const arrows = page.locator('.screen-placement-overlay button');
+        await arrows.first().waitFor({ timeout: 5000 });
+        const open = await page.locator('[role="tab"]').count();
+        await page.keyboard.press('Escape');
+        await sleep(500);
+        res.check('and over the open settings card, which stays', open > 0 && await arrows.count() === 0 && await page.locator('[role="tab"]').count() === open, open);
+    });
+    return res;
+}
+
+/** The stats floating over a page of the toolbar layout, whose stream moves: `stored` holds the settings of its last visit. */
+async function floatingStats(host: Host, label: string, stored: Record<string, string>, run: (page: Page, panel: Locator) => Promise<void>): Promise<void> {
+    const url = await dashboardServer(host, label, 'wish', 'websockets', { SELKIES_VIDEO_STREAMING_MODE: 'true' });
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets', { hasTouch: true });
+            await ctx.addInitScript((items: Record<string, string>) => {
+                const prefix = (location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_');
+                for (const [key, value] of Object.entries(items)) localStorage.setItem(`${prefix}_${key}`, value);
+            }, { stats_strip: 'true', ...stored });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            const panel = page.locator('.stats-overlay');
+            await panel.waitFor({ timeout: 5000 });
+            await run(page, panel);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+}
+
+/** A drag of the floating stats that the system cancels has ended: the panel does not go after the next pointer. */
+async function dragCanceledBlock(host: Host): Promise<Checks> {
+    const res = new Checks('drag-canceled');
+    await floatingStats(host, 'drag-canceled', {}, async (page, panel) => {
+        const box = async (): Promise<{ x: number; y: number }> => {
+            const at = await panel.boundingBox();
+            return { x: Math.round(at?.x ?? -1), y: Math.round(at?.y ?? -1) };
+        };
+        const start = await box();
+        const cdp = await page.context().newCDPSession(page);
+        const at = { x: start.x + 6, y: start.y + 6 };
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: at.x + 200, y: at.y + 200 }] });
+        await sleep(300);
+        const dragged = await box();
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+        await sleep(300);
+        await page.mouse.move(1000, 700);
+        await page.mouse.move(1010, 710);
+        await sleep(300);
+        res.check('the touch drags the panel', dragged.x > start.x + 100 && dragged.y > start.y + 100, [start, dragged]);
+        const after = await box();
+        res.check('once canceled it stays where it was left', after.x === dragged.x && after.y === dragged.y, after);
+    });
+    return res;
+}
+
+/** The stats of a page whose frame rate matches the display's read the fps against that rate. */
+async function statsMatchDisplayBlock(host: Host): Promise<Checks> {
+    const res = new Checks('stats-match-display');
+    await floatingStats(host, 'stats-match-display', { framerate: 'display' }, async (page, panel) => {
+        // The page's own measurement of the display would replace the one posted here.
+        await page.waitForFunction('window.displayRefreshRate !== null', null, { timeout: 15_000 });
+        await ev(page, "window.postMessage({ type: 'displayRefresh', rate: 144 }, location.origin)");
+        await sleep(2500);
+        const gauge = panel.locator('svg[aria-label^="FPS:"]').first();
+        const shown = await gauge.evaluate((svg) => {
+            const end = (svg.querySelectorAll('path')[1]?.getAttribute('d') ?? '').split(' ').slice(-2).map(Number);
+            return { fps: Number.parseInt((svg.getAttribute('aria-label') ?? '').slice(5), 10), fill: (Math.atan2(end[1] - 20, end[0] - 20) + Math.PI) / Math.PI };
+        });
+        const whole = shown.fps / shown.fill;
+        res.check("the fps gauge's whole is the display's 144", Math.abs(whole - 144) < 12, [shown, Math.round(whole)]);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2539,6 +3109,22 @@ const RUNS: Record<string, Run> = {
     'dpi-resolution': perLayout(dpiForResolutionBlock),
     'second-screen': async (h) => [...await perLayout(secondScreenBlock)(h), await secondScreenAutoBlock(h, 'default')],
     layout: async (h) => [await layoutBlock(h)],
+    'dialog-keys': async (h) => [await dialogKeysBlock(h)],
+    'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
+    'hidden-toolbar-keys': async (h) => [await hiddenToolbarKeysBlock(h)],
+    'long-stats': async (h) => [await longStatsBlock(h)],
+    'audio-devices': async (h) => [await audioDevicesBlock(h)],
+    'full-storage': perLayout((h, l) => noStorageBlock(h, l)),
+    'refused-storage': async (h) => [await noStorageBlock(h, 'default', true)],
+    'copy-plain-http': async (h) => [await plainHttpCopyBlock(h)],
+    'typed-clipboard': async (h) => [await typedClipboardBlock(h, 'wish'), await typedClipboardBlock(h, 'edge')],
+    'storage-reload': async (h) => [await reloadWithoutStorageBlock(h, true), await reloadWithoutStorageBlock(h, false)],
+    'failed-folder': async (h) => [await failedFolderBlock(h)],
+    'folder-loading': async (h) => [await folderLoadingBlock(h)],
+    'handle-keys': async (h) => [await handleKeysBlock(h)],
+    'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
+    'drag-canceled': async (h) => [await dragCanceledBlock(h)],
+    'stats-match-display': async (h) => [await statsMatchDisplayBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));

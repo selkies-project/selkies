@@ -820,16 +820,17 @@ mod tests {
                 hardware: true,
                 codec: "h264",
                 stripes: 1,
-                encode_node: 1,
+                // Past any adapter a Windows has, whose name would stand here.
+                encode_node: 99,
                 ..Default::default()
             },
             renderer: None,
         };
         let info = stream_info_message(&report);
         let node = if cfg!(windows) {
-            "adapter 1"
+            "adapter 99"
         } else {
-            "/dev/dri/renderD129"
+            "/dev/dri/renderD227"
         };
         assert_eq!(info["encode_node"], node);
         assert_eq!(info["striped"], false);

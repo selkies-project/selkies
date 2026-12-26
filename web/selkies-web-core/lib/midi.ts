@@ -62,7 +62,7 @@ export interface Midi extends SettingToggle {
   permitted: () => void;
   /** Tells that the connection is gone, and with it all the server was told. */
   disconnected: () => void;
-  /** Gives the machine's inputs back as the core is torn down, and leaves the user's pick. */
+  /** Gives the machine's inputs back as the core is torn down or its session ends for good, and leaves the user's pick. */
   close: () => void;
 }
 

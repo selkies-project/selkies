@@ -410,13 +410,21 @@ impl WsService {
     /// back to back; so this asks only where the relay has not, and the relay waits for it.
     pub(crate) fn schedule_idr_for_page(&self, client: ClientId, display_id: &str) {
         self.deepen_references(display_id, false);
-        let relay = self
-            .reg
-            .lock()
-            .relays
-            .get(display_id)
-            .and_then(|group| group.get(&client).cloned());
+        let (relay, still) = {
+            let reg = self.reg.lock();
+            (
+                reg.relays
+                    .get(display_id)
+                    .and_then(|group| group.get(&client).cloned()),
+                reg.clients.get(&client).is_some_and(|c| c.still()),
+            )
+        };
         if relay.as_ref().is_some_and(|r| r.sync_pending()) {
+            // The still tiles start over with a key frame, and the relay's may have gone before the
+            // page said it lays them over its video (`_still,1`).
+            if still && let Some(capture) = self.capture_of(display_id) {
+                capture.request_still();
+            }
             return;
         }
         self.schedule_idr(display_id, KeyFrameCause::Page);
@@ -2053,6 +2061,8 @@ impl WsService {
         // What a page offers for the host's monitors: only where the displays are those.
         if self.deps.display.host_monitors() {
             payload.insert("server_os".into(), json!({"value": "windows"}));
+            // The numeric pad's keys are keys of their own there, whatever Num Lock says.
+            payload.insert("keypad_keys".into(), json!({"value": true}));
             let count = self.st.lock().host_monitor_count.unwrap_or(1);
             payload.insert("display_count".into(), json!({"value": count}));
         }

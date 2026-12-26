@@ -42,6 +42,51 @@ fn wire_codec(id: u8) -> Option<RtpCodec> {
     }
 }
 
+/// The 16x16 macroblocks and the side past which Chromium 155 and later drop an H.264 sequence
+/// header that arrives over RTP, whatever its decoder takes: level 5.2's.
+const H264_RTP_MACROBLOCKS: u32 = 36_864;
+const H264_RTP_SIDE: u32 = 8_688;
+
+/// Says once per size that a display's H.264 picture is larger than a browser shows over WebRTC. A
+/// page keeps its own requests within the bound; a size the operator or the screen fixes is streamed
+/// as it is, since the other codecs and transports show it.
+#[derive(Debug, Default)]
+pub struct SizeNotice {
+    said: Option<(u32, u32)>,
+}
+
+impl SizeNotice {
+    /// The line to log for a frame, header and all; `None` for one within the bound, one of another
+    /// codec, a delta frame, and a size already told.
+    pub fn check(&mut self, stripe: &[u8]) -> Option<String> {
+        let [0x04, kind, _, _, _, _, w1, w0, h1, h0, ..] = *stripe else {
+            return None;
+        };
+        if kind & 0x01 == 0 {
+            return None;
+        }
+        let (w, h) = (
+            u32::from(u16::from_be_bytes([w1, w0])),
+            u32::from(u16::from_be_bytes([h1, h0])),
+        );
+        let over = wire_codec(kind >> 4) == Some(RtpCodec::H264)
+            && (w.div_ceil(16) * h.div_ceil(16) > H264_RTP_MACROBLOCKS || w.max(h) > H264_RTP_SIDE);
+        if !over {
+            self.said = None;
+            return None;
+        }
+        if self.said.replace((w, h)) == Some((w, h)) {
+            return None;
+        }
+        Some(format!(
+            "an H.264 picture of {w}x{h} is larger than Chromium 155 and later show over WebRTC \
+             (4096x2304, {H264_RTP_MACROBLOCKS} macroblocks): a page there stays without a picture until \
+             the size is lowered (--manual-width and --manual-height, or the screen's own), another \
+             encoder is chosen, or the page streams over WebSockets"
+        ))
+    }
+}
+
 /// `(frame id, frame it predicts from)` as the sender's dependency descriptor reads it: `None`
 /// from an encoder that cannot say, `(id, None)` for a frame decoding on its own.
 pub fn dependency(frame_id: i32, reference: Reference) -> Option<(u16, Option<u16>)> {
@@ -161,6 +206,32 @@ mod tests {
         assert_eq!(codec(0x04, 4, &mut clock), Some(RtpCodec::Av1));
         assert_eq!(codec(0x04, 5, &mut clock), Some(RtpCodec::H265));
         assert_eq!(codec(0x03, 0, &mut clock), None);
+    }
+
+    #[test]
+    fn a_picture_too_large_for_h264_over_rtp_is_told_once_per_size() {
+        let mut notice = SizeNotice::default();
+        let mut told = |kind: u8, w: u16, h: u16| {
+            let ([w1, w0], [h1, h0]) = (w.to_be_bytes(), h.to_be_bytes());
+            let stripe = [0x04, kind, 0, 1, 0, 0, w1, w0, h1, h0, 0, 0, 0];
+            notice.check(&stripe).is_some()
+        };
+        // At the bound, a partial macroblock counted whole, then past it on the area.
+        assert!(!told(0x11, 4096, 2304));
+        assert!(!told(0x11, 4080, 2294));
+        assert!(told(0x11, 4096, 2306));
+        assert!(!told(0x11, 4096, 2306));
+        assert!(!told(0x10, 5120, 2880), "a delta frame");
+        assert!(told(0x11, 5120, 2880));
+        // A long, thin picture stops at the side.
+        assert!(!told(0x11, 8688, 64));
+        assert!(told(0x11, 8690, 64));
+        // The other codecs have no such bound; H.264 again is told again.
+        for kind in [0x21, 0x31, 0x41, 0x51] {
+            assert!(!told(kind, 5120, 2880));
+        }
+        assert!(told(0x11, 5120, 2880));
+        assert!(notice.check(&[0x04, 0x11]).is_none());
     }
 
     #[test]

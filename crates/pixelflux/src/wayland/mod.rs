@@ -17,6 +17,8 @@ pub mod cursor;
 pub mod dcclient;
 /// libei (EIS) input injection over a portal session's `ConnectToEIS` socket.
 pub mod eiclient;
+/// The host's keymap with spare keys bound to text its layouts lack, for the EIS keyboard.
+pub(crate) mod eikeymap;
 /// Fake-input client delivering relative pointer motion into a nested KWin session.
 pub mod ficlient;
 /// `zwlr_foreign_toplevel_manager_v1`, the window list a taskbar reads and acts on.

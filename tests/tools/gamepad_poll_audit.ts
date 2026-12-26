@@ -15,7 +15,9 @@
  * pad that has a motor to play it with, unless the user turned it off, and
  * stops when the manager goes. A client drives one server slot, so of several
  * local pads the one taken up drives it, and the others' resting or noisy
- * controls never reach it.
+ * controls never reach it. A pad the browser leaves unmapped goes by its
+ * profile from its first press, asked for once in the page's life and waited
+ * for so long and no longer.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -74,7 +76,13 @@ const pad = (mapping: GamepadMappingType, axes: number[], buttons = 17): FakePad
 let pads: Array<FakePad | null> = [null, null, null, null];
 navigator.getGamepads = () => pads.map((pad) => pad && standIn<Gamepad>(pad));
 
+// No pad has a profile until a check answers with one.
+Object.assign(globalThis, { fetch: () => Promise.resolve({ ok: false, status: 404 } satisfies StandIn<Response>) });
+
 const { GamepadManager } = await import('../../web/selkies-web-core/lib/gamepad.ts');
+
+/** Lets a profile's request be answered. */
+const settle = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve); });
 
 /** A manager over the stand-in pads, with what it reports. */
 function makeManager(): { manager: InstanceType<typeof GamepadManager>; sent: Report[] } {
@@ -140,11 +148,11 @@ function makeManager(): { manager: InstanceType<typeof GamepadManager>; sent: Re
     pads = [pad('', [0, 0, 0, 0, 0, 0]), null, null, null];
     const { manager, sent } = makeManager();
     manager._poll();
+    await settle();
     sent.length = 0;
     pads[0]!.axes = [0.04, 0.9, 0, 0, 0, 0];
     manager._poll();
-    const ax = sent.find(([k, a]) => k === 'a' && a === 0);
-    check('an unmapped pad keeps the per-axis cut', ax === undefined, JSON.stringify(sent));
+    check('an unmapped pad keeps the per-axis cut', JSON.stringify(sent) === '[["a",1,0.9]]', JSON.stringify(sent));
 }
 
 // --- rumble plays on every pad that can -------------------------------------
@@ -207,6 +215,8 @@ function makeManager(): { manager: InstanceType<typeof GamepadManager>; sent: Re
 
     pads = [stick, xbox, null, null];
     ({ manager, sent } = makeManager());
+    manager._poll();
+    await settle();
     for (let t = 0; t < 5; t++) {
         stick.axes[0] = t % 2 ? 0.09 : 0.06;
         manager._poll();
@@ -248,6 +258,7 @@ function makeManager(): { manager: InstanceType<typeof GamepadManager>; sent: Re
     sent.length = 0;
     pads = [stick, null, null, null];
     manager._poll();
+    await settle();
     check('and the pad left alone drives it next',
           sent.length > 0 && JSON.stringify(sent[0]) === JSON.stringify(['active', stick.id, false]), JSON.stringify(sent));
     press(stick, 3, 1);
@@ -334,6 +345,266 @@ function makeManager(): { manager: InstanceType<typeof GamepadManager>; sent: Re
     rumbler.destroy();
     check('tearing the manager down stops the rumble still playing', JSON.stringify(calls) === JSON.stringify([['a', 'reset']]),
           JSON.stringify(calls));
+}
+
+// --- a pad the browser leaves unmapped, by its profile --------------------------
+{
+    const log = console.log;
+    const quiet = (line: string): void => { if (/^(PASS|FAIL) /.test(line)) log(line); };
+    console.log = quiet;
+    let asked = 0;
+    let product = 0x2100;
+    let clock = 1000;
+    /** What passes from one poll to the next: a step of the replay, unless a check looks into one. */
+    let tick = 17;
+    performance.now = () => clock;
+    /** A lone unmapped pad, its manager, and what answers the request for its profile. */
+    const unmapped = (axes: number[]): { gp: FakePad; manager: InstanceType<typeof GamepadManager>; sent: Report[]; answer: (profile: Record<string, unknown> | null, status?: number) => Promise<void> } => {
+        let arrive: (response: StandIn<Response>) => void = () => {};
+        Object.assign(globalThis, { fetch: () => { asked++; return new Promise((resolve) => { arrive = resolve; }); } });
+        const gp = pad('', axes);
+        // The page keeps a pad's profile by its id, so each check has a pad of its own.
+        gp.id = `Audit Pad (Vendor: 2dc8 Product: ${(++product).toString(16).padStart(4, '0')})`;
+        pads = [gp, null, null, null];
+        const { manager, sent } = makeManager();
+        const poll = manager._poll.bind(manager);
+        manager._poll = (): void => { clock += tick; poll(); };
+        return { gp, manager, sent, answer: async (profile, status = 404) => {
+            arrive({ ok: profile !== null, status: profile ? 200 : status, json: () => Promise.resolve(profile) });
+            await settle();
+        } };
+    };
+    const press = (p: FakePad, b: number, v: number): void => { p.buttons[b] = { pressed: v > 0, touched: v > 0, value: v }; };
+    const controls = (sent: Report[]): string => JSON.stringify(sent.filter(([kind]) => kind !== 'active'));
+    const button = (index: number) => ({ type: 'button', index });
+    const axis = (index: number) => ({ type: 'axis', index });
+    // An 8BitDo pad's: analog triggers on raw axes 5 and 4, Start on raw button 11.
+    const PROFILE = { a: button(0), start: button(11), leftx: axis(0), lefty: axis(1), rightx: axis(2), righty: axis(3), lefttrigger: axis(5), righttrigger: axis(4) };
+    const REST = [0, 0, 0, 0, -1, -1];
+
+    {
+        const { gp, manager, sent, answer } = unmapped([...REST]);
+        press(gp, 11, 1);
+        manager._poll();
+        manager._poll();
+        check('the press that wakes a pad waits for its profile', controls(sent) === '[]', controls(sent));
+        await answer(PROFILE);
+        manager._poll();
+        press(gp, 11, 0);
+        manager._poll();
+        check('and goes out under it, press and release alike, the triggers at rest holding nothing',
+              controls(sent) === '[["b",9,1],["b",9,0]]' && !manager._anyHeld(), controls(sent));
+        sent.length = 0;
+        gp.axes = [0, 0, 0, 0, -1, 0];
+        manager._poll();
+        gp.axes = [0, 0, 0, 0, 1, -1];
+        manager._poll();
+        check('a trigger on an axis goes out as its button, by how far it is pulled',
+              controls(sent) === '[["b",6,0.5],["b",7,1],["b",6,0]]', controls(sent));
+        manager.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([...REST]);
+        press(gp, 11, 1);
+        manager._poll();
+        press(gp, 11, 0);
+        manager._poll();
+        await answer(PROFILE);
+        manager._poll();
+        manager._poll();
+        check('a tap over before the profile came is not lost', controls(sent) === '[["b",9,1],["b",9,0]]', controls(sent));
+        manager.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([0, 0, 0, 0, 0, 0]);
+        manager._poll();
+        await answer(PROFILE);
+        manager._poll();
+        check('a trigger axis the browser has not heard from yet is at rest', controls(sent) === '[]', controls(sent));
+        gp.axes = [0, 0, 0, 0, -0.5, 0];
+        manager._poll();
+        check('and is read once it moves', controls(sent) === '[["b",7,0.25]]', controls(sent));
+        manager.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([0, 0, 0, 0, 0, 0]);
+        manager._poll();
+        await answer({ leftx: axis(0), lefty: axis(1), rightx: axis(5), righty: axis(2) });
+        gp.axes = [0, 0, 0, 0, 0, 1];
+        manager._poll();
+        check('a right stick on raw axis 5 presses no D-pad', controls(sent) === '[["a",2,1]]', controls(sent));
+        manager.destroy();
+    }
+    for (const [name, profile] of [['no profile', null], ['a profile that names neither', { a: button(1) }]] satisfies Array<[string, Record<string, unknown> | null]>) {
+        const { gp, manager, sent, answer } = unmapped([0, 0, 0, 0, 0, 0]);
+        manager._poll();
+        await answer(profile);
+        gp.axes = [0, 0, 0, 0, 0, -1];
+        press(gp, 1, 1);
+        manager._poll();
+        check(`raw axes 4 and 5 are the D-pad of a pad with ${name}`,
+              controls(sent) === (profile ? '[["b",0,1],["b",12,1]]' : '[["b",1,1],["b",12,1]]'), controls(sent));
+        manager.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([0, 0]);
+        const tap = (b: number, polls: number): void => {
+            for (const v of [1, 0]) {
+                press(gp, b, v);
+                for (let i = 0; i < polls; i++) manager._poll();
+            }
+        };
+        tick = 4;
+        for (let i = 0; i < 4; i++) tap(0, 2);
+        await answer(null);
+        manager._poll();
+        const first = controls(sent);
+        for (let i = 0; i < 3; i++) manager._poll();
+        check('each step the pad made while it waited lasts a frame', first === '[["b",0,1]]' && controls(sent) === first, controls(sent));
+        tap(1, 5);
+        for (let i = 0; i < 60; i++) manager._poll();
+        const taps = (b: number): number => sent.filter(([kind, index, value]) => kind === 'b' && index === b && value === 1).length;
+        check('a tap made while those go out is not lost', taps(0) === 4 && taps(1) === 1 && !manager._anyHeld(), controls(sent));
+        tick = 17;
+        manager.destroy();
+    }
+    // --- the page keeps the answer, and the wait for it has a bound ---
+    for (const [name, profile, status, again] of [
+        ['a profile', PROFILE, 200, 0], ['an answer that there is none', null, 404, 0], ['a failed request', null, 503, 1],
+    ] satisfies Array<[string, Record<string, unknown> | null, number, number]>) {
+        const { gp, manager, answer } = unmapped([...REST]);
+        manager._poll();
+        await answer(profile, status);
+        manager.destroy();
+        asked = 0;
+        const { manager: next, sent } = makeManager();
+        press(gp, 11, 1);
+        next._poll();
+        press(gp, 11, 0);
+        next._poll();
+        const pressed = sent.filter(([kind, b]) => kind === 'b' && (b === 9 || b === 11));
+        check(`${name} is ${again ? 'asked for again' : 'kept'} for the manager a reconnect makes`,
+              asked === again && JSON.stringify(pressed) === (again ? '[]' : profile ? '[["b",9,1],["b",9,0]]' : '[["b",11,1],["b",11,0]]'),
+              `${asked} requests, ${controls(sent)}`);
+        next.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([...REST]);
+        press(gp, 11, 1);
+        manager._poll();
+        clock += 2000;
+        manager._poll();
+        const buttons = (): string => JSON.stringify(sent.filter(([kind, b]) => kind === 'b' && typeof b === 'number' && b < 12));
+        check('a pad whose profile stays away goes out raw after two seconds', buttons() === '[["b",11,1]]', controls(sent));
+        await answer(PROFILE);
+        manager._poll();
+        press(gp, 11, 0);
+        manager._poll();
+        check('and what it holds as the profile comes is let go as it was pressed',
+              buttons() === '[["b",11,1],["b",11,0]]', controls(sent));
+        const held = new Map<string, unknown>();
+        for (const [kind, control, value] of sent) if (kind !== 'active') held.set(`${String(kind)}${String(control)}`, value);
+        press(gp, 11, 1);
+        sent.length = 0;
+        manager._poll();
+        for (const [kind, control, value] of sent) if (kind !== 'active') held.set(`${String(kind)}${String(control)}`, value);
+        check('at rest it takes the profile, the raw triggers that read as a held D-pad let go',
+              JSON.stringify([...held].filter(([, v]) => v !== 0)) === '[["b9",1]]', JSON.stringify([...held]));
+        manager.destroy();
+
+        asked = 0;
+        const { manager: next, sent: after } = makeManager();
+        next._poll();
+        check('and the next manager has it', asked === 0 && controls(after) === '[["b",9,1]]', controls(after));
+        next.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([0, 0, 0, 0, 0, 0]);
+        manager._poll();
+        clock += 2000;
+        gp.axes = [0, 0, 0.9, 0.3, 0, 0];
+        manager._poll();
+        await answer({ leftx: axis(0), lefty: axis(3), righty: axis(2) });
+        manager._poll();
+        check('a stick pushed raw stays raw until it is let go', controls(sent) === '[["a",2,0.9],["a",3,0.3]]', controls(sent));
+        sent.length = 0;
+        gp.axes = [0, 0, 0, 0.3, 0, 0];
+        manager._poll();
+        manager._poll();
+        check('and an axis that moves to another is centered where it was',
+              controls(sent) === '[["a",2,0],["a",3,0],["a",1,0.3]]', controls(sent));
+        manager.destroy();
+    }
+    {
+        const { gp, manager } = unmapped([0, 0, 0, 0, 0, 0]);
+        manager._poll();
+        clock += 5000;
+        manager.destroy();
+        const { manager: next, sent } = makeManager();
+        press(gp, 1, 1);
+        next._poll();
+        check('a request still out from before the reconnect is not waited for anew', controls(sent) === '[["b",1,1]]', controls(sent));
+        next.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([0, 0, 0, 0, 0, 0]);
+        for (const b of [8, 0, 9, 0]) {
+            press(gp, b, 1);
+            manager._poll();
+            press(gp, b, 0);
+            manager._poll();
+        }
+        press(gp, 4, 1);
+        press(gp, 5, 0.5);
+        manager._poll();
+        await answer(null);
+        for (let t = 0; t < 12; t++) manager._poll();
+        check('taps made while the profile loaded go out one after another, buttons held together as one',
+              controls(sent) === JSON.stringify([8, 0, 9, 0].flatMap((b) => [['b', b, 1], ['b', b, 0]]).concat([['b', 4, 1], ['b', 5, 0.5]])), controls(sent));
+        manager.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([0, 0, 0, 0, 0, 0]);
+        press(gp, 7, 1);
+        manager._poll();
+        await answer(null);
+        tick = 4;
+        for (let t = 0; t < 20; t++) manager._poll();
+        sent.length = 0;
+        press(gp, 1, 1);
+        manager._poll();
+        tick = 17;
+        check('with the press that woke the pad still held, another goes out at the next poll',
+              controls(sent) === '[["b",1,1]]', controls(sent));
+        manager.destroy();
+    }
+    {
+        const { gp, manager, sent, answer } = unmapped([0, 0, 0, 0, 0, 0]);
+        const first = pad('standard', [0, 0, 0, 0]);
+        gp.index = 1;
+        pads = [first, null, null, null];
+        manager._poll();
+        pads = [first, gp, null, null];
+        press(gp, 9, 1);
+        manager._poll();
+        press(gp, 9, 0);
+        manager._poll();
+        press(first, 0, 1);
+        manager._poll();
+        press(first, 0, 0);
+        manager._poll();
+        await answer(null);
+        manager._poll();
+        sent.length = 0;
+        press(gp, 1, 1);
+        manager._poll();
+        press(gp, 1, 0);
+        manager._poll();
+        check('a tap of a pad another took over from while it loaded is forgotten',
+              controls(sent) === '[["b",1,1],["b",1,0]]', controls(sent));
+        manager.destroy();
+    }
+    console.log = log;
 }
 
 process.exit(failed === 0 ? 0 : 1);

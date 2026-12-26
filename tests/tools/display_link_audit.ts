@@ -42,7 +42,7 @@ async function opening(displayId: string): Promise<string[]> {
     const store = { removeItem: nothing };
     await run(`${declaration(source, 'onSocketOpen')}; return onSocketOpen();`, {
         console: { log: nothing, info: nothing }, window: { postMessage: nothing, location: { origin: '' } },
-        sessionStorage: store, location: { reload: nothing },
+        sessionStorage: store, location: { reload: nothing }, streamModeSettled: nothing,
         websocket: { send: (text: string): void => { sent.push(text); } },
         isSharedMode: true, displayId, carriedPipelines: null, pipelinesToggledByUser: null, trackpadMode: false,
         socketOpenedAt: 0, webTransportOn: false, reconnectUnopened: 0, initialSettingsSent: false, serverSettingsReceived: false,

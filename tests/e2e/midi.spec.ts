@@ -14,8 +14,10 @@
 //
 // A run of notes handed to the page unevenly must be heard evenly. A page that
 // goes with a key down must leave none sounding, and what an input was linked
-// to must stay linked for the page that comes back: through a reload and, over
-// WebSockets, past a connection that died without the server hearing of it.
+// to must stay linked for the page that comes back: through a reload, through a
+// connection the page replaces in place, which over WebSockets died without the
+// server hearing of it, and for a page that takes the place of another. The one
+// it took over must give its devices back, as it does its microphone.
 // Where there is no daemon to publish to, the switch must go off again. Where the
 // operator has the setting on, only the primary display's page may take the
 // devices: a second display's is another page of the same browser. In secure
@@ -47,8 +49,10 @@ type Device = keyof typeof DEVICES;
 const PREFIX = 'Selkies MIDI ';
 /** The reader's port. */
 const READER = 'midi-dump:input';
-/** Where the WebSocket round's page reaches the server, through a relay that can cut it off. */
+/** Where the page of a round reaches the server through a relay that can cut it off. */
 const RELAY_PORT = Number(process.env.E2E_MIDI_PORT ?? '18218');
+/** How long a page's signaling is refused for the server to end its session, which it holds for three seconds. */
+const REFUSED_S = 5;
 
 /** The run: notes this far apart by their time stamps, handed to the page later than that by these, in turn. */
 const EVERY_MS = 30;
@@ -144,6 +148,16 @@ class Graph {
             .map(([, at, kind, key]) => ({ on: kind === 'On', key, at: Number(at) * 1000 }));
     }
 
+    /**
+     * Whether a key's note begins, or ends, within ten seconds.
+     * @param key The key by its name.
+     * @param on Whether it begins.
+     * @param from Where in what the reader printed to begin.
+     */
+    hears(key: string, on: boolean, from: number): Promise<boolean> {
+        return waitFor(() => this.notes(from).some((note) => note.key === key && note.on === on), 10, 0.1);
+    }
+
     stop(): void {
         for (const child of this.#running.reverse()) child.kill('SIGKILL');
         rmSync(this.dir, { recursive: true, force: true });
@@ -189,12 +203,15 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
         label: transport, mode: transport,
         env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: 'default', PIPEWIRE_RUNTIME_DIR: graph.dir },
     });
-    const relay = transport === 'websockets' ? await CutRelay.start(RELAY_PORT, server.port) : null;
+    // A relay takes TCP, which is not what a WebTransport session runs over.
+    const relay = transport === 'webtransport' ? null : await CutRelay.start(RELAY_PORT, server.port);
     const { browser, page } = await open(relay ? `http://127.0.0.1:${RELAY_PORT}` : server.url, transport);
+    /** Has the page lose its connection and make another in place. */
+    const cut = async (): Promise<void> => {
+        if (relay) relay.cut(transport === 'webrtc' ? { refuseS: REFUSED_S } : { serverSide: false });
+        else await inPage(page, "window.selkiesTransport.close(3001, 'dropped')");
+    };
     const asked = (): Promise<unknown> => inPage(page, 'window.__midi.asked');
-    /** Whether a key's note begins, or ends, within ten seconds. */
-    const hears = (key: string, on: boolean, from: number): Promise<boolean> =>
-        waitFor(() => graph.notes(from).some((note) => note.key === key && note.on === on), 10, 0.1);
     try {
         const before = [await asked(), graph.inputs()];
         res.check('off, the browser is not asked and the session has no input', before[0] === 0 && graph.inputs().length === 0, before);
@@ -219,19 +236,22 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
 
         let from = graph.heard().length;
         await play(page, 'keys', 0x90, 72, 100);
-        res.check('a key is held', await hears('C5', true, from));
+        res.check('a key is held', await graph.hears('C5', true, from));
         await page.reload({ waitUntil: 'load' });
-        res.check('a page that goes lets go of it', await hears('C5', false, from), graph.notes(from));
+        res.check('a page that goes lets go of it', await graph.hears('C5', false, from), graph.notes(from));
         res.check('the page that comes asks by itself', await waitFor(() => taken(page, 'keys'), 30));
         await play(page, 'keys', 0x90, 74, 100);
-        res.check('and plays the input that is still linked', (await hears('D5', true, from)) && graph.inputs().join() === all, graph.inputs());
+        res.check('and plays the input that is still linked', (await graph.hears('D5', true, from)) && graph.inputs().join() === all, graph.inputs());
 
-        if (relay) {
-            from = graph.heard().length;
-            relay.cut({ serverSide: false });
-            const back = await waitFor(async () => { await play(page, 'keys', 0x90, 76, 100); return graph.notes(from).some(({ key }) => key === 'E5'); }, 30);
-            res.check('as does the page once its connection died and it has another', back && graph.inputs().join() === all, graph.inputs());
-        }
+        from = graph.heard().length;
+        await play(page, 'keys', 0x90, 79, 100);
+        const held = await graph.hears('G5', true, from);
+        await cut();
+        res.check('a key held as the connection dies is let go of', held && (await graph.hears('G5', false, from)), graph.notes(from));
+        // Only now: over WebRTC the session goes on for as long as the server holds it.
+        from = graph.heard().length;
+        const back = await waitFor(async () => { await play(page, 'keys', 0x90, 76, 100); return graph.notes(from).some(({ key }) => key === 'E5'); }, 30);
+        res.check('and the page plays the input, still linked, once it has another', back && graph.inputs().join() === all, graph.inputs());
 
         await sidebarOpen(page);
         await inPage(page, "window.__midi.unplug('pads')");
@@ -241,6 +261,37 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
     } finally {
         await browser.close();
         await relay?.stop();
+        await host.stop();
+    }
+}
+
+/** A page whose tab is opened again elsewhere: a duplicated tab names the same one, and the server takes it for the page that comes back. */
+async function takenOverRound(host: Host, graph: Graph, res: Checks, transport: string): Promise<void> {
+    const { url } = await host.start({
+        label: `${transport}-taken-over`, mode: transport,
+        env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_MIDI_ENABLED: 'true', PIPEWIRE_RUNTIME_DIR: graph.dir },
+    });
+    const { browser, page } = await launch(url, transport);
+    try {
+        const all = Object.values(DEVICES).sort().join();
+        await waitFor(() => taken(page, 'keys'), 30);
+        await waitFor(() => graph.listen(DEVICES.keys), 10);
+        // The link takes a moment to carry the first message.
+        const linked = graph.heard().length;
+        await waitFor(async () => { await play(page, 'keys', 0x90, 48, 100); return graph.notes(linked).length > 0; }, 10);
+        const from = graph.heard().length;
+        await play(page, 'keys', 0x90, 81, 100);
+        const held = await graph.hears('A5', true, from);
+        const tab = await inPage(page, "window.sessionStorage.getItem('selkies_tab_id')");
+        const other = await page.context().newPage();
+        await other.addInitScript(`window.sessionStorage.setItem('selkies_tab_id', ${JSON.stringify(tab)})`);
+        await other.goto(page.url(), { waitUntil: 'load' });
+        res.check('a page another takes the place of has no key down', held && (await graph.hears('A5', false, from)), graph.notes(from));
+        const plays = await waitFor(async () => { await play(other, 'keys', 0x90, 83, 100); return graph.notes(from).some(({ key }) => key === 'B5'); }, 30);
+        res.check('the other plays the input that is still linked', plays && graph.inputs().join() === all, graph.inputs());
+        res.check('and the one it took over gives its devices back', await waitFor(async () => !(await taken(page, 'keys')), 10));
+    } finally {
+        await browser.close();
         await host.stop();
     }
 }
@@ -348,7 +399,10 @@ for (const transport of ['websockets', 'webtransport', 'webrtc']) {
         try {
             const why = await graph.start();
             if (why) res.skip('the inputs in the session', why);
-            else await playedRound(host, graph, res, transport);
+            else {
+                await playedRound(host, graph, res, transport);
+                await takenOverRound(host, graph, res, transport);
+            }
             await nowhereRound(host, res, transport);
             await pagesRound(host, res, transport);
             if (!why) await secureRound(host, graph, res, transport);

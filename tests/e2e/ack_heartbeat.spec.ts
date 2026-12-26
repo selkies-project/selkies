@@ -243,3 +243,43 @@ for (const engine of ['chromium', 'firefox', 'webkit'] as const) {
         res.finish();
     });
 }
+
+/** The second display's page acks its own stream, which the server paces apart from the primary's. */
+test('display2', async () => {
+    const res = new Checks('ack-heartbeat-display2');
+    const host = new Host(suiteOf(import.meta.filename));
+    let tap: WsTap | null = null;
+    try {
+        const display = process.env.E2E_DISPLAY || (await host.xvfb(2560, 720)).display;
+        const port = await freePort();
+        tap = await WsTap.start(port);
+        await host.start({ label: 'display2', mode: 'websockets', display, port, env: { SELKIES_USE_CPU: 'true', SELKIES_ENCODER: 'jpeg' } });
+        // Wide enough to move on both displays.
+        const churn = await host.churn(2400, 700, display);
+        const [closer, primary] = await openPage('chromium', port, false);
+        try {
+            res.check('the primary streams', Boolean(await waitWsVideo(primary, 45)), '');
+            const page = await primary.context().newPage();
+            await page.setViewportSize({ width: 1280, height: 720 });
+            await page.goto(`http://127.0.0.1:${tap.port}/#display2-right`, { waitUntil: 'load' });
+            res.check('the second display streams', Boolean(await waitWsVideo(page, 45)), '');
+            const diverted = await within(page.evaluate(() => Boolean(window.videoDivertOn)));
+            res.check("the worker takes its video off the socket", diverted, '');
+            await sleep(2000);
+            const mark = tap.messages.length;
+            await sleep(3000);
+            const [acks] = acksSince(tap, mark);
+            const ids = new Set(acks.map(([, id]) => id)).size;
+            res.check('the second display acks the frames it shows', ids >= 10, `${acks.length} acks of ${ids} frames in 3 s`);
+            const [counted, , odd] = acksCounted(tap, mark);
+            res.check("every ack says the page's clock and what its socket has handed over", counted, odd.slice(0, 80));
+        } finally {
+            await closer.close();
+            await churn.release();
+        }
+    } finally {
+        await tap?.stop();
+        await host.close();
+    }
+    res.finish();
+});

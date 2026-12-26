@@ -102,7 +102,7 @@ impl Client {
     /// As [`Client::connect`].
     pub async fn connect_at(server: &Server, uri: &str) -> Client {
         let uri = uri.to_owned();
-        server.page_turn().await;
+        let mut turn = server.page_turn().await;
         let connecting = async {
             ClientBuilder::new()
                 .uri(&uri)
@@ -187,6 +187,7 @@ impl Client {
             "{uri} sent nothing within {HELLO:?}\n{}",
             server.log_tail()
         );
+        *turn = Some(Instant::now());
         client
     }
 

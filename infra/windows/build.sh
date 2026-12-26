@@ -21,6 +21,9 @@
 #                      driver (crates/selkies-pads/README.md): the server is built
 #                      to use it, and msi.sh packs it; unset in every release
 #   SELKIES_LINT       set, runs clippy over each program first
+#   SELKIES_TESTS      set, makes the unit tests of the server and of pixelflux in
+#                      place of the programs: selkies-tests.exe and
+#                      pixelflux-tests.exe (scripts/ci/windows-tests.ps1)
 set -eu
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
@@ -78,7 +81,28 @@ cd "${SRC}"
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
 [ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
 # The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
-SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|iphlpapi|kernel32|mmdevapi|msvcrt|netapi32|ntdll|ole32|oleaut32|pdh|powrprof|propsys|psapi|secur32|setupapi|shell32|user32|userenv|winmm|ws2_32|wtsapi32'
+SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|user32|userenv|winmm|ws2_32|wtsapi32'
+# Fail for a program that needs any other
+check_imports() {
+    imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
+    [ -n "${imports}" ] || { echo "build.sh: $1 imports nothing" >&2; exit 1; }
+    if echo "${imports}" | grep -viE "^(api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll\$"; then
+        echo "build.sh: $1 needs the libraries above, which are not known to be in every Windows 10" >&2
+        exit 1
+    fi
+}
+if [ -n "${SELKIES_TESTS:-}" ]; then
+    # Unoptimized, as tests are elsewhere, and without what a debugger reads
+    export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
+    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
+    for name in selkies pixelflux; do
+        made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
+        cp "${made}" "${OUT}/${name}-tests.exe"
+        check_imports "${OUT}/${name}-tests.exe"
+    done
+    exit
+fi
+
 for program in selkies selkies-display-agent; do
     features=""
     case "${program}" in
@@ -120,12 +144,7 @@ EOF
     cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p "${program}" --bin "${program}" ${features} -- \
         -C link-arg="${BUILD}/${program}.res.o"
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
-    imports="$("${CROSS}-objdump" -p "${OUT}/${program}.exe" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
-    [ -n "${imports}" ] || { echo "build.sh: ${program}.exe imports nothing" >&2; exit 1; }
-    if echo "${imports}" | grep -viE "^(api-ms-win-core-[a-z0-9-]+|${SYSTEM})\.dll\$"; then
-        echo "build.sh: ${program}.exe needs the libraries above, which are not known to be in every Windows 10" >&2
-        exit 1
-    fi
+    check_imports "${OUT}/${program}.exe"
 done
 
 if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then

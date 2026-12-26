@@ -44,6 +44,9 @@ interface FixtureOptions {
     left?: number;
 }
 
+/** The PNG of a cursor whose decode is pending, and what finishes it. */
+type Decode = { png: string; finish: () => void };
+
 let failed = 0;
 /** Prints one check's line and counts a failure. */
 function check(label: string, ok: boolean, detail: unknown = ''): void {
@@ -150,4 +153,46 @@ for (const canvas of [false, true]) {
     for (let i = 0; i < 100; i++) input._inputDpr();
     check('input density does not measure cursor layout on pointer motion', reads === 0, reads);
 }
+/** A cursor update as the server sends it. */
+const shape = (name: string): Parameters<Input['updateServerCursor']>[0] => ({ curdata: name, handle: name === '' ? 0 : 1, hotx: 0, hoty: 0 });
+
+// Each shape's PNG decodes on its own time: one that a later update replaced or hid draws nothing.
+for (const mode of ['canvas', 'trackpad', 'canvas again', 'trackpad again']) {
+    const { input } = fixture({ dpr: 1, manual: false });
+    const decodes: Decode[] = [];
+    const drawn: string[] = [];
+    const cursorDiv = { style: { display: 'none' } };
+    Object.assign(input, {
+        cursorDiv, inputAttached: true, use_browser_cursors: mode === 'canvas again', _trackpadMode: mode === 'trackpad',
+        _cursorImageBitmap: null, _cursorBase64Data: null, _updateBrowserCursor: () => {}, send: () => {}, _placeEchoCursor: () => {},
+        _resetPointerState: () => {},
+        _drawAndScaleCursor: () => { if (input._cursorImageBitmap) { drawn.push(String(Reflect.get(input._cursorImageBitmap, 'png'))); cursorDiv.style.display = 'block'; } },
+        _cursorBitmapFromBase64: (png: string) => new Promise((resolve) => { decodes.push({ png, finish: () => { resolve({ png, width: 16, height: 16 }); } }); }),
+    });
+    const settle = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve); });
+    const finish = async (png: string): Promise<void> => { decodes.filter((d) => d.png === png).forEach((d) => { d.finish(); }); await settle(); };
+    // The switch to a mode that draws the cursor decodes the shape the page already has.
+    const show = async (png: string): Promise<void> => {
+        if (mode === 'canvas again') input.use_browser_cursors = true;
+        if (mode === 'trackpad again') input._trackpadMode = false;
+        if (mode.endsWith('again')) {
+            Object.assign(input, { _cursorBase64Data: png, _cursorImageBitmap: null });
+            if (mode === 'canvas again') void input.setUseBrowserCursors(false);
+            else input.setTrackpadMode(true);
+        } else {
+            void input.updateServerCursor(shape(png));
+        }
+        await settle();
+    };
+    await show('A');
+    void input.updateServerCursor(shape(''));
+    await finish('A');
+    check(`${mode}: a shape hidden while it decodes stays hidden`, cursorDiv.style.display === 'none' && drawn.length === 0, drawn);
+    await show('B');
+    void input.updateServerCursor(shape('C'));
+    await finish('C');
+    await finish('B');
+    check(`${mode}: of two shapes the newer stays, whichever decodes last`, drawn.at(-1) === 'C' && Reflect.get(input._cursorImageBitmap ?? {}, 'png') === 'C', drawn);
+}
+
 process.exitCode = failed ? 1 : 0;

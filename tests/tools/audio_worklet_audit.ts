@@ -23,7 +23,9 @@
  * it; starved no more but still narrowed, both are back under the ceiling; once
  * the path is wide again the target is back where it stood before it narrowed,
  * and what is queued over it goes at once. A path only narrowed deepens no
- * further than a wide one.
+ * further than a wide one. What it reports to the page names the highest sample
+ * any channel put out since the last report. A processor told
+ * that it ends finishes.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -79,9 +81,11 @@ interface Processor {
 type ProcessorClass = new (options: { processorOptions: { channels: number } }) => Processor;
 
 let registered: ProcessorClass | null = null;
+/** What the worklet last posted to the page. */
+let report: { peak?: number } = {};
 Object.assign(globalThis, {
   AudioWorkletProcessor: class {
-    port: StandInPort & { postMessage(): void } = { onmessage: null, postMessage() {} };
+    port: StandInPort & { postMessage(said: object): void } = { onmessage: null, postMessage(said) { report = said; } };
   },
   registerProcessor: (_name: string, cls: ProcessorClass) => { registered = cls; },
   sampleRate: 48000,
@@ -252,6 +256,21 @@ out.sized10ms = sized(480) === '2,6,1,8';
 out.sized2_5ms = sized(120) === '2,21,2,29';
 out.sized60ms = sized(2880) === '2,2,1,3';
 
+// The peak the page is told: a sound on one channel alone counts, once.
+{
+  const q = new Cls({ processorOptions: { channels: 2 } });
+  const peakOver = (calls: number): number | undefined => {
+    for (let i = 0; i < calls; i++) q.process([], [[new Float32Array(128), new Float32Array(128)]], {});
+    post(q, { type: 'getBufferSize' });
+    return report.peak;
+  };
+  const right = new Float32Array(2 * PKT);
+  right[2 * 200 + 1] = -0.25;
+  for (let i = 0; i < q.TARGET_MIN; i++) q.enqueue(right.slice().buffer);
+  out.reportsPeakOfAnyChannel = peakOver(8) === 0.25;
+  out.reportsPeakOnce = peakOver(8) === 0;
+}
+
 // Seams on tonal content: a 1037 Hz tone (10 ms is not a whole number of its
 // periods, so every dropped packet shifts its phase) must step from sample to
 // sample no more than about its own slope, 0.068 at half scale, through a
@@ -284,6 +303,15 @@ let seamStats: string;
   for (let i = 0; i < 20; i++) step();
   out.seamsStepSmall = maxStep < 0.08;
   seamStats = `dropped=${q.droppedOldest - droppedBefore} maxStep=${maxStep.toFixed(4)}`;
+}
+
+// A processor told to end finishes, so that the engine lets go of its node and context.
+{
+  const q = new Cls({ processorOptions: { channels: 2 } });
+  const outputs = [[new Float32Array(128), new Float32Array(128)]];
+  out.runsUntilToldToEnd = q.process([], outputs, {});
+  q.port.onmessage?.({ data: { type: 'end' } });
+  out.endsWhenTold = !q.process([], outputs, {});
 }
 
 for (const [name, ok] of Object.entries(out)) {

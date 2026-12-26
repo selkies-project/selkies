@@ -38,6 +38,7 @@ import { Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuSeparator, MenuSub, Me
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SelkiesLogo } from "@/components/logo";
 import { cn } from "@/lib/utils";
+import { dialogShown } from "@/lib/dialog-shown";
 import { useActions, type BarState } from "@/layouts/actions";
 import { LayoutToggle, ThemeToggle, TranslucencyToggle } from "@/panels/appearance";
 import { PANELS, shownFloats, usePanelContext } from "@/panels/catalog";
@@ -272,7 +273,7 @@ export function SettingsPopup({ open, onClose, barRef, style, className }: Setti
       onClose();
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || dialogShown()) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();

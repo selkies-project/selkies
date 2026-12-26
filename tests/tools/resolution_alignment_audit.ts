@@ -14,15 +14,19 @@
  *   requested stream instead of stretching an aligned stream into an unaligned
  *   box;
  * - toggling `force_aligned_resolution` updates `SETTINGS` on the server ahead
- *   of the re-sent `r,WxH` request and restyles the local element.
+ *   of the re-sent `r,WxH` request and restyles the local element;
+ * - an H.264 request over WebRTC holds the macroblocks a browser takes over RTP,
+ *   and a switch of the codec asks for the size again; the other codecs, and
+ *   WebSockets, know no such bound.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { STREAM_SIDE_CAP, capCssForStream, capStreamSize, floorStreamSize } from '../../web/selkies-web-core/lib/stream-density.ts';
-import { CORE, WEB, declaration, readSource } from './core_source.ts';
+import { H264_RTP_MACROBLOCKS, STREAM_SIDE_CAP, capCssForStream, capStreamSize, floorStreamSize } from '../../web/selkies-web-core/lib/stream-density.ts';
+import { codecOfEncoder } from '../../web/selkies-web-core/lib/wire-codecs.ts';
+import { CORE, WEB, declaration, literal, readSource } from './core_source.ts';
 import type { StandIn } from './stand_in.ts';
 
 let failed = 0;
@@ -112,6 +116,8 @@ const noop = (): void => {};
         const wrStreamRes = bindFunction(WR_FILE, wrSource, 'streamResolution', {
             streamDensity: () => dpr,
             capStreamSize,
+            STREAM_SIDE_CAP,
+            streamMacroblocks: () => Infinity,
             alignResolution: alignFn,
             floorStreamSize,
             resizeMinShortSide: 0,
@@ -121,6 +127,7 @@ const noop = (): void => {};
             isSharedMode: false,
             streamResolution: wrStreamRes,
             appliedStreamDensity: dpr,
+            requestedSize: '',
             reportedStreamDensity: dpr,
             sendClientPersistedSettings: noop,
             useCssScaling: false,
@@ -242,7 +249,7 @@ const noop = (): void => {};
         manualHeight: null,
         scaleLocal: false,
         storageDisplayId: 'primary',
-        capCssForStream,
+        streamCssSize: (w: number, h: number) => capCssForStream(w, h, 1.5),
         streamDensity: () => 1.5,
         input: { getWindowResolution: () => [2504 / 1.5, 1404 / 1.5] },
         sendResolutionToServer: (w: number, h: number) => {
@@ -410,6 +417,113 @@ const noop = (): void => {};
     check('capStreamSize keeps exact cap on 4166x2343 without ULP floor drop',
         cappedW === STREAM_SIDE_CAP && cappedH === 2294,
         { cappedW, cappedH });
+}
+
+// 7. H.264 over WebRTC: the request keeps the window's shape within the
+// macroblocks Chromium takes over RTP, whatever asks for it, and follows the codec.
+{
+    const blocks = (w: number, h: number): number => Math.ceil(w / 16) * Math.ceil(h / 16);
+
+    /** The WebRTC core's sizing over a window of `css` pixels; `sent` gathers the sizes it asks for. */
+    const sizing = (css: [number, number], page: { dpr?: number; align?: number; floor?: number; encoder?: string;
+        manual?: [number, number]; pinned?: boolean; displayId?: string; shared?: boolean }): {
+        ask: () => void; follow: (codec: string) => void; sent: string[] } => {
+        const { dpr = 1, align = 2, floor = 0, encoder = 'h264enc', manual, pinned = false, displayId = 'primary', shared = false } = page;
+        Object.assign(globalThis, {
+            window: { devicePixelRatio: dpr, manualResolution: !!manual, enable_resize: !pinned } satisfies StandIn<Window>,
+        });
+        const sent: string[] = [];
+        const scope: Record<string, unknown> = {
+            encoder, codecOfEncoder, H264_RTP_MACROBLOCKS, STREAM_SIDE_CAP, capStreamSize, capCssForStream, floorStreamSize,
+            resizeMinShortSide: floor, force_aligned_resolution: align === 16, streamDensity: () => dpr,
+            alignResolution: (n: number): number => Math.floor(n / align) * align,
+            isSharedMode: shared, storageDisplayId: displayId, manualWidth: manual?.[0] ?? null, manualHeight: manual?.[1] ?? null,
+            input: { getWindowResolution: () => css }, appliedStreamDensity: dpr, reportedStreamDensity: dpr, windowResolution: css,
+            sendClientPersistedSettings: noop, useCssScaling: false, resetToWindowResolution: noop, applyAutoVideoStyle: noop,
+            updateStreamDivergence: noop, updateVideoImageRendering: noop, console: { log: noop },
+            webrtc: { sendDataChannelMessage: (m: string) => sent.push(m) },
+        };
+        const parts = ['streamResolution', 'sendResolutionToServer', 'handleResizeUI', 'followStreamCodec'];
+        const build: unknown = vm.runInThisContext(`(function (${Object.keys(scope).join(', ')}) {
+            let streamCodec = '', requestedSize = '', pickedPreset = null;
+            const setIntParam = () => {}, applyManualStyle = () => {}, scaleLocal = true;
+            const streamMacroblocks = ${literal(wrSource, 'streamMacroblocks')};
+            const streamCssSize = ${literal(wrSource, 'streamCssSize')};
+            ${parts.map((name) => declaration(wrSource, name)).join('\n')}
+            return (codec) => codec ? (encoder = codec + 'enc', followStreamCodec(codec))
+                : manualWidth ? sendResolutionToServer(manualWidth, manualHeight) : handleResizeUI();
+        })`, { filename: WR_FILE });
+        if (typeof build !== 'function') throw new Error('the sizing builder is not a function');
+        const run: unknown = Reflect.apply(build, undefined, Object.values(scope));
+        if (typeof run !== 'function') throw new Error('the sizing is not a function');
+        return { ask: () => { Reflect.apply(run, undefined, []); }, follow: (codec) => { Reflect.apply(run, undefined, [codec]); }, sent };
+    };
+
+    const cases: Array<[string, [number, number], Parameters<typeof sizing>[1], string]> = [
+        ['a 3:2 window at full size', [4500, 3000], {}, 'r,3744x2496'],
+        ['a 16:9 window, whose capped size is within the bound', [5120, 2880], {}, 'r,4080x2294'],
+        ['a window at the bound', [4080, 2304], {}, 'r,4080x2304'],
+        ['a 3:2 window at 16-pixel alignment', [4500, 3000], { align: 16 }, 'r,3744x2496'],
+        ['a dense screen', [2250, 1500], { dpr: 2 }, 'r,3744x2496'],
+        ['a portrait window', [3000, 4500], {}, 'r,2496x3744'],
+        ['a second display', [4500, 3000], { displayId: 'display2', pinned: true }, 'r,3744x2496'],
+        ['a preset', [1600, 900], { manual: [4080, 2720] }, 'r,3744x2496'],
+        ['the operator\'s floor on a square window', [1000, 1000], { floor: 4000 }, 'r,3072x3072'],
+        ['VP9', [4500, 3000], { encoder: 'vp9enc' }, 'r,4080x2720'],
+        ['AV1', [4500, 3000], { encoder: 'av1enc' }, 'r,4080x2720'],
+        ['H.265', [4500, 3000], { encoder: 'h265enc' }, 'r,4080x2720'],
+    ];
+    for (const [label, css, page, want] of cases) {
+        const { ask, sent } = sizing(css, page);
+        ask();
+        check(`WebRTC request for ${label}`, sent.length === 1 && sent[0] === want, sent);
+    }
+
+    // Every shape and density: within both bounds, even, its shape kept, and no smaller than it has to be.
+    const bad: string[] = [];
+    for (const dpr of [1, 1.25, 1.5, 1.75, 2, 3]) {
+        for (let w = 700; w <= 9000; w += 331) {
+            for (let h = 700; h <= 9000; h += 277) {
+                const [cw, ch] = capCssForStream(w / dpr, h / dpr, dpr, STREAM_SIDE_CAP, H264_RTP_MACROBLOCKS);
+                const [sw, sh] = capStreamSize(Math.floor(cw * dpr + 1e-9), Math.floor(ch * dpr + 1e-9), STREAM_SIDE_CAP, H264_RTP_MACROBLOCKS);
+                const fits = Math.max(sw, sh) <= STREAM_SIDE_CAP && blocks(sw, sh) <= H264_RTP_MACROBLOCKS;
+                const shape = Math.abs(sw * h - sh * w) <= 2 * Math.max(w, h);
+                const full = (sw >= w - 1 && sh >= h - 1) || Math.max(sw, sh) >= STREAM_SIDE_CAP - 1
+                    || blocks(sw + 17, sh + 17) > H264_RTP_MACROBLOCKS;
+                if (!fits || !shape || !full) bad.push(`${w}x${h}@${dpr} -> ${sw}x${sh}`);
+            }
+        }
+    }
+    check('every window is asked for within the bound, in its shape, at its largest', bad.length === 0, bad.slice(0, 5));
+
+    const live = sizing([4500, 3000], { encoder: 'vp9enc' });
+    live.ask();
+    live.follow('vp9');
+    live.follow('h264');
+    live.follow('h264');
+    live.follow('av1');
+    live.follow('h265');
+    check('a switch to H.264 asks for the bounded size, one away for the whole, one between others for nothing',
+        live.sent.join(' ') === 'r,4080x2720 r,3744x2496 r,4080x2720', live.sent);
+
+    const quiet = sizing([1920, 1080], {});
+    quiet.ask();
+    quiet.sent.length = 0;
+    quiet.follow('vp9');
+    quiet.follow('h264');
+    const viewer = sizing([4500, 3000], { shared: true });
+    viewer.follow('vp9');
+    const pinned = sizing([4500, 3000], { pinned: true });
+    pinned.follow('vp9');
+    check('a codec switch asks for nothing at a size within the bound, from a viewer, or on a pinned desktop',
+        quiet.sent.length + viewer.sent.length + pinned.sent.length === 0, [quiet.sent, viewer.sent, pinned.sent]);
+
+    const preset = sizing([1600, 900], { manual: [4080, 2720], encoder: 'vp9enc' });
+    preset.ask();
+    preset.follow('h264');
+    check('a preset follows the codec too', preset.sent.join(' ') === 'r,4080x2720 r,3744x2496', preset.sent);
+
+    check('the WebSockets core has no bound but the side', !wsSource.includes('H264_RTP_MACROBLOCKS'));
 }
 
 console.log(failed ? `\n[resolution-alignment] ${failed} check(s) failed` : '\n[resolution-alignment] OK');

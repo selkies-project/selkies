@@ -69,7 +69,7 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 controls.outbox.push(Outbound::Encodings);
                 let _ = started.send(Ok(()));
                 established = true;
-                Failure::Lost(serve(controls, from, to, fb))
+                Failure::Lost(serve(controls, from, to, &name, fb))
             }
             Err(failure) => failure,
         };
@@ -167,9 +167,10 @@ fn serve(
     controls: &Arc<Controls>,
     mut from: Incoming,
     mut to: Outgoing,
+    name: &str,
     fb: Framebuffer,
 ) -> String {
-    let peer = Arc::new(Peer::default());
+    let peer = Arc::new(Peer::named(name));
     peer.set_size(fb.width(), fb.height());
     peer.changed_ns
         .store(crate::clock::now_ns(), Ordering::Relaxed);

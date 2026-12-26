@@ -8,7 +8,7 @@ import { useState, useEffect } from "react";
 import { Download, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SwitchRow } from "@/panels/controls";
-import { getPrefixedKey, getPrintJobs, isMobileClient, PrintJob } from "@/utils";
+import { getPrefixedKey, getPrintJobs, isMobileClient, PrintJob, storeItem } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -41,7 +41,7 @@ export function Printing() {
     const toggle = () => {
         const value = !automatic;
         setAutomatic(value);
-        localStorage.setItem(getPrefixedKey("print_auto"), String(value));
+        storeItem(getPrefixedKey("print_auto"), String(value));
         window.postMessage({ type: 'settings', settings: { print_auto: value } }, window.location.origin);
     };
 

@@ -189,6 +189,8 @@ export function firefoxPersistentContext(options: {
             'media.autoplay.blocking_policy': 0,
             'media.autoplay.block-webaudio': false,
             'dom.events.testing.asyncClipboard': true,
+            // The profile is kept from run to run: what one suite asks for is not the next one's.
+            'media.navigator.streams.fake': false,
             ...openh264Prefs(),
             ...(options.prefs ?? {}),
         },

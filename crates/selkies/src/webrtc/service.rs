@@ -1001,6 +1001,8 @@ impl WebRtcService {
         // What a page offers for the host's monitors: only where the displays are those.
         if self.deps.display.host_monitors() {
             payload.insert("server_os".into(), json!({"value": "windows"}));
+            // The numeric pad's keys are keys of their own there, whatever Num Lock says.
+            payload.insert("keypad_keys".into(), json!({"value": true}));
             let count = self.st.lock().host_monitor_count.unwrap_or(1);
             payload.insert("display_count".into(), json!({"value": count}));
         }

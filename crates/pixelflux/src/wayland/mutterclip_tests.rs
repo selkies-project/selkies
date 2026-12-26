@@ -305,7 +305,9 @@ impl Bus for Desk {
             }
             if !self.lock().stalled {
                 if link.stopped() {
-                    return Some(Event::Ended);
+                    // The signals queued since the look above came before the close too.
+                    let event = self.lock().events.pop_front();
+                    return Some(event.unwrap_or(Event::Ended));
                 }
                 if hub.has_work(link) {
                     self.lock().idle = false;

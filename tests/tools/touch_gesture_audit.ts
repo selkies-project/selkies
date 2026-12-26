@@ -86,7 +86,7 @@ Object.assign(globalThis, {
 });
 Object.assign(globalThis, {
     document: {
-        createElement: () => ({ style: {}, getContext: () => ({}) }) satisfies StandIn<HTMLCanvasElement>,
+        createElement: () => ({ style: {}, getContext: () => ({}), remove() {} }) satisfies StandIn<HTMLCanvasElement>,
         body: { appendChild() {} },
         getElementById: () => null,
         pointerLockElement: null,

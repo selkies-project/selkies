@@ -7,6 +7,12 @@ name: Windows
 # with none of the build's tools runs the program, and installs, upgrades, and
 # removes it (scripts/ci/verify-msi.ps1).
 #
+# With `tests` it makes the unit tests of the server and of pixelflux in place of
+# all that, a program each, and a Windows host runs them
+# (scripts/ci/windows-tests.ps1). ci.yaml calls it once for each, so that a test
+# that fails, or does not build, leaves the installer's check and the files of a
+# pre-release alone. A release is cut from a commit whose run had them.
+#
 # Nothing here signs. A signing service fits between the two jobs and leaves the
 # build as it is: a job that hands the artifact `windows-x86_64` over, the
 # installer with the programs inside it, and uploads what comes back under the
@@ -25,11 +31,15 @@ on:
         description: Version string stamped into the programs and the installer
         type: string
         default: 0.0.0.dev0
+      tests:
+        description: Run the unit tests of the server and of pixelflux, in place of building the release media
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   build:
-    name: Programs and installer
+    name: ${{ inputs.tests && 'Test programs' || 'Programs and installer' }}
     # The release whose mingw-w64 and msitools infra/windows was written with
     runs-on: ubuntu-26.04
     steps:
@@ -57,10 +67,12 @@ jobs:
       - name: Unpack the web client into dist/web
         run: mkdir -p dist && tar -C dist -xf selkies-web-client.tar && rm selkies-web-client.tar
       - name: Build the programs
+        if: ${{ !inputs.tests }}
         env:
           SELKIES_VERSION: ${{ inputs.package_version }}
         run: infra/windows/build.sh out
       - name: Pack the installer
+        if: ${{ !inputs.tests }}
         # And one of a later version around the same programs, to upgrade to
         env:
           VERSION: ${{ inputs.package_version }}
@@ -73,6 +85,7 @@ jobs:
           cp out/selkies.exe "media/selkies-${VERSION}-x86_64.exe"
           ls -la media/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.tests }}
         with:
           name: windows-x86_64
           path: media/*
@@ -80,16 +93,30 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.tests }}
         with:
           name: later-windows-installer
           path: later/*
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - name: Build the unit tests
+        if: inputs.tests
+        env:
+          SELKIES_TESTS: "1"
+        run: infra/windows/build.sh test-programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.tests
+        with:
+          name: windows-tests
+          path: test-programs/*
+          if-no-files-found: error
+          retention-days: 1
 
   check:
     name: Install, upgrade, and remove
     needs: build
+    if: ${{ !inputs.tests }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -110,3 +137,23 @@ jobs:
       - name: Run the program, then install, upgrade, and remove it
         shell: pwsh
         run: scripts/ci/verify-msi.ps1 media later
+
+  tests:
+    name: Unit tests
+    needs: build
+    if: inputs.tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Download the test programs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-tests
+          path: test-programs
+      - name: Run the tests
+        shell: pwsh
+        run: scripts/ci/windows-tests.ps1 test-programs

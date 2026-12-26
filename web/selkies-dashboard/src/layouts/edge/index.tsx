@@ -66,6 +66,7 @@ import { CircleArrowOutUpRight, Ellipsis, ScreenShare } from "lucide-react";
 import { SelkiesLogo } from "@/components/logo";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { dialogShown } from "@/lib/dialog-shown";
 import { useElementSize, useViewport } from "@/panels/anchor";
 import { PANELS, usePanelContext } from "@/panels/catalog";
 import { StreamStats } from "@/panels/stats";
@@ -148,7 +149,7 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
     };
     const onKey = (event: KeyboardEvent) => {
       // A dialog the fan opened (files, apps) takes the Escape first, as it does over the toolbar.
-      if (event.key !== "Escape" || bar.menuOpen || document.querySelector('[data-slot="dialog-content"]')) return;
+      if (event.key !== "Escape" || bar.menuOpen || dialogShown()) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();

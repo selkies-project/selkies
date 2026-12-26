@@ -32,7 +32,8 @@
 // that clears gives a new tab its video back, and one that stays takes it to
 // JPEG at its first crash. The held block follows the settings a crash resets
 // the same way: the user's own come back in a new tab, and one picked again in
-// the crashing tab stays picked.
+// the crashing tab stays picked. The refused block walks the ladder in a browser
+// that keeps nothing for the page: its reloads still end on JPEG.
 //
 // The hidden block is a background tab: a hidden page drops what it decodes,
 // so video still sent to it must not read as a silent decoder and take it
@@ -157,6 +158,13 @@ const NAV_JS = `
 `;
 
 const SEED_JS = `try { sessionStorage.setItem(${STORAGE_KEY_JS}, '1'); } catch (e) {}`;
+
+// A browser that keeps nothing for the page: both stores throw as they are touched.
+const REFUSE_STORAGE_JS = `
+  for (const name of ['localStorage', 'sessionStorage']) {
+    Object.defineProperty(window, name, { configurable: true, get: () => { throw new DOMException('refused', 'SecurityError'); } });
+  }
+`;
 
 const encoderJs = (encoder: string): string => `
   try {
@@ -630,6 +638,34 @@ async function blockBroken(b: Block): Promise<void> {
 }
 
 /**
+ * Every decoder fails at decode() in a browser that refuses the page storage:
+ * what the crash ladder counts and falls back to outlives its own reloads, so
+ * the tab still ends on JPEG at its fourth load, and the tab's later reloads
+ * keep it.
+ */
+async function blockRefused({ res: r, url }: Block): Promise<void> {
+    const browser = await launchChromium();
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+        for (const s of [REFUSE_STORAGE_JS, shimJs('all')]) await ctx.addInitScript({ content: s });
+        const page = await ctx.newPage();
+        let loads = 0;
+        page.on('domcontentloaded', () => { loads++; });
+        await page.goto(`${url}/?offscreen_worker=false`, { waitUntil: 'load' });
+        await waitFor(page, (s) => s.codec === 'jpeg' || loads > 5, 90);
+        await sleep(6000);
+        const after = await readState(page);
+        r.check('the failing tab settles on JPEG at load 4', loads === 4 && after.codec === 'jpeg', { loads, codec: after.codec });
+        if (after.codec !== 'jpeg') return;
+        await page.reload({ waitUntil: 'load' });
+        const again = await waitFor(page, (s) => s.codec !== null);
+        r.check('and a reload of the tab keeps it', again.codec === 'jpeg' && loads === 5, { loads, codec: again.codec });
+    } finally {
+        await browser.close();
+    }
+}
+
+/**
  * Hardware decode accepts the stream and then produces nothing, never
  * erroring: the no-output watchdog trips the same software retry a decode
  * error would, software decodes, and the page does not reload. The failure
@@ -723,7 +759,7 @@ const BLOCKS: Record<string, [(b: Block) => Promise<void>, Record<string, string
     ladder: [blockLadder], healthy: [blockHealthy],
     silent: [blockSilent],
     nowebcodecs: [blockNowebcodecs, { SELKIES_WEB_ROOT: DASHBOARD_DIST }],
-    cleared: [blockCleared], broken: [blockBroken], held: [blockHeld],
+    cleared: [blockCleared], broken: [blockBroken], held: [blockHeld], refused: [blockRefused],
     hidden: [blockHidden],
 };
 

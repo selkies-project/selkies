@@ -11,7 +11,7 @@
 # two are as they will be; Windows installs no package without one.
 #
 # Usage: build.ps1 <output directory> [<version>]
-param([Parameter(Mandatory)][string]$Out, [string]$Version = '0.0.0.dev0')
+param([Parameter(Mandatory)][string]$Out, [string]$Version = '0.0.1.dev0')
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
@@ -64,8 +64,8 @@ Invoke-Tool 'cargo' @('rustc', '--locked', '--release', '--manifest-path', (Join
 Set-Content (Join-Path $work 'version.h') "#define NUMBERS $($numbers -join ',')", "#define VERSION `"$Version`""
 Invoke-Tool 'rc' @('/nologo', "/i$work", "/fo$work\selkies-pads.res", (Join-Path $here 'selkies-pads.rc'))
 # The framework's version is the one the INF names. The C library is linked in, as the host process
-# has none to offer.
-Invoke-Tool 'cl' @('/nologo', '/c', '/W4', '/WX', '/O2', '/GS', '/guard:cf', '/Zi', '/MT',
+# has none to offer. C4324, a structure padded for its alignment, is of the framework's own headers.
+Invoke-Tool 'cl' @('/nologo', '/c', '/W4', '/wd4324', '/WX', '/O2', '/GS', '/guard:cf', '/Zi', '/MT',
     '/D_WIN64', '/D_AMD64_', '/DWIN32_LEAN_AND_MEAN', '/DUMDF_DRIVER',
     '/DUMDF_VERSION_MAJOR=2', '/DUMDF_VERSION_MINOR=15',
     '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00', '/DNTDDI_VERSION=0x0A00000B',
@@ -84,12 +84,13 @@ $inf = Join-Path $Out 'selkies-pads.inf'
 Copy-Item (Join-Path $here 'selkies-pads.inf') $inf
 Invoke-Tool (Get-Kit "bin\$sdk\x64\stampinf.exe") @('-f', $inf, '-a', 'amd64', '-d', '*', '-v', ($numbers -join '.'))
 Invoke-Tool (Get-Kit "Tools\$sdk\x64\infverif.exe") @('/v', '/w', $inf)
-# The catalog names the Windows versions it is for, those of the INF. The tool takes a folder of the
+# The catalog names the Windows versions it is for, those of the INF that every release of this kit
+# knows: 25H2, which later ones do, is 24H2 (GE) to a driver. The tool takes a folder of the
 # package's files and nothing else.
 $package = Join-Path $work 'package'
 New-Item -ItemType Directory -Force $package | Out-Null
 Copy-Item $inf, (Join-Path $Out 'selkies-pads.dll') $package
 Invoke-Tool (Get-Kit "bin\$sdk\x86\Inf2Cat.exe") @("/driver:$package",
-    '/os:10_CO_X64,10_NI_X64,10_GE_X64,10_25H2_X64,Server2025_X64', '/uselocaltime')
+    '/os:10_CO_X64,10_NI_X64,10_GE_X64,Server2025_X64', '/uselocaltime')
 Copy-Item (Join-Path $package 'selkies-pads.cat') $Out
 Get-ChildItem $Out -File | Format-Table Name, Length

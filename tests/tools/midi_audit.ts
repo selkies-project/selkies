@@ -68,7 +68,7 @@ Object.defineProperty(globalThis, 'navigator', {
 
 /** The page's tab, as its storage has it. */
 const TAB = '0123456789abcdef';
-Object.defineProperty(globalThis, 'window', { value: { sessionStorage: { getItem: () => TAB } } });
+Object.defineProperty(globalThis, 'window', { value: { localStorage: { length: 0, getItem: () => null }, sessionStorage: { length: 1, getItem: () => TAB } } });
 
 const { createMidi } = await import('../../web/selkies-web-core/lib/midi.ts');
 

@@ -72,26 +72,13 @@ thread_local! {
 #[cfg(feature = "gpl")]
 static X264_OPEN_CLOSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The UMH motion search range of every x264 session, in pixels: wide enough to find a window
-/// or a page whose speed or direction changes by that much between two frames. Steady motion
-/// needs less, as the blocks before predict it. A drag of 96 pixels a frame that turns takes
-/// 1.4 to 2.8 times the bytes over 32 pixels and 2.4 to 4.6 times over 24, at the same PSNR.
+#[cfg(all(feature = "gpl", test))]
+use super::me_range::X264_ME_RANGE;
 #[cfg(feature = "gpl")]
-const X264_ME_RANGE: i32 = 64;
-
-#[cfg(feature = "gpl")]
-thread_local! {
-    static ME_RANGE: std::cell::Cell<i32> = const { std::cell::Cell::new(X264_ME_RANGE) };
-}
-
-/// Open the x264 sessions this thread opens from now on with a motion search range of `range`
-/// pixels in place of `X264_ME_RANGE`, for a benchmark timing the range against it; a session
-/// already open keeps its own.
+use super::me_range::{AdaptiveMeRange, LumaFrame, x264_adaptive_me_narrow, x264_me_range};
 #[cfg(feature = "gpl")]
 #[doc(hidden)]
-pub fn set_x264_me_range(range: i32) {
-    ME_RANGE.set(range);
-}
+pub use super::me_range::{set_x264_adaptive_me_narrow, set_x264_me_range};
 
 /// What libx264 adds to a quantizer above 8 bits: its quantizer bounds, a frame's forced
 /// quantizer, and the one it reports are all on a scale that starts six below zero for every
@@ -258,6 +245,11 @@ pub struct H264EncoderWrapper {
     /// The pictures x264 has been handed, attempts again included.
     #[cfg(test)]
     encodes: usize,
+    /// Open-time UMH search range ceiling (`ME_RANGE.get()`), live UMH search range, and
+    /// same-frame motion-innovation classifier.
+    base_me_range: i32,
+    current_me_range: i32,
+    adaptive_me: AdaptiveMeRange,
     /// The quantizer offset of each macroblock of the next frame, empty where it has none
     /// (`refine_blocks`).
     quant_offsets: Vec<f32>,
@@ -577,7 +569,7 @@ impl H264EncoderWrapper {
             }
             param.analyse.b_mb_info = 1;
             param.analyse.i_me_method = codec_sys::x264::X264_ME_UMH as i32;
-            param.analyse.i_me_range = ME_RANGE.get();
+            param.analyse.i_me_range = x264_me_range();
 
             param.i_threads = threads;
             param.b_repeat_headers = 1;
@@ -629,6 +621,15 @@ impl H264EncoderWrapper {
                     last_key: None,
                     #[cfg(test)]
                     encodes: 0,
+                    base_me_range: param.analyse.i_me_range,
+                    current_me_range: param.analyse.i_me_range,
+                    adaptive_me: AdaptiveMeRange::new(
+                        width,
+                        height,
+                        param.analyse.i_me_range,
+                        x264_adaptive_me_narrow(),
+                        threads,
+                    ),
                     quant_offsets: Vec::new(),
                     mb_info: Vec::new(),
                     held_input: None,
@@ -671,6 +672,20 @@ impl H264EncoderWrapper {
             let mut param: codec_sys::x264::x264_param_t = std::mem::zeroed();
             codec_sys::x264::x264_encoder_parameters(self.encoder, &mut param);
             param
+        }
+    }
+
+    /// Retune UMH motion search range live via `x264_encoder_reconfig`, capped at the session's
+    /// open-time `base_me_range`.
+    fn reconfigure_me_range(&mut self, range: i32) {
+        let range = range.clamp(4, self.base_me_range);
+        if self.current_me_range == range {
+            return;
+        }
+        let mut param = self.params();
+        param.analyse.i_me_range = range;
+        if self.reconfig(&mut param) {
+            self.current_me_range = range;
         }
     }
 
@@ -1298,11 +1313,31 @@ impl H264EncoderWrapper {
                 }
             }
             pic_in.i_pts = self.references.next_pts() as i64;
-            pic_in.i_type = if force_idr || !self.references.has_reference() {
+            let is_idr = force_idr || !self.references.has_reference();
+            pic_in.i_type = if is_idr {
                 codec_sys::x264::X264_TYPE_IDR
             } else {
                 codec_sys::x264::X264_TYPE_AUTO
             } as i32;
+            if self.adaptive_me.is_enabled() {
+                let y_view = match input {
+                    Input::Planar { planes, strides } => {
+                        usize::try_from(strides[0]).ok().map(|s| (planes[0], s))
+                    }
+                    Input::Nv12(nv12) => Some((nv12.planes().0, nv12.stride[0])),
+                };
+                let chosen = match y_view {
+                    Some((y_plane, stride)) => self.adaptive_me.classify(&LumaFrame {
+                        y_plane,
+                        stride,
+                        bit_depth: self.bit_depth,
+                        mb_info: &self.mb_info,
+                        is_idr,
+                    }),
+                    None => self.base_me_range,
+                };
+                self.reconfigure_me_range(chosen);
+            }
             let held = self.held_qp.take();
             let offset = qp_offset(self.bit_depth);
             pic_in.i_qpplus1 =
@@ -2828,6 +2863,9 @@ pub fn encode_cpu_from(
                         }
                         stripe_state.left_coarse |= enc.last_qp().is_some_and(|q| q > video_po_crf.max(0) as u32);
                         let capped = enc.coded_capped();
+                        stripe_state
+                            .ledger
+                            .predicted(frame_counter, enc.last_reference());
                         stripe_state.ledger.coded(capped, force_idr);
                         if let Some((now, _, _, _)) = refresh.as_ref().filter(|_| !capped) {
                             stripe_state.ledger.refreshed(now);

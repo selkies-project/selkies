@@ -97,6 +97,18 @@ function wtOffer(answer: unknown): WebTransportOffer | null {
     return ticket ? { port, hashes, ticket } : null;
 }
 
+/**
+ * A signal that aborts after `ms`, without `AbortSignal.timeout`: Chrome has
+ * that from 103, and WebTransport to a certificate named by its hash from 100.
+ * @param ms How long the signal waits.
+ * @returns The signal.
+ */
+function wtWithin(ms: number): AbortSignal {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+}
+
 /** A control message waiting for its turn, or handed over ahead of it. */
 interface WaitingControl {
     kind: number;
@@ -605,7 +617,7 @@ export async function openWebTransport(offerUrl: string, headers: Record<string,
     let offer: WebTransportOffer | null;
     try {
         // A POST: browsers name the page's origin on it, which the session's request has to match.
-        const answer = await fetch(offerUrl, { method: 'POST', headers, cache: 'no-store', signal: AbortSignal.timeout(WT_OFFER_MS) });
+        const answer = await fetch(offerUrl, { method: 'POST', headers, cache: 'no-store', signal: wtWithin(WT_OFFER_MS) });
         offer = answer.status === 200 ? wtOffer(await answer.json()) : null;
     } catch (e) {
         return { session: null, outcome: 'unreached' };
@@ -615,7 +627,7 @@ export async function openWebTransport(offerUrl: string, headers: Record<string,
     const page = new URL(offerUrl);
     const host = offer.port === null ? page.host : `${page.hostname}:${offer.port}`;
     const status = offerUrl.replace(/webtransport(\?.*)?$/, 'status');
-    const reach = (): Promise<boolean> => fetch(status, { headers, cache: 'no-store', signal: AbortSignal.timeout(WT_REACH_MS) }).then((answer) => answer.status < 500);
+    const reach = (): Promise<boolean> => fetch(status, { headers, cache: 'no-store', signal: wtWithin(WT_REACH_MS) }).then((answer) => answer.status < 500);
     try {
         const socket = new WebTransportSocket(`https://${host}/${offer.ticket}`, offer.hashes, reach);
         const session = await new Promise<WebTransportSocket | null>((resolve) => {

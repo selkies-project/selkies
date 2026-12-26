@@ -530,6 +530,16 @@ jobs:
       contents: read
     uses: ./.github/workflows/windows.yaml
 
+  windows-tests:
+    name: Windows unit tests
+    # Beside the installer's, which the pre-release waits for and not for these
+    needs: [wheel]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows.yaml
+    with:
+      tests: true
+
   wheel-smoke:
     name: Smoke test the wheel
     needs: [wheel]
@@ -553,7 +563,7 @@ jobs:
   # Cloud, which a fork's run skips, and what only a push builds stay out.
   gate:
     name: CI gate
-    needs: [lint, web-lint, rust-lint, windows, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, windows-media, wheel-smoke, pixelflux-pcmflux]
+    needs: [lint, web-lint, rust-lint, windows, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, windows-media, windows-tests, wheel-smoke, pixelflux-pcmflux]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
