@@ -654,6 +654,8 @@ impl Drop for Helper {
                 HELPER_ORDERLY.as_millis() as u32,
             )
         };
+        // One that ended while it pressed Ctrl+Alt+Del has left the policy for that set.
+        attention::recover();
     }
 }
 

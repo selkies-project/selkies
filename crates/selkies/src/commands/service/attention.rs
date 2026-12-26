@@ -11,9 +11,11 @@
 //! session it is in.
 //!
 //! A machine without that policy lets none. The process that presses then sets it for the length of
-//! the call and takes it away again, and the service, as it starts, what one that did not live to do
-//! so has left ([`recover`]). Where an administrator set it, it stays as it is, and where that
-//! leaves services out, nothing is pressed.
+//! the call and takes it away again. What one that did not live to do so has left, the service takes
+//! away as it starts and whenever a helper has ended ([`recover`]). Where an administrator set it, it
+//! stays as it is, and where that leaves services out, nothing is pressed.
+
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HMODULE};
 use windows::Win32::System::LibraryLoader::{
@@ -35,6 +37,10 @@ const SERVICES: u32 = 1;
 /// Where the service notes that the policy is its own doing: only an administrator writes there.
 const OWN_KEY: PCWSTR = w!(r"Software\Selkies");
 const OWN_VALUE: PCWSTR = w!("SetSoftwareSASGeneration");
+
+/// Held by a press of this process, which [`recover`] waits for: the registry does not say whose the
+/// policy is.
+static PRESSING: Mutex<()> = Mutex::new(());
 
 /// Whether `policy`, as an administrator set it or not, is to be set for the call.
 fn to_be_set(policy: Option<u32>) -> Result<bool, Refusal> {
@@ -110,8 +116,10 @@ impl Drop for Allowed {
     }
 }
 
-/// Take the policy away that a service which ended within the call left set.
+/// Take the policy away that a process which ended within the call left set. A press of this process
+/// ends first; one of a helper that goes on would lose it.
 pub fn recover() {
+    let _pressing = PRESSING.lock().unwrap_or_else(PoisonError::into_inner);
     if read(OWN_KEY, OWN_VALUE) == Ok(Some(SERVICES)) {
         drop(Allowed);
     }
@@ -134,6 +142,7 @@ fn library() -> Option<unsafe extern "system" fn(BOOL)> {
 /// The policy leaves services out, or Windows refused. Windows does not say whether it was taken.
 pub fn press() -> Result<(), Refusal> {
     let send = library().ok_or(Refusal::Failed)?;
+    let _pressing = PRESSING.lock().unwrap_or_else(PoisonError::into_inner);
     let _allowed = to_be_set(read(KEY, VALUE)?)?
         .then(Allowed::new)
         .transpose()?;
@@ -168,6 +177,15 @@ mod tests {
         std::mem::forget(Allowed::new().unwrap());
         assert_eq!(policy(), Ok(Some(SERVICES)));
         recover();
+        assert_eq!(policy(), Ok(None));
+        // Not from under a press of this process.
+        let pressing = PRESSING.lock().unwrap_or_else(PoisonError::into_inner);
+        let allowed = Allowed::new().unwrap();
+        let recovering = std::thread::spawn(recover);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(policy(), Ok(Some(SERVICES)));
+        drop((allowed, pressing));
+        recovering.join().unwrap();
         assert_eq!(policy(), Ok(None));
         // An administrator's own is not the service's to take away.
         write(KEY, VALUE, 2).unwrap();

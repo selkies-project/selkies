@@ -41,7 +41,7 @@ const SEEK: Duration = Duration::from_secs(2);
 const COMING: Duration = Duration::from_secs(10);
 /// How long the helper has for an answer.
 const ANSWER: Duration = Duration::from_secs(1);
-/// How long it has for the one to Ctrl+Alt+Del, which it asks the service for.
+/// How long it has for the one to Ctrl+Alt+Del, which it asks the service for at the console.
 const PRESS: Duration = Duration::from_secs(5);
 
 /// The connection of this process, and what it told last.
