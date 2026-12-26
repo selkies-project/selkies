@@ -200,6 +200,9 @@ jobs:
       - name: Install what packs the AppImage
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends squashfs-tools jq
       - name: Build the program and pack it
+        env:
+          # For the lookup of the AppImage runtime (addons/base/fetch-verified)
+          GH_TOKEN: ${{ github.token }}
         run: infra/client/build.sh out
       - name: Start it on bare hosts
         env:
