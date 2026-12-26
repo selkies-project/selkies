@@ -11,7 +11,7 @@ curl -fsSL https://docs.selkies.io/install.sh | sh
 
 It takes the newest release's package for the machine's package manager (apt, dnf, yum, rpm on openSUSE, apk, or pacman), checks it against the release's `SHA256SUMS`, installs it with `sudo` or `doas`, writes a password of its own to `~/.config/selkies/password` where there is none, and prints the command that starts [your own desktop in a browser](#your-own-desktop-in-a-browser). Where `/usr` is read-only, as on an ostree system or SteamOS, or there is no such package manager, it puts [the AppImage](#the-appimage) at `~/.local/bin/selkies`, which needs no root. It adds no repository and opens no port. Run it again to upgrade. To read it first, open [the script](https://docs.selkies.io/install.sh).
 
-`SELKIES_VERSION` names another release than the newest and `SELKIES_FORMAT` another format (`deb`, `rpm`, `apk`, `arch`, or `appimage`):
+`SELKIES_VERSION` names another release than the newest by its tag, an older one or a [pre-release](#install-an-unreleased-build), which then replaces what is installed, and `SELKIES_FORMAT` another format (`deb`, `rpm`, `apk`, `arch`, or `appimage`):
 
 ```bash
 curl -fsSL https://docs.selkies.io/install.sh | SELKIES_FORMAT=appimage sh
@@ -21,7 +21,7 @@ To remove it, use the package manager (`sudo apt-get remove selkies`, `sudo dnf 
 
 ## What it brings
 
-Selkies also ships outside a container: the bundle, a directory you unpack anywhere, and the same bundle repackaged as the wheel (`pip install selkies`), native packages, an AppImage, and a single executable file. Each brings the whole session with it: the server and its desktop shell, XLibre's Xvfb with Selkies' patches, Xwayland, `xkbcomp` and the xkb data, PulseAudio, `dbus-daemon`, the CUPS scheduler the print queue runs, the GPU front end (libglvnd, on glibc), a UI font, and the interposers. A host provides its C library (glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, or musl 1.2), the kernel, and, for the GPU, its driver: the driver's own libraries, `libgbm` among them, which a desktop machine already has. Every block below uses the release version, which is the release's tag, so paste this line first (set `SELKIES_VERSION` yourself for a release other than the latest):
+Selkies also ships outside a container: the bundle, a directory you unpack anywhere, and the same bundle repackaged as the wheel (`pip install selkies`), native packages, an AppImage, and a single executable file. Each brings the whole session with it: the server and its desktop shell, XLibre's Xvfb with Selkies' patches, Xwayland, `xkbcomp` and the xkb data, PulseAudio, `dbus-daemon`, the CUPS scheduler the print queue runs, the GPU front end (libglvnd, on glibc), a UI font, and the interposers. A host provides its C library (glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, or musl 1.2), the kernel, and, for the GPU, its driver: the driver's own libraries, `libgbm` among them, which a desktop machine already has. The blocks that download a file use the release's version, so paste this line first, which needs `curl` and `jq` (or set `SELKIES_VERSION` to the tag of another release):
 
 ```bash
 export SELKIES_VERSION="$(curl -fsSL "https://api.github.com/repos/selkies-project/selkies/releases/latest" | jq -r '.tag_name')"
@@ -34,12 +34,15 @@ Run `selkies` with no arguments and it brings up a desktop of its own on this ma
 It serves HTTPS on a self-signed certificate it writes under `~/.local/state/selkies` (browsers warn once until it is trusted) and listens on the loopback addresses alone. It still asks for a login, since every account on the machine reaches those and the session is your desktop and your home, and it carries no password of its own: until you set one it refuses to start, and says how. The way to set one is a file only you can read, which keeps it out of the environment other processes see:
 
 ```bash
+python3 -m venv ~/selkies && . ~/selkies/bin/activate
 pip install selkies
 install -D -m 600 /dev/null ~/.config/selkies/password
 printf '%s\n' 'a password of your own' > ~/.config/selkies/password
 SELKIES_BASIC_AUTH_PASSWORD_FILE=~/.config/selkies/password selkies
 # Selkies: your desktop is at https://localhost:8080, signing in as <you> with the password in /home/<you>/.config/selkies/password.
 ```
+
+The first line makes an environment of its own for `pip`, since the Python of most distributions refuses to install into the system; a new terminal needs its second half again before `selkies`. With one of the [packages](#packages), leave both `python3` and `pip` out.
 
 The login's name is yours (`USER`), as for the server below.
 
@@ -96,6 +99,8 @@ chmod +x "./${APP}"
 "./${APP}"
 ```
 
+Where there is no FUSE, as in most containers, it says that it cannot be mounted: set `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
+
 Given `session` as its first argument, it runs a whole session with the desktop you choose, as [Jupyter, Coder, and Open OnDemand](platforms.md) describes: `"./${APP}" session --port=8080 --enable-basic-auth=false`. Given `resize` or `gpu-probe`, it runs that command on the display already up. Given any other arguments, they are the server's: it streams the display it is pointed at, starting the bundle's `Xvfb` when that display is not up and its PulseAudio when none is listening:
 
 ```bash
@@ -122,6 +127,7 @@ The first command it runs other than `--version` and `--help` unpacks the bundle
 `selkies-<version>-<architecture>-linux-<gnu|musl>.tar.gz` is the bundle itself, one directory unpacked anywhere: the build every other channel repackages, for glibc 2.17 or newer on x86_64, 2.28 or newer on aarch64, or musl 1.2 (Alpine). `selkies` from its `bin/` takes each program it runs from the bundle, so a host needs no X server, sound server, bus, or CUPS of its own (the bundled queue takes the PDF browsers and desktop applications print; a host whose CUPS has cups-filters converts other formats too):
 
 ```bash
+curl -O -fsSL "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu.tar.gz"   # -linux-musl on Alpine
 tar -xzf "selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu.tar.gz"
 "./selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu/bin/selkies"
 ```
@@ -159,7 +165,7 @@ In the default WebSocket mode, and in WebTransport mode (`--mode=webtransport`, 
 
 `--https-port=` opens a port that always serves HTTPS on that certificate, on the same addresses, routes, and login. Beside `--port`, a reverse proxy talks plain HTTP to `--port` while a browser that reaches the machine directly gets a secure context on the other one, with no web server in between: `selkies --public --port=3000 --https-port=3001` serves `http://` on 3000 and `https://` on 3001, and `--enable-https=true` beside it makes `--port` HTTPS as well. Without `--port`, it is the only port: `selkies --public --https-port=3001` serves HTTPS on 3001 and no plain HTTP. `--unix-socket=` serves a Unix socket in place of the default port, for a proxy on the same machine; `--port` and `--https-port` are served beside it when set, so `selkies --unix-socket=/run/selkies.sock --port=3000 --https-port=3001` answers on all three.
 
-The default username (set with `--basic-auth-user=` or `SELKIES_BASIC_AUTH_USER`), when not specified, is taken from the `CUSTOM_USER`, then `USERNAME`, then `USER` environment variable, and is `ubuntu` when none of them is set. The password has no default: set it with `--basic-auth-password=`, `SELKIES_BASIC_AUTH_PASSWORD`, `PASSWORD`, or `PASSWD`, or name a file holding it with `--basic-auth-password-file=` (`SELKIES_BASIC_AUTH_PASSWORD_FILE`), which keeps it off the command line and out of the environment; or pass `--enable-basic-auth=false` to serve without a login. Selkies refuses to start with basic authentication enabled and no password, so a login is never served that nobody chose a password for; a bare `selkies`, [your own desktop](#your-own-desktop-in-a-browser), is the one exception, signing in with the documented placeholder.
+The default username (set with `--basic-auth-user=` or `SELKIES_BASIC_AUTH_USER`), when not specified, is taken from the `CUSTOM_USER`, then `USERNAME`, then `USER` environment variable, and is `ubuntu` when none of them is set. The password has no default: set it with `--basic-auth-password=`, `SELKIES_BASIC_AUTH_PASSWORD`, `PASSWORD`, or `PASSWD`, or name a file holding it with `--basic-auth-password-file=` (`SELKIES_BASIC_AUTH_PASSWORD_FILE`), which keeps it off the command line and out of the environment; or pass `--enable-basic-auth=false` to serve without a login. Selkies refuses to start with basic authentication enabled and no password, so a login is never served that nobody chose a password for.
 
 Dynamic resizing (`--enable-resize`, **on by default**) fits the remote resolution to the client window; the command above turns it off because it **must NOT** be enabled when streaming a physical monitor. Leave it on when streaming a virtual display (`Xvfb` or the Wayland backend) and skip the next step.
 
@@ -345,6 +351,12 @@ Please read [**WebRTC and Firewall Issues**](firewall.md).
 
 ### Install an unreleased build
 
-Every commit to `main` that passes its suites is published as a pre-release named after its short commit hash on the [Releases](https://github.com/selkies-project/selkies/releases) page, carrying the same media a release does, so an unreleased commit installs exactly like the released one above. **Nothing here needs Docker®.** Take the wheel, the `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, the AppImage, or the single file from that pre-release and check it against its `SHA256SUMS`; [`gh release download`](https://cli.github.com/manual/gh_release_download) fetches them from a shell instead (`gh release download <hash> -R selkies-project/selkies -p '*.AppImage'`). A pre-release is never marked as the latest release, so the steps above keep installing the newest tagged one.
+Every commit to `main` that passes its suites is published as a pre-release named after its short commit hash on the [Releases](https://github.com/selkies-project/selkies/releases) page, carrying the same media a release does, so an unreleased commit installs like a release: give its hash to the installer. **Nothing here needs Docker®.**
 
-The container images are published to `ghcr.io` rather than attached to the run, as `ghcr.io/selkies-project/selkies/base:main-ubuntu26.04` and `desktop:main-ubuntu26.04` (and the `debiantrixie` flavor of each), which every push moves onto the new build. Run one as the [Desktop Container](components/desktop-image.md) shows, or name it in a `FROM` line to build your own desktop on it — [Container Customization](development.md#container-customization) covers that. Replace `main` with `latest` in any of these tags for the newest release instead of the newest commit.
+```bash
+curl -fsSL https://docs.selkies.io/install.sh | SELKIES_VERSION=<hash> sh
+```
+
+By hand, take the wheel, the `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, the AppImage, or the single file from that pre-release and check it against its `SHA256SUMS`. Its files carry the version `0.0.0.dev0` and not the hash (`selkies-0.0.0.dev0-amd64.deb`), so the blocks above do not find them; [`gh release download`](https://cli.github.com/manual/gh_release_download) fetches them from a shell instead (`gh release download <hash> -R selkies-project/selkies -p '*.AppImage'`). A pre-release is never marked as the latest release, so the steps above keep installing the newest tagged one.
+
+The container images are published to `ghcr.io` rather than attached to the pre-release, as `ghcr.io/selkies-project/selkies/base:main-ubuntu26.04` and `desktop:main-ubuntu26.04` (and the `debiantrixie` flavor of each), which every push moves onto the new build. Run one as the [Desktop Container](components/desktop-image.md) shows, or name it in a `FROM` line to build your own desktop on it — [Container Customization](development.md#container-customization) covers that. Replace `main` with `latest` in any of these tags for the newest release instead of the newest commit.
