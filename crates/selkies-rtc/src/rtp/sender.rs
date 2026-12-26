@@ -1565,7 +1565,8 @@ impl RtpSender {
     /// other peer, the native client for one, asks as a frame arrives that it cannot decode, a
     /// round trip after the hand-over, and would go without a picture for as long as the screen
     /// changes only now and then: of its requests only one that came too soon to be about the
-    /// frame is a wait (`CROSSING_SHARE`).
+    /// frame is a wait (`CROSSING_SHARE`). A request that crossed the newest frame has that frame's
+    /// end sent again (`resend_end`).
     fn still_request(&mut self, transport: &mut dyn SenderTransport, now: f64) -> bool {
         let before = self.key_asked_at;
         self.key_asked_at = now;
@@ -1588,7 +1589,29 @@ impl RtpSender {
             && now - before >= STILL_REQUEST_S
             && transport.twcc().acked(seq);
         self.asks_while_still |= still && before >= waited_at;
+        if still && crossed.is_some() {
+            self.resend_end(transport, now);
+        }
         still
+    }
+
+    /// Resend the last packet of the newest frame while the peer has not acknowledged it. Where
+    /// the wire lost it, nothing says so before the screen changes again: the peer finds no gap to
+    /// NACK, and shows the change only for the key frame it asks for next.
+    fn resend_end(&mut self, transport: &mut dyn SenderTransport, now: f64) {
+        if self
+            .frame_on_wire()
+            .is_none_or(|(tag, _)| transport.twcc().acked(tag))
+        {
+            return;
+        }
+        let seq = self.sequence_number.wrapping_sub(1);
+        if !self.history.abandoned(seq)
+            && let Some(packet) = self.history.get(seq).cloned()
+            && self.fec.room(packet.payload.len(), true, now)
+        {
+            self.retransmit(packet, transport, now);
+        }
     }
 
     /// The newest frame handed over and when it left, `None` while it waits in the pacer.

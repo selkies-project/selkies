@@ -2340,6 +2340,26 @@ fn a_request_that_crossed_the_frame_ending_a_still_screen_costs_no_key_frame() {
     assert!(s.pli(), "a frame this peer was not sent since");
 }
 
+/// Nothing follows the frame until the screen changes again, so nothing tells the peer that it is
+/// missing.
+#[test]
+fn a_crossed_request_sends_the_end_of_an_unacknowledged_frame_again() {
+    let number = |packet: &Vec<u8>| [packet[2], packet[3]];
+    let mut s = stood_still(0.5, true);
+    next_frame(&mut s);
+    s.0.clock += 0.05;
+    let sent = s.0.tr.rtp.clone();
+    assert!(!s.pli());
+    let again: Vec<_> = s.0.tr.rtp[sent.len()..].iter().map(number).collect();
+    assert_eq!(again, [number(&sent[sent.len() - 1])]);
+
+    s.0.s.frame_handed = Some(40);
+    s.0.s.frame_left = Some((40, s.0.clock));
+    let sent = s.0.tr.rtp.len();
+    assert!(!s.pli());
+    assert_eq!(s.0.tr.rtp.len(), sent, "one the peer acknowledged is not");
+}
+
 /// The native client asks as a frame arrives that it cannot decode, and never behind a still
 /// screen. Read as a wait, its request would go unanswered at every change.
 #[test]
