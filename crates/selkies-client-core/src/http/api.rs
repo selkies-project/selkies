@@ -1,0 +1,932 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Authenticated Selkies REST API client built on `hyper`, `hyper-util`, and `hyper-rustls`.
+//!
+//! Shares [`crate::tls::build_rustls_client_config`] with the WebSockets transport so direct
+//! connections to self-signed HTTPS Selkies servers verify cleanly under Trust-On-First-Use
+//! (TOFU) or exact SHA-256 certificate pinning without insecure certificate skipping.
+
+use std::fmt::Write as _;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::tls::build_rustls_client_config;
+use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result};
+
+/// Custom token header attached for [`AuthConfig::Token`] alongside `Authorization: Bearer`.
+pub const SELKIES_TOKEN_HEADER: &str = "x-selkies-token";
+
+/// Upload destination header expected by Selkies `POST /api/upload`.
+pub const UPLOAD_PATH_HEADER: &str = "x-upload-path";
+
+/// Maximum response size accepted for JSON/metadata API endpoints (4 MiB).
+const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum response size accepted by [`SelkiesHttpClient::download_file`] (256 MiB).
+const MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// Response payload returned by `GET /api/status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStatus {
+    /// Active streaming mode (`"websockets"` or `"webrtc"`).
+    #[serde(default)]
+    pub current_mode: String,
+    /// Streaming modes available on this server.
+    #[serde(default)]
+    pub available_modes: Vec<String>,
+    /// Whether live mode switching (`/api/switch`) is enabled.
+    #[serde(default)]
+    pub enable_dual_mode: bool,
+    /// Configured legacy web UI layout, if reported.
+    #[serde(default)]
+    pub ui_layout: Option<String>,
+    /// Allowed legacy web UI layouts.
+    #[serde(default)]
+    pub ui_layout_allowed: Vec<String>,
+    /// Whether the opt-in pure-Rust UI is enabled.
+    #[serde(default)]
+    pub ui_rust: bool,
+    /// Active pure-Rust UI shell name, if reported.
+    #[serde(default)]
+    pub ui_rust_shell: Option<String>,
+    /// Allowed pure-Rust UI shell names.
+    #[serde(default)]
+    pub ui_rust_shell_allowed: Vec<String>,
+    /// Whether the Pelorus assistant panel is served.
+    #[serde(default)]
+    pub pelorus: bool,
+}
+
+/// Response payload returned by `GET|POST|DELETE /api/recording`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecordingStatus {
+    /// Whether a recording is currently active.
+    #[serde(default)]
+    pub active: bool,
+    /// Active or most recently written output path relative to the file root.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Display name recorded (`"primary"`, `"display2"`, etc.).
+    #[serde(default)]
+    pub display: Option<String>,
+    /// Encoded video frames written so far.
+    #[serde(default)]
+    pub frames: u64,
+    /// Encoded audio frames written so far.
+    #[serde(default)]
+    pub audio_frames: u64,
+    /// Total bytes written to disk.
+    #[serde(default)]
+    pub bytes: u64,
+    /// Recording duration in seconds.
+    #[serde(default)]
+    pub duration_s: f64,
+    /// Recorded video width in pixels.
+    #[serde(default)]
+    pub width: u32,
+    /// Recorded video height in pixels.
+    #[serde(default)]
+    pub height: u32,
+    /// Optional recorder error string.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Single file or directory entry returned by `GET /api/file-manager/browse`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseEntry {
+    /// Entry basename.
+    pub name: String,
+    /// Normalized path relative to the file-manager root.
+    pub path: String,
+    /// `true` when the entry is a directory.
+    pub is_dir: bool,
+    /// File size in bytes (`None` for directories).
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Last modification timestamp string.
+    #[serde(default)]
+    pub mtime: String,
+}
+
+/// Response payload returned by `GET /api/file-manager/browse`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseResponse {
+    /// Status string (typically `"ok"`).
+    #[serde(default)]
+    pub status: String,
+    /// Normalized directory path relative to the file-manager root.
+    #[serde(default)]
+    pub path: String,
+    /// Entries contained in `path`.
+    #[serde(default)]
+    pub entries: Vec<BrowseEntry>,
+}
+
+/// Authenticated async HTTP/HTTPS client for Selkies REST APIs.
+#[derive(Clone, Debug)]
+pub struct SelkiesHttpClient {
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    base_url: Url,
+    base_prefix: String,
+    host_key: String,
+    auth: AuthConfig,
+}
+
+impl SelkiesHttpClient {
+    /// Builds a [`SelkiesHttpClient`] from `config`, normalizing `ws://`/`wss://` endpoints to
+    /// `http://`/`https://` and wiring the shared [`crate::tls::build_rustls_client_config`]
+    /// verifier so TOFU and pinned self-signed HTTPS endpoints work seamlessly.
+    pub fn new(config: &ClientConfig) -> Result<Self> {
+        let (base_url, base_prefix, host_key) = parse_base_endpoint(&config.endpoint)?;
+        let tls_config = build_rustls_client_config(&config.effective_tls_policy(), &host_key)?;
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config((*tls_config).clone())
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+
+        Ok(Self {
+            client,
+            base_url,
+            base_prefix,
+            host_key,
+            auth: config.auth.clone(),
+        })
+    }
+
+    /// Returns the normalized HTTP(S) base URL.
+    #[must_use]
+    pub const fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    /// Returns the canonical `"host:port"` key used for TLS TOFU pinning.
+    #[must_use]
+    pub fn host_key(&self) -> &str {
+        &self.host_key
+    }
+
+    /// Fetches `GET /api/status`.
+    pub async fn status(&self) -> Result<ServerStatus> {
+        let url = self.api_url("/api/status")?;
+        let bytes = self
+            .send_bytes(
+                Method::GET,
+                &url,
+                None,
+                Bytes::new(),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ClientCoreError::Http(format!("failed to parse /api/status JSON: {e}")))
+    }
+
+    /// Fetches the raw JSON preset catalog from `GET /api/ui/presets`.
+    pub async fn presets_json(&self) -> Result<String> {
+        let url = self.api_url("/api/ui/presets")?;
+        let bytes = self
+            .send_bytes(
+                Method::GET,
+                &url,
+                None,
+                Bytes::new(),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| ClientCoreError::Http(format!("/api/ui/presets was not valid UTF-8: {e}")))
+    }
+
+    /// Fetches current recorder state via `GET /api/recording`.
+    pub async fn recording_status(&self) -> Result<RecordingStatus> {
+        let url = self.api_url("/api/recording")?;
+        let bytes = self
+            .send_bytes(
+                Method::GET,
+                &url,
+                None,
+                Bytes::new(),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ClientCoreError::Http(format!("failed to parse /api/recording JSON: {e}")))
+    }
+
+    /// Starts server-side MP4 recording via `POST /api/recording`.
+    pub async fn start_recording(
+        &self,
+        path: Option<&str>,
+        display: Option<&str>,
+    ) -> Result<RecordingStatus> {
+        let url = self.api_url("/api/recording")?;
+        let mut payload = serde_json::Map::new();
+        if let Some(p) = path
+            && !p.is_empty()
+        {
+            payload.insert("path".to_owned(), serde_json::Value::String(p.to_owned()));
+        }
+        if let Some(d) = display
+            && !d.is_empty()
+        {
+            payload.insert(
+                "display".to_owned(),
+                serde_json::Value::String(d.to_owned()),
+            );
+        }
+        let body = serde_json::to_vec(&payload).map_err(|e| {
+            ClientCoreError::Http(format!("failed to encode recording request: {e}"))
+        })?;
+        let bytes = self
+            .send_bytes(
+                Method::POST,
+                &url,
+                Some("application/json"),
+                Bytes::from(body),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            ClientCoreError::Http(format!("failed to parse POST /api/recording JSON: {e}"))
+        })
+    }
+
+    /// Stops server-side MP4 recording via `DELETE /api/recording`.
+    pub async fn stop_recording(&self) -> Result<RecordingStatus> {
+        let url = self.api_url("/api/recording")?;
+        let bytes = self
+            .send_bytes(
+                Method::DELETE,
+                &url,
+                None,
+                Bytes::new(),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            ClientCoreError::Http(format!("failed to parse DELETE /api/recording JSON: {e}"))
+        })
+    }
+
+    /// Lists files and subdirectories via `GET /api/file-manager/browse?path=<path>`.
+    pub async fn browse_files(&self, path: &str) -> Result<BrowseResponse> {
+        let mut url = self.api_url("/api/file-manager/browse")?;
+        url.query_pairs_mut().append_pair("path", path);
+        let bytes = self
+            .send_bytes(
+                Method::GET,
+                &url,
+                None,
+                Bytes::new(),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            ClientCoreError::Http(format!(
+                "failed to parse /api/file-manager/browse JSON: {e}"
+            ))
+        })
+    }
+
+    /// Creates a directory relative to the server's file-manager root via
+    /// `POST /api/file-manager/mkdir`.
+    pub async fn mkdir(&self, path: &str) -> Result<()> {
+        let trimmed = path.trim_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return Err(ClientCoreError::Http(
+                "mkdir path must not be empty".to_owned(),
+            ));
+        }
+        let url = self.api_url("/api/file-manager/mkdir")?;
+        let body = serde_json::to_vec(&serde_json::json!({ "path": trimmed }))
+            .map_err(|e| ClientCoreError::Http(format!("failed to encode mkdir body: {e}")))?;
+        let _ = self
+            .send_bytes(
+                Method::POST,
+                &url,
+                Some("application/json"),
+                Bytes::from(body),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Downloads a file from `GET /api/files/<path>`.
+    pub async fn download_file(&self, path: &str) -> Result<Bytes> {
+        let segments = validated_relative_segments(path)?;
+        let mut url = self.api_url("/api/files")?;
+        {
+            let mut path_mut = url
+                .path_segments_mut()
+                .map_err(|()| ClientCoreError::InvalidUrl("cannot modify URL path".to_owned()))?;
+            for seg in segments {
+                path_mut.push(seg);
+            }
+        }
+        self.send_bytes(
+            Method::GET,
+            &url,
+            None,
+            Bytes::new(),
+            &[],
+            MAX_DOWNLOAD_BYTES,
+        )
+        .await
+    }
+
+    /// Uploads a file via `POST /api/upload` with the URL-encoded target path in `X-Upload-Path`.
+    pub async fn upload_file(&self, dir: &str, filename: &str, bytes: Bytes) -> Result<()> {
+        let clean_name = filename.trim();
+        if clean_name.is_empty()
+            || clean_name == "."
+            || clean_name == ".."
+            || clean_name.contains('/')
+            || clean_name.contains('\\')
+        {
+            return Err(ClientCoreError::Http(format!(
+                "invalid upload filename: {filename:?}"
+            )));
+        }
+        let mut segments = if dir.trim_matches(['/', '\\']).is_empty() {
+            Vec::new()
+        } else {
+            validated_relative_segments(dir)?
+        };
+        segments.push(clean_name);
+        let rel_path = segments.join("/");
+        let encoded_path = percent_encode_upload_path(&rel_path);
+
+        let url = self.api_url("/api/upload")?;
+        let extra_headers = [(UPLOAD_PATH_HEADER, encoded_path.as_str())];
+        let _ = self
+            .send_bytes(
+                Method::POST,
+                &url,
+                Some("application/octet-stream"),
+                bytes,
+                &extra_headers,
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Resolves a Selkies `/api/...` route under the client's normalized base URL and subfolder
+    /// prefix.
+    fn api_url(&self, route: &str) -> Result<Url> {
+        let mut url = self.base_url.clone();
+        let full_path = if self.base_prefix.is_empty() {
+            route.to_owned()
+        } else {
+            format!("{}{route}", self.base_prefix)
+        };
+        url.set_path(&full_path);
+        url.set_query(None);
+        url.set_fragment(None);
+        Ok(url)
+    }
+
+    /// Executes one HTTP request with auth headers and enforces bounded response reading.
+    async fn send_bytes(
+        &self,
+        method: Method,
+        url: &Url,
+        content_type: Option<&str>,
+        body: Bytes,
+        extra_headers: &[(&str, &str)],
+        max_response_bytes: usize,
+    ) -> Result<Bytes> {
+        let uri: http::Uri = url
+            .as_str()
+            .parse()
+            .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid HTTP URI {url}: {e}")))?;
+
+        let mut req_builder = Request::builder().method(method).uri(uri);
+
+        if let Some(ct) = content_type {
+            req_builder = req_builder.header(header::CONTENT_TYPE, ct);
+        }
+
+        match &self.auth {
+            AuthConfig::None => {}
+            AuthConfig::Basic { username, password } => {
+                let encoded = BASE64.encode(format!("{username}:{password}").as_bytes());
+                req_builder = req_builder.header(header::AUTHORIZATION, format!("Basic {encoded}"));
+            }
+            AuthConfig::Token { token } => {
+                let token_val = HeaderValue::from_str(token).map_err(|e| {
+                    ClientCoreError::Auth(format!("invalid characters in token header: {e}"))
+                })?;
+                let bearer_val =
+                    HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
+                        ClientCoreError::Auth(format!("invalid characters in Bearer header: {e}"))
+                    })?;
+                req_builder = req_builder
+                    .header(HeaderName::from_static(SELKIES_TOKEN_HEADER), token_val)
+                    .header(header::AUTHORIZATION, bearer_val);
+            }
+        }
+
+        for &(name, value) in extra_headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                ClientCoreError::Http(format!("invalid HTTP header name {name:?}: {e}"))
+            })?;
+            let header_val = HeaderValue::from_str(value).map_err(|e| {
+                ClientCoreError::Http(format!("invalid HTTP header value for {name:?}: {e}"))
+            })?;
+            req_builder = req_builder.header(header_name, header_val);
+        }
+
+        let request = req_builder
+            .body(Full::new(body))
+            .map_err(|e| ClientCoreError::Http(format!("failed to construct HTTP request: {e}")))?;
+
+        let response = self.client.request(request).await.map_err(|err| {
+            let msg = format!("{err:?}");
+            if msg.contains("TLS")
+                || msg.contains("TOFU")
+                || msg.contains("certificate")
+                || msg.contains("Handshake")
+            {
+                ClientCoreError::Tls(format!("HTTPS request to {} failed: {err}", self.host_key))
+            } else {
+                ClientCoreError::Http(format!("HTTP request to {url} failed: {err}"))
+            }
+        })?;
+
+        let status = response.status();
+        let collected = Limited::new(response.into_body(), max_response_bytes)
+            .collect()
+            .await
+            .map_err(|e| {
+                ClientCoreError::Http(format!(
+                    "failed reading response body from {url} (limit {max_response_bytes} bytes): {e}"
+                ))
+            })?;
+        let resp_bytes = collected.to_bytes();
+
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let snippet = body_snippet(&resp_bytes);
+            return Err(ClientCoreError::Auth(format!(
+                "HTTP {} for {}: {snippet}",
+                status.as_u16(),
+                url.path()
+            )));
+        }
+        if !status.is_success() {
+            let snippet = body_snippet(&resp_bytes);
+            return Err(ClientCoreError::Http(format!(
+                "HTTP {} for {}: {snippet}",
+                status.as_u16(),
+                url.path()
+            )));
+        }
+        Ok(resp_bytes)
+    }
+}
+
+/// Normalizes `endpoint` into `(http(s) base_url, subfolder_prefix, "host:port")`.
+fn parse_base_endpoint(endpoint: &str) -> Result<(Url, String, String)> {
+    let mut url = Url::parse(endpoint.trim())
+        .map_err(|e| ClientCoreError::InvalidUrl(format!("{endpoint:?}: {e}")))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        "ws" => {
+            url.set_scheme("http").map_err(|()| {
+                ClientCoreError::InvalidUrl("failed converting ws:// to http://".to_owned())
+            })?;
+        }
+        "wss" => {
+            url.set_scheme("https").map_err(|()| {
+                ClientCoreError::InvalidUrl("failed converting wss:// to https://".to_owned())
+            })?;
+        }
+        other => {
+            return Err(ClientCoreError::InvalidUrl(format!(
+                "unsupported endpoint scheme {other:?}"
+            )));
+        }
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| ClientCoreError::InvalidUrl(format!("endpoint missing host: {endpoint}")))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| ClientCoreError::InvalidUrl(format!("endpoint missing port: {endpoint}")))?;
+    let host_key = format!("{host}:{port}");
+
+    let raw_path = url.path().trim_end_matches('/');
+    let stripped = raw_path
+        .strip_suffix("/websockets")
+        .or_else(|| raw_path.strip_suffix("/ws"))
+        .unwrap_or(raw_path)
+        .trim_end_matches('/');
+    let base_prefix = if stripped.is_empty() {
+        String::new()
+    } else if stripped.starts_with('/') {
+        stripped.to_owned()
+    } else {
+        format!("/{stripped}")
+    };
+
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok((url, base_prefix, host_key))
+}
+
+/// Validates and splits a root-relative file path, rejecting empty or traversal (`..`) segments.
+fn validated_relative_segments(path: &str) -> Result<Vec<&str>> {
+    let normalized = path.trim_matches(['/', '\\']);
+    if normalized.is_empty() {
+        return Err(ClientCoreError::Http(
+            "relative file path must not be empty".to_owned(),
+        ));
+    }
+    let mut segments = Vec::new();
+    for part in normalized.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(ClientCoreError::Http(format!(
+                "invalid relative path component {part:?} in {path:?}"
+            )));
+        }
+        segments.push(part);
+    }
+    Ok(segments)
+}
+
+/// Percent-encodes a root-relative path for Selkies' `X-Upload-Path` header, keeping RFC 3986
+/// unreserved characters and `/` separators readable.
+fn percent_encode_upload_path(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len());
+    for byte in rel.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Extracts a bounded UTF-8 diagnostic snippet from an HTTP error response body.
+fn body_snippet(body: &[u8]) -> String {
+    let slice = &body[..body.len().min(200)];
+    String::from_utf8_lossy(slice).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+    use rustls::ServerConfig;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    use super::*;
+    use crate::tls::{aws_lc_provider, sha256_fingerprint};
+    use crate::types::{MemoryPinStore, TlsPinStore, TlsPolicy};
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    async fn read_http1_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<RecordedRequest> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let header_text = String::from_utf8_lossy(&buf[..header_end - 4]);
+        let mut lines = header_text.split("\r\n");
+        let req_line = lines.next()?;
+        let mut req_parts = req_line.split_whitespace();
+        let method = req_parts.next()?.to_owned();
+        let target = req_parts.next()?.to_owned();
+
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        Some(RecordedRequest {
+            method,
+            target,
+            headers,
+            body,
+        })
+    }
+
+    async fn write_http1_response<S: AsyncWrite + Unpin>(
+        stream: &mut S,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.flush().await;
+    }
+
+    fn route_mock_response(req: &RecordedRequest) -> (&'static str, &'static str, Vec<u8>) {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/api/status") => (
+                "200 OK",
+                "application/json",
+                br#"{"current_mode":"websockets","available_modes":["websockets","webrtc"],"enable_dual_mode":true,"ui_rust":true,"pelorus":false}"#.to_vec(),
+            ),
+            ("GET", "/api/ui/presets") => (
+                "200 OK",
+                "application/json",
+                br#"{"version":1,"presets":[{"id":"balanced","label":"Balanced"}]}"#.to_vec(),
+            ),
+            ("POST", "/api/recording") => (
+                "200 OK",
+                "application/json",
+                br#"{"active":true,"path":"demo.mp4","display":"primary","frames":1,"bytes":1024}"#
+                    .to_vec(),
+            ),
+            ("DELETE", "/api/recording") => (
+                "200 OK",
+                "application/json",
+                br#"{"active":false,"path":"demo.mp4","display":"primary","frames":120,"bytes":65536}"#
+                    .to_vec(),
+            ),
+            ("GET", target) if target.starts_with("/api/file-manager/browse") => (
+                "200 OK",
+                "application/json",
+                br#"{"status":"ok","path":"docs","entries":[{"name":"readme.txt","path":"docs/readme.txt","is_dir":false,"size":11,"mtime":"2026-01-01T00:00:00"}]}"#.to_vec(),
+            ),
+            ("POST", "/api/file-manager/mkdir") => {
+                ("200 OK", "application/json", br#"{"status":"ok"}"#.to_vec())
+            }
+            ("GET", "/api/files/docs/readme.txt") => {
+                ("200 OK", "application/octet-stream", b"hello file!".to_vec())
+            }
+            ("POST", "/api/upload") => (
+                "200 OK",
+                "application/json",
+                br#"{"status":"ok"}"#.to_vec(),
+            ),
+            ("GET", "/api/recording") => (
+                "401 Unauthorized",
+                "application/json",
+                br#"{"status":"error","message":"unauthorized"}"#.to_vec(),
+            ),
+            _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+        }
+    }
+
+    fn build_self_signed_tls_acceptor() -> (TlsAcceptor, String) {
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+        ])
+        .expect("generate self-signed cert");
+        let der = cert.cert.der().to_vec();
+        let fp = sha256_fingerprint(&der);
+        let cert_chain = vec![CertificateDer::from(der)];
+        let key_der =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let server_cfg = ServerConfig::builder_with_provider(aws_lc_provider())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)
+            .expect("server cert");
+        (TlsAcceptor::from(Arc::new(server_cfg)), fp)
+    }
+
+    #[tokio::test]
+    async fn http_client_exercises_all_rest_endpoints_and_auth_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let seen = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..9 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let Some(req) = read_http1_request(&mut stream).await else {
+                    continue;
+                };
+                let (status, ct, body) = route_mock_response(&req);
+                seen_srv.lock().push(req);
+                write_http1_response(&mut stream, status, ct, &body).await;
+            }
+        });
+
+        let mut cfg = ClientConfig::new(format!("http://{addr}"));
+        cfg.auth = AuthConfig::Token {
+            token: "tok-secret-123".to_owned(),
+        };
+        let client = SelkiesHttpClient::new(&cfg).expect("create http client");
+
+        let status = client.status().await.expect("GET /api/status");
+        assert_eq!(status.current_mode, "websockets");
+        assert!(status.ui_rust);
+
+        let presets = client.presets_json().await.expect("GET /api/ui/presets");
+        assert!(presets.contains("\"balanced\""));
+
+        let started = client
+            .start_recording(Some("demo.mp4"), Some("primary"))
+            .await
+            .expect("POST /api/recording");
+        assert!(started.active);
+
+        let stopped = client
+            .stop_recording()
+            .await
+            .expect("DELETE /api/recording");
+        assert!(!stopped.active);
+        assert_eq!(stopped.frames, 120);
+
+        let browse = client.browse_files("docs").await.expect("browse_files");
+        assert_eq!(browse.entries.len(), 1);
+        assert_eq!(browse.entries[0].name, "readme.txt");
+
+        client.mkdir("docs/new folder").await.expect("mkdir");
+
+        let file_bytes = client
+            .download_file("docs/readme.txt")
+            .await
+            .expect("download_file");
+        assert_eq!(file_bytes.as_ref(), b"hello file!");
+
+        client
+            .upload_file("docs", "hello world.txt", Bytes::from_static(b"uploaded!"))
+            .await
+            .expect("upload_file");
+
+        let auth_err = client
+            .recording_status()
+            .await
+            .expect_err("401 must map to ClientCoreError::Auth");
+        assert!(matches!(auth_err, ClientCoreError::Auth(_)));
+
+        server.await.expect("server join");
+
+        let recorded = seen.lock();
+        assert_eq!(recorded.len(), 9);
+        for req in recorded.iter() {
+            assert_eq!(
+                req.headers.get(SELKIES_TOKEN_HEADER).map(String::as_str),
+                Some("tok-secret-123")
+            );
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer tok-secret-123")
+            );
+        }
+        let upload_req = &recorded[7];
+        assert_eq!(
+            upload_req
+                .headers
+                .get(UPLOAD_PATH_HEADER)
+                .map(String::as_str),
+            Some("docs/hello%20world.txt")
+        );
+        assert_eq!(upload_req.body, b"uploaded!");
+    }
+
+    #[tokio::test]
+    async fn https_tofu_pins_self_signed_cert_sends_basic_auth_and_rejects_mitm_cert() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tls loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (acceptor_a, fp_a) = build_self_signed_tls_acceptor();
+        let (acceptor_b, fp_b) = build_self_signed_tls_acceptor();
+        assert_ne!(fp_a, fp_b);
+
+        let basic_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let basic_srv = Arc::clone(&basic_seen);
+
+        let server = tokio::spawn(async move {
+            // Two connections with cert A (TOFU pin + pinned reuse), then one with cert B (MITM).
+            for (idx, acceptor) in [&acceptor_a, &acceptor_a, &acceptor_b]
+                .into_iter()
+                .enumerate()
+            {
+                let (tcp, _) = listener.accept().await.expect("accept tls");
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    // Third connection is expected to fail TLS handshake on cert mismatch.
+                    assert_eq!(idx, 2);
+                    continue;
+                };
+                if let Some(req) = read_http1_request(&mut tls).await {
+                    basic_srv
+                        .lock()
+                        .push(req.headers.get("authorization").cloned());
+                    let (status, ct, body) = route_mock_response(&req);
+                    write_http1_response(&mut tls, status, ct, &body).await;
+                }
+            }
+        });
+
+        let pin_store = Arc::new(MemoryPinStore::new());
+        let mut cfg = ClientConfig::new(format!("https://127.0.0.1:{}", addr.port()));
+        cfg.auth = AuthConfig::Basic {
+            username: "abc".to_owned(),
+            password: "secret".to_owned(),
+        };
+        cfg.tls_policy = TlsPolicy::Tofu {
+            store: pin_store.clone(),
+        };
+
+        // First request: TOFU accepts and pins cert A.
+        let client1 = SelkiesHttpClient::new(&cfg).expect("client 1");
+        let st1 = client1.status().await.expect("TOFU first HTTPS status");
+        assert_eq!(st1.current_mode, "websockets");
+        assert_eq!(pin_store.get_pin(client1.host_key()), Some(fp_a));
+
+        // Second request (fresh client instance to force a fresh TLS handshake): matches pin A.
+        let client2 = SelkiesHttpClient::new(&cfg).expect("client 2");
+        let presets = client2
+            .presets_json()
+            .await
+            .expect("TOFU second HTTPS presets");
+        assert!(presets.contains("\"Balanced\""));
+
+        // Third request: server swaps to self-signed cert B -> MUST fail closed!
+        let client3 = SelkiesHttpClient::new(&cfg).expect("client 3");
+        let err = client3
+            .status()
+            .await
+            .expect_err("MITM self-signed cert B must be rejected by TOFU");
+        assert!(
+            matches!(err, ClientCoreError::Tls(_) | ClientCoreError::Http(_)),
+            "unexpected error variant: {err:?}"
+        );
+
+        server.await.expect("tls server join");
+
+        let expected_basic = format!("Basic {}", BASE64.encode(b"abc:secret"));
+        let recorded_auth = basic_seen.lock();
+        assert_eq!(recorded_auth.len(), 2);
+        assert_eq!(recorded_auth[0].as_deref(), Some(expected_basic.as_str()));
+        assert_eq!(recorded_auth[1].as_deref(), Some(expected_basic.as_str()));
+    }
+}

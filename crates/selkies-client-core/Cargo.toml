@@ -27,7 +27,7 @@ url = "2"
 base64 = "0.23"
 flate2 = "1"
 parking_lot = "0.12"
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 http = "1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }

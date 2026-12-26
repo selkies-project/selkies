@@ -295,15 +295,17 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
-    /// Decodes the 4-bit codec nibble from a `0x04` video wire header (`data[1] >> 4`).
+    /// Decodes the 4-bit codec nibble from a `0x04` video wire header (`data[1] >> 4`), matching
+    /// `pixelflux` and `web/selkies-web-core/lib/wire-codecs.ts` (`1=H264, 2=VP8, 3=VP9, 4=AV1,
+    /// 5=H265`).
     #[must_use]
     pub const fn from_wire_nibble(nibble: u8) -> Option<Self> {
         match nibble {
             1 => Some(Self::H264),
-            2 => Some(Self::H265),
-            3 => Some(Self::Vp8),
-            4 => Some(Self::Vp9),
-            5 => Some(Self::Av1),
+            2 => Some(Self::Vp8),
+            3 => Some(Self::Vp9),
+            4 => Some(Self::Av1),
+            5 => Some(Self::H265),
             _ => None,
         }
     }
@@ -313,10 +315,10 @@ impl VideoCodec {
     pub const fn to_wire_nibble(self) -> u8 {
         match self {
             Self::H264 => 1,
-            Self::H265 => 2,
-            Self::Vp8 => 3,
-            Self::Vp9 => 4,
-            Self::Av1 => 5,
+            Self::Vp8 => 2,
+            Self::Vp9 => 3,
+            Self::Av1 => 4,
+            Self::H265 => 5,
             Self::Jpeg => 0,
         }
     }
