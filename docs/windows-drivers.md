@@ -14,7 +14,7 @@ The server installs no driver. Each driver below goes on the machine that hosts 
 | Virtual monitors of the sizes in a list | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) |
 | A virtual monitor whose size you choose in Windows | [usbmmidd](#usbmmidd) |
 | A virtual monitor of the page's exact size | [SudoVDA](#sudovda), which we do not advise |
-| Printing | A printer that writes PDF files into a directory |
+| Printing | None beside Windows' own; see [Printing](#printing) |
 
 ## Gamepads
 
@@ -22,7 +22,7 @@ Windows gives a program no way to make a gamepad without a driver, and the serve
 
 One alternative is left to you, off by default: [ViGEmBus](https://github.com/ViGEm/ViGEmBus). It is a kernel driver nobody maintains any more, its project closed since 2023, so a weakness found in it stays, and one in the kernel gives whoever uses it the whole machine. The server never installs it and does not touch one that is installed, unless you start the server with `--gamepad-driver=vigembus`.
 
-With it, each client gamepad is an Xbox 360 controller to Windows. Variants of the driver that computer makers ship with their own tools use another interface and do not work. Where the driver is missing or refuses, the log says why, once, and the page says that there are no gamepads. Restart the server after installing it.
+With it, each client gamepad is an Xbox 360 controller to Windows, plugged in when a page has a gamepad and unplugged 15 seconds after the page let go of it, so that a page loaded again finds it as it was. A game that looks for controllers only as it starts has to be started once the page has its gamepad. Variants of the driver that computer makers ship with their own tools use another interface and do not work. Where the driver is missing or refuses, the log says why, once, and the page says that there are no gamepads. Restart the server after installing it.
 
 ## Sound
 
@@ -75,10 +75,22 @@ To remove it, run `deviceinstaller64 enableidd 0`, `deviceinstaller64 stop usbmm
 
 We do not advise installing [SudoVDA](https://github.com/SudoMaker/SudoVDA). It is signed with a certificate of its author's own, and Windows refuses the driver until that certificate is a trusted root of the whole computer. Whoever holds its key can then sign programs and drivers that the computer trusts, for every user of it, and removing the driver leaves the certificate there. The project offers the source alone; the built driver comes inside [Apollo](https://github.com/ClassicOldSong/Apollo), by the same author.
 
-SudoVDA makes a monitor of any size for a program that asks, and any account may. With it installed, the first page to connect gets one of its own size, which is the primary display for as long as a client streams. Another size of the page is another monitor: the new one takes the primary display over before the old one goes, and the windows move with it, so the picture stops for a moment. A second display is one of the host's other monitors, as without the driver.
+SudoVDA makes a monitor of any size for a program that asks, and any account may. With it installed, the first page to connect gets one of its own size, which is the primary display for as long as a client streams. Another size of the page is another monitor: the new one takes the primary display over before the old one goes, and the windows move with it, so the picture stops for a moment. Where that is the computer's only monitor, a page that opens the second display gets one of its own beside it, for as long as it is there. A host with another monitor shows that one as the second display. A second display is one of the host's other monitors, as without the driver.
 
 The driver removes the monitor by itself a few seconds after a server that crashed, unless its `watchdog` setting is 0 or another program keeps it awake; the server then removes it as it next starts. Monitors other programs made are left alone. Where the driver makes none, the log says why, and the displays are used as they are without it.
 
 ## Printing
 
-The server announces each PDF document that appears in the spool directory (`--print-spool-path`). Set up a printer that writes its documents there. No printer is created on Windows.
+The PDF driver that comes with Windows is enough. In a prompt started as administrator, make the printer once:
+
+```
+selkies.exe printer install
+selkies.exe printer uninstall
+```
+
+What you then print to **Selkies**, from any program, opens in the page as [on Linux](usage.md#printing). The printer is for one user, by default the one who runs the command: `--user ACCOUNT` names another, whose server has to have run once, and running it again for another account moves the printer to that one. Other accounts, SYSTEM and the Administrators aside, can neither print to it nor read the documents. `uninstall` removes the printer, its port, and the documents that wait in it, whoever it is for, and removing Selkies does the same.
+
+- The server has to run while you print. Without one, each document takes the place of the one before, and the last alone reaches the page.
+- Documents printed right after one another arrive one by one. One that waits its turn can be shown as an error in the printer's queue, and Windows tries it again after a few seconds.
+- Where the command finds no driver, turn on **Microsoft Print to PDF** under **Turn Windows features on or off**.
+- The printer writes into `%LOCALAPPDATA%\Selkies\print` and nowhere else, so leave `--print-spool-path` alone. With another printer that writes PDF files by itself, point that setting at its folder instead: every PDF document that appears there goes to the page.

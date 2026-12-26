@@ -12,8 +12,10 @@
 //! over. [`wayland`] presents those events as ordinary xdg-toplevel surfaces and returns seat
 //! input, clipboard, and configure sizes. [`session::run`] joins those halves against either the
 //! embedded Wayland compositor started by `selkies qemu` or an external compositor under
-//! `selkies qemu --attach`.
+//! `selkies qemu --attach`. [`agent`] is the peer of the guest's SPICE agent, for pictures, files,
+//! and the pointer on two screens.
 
+pub mod agent;
 pub mod config;
 pub mod dbus;
 pub mod event;

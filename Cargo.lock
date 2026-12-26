@@ -2904,6 +2904,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "windows",
  "zbus",
 ]
 
@@ -4281,6 +4282,7 @@ dependencies = [
  "regex",
  "rmp-serde",
  "rustls",
+ "selkies-camera",
  "selkies-confine",
  "selkies-display-agent",
  "selkies-draw",
@@ -4311,6 +4313,15 @@ dependencies = [
  "xxhash-rust",
  "zbus",
  "zip",
+]
+
+[[package]]
+name = "selkies-camera"
+version = "0.0.0"
+dependencies = [
+ "selkies-winsec",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -4387,6 +4398,7 @@ dependencies = [
 name = "selkies-qemu"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "futures",
  "log",
  "rustix 1.1.6",

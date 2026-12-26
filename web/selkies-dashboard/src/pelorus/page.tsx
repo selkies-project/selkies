@@ -245,7 +245,7 @@ function TabLabel({ base, id, number, active, closable, onSelect, onClose }: { b
   const title = exchanges[0]?.prompt ?? t("pelorus.chat", { number });
   return (
     <div className={`flex max-w-56 shrink-0 items-center gap-1 border-b-2 px-3 py-2 text-xs ${active ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
-      <button type="button" className="truncate" onClick={onSelect} title={title}>{title}</button>
+      <button type="button" className="truncate" aria-current={active} onClick={onSelect} title={title}>{title}</button>
       {running && <Loader2 className="size-3 shrink-0 animate-spin" />}
       {closable && <button type="button" className="shrink-0 rounded p-0.5 hover:bg-muted hover:text-destructive" onClick={onClose} title={t("pelorus.closeTab")} aria-label={t("pelorus.closeTab")}><X className="size-3" /></button>}
     </div>
@@ -286,7 +286,7 @@ function Pane({ base, id, list, config, model, effort, client, onOpen }: { base:
   return (
     <>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
-        <div ref={content} className="mx-auto flex w-full max-w-[1800px] flex-col gap-6 px-6 py-6">
+        <div ref={content} role="log" aria-label={t("pelorus.title")} className="mx-auto flex w-full max-w-[1800px] flex-col gap-6 px-6 py-6">
           {exchanges.length === 0 && (
             <div className="mx-auto mt-[12vh] flex max-w-lg flex-col items-center gap-4 text-center">
               <PelorusMark size={88} />
@@ -302,7 +302,7 @@ function Pane({ base, id, list, config, model, effort, client, onOpen }: { base:
         </div>
       </div>
       <div className="px-4 pb-4 sm:px-6">
-        {held === false && <p className="mx-auto mb-2 w-full max-w-4xl rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{t("pelorus.heldElsewhere")}</p>}
+        {held === false && <p role="alert" className="mx-auto mb-2 w-full max-w-4xl rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm">{t("pelorus.heldElsewhere")}</p>}
         <div className="mx-auto flex w-full max-w-4xl items-end gap-2 rounded-2xl border border-border bg-card p-2 shadow-sm focus-within:border-ring">
           <Textarea className="max-h-64 min-h-14 flex-1 resize-none border-0 bg-transparent text-base shadow-none focus-visible:ring-0 md:text-sm dark:bg-transparent" rows={2} value={prompt} placeholder={t("pelorus.placeholder")} aria-label={t("pelorus.placeholder")}
             onChange={(event) => setPrompt(event.target.value)}

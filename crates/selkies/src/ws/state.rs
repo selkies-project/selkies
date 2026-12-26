@@ -713,6 +713,8 @@ pub struct ServerState {
     /// second display's page still there, the primary stands as it was laid out. `None` until a
     /// page had it, and again once no display has a page.
     pub primary_left: Option<f64>,
+    /// The displays pages were admitted to and are being seated on, one entry a page.
+    pub arriving: Vec<DisplayId>,
     pub audio_started: bool,
     pub monitor_started: bool,
 }
@@ -746,6 +748,7 @@ impl ServerState {
             host_output_capacity: None,
             host_monitor_count: None,
             primary_left: None,
+            arriving: Vec::new(),
             audio_started: false,
             monitor_started: false,
         }
@@ -756,6 +759,13 @@ impl ServerState {
         let (pages, until) = &mut self.moving;
         let left = pages.get_mut(&ip).filter(|left| **left > 0 && at < *until);
         left.map(|left| *left -= 1).is_some()
+    }
+
+    /// Whether a switch of the link sends the pages of `ip` to connect anew at `at`: one that
+    /// closes its connection then means to come back, as one cut off does.
+    pub fn moves(&self, ip: std::net::IpAddr, at: f64) -> bool {
+        let (pages, until) = &self.moving;
+        at < *until && pages.contains_key(&ip)
     }
 
     /// The stream settings of one display for its page: the display's, where it has an entry.

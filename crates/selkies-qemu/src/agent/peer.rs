@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The guest agent's peer without its stream: what each side's messages lead to.
+//!
+//! Each side says what it can do, and the bridge asks the agent to say it whenever one starts;
+//! only its answer opens the clipboard, and it starts the count of grabs over on both sides.
+//! A copy goes by demand: the side with a new one grabs, and the other asks for it. The guest's is
+//! asked for at once, as the session's clipboard wants it whole; the host's is kept for the guest
+//! to ask, and nothing else can be asked for. One file goes at a time: its name and size, the
+//! agent's word that it takes it, the bytes, and its word that it has them.
+//!
+//! Linux's agent is two programs, the first of which takes all there is and keeps in the guest's
+//! memory what the second has not written yet: a large file for a slow disk would fill that. So
+//! after so many bytes it is asked for a selection nobody uses, which the second program answers,
+//! in its turn, with nothing, and no more is sent than two answers are out for.
+
+use bytes::Bytes;
+
+use super::protocol::{
+    Capabilities, Copied, FileStatus, FromGuest, Kind, MAX_COPY, Mouse, Reader, Writer, kind,
+};
+
+/// The selection both sides mean by the clipboard, the others being X11's.
+const CLIPBOARD: u8 = 0;
+/// The selection nobody uses, asked for to hear how far the agent is with a file.
+const SECONDARY: u8 = 2;
+/// How much of a file goes before the agent is asked how far it is, and how many answers may be
+/// out. It logs a line for each.
+const ASK_AFTER: u64 = 64 * 1024 * 1024;
+const MOST_ASKED: u8 = 2;
+/// Unwritten messages past which nothing more is read, as the guest is not reading either.
+const CONGESTED: usize = 8;
+/// The longest name of a file, in bytes, below what the file systems and the agents take.
+const MAX_NAME: usize = 240;
+/// The longest name with the folders it is in.
+const MAX_PATH: usize = 2000;
+
+/// The number a grab carries: how many came before it from either side.
+///
+/// A side discards a grab with another number than the next, except that the bridge's, where both
+/// sides grabbed at once, wins with the number the guest's has.
+#[derive(Debug, Default)]
+pub struct GrabSerial {
+    next: u32,
+}
+
+impl GrabSerial {
+    /// Starts over, as each side does when the agent starts.
+    pub fn restart(&mut self) {
+        self.next = 0;
+    }
+
+    /// The number of the grab after the last.
+    pub fn next(&self) -> u32 {
+        self.next
+    }
+
+    /// The number for a grab of the bridge's.
+    pub fn grab(&mut self) -> u32 {
+        let serial = self.next;
+        self.next = serial.wrapping_add(1);
+        serial
+    }
+
+    /// Takes the guest's grab `serial`; `false` where the bridge's own overtook it.
+    pub fn accept(&mut self, serial: u32) -> bool {
+        if serial < self.next {
+            return false;
+        }
+        self.next = serial.wrapping_add(1);
+        true
+    }
+}
+
+/// What came of the guest's messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The guest's clipboard has this, or nothing that is carried.
+    Copied(Option<Copied>),
+    /// The file under way ended: the guest has it, or does not for the reason given.
+    File(Result<(), &'static str>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    None,
+    Host,
+    Guest,
+}
+
+/// The file under way.
+#[derive(Debug)]
+struct File {
+    id: u32,
+    /// Whether the agent takes its bytes.
+    taken: bool,
+    /// Bytes not passed on yet.
+    left: u64,
+    /// Whether a message with bytes went, which one without any needs too.
+    begun: bool,
+    /// Whether the agent says how far it is.
+    says: bool,
+    /// Bytes since it was asked last, and the answers that are out.
+    since: u64,
+    out: u8,
+}
+
+/// One agent's peer, from the opening of its port to the closing.
+#[derive(Debug)]
+pub struct Peer {
+    /// Whether the clipboard is carried at all.
+    clipboard: bool,
+    reader: Reader,
+    writer: Writer,
+    guest: Capabilities,
+    /// How often the agent was asked what it can do and did not answer yet.
+    unanswered: u32,
+    serial: GrabSerial,
+    owner: Owner,
+    /// The host's copy, whether or not the guest could be told of it.
+    host: Option<Copied>,
+    /// The same as the guest was offered it. It is made once, as the guest may ask any number of
+    /// times.
+    offered: Option<Copied>,
+    /// What the guest was asked for.
+    asked: Option<Kind>,
+    file: Option<File>,
+    files: u32,
+}
+
+impl Peer {
+    /// The peer of an agent whose port just opened.
+    pub fn new(clipboard: bool) -> Self {
+        let mut peer = Self {
+            clipboard,
+            reader: Reader::default(),
+            writer: Writer::default(),
+            guest: Capabilities::default(),
+            unanswered: 0,
+            serial: GrabSerial::default(),
+            owner: Owner::None,
+            host: None,
+            offered: None,
+            asked: None,
+            file: None,
+            files: 0,
+        };
+        peer.ask();
+        peer
+    }
+
+    /// Whether the agent answered and nothing it said since undid that.
+    fn ready(&self) -> bool {
+        self.unanswered == 0
+    }
+
+    /// Whether the agent moves the pointer.
+    pub fn takes_mouse(&self) -> bool {
+        self.ready() && self.guest.has(Capabilities::MOUSE_STATE)
+    }
+
+    /// Whether a file can be started, or could once the one under way ended.
+    pub fn takes_files(&self) -> bool {
+        self.ready() && !self.guest.has(Capabilities::NO_FILES)
+    }
+
+    /// Whether the guest does not take what it is sent, so that nothing is to be read from it.
+    pub fn congested(&self) -> bool {
+        self.writer.len() >= CONGESTED
+    }
+
+    /// Appends up to about `size` bytes of the stream to the guest to `out`.
+    pub fn write(&mut self, out: &mut Vec<u8>, size: usize) {
+        self.writer.write(out, size);
+    }
+
+    /// Takes in what the guest wrote.
+    ///
+    /// # Errors
+    ///
+    /// Says why the stream makes no sense. The peer is of no use after.
+    pub fn receive(&mut self, mut input: &[u8]) -> Result<Vec<Event>, &'static str> {
+        let mut events = Vec::new();
+        while let Some((kind, body)) = self.reader.next(&mut input, self.asked.is_some())? {
+            if let Some(message) = FromGuest::parse(kind, body, self.guest) {
+                self.take(message, &mut events);
+            }
+        }
+        Ok(events)
+    }
+
+    fn take(&mut self, message: FromGuest, events: &mut Vec<Event>) {
+        match message {
+            FromGuest::Capabilities { asks, has } => {
+                self.guest = has;
+                if asks {
+                    // An agent started, and knows nothing of what was before.
+                    if self.file.take().is_some() {
+                        events.push(Event::File(Err("the virtual machine's agent restarted")));
+                    }
+                    self.ask();
+                } else if self.unanswered > 0 {
+                    self.unanswered -= 1;
+                    if self.ready() {
+                        self.begin();
+                    }
+                }
+            }
+            _ if !self.ready() => {}
+            FromGuest::File { id, status } => self.file_status(id, status, events),
+            _ if !self.clipboard => {}
+            FromGuest::Grab {
+                selection: CLIPBOARD,
+                serial,
+                kind,
+            } => {
+                if serial.is_some_and(|serial| !self.serial.accept(serial)) {
+                    return;
+                }
+                self.owner = Owner::Guest;
+                self.asked = kind;
+                match kind {
+                    Some(kind) => {
+                        self.about(CLIPBOARD, kind::REQUEST, Some(kind as u32), Bytes::new());
+                    }
+                    None => events.push(Event::Copied(None)),
+                }
+            }
+            FromGuest::Release {
+                selection: CLIPBOARD,
+            } if self.owner == Owner::Guest => {
+                self.owner = Owner::None;
+                self.asked = None;
+                events.push(Event::Copied(None));
+            }
+            FromGuest::Copy {
+                selection: CLIPBOARD,
+                kind,
+                mut data,
+            } => {
+                let asked = self.asked.take();
+                let Some(asked) = asked.filter(|asked| *asked as u32 == kind) else {
+                    return;
+                };
+                // Some agents count the terminator in.
+                if asked == Kind::Text && data.ends_with(&[0]) {
+                    data.truncate(data.len() - 1);
+                }
+                let copied =
+                    (!data.is_empty() && asked.fits(&data)).then_some(Copied { kind: asked, data });
+                events.push(Event::Copied(copied));
+            }
+            FromGuest::Copy {
+                selection: SECONDARY,
+                ..
+            } => {
+                if let Some(file) = self.file.as_mut() {
+                    file.out = file.out.saturating_sub(1);
+                }
+            }
+            // A program in the guest waits for the answer, so there is always one.
+            FromGuest::Request { selection, kind } => {
+                let copied = self.offered.as_ref().filter(|copied| {
+                    selection == CLIPBOARD
+                        && self.owner == Owner::Host
+                        && copied.kind as u32 == kind
+                });
+                let (kind, data) =
+                    copied.map_or((0, Bytes::new()), |copied| (kind, copied.data.clone()));
+                self.about(selection, kind::CLIPBOARD, Some(kind), data);
+            }
+            FromGuest::Grab { .. } | FromGuest::Release { .. } | FromGuest::Copy { .. } => {}
+        }
+    }
+
+    /// Says what the bridge can do and asks the agent the same.
+    fn ask(&mut self) {
+        let mut can = Capabilities::MOUSE_STATE
+            .and(Capabilities::REPLY)
+            .and(Capabilities::FILE_ERRORS);
+        if self.clipboard {
+            can = can
+                .and(Capabilities::CLIPBOARD_BY_DEMAND)
+                .and(Capabilities::SELECTION)
+                .and(Capabilities::GRAB_SERIAL)
+                .and(Capabilities::NO_RELEASE_ON_REGRAB);
+        }
+        self.unanswered = self.unanswered.saturating_add(1);
+        self.owner = Owner::None;
+        self.asked = None;
+        let fields = [1_u32.to_le_bytes(), can.0.to_le_bytes()].concat();
+        self.writer.push(kind::CAPABILITIES, &fields, Bytes::new());
+    }
+
+    /// Starts over with an agent that answered.
+    fn begin(&mut self) {
+        self.serial.restart();
+        if self.clipboard && self.guest.has(Capabilities::MAX_CLIPBOARD) {
+            let most = u32::try_from(MAX_COPY).unwrap_or(0).to_le_bytes();
+            self.writer.push(kind::MAX_CLIPBOARD, &most, Bytes::new());
+        }
+        self.grab();
+    }
+
+    /// Sends a clipboard message about `selection`, with a number where it has one.
+    fn about(&mut self, selection: u8, kind: u32, number: Option<u32>, data: Bytes) {
+        let mut fields = Vec::with_capacity(8);
+        if self.guest.has(Capabilities::SELECTION) {
+            fields.extend_from_slice(&[selection, 0, 0, 0]);
+        }
+        fields.extend(number.into_iter().flat_map(u32::to_le_bytes));
+        self.writer.push(kind, &fields, data);
+    }
+
+    /// Offers the guest the host's copy, where there is one.
+    fn grab(&mut self) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let kind = host.kind as u32;
+        self.offered = Some(Copied {
+            kind: host.kind,
+            data: line_ends(host, self.guest),
+        });
+        self.owner = Owner::Host;
+        self.asked = None;
+        let serial = self
+            .guest
+            .has(Capabilities::GRAB_SERIAL)
+            .then(|| self.serial.grab());
+        let kind = Bytes::copy_from_slice(&kind.to_le_bytes());
+        self.about(CLIPBOARD, kind::GRAB, serial, kind);
+    }
+
+    /// The host's clipboard now has `copied`, or nothing that is carried.
+    pub fn copied(&mut self, copied: Option<Copied>) {
+        self.host = copied.filter(|copied| copied.data.len() <= MAX_COPY);
+        self.offered = None;
+        if !(self.ready() && self.clipboard) {
+            return;
+        }
+        if self.host.is_some() {
+            self.grab();
+        } else if self.owner == Owner::Host {
+            self.owner = Owner::None;
+            self.about(CLIPBOARD, kind::RELEASE, None, Bytes::new());
+        }
+    }
+
+    /// Moves the guest's pointer.
+    pub fn point(&mut self, mouse: Mouse) {
+        if !self.takes_mouse() {
+            return;
+        }
+        let mut fields = [mouse.x, mouse.y, mouse.buttons]
+            .map(u32::to_le_bytes)
+            .concat();
+        fields.push(mouse.display);
+        self.writer.push(kind::MOUSE_STATE, &fields, Bytes::new());
+    }
+
+    /// Offers the guest a file of `size` bytes, which the page called `path`.
+    ///
+    /// # Errors
+    ///
+    /// Says why none can be started now.
+    pub fn start_file(&mut self, path: &str, size: u64) -> Result<(), &'static str> {
+        if self.file.is_some() || !self.takes_files() {
+            return Err("the virtual machine's agent takes no files");
+        }
+        // Only an agent of a system with such names makes folders of a name.
+        let name = file_name(path, self.guest.has(Capabilities::LINES_END_WITH_LF));
+        self.files = self.files.wrapping_add(1);
+        self.file = Some(File {
+            id: self.files,
+            taken: false,
+            left: size,
+            begun: false,
+            says: self.clipboard && self.guest.has(Capabilities::SELECTION),
+            since: 0,
+            out: 0,
+        });
+        let about = format!("[vdagent-file-xfer]\nname={name}\nsize={size}\n\0");
+        self.writer
+            .push(kind::FILE_START, &self.files.to_le_bytes(), about.into());
+        Ok(())
+    }
+
+    /// How many bytes of the file are to be passed on, where the agent takes them now and what was
+    /// for it before went. A file without any wants one empty piece.
+    pub fn wants(&self) -> Option<u64> {
+        let file = self.file.as_ref().filter(|file| file.taken)?;
+        if file.out >= MOST_ASKED {
+            return None;
+        }
+        (self.writer.is_empty() && (file.left > 0 || !file.begun)).then_some(file.left)
+    }
+
+    /// Passes on the next bytes of the file, no more than [`Self::wants`] says.
+    pub fn file_data(&mut self, data: Bytes) {
+        let Some(file) = self.file.as_mut().filter(|file| file.taken) else {
+            return;
+        };
+        let size = data.len() as u64;
+        debug_assert!(size <= file.left);
+        file.left = file.left.saturating_sub(size);
+        file.begun = true;
+        let fields = [&file.id.to_le_bytes()[..], &size.to_le_bytes()].concat();
+        file.since += size;
+        let ask = file.says && file.since >= ASK_AFTER;
+        if ask {
+            file.since = 0;
+            file.out += 1;
+        }
+        self.writer.push(kind::FILE_DATA, &fields, data);
+        if ask {
+            let text = Some(Kind::Text as u32);
+            self.about(SECONDARY, kind::REQUEST, text, Bytes::new());
+        }
+    }
+
+    /// Goes on with the file without the agent's word on how far it is; whether that was what it
+    /// waited for.
+    pub fn go_on(&mut self) -> bool {
+        let Some(file) = self.file.as_mut().filter(|file| file.out >= MOST_ASKED) else {
+            return false;
+        };
+        (file.says, file.out) = (false, 0);
+        true
+    }
+
+    /// Gives up the file under way.
+    pub fn cancel_file(&mut self) {
+        const CANCELLED: u32 = 1;
+        if let Some(file) = self.file.take() {
+            let fields = [file.id.to_le_bytes(), CANCELLED.to_le_bytes()].concat();
+            self.writer.push(kind::FILE_STATUS, &fields, Bytes::new());
+        }
+    }
+
+    fn file_status(&mut self, id: u32, status: FileStatus, events: &mut Vec<Event>) {
+        let Some(file) = self.file.as_mut().filter(|file| file.id == id) else {
+            return;
+        };
+        let ended = match status {
+            FileStatus::Send => {
+                file.taken = true;
+                return;
+            }
+            FileStatus::Done if file.begun && file.left == 0 => Ok(()),
+            FileStatus::Done => Err("the virtual machine ended the transfer early"),
+            FileStatus::Refused(reason) => Err(reason),
+        };
+        self.file = None;
+        events.push(Event::File(ended));
+    }
+}
+
+/// The copy's bytes, a text's lines ending as the guest's programs end them.
+fn line_ends(copied: &Copied, guest: Capabilities) -> Bytes {
+    let text = match copied.kind {
+        Kind::Text => std::str::from_utf8(&copied.data).ok(),
+        _ => None,
+    };
+    match text {
+        Some(text) if guest.has(Capabilities::LINES_END_WITH_LF) && text.contains("\r\n") => {
+            text.replace("\r\n", "\n").into()
+        }
+        Some(text) if guest.has(Capabilities::LINES_END_WITH_CRLF) && text.contains('\n') => {
+            text.replace("\r\n", "\n").replace('\n', "\r\n").into()
+        }
+        _ => copied.data.clone(),
+    }
+}
+
+/// The name a guest gets for a file the page called `path`: with the folders it is in where
+/// `folders`, each part a name on any system that the agent's own format can hold.
+pub fn file_name(path: &str, folders: bool) -> String {
+    let parts: Vec<String> = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(clean)
+        .collect();
+    let whole = parts.join("/");
+    match parts.last() {
+        Some(_) if folders && whole.len() <= MAX_PATH => whole,
+        Some(leaf) => leaf.clone(),
+        None => clean(""),
+    }
+}
+
+/// `part` as the name of a file: no separator, control or direction character, or one Windows
+/// refuses, no dot or space at an end that hides it, no device of Windows, and not too long.
+fn clean(part: &str) -> String {
+    let harmless = |c: char| match c {
+        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '_',
+        c if c.is_control() => '_',
+        c => c,
+    };
+    let name: String = part.chars().map(harmless).collect();
+    let name = name.trim_start().trim_end_matches([' ', '.']);
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= 32 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let mut end = stem.len().min(MAX_NAME - 1 - extension.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let device = {
+        let first = name.split('.').next().unwrap_or("").trim_end();
+        let numbered = |prefix: &str| {
+            first.len() == 4
+                && first.is_char_boundary(3)
+                && first[..3].eq_ignore_ascii_case(prefix)
+                && first.ends_with(|c: char| c.is_ascii_digit())
+        };
+        ["con", "prn", "aux", "nul"]
+            .iter()
+            .any(|name| first.eq_ignore_ascii_case(name))
+            || numbered("com")
+            || numbered("lpt")
+    };
+    let guard = if device || name.is_empty() { "_" } else { "" };
+    format!("{guard}{}{extension}", &stem[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINUX: Capabilities = Capabilities::MOUSE_STATE
+        .and(Capabilities::SELECTION)
+        .and(Capabilities::GRAB_SERIAL)
+        .and(Capabilities::MAX_CLIPBOARD)
+        .and(Capabilities::LINES_END_WITH_LF);
+    const WINDOWS: Capabilities = Capabilities::MOUSE_STATE.and(Capabilities::LINES_END_WITH_CRLF);
+
+    /// The guest's side: writes messages as an agent does, and reads the bridge's.
+    fn say(peer: &mut Peer, kind: u32, fields: &[u32], data: &[u8]) -> Vec<Event> {
+        let fields: Vec<u8> = fields
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect();
+        let mut writer = Writer::default();
+        writer.push(kind, &fields, Bytes::copy_from_slice(data));
+        let mut stream = Vec::new();
+        writer.write(&mut stream, usize::MAX);
+        peer.receive(&stream).unwrap()
+    }
+
+    fn heard(peer: &mut Peer) -> Vec<(u32, Vec<u8>)> {
+        let mut stream = Vec::new();
+        peer.write(&mut stream, usize::MAX);
+        let (mut reader, mut input) = (Reader::default(), stream.as_slice());
+        let mut got = Vec::new();
+        while let Some((kind, body)) = reader.next(&mut input, true).unwrap() {
+            got.push((kind, body.to_vec()));
+        }
+        got
+    }
+
+    fn with(guest: Capabilities) -> Peer {
+        let mut peer = Peer::new(true);
+        say(&mut peer, kind::CAPABILITIES, &[0, guest.0], b"");
+        heard(&mut peer);
+        peer
+    }
+
+    fn text(text: &'static str) -> Copied {
+        Copied {
+            kind: Kind::Text,
+            data: text.into(),
+        }
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+
+    #[test]
+    fn a_picture_copied_in_the_guest_is_asked_for_and_arrives() {
+        let mut peer = with(LINUX);
+        assert_eq!(say(&mut peer, kind::GRAB, &[0, 0, 5, 3, 2], b""), []);
+        assert_eq!(
+            heard(&mut peer),
+            [(kind::REQUEST, vec![0, 0, 0, 0, 2, 0, 0, 0])]
+        );
+        let picture = Copied {
+            kind: Kind::Png,
+            data: PNG.into(),
+        };
+        assert_eq!(
+            say(&mut peer, kind::CLIPBOARD, &[0, 2], PNG),
+            [Event::Copied(Some(picture))]
+        );
+        // Only the one that was asked for, and once.
+        assert_eq!(say(&mut peer, kind::CLIPBOARD, &[0, 2], PNG), []);
+    }
+
+    #[test]
+    fn what_is_not_as_it_says_is_not_taken() {
+        let mut peer = with(LINUX);
+        for (serial, kind, data) in [(0, 2, &b"<svg>"[..]), (1, 1, b"\xff\xfe"), (2, 1, b"")] {
+            say(&mut peer, kind::GRAB, &[0, serial, kind], b"");
+            assert_eq!(
+                say(&mut peer, kind::CLIPBOARD, &[0, kind], data),
+                [Event::Copied(None)]
+            );
+        }
+        // One larger than is carried arrives as nothing, and what is asked for next is read.
+        say(&mut peer, kind::GRAB, &[0, 3, 2], b"");
+        let large = [PNG, &vec![0; MAX_COPY]].concat();
+        assert_eq!(
+            say(&mut peer, kind::CLIPBOARD, &[0, 2], &large),
+            [Event::Copied(None)]
+        );
+        // Another kind than the one asked for.
+        say(&mut peer, kind::GRAB, &[0, 4, 1], b"");
+        assert_eq!(say(&mut peer, kind::CLIPBOARD, &[0, 2], PNG), []);
+    }
+
+    #[test]
+    fn the_guest_gets_what_was_offered_and_nothing_else() {
+        let mut peer = with(LINUX);
+        let nothing = |selection| [(kind::CLIPBOARD, vec![selection, 0, 0, 0, 0, 0, 0, 0])];
+        say(&mut peer, kind::REQUEST, &[0, 1], b"");
+        assert_eq!(heard(&mut peer), nothing(0));
+
+        peer.copied(Some(text("a\r\nb")));
+        assert_eq!(
+            heard(&mut peer),
+            [(kind::GRAB, vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])]
+        );
+        say(&mut peer, kind::REQUEST, &[0, 2], b"");
+        assert_eq!(heard(&mut peer), nothing(0));
+        say(&mut peer, kind::REQUEST, &[1, 1], b"");
+        assert_eq!(heard(&mut peer), nothing(1));
+        say(&mut peer, kind::REQUEST, &[0, 1], b"");
+        assert_eq!(
+            heard(&mut peer),
+            [(kind::CLIPBOARD, b"\0\0\0\0\x01\0\0\0a\nb".to_vec())]
+        );
+
+        // Once the guest copied something itself, or the host cleared it, it is not there.
+        say(&mut peer, kind::GRAB, &[0, 1, 1], b"");
+        heard(&mut peer);
+        say(&mut peer, kind::REQUEST, &[0, 1], b"");
+        assert_eq!(heard(&mut peer), nothing(0));
+        peer.copied(Some(text("c")));
+        peer.copied(None);
+        heard(&mut peer);
+        say(&mut peer, kind::REQUEST, &[0, 1], b"");
+        assert_eq!(heard(&mut peer), nothing(0));
+    }
+
+    #[test]
+    fn an_agent_without_selections_and_serials_is_spoken_to_without() {
+        let mut peer = with(WINDOWS);
+        peer.copied(Some(text("a\nb\r\n")));
+        assert_eq!(heard(&mut peer), [(kind::GRAB, vec![1, 0, 0, 0])]);
+        say(&mut peer, kind::REQUEST, &[1], b"");
+        assert_eq!(
+            heard(&mut peer),
+            [(kind::CLIPBOARD, b"\x01\0\0\0a\r\nb\r\n".to_vec())]
+        );
+        say(&mut peer, kind::GRAB, &[1], b"");
+        assert_eq!(heard(&mut peer), [(kind::REQUEST, vec![1, 0, 0, 0])]);
+        assert_eq!(
+            say(&mut peer, kind::CLIPBOARD, &[1], b"x\0"),
+            [Event::Copied(Some(text("x")))]
+        );
+        assert_eq!(
+            say(&mut peer, kind::RELEASE, &[], b""),
+            [Event::Copied(None)]
+        );
+    }
+
+    #[test]
+    fn a_clipboard_that_is_off_is_not_offered_nor_answered() {
+        let mut peer = Peer::new(false);
+        let hello = heard(&mut peer);
+        let can = Capabilities(u32::from_le_bytes(hello[0].1[4..].try_into().unwrap()));
+        assert!(!can.has(Capabilities::CLIPBOARD_BY_DEMAND) && !can.has(Capabilities::SELECTION));
+        say(&mut peer, kind::CAPABILITIES, &[0, LINUX.0], b"");
+        peer.copied(Some(text("secret")));
+        say(&mut peer, kind::REQUEST, &[0, 1], b"");
+        assert_eq!(say(&mut peer, kind::GRAB, &[0, 0, 1], b""), []);
+        assert_eq!(heard(&mut peer), []);
+    }
+
+    #[test]
+    fn an_agent_that_restarts_is_offered_the_copy_again() {
+        let mut peer = with(LINUX);
+        peer.copied(Some(text("kept")));
+        peer.start_file("a", 10).unwrap();
+        heard(&mut peer);
+        assert_eq!(
+            say(&mut peer, kind::CAPABILITIES, &[1, LINUX.0], b""),
+            [Event::File(Err("the virtual machine's agent restarted"))]
+        );
+        assert!(!peer.takes_mouse() && !peer.takes_files());
+        // What it says before its answer is of no account.
+        assert_eq!(say(&mut peer, kind::GRAB, &[0, 0, 1], b""), []);
+        assert_eq!(heard(&mut peer).len(), 1);
+        say(&mut peer, kind::CAPABILITIES, &[0, LINUX.0], b"");
+        assert_eq!(
+            heard(&mut peer)[1],
+            (kind::GRAB, vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+        );
+        assert!(peer.takes_mouse());
+    }
+
+    #[test]
+    fn a_grab_the_bridges_own_overtook_is_discarded() {
+        let mut peer = with(LINUX);
+        peer.copied(Some(text("host")));
+        heard(&mut peer);
+        say(&mut peer, kind::GRAB, &[0, 0, 1], b"");
+        assert_eq!(heard(&mut peer), []);
+        say(&mut peer, kind::GRAB, &[0, 1, 1], b"");
+        assert_eq!(heard(&mut peer).len(), 1);
+        // Files in the guest's clipboard are not carried, and the host is told of that.
+        assert_eq!(
+            say(&mut peer, kind::GRAB, &[0, 2, 6], b""),
+            [Event::Copied(None)]
+        );
+    }
+
+    #[test]
+    fn a_file_goes_once_the_agent_takes_it_and_ends_with_its_word() {
+        let mut peer = with(LINUX);
+        peer.start_file("dir/a.txt", 5).unwrap();
+        assert!(peer.start_file("b", 1).is_err());
+        assert_eq!(
+            heard(&mut peer),
+            [(
+                kind::FILE_START,
+                b"\x01\0\0\0[vdagent-file-xfer]\nname=dir/a.txt\nsize=5\n\0".to_vec()
+            )]
+        );
+        assert_eq!(peer.wants(), None);
+        say(&mut peer, kind::FILE_STATUS, &[7, 0], b"");
+        assert_eq!(peer.wants(), None);
+        say(&mut peer, kind::FILE_STATUS, &[1, 0], b"");
+        assert_eq!(peer.wants(), Some(5));
+        peer.file_data(Bytes::from_static(b"hello"));
+        assert_eq!(
+            heard(&mut peer),
+            [(
+                kind::FILE_DATA,
+                b"\x01\0\0\0\x05\0\0\0\0\0\0\0hello".to_vec()
+            )]
+        );
+        assert_eq!(peer.wants(), None);
+        assert_eq!(
+            say(&mut peer, kind::FILE_STATUS, &[1, 3], b""),
+            [Event::File(Ok(()))]
+        );
+        assert_eq!(say(&mut peer, kind::FILE_STATUS, &[1, 3], b""), []);
+
+        // One without a byte takes an empty piece, and an early end is none.
+        peer.start_file("empty", 0).unwrap();
+        say(&mut peer, kind::FILE_STATUS, &[2, 0], b"");
+        heard(&mut peer);
+        assert_eq!(peer.wants(), Some(0));
+        assert!(matches!(
+            say(&mut peer, kind::FILE_STATUS, &[2, 3], b"")[..],
+            [Event::File(Err(_))]
+        ));
+        assert_eq!(peer.wants(), None);
+    }
+
+    #[test]
+    fn a_large_file_goes_no_further_than_the_agent_is() {
+        const PIECE: usize = 1 << 20;
+        let pass = |peer: &mut Peer| {
+            let mut passed = 0;
+            while passed < 1000 && peer.wants().is_some() {
+                peer.file_data(vec![0; PIECE].into());
+                peer.write(&mut Vec::new(), usize::MAX);
+                passed += 1;
+            }
+            passed
+        };
+        let start = |clipboard, guest: Capabilities| {
+            let mut peer = Peer::new(clipboard);
+            say(&mut peer, kind::CAPABILITIES, &[0, guest.0], b"");
+            peer.start_file("large", 1 << 40).unwrap();
+            say(&mut peer, kind::FILE_STATUS, &[1, 0], b"");
+            peer.write(&mut Vec::new(), usize::MAX);
+            peer
+        };
+        let mut peer = start(true, LINUX);
+        assert_eq!(pass(&mut peer), 128);
+        // The answer to a paste is another's.
+        say(&mut peer, kind::CLIPBOARD, &[0, 0], b"");
+        assert_eq!(pass(&mut peer), 0);
+        say(&mut peer, kind::CLIPBOARD, &[2, 0], b"");
+        assert_eq!(pass(&mut peer), 64);
+        // One that never answers does not end it.
+        assert!(peer.go_on() && !peer.go_on());
+        assert_eq!(pass(&mut peer), 1000);
+        // An agent that is one program takes no more than it writes.
+        assert_eq!(pass(&mut start(true, WINDOWS)), 1000);
+        assert_eq!(pass(&mut start(false, LINUX)), 1000);
+    }
+
+    #[test]
+    fn names_are_harmless_on_any_system() {
+        let leaf = |path| file_name(path, false);
+        assert_eq!(leaf("사진 😀.png"), "사진 😀.png");
+        assert_eq!(leaf("folder/../../etc/passwd"), "passwd");
+        assert_eq!(file_name("a/../..//b.txt", true), "a/_/_/b.txt");
+        assert_eq!(leaf("a\nsize=1\r\0.txt"), "a_size=1__.txt");
+        assert_eq!(leaf(r"..\..\x:y*?.exe"), ".._.._x_y__.exe");
+        assert_eq!(leaf("invoice\u{202e}fdp.exe"), "invoice_fdp.exe");
+        for (name, clean) in [("..", "_"), ("", "_"), ("  ", "_"), (" a. . ", "a")] {
+            assert_eq!(leaf(name), clean);
+        }
+        for (name, clean) in [("NUL", "_NUL"), ("com1.txt", "_com1.txt"), ("com", "com")] {
+            assert_eq!(leaf(name), clean);
+        }
+        let long = leaf(&format!("{}.tar", "한".repeat(200)));
+        assert!(long.len() <= MAX_NAME && long.ends_with("한.tar"), "{long}");
+        assert!(file_name(&"d/".repeat(2000), true).len() <= MAX_PATH);
+    }
+}

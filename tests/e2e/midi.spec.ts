@@ -243,15 +243,20 @@ async function playedRound(host: Host, graph: Graph, res: Checks, transport: str
         await play(page, 'keys', 0x90, 74, 100);
         res.check('and plays the input that is still linked', (await graph.hears('D5', true, from)) && graph.inputs().join() === all, graph.inputs());
 
-        from = graph.heard().length;
-        await play(page, 'keys', 0x90, 79, 100);
-        const held = await graph.hears('G5', true, from);
-        await cut();
-        res.check('a key held as the connection dies is let go of', held && (await graph.hears('G5', false, from)), graph.notes(from));
-        // Only now: over WebRTC the session goes on for as long as the server holds it.
-        from = graph.heard().length;
-        const back = await waitFor(async () => { await play(page, 'keys', 0x90, 76, 100); return graph.notes(from).some(({ key }) => key === 'E5'); }, 30);
-        res.check('and the page plays the input, still linked, once it has another', back && graph.inputs().join() === all, graph.inputs());
+        const ends: [string, () => Promise<unknown>][] = [['the connection dies', cut]];
+        // As one gone silent is: the page opens another beside it, which it then takes.
+        if (transport === 'webtransport') ends.push(['the session is left for another', () => inPage(page, 'window.selkiesTransport.onsilence(true)')]);
+        for (const [end, lose] of ends) {
+            from = graph.heard().length;
+            await play(page, 'keys', 0x90, 79, 100);
+            const held = await graph.hears('G5', true, from);
+            await lose();
+            res.check(`a key held as ${end} is let go of`, held && (await graph.hears('G5', false, from)), graph.notes(from));
+            // Only now: over WebRTC the session goes on for as long as the server holds it.
+            from = graph.heard().length;
+            const back = await waitFor(async () => { await play(page, 'keys', 0x90, 76, 100); return graph.notes(from).some(({ key, on }) => on && key === 'E5'); }, 30);
+            res.check('and the page plays the input, still linked, over the next one', back && graph.inputs().join() === all, graph.inputs());
+        }
 
         await sidebarOpen(page);
         await inPage(page, "window.__midi.unplug('pads')");

@@ -298,6 +298,8 @@ struct FakePlane {
     hold_resize: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The size every resize comes to, whatever it asked for.
     refuses: Mutex<Option<(i32, i32)>>,
+    /// The most displays an extended layout may have, where the server bounds them.
+    most: Mutex<Option<usize>>,
     /// Whether the displays are the monitors of a host.
     monitors: AtomicBool,
     /// Whether the host was arranged for pages and not put back.
@@ -315,6 +317,7 @@ impl FakePlane {
             refresh: Mutex::new(None),
             hold_resize: Mutex::new(None),
             refuses: Mutex::new(None),
+            most: Mutex::new(None),
             monitors: AtomicBool::new(false),
             arranged: AtomicBool::new(false),
         })
@@ -371,11 +374,14 @@ impl DisplayPlane for FakePlane {
 
     async fn apply_extended_layout(
         &self,
-        _layouts: &mut Layouts,
+        layouts: &mut Layouts,
         w: i32,
         h: i32,
         _fps: f64,
     ) -> bool {
+        if self.most.lock().is_some_and(|most| layouts.len() > most) {
+            return false;
+        }
         self.log.lock().push(format!("layout {w} {h}"));
         *self.root.lock() = (w, h);
         true
@@ -1115,6 +1121,105 @@ async fn secondary_gate_a_started_display_stays_registered() {
         assert_eq!(entry.encoder, st.seeds.encoder, "seeded");
     }
     assert!(rig.service.engine.peers.lock().get("client-3").is_some());
+    rig.service.shutdown().await;
+}
+
+/// Register `display` with its page's size and side, as a page that sent both leaves it.
+fn sized_display(rig: &Rig, display: &str, (w, h): (i32, i32), side: &str) {
+    let mut st = rig.service.st.lock();
+    let seeds = st.seeds.clone();
+    let mut entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+    (entry.width, entry.height) = (w, h);
+    entry.position = side.into();
+    st.displays.insert(display.into(), entry);
+}
+
+/// One pass lays every display out around the primary and starts each one's capture there.
+#[tokio::test]
+async fn several_secondaries_are_laid_out_in_one_pass() {
+    let rig = Rig::new((1280, 720), quick());
+    rig.set_primary(FakePipeline::new(&rig.log, "primary", 1280, 720, None).capturing());
+    sized_display(&rig, "display2", (800, 600), "right");
+    sized_display(&rig, "display3", (640, 480), "right");
+    sized_display(&rig, "display4", (800, 600), "down");
+    rig.service.reconfigure_displays().await;
+    let st = rig.service.st.lock();
+    for (display, at) in [
+        ("primary", Layout::new(0, 0, 1280, 720)),
+        ("display2", Layout::new(1280, 0, 800, 600)),
+        ("display3", Layout::new(2080, 0, 640, 480)),
+        ("display4", Layout::new(0, 720, 800, 600)),
+    ] {
+        assert_eq!(st.layouts.get(display), Some(&at), "{display}");
+        let (w, h, region) = st.pipelines[display].geometry();
+        assert_eq!((w, h, region), (at.w, at.h, Some((at.x, at.y))));
+        assert!(st.pipelines[display].is_running() || display == "primary");
+    }
+}
+
+/// A server with outputs for three displays keeps three: the last placed goes, and the others are
+/// laid out without it.
+#[tokio::test]
+async fn a_display_the_server_has_no_output_for_goes_alone() {
+    let rig = Rig::new((1280, 720), quick());
+    *rig.plane.most.lock() = Some(3);
+    rig.set_primary(FakePipeline::new(&rig.log, "primary", 1280, 720, None).capturing());
+    for display in ["display2", "display3", "display4"] {
+        sized_display(&rig, display, (800, 600), "right");
+    }
+    rig.service.reconfigure_displays().await;
+    let st = rig.service.st.lock();
+    let left: Vec<&String> = st.layouts.keys().collect();
+    assert_eq!(left, ["display2", "display3", "primary"]);
+    assert!(!st.displays.contains_key("display4"));
+    assert!(st.pipelines["display3"].is_running());
+}
+
+/// Past the limit a page's signaling closes with the fatal verdict, and what is there stays; a
+/// page back on a display the session has is no further one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_gate_one_display_past_the_limit_is_refused() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    let registry = rig.service.peer_registry().expect("running");
+    for display in ["display2", "display3", "display4"] {
+        sized_display(&rig, display, (800, 600), "right");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_tx, mut outbox) = signaling_client(&registry, "display5").await;
+    let (code, reason) = wait_close(&mut outbox).await.expect("closed");
+    assert_eq!(
+        (code, reason.as_str()),
+        (4000, "This server allows 4 displays.")
+    );
+    assert_eq!(rig.service.st.lock().displays.len(), 4);
+    rig.service
+        .handle_session_start(session_start("client-9", "display3", "left"))
+        .await;
+    assert!(rig.service.engine.peers.lock().get("client-9").is_some());
+    let payload = rig.service.server_settings_payload("primary");
+    assert_eq!(payload["settings"]["max_displays"]["value"], json!(4));
+    rig.service.shutdown().await;
+}
+
+/// Of two pages asking at the same moment for the last place one gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secondary_gate_two_pages_at_once_do_not_pass_the_limit() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for display in ["display2", "display3"] {
+        sized_display(&rig, display, (800, 600), "right");
+    }
+    let asks = ["display4", "display5", "display6", "display7"].map(|display| {
+        let service = rig.service.clone();
+        let start = session_start(&format!("client-{display}"), display, "right");
+        tokio::spawn(async move { service.handle_session_start(start).await })
+    });
+    for ask in asks {
+        ask.await.unwrap();
+    }
+    assert_eq!(rig.service.st.lock().displays.len(), 4);
     rig.service.shutdown().await;
 }
 

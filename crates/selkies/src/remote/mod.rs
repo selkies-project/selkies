@@ -30,9 +30,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use pixelflux::ScreenCapture;
 use pixelflux::sink::{ClipboardSink, SelectionWatch};
-use pixelflux::vnc::Remote;
+use pixelflux::vnc::{Remote, Trouble};
 
 use crate::clipboard::{CompositorClipboard, Entry};
+use crate::session_screens::ScreenTransport;
 use crate::settings::Settings;
 
 /// Why a second display is refused.
@@ -41,12 +42,27 @@ pub const ONE_DISPLAY: &str =
 
 /// How long the first update of a capture that started is waited for.
 const FIRST_UPDATE: Duration = Duration::from_secs(2);
+/// How often [`Machine::watch`] looks.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// The word a page is told `trouble` by (the settings' `machine_trouble`), whose sentence is the
+/// page's. What the operator reads in the log names the machine.
+fn word(trouble: Trouble) -> &'static str {
+    match trouble {
+        Trouble::Away => "away",
+        Trouble::Login => "login",
+        Trouble::Certificate => "certificate",
+        Trouble::Refused => "refused",
+    }
+}
 
 /// The machine whose picture the primary display streams, whatever capture carries it.
 #[derive(Default)]
 pub struct Machine {
     /// The capture last started. It is not kept alive for its input.
     capture: Mutex<Weak<ScreenCapture>>,
+    /// Its handle, which says what kept the picture away once the capture is gone too.
+    last: Mutex<Option<Remote>>,
     /// Who takes what the machine copies, told to each capture as it starts.
     copies: Mutex<Option<Arc<dyn ClipboardSink>>>,
 }
@@ -63,9 +79,10 @@ impl Machine {
         (!settings.vnc_url().is_empty()).then(Arc::default)
     }
 
-    /// Drive the machine `capture` now shows, and ask it for a screen of `size`.
+    /// Drive the machine `capture` now shows, or was refused by, and ask it for a screen of `size`.
     pub fn attach(&self, capture: &Arc<ScreenCapture>, size: Option<(i32, i32)>) {
         *self.capture.lock() = Arc::downgrade(capture);
+        *self.last.lock() = capture.remote();
         let copies = self.copies.lock().clone();
         if let Some(copies) = copies {
             let _ = capture.set_clipboard_sink(copies);
@@ -84,21 +101,64 @@ impl Machine {
             .remote()
     }
 
+    /// What keeps the machine's picture from the pages.
+    pub fn trouble(&self) -> Option<Trouble> {
+        self.last.lock().as_ref()?.trouble()
+    }
+
+    /// Whether the machine refused the last connection. The next one is then for somebody to ask
+    /// for ([`Self::connect_again`]): a wrong password sent with every page that opens or comes
+    /// back to its tab has the machine lock the address or the account out.
+    pub fn refused(&self) -> bool {
+        self.trouble().is_some_and(|why| why != Trouble::Away)
+    }
+
+    /// Let the next capture connect to a machine that refused.
+    pub fn connect_again(&self) {
+        if self.refused() {
+            *self.last.lock() = None;
+        }
+    }
+
+    /// Tell the pages of `transports`, of which one runs, each time what keeps the machine's
+    /// picture from them changes.
+    pub async fn watch(self: Arc<Self>, transports: [Arc<dyn ScreenTransport>; 2]) {
+        let mut told = None;
+        loop {
+            tokio::time::sleep(LOOK).await;
+            let now = self.trouble();
+            if now != told {
+                told = now;
+                for transport in &transports {
+                    transport.republish_second_screen().await;
+                }
+            }
+        }
+    }
+
     /// The size of the machine's screen, once it was shown.
     pub fn size(&self) -> Option<(i32, i32)> {
         let (width, height) = self.remote()?.size()?;
         Some((width.into(), height.into()))
     }
 
+    /// Whether nothing shows the machine, or what does cannot reach it just now.
+    fn away(&self) -> bool {
+        let capture = self.capture.lock().upgrade();
+        capture
+            .filter(|capture| capture.is_capturing())
+            .is_none_or(|capture| capture.capture_state(0).1.is_some())
+    }
+
     /// [`Self::size`] with the scale of an output, waited for: a capture just started has shown
-    /// nothing yet. Blocking.
+    /// nothing yet. Not for a machine that is away. Blocking.
     pub fn shown_size(&self) -> Option<(i32, i32, f64)> {
         let until = Instant::now() + FIRST_UPDATE;
         loop {
             if let Some((width, height)) = self.size() {
                 return Some((width, height, 1.0));
             }
-            if self.remote().is_none() || Instant::now() >= until {
+            if self.away() || Instant::now() >= until {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(5));

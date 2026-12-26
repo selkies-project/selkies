@@ -1767,6 +1767,33 @@ async fn the_reconnect_grace_holds_the_display_then_tears_it_down() {
     assert!(!rig.primary_capture().is_capturing_now());
 }
 
+/// A page that closes its connection as the link is switched goes over with its keys held; a tab
+/// shut then, a role changed, and a page that closes later let them go.
+#[tokio::test]
+async fn a_page_a_switch_moves_keeps_its_keys_held() {
+    for (code, after, released) in [
+        (1005, 0.0, 0),
+        (1000, 0.04, 0),
+        (1001, 0.0, 1),
+        (4002, 0.0, 1),
+        (1005, 0.06, 1),
+    ] {
+        let rig = Rig::new();
+        let mut owner = rig.owner("a").await;
+        settle().await;
+        rig.service.expect_back();
+        advance(after);
+        owner.client().set_closed(Some(code));
+        owner.conn.teardown().await;
+        assert_eq!(
+            *rig.input.released.lock(),
+            released,
+            "closed with {code} after {after} s"
+        );
+        reset_clock();
+    }
+}
+
 #[tokio::test]
 async fn a_page_back_within_the_grace_claims_the_display_warm() {
     let rig = Rig::new();
@@ -3191,11 +3218,10 @@ async fn a_primarys_reset_goes_to_every_page_but_another_displays_viewers() {
     assert!(!owner.has(reset).await);
 }
 
-/// Of the displays a page may name, a new page ends the one before on the primary, on `display2`,
-/// and on every monitor of a host that has them.
+/// A new page ends the one before on whichever display it names, the third as the second.
 #[tokio::test]
-async fn a_third_displays_page_is_superseded_on_a_hosts_monitors_alone() {
-    for (rig, killed) in [(Rig::new(), false), (monitors(3), true)] {
+async fn a_third_displays_page_is_superseded_as_the_seconds_is() {
+    for rig in [Rig::new(), monitors(3)] {
         rig.service.refresh_second_screen_capacity().await;
         let _owner = rig.owner("a").await;
         let mut first = rig.controller().await;
@@ -3205,11 +3231,7 @@ async fn a_third_displays_page_is_superseded_on_a_hosts_monitors_alone() {
         settle().await;
         assert!(rig.service.reg.lock().owns(next.id(), "display3"));
         let told = first.texts().await;
-        assert_eq!(
-            told.iter().any(|t| t.starts_with("KILL ")),
-            killed,
-            "{told:?}"
-        );
+        assert!(told.iter().any(|t| t.starts_with("KILL ")));
     }
 }
 
@@ -3689,20 +3711,109 @@ async fn a_page_is_told_of_a_host_without_gamepads() {
     assert_eq!(told(), Some(json!({"value": false})));
 }
 
+/// The displays stand around the primary by their number and side and stream at once, up to the
+/// limit, past which one more is refused and those there go on. A page back on a display the
+/// session has takes no further place.
 #[tokio::test]
-async fn a_new_secondary_deactivates_the_old_one() {
+async fn several_secondaries_stream_at_once_up_to_the_limit() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    settle().await;
+    let mut pages = Vec::new();
+    for (display, side) in [
+        ("display2", "right"),
+        ("display3", "right"),
+        ("display4", "left"),
+    ] {
+        let mut page = rig.controller().await;
+        page.say(&secondary_settings(display, side)).await;
+        settle().await;
+        pages.push(page);
+    }
+    let stands = |rig: &Rig| {
+        for (display, x) in [
+            ("display4", 0),
+            (PRIMARY_DISPLAY, 800),
+            ("display2", 2080),
+            ("display3", 2880),
+        ] {
+            assert_eq!(rig.layout(display).map(|l| (l.x, l.y)), Some((x, 0)));
+            let capture = rig.captures.of(display).expect(display);
+            assert!(capture.is_capturing_now(), "{display}");
+        }
+    };
+    stands(&rig);
+    for page in pages.iter().chain([&owner]) {
+        assert!(!page.has("VIDEO_STOPPED").await);
+    }
+    let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+    assert_eq!(payload["max_displays"]["value"], json!(4));
+
+    let mut fifth = rig.controller().await;
+    fifth.say(&secondary_settings("display5", "right")).await;
+    settle().await;
+    assert!(fifth.has("KILL This server allows 4 displays.").await);
+    assert!(!rig.service.st.lock().displays.contains_key("display5"));
+    stands(&rig);
+
+    let mut again = rig.controller().await;
+    again.say(&secondary_settings("display3", "right")).await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(again.id(), "display3"));
+    stands(&rig);
+}
+
+/// A page counts from the moment it is admitted, before it is seated: of two that ask at the same
+/// moment for the last place one gets it, and a page that goes unseated gives its place back.
+#[tokio::test]
+async fn two_pages_asking_at_once_do_not_pass_the_limit() {
     let rig = Rig::new();
     let _owner = rig.owner("a").await;
+    let mut pages = Vec::new();
+    for display in ["display2", "display3"] {
+        let mut page = rig.controller().await;
+        page.say(&secondary_settings(display, "right")).await;
+        pages.push(page);
+    }
     settle().await;
-    let mut first = rig.controller().await;
-    first.say(&secondary_settings("display2", "right")).await;
+    let (one, other) = (rig.controller().await, rig.controller().await);
+    let place = rig.service.admit(one.id(), "display4").expect("the last");
+    let refused = rig.service.admit(other.id(), "display5").err();
+    assert_eq!(
+        refused.as_deref(),
+        Some("This server allows 4 displays."),
+        "counted against a page not yet seated"
+    );
+    let same = rig.service.admit(other.id(), "display4");
+    assert!(same.is_ok(), "the same display is no further one");
+    drop((place, same));
+    assert!(rig.service.admit(other.id(), "display5").is_ok());
+    assert!(rig.service.st.lock().arriving.is_empty());
+}
+
+/// The root has no room for the third display: that one goes, and the two that fit go on.
+#[tokio::test]
+async fn a_display_past_the_root_goes_alone() {
+    let rig = Rig::new();
+    *rig.display.root.lock() = Some((2080, 720));
+    let _owner = rig.owner("a").await;
     settle().await;
-    let mut other = rig.controller().await;
-    other.say(&secondary_settings("display3", "right")).await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
     settle().await;
-    assert!(first.has("VIDEO_STOPPED").await);
-    assert!(!rig.captures.of("display2").unwrap().is_capturing_now());
-    assert!(!rig.service.st.lock().displays["display2"].video_active);
+    let mut third = rig.controller().await;
+    third.say(&secondary_settings("display3", "right")).await;
+    settle().await;
+    assert!(
+        third
+            .has("KILL The X server cannot extend the desktop to fit this display.")
+            .await
+    );
+    assert_eq!(rig.layout("display3"), None);
+    for display in [PRIMARY_DISPLAY, "display2"] {
+        assert!(rig.layout(display).is_some(), "{display}");
+        assert!(rig.captures.of(display).unwrap().is_capturing_now());
+    }
 }
 
 #[tokio::test]

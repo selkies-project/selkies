@@ -14,7 +14,7 @@ Before interacting with the client via `postMessage`, it must first connect to t
 *   **URL Format:** `https://<server>/#<mode>` (e.g., `/#shared`, `/#player2`, `/#display2-right`)
 *   **Behavior:** Used if the page carries no token. 
     *   `#shared` or `#playerX`: Assigns a specific controller slot or viewer role.
-    *   `#display2-<position>`: Configures the client to act as a secondary monitor placed on `<position>` (or `duplicate` to mirror the primary display on Windows).
+    *   `#displayN-<position>`: Configures the client to act as another monitor (`display2`, `display3`, ...) placed on `<position>` of the primary (or `duplicate` to mirror the primary display on Windows).
 
 ### URL Query Parameters
 
@@ -196,6 +196,9 @@ The client pushes state changes and telemetry back to the parent window (`window
 *   **`serverSettings`**
     *   **Payload:** `{ type: 'serverSettings', payload: <object> }`
     *   **Description:** Fired when the server pushes its configuration/settings constraints down to the client.
+*   **`displaysUpdate`**
+    *   **Payload:** `{ type: 'displaysUpdate', displays: <array> }`
+    *   **Description:** Fired when the server says which displays the session has (`primary`, `display2`, ...): when the page connects, and as one is opened or closed. How many it may have is `max_displays` in `serverSettings`.
 *   **`systemApps`**
     *   **Payload:** `{ type: 'systemApps', apps: <array> }`
     *   **Description:** Fired when the server sends a list of available applications.

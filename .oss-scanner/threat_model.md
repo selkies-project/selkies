@@ -115,7 +115,12 @@
   wheel alone (`PIXELFLUX_CU`); the `selkies` executable does not carry it.
 - `selkies qemu` (`crates/selkies-qemu`): what a virtual machine's guest controls reaches this process through QEMU,
   its framebuffers, cursor, and clipboard over D-Bus, and, where QEMU has a character device for the webcam, USB
-  control and bulk requests in usbredir packets (`usbredir.rs`), whose lengths and counts are bounded. The camera's
+  control and bulk requests in usbredir packets (`usbredir.rs`), whose lengths and counts are bounded. Where QEMU has
+  the character device of the guest's agent, the bridge is the agent's peer (`agent/`): it reads the agent's chunks and
+  messages, takes memory only for what arrived, a clipboard's only while it asked for one, and stops reading while the
+  guest does not. The guest gets of the clipboard what the server put on the session's, in the kind it was offered,
+  and of files the bytes of uploads by a controller, which the bridge has by descriptor and under a cleaned name; it
+  can name no file and send none. The camera's
   frames come from the server's own webcam socket (`webcam.rs`), which its user alone can bind and connect to.
 - The session's media players (`media_player`, on by default; `media/mod.rs`): what any application on the session
   bus says of itself over MPRIS, which a web page fills in too through its browser (title, artist, album, artwork
@@ -262,6 +267,19 @@
   is no boundary against one who can restart the machine, unplug it, or attach a touchscreen. What Windows puts above
   every window shows over it (the lock screen, prompts, the Start menu, notifications), and no page can turn it on or
   off. A server that ends and leaves the host dark or deaf is a defect.
+- The camera of a Windows 11 host (`crates/selkies-camera`) is a library Windows loads into its Camera Frame Server,
+  which runs as LocalService in session 0, and into that service's monitor. Only the installer registers it, where an
+  administrator asked for it, from the folder administrators alone write. It opens no file and no registry key and
+  serves nothing. What it is told, the attributes of a camera, any user may set: it takes a pipe's name of 32
+  hexadecimal digits and puts it behind a fixed prefix of this machine, lets the server learn who calls and not act as
+  the caller, and refuses a pipe that is not of the account named. The four pipes a server makes for it are each the
+  first and only instance of a random name and let in LocalService and SYSTEM. Any user can list the names and make a
+  camera of this class, whose library is then let in, so a server sends nothing to a client that has not said the
+  secret, 256 random bits that only the camera of its own making carries and that the library gives out to no
+  application. Pictures go one way, each message exactly as long as the size agreed on makes it (`wire.rs`,
+  `picture.rs`). The camera is the server's user's alone, and a picture that reaches another user is a defect. A
+  path, a length, or an index of either side that reaches memory or another object unchecked is a defect, and so is a
+  panic in the library, which would end every camera of the machine.
 - Selkies' own gamepad driver (`crates/selkies-pads`) is in a build with the feature `gamepad-driver` alone, which no
   release is. It runs as LocalService in Windows' host for user-mode drivers, where an administrator installed it (`selkies pads install`, `crates/selkies/src/commands/pads.rs`); no code of Selkies runs
   in the kernel, and no certificate is put into Windows' store. Its one entry point is the device interface
@@ -272,6 +290,13 @@
   that is there. All of these bytes are read in safe Rust (`src/lib.rs`, `xbox.rs`, `dualshock4.rs`; fuzzed by
   `gamepad_driver`), and the C code around it (`driver/driver.c`) takes no index or length from them. A pad left behind
   by a server that ended, another account let in, and a crash of the host are defects.
+- The printer of Windows (`selkies printer install`, `crates/selkies/src/commands/printer.rs`) is made by an administrator
+  for one user, from the driver Windows has. Its port is a file in that user's print spool, which the spooler writes with
+  the rights of whoever prints, and with those of SYSTEM where it was started again while a document waited. The path is
+  taken from Windows' own list of profiles, never from the environment, and refused where a link leads out of the
+  profile; a link laid there later is the spooler's to refuse. The printer's list lets in that user, SYSTEM, and the
+  Administrators. Another account that can read a printed document, a port outside the profile it is made for, and a
+  printer or port that outlives the product are defects.
 - ViGEmBus, which makes the gamepads on Windows where `gamepad_driver` names it, is an unmaintained kernel driver: a
   weakness in it is one of the whole machine, and none will be fixed. So the server is never the reason it is there or
   is used: it brings none, opens it for the operator's setting alone, which no page changes, and a build that uses one

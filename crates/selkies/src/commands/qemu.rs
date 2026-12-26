@@ -8,21 +8,27 @@
 //! `selkies qemu`: stream a running QEMU D-Bus VM through Selkies in one command.
 //!
 //! By default (`selkies qemu --qmp ...` or `--dbus-addr ...`), this subcommand probes QEMU for
-//! its active graphic consoles, D-Bus audio, and `qemu-vdagent` clipboard, applies the tailored
+//! its active graphic consoles, D-Bus audio, and the device of the guest's agent, applies the tailored
 //! `SELKIES_*` defaults (without overriding settings the user explicitly passed), brings up
 //! Selkies' embedded Wayland streaming server, and runs the `selkies-qemu` D-Bus ↔ Wayland
-//! bridge in the same process with unified signal shutdown.
+//! bridge in the same process with unified signal shutdown. Uploads into the server's file-manager
+//! root, a private folder here, are handed to the guest's agent ([`ToGuest`]).
 //!
 //! Passing `--attach` or an explicit `--wayland-display NAME` attaches the bridge to an
 //! already-running Wayland compositor instead of starting the embedded streaming server. Passing
 //! `--print-selkies-env` prints the resolved `SELKIES_*` profile and exits.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use log::{error, info, warn};
+use selkies_qemu::agent::{self, FileSender};
 use selkies_qemu::config::{Action, Config, Transport, USAGE};
 use selkies_qemu::profile::{
     DetectedCapabilities, ProfileRequest, render_selkies_env, resolve_capabilities,
@@ -31,6 +37,7 @@ use selkies_qemu::profile::{
 use selkies_qemu::qmp;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::files::{FileRoot, Recipient};
 use crate::http;
 use crate::machine;
 use crate::quarantine;
@@ -66,6 +73,93 @@ const QEMU_BOOL_FLAGS: &[&str] = &[
     "no-shm",
     "print-selkies-env",
 ];
+
+/// How long a page waits to hear that the guest has its upload: less than proxies let a request go
+/// without an answer. A slower one goes on, and how it ends is in the log.
+const DELIVERY_WAIT: Duration = Duration::from_secs(50);
+
+/// A folder of this process's own that uploads wait in until the guest's agent has them.
+struct UploadsFolder {
+    folder: tempfile::TempDir,
+    /// Locked for as long as the folder is in use.
+    _in_use: fs::File,
+}
+
+impl UploadsFolder {
+    /// Makes one under `state`, which no other user can look into, and removes those of
+    /// processes that ended without doing so.
+    fn new(state: &Path) -> io::Result<Self> {
+        let all = state.join("vm-uploads");
+        fs::create_dir_all(&all)?;
+        fs::set_permissions(&all, fs::Permissions::from_mode(0o700))?;
+        let one_at_a_time = fs::File::open(&all)?;
+        one_at_a_time.lock()?;
+        for left in fs::read_dir(&all)?.flatten() {
+            let unused = left.file_type().is_ok_and(|kind| kind.is_dir())
+                && fs::File::open(left.path()).is_ok_and(|folder| folder.try_lock().is_ok());
+            if unused {
+                fs::remove_dir_all(left.path())?;
+            }
+        }
+        let folder = tempfile::Builder::new()
+            .prefix("vm-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&all)?;
+        let in_use = fs::File::open(folder.path())?;
+        in_use.lock()?;
+        Ok(Self {
+            folder,
+            _in_use: in_use,
+        })
+    }
+}
+
+/// Hands the uploads to the guest's agent.
+struct ToGuest {
+    /// Where the upload route leaves them.
+    root: FileRoot,
+    /// Whether they are removed from there, as from a folder of this process's own.
+    removes: bool,
+    guest: FileSender,
+}
+
+impl Recipient for ToGuest {
+    fn ready(&self) -> Result<(), String> {
+        if self.guest.is_taken() {
+            Ok(())
+        } else {
+            Err("no agent of the virtual machine is there to take files".to_owned())
+        }
+    }
+
+    fn deliver<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let (root, removes, path) = (self.root.clone(), self.removes, name.to_owned());
+            // From here on the guest's copy is read by descriptor, whatever becomes of the name.
+            let opened = tokio::task::spawn_blocking(move || {
+                let upload = root.resolve_file_path(&path)?;
+                let upload = root.pin(&upload).ok()?;
+                let file = upload.open().ok().filter(|_| upload.is_file())?;
+                if removes && let Err(error) = upload.remove_file() {
+                    warn!(target: "qemu", "an upload stays in its folder: {error}");
+                }
+                Some((file, upload.size()))
+            });
+            let (file, size) = opened
+                .await
+                .ok()
+                .flatten()
+                .ok_or("the upload is no longer there")?;
+            let (guest, path) = (self.guest.clone(), name.to_owned());
+            let sent = tokio::spawn(async move { guest.send(path, file, size).await });
+            match tokio::time::timeout(DELIVERY_WAIT, sent).await {
+                Ok(Ok(ended)) => ended,
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Ok(()),
+            }
+        })
+    }
+}
 
 /// Split result for `selkies qemu` command-line arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,7 +445,13 @@ fn run_attach(config: &Config, prog: &str) -> i32 {
             info!(target: "main", "Received {name}, shutting down");
             let _ = shutdown_tx.send(true);
         });
-        let outcome = selkies_qemu::run(config, watch::channel([0; 2]).1, shutdown_rx).await;
+        let outcome = selkies_qemu::run(
+            config,
+            watch::channel([0; 2]).1,
+            agent::files().1,
+            shutdown_rx,
+        )
+        .await;
         signal_task.abort();
         outcome
     });
@@ -392,6 +492,8 @@ fn run_integrated(
             audio_in: config.audio_mode.captures_input() && config.microphone,
             clipboard: config.clipboard,
             webcam: false,
+            agent: false,
+            uploads: None,
             qmp: false,
             fixed_resolution: config.fixed_resolution,
         },
@@ -444,7 +546,7 @@ fn run_integrated(
     });
     drop(probe_runtime);
 
-    let caps = match probe_outcome {
+    let mut caps = match probe_outcome {
         Err(()) => return 0,
         Ok(Ok(caps)) => caps,
         Ok(Err(error)) => {
@@ -453,6 +555,16 @@ fn run_integrated(
             return 1;
         }
     };
+
+    let uploads = caps.agent.then(|| {
+        UploadsFolder::new(&selkies_draw::dirs::state_home().join("selkies")).inspect_err(|error| {
+            warn!(target: "qemu", "no uploads to the guest, for want of a folder: {error}");
+        })
+    });
+    let uploads = uploads.and_then(Result::ok);
+    caps.uploads = uploads
+        .as_ref()
+        .map(|uploads| uploads.folder.path().to_string_lossy().into_owned());
 
     let resolved =
         resolve_integrated_settings(selkies_args, &caps, &|name| std::env::var(name).ok());
@@ -486,6 +598,16 @@ fn run_integrated(
     config
         .webcam_socket
         .get_or_insert_with(|| crate::webcam::webcam_socket_path_in(&resolved).into());
+    let (guest, files) = agent::files();
+    // Where the operator named a folder, the uploads are kept there as well.
+    let recipient = caps.uploads.map(|own| {
+        let root = crate::core::expand_user(resolved.file_manager_path());
+        Arc::new(ToGuest {
+            removes: root == Path::new(&own),
+            root: FileRoot::new(selkies_confine::realpath(&root)),
+            guest,
+        }) as Arc<dyn Recipient>
+    });
     let quarantine_mode = quarantine::Mode::parse(resolved.quarantine_xdg());
     settings::install(resolved);
     if let Some(root) = quarantine::apply_to_process(quarantine_mode) {
@@ -497,6 +619,8 @@ fn run_integrated(
         );
     }
 
+    // Uploads are only for as long as the server runs.
+    let _uploads = uploads;
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -529,6 +653,7 @@ fn run_integrated(
             wayland_ready: Some(wayland_tx),
             shutdown: Some(shutdown_rx.clone()),
             densities: Some(densities_tx),
+            recipient,
         }));
 
         let mut startup_shutdown_rx = shutdown_rx.clone();
@@ -581,7 +706,9 @@ fn run_integrated(
         );
 
         let mut bridge_task =
-            tokio::spawn(async move { selkies_qemu::run(&config, densities, shutdown_rx).await });
+            tokio::spawn(
+                async move { selkies_qemu::run(&config, densities, files, shutdown_rx).await },
+            );
 
         let exit_code = tokio::select! {
             res = &mut bridge_task => {
@@ -817,6 +944,8 @@ mod tests {
             audio_in: false,
             clipboard: true,
             webcam: false,
+            agent: false,
+            uploads: None,
             qmp: false,
             fixed_resolution: Some((1920, 1080)),
         };
@@ -868,5 +997,49 @@ mod tests {
         assert_eq!(parse_args(&argv(&["-h"])), Parsed::Help);
         assert_eq!(parse_args(&argv(&["--version"])), Parsed::Version);
         assert!(matches!(parse_args(&argv(&["--qmp"])), Parsed::Error(_)));
+    }
+
+    #[test]
+    fn a_folder_for_uploads_is_private_and_goes_with_its_process() {
+        let state = tempfile::tempdir().unwrap();
+        let left = state.path().join("vm-uploads/vm-left/dir");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("half"), "x").unwrap();
+        let first = UploadsFolder::new(state.path()).unwrap();
+        assert!(!left.exists(), "what a killed process left is removed");
+        let second = UploadsFolder::new(state.path()).unwrap();
+        let folder = first.folder.path().to_owned();
+        assert!(folder.is_dir() && second.folder.path() != folder);
+        for private in [&folder, folder.parent().unwrap()] {
+            let mode = fs::metadata(private).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", private.display());
+        }
+        drop(first);
+        assert!(!folder.exists() && second.folder.path().is_dir());
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_handed_over_by_descriptor_and_removed_from_its_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        for (removes, name) in [(true, "dir/own"), (false, "dir/kept")] {
+            fs::write(root.join(name), "data").unwrap();
+            // Without a guest's agent nobody takes it.
+            let (guest, _) = agent::files();
+            let to_guest = ToGuest {
+                root: FileRoot::new(root.clone()),
+                removes,
+                guest,
+            };
+            assert!(to_guest.ready().is_err());
+            assert!(to_guest.deliver(name).await.is_err());
+            assert_eq!(root.join(name).exists(), !removes);
+            // Nor is what is no file, or no longer there, handed over.
+            for other in ["dir", "gone", "../gone"] {
+                assert!(to_guest.deliver(other).await.is_err());
+            }
+        }
+        assert!(root.join("dir").is_dir());
     }
 }

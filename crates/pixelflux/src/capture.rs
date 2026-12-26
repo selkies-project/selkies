@@ -1477,7 +1477,8 @@ impl ScreenCapture {
 
     /// Start the capture of the VNC server `settings` name. It is this handle's from before it
     /// connects, so a stop, a newer start, or a change of the settings reaches it meanwhile; a
-    /// capture one of those ended reports nothing.
+    /// capture one of those ended reports nothing. One the server refused stays, stopped, to say
+    /// why ([`Self::capture_state`], [`Remote::trouble`]).
     fn start_vnc(
         &self,
         sink: Arc<dyn crate::sink::FrameSink>,
@@ -1486,14 +1487,12 @@ impl ScreenCapture {
         let capture = Arc::new(VncCapture::new(&settings)?);
         self.inner.lock().unwrap().vnc = Some(capture.clone());
         let started = capture.start(sink, settings);
-        if started.is_err() {
-            let mut st = self.inner.lock().unwrap();
-            if !st.vnc.as_ref().is_some_and(|c| Arc::ptr_eq(c, &capture)) {
-                return Ok(());
-            }
-            st.vnc = None;
+        let st = self.inner.lock().unwrap();
+        if st.vnc.as_ref().is_some_and(|c| Arc::ptr_eq(c, &capture)) {
+            started
+        } else {
+            Ok(())
         }
-        started
     }
 
     /// Retune the live per-frame knobs (`LiveTunables::from_settings`) of a running capture

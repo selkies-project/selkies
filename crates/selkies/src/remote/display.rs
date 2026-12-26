@@ -42,9 +42,12 @@ impl RemoteDisplay {
     }
 
     /// Ask the machine for a screen of this size; the size it has then, or `None` while nothing
-    /// shows it, when the capture asks as it starts.
+    /// shows it, when it is asked once it does.
     async fn resize(&self, size: (i32, i32)) -> Option<(i32, i32)> {
-        let before = self.machine.size()?;
+        let Some(before) = self.machine.size() else {
+            self.machine.resize(size.0, size.1);
+            return None;
+        };
         if before == size || !self.machine.resize(size.0, size.1) {
             return Some(before);
         }
@@ -69,6 +72,14 @@ impl RemoteDisplay {
 impl Display for RemoteDisplay {
     fn remote(&self) -> bool {
         true
+    }
+
+    fn machine_trouble(&self) -> Option<&'static str> {
+        self.machine.trouble().map(super::word)
+    }
+
+    fn connect_again(&self) {
+        self.machine.connect_again();
     }
 
     async fn ensure_window_manager(&self, _display_count: usize) {}
@@ -99,7 +110,7 @@ impl Display for RemoteDisplay {
         let Some(size) = layouts.get(PRIMARY_DISPLAY).map(|l| (l.w, l.h)) else {
             return true;
         };
-        // While nothing shows the machine, the capture asks it as it starts.
+        // While nothing shows the machine, it is asked once it is there.
         self.resize(size).await.is_none_or(|has| has == size)
     }
 

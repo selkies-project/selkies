@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $folder = Join-Path $env:ProgramFiles 'Selkies'
 $first = (Get-Item "$Media/*.msi").FullName
 $second = (Get-Item "$Later/*.msi").FullName
+$camera = 'HKLM:\Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}'
 $log = Join-Path ([IO.Path]::GetTempPath()) 'selkies-msi.log'
 
 function Assert([bool]$holds, [string]$what) {
@@ -39,6 +40,9 @@ function Assert-Gone {
     Assert ($null -eq (Get-Installed)) 'no service is left'
     Assert ((Get-Rules).Count -eq 0) 'no firewall rule is left'
     Assert (-not (Test-Path 'HKLM:\Software\Selkies')) 'no key is left'
+    Assert (-not (Test-Path $camera)) 'the class of the camera is gone'
+    Assert ($null -eq (Get-Printer Selkies -ErrorAction SilentlyContinue)) 'no printer is left'
+    Assert (@(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -Like '*\Selkies\print\*').Count -eq 0) 'no port is left'
     Assert (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Selkies password.lnk'))) 'no shortcut is left'
 }
 
@@ -65,6 +69,7 @@ Invoke-Installer "/i `"$first`""
 foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
 Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'
+Assert (-not (Test-Path $camera) -and -not (Test-Path "$folder\selkies-camera.dll")) 'nobody asked for the camera'
 Invoke-Installer "/i `"$first`" ADDLOCAL=Service"
 $path = (Get-Installed).PathName
 Assert ($path -notmatch '--public') "the service alone answers this computer alone: $path"
@@ -75,6 +80,12 @@ Invoke-Installer "/i `"$first`" ADDLOCAL=ALL"
 $service = Get-Installed
 Assert ($service.State -eq 'Running') 'the service runs'
 Assert ($service.PathName.StartsWith("`"$folder\selkies.exe`" ")) "its path is quoted: $($service.PathName)"
+Assert ((Get-Item "$camera\InprocServer32").GetValue('') -eq "$folder\selkies-camera.dll") 'the class of the camera names its library'
+Assert ((Get-Item "$camera\InprocServer32").GetValue('ThreadingModel') -eq 'Both') 'and any thread may use it'
+Assert-Fields "$folder\selkies-camera.dll"
+$made = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('95F8F9F6-9056-4F2E-9038-F9480ABCF663', $true))
+Assert ($null -ne $made) 'COM makes the camera out of it'
+[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($made)
 $rules = Get-Rules
 Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
 Assert ($service.PathName -match ' --public --enable-https ') 'the service beside them answers other computers, over HTTPS'
@@ -105,6 +116,7 @@ $service = Get-Installed
 Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
 Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
 Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
+Assert (Test-Path $camera) 'and the camera'
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
 Invoke-Installer "/i `"$first`"" 1603
 Assert ((Get-Installed).State -eq 'Running') 'an older version is refused and changes nothing'
@@ -120,6 +132,12 @@ $kept = Join-Path $env:LOCALAPPDATA 'Selkies'
 'the password' | & "$folder\selkies.exe" service password
 Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
 Set-Content "$kept\rtc.json" '{}'
+$said = & "$folder\selkies.exe" printer install 2>&1
+if ($LASTEXITCODE -eq 0) {
+    Assert ((Get-Printer Selkies).PortName -eq "$kept\print\job.part") 'the printer writes into the spool of the user'
+} else {
+    Assert ("$said" -match 'Microsoft Print to PDF') "a Windows without the driver is told so: $said"
+}
 Invoke-Installer "/x `"$second`""
 Assert-Gone
 Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyContinue).Count -eq 0) 'nor the rule Windows made'

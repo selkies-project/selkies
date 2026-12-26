@@ -8,13 +8,14 @@
  * A page whose browser refuses it storage, or has no room left in it
  * (`lib/page-storage.ts`), over several loads: what keeps a reload from
  * repeating itself outlives it. A page answered 401 stops reloading, one whose
- * transport the server does not serve turns to the other once, and a tab has
- * an id only where it keeps it. One whose decoder always fails walks the crash
- * ladder of the WebSockets core, its own functions run here, to JPEG and stays
- * there until its user picks an encoder. What a tab holds in place of its
- * user's picks never takes their place in a browser with little room left: the
- * next tab finds the picks. The store that stands in reads as the
- * browser's own, items named like its members too.
+ * transport the server does not serve turns to the other once, one that goes
+ * to another display opens on it, and a tab has an id only where it keeps it.
+ * One whose decoder always fails walks the crash ladder of the WebSockets
+ * core, its own functions run here, to JPEG and stays there until its user
+ * picks an encoder. What a tab holds in place of its user's picks never takes
+ * their place in a browser with little room left: the next tab finds the
+ * picks. The store that stands in reads as the browser's own, items named like
+ * its members too.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -123,7 +124,7 @@ const importAuthGuard = async () => freshModule<typeof import('../../web/selkies
 const importHeldSettings = async () => freshModule<typeof import('../../web/selkies-web-core/lib/held-settings.ts')>(
     await import(`${CORE}/held-settings.ts?load=${load}`), ['restoreHeldPicks', 'holdKeys', 'holdDisplaySettings', 'releaseHeldSettings']);
 const importUtil = async () => freshModule<typeof import('../../web/selkies-web-core/lib/util.ts')>(
-    await import(`${CORE}/util.ts?load=${load}`), ['pageTabId']);
+    await import(`${CORE}/util.ts?load=${load}`), ['pageTabId', 'rememberSelectedDisplay', 'selectedDisplayId']);
 
 const wsSource = readSource(WS_CORE);
 const keyFor = (name: string): string => `app_${name}`;
@@ -151,7 +152,7 @@ async function loadLadder(browser: Browser): Promise<Ladder> {
     const keys = held.holdKeys(keyFor, 'app');
     const stored: Record<string, unknown> = {
         ...storage, ...held, window: globalThis, prefixedStorageKey: keyFor, fallbackStamp: (why: string) => why,
-        ENCODER_PICK_KEY: keys.encoderPick, FALLBACK_TAB_KEY: keys.fallbackTab, CRASH_COUNT_KEY: 'app_crash_count',
+        holds: () => keys, CRASH_COUNT_KEY: 'app_crash_count',
         getStringParam: (name: string, fallback: string) => globalThis.localStorage.getItem(keyFor(name)) ?? fallback,
         setStringParam: (name: string, value: string) => { storage.storeItem(keyFor(name), value); },
     };
@@ -181,6 +182,25 @@ async function loadLadder(browser: Browser): Promise<Ladder> {
             storage.storeItem(keyFor(name), value);
         },
     };
+}
+
+for (const browser of ['working', 'refused', 'full'] as const) {
+    openTab(browser);
+    const displays: unknown[] = [];
+    for (const go of ['display2', 'primary', 'display3']) {
+        await loadPage(browser);
+        const { rememberSelectedDisplay, selectedDisplayId } = await importUtil();
+        displays.push(selectedDisplayId());
+        rememberSelectedDisplay(go);
+    }
+    await loadPage(browser);
+    displays.push((await importUtil()).selectedDisplayId());
+    check(`${browser} storage: a page that reloads onto another display finds it`, displays.join() === ',display2,primary,display3', displays);
+    await loadPage(browser);
+    Object.assign(globalThis.location, { search: '?view=1' });
+    const viewed = (await importUtil()).selectedDisplayId();
+    Object.assign(globalThis.location, { search: '' });
+    check(`${browser} storage: a link to view opened in that tab is not for that display`, viewed === null, viewed);
 }
 
 for (const browser of ['working', 'refused', 'full'] as const) {

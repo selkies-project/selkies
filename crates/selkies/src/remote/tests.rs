@@ -10,7 +10,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -22,8 +22,9 @@ use pixelflux::{CaptureSettings, ScreenCapture};
 
 use super::display::RemoteDisplay;
 use super::link::RemoteLink;
-use super::{Machine, ONE_DISPLAY};
+use super::{FIRST_UPDATE, Machine, ONE_DISPLAY};
 use crate::clipboard::{Clipboard, CompositorClipboard, Payload, Policy};
+use crate::core::PRIMARY_DISPLAY;
 use crate::display::capture::{DisplayCapture as CaptureParams, populate_capture_settings};
 use crate::http::testing::{parse_settings, rerun_alone};
 use crate::input::x11_keyboard::XTestKeyboard;
@@ -62,18 +63,28 @@ struct Screen {
 impl Peer {
     /// Serve a screen of `size` to one client after another.
     pub(crate) fn serve(size: (u16, u16), sizable: bool) -> Peer {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
-        let port = listener.local_addr().unwrap().port();
+        let (peer, start) = Peer::later(size, sizable);
+        start();
+        peer
+    }
+
+    /// One whose port nobody listens on before the start given back is called.
+    fn later(size: (u16, u16), sizable: bool) -> (Peer, impl FnOnce()) {
+        let bind = |port| TcpListener::bind(("127.0.0.1", port)).expect("a port");
+        let port = bind(0).local_addr().unwrap().port();
         let (tx, said) = mpsc::channel();
         let socket: Arc<Mutex<Option<TcpStream>>> = Arc::default();
         let open = socket.clone();
-        std::thread::spawn(move || {
-            let mut screen = Screen { size, sizable };
-            while let Ok((stream, _)) = listener.accept() {
-                let _ = talk(stream, &open, &mut screen, &tx);
-            }
-        });
-        Peer { port, said, socket }
+        let start = move || {
+            let listener = bind(port);
+            std::thread::spawn(move || {
+                let mut screen = Screen { size, sizable };
+                while let Ok((stream, _)) = listener.accept() {
+                    let _ = talk(stream, &open, &mut screen, &tx);
+                }
+            });
+        };
+        (Peer { port, said, socket }, start)
     }
 
     pub(crate) fn url(&self) -> String {
@@ -224,10 +235,14 @@ fn talk(
 /// The settings of a process that shows the screen of `peer`. The page's sound settings and a
 /// Wayland session's are as an image sets them.
 pub(crate) fn settings_for(peer: &Peer) {
+    settings_at(&peer.url());
+}
+
+fn settings_at(url: &str) {
     let settings = parse_settings(
         &[],
         &[
-            ("SELKIES_VNC_URL", &peer.url()),
+            ("SELKIES_VNC_URL", url),
             ("SELKIES_VNC_PASSWORD", "not to be logged"),
             ("SELKIES_WAYLAND", "true"),
             ("SELKIES_ENCODER", "jpeg"),
@@ -479,6 +494,89 @@ async fn a_machine_that_keeps_its_size_is_shown_as_it_is() {
         .expect("the page is told a size");
     assert!(last.contains("720") && last.contains("400"), "{last}");
     assert!(machine.size() == Some((720, 400)) && peer.hears().is_empty());
+}
+
+/// A page opened before the machine it shows is started has it once it is, at the page's size.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_was_there_first_shows_the_machine_once_it_is_up() {
+    if rerun_alone("remote::tests::a_page_that_was_there_first_shows_the_machine_once_it_is_up") {
+        return;
+    }
+    let (peer, start) = Peer::later((720, 400), true);
+    settings_for(&peer);
+    let machine = machine();
+    let rig = Rig::with(
+        Timings::default(),
+        |deps| {
+            deps.display = Arc::new(RemoteDisplay::new(machine.clone()));
+            deps.captures = Arc::new(Captures {
+                remote: Some(machine.clone()),
+            });
+        },
+        |_, fake| fake,
+    );
+    let _page = rig.owner("tab").await;
+    rig.service.handle_resize("800x600", PRIMARY_DISPLAY).await;
+    let asked = Instant::now();
+    assert_eq!(machine.shown_size(), None);
+    assert!(asked.elapsed() < FIRST_UPDATE, "its size is not waited for");
+    start();
+    shown(&machine, (800, 600)).await;
+    assert_eq!(peer.hears(), [Said::Size(800, 600)]);
+}
+
+/// A login the machine refused is told to the pages by its kind, and goes out again when one of them
+/// asks, not with a page that opens or comes back to its tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_is_told_and_not_sent_again_unasked() {
+    if rerun_alone("remote::tests::a_refused_login_is_told_and_not_sent_again_unasked") {
+        return;
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let port = listener.local_addr().unwrap().port();
+    let logins = Arc::new(Mutex::new(0));
+    let counted = logins.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut answer = [0; 12 + 1 + 16];
+            // One security type, a password's, with its challenge.
+            let asked = stream.write_all(&[&b"RFB 003.008\n\x01\x02"[..], &[7; 16]].concat());
+            if asked.and(stream.read_exact(&mut answer)).is_ok() {
+                *counted.lock() += 1;
+                let _ = stream.write_all(b"\0\0\0\x01\0\0\0\x05wrong");
+            }
+        }
+    });
+    settings_at(&format!("tcp://127.0.0.1:{port}"));
+    let machine = machine();
+    let rig = Rig::with(
+        Timings::default(),
+        |deps| {
+            deps.display = Arc::new(RemoteDisplay::new(machine.clone()));
+            deps.captures = Arc::new(Captures {
+                remote: Some(machine.clone()),
+            });
+        },
+        |_, fake| fake,
+    );
+    let told = || {
+        let settings = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+        serde_json::to_string(&settings["machine_trouble"]).unwrap()
+    };
+    let mut page = rig.owner("tab").await;
+    assert_eq!(
+        (told().as_str(), *logins.lock()),
+        (r#"{"value":"login"}"#, 1)
+    );
+    page.say("STOP_VIDEO").await;
+    page.say("START_VIDEO").await;
+    let _reload = rig.owner("tab").await;
+    assert_eq!(*logins.lock(), 1);
+    rig.service.connect_machine_again().await;
+    assert_eq!(
+        (told().as_str(), *logins.lock()),
+        (r#"{"value":"login"}"#, 2)
+    );
 }
 
 /// The keyboard the shim types on, against the machine's.

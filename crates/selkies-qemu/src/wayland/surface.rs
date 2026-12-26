@@ -174,6 +174,7 @@ impl WaylandState {
         console_count: u32,
         input_tx: mpsc::Sender<InputEvent>,
         clipboard: bool,
+        pictures: bool,
     ) -> Self {
         Self {
             compositor: None,
@@ -191,7 +192,7 @@ impl WaylandState {
             single_pixel: None,
             black_buffer: None,
             relative_pointer_manager: None,
-            clipboard: WaylandClipboard::new(clipboard),
+            clipboard: WaylandClipboard::new(clipboard, pictures),
             surfaces: std::array::from_fn(|_| None),
             pending_buffers: std::array::from_fn(|_| None),
             scanout_pools: std::array::from_fn(|_| None),
@@ -2189,7 +2190,7 @@ mod tests {
     #[test]
     fn dmabuf_format_filter_respects_advertised_modifiers_and_allows_v4_feedback_only() {
         let (sender, _receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(1, sender, false);
+        let mut state = WaylandState::new(1, sender, false, false);
         const XRGB8888: u32 = 0x3432_5258;
         const ARGB8888: u32 = 0x3432_5241;
         const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
@@ -2214,7 +2215,7 @@ mod tests {
     #[test]
     fn update_dmabuf_is_suppressed_while_pending_or_after_rejection() {
         let (sender, _receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, false);
+        let mut state = WaylandState::new(2, sender, false, false);
         assert!(!state.dmabuf_update_blocked(0));
         let scanout = DmabufScanout {
             fds: Vec::new(),

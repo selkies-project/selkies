@@ -1138,6 +1138,8 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
         if (gamepadControlsOverlayElement) {
             gamepadControlsOverlayElement.innerHTML = ''; 
             gamepadControlsOverlayElement.style.display = 'none';
+            // The light is the pad's, which ends here; the next one is told its own.
+            gamepadControlsOverlayElement.style.removeProperty('--pad-light');
         }
         hideProfileSelector();
         isGamepadVisible = false;

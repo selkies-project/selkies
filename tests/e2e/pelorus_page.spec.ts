@@ -16,6 +16,8 @@
 // composition: the Enter that commits an input method's text sends nothing, also
 // as Safari reports it: after the composition's end, by its key code alone.
 // close: a dialog's close button is named in the page's language.
+// told: what a screen reader is told of the choices, the models, the tab in
+// front and the log, and the model a key moves to in the search.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -132,4 +134,35 @@ test('close', () => pelorusPage('close', { locale: 'de-DE' }, async (page, res) 
     await page.getByRole('dialog').waitFor({ timeout: 5000 });
     const names = await page.locator('[data-slot="dialog-close"]').allInnerTexts();
     res.check("a dialog's close button is named in German", names.length === 1 && names[0].trim() === 'Schlie\u00dfen', names);
+}));
+
+/** What the accessibility tree says of the nodes in `roles`, as `role name`, with the state and value that go with it. */
+async function told(page: Page, ...roles: string[]): Promise<string[]> {
+    const cdp = await page.context().newCDPSession(page);
+    const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+    await cdp.detach();
+    return nodes.filter((n) => !n.ignored && roles.includes(String(n.role?.value))).map((n) => `${n.role?.value} ${n.name?.value}`);
+}
+
+test('told', () => pelorusPage('told', {}, async (page, res) => {
+    const buttons = await told(page, 'button');
+    res.check('a choice is told with what it is set to', buttons.includes('button Model: model') && buttons.includes('button Effort: low'), buttons);
+    await page.getByRole('textbox').fill('look');
+    await page.keyboard.press('Enter');
+    await sleep(500);
+    res.check('the conversation is a log, whose answers are read as they come', (await told(page, 'log')).length === 1 && await page.locator('[role="log"]').getByText('Done').count() === 1);
+    await page.getByRole('button', { name: 'New chat' }).click();
+    const front = await page.locator('button[aria-current="true"]').allInnerTexts();
+    res.check('the tab in front is told', front.length === 1 && front[0] === 'Chat 2', front);
+    await page.getByRole('button', { name: 'Settings' }).click();
+    await page.getByRole('dialog').waitFor({ timeout: 5000 });
+    const listed = await told(page, 'button');
+    res.check('a button of a model names it', listed.includes('button Edit: One') && listed.includes('button Delete: One'), listed);
+    await page.keyboard.press('Escape');
+    await sleep(500);
+    await page.locator('button:has-text("model")').first().click();
+    const search = page.locator('input[aria-label="Search or type a model…"]');
+    await search.fill('new-model');
+    const active = await search.evaluate((input) => document.getElementById(input.getAttribute('aria-activedescendant') ?? '')?.innerText);
+    res.check('the search tells the model Enter takes', active === 'Use “new-model”', active);
 }));

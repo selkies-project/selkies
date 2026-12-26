@@ -77,7 +77,8 @@
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts),
  * `serverSettings`, `clipboardContentUpdate`, `fileUpload` warnings, `trackpadModeUpdate`,
- * `clientRoleUpdate`, `displayRefresh` (the same refresh), `toggleDashboard`,
+ * `clientRoleUpdate`, `displayRefresh` (the same refresh), `toggleDashboard`
+ * (with `keyboard` where the keyboard goes to the dashboard),
  * `toggleTouchGamepad`, `transportAdvice`. The frame rate asked for follows the display's refresh
  * where the stored choice is `display` or where there is none
  * (`requestedStreamFramerate`). Flags read:
@@ -91,7 +92,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP, H264_RTP_MACROBLOCKS } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, centeredOffset, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP, H264_RTP_MACROBLOCKS } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload, keepClipboardCrlf } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -100,14 +101,14 @@ import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
 import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
 import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
-import { titleFromSettings } from './lib/page-title.ts';
+import { nameStream, titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { createMidi } from './lib/midi.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, videoPacketsReceived, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
@@ -139,6 +140,7 @@ import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
+import { machineTroubleOf, showMachineTrouble } from './lib/machine-trouble.ts';
 import { errorName, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
@@ -424,10 +426,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * How long a peer connection may stay `failed` or `disconnected` before a
 	 * new session replaces it: `failed` is final, and its short grace only lets
 	 * a signaling drop arriving with it take the reconnect instead;
-	 * `disconnected` heals by itself when the path comes back in time.
+	 * `disconnected` heals by itself when the path comes back in time. Where
+	 * the server answers a request meanwhile, the network is up: a path that
+	 * came back with it heals within a second, and one that does not is gone.
 	 */
 	const PC_FAILED_GRACE_MS = 400;
 	const PC_DISCONNECTED_GRACE_MS = 8000;
+	const PC_HEALING_GRACE_MS = 1000;
 	/**
 	 * Sessions that ended `failed` in a row while the signaling socket stayed
 	 * up, and whether one ever connected. A socket to this page's server that
@@ -970,6 +975,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		return HIDPI_SPEC.toServer(hidpi) === true;
 	}
 
+	/** Hides the play button, which gives the keyboard it had to the stream. */
+	function hidePlayButton(): void {
+		if (!playButtonElement) return;
+		if (document.activeElement === playButtonElement) document.getElementById('overlayInput')?.focus({ preventScroll: true });
+		playButtonElement.classList.add('hidden');
+	}
+
 	/**
 	 * Starts playback after the user's gesture and takes the wake lock. A video
 	 * with no picture yet asks for a key frame (`START_VIDEO`), since WebKit
@@ -978,7 +990,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function playStream(): void {
 		showStart = false;
-		if (playButtonElement) playButtonElement.classList.add('hidden');
+		hidePlayButton();
 		webrtc!.playStream();
 		if (videoElement && videoElement.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
 			try { webrtc!.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
@@ -1033,6 +1045,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let resumeWatchdogAttempts = 0;
 	const RESUME_WATCHDOG_MS = 3000;
 	const RESUME_WATCHDOG_MAX_ATTEMPTS = 3;
+	/**
+	 * The watchdog's step on a connection that healed from `disconnected`, which
+	 * gets one resend: what the server numbered while the path was cut can lie
+	 * so far ahead that this browser never takes the video again, however many
+	 * key frames follow, and only a new session brings the picture back. Video
+	 * packets it does take after the resend are a key frame on a slow path,
+	 * which keeps the usual steps.
+	 */
+	const HEALED_WATCHDOG_MS = 1500;
+	/** The video packets the healed connection had taken as the resend went out. */
+	let packetsAtResend: Promise<number> = Promise.resolve(NaN);
 
 	/** Cancels the resume watchdog. */
 	function clearResumeWatchdog(): void {
@@ -1052,17 +1075,53 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * no other: the resend's IDR is one. The element's playback clock is the
 	 * signal WebRTC has, so the check is whether it advanced past the mark taken
 	 * here with a picture to show: WebKit's player runs its clock with none.
+	 * @param healed Whether the connection just healed (HEALED_WATCHDOG_MS).
 	 */
-	function armResumeWatchdog(): void {
+	function armResumeWatchdog(healed = false): void {
 		if (resumeWatchdogTimer !== null) clearTimeout(resumeWatchdogTimer);
 		const mark = videoElement ? videoElement.currentTime : 0;
-		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark), RESUME_WATCHDOG_MS);
+		resumeWatchdogTimer = setTimeout((): void => checkResumed(mark, healed), healed ? HEALED_WATCHDOG_MS : RESUME_WATCHDOG_MS);
+	}
+
+	/** The video packets the page's connection has taken so far, NaN where it cannot say. */
+	async function videoPackets(): Promise<number> {
+		try {
+			return videoPacketsReceived(await webrtc!.peerConnection!.getStats());
+		} catch (_) {
+			return NaN;
+		}
+	}
+
+	/**
+	 * Replaces a healed connection that took no video packet since the resend;
+	 * one that did goes on with the watchdog's usual steps.
+	 */
+	async function replaceUnlessArriving(): Promise<void> {
+		const pc = webrtc?.peerConnection;
+		if (!pc) return;
+		const arriving = await videoPackets() > await packetsAtResend;
+		if (webrtc?.peerConnection !== pc || resumeWatchdogTimer !== null) return;
+		if (arriving) {
+			resumeWatchdogAttempts = 1;
+			armResumeWatchdog();
+		} else {
+			replaceFrozenSession();
+		}
+	}
+
+	/** Reconnects in place, unless a fatal verdict or a mode switch forbids it. */
+	function replaceFrozenSession(): void {
+		resumeWatchdogAttempts = 0;
+		if (!webrtc || fatalConnectionHalt) return;
+		if (typeof window !== 'undefined' && window.__selkiesModeSwitching) return;
+		console.warn('[webrtc] no video after connecting or resuming; reconnecting in place.');
+		webrtc.signaling.reconnect();
 	}
 
 	/**
 	 * Watchdog tick: resends START_VIDEO while the playback clock has not moved
-	 * past `mark`, up to RESUME_WATCHDOG_MAX_ATTEMPTS, then reconnects in place
-	 * unless a fatal verdict or a mode switch forbids it. A tab
+	 * past `mark`, up to RESUME_WATCHDOG_MAX_ATTEMPTS (once on a connection
+	 * that healed and takes no video), then replaces the session. A tab
 	 * hidden again stands the watchdog down, the visibility path owning that
 	 * state, and so does a stream the server declined, which no resend brings
 	 * back, a play button waiting on the user's gesture, or video the page has
@@ -1070,8 +1129,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * also replays the element, since one the browser paused while the tab was
 	 * away plays nothing however much RTP arrives.
 	 * @param mark Playback time when the watchdog was armed.
+	 * @param healed Whether it was armed on a connection that healed.
 	 */
-	function checkResumed(mark: number): void {
+	function checkResumed(mark: number, healed: boolean): void {
 		resumeWatchdogTimer = null;
 		if (document.hidden || !webrtc || videoDeclined || showStart || !isVideoPipelineActive) {
 			resumeWatchdogAttempts = 0;
@@ -1084,17 +1144,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		if (videoElement && videoElement.paused) videoElement.play().catch((): void => {});
 		resumeWatchdogAttempts++;
-		if (resumeWatchdogAttempts <= RESUME_WATCHDOG_MAX_ATTEMPTS) {
-			console.warn(`No video after connecting or resuming; resend attempt ${resumeWatchdogAttempts}/${RESUME_WATCHDOG_MAX_ATTEMPTS}.`);
+		const maxAttempts = healed ? 1 : RESUME_WATCHDOG_MAX_ATTEMPTS;
+		if (resumeWatchdogAttempts <= maxAttempts) {
+			console.warn(`No video after connecting or resuming; resend attempt ${resumeWatchdogAttempts}/${maxAttempts}.`);
 			try { webrtc.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
-			armResumeWatchdog();
+			if (healed) packetsAtResend = videoPackets();
+			armResumeWatchdog(healed);
 			return;
 		}
-		resumeWatchdogAttempts = 0;
-		if (fatalConnectionHalt) return;
-		if (typeof window !== 'undefined' && window.__selkiesModeSwitching) return;
-		console.warn('[webrtc] no video after connecting or resuming; reconnecting in place.');
-		webrtc.signaling.reconnect();
+		if (healed) void replaceUnlessArriving();
+		else replaceFrozenSession();
 	}
 
 	/**
@@ -1179,19 +1238,45 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/** Whether the server sends this page no video for a codec its answer declined; the notice then stays over later statuses. */
 	let videoDeclined = false;
+	/** What keeps the picture of the machine this session shows away (`machineTroubleOf`). */
+	let machineTrouble: string | null = null;
+
+	/** Asks for another connection to a machine that refused; the settings that follow say how it went. */
+	function connectMachineAgain(): void {
+		followMachineTrouble(null);
+		webrtc?.sendDataChannelMessage('vnc');
+	}
+
+	/**
+	 * Takes what a settings payload says of the machine, over its last picture too.
+	 * @param trouble What `machineTroubleOf` read.
+	 */
+	function followMachineTrouble(trouble: string | null): void {
+		if (trouble === machineTrouble) return;
+		machineTrouble = trouble;
+		updateStatusDisplay();
+	}
+
 	/**
 	 * Shows the sentence-cased status (the internal value stays lower-case for
 	 * comparisons); once connected, hides it and shows the play button if
-	 * playback still needs a gesture, unless the page was told its video is
-	 * declined, whose notice stays.
+	 * playback still needs a gesture, unless a machine's picture is away or the
+	 * page was told its video is declined, whose notices stay. The button takes
+	 * the keyboard from the stream, which has no picture yet, as Tab does not
+	 * reach it from there.
 	 */
 	function updateStatusDisplay(): void {
-		if (statusDisplayElement && !videoDeclined) {
+		if (statusDisplayElement && machineTrouble && status == 'connected') {
+			const mayAsk = !isSharedMode && clientRole !== CLIENT_VIEWER;
+			showMachineTrouble(statusDisplayElement, machineTrouble, mayAsk ? connectMachineAgain : null);
+		} else if (statusDisplayElement && !videoDeclined) {
 			statusDisplayElement.textContent = status ? status.charAt(0).toUpperCase() + status.slice(1) : status;
 			if (status == 'connected') {
 				statusDisplayElement.classList.add("hidden");
 				if (playButtonElement && showStart) {
 					playButtonElement.classList.remove('hidden');
+					const active = document.activeElement;
+					if (!active || active === document.body || active.id === 'overlayInput') playButtonElement.focus({ preventScroll: true });
 				}
 			}
 		}
@@ -1674,8 +1759,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			const pixelsPerCss = window.devicePixelRatio || 1;
 			const cssWidth = logicalWidth / pixelsPerCss;
 			const cssHeight = logicalHeight / pixelsPerCss;
-			const topOffset = (containerHeight - cssHeight) / 2;
-			const leftOffset = (containerWidth - cssWidth) / 2;
+			const topOffset = centeredOffset(containerHeight, cssHeight, pixelsPerCss);
+			const leftOffset = centeredOffset(containerWidth, cssWidth, pixelsPerCss);
 			videoElement!.style.position = 'absolute';
 			videoElement!.style.width = `${cssWidth}px`;
 			videoElement!.style.height = `${cssHeight}px`;
@@ -1968,15 +2053,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	/**
 	 * Manual mode detaches the auto-resize listener, but the manual style's
 	 * centering offsets still depend on the container size, so they are
-	 * recomputed on every window geometry change (fullscreen, resize). The
-	 * listener gates itself and is registered once.
+	 * recomputed on every window geometry change (fullscreen, resize), and on
+	 * a change of the pixel ratio alone, which an exact box is sized by. It
+	 * gates itself and is registered once.
 	 */
-	window.addEventListener('resize', (): void => {
+	const restyleManual = (): void => {
 		if (window.manualResolution && !isSharedMode
 			&& manualWidth! > 0 && manualHeight! > 0 && videoElement && videoElement.parentElement) {
 			applyManualStyle(manualWidth!, manualHeight!, scaleLocal);
 		}
-	});
+	};
+	window.addEventListener('resize', restyleManual);
 
 	/** Debounces window resizes into handleResizeUI. */
 	function resizeStart(): void {
@@ -2050,6 +2137,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			seenDpr = window.devicePixelRatio || 1;
 			screenWatch?.check();
 			maybeFollowDpr();
+			restyleManual();
 			if (!window.manualResolution && !isSharedMode) { resizeStart(); }
 			arm();
 		};
@@ -3339,12 +3427,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			playButtonElement = document.createElement('button');
 			playButtonElement.id = 'playButton';
 			playButtonElement.textContent = 'Play Stream';
-			playButtonElement.classList.add('hidden');
+			// Its keys are its own: the input core leaves them alone under this class.
+			playButtonElement.classList.add('hidden', 'allow-native-input');
 			playButtonElement.addEventListener("click", playStream);
 
 			statusDisplayElement = document.createElement('div');
 			statusDisplayElement.id = 'status-display';
 			statusDisplayElement.className = 'status-bar';
+			statusDisplayElement.setAttribute('role', 'status');
 			statusDisplayElement.textContent = 'Connecting...';
 
 			// Editable: the overlay hosts IME composition, and no browser activates an IME on a
@@ -3361,18 +3451,23 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			overlayInput.setAttribute('autocapitalize', 'off');
 			overlayInput.setAttribute('spellcheck', 'false');
 			overlayInput.id = 'overlayInput';
+			nameStream(overlayInput);
 
 			videoElement = document.createElement('video');
 			videoElement.id = 'stream';
 			videoElement.className = 'video';
 			videoElement.autoplay = true;
 			videoElement.playsInline = true;
+			// Firefox shows its picture-in-picture button over a video the pointer is on, also through the input
+			// overlay, and the click made there never reaches the page. Set before the video has a duration, which
+			// is when Firefox decides; the button in its address bar stays.
+			if (/Firefox/.test(navigator.userAgent)) videoElement.disablePictureInPicture = true;
 			// WebKit can refuse the track's play() and start the video by itself
 			// moments later; the button its refusal showed then has nothing to start.
 			videoElement.addEventListener('playing', (): void => {
 				if (!showStart || videoElement!.paused) return;
 				showStart = false;
-				if (playButtonElement) playButtonElement.classList.add('hidden');
+				hidePlayButton();
 				armResumeWatchdog();
 			});
 			// Safari pauses a video it let start once the stream's audio arrives, with
@@ -3679,10 +3774,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * server going away, a mode switch included, is no verdict: it
 			 * closes as 1001 and takes the reconnect path. The microphone, the
 			 * webcam, the MIDI devices, and the wake lock are let go before the
-			 * alert, which holds the page until it is answered.
+			 * alert, which holds the page until it is answered. A verdict on a
+			 * display the tab went to, which the host may have no more, has its
+			 * next load open the primary.
 			 */
-			signaling.onshowalert = (msg: string): void => {
+			signaling.onshowalert = (msg: string, verdict: boolean): void => {
 				fatalConnectionHalt = true;
+				if (verdict && storedDisplay !== null && storageDisplayId === storedDisplay && !queryDisplay) rememberSelectedDisplay('primary');
 				setMicrophone(false);
 				stopWebcamCapture();
 				midi.close();
@@ -3722,6 +3820,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * not speak.
 			 */
 			webrtc.onconnectionstatechange = (state: string): void => {
+				const healed = videoConnected === "disconnected" && state === "connected";
 				videoConnected = state;
 				if (videoConnected === "connected") {
 					status = state;
@@ -3746,7 +3845,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					}
 					void requestWakeLock();
 					void applyOutputDevice();
-					armResumeWatchdog();
+					armResumeWatchdog(healed);
 				} else if (state === "failed" || state === "disconnected") {
 					if (state === "failed") pagePings.closed();
 					if (input) input.stopRumble();
@@ -3762,7 +3861,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					}
 					if (!fatalConnectionHalt && pcRecoveryTimer === null) {
 						const graceMs = state === "failed" ? PC_FAILED_GRACE_MS : PC_DISCONNECTED_GRACE_MS;
-						pcRecoveryTimer = setTimeout((): void => {
+						const replaceSession = (): void => {
 							pcRecoveryTimer = null;
 							const st = webrtc!.peerConnection && webrtc!.peerConnection.connectionState;
 							if (st === "connected" || fatalConnectionHalt) return;
@@ -3770,7 +3869,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							if (signaling.state !== 'connected') return;
 							console.warn(`[webrtc] connection ${st}; reconnecting in place.`);
 							signaling.reconnect();
-						}, graceMs);
+						};
+						const timer = setTimeout(replaceSession, graceMs);
+						pcRecoveryTimer = timer;
+						if (state === "disconnected") {
+							void entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
+								if (tag === null || pcRecoveryTimer !== timer || window.__selkiesModeSwitching) return;
+								clearTimeout(timer);
+								pcRecoveryTimer = setTimeout(replaceSession, PC_HEALING_GRACE_MS);
+							});
+						}
 					}
 				}
 				updateStatusDisplay();
@@ -3819,9 +3927,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			}
 
 			/** The core owns the hotkey chords; dashboards react to the posted messages. */
-			input.onmenuhotkey = (): void => {
+			input.onmenuhotkey = (keyboard: boolean): void => {
 				showDrawer = !showDrawer;
-				window.postMessage({ type: 'toggleDashboard' }, window.location.origin);
+				window.postMessage({ type: 'toggleDashboard', keyboard }, window.location.origin);
 			}
 			input.ongamepadhotkey = (): void => {
 				window.postMessage({ type: 'toggleTouchGamepad' }, window.location.origin);
@@ -3897,6 +4005,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.ondisplayconfig = (config: DisplayConfig): void => {
 				const displays = (config && config.displays) || [];
 				latestDisplayLayouts = (config && config.layouts) || null;
+				window.postMessage({ type: 'displaysUpdate', displays }, window.location.origin);
 				serverWayland = !!(config && config.wayland);
 				serverFingerScroll = !!(config && config.finger_scroll);
 				if (input && input.setFingerScroll) input.setFingerScroll(serverFingerScroll);
@@ -4183,6 +4292,7 @@ perms = parsed;
 				}
 				console.log("Received server settings payload:", obj.settings);
 				lastServerSettings = obj.settings;
+				followMachineTrouble(machineTroubleOf(obj.settings));
 				const changes = sanitizeAndStoreSettings(obj.settings);
 				if (Number.isFinite(window.video_crf)) crf = Math.round(window.video_crf!);
 				if (Number.isFinite(window.video_bitrate)) videoBitRate = Math.round(window.video_bitrate!);

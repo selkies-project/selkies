@@ -121,13 +121,13 @@ const ANCHOR_JS = `(() => {
 // Drives the mapping helper itself over arrangements the session above does
 // not realize: a lower neighbor at double scale, a left neighbor, two windows
 // whose desktop origins share neither an edge nor a top, and two whose boxes
-// overlap. Runs on a bare object, which publishes nothing, so the live page
-// keeps its own layout.
+// overlap. Runs on a bare object, in a drag that began on the picture, which
+// publishes nothing, so the live page keeps its own layout.
 const SYNTH_JS = `(() => {
   const proto = Object.getPrototypeOf(window.webrtcInput);
   const map = (layouts, own, rx, ry, sx, sy, gx, gy) => {
     const o = Object.assign(Object.create(proto),
-                            {_layout: null, x: 0, y: 0, _watchScreenGeometry() {}});
+                            {_layout: null, x: 0, y: 0, buttonMask: 1, _onPicture: true, _watchScreenGeometry() {}});
     o.setDisplayLayouts(layouts, own);
     return o._mapToLayout(rx, ry, sx, sy, gx, gy) ? [o.x, o.y] : null;
   };

@@ -280,6 +280,10 @@ impl InputHost for RtcInputHost {
         self.service.handle_scaling(scale, display_id).await;
     }
 
+    async fn connect_machine_again(&self) {
+        self.service.connect_machine_again().await;
+    }
+
     async fn update_settings(&self, settings_json: Json, display_id: &DisplayId) {
         self.service
             .handle_update_settings(&settings_json, display_id)

@@ -30,7 +30,7 @@ take() {
 
 cargo metadata --locked --format-version 1 --filter-platform "${TARGET}" \
     | jq -r '.packages[] | "\(.name) v\(.version)\t\(.license // "no license named")\t\(.manifest_path)"' > "${WORK}/known"
-cargo tree --locked --target "${TARGET}" -p selkies -p selkies-display-agent -e normal --prefix none -f '{p}' \
+cargo tree --locked --target "${TARGET}" -p selkies -p selkies-display-agent -p selkies-camera -e normal --prefix none -f '{p}' \
     | sed -nE 's/^([^ ]+ v[^ ]+).*/\1/p' | sort -u > "${WORK}/linked"
 TAB="$(printf '\t')"
 while IFS="${TAB}" read -r crate license manifest; do

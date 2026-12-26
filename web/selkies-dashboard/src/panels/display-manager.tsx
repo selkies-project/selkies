@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { shareablePageURL } from "../../../selkies-web-core/lib/page-url.ts";
 import { errorMessage, fields, hasFields, isRecord, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 import { sessionAuthHeaders } from "../../../selkies-web-core/lib/session-token.ts";
+import { copyText } from "@/lib/copy-text";
 import { getRoutePrefix } from "@/utils";
 import { useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
@@ -75,6 +76,9 @@ interface ManagerState {
 }
 
 const DISPLAYS_PER_PAGE = 4;
+
+/** The look of a disabled button on one that keeps the focus while it is (`focusableWhenDisabled`), which `:disabled` does not match. */
+const HELD = "data-disabled:pointer-events-none data-disabled:opacity-50";
 
 function isResolution(value: unknown): value is ManagerResolution {
   if (!hasFields(value, { width: "number", height: "number" })) return false;
@@ -177,9 +181,10 @@ async function requestDisplays(body?: unknown): Promise<ManagerState> {
   return state;
 }
 
-/** One detected display row with its switch, separate-window and share actions. */
+/** One detected display row with its switch, separate-window and share actions, each described by the display it is for. */
 function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shareAvailable: boolean }) {
   const d = useDashboard();
+  const nameId = React.useId();
   const label = t("sections.screen.displayButton", { n: display.number });
   const openLabel = t("sections.screen.displayOpenWindowTitle", { n: display.number });
   const current = display.id === d.displayId && !d.gridView;
@@ -192,17 +197,13 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
     if (display.id !== "primary") url.searchParams.set("display", String(display.number));
     if (kind === "view") url.searchParams.set("view", "1");
     const link = url.href;
-    try {
-      await navigator.clipboard.writeText(link);
-      toast.success(t("sections.screen.displayShareCopied"), { description: link, duration: 3000 });
-    } catch (error) {
-      toast.error(t("sections.screen.displayShareFailed"), { description: errorMessage(error), duration: 4000 });
-    }
+    if (!await copyText(link, label, t("sections.screen.displayShareFailed"))) return;
+    toast.success(t("sections.screen.displayShareCopied"), { description: link, duration: 3000 });
   };
   return (
     <tr className={current ? "display-manager-display-row is-current" : "display-manager-display-row"} data-display-id={display.id}>
       <td>
-        <div className="display-manager-display-cell">
+        <div className="display-manager-display-cell" id={nameId}>
           <Monitor className="size-4 shrink-0" aria-hidden />
           <span className="display-manager-display-name">
             <span className="font-medium">{label}</span>
@@ -221,7 +222,7 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
       <td className="whitespace-nowrap tabular-nums">{display.x}, {display.y}</td>
       <td>
         <div className="display-manager-row-actions">
-          <Button variant={current ? "default" : "outline"} size="xs"
+          <Button variant={current ? "default" : "outline"} size="xs" aria-describedby={nameId}
             onClick={() => { d.switchDisplay(display.id); d.closeDialog(); }}>
             {t("sections.screen.displaySwitchButton")}
           </Button>
@@ -232,11 +233,11 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
           {shareAvailable ? (
             <>
               <Button variant="outline" size="icon-xs" onClick={() => { void copyShareLink("view"); }}
-                aria-label={viewShareLabel} title={viewShareLabel}>
+                aria-label={viewShareLabel} aria-describedby={nameId} title={viewShareLabel}>
                 <Eye className="size-3.5" aria-hidden />
               </Button>
               <Button variant="outline" size="icon-xs" onClick={() => { void copyShareLink("access"); }}
-                aria-label={accessShareLabel} title={accessShareLabel}>
+                aria-label={accessShareLabel} aria-describedby={nameId} title={accessShareLabel}>
                 <Share2 className="size-3.5" aria-hidden />
               </Button>
             </>
@@ -272,15 +273,19 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
     ? state.displays.slice((currentDisplayPage - 1) * DISPLAYS_PER_PAGE, currentDisplayPage * DISPLAYS_PER_PAGE)
     : [];
 
+  // Counts the questions put to the server: an answer to one that a later one overtook is not shown.
+  const asked = React.useRef(0);
   const fetchState = React.useCallback(async () => {
+    const question = ++asked.current;
     try {
       const next = await requestDisplays();
+      if (question !== asked.current) return;
       setError(null);
       setState(next);
       setDraft(next.driver.resolutions);
       setDirty(false);
     } catch (loadError) {
-      setError(errorMessage(loadError));
+      if (question === asked.current) setError(errorMessage(loadError));
     } finally {
       setLoading(false);
     }
@@ -299,6 +304,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
   }, [open, reload]);
 
   const save = React.useCallback(async (payload: Record<string, unknown>, kind: "count" | "resolutions" | "edid") => {
+    asked.current++;
     setBusy(kind);
     setError(null);
     try {
@@ -316,7 +322,9 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
   }, []);
 
   const driver = state?.driver;
-  const canEditDriver = !!driver && driver.supported && driver.online && driver.editable && busy === null;
+  // What a control asks for disables it while it is under way, and may leave it nothing more to do; it keeps the keyboard through both.
+  const editable = !!driver && driver.supported && driver.online && driver.editable;
+  const canEditDriver = editable && busy === null;
   const canShare = d.renderable.enableSharing && d.renderable.enableShared;
   const showManualResolutions = !driver?.edid.supported || driver.edid.mode !== "edid";
   const modeOptions: Array<{ value: ManagerMode; label: string }> = [
@@ -325,16 +333,28 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
     { value: "manual", label: t("sections.screen.displayModeManual") },
   ];
 
+  /** A change with the sizes edited so far, which its answer would put back to the driver's; it takes no empty list. */
+  const withDraft = (change: Record<string, unknown>) => (dirty && draft.length > 0 ? { ...change, resolutions: draft } : change);
+
   const changeCount = (delta: number) => {
     if (!driver || !canEditDriver) return;
     const next = Math.min(driver.maxCount, Math.max(driver.minCount, driver.count + delta));
     if (next === driver.count) return;
-    const payload: Record<string, unknown> = { count: next };
-    if (dirty) payload.resolutions = draft;
-    void save(payload, "count");
+    void save(withDraft({ count: next }), "count");
   };
 
+  // The button pressed goes with its row, so the keyboard goes to the next one's, or to the fields that add one.
+  const resolutionList = React.useRef<HTMLUListElement>(null);
+  const widthField = React.useRef<HTMLInputElement>(null);
+  const removedAt = React.useRef<number | null>(null);
+  React.useLayoutEffect(() => {
+    if (removedAt.current === null) return;
+    const left = resolutionList.current?.querySelectorAll("button");
+    (left?.[Math.min(removedAt.current, left.length - 1)] ?? widthField.current)?.focus();
+    removedAt.current = null;
+  }, [draft]);
   const removeResolution = (index: number) => {
+    removedAt.current = index;
     setDraft((list) => list.filter((_, i) => i !== index));
     setDirty(true);
   };
@@ -378,6 +398,9 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
         </DialogHeader>
 
         {error ? <p className="display-manager-error" role="alert">{error}</p> : null}
+        <p aria-live="polite" className="sr-only">
+          {loading ? t("sections.screen.displayLoading") : busy ? t("sections.screen.displayApplying") : ""}
+        </p>
 
         <div className="display-manager-body thin-scroll">
           {loading && !state ? (
@@ -395,15 +418,15 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                     {t("sections.screen.displaySwitcherTitle")}
                   </h3>
                   {driver?.supported ? (
-                    <div className="display-manager-count-control">
-                      <span className="display-manager-label">{t("sections.screen.displayCountLabel")}</span>
-                      <Button variant="outline" size="icon-xs" aria-label={t("sections.screen.displayDecrease")}
+                    <div className="display-manager-count-control" role="group" aria-labelledby="display-manager-count-label">
+                      <span className="display-manager-label" id="display-manager-count-label">{t("sections.screen.displayCountLabel")}</span>
+                      <Button variant="outline" size="icon-xs" className={HELD} focusableWhenDisabled={editable} aria-label={t("sections.screen.displayDecrease")}
                         title={t("sections.screen.displayDecrease")}
                         onClick={() => changeCount(-1)} disabled={!canEditDriver || driver.count <= driver.minCount}>
                         <Minus className="size-3.5" aria-hidden />
                       </Button>
                       <span className="display-manager-count" aria-live="polite">{driver.count}</span>
-                      <Button variant="outline" size="icon-xs" aria-label={t("sections.screen.displayIncrease")}
+                      <Button variant="outline" size="icon-xs" className={HELD} focusableWhenDisabled={editable} aria-label={t("sections.screen.displayIncrease")}
                         title={t("sections.screen.displayIncrease")}
                         onClick={() => changeCount(1)} disabled={!canEditDriver || driver.count >= driver.maxCount}>
                         <Plus className="size-3.5" aria-hidden />
@@ -471,11 +494,11 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                         <div className="display-manager-mode-buttons" role="group"
                           aria-label={t("sections.screen.displayModeSource")}>
                           {modeOptions.map((option) => (
-                            <Button key={option.value} type="button" size="xs"
+                            <Button key={option.value} type="button" size="xs" className={HELD} focusableWhenDisabled={editable}
                               variant={driver.edid.mode === option.value ? "default" : "outline"}
                               aria-pressed={driver.edid.mode === option.value}
                               disabled={!canEditDriver || driver.edid.mode === option.value}
-                              onClick={() => { void save({ edidMode: option.value }, "edid"); }}>
+                              onClick={() => { void save(withDraft({ edidMode: option.value }), "edid"); }}>
                               {option.label}
                             </Button>
                           ))}
@@ -500,7 +523,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                   {draft.length === 0 ? (
                     <p className="display-manager-note">{t("sections.screen.displayNoResolutions")}</p>
                   ) : (
-                    <ul className="display-manager-resolution-list" aria-label={t("sections.screen.displayResolutionsLabel")}>
+                    <ul ref={resolutionList} className="display-manager-resolution-list" aria-label={t("sections.screen.displayResolutionsLabel")}>
                       {draft.map((resolution, index) => (
                         <li key={`${resolution.width}x${resolution.height}-${index}`} className="display-manager-resolution-item">
                           <span className="display-manager-resolution-size">{resolution.width}×{resolution.height}</span>
@@ -519,7 +542,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                     </ul>
                   )}
                   <div className="display-manager-add-row">
-                    <Input className="h-7 w-20 px-2 text-xs" inputMode="numeric" placeholder={t("sections.screen.displayWidth")}
+                    <Input ref={widthField} className="h-7 w-20 px-2 text-xs" inputMode="numeric" placeholder={t("sections.screen.displayWidth")}
                       aria-label={t("sections.screen.displayWidth")} value={newWidth}
                       onChange={(event) => setNewWidth(event.target.value)} disabled={!canEditDriver} />
                     <span className="text-xs text-muted-foreground">×</span>
@@ -533,7 +556,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                       <Plus className="size-3.5" aria-hidden />
                       {t("sections.screen.displayAddResolution")}
                     </Button>
-                    <Button size="xs" onClick={() => { void save({ resolutions: draft }, "resolutions"); }}
+                    <Button size="xs" className={HELD} focusableWhenDisabled={editable} onClick={() => { void save({ resolutions: draft }, "resolutions"); }}
                       disabled={!canEditDriver || !dirty || draft.length === 0}>
                       {busy === "resolutions" ? <RefreshCw className="size-3.5 animate-spin" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
                       {busy === "resolutions" ? t("sections.screen.displayApplying") : t("sections.screen.displayApply")}
@@ -555,7 +578,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
         </div>
 
         <DialogFooter className="display-manager-footer">
-          <Button variant="outline" size="xs" onClick={reload} disabled={loading || busy !== null}>
+          <Button variant="outline" size="xs" className={HELD} focusableWhenDisabled onClick={reload} disabled={loading || busy !== null}>
             <RefreshCw className={loading ? "size-3.5 animate-spin" : "size-3.5"} aria-hidden />
             {t("sections.screen.displayRefreshButton")}
           </Button>

@@ -109,6 +109,7 @@ pub const VERBS: &[Verb] = &[
     drives("media", Need::Controller),
     drives("midi", Need::Controller),
     drives("vm", Need::Controller),
+    verb("vnc", Need::Controller),
     verb("_ebc", Need::Controller),
     verb("p", Need::Controller),
     verb("SET_NATIVE_CURSOR_RENDERING", Need::Controller),

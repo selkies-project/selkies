@@ -35,6 +35,14 @@ pub trait DisplayPlane: Send + Sync {
         false
     }
 
+    /// What keeps that machine's picture away ([`Display::machine_trouble`]).
+    fn machine_trouble(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Let the next capture connect to it again ([`Display::connect_again`]).
+    fn connect_again(&self) {}
+
     /// Whether the displays are the host's monitors ([`Display::host_monitors`]).
     fn host_monitors(&self) -> bool {
         false
@@ -122,6 +130,14 @@ impl DisplayPlane for ServerPlane {
 
     fn remote(&self) -> bool {
         self.0.remote()
+    }
+
+    fn machine_trouble(&self) -> Option<&'static str> {
+        self.0.machine_trouble()
+    }
+
+    fn connect_again(&self) {
+        self.0.connect_again();
     }
 
     async fn host_monitor_count(&self) -> Option<usize> {

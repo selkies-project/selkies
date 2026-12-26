@@ -7,12 +7,15 @@
 //! The session with the server: connect, shake hands, and read what it sends for as long as the
 //! capture runs, connecting again when the connection is lost.
 //!
-//! The first connection decides whether the capture starts at all, so its failure is the start's
-//! answer and is not repeated. Once a picture streamed, a lost connection is the server
-//! restarting or a network that comes back: the last picture stays on screen while new
-//! connections are tried, half a second apart at first and up to [`MAX_BACKOFF`], the wait
-//! starting over once a connection held for a while. A refusal that would be the same every time
-//! ([`Failure::Refused`]) ends the capture with the server's reason.
+//! A server that cannot be reached is a machine that is not up yet, one that restarts, or a network
+//! that comes back. So it is tried again for as long as the capture runs, the first connection as
+//! any later one: half a second apart at first and up to [`MAX_BACKOFF`], the wait starting over
+//! once a connection held for a while, with the last picture on screen where there was one. A
+//! refusal that would be the same every time ([`Failure::Refused`]) ends the capture with the
+//! server's reason, which is the start's answer where it is the first. So does a server that turns
+//! the client away before a connection ever stood ([`Failure::TurnedAway`]): it may hold the
+//! address off for passwords it refused before, and an attempt nobody asked for would add to them.
+//! Once one stood, the login was right, and the server is only busy.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -27,19 +30,19 @@ use super::handshake::{self, Credentials, Demand, Failure};
 use super::message::{self, After, Event, Reader};
 use super::transport::{Both, Incoming, Outgoing, Target};
 use super::writer::{self, Outbound, Peer};
-use super::{Controls, cursor};
+use super::{Controls, Trouble, cursor};
 
 /// The first wait before connecting again, doubled by each failure.
-const MIN_BACKOFF: Duration = Duration::from_millis(500);
+pub const MIN_BACKOFF: Duration = Duration::from_millis(500);
 /// The longest wait before connecting again.
-const MAX_BACKOFF: Duration = Duration::from_secs(15);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How long a connection has to hold for the wait to start over.
 const SETTLED: Duration = Duration::from_secs(10);
 /// How many changes within [`BUSY_WINDOW`] make a picture that is changing.
 const BUSY_CHANGES: usize = 3;
 const BUSY_WINDOW: Duration = Duration::from_secs(1);
 
-/// Run the session until the capture stops, telling `started` how the first connection went.
+/// Run the session until the capture stops, telling `started` whether the first attempt was refused.
 pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<(), String>>) {
     let _report = crate::report::enter(&controls.report);
     let mut backoff = MIN_BACKOFF;
@@ -57,16 +60,19 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 if from.encrypted() && (demand.is_none() || weak) {
                     demand = Some(Demand::Before);
                 }
+                cursor::arrow(controls);
                 println!(
                     "[VNC] Capturing {target} ({name:?}), {}x{}",
                     fb.width(),
                     fb.height()
                 );
                 controls.set_error(None);
+                controls.set_trouble(None);
                 // Open before the start is told, so what its caller sends at once is taken. The
                 // encodings go first, with a request for every pixel.
                 controls.outbox.open();
                 controls.outbox.push(Outbound::Encodings);
+                controls.ask_size(None);
                 let _ = started.send(Ok(()));
                 established = true;
                 Failure::Lost(serve(controls, from, to, &name, fb))
@@ -78,7 +84,13 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
             break;
         }
         let why = format!("VNC server {target}: {}", failure.reason());
-        if !established || matches!(failure, Failure::Refused(_)) {
+        let over = match failure {
+            Failure::Lost(_) | Failure::Anonymous => false,
+            Failure::TurnedAway(_) => !established,
+            _ => true,
+        };
+        if over {
+            controls.set_trouble(Some(Trouble::from(&failure)));
             eprintln!("[VNC] capture error: {why}");
             controls.fail(why.clone());
             let _ = started.send(Err(why));
@@ -92,6 +104,8 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
             backoff.as_secs_f64()
         );
         controls.set_error(Some(why));
+        controls.set_trouble(Some(Trouble::Away));
+        let _ = started.send(Ok(()));
         controls.rest(backoff);
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }

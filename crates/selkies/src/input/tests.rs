@@ -115,6 +115,9 @@ impl InputHost for Rec {
     async fn pointer_visible(&self, visible: bool) {
         self.call(format!("visible {visible}"));
     }
+    async fn connect_machine_again(&self) {
+        self.call("connect".into());
+    }
     async fn rate_control_mode(&self, mode: &str, display_id: &DisplayId) {
         self.call(format!("rc {mode} {display_id}"));
     }
@@ -2648,6 +2651,7 @@ async fn receive_gates_and_verbs() {
         "SET_NATIVE_CURSOR_RENDERING,true",
         "p,0",
         "REQUEST_KEYFRAME",
+        "vnc",
         "vp,1,2,1.5,1.5",
         "_stats_video,a,b",
         "pong",
@@ -2671,6 +2675,7 @@ async fn receive_gates_and_verbs() {
             "visible true",
             "visible false",
             "keyframe primary",
+            "connect",
             "box primary 1 2 1.5 1.5",
             "_stats_video a,b",
         ],

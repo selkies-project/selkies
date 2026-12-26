@@ -12,6 +12,8 @@
 //! - a PipeWire `Video/Source` node where a daemon is reachable, see [`pipewire`] — for
 //!   PipeWire-native consumers and the `pipewire-v4l2` wrapper.
 //!
+//! Elsewhere than on Linux the camera itself is the caller's, who hands in a `CameraSink`.
+//!
 //! Nothing on the hot path copies more than the encoded bytes into a pooled buffer, and no
 //! worker thread ever calls back into the consumer.
 
@@ -26,9 +28,11 @@ pub mod server;
 #[cfg(target_os = "linux")]
 mod sinks;
 #[cfg(not(target_os = "linux"))]
-#[path = "no_sinks.rs"]
+#[path = "outside_sink.rs"]
 mod sinks;
 #[cfg(target_os = "linux")]
 pub mod v4l2out;
 
 pub use camera::{CameraRunning, CameraStats, VirtualCamera, VirtualCameraSettings};
+#[cfg(not(target_os = "linux"))]
+pub use sinks::CameraSink;

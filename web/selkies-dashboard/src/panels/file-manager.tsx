@@ -136,6 +136,7 @@ export function FileManager({
 
   const [newFolderOpen, setNewFolderOpen] = React.useState(false)
   const [newFolderName, setNewFolderName] = React.useState("")
+  const folderNameRef = React.useRef<HTMLInputElement>(null)
 
   const apiBase = React.useMemo(() => new URL("api/file-manager", window.location.href).href, [])
 
@@ -330,7 +331,7 @@ export function FileManager({
             first row keeps only the path and the actions that change it and a
             narrow viewport has one row of each to wrap. */}
         <div className="mt-2 flex items-center justify-between gap-3">
-          <span className="pl-10 text-xs text-muted-foreground">
+          <span aria-live="polite" className="pl-10 text-xs text-muted-foreground">
             {tn("files.itemCount", entries.length)}
           </span>
           <div className="flex items-center gap-1">
@@ -339,12 +340,11 @@ export function FileManager({
               variant="ghost"
               size="icon-sm"
               aria-pressed={showHidden}
+              title={showHidden ? t("files.hideHidden") : t("files.showHidden")}
               onClick={() => setShowHidden((shown) => !shown)}
             >
               {showHidden ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
-              <span className="sr-only">
-                {showHidden ? t("files.hideHidden") : t("files.showHidden")}
-              </span>
+              <span className="sr-only">{t("files.showHidden")}</span>
             </Button>
             <div className="flex rounded-md border bg-background p-0.5">
               {(
@@ -360,6 +360,7 @@ export function FileManager({
                     key={item.value}
                     variant={view === item.value ? "secondary" : "ghost"}
                     size="icon-sm"
+                    aria-pressed={view === item.value}
                     onClick={() => setView(item.value)}
                   >
                     <Icon className="h-4 w-4" />
@@ -374,7 +375,7 @@ export function FileManager({
 
       {/* Error Display */}
       {error && (
-        <div className="shrink-0 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
+        <div role="alert" className="shrink-0 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
           {error}
         </div>
       )}
@@ -431,7 +432,8 @@ export function FileManager({
 
       {/* New Folder Dialog */}
       <Dialog open={newFolderOpen} onOpenChange={setNewFolderOpen}>
-        <DialogContent className="allow-native-input sm:max-w-md">
+        {/* The dialog moves the focus itself: an autofocus ahead of it would leave it no opener to go back to. */}
+        <DialogContent initialFocus={folderNameRef} className="allow-native-input sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("files.newFolderTitle")}</DialogTitle>
             <DialogDescription>
@@ -442,7 +444,7 @@ export function FileManager({
             <Label htmlFor="folder-name">{t("files.folderName")}</Label>
             <Input
               id="folder-name"
-              autoFocus
+              ref={folderNameRef}
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
               onKeyDown={(e) => {
@@ -505,8 +507,9 @@ interface FileRowProps {
  */
 function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowProps) {
   const Icon = file.is_dir ? Folder : FileIcon
+  const nameId = React.useId()
 
-  // Every row carries the button: a file's downloads that file, a folder's
+  // Every row carries the button, named with the file it is for: a file's downloads that file, a folder's
   // downloads the folder as an archive. The row's own click is the navigation,
   // so the button is what keeps the download from depending on knowing a row
   // is clickable.
@@ -515,6 +518,8 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
       variant="ghost"
       size="icon-sm"
       aria-label={t("files.download")}
+      id={`${nameId}-download`}
+      aria-labelledby={`${nameId}-download ${nameId}`}
       title={t("files.download")}
       className="relative"
       onClick={() => onDownload(file)}
@@ -537,8 +542,8 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
           onClick={() => onOpen(file)}
           className="flex min-w-0 items-center gap-2 text-left after:absolute after:inset-0 after:content-['']"
         >
-          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-          <span className="truncate text-sm font-medium">{file.name}</span>
+          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" {...(file.is_dir ? { role: "img", "aria-label": t("files.folderLabel") } : {})} />
+          <span id={nameId} className="truncate text-sm font-medium">{file.name}</span>
         </button>
         <div className="max-sm:hidden text-xs text-muted-foreground">{formatBytes(file.size)}</div>
         <div className="max-lg:hidden text-xs text-muted-foreground">{formatDate(file.mtime)}</div>
@@ -558,7 +563,7 @@ function FileRow({ file, view, allowDownload, t, onOpen, onDownload }: FileRowPr
           <Icon className="h-4 w-4 text-muted-foreground" />
         </div>
         <div className="min-w-0">
-          <div className="truncate text-sm font-medium">{file.name}</div>
+          <div id={nameId} className="truncate text-sm font-medium">{file.name}</div>
           <div className="mt-1 text-xs text-muted-foreground">
             {file.is_dir ? t("files.folderLabel") : formatBytes(file.size)} · {formatDate(file.mtime)}
           </div>

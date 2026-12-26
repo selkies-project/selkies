@@ -992,11 +992,25 @@ impl Connection {
             return Flow::Continue(());
         }
         let display_id = parsed.display_id.clone();
+        // Held until the page is seated, which is by the end of this call.
+        let mut _place = None;
         if display_id != PRIMARY_DISPLAY {
             // The published setting can lag a host-side change; re-read first.
             service.refresh_second_screen_capacity().await;
             let (available, reason) = service.second_screen_availability();
-            if !available {
+            let admitted = if available {
+                service.admit(id, &display_id)
+            } else {
+                Err(reason)
+            };
+            let refusal = match admitted {
+                Ok(place) => {
+                    _place = Some(place);
+                    None
+                }
+                Err(reason) => Some(reason),
+            };
+            if let Some(reason) = refusal {
                 warn!(target: "ws", "Client from {} attempted to connect as secondary display ('{display_id}'), but it is unavailable: {reason} Rejecting connection.", self.client.remote);
                 if self
                     .client
@@ -1048,9 +1062,6 @@ impl Connection {
             service.st.lock().tab_used_at.insert(tab.clone(), now());
         }
         self.kill_superseded(&display_id).await;
-        if display_id != PRIMARY_DISPLAY {
-            self.deactivate_other_secondary(&display_id).await;
-        }
         self.seat(&display_id, &parsed).await;
         if display_id == PRIMARY_DISPLAY {
             let mut reg = service.reg.lock();
@@ -1154,14 +1165,9 @@ impl Connection {
     /// A second controller of the same tab, or of none, takes an owned display over: the old
     /// socket is killed (`supersede`). The entry is
     /// repointed before the close yields, so the superseded handler's teardown finds nothing it
-    /// owns and does not stop the capture being taken over. Off a host's own monitors the one second
-    /// display is `display2`, and a page of another takes its entry without a word to the one before.
+    /// owns and does not stop the capture being taken over.
     async fn kill_superseded(&mut self, display_id: &str) {
         let service = self.service.clone();
-        let numbered = display_id != PRIMARY_DISPLAY && display_id != "display2";
-        if numbered && !service.deps.display.host_monitors() {
-            return;
-        }
         let id = self.client.id;
         let old = {
             let mut reg = service.reg.lock();
@@ -1198,39 +1204,6 @@ impl Connection {
             old.remote, short(&old_tab), short(&self.tab_id));
         service.apply_decode_pace(display_id, None);
         supersede(&old, &reason).await;
-    }
-
-    /// A new secondary deactivates an existing different one: exactly one secondary at a time,
-    /// unless the host has the monitors for several.
-    async fn deactivate_other_secondary(&mut self, display_id: &str) {
-        let service = self.service.clone();
-        if service.allows_parallel_secondaries() {
-            return;
-        }
-        let id = self.client.id;
-        let other = {
-            let reg = service.reg.lock();
-            reg.owners
-                .iter()
-                .find(|(d, owner)| {
-                    d.as_str() != PRIMARY_DISPLAY && d.as_str() != display_id && **owner != id
-                })
-                .map(|(d, owner)| (d.clone(), reg.clients.get(owner).cloned()))
-        };
-        let Some((other_id, owner)) = other else {
-            return;
-        };
-        warn!(target: "ws", "New secondary display '{display_id}' connected. Deactivating old secondary '{other_id}'.");
-        service.stop_capture_for_display(&other_id).await;
-        if let Some(d) = service.st.lock().displays.get_mut(&other_id) {
-            d.video_active = false;
-        }
-        if let Some(owner) = owner {
-            let _ = owner
-                .send_bounded(Frame::text("VIDEO_STOPPED"), BOUNDED_SEND_SECONDS)
-                .await;
-        }
-        service.settle_viewers().await;
     }
 
     /// Register a new display entry, or take over an existing one: a warm takeover keeps the
@@ -1674,9 +1647,18 @@ impl Connection {
             && (is_primary_owner || !others_hold);
         // A cut (no close frame: an ingress retiring, the network) leaves the page to reconnect
         // in place, still holding what it held: its keys and buttons stay down through the grace
-        // and are let go only if it does not come back.
+        // and are let go only if it does not come back. So they are for one that closes its
+        // connection (1005, or 1000) to go over to the link the server switched to.
         let close_code = self.client.close_code();
-        let hold_input = departing_authority && close_code == Some(1006) && owned_display.is_some();
+        let comes_back = match close_code {
+            Some(1006) => true,
+            Some(1000 | 1005) => {
+                let ip = self.client.remote.ip();
+                service.st.lock().moves(ip, now())
+            }
+            _ => false,
+        };
+        let hold_input = departing_authority && comes_back && owned_display.is_some();
         if departing_authority
             && !hold_input
             && let Some(input) = &input

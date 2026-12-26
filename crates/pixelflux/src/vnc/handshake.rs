@@ -35,7 +35,8 @@
 //! A server says why it refuses, and the reason is what the operator reads. A refusal that asking
 //! again cannot change (a password missing or wrong, no security type in common) is told apart
 //! ([`Failure::Refused`]) from a connection that broke, since repeating a wrong password has
-//! servers lock their users out.
+//! servers lock their users out. One that turns the client away before any login, or hangs up over
+//! one, does not say which of the two it is ([`Failure::TurnedAway`]).
 
 use std::io::{Read, Write};
 
@@ -141,7 +142,8 @@ impl Demand {
                     vnc_weak_login takes";
         }
         match self {
-            Self::Certificate | Self::Username => Failure::Refused(why),
+            Self::Certificate => Failure::Certificate(why),
+            Self::Username => Failure::Refused(why),
             Self::Before => Failure::Lost(why),
         }
     }
@@ -166,8 +168,15 @@ pub enum Proof {
 pub enum Failure {
     /// The connection could not be made or broke; another attempt may succeed.
     Lost(String),
+    /// The server turned the client away without a word on its login: it has too many clients, or
+    /// it holds the address off for passwords it refused.
+    TurnedAway(String),
     /// The server will answer the same settings the same way.
     Refused(String),
+    /// So it will, by refusing the login, or by asking for one that is not set.
+    Login(String),
+    /// So it will, by a certificate that is not taken, or by having none where one is asked for.
+    Certificate(String),
     /// The server's VeNCrypt encrypts without a certificate alone.
     Anonymous,
 }
@@ -182,7 +191,11 @@ impl Failure {
     /// What went wrong.
     pub fn reason(&self) -> &str {
         match self {
-            Self::Lost(why) | Self::Refused(why) => why,
+            Self::Lost(why)
+            | Self::TurnedAway(why)
+            | Self::Refused(why)
+            | Self::Login(why)
+            | Self::Certificate(why) => why,
             Self::Anonymous => "the server encrypts without showing a certificate alone",
         }
     }
@@ -296,7 +309,7 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
         types
     };
     if matches!(offered[..], [] | [0]) {
-        return Err(Failure::Lost(format!(
+        return Err(Failure::TurnedAway(format!(
             "the server refused the connection: {}",
             reason(stream)?
         )));
@@ -354,7 +367,9 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     }
     send(stream, &VENCRYPT_VERSION)?;
     if wire::u8(stream)? != 0 {
-        return Err(Failure::Lost("the server refused VeNCrypt 0.2".into()));
+        return Err(Failure::TurnedAway(
+            "the server refused VeNCrypt 0.2".into(),
+        ));
     }
     let mut kinds = Vec::new();
     for _ in 0..wire::u8(stream)? {
@@ -376,7 +391,7 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     };
     send(stream, &kind.to_be_bytes())?;
     if wire::u8(stream)? != 1 {
-        return Err(Failure::Lost(
+        return Err(Failure::TurnedAway(
             "the server refused the kind of VeNCrypt it offered".to_string(),
         ));
     }
@@ -431,13 +446,11 @@ fn capabilities(stream: &mut impl Read) -> Result<Vec<Capability>, Failure> {
 }
 
 fn no_login() -> Failure {
-    Failure::Refused(
-        "the server asks for a user name and a password, and one is not set".to_string(),
-    )
+    Failure::Login("the server asks for a user name and a password, and one is not set".to_string())
 }
 
 fn no_password() -> Failure {
-    Failure::Refused("the server asks for a password and none is set".to_string())
+    Failure::Login("the server asks for a password and none is set".to_string())
 }
 
 /// A security type as the operator can look it up.
@@ -453,9 +466,13 @@ fn security_name(number: u8) -> String {
     format!("{name} ({number})")
 }
 
-/// Read the result of the security handshake.
+/// Read the result of the security handshake. A server that hangs up over a login may well have
+/// refused it.
 fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), Failure> {
-    let status = wire::u32(stream)?;
+    let status = wire::u32(stream).map_err(|why| match proof {
+        Proof::None => Failure::Lost(why),
+        _ => Failure::TurnedAway(format!("{why} in place of an answer to the login")),
+    })?;
     if status == 0 {
         return Ok(());
     }
@@ -476,8 +493,8 @@ fn result(stream: &mut impl Read, version: Version, proof: Proof) -> Result<(), 
         why = format!("{why}: {reason}");
     }
     Err(match proof {
-        Proof::None => Failure::Lost(why),
-        _ => Failure::Refused(why),
+        Proof::None => Failure::TurnedAway(why),
+        _ => Failure::Login(why),
     })
 }
 
@@ -512,6 +529,7 @@ pub fn send(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vnc::Trouble;
 
     /// A server that says all it has to say at once, and what the client answered.
     #[derive(Default)]
@@ -652,7 +670,7 @@ mod tests {
         assert!(shake(&other).0.is_ok());
         other.encrypted = Some(Demand::Certificate);
         let (opened, heard) = shake(&other);
-        assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+        assert!(matches!(opened, Err(Failure::Certificate(_))), "{opened:?}");
         assert_eq!(heard.len(), 12, "the version alone");
     }
 
@@ -676,9 +694,12 @@ mod tests {
                 let opened = open(&mut script, &credentials);
                 (opened, script.heard.len(), script.exposed.get())
             };
-            for demand in [Demand::Certificate, Demand::Username] {
+            for (demand, kind) in [
+                (Demand::Certificate, Trouble::Certificate),
+                (Demand::Username, Trouble::Refused),
+            ] {
                 let (opened, heard, exposed) = shake(Some(demand));
-                assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+                assert_eq!(Trouble::from(&opened.unwrap_err()), kind);
                 assert_eq!((heard, exposed), (12, 0), "the version alone");
             }
             let (opened, heard, _) = shake(Some(Demand::Before));
@@ -718,10 +739,10 @@ mod tests {
         let (opened, _, _) =
             shake_encrypted(&[262], &[&[1], &[0, 0, 0, 1], &why], &with("me", "secret"));
         let refused = "the server refused the user name or the password: no";
-        assert_eq!(opened, Err(Failure::Refused(refused.into())));
+        assert_eq!(opened, Err(Failure::Login(refused.into())));
         for credentials in [with("me", ""), with("", "secret")] {
             let (opened, heard, _) = shake_encrypted(&[262], &[], &credentials);
-            assert!(matches!(opened, Err(Failure::Refused(_))), "{opened:?}");
+            assert!(matches!(opened, Err(Failure::Login(_))), "{opened:?}");
             assert_eq!(heard, [VENCRYPT, 0, 2]);
         }
     }
@@ -783,7 +804,7 @@ mod tests {
             let parts: [&[u8]; 4] = [&[1, kind], &group, &[0, 0, 0, 1], &why];
             let refused = "the server refused the user name or the password: no";
             let opened = shake_as(&parts, &weak()).0;
-            assert_eq!(opened, Err(Failure::Refused(refused.into())));
+            assert_eq!(opened, Err(Failure::Login(refused.into())));
         }
     }
 
@@ -1046,7 +1067,7 @@ mod tests {
         let refused = shake(&parts, "hunter2").0.unwrap_err();
         assert_eq!(
             refused,
-            Failure::Refused(
+            Failure::Login(
                 "the server refused the password: Authentication failed [31m".to_string()
             )
         );
@@ -1059,7 +1080,7 @@ mod tests {
     #[test]
     fn a_missing_password_and_an_unknown_security_type_are_named() {
         let refused = shake(&[b"RFB 003.008\n", &[1, 2]], "").0.unwrap_err();
-        assert!(matches!(&refused, Failure::Refused(why) if why.contains("password")));
+        assert!(matches!(&refused, Failure::Login(why) if why.contains("password")));
         let refused = shake(&[b"RFB 003.008\n", &[2, 19, 200]], "pw")
             .0
             .unwrap_err();
@@ -1070,15 +1091,28 @@ mod tests {
     }
 
     #[test]
-    fn a_server_that_turns_the_connection_away_is_tried_again() {
+    fn a_server_that_turns_the_connection_away_has_refused_no_login() {
         let why = text("Too many connections");
         for (greeting, none) in [(b"RFB 003.008\n", &[0][..]), (b"RFB 003.003\n", &[0; 4])] {
             let refused = shake(&[greeting, none, &why], "").0.unwrap_err();
             assert_eq!(
                 refused,
-                Failure::Lost("the server refused the connection: Too many connections".into())
+                Failure::TurnedAway(
+                    "the server refused the connection: Too many connections".into()
+                )
             );
         }
+    }
+
+    #[test]
+    fn a_server_that_hangs_up_over_a_login_may_have_refused_it() {
+        let asks: [&[u8]; 3] = [b"RFB 003.008\n", &[1, VNC_AUTHENTICATION], &CHALLENGE];
+        let (before, heard) = shake(&asks[..2], "secret");
+        assert!(matches!(before, Err(Failure::Lost(_))), "{before:?}");
+        assert_eq!(heard.len(), 13);
+        let (over, heard) = shake(&asks, "secret");
+        assert!(matches!(over, Err(Failure::TurnedAway(_))), "{over:?}");
+        assert_eq!(heard.len(), 13 + 16);
     }
 
     #[test]

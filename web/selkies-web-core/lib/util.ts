@@ -16,7 +16,8 @@
 import { H264_ANNEXB_SAMPLE, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS, TEN_BIT_SAMPLES, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor } from './wire-codecs.ts';
 import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
-import { outlastsPage } from './page-storage.ts';
+import { keepForReload, outlastsPage } from './page-storage.ts';
+import { queryViewOnly } from './page-url.ts';
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
 /** A FIFO queue over an array. */
@@ -486,6 +487,21 @@ export async function entryPageTag(headers?: Record<string, string>): Promise<st
 }
 
 /**
+ * The packets of the video itself a connection's `stats` count as received.
+ * Error correction and retransmissions are streams with numbers of their own:
+ * they go on arriving, and count here, where the browser takes nothing of the
+ * video any more.
+ */
+export function videoPacketsReceived(stats: RTCStatsReport): number {
+    let packets = 0;
+    stats.forEach((report: RTCInboundRtpStreamStats): void => {
+        if (report.type !== 'inbound-rtp' || report.kind !== 'video') return;
+        packets += (report.packetsReceived || 0) - (report.fecPacketsReceived || 0) - (report.retransmittedPacketsReceived || 0);
+    });
+    return packets;
+}
+
+/**
  * The localStorage namespace every stored key is prefixed with.
  *
  * Origin and pathname only, not the full URL: a per-session `?token=` must
@@ -505,6 +521,19 @@ export type SelectedDisplayId = string;
 /** Whether `value` names a display a page may stream (`primary` or `displayN`). */
 export function isDisplayId(value: string): boolean {
   return value === 'primary' || /^display[2-9]\d*$/.test(value);
+}
+
+/**
+ * The display a page adds next: the lowest number the session has none of.
+ * @param taken The ids of the displays the session has.
+ * @param limit How many it may have, the primary counted.
+ * @returns The id, or null where the session is full.
+ */
+export function freeDisplayId(taken: readonly string[], limit: number): string | null {
+  for (let number = 2; number <= limit; number++) {
+    if (!taken.includes(`display${number}`)) return `display${number}`;
+  }
+  return null;
 }
 
 /**
@@ -530,10 +559,12 @@ export function displayIdForNumber(number: number): string {
 /**
  * The display this tab last selected on a clean URL, so a reload keeps the
  * monitor the user switched to without putting a display keyword in the URL.
- * A fragment naming a display still wins at load.
+ * A fragment naming a display still wins at load, and a link to view one says
+ * itself which, so what a controller's page selected in the tab is not for it.
  * @returns The stored selection, or null where there is none or storage is unavailable.
  */
 export function selectedDisplayId(): SelectedDisplayId | null {
+  if (queryViewOnly()) return null;
   try {
     const value = window.sessionStorage.getItem(`${getStorageAppName()}_selected_display`);
     return typeof value === 'string' && isDisplayId(value) ? value : null;
@@ -543,13 +574,20 @@ export function selectedDisplayId(): SelectedDisplayId | null {
 }
 
 /**
- * Remembers a display switch for this browser tab's reloads.
+ * Remembers a display switch for this browser tab's reloads, also where the
+ * browser keeps nothing for the page (`keepForReload`).
  * @param displayId The display the page now streams.
  */
 export function rememberSelectedDisplay(displayId: SelectedDisplayId): void {
-  try {
-    window.sessionStorage.setItem(`${getStorageAppName()}_selected_display`, displayId);
-  } catch (e) { /* storage unavailable */ }
+  keepForReload('sessionStorage', `${getStorageAppName()}_selected_display`, displayId);
+}
+
+/**
+ * Whether the keyboard is Apple's, with Command and Option: a Mac, an iPhone, or
+ * an iPad, which calls itself a Mac in its desktop-class default.
+ */
+export function isApplePlatform(): boolean {
+    return /Mac|iPod|iPhone|iPad/.test(navigator.platform);
 }
 
 /**
@@ -582,6 +620,9 @@ export function homeScreenApp(): boolean {
   return Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
 }
 
+/** Where a tab keeps its id. */
+const TAB_ID_KEY = 'selkies_tab_id';
+
 /**
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
@@ -595,7 +636,7 @@ export function homeScreenApp(): boolean {
  * would make each reload another page, joining beside the socket it left.
  */
 export function pageTabId(): string | null {
-  const key = 'selkies_tab_id';
+  const key = TAB_ID_KEY;
   try {
     const store = homeScreenApp() ? 'localStorage' : 'sessionStorage';
     if (!window[store].getItem(key)) window[store].setItem(key, randomId());
@@ -603,6 +644,16 @@ export function pageTabId(): string | null {
   } catch (e) {
     return null;
   }
+}
+
+/**
+ * Has a window this page opened take an id of its own: the browser starts it
+ * with a copy of the opener's sessionStorage, under whose id the server would
+ * take it for this page come back, and end this one as both stream one display.
+ * @param opened The window, before its page has loaded.
+ */
+export function ownTabId(opened: Window): void {
+  try { opened.sessionStorage.removeItem(TAB_ID_KEY); } catch (e) { /* it keeps none */ }
 }
 
 /** How long a remembered start rate stands: a path's capacity a day later is anyone's guess. */

@@ -195,6 +195,8 @@ export interface StreamSpec {
   input?: boolean;
   /** Whether the server lets the page toggle it (`renderable`). */
   allowed: (r: DashboardState["renderable"]) => boolean;
+  /** Dictionary key of why the host cannot take it, which stands on the toggle, then disabled. */
+  missing?: (r: DashboardState["renderable"]) => string | null;
   on: (d: DashboardState) => boolean;
   toggle: (d: DashboardState) => void;
 }
@@ -208,7 +210,7 @@ export const STREAMS: StreamSpec[] = [
   { id: "microphone", icon: Mic, label: "topMenu.microphone", enable: "buttons.microphoneEnableTitle", disable: "buttons.microphoneDisableTitle",
     allowed: (r) => r.microphoneToggle, on: (d) => d.microphone, toggle: (d) => d.toggleMicrophone() },
   { id: "webcam", icon: Webcam, label: "topMenu.webcam", enable: "buttons.webcamEnableTitle", disable: "buttons.webcamDisableTitle",
-    allowed: (r) => r.webcamToggle, on: (d) => d.webcam, toggle: (d) => d.toggleWebcam() },
+    allowed: (r) => r.webcamToggle, missing: (r) => (r.hostWebcam ? null : "buttons.webcamMissing"), on: (d) => d.webcam, toggle: (d) => d.toggleWebcam() },
   { id: "midi", icon: Piano, label: "topMenu.midi", enable: "buttons.midiEnableTitle", disable: "buttons.midiDisableTitle",
     allowed: (r) => r.midiToggle, on: (d) => d.midi, toggle: (d) => d.toggleMidi() },
   { id: "gamepad", icon: Gamepad2, label: "sections.gamepads.title", enable: "buttons.gamepadEnableTitle", disable: "buttons.gamepadDisableTitle",

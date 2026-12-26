@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use super::super::clock;
 use super::super::codecs;
 use super::super::fec::RepairHeader;
 use super::super::fec::tests::recover;
@@ -21,6 +22,12 @@ use super::super::packet::{
 use super::super::params::HeaderExtensionParameters;
 use super::super::rtcp::{PsfbPacket, ReceiverInfo, RtpfbPacket, pack_twcc_fci};
 use super::*;
+
+/// The time a peer that never falls silent was last heard: ahead of any test's clock, and later
+/// at every call, as each packet of a live peer makes it.
+fn always_heard() -> f64 {
+    1e9 + clock::monotonic()
+}
 
 /// A transport recording what it was handed; its refusals and backlog are the test's.
 struct FakeTransport {
@@ -2268,6 +2275,54 @@ fn a_receivers_wait_on_a_still_screen_costs_no_key_frame() {
     );
 }
 
+/// A path cut under a fast stream stops the sender well inside the silence, before the numbers
+/// run half their range ahead of what the peer holds; one still heard is never held up.
+#[test]
+fn a_peer_unheard_for_a_quarter_of_the_sequence_range_is_sent_nothing_more() {
+    let mut s = Still::new();
+    let t = s.0.clock;
+    let push = |s: &mut Still, at: f64| {
+        let before = s.0.tr.rtp.len();
+        s.0.s.push_frame(
+            EncodedFrame {
+                data: h264_frame(),
+                ..Default::default()
+            },
+            &mut s.0.tr,
+            at,
+        );
+        s.0.tr.rtp.len() - before
+    };
+    let quarter = PEER_SILENCE_PACKETS as u16;
+    s.0.tr.heard_at = t;
+    assert!(push(&mut s, t) > 0);
+
+    // Heard all along, over a wrap of the numbers and a frame taken back.
+    for i in 1..8 {
+        s.0.s.sequence_number = s.0.s.sequence_number.wrapping_add(quarter - 1);
+        let at = t + f64::from(i) * 0.01;
+        s.0.tr.heard_at = at;
+        assert!(push(&mut s, at) > 0, "heard {i}");
+    }
+    s.0.s.sequence_number = s.0.s.sequence_number.wrapping_sub(50);
+    assert!(
+        push(&mut s, t + 0.1) > 0,
+        "a frame taken back is no silence"
+    );
+
+    s.0.s.sequence_number = s.0.s.heard.1.wrapping_add(quarter);
+    let told = s.0.rec.events().len();
+    assert_eq!(push(&mut s, t + 0.2), 0, "a cut path");
+    let kept = s.0.s.sequence_number;
+    assert_eq!(push(&mut s, t + 5.0), 0);
+    assert_eq!(s.0.s.sequence_number, kept, "nothing numbered meanwhile");
+    assert!(!s.0.rec.events()[told..].contains(&"pli".to_string()));
+
+    s.0.tr.heard_at = t + 6.0;
+    assert!(push(&mut s, t + 6.0) > 0, "back at once");
+    assert!(s.0.rec.events()[told..].contains(&"pli".to_string()));
+}
+
 // ---- FlexFEC normalization and the repair density steer
 
 const URIS: [&str; 7] = [
@@ -2893,7 +2948,7 @@ impl super::super::transport::PacketSink for Sink {
     }
 
     fn peer_heard_at(&self) -> f64 {
-        1e12
+        always_heard()
     }
 }
 
@@ -3340,7 +3395,7 @@ impl super::super::transport::PacketSink for BenchSink {
     }
 
     fn peer_heard_at(&self) -> f64 {
-        1e12
+        always_heard()
     }
 }
 
@@ -3944,7 +3999,7 @@ impl SenderTransport for PathTransport {
     }
 
     fn peer_heard_at(&self) -> f64 {
-        f64::INFINITY
+        always_heard()
     }
 }
 

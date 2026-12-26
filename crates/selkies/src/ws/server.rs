@@ -46,10 +46,10 @@ use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::display::capture::{CommonFrames, DisplayCapture as CaptureParams, FIRST_FRAME_WAIT_S};
 use crate::display::{
-    Layout, Layouts, align_dims_16, captured_monitor, clamp_primary_feedback, compute_dual_layout,
-    cursor_size_for_dpi, displays_without_monitor, format_cursor, no_first_frame,
-    parse_resize_dims, populate_capture_settings, realized_line, reconcile_realized_layout,
-    structurally_same, wayland_output_id,
+    Layout, Layouts, admit_display, align_dims_16, captured_monitor, clamp_primary_feedback,
+    cursor_size_for_dpi, display_limit, display_refusal, displays_without_monitor, extended_layout,
+    format_cursor, no_first_frame, parse_resize_dims, populate_capture_settings, realized_line,
+    reconcile_realized_layout, structurally_same, wayland_output_id,
 };
 use crate::files::pacing::TransferPacer;
 use crate::http::audit::rfc3339;
@@ -83,6 +83,21 @@ use crate::ws::state::{
 };
 use crate::ws::uplink::Gauge;
 use crate::ws::{now, unix_now};
+
+/// A place among the session's displays, held for a page until it is seated on its own.
+pub(crate) struct DisplayPlace {
+    service: Arc<WsService>,
+    display_id: String,
+}
+
+impl Drop for DisplayPlace {
+    fn drop(&mut self) {
+        let mut st = self.service.st.lock();
+        if let Some(at) = st.arriving.iter().position(|id| *id == self.display_id) {
+            st.arriving.swap_remove(at);
+        }
+    }
+}
 
 /// A second display's refusal, sent as `KILL` with this close message.
 pub const SECOND_SCREEN_UNAVAILABLE: &str = "Second screen unavailable";
@@ -1831,6 +1846,8 @@ impl WsService {
         let geom = tokio::task::spawn_blocking(move || capture.realized_geometry(output)).await;
         let (w, h, scale) = match geom {
             Ok(Ok(Some(g))) => g,
+            // Another machine that is not up yet has no size, which is no fault of the read.
+            Ok(Ok(None)) if self.deps.display.remote() => return,
             Ok(Ok(None)) => {
                 warn!(target: "ws", "Wayland realized-geometry read for '{display_id}' timed out; state left unreconciled.");
                 return;
@@ -2041,7 +2058,8 @@ impl WsService {
     /// The client settings snapshot as it applies to one display: the boot payload patched with
     /// what the display streams with, since clients key their wire-format demux off its encoder,
     /// plus `ws_max_message_bytes`, `second_screen` and `ui_sidebar_show_apps` as effective
-    /// availability, and `gamepads_available` where the host has none.
+    /// availability, `gamepads_available` and `webcam_available` where the host has none, and
+    /// `machine_trouble` where the display is another machine's whose picture is away.
     pub(crate) fn settings_payload_for_display(&self, display_id: &str) -> Map<String, Json> {
         let mut payload = settings().client_payload();
         let mut live = {
@@ -2068,6 +2086,14 @@ impl WsService {
         }
         if self.input().is_some_and(|i| !i.gamepads_available()) {
             payload.insert("gamepads_available".into(), json!({"value": false}));
+        }
+        crate::webcam::tell_host_camera(&mut payload, crate::webcam::host_has_camera());
+        if let Some(trouble) = self.deps.display.machine_trouble() {
+            payload.insert("machine_trouble".into(), json!({"value": trouble}));
+        }
+        let limit = self.display_limit();
+        if let Some(Json::Object(entry)) = payload.get_mut("max_displays") {
+            entry.insert("value".into(), json!(limit));
         }
         let (available, _) = self.second_screen_availability();
         if !available
@@ -2123,6 +2149,14 @@ impl WsService {
         self.st.lock().moving = (pages, now() + self.timings.reconnect_grace_s);
     }
 
+    /// `vnc`: connect to the machine the display shows, which refused the last connection.
+    pub(crate) async fn connect_machine_again(&self) {
+        self.deps.display.connect_again();
+        self.reconfigure_displays().await;
+        // Also where it was refused just as before, since the page waits for a word.
+        self.tell_settings().await;
+    }
+
     /// Announce the server's settings to every page, after a change that is no display's own.
     pub async fn tell_settings(&self) {
         self.broadcast_live_server_settings(PRIMARY_DISPLAY).await;
@@ -2158,6 +2192,10 @@ impl WsService {
             if self.deps.display.remote() {
                 return (false, crate::remote::ONE_DISPLAY.into());
             }
+            let bounded = !self.deps.display.host_monitors() || s.was_provided("max_displays");
+            if bounded && s.max_displays() < 2 {
+                return (false, display_refusal(1));
+            }
             if !s.wayland().on {
                 return (true, String::new());
             }
@@ -2177,6 +2215,54 @@ impl WsService {
             return (false, "The input system is not up yet.".into());
         }
         self.deps.display.session_screen_capability()
+    }
+
+    /// How many displays this session may have now, the primary counted.
+    fn display_limit(&self) -> usize {
+        let monitors = self.deps.display.host_monitors();
+        let host = {
+            let st = self.st.lock();
+            if monitors {
+                st.host_monitor_count
+            } else {
+                st.host_output_capacity
+                    .and_then(|count| usize::try_from(count).ok())
+            }
+        };
+        display_limit(host, monitors)
+    }
+
+    /// Admit `client` to `display_id` ([`admit_display`]): the place it is given counts while its
+    /// page is seated, and then as the display itself. One within its reconnect grace still
+    /// counts, since it is still laid out. The monitors of a Windows host are counted only while a
+    /// page streams them, and only against a limit the operator set.
+    ///
+    /// # Errors
+    /// What the page is told where the session is full.
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        client: ClientId,
+        display_id: &str,
+    ) -> Result<DisplayPlace, String> {
+        let monitors = self.deps.display.host_monitors();
+        let bounded = !monitors || settings().was_provided("max_displays");
+        let limit = self.display_limit();
+        let owned: HashSet<String> = {
+            let reg = self.reg.lock();
+            let others = reg.owners.iter().filter(|(_, owner)| **owner != client);
+            others.map(|(id, _)| id.clone()).collect()
+        };
+        let mut st = self.st.lock();
+        if bounded {
+            let there = st.displays.keys();
+            let there = there.filter(|id| !monitors || owned.contains(*id));
+            admit_display(display_id, there.chain(st.arriving.iter()), limit)?;
+        }
+        st.arriving.push(display_id.to_string());
+        Ok(DisplayPlace {
+            service: self.clone(),
+            display_id: display_id.to_string(),
+        })
     }
 
     /// Re-read what bounds a second display on this backend; whether the answer changed.
@@ -4637,16 +4723,6 @@ impl WsService {
             .await;
     }
 
-    /// Whether several secondaries stream at once: where the host has the monitors for them.
-    pub(crate) fn allows_parallel_secondaries(&self) -> bool {
-        self.deps.display.host_monitors()
-            && self
-                .st
-                .lock()
-                .host_monitor_count
-                .is_some_and(|count| count >= 3)
-    }
-
     /// A page of the host's monitors goes on to another display on the same socket: it leaves the
     /// one it was on, which stays laid out as it is, so that going back changes no mode. A primary
     /// other pages still stream keeps its capture.
@@ -4830,7 +4906,8 @@ impl WsService {
     }
 
     /// Drop a display that cannot stream: its compositor output and capture go, its entry is
-    /// unregistered, and its client is killed with the reason.
+    /// unregistered, and its client is killed with the reason. Where others stay beside the
+    /// primary, the pass's holder lays them out once more.
     async fn drop_display(&self, display_id: &str, reason: &str, close_message: &str) {
         if Self::is_wayland() {
             self.deps.display.wayland_destroy_output(display_id).await;
@@ -4856,6 +4933,10 @@ impl WsService {
             owner.and_then(|o| reg.clients.get(&o).cloned())
         };
         error!(target: "ws", "Secondary display '{display_id}' dropped: {reason}");
+        if !attached.is_empty() {
+            // The displays left were placed around the one that is gone.
+            self.reconfigure_pending.store(true, Ordering::Relaxed);
+        }
         if let Some(owner) = owner {
             if owner
                 .send_bounded(Frame::text(format!("KILL {reason}")), BOUNDED_SEND_SECONDS)
@@ -5042,7 +5123,8 @@ impl WsService {
     /// refused. A primary whose page left stands as it was last laid out while a second display's
     /// page stays; without either there is nothing to extend and no layout, except where the
     /// displays are the host's monitors, which stand by themselves, the first as `root` where none
-    /// was laid out. There every secondary is laid out, elsewhere one, the streaming one.
+    /// was laid out. Every secondary whose page has said its size is laid out, by its number. A
+    /// lone one on Windows may mirror the primary instead.
     fn compute_layouts(&self, root: Option<(i32, i32)>) -> Option<(Layouts, i32, i32, f64)> {
         let monitors = self.deps.display.host_monitors();
         let mut st = self.st.lock();
@@ -5072,49 +5154,14 @@ impl WsService {
             .map(|(d, s)| (d.clone(), (s.width, s.height), side(s).to_string()))
             .collect();
         secondaries.sort_by_key(|(d, _, _)| (wayland_output_id(Some(d)), d.clone()));
-        if !monitors && secondaries.len() > 1 {
-            let streams = |d: &String| st.displays.get(d).is_some_and(|s| s.video_active);
-            let at = secondaries.iter().position(|(d, _, _)| streams(d));
-            secondaries = vec![secondaries.swap_remove(at.unwrap_or(0))];
-        }
-        let mut layouts = Layouts::new();
-        let (mut total_w, mut total_h) = (0, 0);
-        let mut clamped = false;
-        match secondaries.as_slice() {
-            [] => {
-                let (w, h) = primary;
-                layouts.insert(PRIMARY_DISPLAY.to_string(), Layout::new(0, 0, w, h));
-                (total_w, total_h) = (w, h);
-            }
-            [(secondary_id, (w, h), position)] => {
-                let mirrored = position == "duplicate";
-                // Auto-resize feedback guard, shared with the WebRTC layout engine.
-                let previous = Some(&st.layouts).filter(|l| page.is_some() && !l.is_empty());
-                let fed = if mirrored {
-                    primary
-                } else {
-                    clamp_primary_feedback(primary, previous, position)
-                };
-                clamped = fed != primary;
-                if mirrored || (*w > 0 && *h > 0) {
-                    let (mut computed, w, h) = if mirrored {
-                        crate::display::duplicate_layout(fed)
-                    } else {
-                        compute_dual_layout(fed, (*w, *h), position)
-                    };
-                    if let Some(rect) = computed.remove("secondary") {
-                        computed.insert(secondary_id.clone(), rect);
-                        layouts = computed;
-                        (total_w, total_h) = (w, h);
-                    }
-                }
-            }
-            _ => {
-                secondaries.retain(|(_, (w, h), _)| *w > 0 && *h > 0);
-                (layouts, total_w, total_h) =
-                    crate::display::surrounding_layout(primary, &secondaries);
-            }
-        }
+        let mirrored = matches!(secondaries.as_slice(), [(_, _, side)] if side == "duplicate");
+        secondaries.retain(|(_, (w, h), _)| mirrored || (*w > 0 && *h > 0));
+        // Auto-resize feedback guard, shared with the WebRTC layout engine.
+        let previous = Some(&st.layouts).filter(|l| page.is_some() && !l.is_empty());
+        let sides = secondaries.iter().map(|(_, _, side)| side.as_str());
+        let fed = clamp_primary_feedback(primary, previous, sides);
+        let clamped = fed != primary;
+        let (layouts, total_w, total_h) = extended_layout(fed, &secondaries);
         if total_w == 0 || total_h == 0 {
             return None;
         }

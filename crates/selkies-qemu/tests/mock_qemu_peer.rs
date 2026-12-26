@@ -15,6 +15,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use selkies_qemu::agent::protocol::{Capabilities, Reader, Writer, kind};
+use selkies_qemu::agent::{PORT_NAME, files};
 use selkies_qemu::config::{Action, AudioMode, Config, Transport};
 use selkies_qemu::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone};
 use selkies_qemu::dbus::chardev::{self, CHARDEV_INTERFACE};
@@ -425,7 +427,9 @@ impl MockClipboard {
 }
 
 /// QEMU's object manager, as far as it tells of character devices.
-struct MockObjectManager;
+struct MockObjectManager {
+    agent: bool,
+}
 
 #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
 impl MockObjectManager {
@@ -436,6 +440,7 @@ impl MockObjectManager {
             ("stick", "org.qemu.usbredir"),
         ]
         .into_iter()
+        .chain(self.agent.then_some(("agent", PORT_NAME)))
         .map(|(id, name)| {
             let path = format!("{}/Chardev_{id}", chardev::ROOT_PATH);
             let name = zbus::OwnedVariant::try_from(zbus::Variant::from(name)).unwrap();
@@ -462,6 +467,25 @@ impl MockChardev {
     }
 }
 
+/// The port of the guest's agent, which the guest has open or not.
+struct MockAgentPort {
+    open: bool,
+    streams: mpsc::Sender<UnixStream>,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.Chardev")]
+impl MockAgentPort {
+    async fn register(&self, stream: zbus::OwnedFd) {
+        let stream = UnixStream::from(OwnedFd::from(stream));
+        self.streams.send(stream).await.unwrap();
+    }
+
+    #[zbus(property, name = "FEOpened")]
+    fn fe_opened(&self) -> bool {
+        self.open
+    }
+}
+
 struct PeerOptions {
     consoles: Vec<(u32, &'static str, bool)>,
     with_audio: bool,
@@ -470,6 +494,8 @@ struct PeerOptions {
     leds: u32,
     /// Whether there is a character device for the webcam, beside one for something else.
     with_webcam: bool,
+    /// Takes each stream the port of the guest's agent is given, where the port is the bridge's.
+    agent: Option<mpsc::Sender<UnixStream>>,
     /// Whether the consoles have the interface for their screen that QEMU 11.2 brought.
     with_ui_info: bool,
 }
@@ -494,6 +520,7 @@ impl MockPeer {
             with_clipboard: true,
             leds: 0,
             with_webcam: false,
+            agent: None,
             with_ui_info: false,
         })
     }
@@ -531,10 +558,18 @@ impl MockPeer {
                     },
                 );
             }
-            if options.with_webcam {
+            let agent = options.agent.is_some();
+            if options.with_webcam || agent {
                 builder = builder
-                    .serve_at(chardev::ROOT_PATH, MockObjectManager)
+                    .serve_at(chardev::ROOT_PATH, MockObjectManager { agent })
                     .serve_at(format!("{}/Chardev_cam", chardev::ROOT_PATH), MockChardev);
+            }
+            if let Some(streams) = options.agent {
+                let open = false;
+                builder = builder.serve_at(
+                    format!("{}/Chardev_agent", chardev::ROOT_PATH),
+                    MockAgentPort { open, streams },
+                );
             }
             for (console, kind, absolute) in options.consoles {
                 let path = console_path(console);
@@ -1308,6 +1343,7 @@ async fn a_caps_lock_left_on_in_the_guest_is_taken_back() {
             with_clipboard: false,
             leds: 1 << 2,
             with_webcam: false,
+            agent: None,
             with_ui_info: false,
         });
         let (display_sender, _display_receiver) = display_channel();
@@ -1421,6 +1457,7 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
             with_clipboard: false,
             leds: 0,
             with_webcam: false,
+            agent: None,
             with_ui_info: false,
         });
         let (display_sender, _display_receiver) = display_channel();
@@ -1457,6 +1494,7 @@ async fn the_webcams_character_device_is_found_by_name_and_opened() {
             with_clipboard: false,
             leds: 0,
             with_webcam,
+            agent: None,
             with_ui_info: false,
         });
         let transport = Transport::P2p {
@@ -1472,6 +1510,7 @@ async fn the_webcams_character_device_is_found_by_name_and_opened() {
         with_clipboard: false,
         leds: 0,
         with_webcam: true,
+        agent: None,
         with_ui_info: false,
     });
     let client = Builder::address(peer.address.as_str())
@@ -1488,6 +1527,143 @@ async fn the_webcams_character_device_is_found_by_name_and_opened() {
     let mut greeting = [0; 5];
     stream.read_exact(&mut greeting).await.unwrap();
     assert_eq!(&greeting, b"hello");
+}
+
+/// The next message to the guest's agent of type `wanted`.
+fn heard(stream: &mut UnixStream, reader: &mut Reader, wanted: u32) -> Vec<u8> {
+    use std::io::Read;
+    let mut byte = [0];
+    loop {
+        stream.read_exact(&mut byte).unwrap();
+        if let Some((kind, body)) = reader.next(&mut &byte[..], true).unwrap()
+            && kind == wanted
+        {
+            return body.to_vec();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_guests_agent_has_the_pointer_of_two_screens() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (streams, mut opened) = mpsc::channel(1);
+        let peer = MockPeer::start_with(PeerOptions {
+            consoles: vec![(0, "Graphic", true), (1, "Graphic", true)],
+            with_audio: false,
+            with_clipboard: true,
+            leds: 0,
+            with_webcam: false,
+            agent: Some(streams),
+            with_ui_info: false,
+        });
+        let (display_sender, _display_receiver) = display_channel();
+        let (to_wayland, _copied) = mpsc::channel(8);
+        let (_stop, stopped) = watch::channel(false);
+        let client = Arc::new(
+            QemuClient::connect(
+                &config(&peer, 2, AudioMode::Off, false),
+                display_sender,
+                AudioOut::new(),
+                Microphone::new(MICROPHONE_CAPACITY),
+                Some(to_wayland),
+                stopped,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(client.carries_pictures());
+        let (input, events) = mpsc::channel(8);
+        let (_shutdown, shut) = watch::channel(false);
+        let (files, mut receiver) = files();
+        tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.run_input(events, shut).await }
+        });
+        tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.run_agent(&mut receiver).await }
+        });
+
+        let at = |console, x| InputEvent::PointerAbsolute {
+            console,
+            x,
+            y: 7.0,
+            surface_width: 0,
+            surface_height: 0,
+            enter: false,
+            delta: None,
+        };
+        let button = |console, pressed| InputEvent::PointerButton {
+            console,
+            linux_button: 0x110,
+            pressed,
+        };
+        let absolute = |x| Observed::Absolute {
+            console: 0,
+            x,
+            y: 7,
+        };
+        input.send(at(0, 5.0)).await.unwrap();
+        assert_eq!(peer.next_input().await, absolute(5));
+
+        // The bridge waits for the guest to open the port.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(opened.try_recv().is_err());
+        let control = peer.state.control.get().unwrap();
+        let port = control
+            .object_server()
+            .interface::<_, MockAgentPort>("/org/qemu/Display1/Chardev_agent")
+            .await
+            .unwrap();
+        port.get_mut().await.open = true;
+        let emitter = port.signal_emitter();
+        port.get().await.f_e_opened_changed(emitter).await.unwrap();
+        let mut stream = opened.recv().await.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        let can = Capabilities::MOUSE_STATE.0.to_le_bytes();
+        let mut hello = Writer::default();
+        let fields = [[0; 4], can].concat();
+        hello.push(kind::CAPABILITIES, &fields, Vec::new().into());
+        let mut bytes = Vec::new();
+        hello.write(&mut bytes, usize::MAX);
+        stream.write_all(&bytes).unwrap();
+        while !files.is_taken() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        for event in [
+            at(1, 9.0),
+            button(1, true),
+            // Let go on the other screen, where the pointer is by then.
+            at(0, 3.0),
+            button(1, false),
+        ] {
+            input.send(event).await.unwrap();
+        }
+        let expected = [(9, 0, 1), (9, 2, 1), (3, 2, 0), (3, 0, 0)];
+        let states = tokio::task::spawn_blocking(move || {
+            let mut reader = Reader::default();
+            let mut state = || {
+                let body = heard(&mut stream, &mut reader, kind::MOUSE_STATE);
+                let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+                (word(0), word(8), body[12])
+            };
+            [state(), state(), state(), state()]
+        })
+        .await
+        .unwrap();
+        assert_eq!(states, expected);
+        // Nothing of it went to the tablet, which has the pointer again without the agent.
+        port.get_mut().await.open = false;
+        port.get().await.f_e_opened_changed(emitter).await.unwrap();
+        while files.is_taken() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        input.send(at(0, 6.0)).await.unwrap();
+        assert_eq!(peer.next_input().await, absolute(6));
+    })
+    .await
+    .expect("agent peer test timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1617,6 +1793,7 @@ async fn told_of_a_dense_screen(with_ui_info: bool) -> Observed {
         with_clipboard: false,
         leds: 0,
         with_webcam: false,
+        agent: None,
         with_ui_info,
     });
     let (display_sender, _display_receiver) = display_channel();

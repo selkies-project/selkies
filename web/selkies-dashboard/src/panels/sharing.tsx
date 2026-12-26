@@ -126,7 +126,7 @@ export const Sharing = ({ show, showUrl = false }: SharingProps) => {
 				<span className="min-w-0 text-sm font-medium text-muted-foreground">{t('sharing.shareLinksTitle')}</span>
 				<Tooltip>
 					<TooltipTrigger
-						render={<span className="sharing-info inline-flex shrink-0 cursor-help justify-center" />}
+						render={<button type="button" aria-label={`${t('sharing.tooltipLine1')} ${t('sharing.tooltipLine2')}`} className="sharing-info inline-flex shrink-0 cursor-help justify-center" />}
 					>
 						<Info className="h-4 w-4 text-muted-foreground" />
 					</TooltipTrigger>

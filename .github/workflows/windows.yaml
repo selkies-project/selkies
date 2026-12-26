@@ -1,14 +1,14 @@
 name: Windows
 # The release media of Windows on x86_64: the server as one program,
 # selkies-<version>-x86_64.exe, and the installer selkies-<version>-x86_64.msi
-# with it, the display agent, and the licenses. Both are built on Linux with
+# with it, the display agent, the camera, and the licenses. Both are built on Linux with
 # mingw-w64 (infra/windows/build.sh), on the codec libraries the Linux bundles
 # link, and packed with GNOME's wixl (infra/windows/msi.sh). Then a Windows host
 # with none of the build's tools runs the program, and installs, upgrades, and
 # removes it (scripts/ci/verify-msi.ps1).
 #
-# With `tests` it makes the unit tests of the server and of pixelflux in place of
-# all that, a program each, and a Windows host runs them
+# With `tests` it makes the unit tests of the server, pixelflux, pelorus, and the camera in
+# place of all that, a program each, and a Windows host runs them
 # (scripts/ci/windows-tests.ps1). ci.yaml calls it once for each, so that a test
 # that fails, or does not build, leaves the installer's check and the files of a
 # pre-release alone. A release is cut from a commit whose run had them.
@@ -32,7 +32,7 @@ on:
         type: string
         default: 0.0.0.dev0
       tests:
-        description: Run the unit tests of the server and of pixelflux, in place of building the release media
+        description: Run the unit tests of the server, pixelflux, pelorus, and the camera, in place of building the release media
         type: boolean
         default: false
 permissions:

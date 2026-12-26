@@ -37,6 +37,7 @@ interface Flags {
     alt?: boolean;
     meta?: boolean;
     altGraph?: boolean;
+    caps?: boolean;
 }
 
 /** What a step forces: a flag, or how the event came about. */
@@ -226,7 +227,7 @@ function wire(engineName: string, steps: Step[], opts: { synth?: boolean } = {})
         const key = char !== undefined ? char
             : ((engine.key && engine.key[code]) || MOD_CODES[code] || code);
         const state: Record<string, boolean | undefined> = { Alt: flags.alt, Control: flags.ctrl, Meta: flags.meta,
-                        Shift: flags.shift, AltGraph: flags.altGraph };
+                        Shift: flags.shift, AltGraph: flags.altGraph, CapsLock: flags.caps };
         const event: StandIn<KeyboardEvent> = {
             key, code, location: LOCATION[code] || 0, keyCode: 0, isComposing: false,
             timeStamp: 0, repeat: !!repeat,
@@ -507,6 +508,45 @@ const restored = wire('blink-mac', cmdChord);
 check('the setting back on restores the Ctrl chord',
       restored === asCtrl, restored);
 
+// Caps Lock is not sent; the case comes from the key. With Caps Lock on,
+// Chrome on Linux (159, X11) reports the French e-acute key as é on keydown
+// and É on keypress, and types É. The same goes for ù, è, ç, and à, and for
+// q and AltGr+o (ø) under the xkb option caps:internal_nocancel. Firefox
+// reports É. Chrome reports µ as µ and types µ.
+const CAPS = { caps: true };
+ENGINES['blink-cros'] = { ...ENGINES['blink-pc'], ua: 'Mozilla/5.0 (X11; CrOS x86_64) Chrome/151' };
+const tap = (engine: string, code: string, char: string, forced?: Forced): string =>
+    wire(engine, [['down', code, char, forced], ['up', code, char, forced]]);
+let caps = tap('blink-pc', 'Digit2', 'é', CAPS);
+check('Caps Lock and the e-acute key in Chrome on Linux type the capital and let it go',
+      caps === 'kd,201 ku,201', caps);
+caps = tap('blink-pc', 'Quote', 'ù', CAPS);
+check('so do Caps Lock and the u-grave key', caps === 'kd,217 ku,217', caps);
+caps = tap('blink-pc', 'KeyA', 'q', CAPS);
+check('and Caps Lock and q where Chrome reports q, as under caps:internal_nocancel', caps === 'kd,81 ku,81', caps);
+caps = wire('blink-pc', [['down', 'Digit2', 'é', CAPS], ['down', 'Digit2', 'é', { ...CAPS, repeat: true }],
+                         ['up', 'Digit2', 'é', CAPS]]);
+check('a held e-acute key sends its capital once and lets it go', caps === 'kd,201 ku,201', caps);
+caps = tap('gecko-pc', 'Digit2', 'É', CAPS);
+check('Firefox, which reports the capital, types the same', caps === 'kd,201 ku,201', caps);
+caps = tap('blink-pc', 'Digit2', 'é');
+check('without Caps Lock the e-acute key types e-acute', caps === 'kd,233 ku,233', caps);
+caps = wire('blink-pc', [['down', 'ShiftLeft', undefined, CAPS], ['down', 'KeyA', 'q', CAPS],
+                         ['up', 'KeyA', 'q', CAPS], ['up', 'ShiftLeft', undefined, CAPS]]);
+check('Shift with Caps Lock types the lower case Chrome reports, as Linux does',
+      caps === 'kd,65505 kd,113 ku,113 ku,65505', caps);
+caps = wire('blink-pc', [['down', 'AltRight', undefined, CAPS], ['down', 'KeyM', 'µ', CAPS],
+                         ['up', 'KeyM', 'µ', CAPS], ['up', 'AltRight', undefined, CAPS]]);
+check('AltGr+M types µ, not the Greek capital Mu', caps.includes('kd,181 ku,181'), caps);
+caps = tap('blink-mac', 'Digit2', 'é', CAPS);
+check('Chrome on macOS types the key as reported', caps === 'kd,233 ku,233', caps);
+caps = tap('blink-cros', 'Digit2', 'é', CAPS);
+check('so does ChromeOS, which was not measured', caps === 'kd,233 ku,233', caps);
+const ctrlE: Step[] = [['down', 'ControlLeft'], ['down', 'Digit2', 'é'], ['up', 'Digit2', 'é'], ['up', 'ControlLeft']];
+const ctrlEOff = wire('blink-pc', ctrlE);
+const ctrlEOn = wire('blink-pc', ctrlE.map(([a, c, k, f]): Step => [a, c, k, { ...f, ...CAPS }]));
+check('a Ctrl chord is sent the same with Caps Lock on', ctrlEOn === ctrlEOff, `${ctrlEOn} / ${ctrlEOff}`);
+
 // macOS dead keys: Option+E then E types an e-acute. The steps are the events
 // Chrome 154 and Safari 26 were recorded delivering for it from a HID keyboard,
 // in their order: Blink's dead keydown comes before the composition it starts,
@@ -767,6 +807,31 @@ async function timedWire(steps: Timed[], opts: { gaming?: boolean; constructed?:
     check('a dashboard hotkey held through four autorepeats runs once, and none goes to the session',
           ['KeyM', 'KeyF', 'KeyX', 'KeyG'].every((code) => calls[code] === 1) && stopped === 20 && input.sent.length === 0,
           `${JSON.stringify(calls)} stopped=${stopped} sent=${input.sent.join(' ')}`);
+}
+
+for (const [name, leads] of [['blink-mac', true], ['gecko-mac', true], ['webkit-mac', true], ['blink-pc', false]] as const) {
+    // VoiceOver takes Ctrl+Option+Shift+M for itself, so on a Mac Command leads the keyboard to the dashboard too.
+    setPlatform(ENGINES[name]);
+    const input = makeInput();
+    const calls: string[] = [];
+    Object.assign(input, { shortcutsEnabled: true, onmenuhotkey: (keyboard: boolean) => { calls.push(keyboard ? 'M in' : 'M'); },
+        onfullscreenhotkey: () => { calls.push('F'); }, ongaminghotkey: () => { calls.push('X'); }, ongamepadhotkey: () => { calls.push('G'); } });
+    for (const modifier of ['', 'AltLeft', 'MetaLeft']) {
+        const { alt = modifier === 'AltLeft', altGraph = false } = ENGINES[name].flags(new Set(modifier ? [modifier] : []));
+        for (const letter of ['M', 'F', 'X', 'G']) {
+            input._handleKeyDown(standIn<KeyboardEvent>({
+                code: `Key${letter}`, key: letter, location: 0, keyCode: 0, isComposing: false, timeStamp: 0, repeat: false, isTrusted: true,
+                altKey: alt, ctrlKey: true, metaKey: modifier === 'MetaLeft', shiftKey: true,
+                target: standIn<Element>({ classList: { contains: () => false }, parentElement: null }),
+                getModifierState: (state: string) => state === 'AltGraph' && altGraph,
+                preventDefault() {}, stopPropagation() {},
+            }));
+        }
+    }
+    const [plain, withAlt] = ['M F X G', 'M in F X G'];
+    check(`${name}: Ctrl+Shift+M leads the keyboard in with Alt${leads ? ', and with Command' : ' alone'}, and the other hotkeys are the same with either`,
+          calls.join(' ') === `${plain} ${withAlt} ${leads ? withAlt : plain}` && input.sent.length === 0, `${calls.join(' ')} sent=${input.sent.join(' ')}`);
+    clearTimeout(input._momentaryChordModsTimer);
 }
 
 {
