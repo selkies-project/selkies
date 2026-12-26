@@ -86,6 +86,9 @@ pub struct XTestKeyboard<L: XLink> {
     /// Keysym to the keycode injected at press; release replays it and never re-resolves (the
     /// layout may shift mid-keystroke).
     pressed_kc: HashMap<u32, u8>,
+    /// Keysym to the group `press` entered for it and the modifier keycodes it lifted, which its
+    /// repeats enter and lift again.
+    repeats: HashMap<u32, (Option<u8>, Vec<u8>)>,
     /// Keysyms whose press no keycode could take, which the caller's fallback put down.
     refused: HashSet<u32>,
 }
@@ -118,6 +121,7 @@ impl<L: XLink> XTestKeyboard<L> {
             overlay_order: Vec::new(),
             settle_until: None,
             pressed_kc: HashMap::new(),
+            repeats: HashMap::new(),
             refused: HashSet::new(),
         }
     }
@@ -676,12 +680,31 @@ impl<L: XLink> XTestKeyboard<L> {
     /// or push an overlay bind onto its empty AltGr levels; chords pass false so Ctrl+Shift+X
     /// keeps its held modifiers. `held_keysyms` are the level-selecting modifier keysyms the
     /// client itself holds, consulted instead of a per-press server query.
+    ///
+    /// A keysym that is down is repeated as a keyboard repeats it: the key of its press, with the
+    /// modifiers as they are by now. Only what its press lifted is lifted again, or a digit a client
+    /// types with its Shift would go on as the sign on the same key.
     pub fn press(
         &mut self,
         keysym: u32,
         neutralize: bool,
         held_keysyms: &[u32],
     ) -> Result<(), String> {
+        if let Some(kc) = self.pressed_kc.get(&keysym).copied() {
+            let (group, mut lifted) = self.repeats.get(&keysym).cloned().unwrap_or_default();
+            self.enter_group(keysym, group);
+            let down = self.down_mod_keycodes(held_keysyms);
+            lifted.retain(|m| down.contains(m));
+            for m in &lifted {
+                self.link.fake_key(*m, false);
+            }
+            self.link.fake_key(kc, true);
+            for m in lifted.iter().rev() {
+                self.link.fake_key(*m, true);
+            }
+            self.link.flush();
+            return Ok(());
+        }
         let (kc, mods, group) = match self.resolve(keysym) {
             Ok(resolved) => resolved,
             Err(e) => {
@@ -719,6 +742,7 @@ impl<L: XLink> XTestKeyboard<L> {
         for m in lifted.iter().rev() {
             self.link.fake_key(*m, true);
         }
+        self.repeats.insert(keysym, (group, lifted));
         self.link.flush();
         Ok(())
     }
@@ -748,6 +772,7 @@ impl<L: XLink> XTestKeyboard<L> {
                 kc => kc,
             },
         };
+        self.repeats.remove(&keysym);
         self.leave_group(keysym);
         self.link.fake_key(kc, false);
         for m in self

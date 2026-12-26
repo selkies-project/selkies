@@ -921,6 +921,31 @@ async fn layout_hint_lands_on_the_seat_only_without_a_session_compositor() {
     );
 }
 
+/// A held key repeats as a keyboard's does: a Shift pressed beside it stays down, and one let go
+/// stays up. A Shift its press lifted, for a digit that needs it on the client's keyboard alone, is
+/// lifted again.
+#[tokio::test]
+async fn a_repeat_leaves_shift_as_the_client_has_it() {
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_delay = Duration::ZERO;
+    let (down, up) = (format!("kd,{SHIFT_L}"), format!("ku,{SHIFT_L}"));
+    for (messages, repeat) in [
+        (["kd,97", &down, "kh,97"], vec![(38, true)]),
+        ([&down, "kd,65", &up], vec![(38, true)]),
+        (
+            [&down, "kd,49", "kh,49"],
+            vec![(50, false), (10, true), (50, true)],
+        ),
+    ] {
+        send(&h, &messages, A).await;
+        link.clear();
+        h.key_repeat_tick().await;
+        assert_eq!(link.presses(), repeat, "{messages:?}");
+        send(&h, &["kr"], A).await;
+    }
+}
+
 /// Deliver `steps`, `(seconds, message)`, on the clock, plus a rest for what they set off.
 async fn on_the_clock(h: &Arc<Dispatcher>, steps: &[(f64, String)]) {
     let start = tokio::time::Instant::now();
