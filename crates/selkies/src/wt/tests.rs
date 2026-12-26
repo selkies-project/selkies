@@ -22,7 +22,15 @@ use crate::http::auth::principal_for_tests;
 use crate::ws::client::Frame as Out;
 use crate::ws::testkit::*;
 use crate::wt::frame::{HEADER, Kind, Reader, header};
-use crate::wt::repair::{OPCODE_SHARD, tests::rebuild};
+use crate::wt::repair::OPCODE_SHARD;
+
+/// The message its shards make, `None` where they are too few.
+pub fn rebuild(shards: &[Bytes]) -> Option<Bytes> {
+    let mut joiner = selkies_wt::join::Joiner::default();
+    let now = Instant::now();
+    let mut came = shards.iter().map(|shard| joiner.push(shard, now).unwrap());
+    came.find_map(|whole| whole).map(|whole| whole.data)
+}
 
 pub const ORIGIN: &str = "https://desk.example:8443";
 

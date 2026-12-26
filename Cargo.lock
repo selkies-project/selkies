@@ -5359,6 +5359,7 @@ dependencies = [
  "selkies-rtc",
  "selkies-winsec",
  "selkies-wm",
+ "selkies-wt",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -5704,6 +5705,14 @@ dependencies = [
  "tempfile",
  "x11rb 0.14.0",
  "xkbcommon",
+]
+
+[[package]]
+name = "selkies-wt"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -39,7 +39,7 @@
   session token the gate found, the token is looked up again as the session opens, and from there the session is the
   data WebSocket's, behind the same input authority. Before a ticket a peer costs a bounded handshake: 128 at once, 5 s
   each, 64 KiB of its bytes held, its address proven by a Retry from the 32nd on and answered with three times what it
-  sent until then, and nothing taken as early data. After it, what it sends is parsed by `wt/frame.rs`, a length over
+  sent until then, and nothing taken as early data. After it, what it sends is parsed by `selkies-wt`'s `frame.rs`, a length over
   its kind's limit refused as its header is read; one stream of the page's is read beside its control stream, 256 KiB
   or one message ahead of the data plane; what is kept for it to ask for again ends with its word that it has it, with
   ten seconds, or with 32 MiB; and what it leaves no way for is dropped. Tests that attack each bound are in

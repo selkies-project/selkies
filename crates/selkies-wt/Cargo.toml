@@ -1,0 +1,22 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# What the two ends of a WebTransport session both need, and nothing that only one of them does: the
+# server and the native client link it, and neither pulls in the other's dependencies through it.
+[package]
+name = "selkies-wt"
+description = "The wire of a Selkies WebTransport session: message framing, shards with parity, their joining, and the order of delivery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+thiserror = "2"

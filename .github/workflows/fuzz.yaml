@@ -16,7 +16,7 @@ on:
       - "crates/selkies-rtc/Cargo.toml"
       - "crates/selkies-rtc/src/**"
       - "crates/selkies-rtc/vendor/**"
-      - "crates/selkies/src/wt/frame.rs"
+      - "crates/selkies-wt/src/**"
       - "crates/selkies/fuzz/**"
       - "crates/selkies-rtc/fuzz/**"
       - "crates/selkies/src/input/windows_queue.rs"

@@ -5,7 +5,7 @@
 # Fuzz targets for what a page sends the server and for the server's parsers of bytes another account
 # of its machine controls, built with `cargo fuzz` (nightly) and run by ClusterFuzzLite
 # (.clusterfuzzlite/, .github/workflows/fuzz.yaml). A target compiles the modules it fuzzes from ../src
-# on their own, or takes a crate that depends on nothing (selkies-pads), so it needs none of what the
+# on their own, or takes a crate that depends on next to nothing (selkies-pads, selkies-wt), so it needs none of what the
 # server links.
 [package]
 name = "selkies-fuzz"
@@ -20,7 +20,7 @@ cargo-fuzz = true
 bytes = "1"
 libfuzzer-sys = "0.4"
 selkies-pads = { path = "../../selkies-pads" }
-thiserror = "2"
+selkies-wt = { path = "../../selkies-wt" }
 
 [[bin]]
 name = "secure_desktop"
@@ -39,6 +39,13 @@ bench = false
 [[bin]]
 name = "webtransport_frame"
 path = "fuzz_targets/webtransport_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webtransport_shards"
+path = "fuzz_targets/webtransport_shards.rs"
 test = false
 doc = false
 bench = false

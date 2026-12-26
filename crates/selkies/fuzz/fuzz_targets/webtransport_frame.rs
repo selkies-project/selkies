@@ -5,19 +5,13 @@
  */
 
 //! A stream as a page may send it over WebTransport, through the framing read before anything of
-//! it is trusted (`src/wt/frame.rs`): no message is larger than the limit, the messages are the
+//! it is trusted (`selkies-wt`, `src/frame.rs`): no message is larger than the limit, the messages are the
 //! stream's own bytes in order, cutting the stream elsewhere changes none of them, and nothing
 //! panics. The input's first byte is where the stream is cut; the rest is the stream.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-
-#[allow(
-    dead_code,
-    reason = "the server writes with what this target only reads"
-)]
-#[path = "../../src/wt/frame.rs"]
-mod frame;
+use selkies_wt::frame;
 
 const MAX: usize = 4096;
 

@@ -24,11 +24,11 @@
 
 pub mod cert;
 pub mod congestion;
-pub mod frame;
 pub mod link;
-pub mod repair;
 pub mod session;
 pub mod ticket;
+
+pub use selkies_wt::{frame, repair};
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;

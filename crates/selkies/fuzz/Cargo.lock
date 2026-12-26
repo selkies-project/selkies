@@ -106,12 +106,20 @@ dependencies = [
  "bytes",
  "libfuzzer-sys",
  "selkies-pads",
- "thiserror",
+ "selkies-wt",
 ]
 
 [[package]]
 name = "selkies-pads"
 version = "0.0.0"
+
+[[package]]
+name = "selkies-wt"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "thiserror",
+]
 
 [[package]]
 name = "shlex"
