@@ -699,9 +699,12 @@ async fn packets_out_of_order_are_not_taken_for_lost() {
     let client = served.client();
     let frame: Vec<u8> = [4u8, 1, 0, 9].into_iter().chain([7; 20_000]).collect();
     let (mut data, mut parity) = (0u32, 0u32);
-    for _ in 0..40 {
+    for left in (0..40).rev() {
         client.fire(Out::Binary(frame.clone().into()));
-        let until = tokio::time::Instant::now() + Duration::from_millis(33);
+        // After the last frame a round trip and a half, for what of it and of those before it is
+        // still on its way.
+        let read = Duration::from_millis(if left == 0 { 300 } else { 33 });
+        let until = tokio::time::Instant::now() + read;
         while let Ok(datagram) = tokio::time::timeout_at(until, page.conn.read_datagram()).await {
             let body = datagram.unwrap().slice(1..);
             if body[0] == OPCODE_SHARD {
