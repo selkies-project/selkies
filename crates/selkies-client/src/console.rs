@@ -11,40 +11,84 @@
 //! started from Explorer it has nowhere to write, so what ends it is shown in a dialog ([`fail`]),
 //! a panic among it. Elsewhere both come down to the standard streams.
 //!
-//! The log goes to the standard error stream, from the level `SELKIES_LOG` names (`off`, `error`,
-//! `warn`, `info`, `debug`, or `trace`), `info` without it.
+//! The log goes to the standard error stream and to `client.log` in the program's folder, the one
+//! of the start before it kept as `client.log.old`, from the level `SELKIES_LOG` names (`off`,
+//! `error`, `warn`, `info`, `debug`, or `trace`), `info` without it.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use log::{LevelFilter, Log, Metadata, Record};
 
-struct StandardError;
+/// What one start of the program writes into its file at most.
+const FILE_BYTES: usize = 4 << 20;
 
-impl Log for StandardError {
+/// The log's file and what it still takes, absent until [`start_log`] opened one.
+static FILE: Mutex<Option<(File, usize)>> = Mutex::new(None);
+
+/// Writes a line to the standard error stream and the file. A line that finds no place in either
+/// is lost: the log never ends the program.
+fn write_line(line: &str) {
+    eprintln!("{line}");
+    let mut file = FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((file, left)) = file.as_mut()
+        && line.len() < *left
+    {
+        *left -= line.len() + 1;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Opens `client.log` in `folder`, for the user alone, and keeps the one that is there as the old.
+fn open_file(folder: &Path) -> std::io::Result<File> {
+    fs::create_dir_all(folder)?;
+    let path = folder.join("client.log");
+    let _ = fs::rename(&path, folder.join("client.log.old"));
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+struct Lines;
+
+impl Log for Lines {
     fn enabled(&self, _: &Metadata<'_>) -> bool {
         true
     }
 
     fn log(&self, record: &Record<'_>) {
-        eprintln!(
+        write_line(&format!(
             "{:<5} {}: {}",
             record.level(),
             record.target(),
             record.args()
-        );
+        ));
     }
 
     fn flush(&self) {}
 }
 
-/// Starts the log, and has a panic of the main thread shown as what ends the program.
-pub fn start_log() {
+/// Starts the log, its file in `folder`, and has a panic of the main thread shown as what ends the
+/// program.
+pub fn start_log(folder: &Path) {
     let level = std::env::var("SELKIES_LOG").ok();
     let level = level.and_then(|level| level.trim().parse().ok());
-    if log::set_logger(&StandardError).is_ok() {
+    if log::set_logger(&Lines).is_ok() {
         log::set_max_level(level.unwrap_or(LevelFilter::Info));
     }
-    let usual = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
-        usual(panic);
+    match open_file(folder) {
+        Ok(file) => {
+            *FILE.lock().unwrap_or_else(PoisonError::into_inner) = Some((file, FILE_BYTES));
+        }
+        Err(err) => log::warn!("no log is kept in {}: {err}", folder.display()),
+    }
+    std::panic::set_hook(Box::new(|panic| {
+        let trace = std::backtrace::Backtrace::capture();
+        write_line(&format!("PANIC {panic}\n{trace}"));
         if std::thread::current().name() == Some("main") {
             fail(&format!(
                 "selkies-client stopped at a fault of its own: {panic}"
@@ -65,7 +109,7 @@ pub fn attach() {
 
 /// Says why the program ends, in a dialog where no console and no file would hold it.
 pub fn fail(what: &str) {
-    eprintln!("{what}");
+    write_line(what);
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle as _;
@@ -84,5 +128,25 @@ pub fn fail(what: &str) {
                 MB_OK | MB_ICONERROR,
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_of_the_start_before_is_kept_once() {
+        let folder =
+            std::env::temp_dir().join(format!("selkies-client-log-{}", std::process::id()));
+        for start in ["first", "second", "third"] {
+            writeln!(open_file(&folder).unwrap(), "{start}").unwrap();
+        }
+        let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!(
+            (read("client.log").as_str(), read("client.log.old").as_str()),
+            ("third\n", "second\n")
+        );
+        fs::remove_dir_all(folder).unwrap();
     }
 }

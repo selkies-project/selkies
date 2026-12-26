@@ -31,6 +31,8 @@ Assert ($null -ne [Drawing.Icon]::ExtractAssociatedIcon((Get-Item $Program).Full
 $data = Join-Path ([IO.Path]::GetTempPath()) 'selkies-client-check'
 $log = "$data.log"
 $client = Start-Process $Program -ArgumentList '--data-dir', $data -RedirectStandardError $log -PassThru
+# Taken while it runs, or its exit code is not to be had afterwards
+$null = $client.Handle
 try {
     for ($waited = 0; $waited -lt 30 -and -not $client.HasExited -and $client.MainWindowTitle -notlike 'Selkies*'; $waited++) {
         Start-Sleep 1
@@ -48,16 +50,15 @@ try {
     $client.Refresh()
     Assert (-not $client.HasExited) 'it stays up'
 }
-catch {
-    if ($client.HasExited) { Write-Host "it ended with $($client.ExitCode)" }
-    throw
-}
 finally {
-    if (-not $client.HasExited) { $client.Kill() }
+    if ($client.HasExited) { Write-Host ('it ended by itself with 0x{0:X8}' -f $client.ExitCode) } else { $client.Kill() }
     $client.WaitForExit()
-    Write-Host 'it wrote:'
-    Get-Content $log | Write-Host
+    foreach ($file in $log, "$data/client.log") {
+        Write-Host "${file}:"
+        Get-Content $file -ErrorAction Continue | Write-Host
+    }
 }
+Assert ((Get-Item "$data/client.log").Length -gt 0) 'it keeps a log'
 
 $folder = Join-Path $env:LOCALAPPDATA 'Programs\Selkies Client'
 $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Selkies Client.lnk'

@@ -458,7 +458,7 @@ fn main() -> ExitCode {
                 grab_shortcut,
                 seamless,
             } = *launch;
-            console::start_log();
+            console::start_log(&selkies_app::vault::resolve_data_dir(data_dir.as_deref()));
             let cfg = selkies_app::desktop::DesktopLaunchConfig {
                 data_dir,
                 direct_connect,
