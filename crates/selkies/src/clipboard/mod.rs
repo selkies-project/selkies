@@ -138,11 +138,13 @@ pub const PNG_WAIT: Duration = Duration::from_millis(250);
 /// How long a paste chord waits for that PNG when it is still being made
 /// (`Clipboard::paste_waits_for_png`): only the chord waits, the rest of the input does not.
 pub const PASTE_WAIT: Duration = Duration::from_secs(5);
-/// Ctrl+V and Shift+Insert: the keysym pasted and the modifiers either needs held.
-pub const PASTE_CHORDS: [(u32, [u32; 2]); 3] = [
+/// Ctrl+V and Shift+Insert, the numeric pad's Insert too: the keysym pasted and the modifiers
+/// either needs held.
+pub const PASTE_CHORDS: [(u32, [u32; 2]); 4] = [
     (0x76, [0xffe3, 0xffe4]),
     (0x56, [0xffe3, 0xffe4]),
     (0xff63, [0xffe1, 0xffe2]),
+    (0xff9e, [0xffe1, 0xffe2]),
 ];
 /// Backoff after a failed XFixes monitor build, so pollers do not hammer a dead display.
 const X11_MONITOR_RETRY: Duration = Duration::from_secs(10);

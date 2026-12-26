@@ -3588,6 +3588,7 @@ async fn three_monitors_stream_at_once() {
     }
     let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
     assert_eq!(payload["display_count"]["value"], json!(3));
+    assert_eq!(payload["keypad_keys"]["value"], json!(true));
 
     // The last monitor goes, and its page with it.
     *rig.display.monitors.lock() = Some(2);
@@ -3652,7 +3653,9 @@ async fn an_x11_page_is_not_switched_in_place() {
         assert!(rig.captures.of(display).unwrap().is_capturing_now());
     }
     let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
-    assert!(!payload.contains_key("server_os") && !payload.contains_key("display_count"));
+    for key in ["server_os", "keypad_keys", "display_count"] {
+        assert!(!payload.contains_key(key), "{key}");
+    }
 }
 
 #[tokio::test]

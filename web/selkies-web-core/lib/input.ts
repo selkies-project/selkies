@@ -1713,6 +1713,11 @@ const NumpadTranslations_NumLockOff = {
     [KeyTable.XK_KP_Enter]: KeyTable.XK_Return,
 };
 
+/** Keypad keysyms sent as the main keys whatever the server presses: which
+ *  character the pad's decimal key types is up to the layout there, and `=` and
+ *  the space have no key on its pad. */
+const KEYPAD_CHARACTERS = [KeyTable.XK_KP_Decimal, KeyTable.XK_KP_Separator, KeyTable.XK_KP_Equal, KeyTable.XK_KP_Space];
+
 /** Event-to-keysym resolution, with what the browser engines do differently. */
 const KeyboardUtil = {
     /**
@@ -2074,6 +2079,8 @@ export class Input {
     _trackpadMode!: boolean;
     /** Whether the server streams a Windows desktop, where the cursor is drawn from shape updates and never composited into the frames. */
     _serverWindows!: boolean;
+    /** Whether the server presses the numeric pad's own keys (`setKeypadKeys`). */
+    _keypadKeys!: boolean;
     _trackpadTouches!: Map<number, TrackpadTouch>;
     _trackpadGestureMode!: string | null;
     _trackpadReleaseTimer!: ReturnType<typeof setTimeout> | null;
@@ -2337,6 +2344,7 @@ export class Input {
         this._touchScrollMode = false;
         this._trackpadMode = false;
         this._serverWindows = false;
+        this._keypadKeys = false;
         this._trackpadTouches = new Map();
         this._trackpadGestureMode = null;
         /** Pending release of the button a trackpad tap pressed; a touch landing before it fires drags. */
@@ -2653,8 +2661,25 @@ export class Input {
     }
 
     /**
+     * Whether a keysym goes out as the numeric pad's own key, so that Alt codes
+     * and programs that tell the pad from the main keys work. Not a digit under
+     * Shift, which types nothing on Windows: a pad there has none, Shift turning
+     * it into an arrow. Nor under Alt on a Windows page: that Windows makes the
+     * character of the Alt code itself, and the page types it.
+     * @param keysym
+     * @returns
+     */
+    _sendsKeypadKey(keysym: number): boolean {
+        if (!this._keypadKeys || KEYPAD_CHARACTERS.includes(keysym)) return false;
+        if (keysym >= KeyTable.XK_KP_0 && keysym <= KeyTable.XK_KP_9
+            && this._keysymHeld(KeyTable.XK_Shift_L, KeyTable.XK_Shift_R)) return false;
+        return !(browser.isWindows() && this._keysymHeld(KeyTable.XK_Alt_L, KeyTable.XK_Alt_R));
+    }
+
+    /**
      * Sends a key press or release, translating keypad keysyms to their main
-     * keyboard equivalents, and tracks it in `_keyDownList` so the release
+     * keyboard equivalents where the server does not press the pad's own keys
+     * (`_sendsKeypadKey`), and tracks it in `_keyDownList` so the release
      * sends whatever the press did; a release for a code that is not held is
      * dropped. The server keeps a set of keysyms held, not a count of presses,
      * so a release whose keysym another held entry still holds (the user's
@@ -2667,7 +2692,9 @@ export class Input {
     _sendKeyEvent(keysym: number | null, code: string, down: boolean): void {
         if (keysym === null) return;
         let finalKeysymToSend = keysym;
-        if (Object.prototype.hasOwnProperty.call(NumpadTranslations_NumLockOn, keysym)) {
+        if (this._sendsKeypadKey(keysym)) {
+            // As it is.
+        } else if (Object.prototype.hasOwnProperty.call(NumpadTranslations_NumLockOn, keysym)) {
             finalKeysymToSend = NumpadTranslations_NumLockOn[keysym];
         } else if (Object.prototype.hasOwnProperty.call(NumpadTranslations_NumLockOff, keysym)) {
             finalKeysymToSend = NumpadTranslations_NumLockOff[keysym];
@@ -5467,6 +5494,14 @@ export class Input {
      */
     setServerWindows(windows: boolean): void {
         this._serverWindows = windows;
+    }
+
+    /**
+     * @param own Whether the server presses the numeric pad's own keys, as its
+     *     `keypad_keys` says; without it they arrive as the main keys.
+     */
+    setKeypadKeys(own: boolean): void {
+        this._keypadKeys = own;
     }
 
     /**

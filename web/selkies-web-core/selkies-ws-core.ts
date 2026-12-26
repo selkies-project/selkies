@@ -10074,6 +10074,7 @@ class WorkerWebSocket {
               serverCommandEnabled = (ce && typeof ce.value === 'boolean') ? ce.value : true;
               const so = obj.settings && obj.settings.server_os;
               window.webrtcInput?.setServerWindows(so?.value === 'windows');
+              window.webrtcInput?.setKeypadKeys(obj.settings?.keypad_keys?.value === true);
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.

@@ -27,11 +27,12 @@ use log::{debug, error, info, warn};
 
 use super::ConnId;
 use super::authority::{Admission, Sender, admit};
-use super::handler::{Dispatcher, KeyItem, MAX_PRESSED_KEYS, PASTE_CHORDS, xdotool_type_args};
+use super::handler::{Dispatcher, KeyItem, MAX_PRESSED_KEYS, xdotool_type_args};
 use super::keysyms::{
     KEYSYM_ALT_L, KEYSYM_LEFT_ARROW, KEYSYM_RIGHT_ARROW, is_modifier, is_printable,
     printable_codepoint,
 };
+use crate::clipboard::PASTE_CHORDS;
 use pixelflux::PenSample;
 
 use super::pointer::{

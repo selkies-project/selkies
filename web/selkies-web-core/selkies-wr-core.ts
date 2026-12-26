@@ -4181,7 +4181,10 @@ perms = parsed;
 				serverCommandEnabled = (ce && typeof ce.value === 'boolean') ? ce.value : true;
 				const so = obj.settings && obj.settings.server_os;
 				hostMonitors = so?.value === 'windows';
-				if (input) input.setServerWindows(hostMonitors);
+				if (input) {
+					input.setServerWindows(hostMonitors);
+					input.setKeypadKeys(obj.settings.keypad_keys?.value === true);
+				}
 				if (!startPolicyApplied) {
 					startPolicyApplied = true;
 					applyStartPolicy(obj.settings);

@@ -1078,6 +1078,7 @@ async fn a_clients_picture_is_offered_as_png_beside_it() {
     for (name, modifier, key) in [
         ("Ctrl+V", 0xffe3u32, 0x76u32),
         ("Shift+Insert", 0xffe1, 0xff63),
+        ("Shift and the numeric pad's Insert", 0xffe2, 0xff9e),
     ] {
         let (h, comp) = png_handler(slow_png);
         h.write(Payload::binary("image/jpeg", photo.clone()), None)
