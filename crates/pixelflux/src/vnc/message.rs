@@ -40,6 +40,7 @@ mod encoding {
     pub const DESKTOP_SIZE: i32 = -223;
     pub const LAST_RECT: i32 = -224;
     pub const CURSOR: i32 = -239;
+    pub const CURSOR_WITH_ALPHA: i32 = -314;
     pub const EXTENDED_KEYS: i32 = -258;
     pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
     pub const FENCE: i32 = -312;
@@ -86,13 +87,15 @@ pub fn set_pixel_format() -> Vec<u8> {
 
 /// SetEncodings: what [`Reader`] reads, the encoding preferred first. Without `cursor` the
 /// server is not told the client draws the pointer, and paints it into the framebuffer itself.
+/// With `alpha` it may send the pointer with its transparency: one that has to fit a pointer's
+/// soft edge and shadow into a mask of shown and not shown dithers them into black dots.
 ///
 /// Tight comes before ZRLE, since servers code it in less time. The levels ask for the shortest
 /// wait that leaves the picture whole, the network being anybody's: the picture is coded once more
 /// for the page, where what a coarse JPEG lost is lost and its artifacts are coded as detail, while
 /// the finest is off by a few steps of 255 at most and takes half the time of pixels compressed
 /// without loss, for a third more bytes.
-pub fn set_encodings(cursor: bool) -> Vec<u8> {
+pub fn set_encodings(cursor: bool, alpha: bool) -> Vec<u8> {
     let mut encodings = vec![
         encoding::COPY_RECT,
         encoding::TIGHT,
@@ -110,6 +113,9 @@ pub fn set_encodings(cursor: bool) -> Vec<u8> {
         encoding::FINEST_JPEG,
         encoding::LIGHT_COMPRESSION,
     ];
+    if cursor && alpha {
+        encodings.push(encoding::CURSOR_WITH_ALPHA);
+    }
     if cursor {
         encodings.push(encoding::CURSOR);
     }
@@ -180,8 +186,9 @@ pub fn set_desktop_size(width: u16, height: u16, screen: Screen) -> Vec<u8> {
     message
 }
 
-/// The pointer's image as the server sent it: pixels in the framebuffer's format and a mask with
-/// a bit for each, rows padded to whole bytes, the leftmost pixel in a byte's highest bit.
+/// The pointer's image as the server sent it. With a mask, pixels in the framebuffer's format and
+/// a bit for each, rows padded to whole bytes, the leftmost pixel in a byte's highest bit; without
+/// one, red, green, blue, and alpha, the colors multiplied by it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub width: u16,
@@ -189,7 +196,7 @@ pub struct Cursor {
     pub hot_x: u16,
     pub hot_y: u16,
     pub pixels: Vec<u8>,
-    pub mask: Vec<u8>,
+    pub mask: Option<Vec<u8>>,
 }
 
 /// The answer to a server's fence.
@@ -319,6 +326,7 @@ impl Reader {
                 encoding::EXTENDED_DESKTOP_SIZE => self.extended_size(from, rect, tell)?,
                 encoding::EXTENDED_KEYS => tell(Event::TakesKeyNumbers),
                 encoding::CURSOR => tell(Event::Cursor(cursor(from, rect)?)),
+                encoding::CURSOR_WITH_ALPHA => tell(Event::Cursor(cursor_with_alpha(from, rect)?)),
                 _ => self.pixels(from, rect, encoding)?,
             }
         }
@@ -384,11 +392,17 @@ impl Reader {
     }
 }
 
-/// Read a Cursor rectangle, whose position is the hotspot.
-fn cursor(from: &mut impl Read, rect: Rect) -> Result<Cursor, String> {
+/// Refuse a cursor larger than any pointer is.
+fn admit_cursor(rect: Rect) -> Result<(), String> {
     if rect.w > MAX_CURSOR || rect.h > MAX_CURSOR {
         return Err(format!("the server sent a {}x{} cursor", rect.w, rect.h));
     }
+    Ok(())
+}
+
+/// Read a Cursor rectangle, whose position is the hotspot.
+fn cursor(from: &mut impl Read, rect: Rect) -> Result<Cursor, String> {
+    admit_cursor(rect)?;
     let (width, height) = (usize::from(rect.w), usize::from(rect.h));
     let mut pixels = vec![0; width * height * 4];
     let mut mask = vec![0; width.div_ceil(8) * height];
@@ -400,7 +414,30 @@ fn cursor(from: &mut impl Read, rect: Rect) -> Result<Cursor, String> {
         hot_x: rect.x,
         hot_y: rect.y,
         pixels,
-        mask,
+        mask: Some(mask),
+    })
+}
+
+/// Read a Cursor With Alpha rectangle: the hotspot is its position, and its pixels are in an
+/// encoding of their own, one whose pixels have room for the alpha.
+fn cursor_with_alpha(from: &mut impl Read, rect: Rect) -> Result<Cursor, String> {
+    admit_cursor(rect)?;
+    // No pointer is one without pixels, which no framebuffer is.
+    let mut image = Framebuffer::new(rect.w.max(1), rect.h.max(1))?;
+    let whole = Rect::new(0, 0, rect.w, rect.h);
+    match i32::from_be_bytes(wire::array(from)?) {
+        encoding::RAW => rects::raw(from, &mut image, whole)?,
+        encoding::RRE => rects::rre(from, &mut image, whole)?,
+        encoding::HEXTILE => rects::hextile(from, &mut image, whole)?,
+        other => return Err(format!("the server sent a cursor in encoding {other}")),
+    }
+    Ok(Cursor {
+        width: rect.w,
+        height: rect.h,
+        hot_x: rect.x,
+        hot_y: rect.y,
+        pixels: image.pixels()[..whole.area() as usize * 4].to_vec(),
+        mask: None,
     })
 }
 
@@ -589,11 +626,49 @@ mod tests {
         assert_eq!((cursor.width, cursor.height), (9, 2));
         assert_eq!((cursor.hot_x, cursor.hot_y), (4, 1));
         assert_eq!(
-            (cursor.pixels.len(), &cursor.mask[..]),
-            (72, &[1, 2, 3, 4][..])
+            (cursor.pixels.len(), cursor.mask.as_deref()),
+            (72, Some(&[1, 2, 3, 4][..]))
         );
-        let huge = update(1, &[(Rect::new(0, 0, 65535, 65535), -239, vec![])]);
-        assert!(read(&mut reader(), &huge).is_err());
+        for encoding in [-239, -314] {
+            let huge = update(1, &[(Rect::new(0, 0, 65535, 65535), encoding, vec![])]);
+            assert!(read(&mut reader(), &huge).is_err());
+        }
+    }
+
+    #[test]
+    fn a_cursor_with_alpha_is_read_in_the_encoding_it_names() {
+        let image = [[10, 20, 30, 40], [10, 20, 30, 40]].concat();
+        let raw = [&[0, 0, 0, 0][..], &image].concat();
+        let background = [&[0, 0, 0, 2, 0, 0, 0, 0][..], &image[..4]].concat();
+        let hextile = [&[0, 0, 0, 5, 1][..], &image].concat();
+        for data in [raw, background, hextile] {
+            // The picture's rectangle after it says that the cursor was read to its end.
+            let wire = update(
+                2,
+                &[
+                    (Rect::new(1, 0, 2, 1), -314, data),
+                    (Rect::new(0, 0, 1, 1), 0, pixels(1, 9)),
+                ],
+            );
+            let mut reader = reader();
+            let (_, events) = read(&mut reader, &wire).unwrap();
+            let expected = Cursor {
+                width: 2,
+                height: 1,
+                hot_x: 1,
+                hot_y: 0,
+                pixels: image.clone(),
+                mask: None,
+            };
+            assert_eq!(events, [Event::Cursor(expected)]);
+            assert_eq!(reader.fb.pixels()[0], 9);
+        }
+        // No pointer, and an encoding whose pixels leave the alpha out.
+        let none = update(1, &[(Rect::new(0, 0, 0, 0), -314, vec![0; 4])]);
+        assert_eq!(read(&mut reader(), &none).unwrap().1.len(), 1);
+        let packed = update(1, &[(Rect::new(0, 0, 1, 1), -314, vec![0, 0, 0, 16])]);
+        let refused = read(&mut reader(), &packed).unwrap_err();
+        assert!(refused.contains("cursor in encoding 16"), "{refused}");
     }
 
     #[test]
@@ -629,10 +704,12 @@ mod tests {
     #[test]
     fn the_clients_messages_have_the_protocols_layout() {
         assert_eq!(set_pixel_format().len(), 20);
-        let encodings = set_encodings(true);
-        assert_eq!(encodings[..4], [2, 0, 0, 16]);
-        assert_eq!(encodings.len(), 4 + 16 * 4);
-        assert_eq!(set_encodings(false).len(), 4 + 15 * 4);
+        let encodings = set_encodings(true, true);
+        assert_eq!(encodings[..4], [2, 0, 0, 17]);
+        assert_eq!(encodings.len(), 4 + 17 * 4);
+        assert_eq!(encodings[60 + 4..], [255, 255, 254, 198, 255, 255, 255, 17]);
+        assert_eq!(set_encodings(true, false).len(), 4 + 16 * 4);
+        assert_eq!(set_encodings(false, true).len(), 4 + 15 * 4);
         assert_eq!(continuous_updates(258, 3), [150, 1, 0, 0, 0, 0, 1, 2, 0, 3]);
         assert_eq!(
             update_request(false, 258, 3),

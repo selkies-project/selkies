@@ -67,14 +67,21 @@ pub(super) fn forget(of: &Controls) {
         .take_if(|(whose, _)| Arc::ptr_eq(whose, &of.report));
 }
 
-/// The cursor's pixels as ARGB, one its mask leaves out transparent.
+/// The cursor's pixels as ARGB, the colors multiplied by the alpha: one its mask leaves out is
+/// transparent, and without a mask each has an alpha of its own.
 fn argb(cursor: &Cursor) -> Vec<u32> {
     let width = usize::from(cursor.width);
-    let pixels = cursor.pixels.as_chunks::<4>().0.iter().enumerate();
+    let pixels = cursor.pixels.as_chunks::<4>().0.iter();
+    let Some(mask) = &cursor.mask else {
+        return pixels
+            .map(|&[r, g, b, a]| u32::from_be_bytes([a, r.min(a), g.min(a), b.min(a)]))
+            .collect();
+    };
     pixels
+        .enumerate()
         .map(|(at, &[b, g, r, _])| {
             let (x, y) = (at % width, at / width);
-            let shown = cursor.mask[y * width.div_ceil(8) + x / 8] & (0x80 >> (x % 8)) != 0;
+            let shown = mask[y * width.div_ceil(8) + x / 8] & (0x80 >> (x % 8)) != 0;
             if shown {
                 u32::from_be_bytes([255, r, g, b])
             } else {
@@ -110,7 +117,7 @@ mod tests {
             hot_x: 0,
             hot_y: 0,
             pixels: (0..18).flat_map(|i| [i, 100 + i, 200 + i, 77]).collect(),
-            mask: vec![0b1000_0001, 0b1000_0000, 0b0100_0000, 0],
+            mask: Some(vec![0b1000_0001, 0b1000_0000, 0b0100_0000, 0]),
         };
         let shown: Vec<_> = argb(&cursor)
             .into_iter()
@@ -129,6 +136,33 @@ mod tests {
     }
 
     #[test]
+    fn a_shadow_keeps_its_transparency_and_a_color_its_channel() {
+        let cursor = Cursor {
+            width: 4,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            // Opaque red, half a green, a shadow, and a color past its alpha.
+            pixels: [
+                [255, 0, 0, 255],
+                [0, 128, 0, 128],
+                [0, 0, 0, 64],
+                [9, 0, 0, 0],
+            ]
+            .concat(),
+            mask: None,
+        };
+        assert_eq!(argb(&cursor), [0xffff_0000, 0x8000_8000, 0x4000_0000, 0]);
+        let shown = image::load_from_memory(&image(&cursor, 128).png).unwrap();
+        let shown: Vec<_> = shown.to_rgba8().pixels().map(|p| p.0).collect();
+        assert_eq!(
+            shown,
+            [[255, 0, 0, 255], [0, 255, 0, 128], [0, 0, 0, 64]],
+            "cropped to what shows"
+        );
+    }
+
+    #[test]
     fn a_cursor_without_pixels_hides_the_pointer() {
         let cursor = Cursor {
             width: 0,
@@ -136,7 +170,7 @@ mod tests {
             hot_x: 0,
             hot_y: 0,
             pixels: Vec::new(),
-            mask: Vec::new(),
+            mask: Some(Vec::new()),
         };
         assert_eq!(image(&cursor, 128).kind, "hide");
     }
