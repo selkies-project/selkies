@@ -15,7 +15,7 @@
 //! QEMU's synchronous audio timer requires.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -892,6 +892,10 @@ impl PcmSink for NullSink {
 /// The playback helper, held by the sink that feeds it and by the thread that stops both.
 type SharedChild = Arc<Mutex<Option<Child>>>;
 
+/// How long a helper takes sound before it counts as working: one that is refused its sink ends
+/// at once, after the pipe took the first of it.
+const PLAYS: Duration = Duration::from_secs(5);
+
 /// How long stopping playback waits for a sink that cannot be interrupted.
 const STOP_PATIENCE: Duration = Duration::from_secs(1);
 
@@ -906,6 +910,8 @@ struct PulseSink {
     sink: Option<String>,
     server: Option<String>,
     next_retry: Option<Instant>,
+    /// When the helper that runs was started.
+    started: Instant,
     warned: bool,
 }
 
@@ -918,6 +924,7 @@ impl PulseSink {
             sink,
             server,
             next_retry: None,
+            started: Instant::now(),
             warned: false,
         }
     }
@@ -952,7 +959,7 @@ impl PulseSink {
                 self.input = Some(input);
                 self.format = format;
                 self.next_retry = None;
-                self.warned = false;
+                self.started = Instant::now();
                 true
             }
             Err(error) => {
@@ -972,12 +979,27 @@ impl PcmSink for PulseSink {
         if !self.ensure_started(chunk.format) {
             return Ok(());
         }
-        if let Some(input) = self.input.as_mut()
-            && let Err(error) = input.write_all(&chunk.data)
-        {
+        let Some(input) = self.input.as_mut() else {
+            return Ok(());
+        };
+        if let Err(error) = input.write_all(&chunk.data) {
             debug!(target: "audio", "PulseAudio playback pipe lost ({error}); restarting pacat");
+            // None where playback is being stopped, which takes the helper away.
+            let child = self
+                .child
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(child) = child
+                && !std::mem::replace(&mut self.warned, true)
+            {
+                let why = last_words(child);
+                warn!(target: "audio", "the guest's sound is not played, will retry: {why}");
+            }
             self.reset();
             self.next_retry = Some(Instant::now() + PULSE_RETRY_BACKOFF);
+        } else if self.started.elapsed() >= PLAYS {
+            self.warned = false;
         }
         Ok(())
     }
@@ -1088,7 +1110,7 @@ fn spawn_playback(
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("start pacat: {error}"))?;
     let input = child
@@ -1096,6 +1118,24 @@ fn spawn_playback(
         .take()
         .ok_or_else(|| "pacat did not provide a PCM input pipe".to_owned())?;
     Ok((child, input))
+}
+
+/// Ends a helper that failed and returns why, by the last line it wrote.
+fn last_words(mut child: Child) -> String {
+    let _ = child.kill();
+    let ended = child
+        .wait()
+        .map_or_else(|error| error.to_string(), |status| status.to_string());
+    let mut said = Vec::new();
+    if let Some(output) = child.stderr.take() {
+        let _ = output.take(4096).read_to_end(&mut said);
+    }
+    let said = String::from_utf8_lossy(&said);
+    said.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map_or(ended, str::to_owned)
 }
 
 fn stop_child(child: &SharedChild) {
@@ -1256,6 +1296,39 @@ mod tests {
             wait.recv_timeout(Duration::from_secs(3)).is_ok(),
             "dropping the playback thread waits for the sound server"
         );
+    }
+
+    #[test]
+    fn a_helper_that_ends_by_itself_is_told_of_once_and_why() {
+        let refused = || {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "echo 'Stream error: No such entity' >&2; exit 1"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let mut ended = refused();
+        ended.wait().unwrap();
+        assert_eq!(last_words(ended), "Stream error: No such entity");
+
+        let chunk = AudioChunk {
+            format: PcmFormat::default(),
+            data: vec![0; 64],
+        };
+        for (stopped, told) in [(false, true), (true, false)] {
+            let mut sink = PulseSink::with_child(refused(), PcmFormat::default());
+            if stopped {
+                stop_child(&sink.child);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The pipe takes what comes before the helper is gone.
+            while sink.next_retry.is_none() && Instant::now() < deadline {
+                sink.write(&chunk).unwrap();
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(sink.warned, told, "stopped: {stopped}");
+        }
     }
 
     #[test]
