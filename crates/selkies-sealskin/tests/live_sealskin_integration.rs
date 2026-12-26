@@ -154,11 +154,22 @@ async fn live_sealskin_app_key_catalog_launch_handoff_and_stream_decode() {
 
     // Fetch a live screenshot preview of the running session.
     match client.session_screenshot(&launch_result.session_id).await {
-        Ok(shot) => println!(
-            "Fetched live session screenshot ({}): {} bytes",
-            launch_result.session_id,
-            shot.len()
-        ),
+        Ok(shot) => {
+            let is_jpeg = shot.starts_with(&[0xFF, 0xD8]);
+            let is_png = shot.starts_with(b"\x89PNG");
+            assert!(
+                is_jpeg || is_png,
+                "expected JPEG or PNG magic bytes for session screenshot {}, got {:?}",
+                launch_result.session_id,
+                &shot[..shot.len().min(16)]
+            );
+            println!(
+                "Fetched live session screenshot ({}): {} bytes ({})",
+                launch_result.session_id,
+                shot.len(),
+                if is_jpeg { "JPEG" } else { "PNG" }
+            );
+        }
         Err(err) => println!(
             "Session screenshot note ({}): {err}",
             launch_result.session_id

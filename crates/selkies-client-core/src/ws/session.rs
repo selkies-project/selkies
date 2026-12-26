@@ -14,6 +14,7 @@
 //! sends the initial `SETTINGS,{...}` handshake payload followed by `START_VIDEO` and
 //! `START_AUDIO`, and spawns bounded background reader and writer tasks.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,10 +48,14 @@ use crate::ws::protocol::{
 use crate::ws::telemetry::TelemetryTracker;
 
 /// Bounded capacity of the inbound [`TransportEvent`] queue.
-const EVENT_CHANNEL_CAPACITY: usize = 512;
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// Bounded capacity of the outbound WebSocket frame queue.
-const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
+const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
+
+/// Maximum number of recently receipt-acknowledged video frame IDs remembered so a subsequent
+/// [`WsTransport::send_frame_ack`] updates decode telemetry without emitting a duplicate ACK.
+const MAX_RECEIPT_ACKED_IDS: usize = 64;
 
 /// Interval at which background telemetry snapshots are published when the session is live.
 const TELEMETRY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
@@ -202,13 +207,15 @@ enum OutboundCommand {
     Close,
 }
 
-/// Tracks the latest received and acknowledged video/JPEG frame IDs for fallback ack pacing.
+/// Tracks the latest received and acknowledged video/JPEG frame IDs for immediate receipt ACKs
+/// and fallback ack pacing.
 #[derive(Debug, Default)]
 struct FrameAckState {
     last_received_frame_id: Option<u16>,
     last_received_at: Option<Instant>,
     last_acked_frame_id: Option<u16>,
     last_ack_sent_at: Option<Instant>,
+    receipt_acked: VecDeque<u16>,
 }
 
 impl FrameAckState {
@@ -227,6 +234,31 @@ impl FrameAckState {
     fn note_acked(&mut self, frame_id: u16, now: Instant) {
         self.last_acked_frame_id = Some(frame_id);
         self.last_ack_sent_at = Some(now);
+    }
+
+    /// Records an immediate receipt acknowledgment sent directly by the reader task for a video
+    /// frame so a later [`WsTransport::send_frame_ack`] call updates telemetry without duplicating
+    /// the wire ACK.
+    fn note_receipt_acked(&mut self, frame_id: u16, now: Instant) {
+        self.note_acked(frame_id, now);
+        if let Some(pos) = self.receipt_acked.iter().position(|&id| id == frame_id) {
+            self.receipt_acked.remove(pos);
+        }
+        if self.receipt_acked.len() >= MAX_RECEIPT_ACKED_IDS {
+            self.receipt_acked.pop_front();
+        }
+        self.receipt_acked.push_back(frame_id);
+    }
+
+    /// Consumes a prior immediate receipt ACK record for `frame_id`, returning `true` when that
+    /// frame was already acknowledged on arrival.
+    fn take_receipt_acked(&mut self, frame_id: u16) -> bool {
+        if let Some(pos) = self.receipt_acked.iter().position(|&id| id == frame_id) {
+            self.receipt_acked.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     /// Checks whether an automatic `CLIENT_FRAME_ACK` should be emitted at `now`.
@@ -541,12 +573,20 @@ impl NativeTransport for WsTransport {
             } else {
                 0.0
             };
-            let now = Instant::now();
-            self.shared.frame_ack.lock().note_acked(frame_id, now);
             self.shared
                 .telemetry
                 .lock()
                 .note_frame_acked(frame_id, held_ms);
+            if self.shared.frame_ack.lock().take_receipt_acked(frame_id) {
+                if self.outbound_tx.is_closed() {
+                    return Err(ClientCoreError::Transport(
+                        "WebSocket session is closed".to_owned(),
+                    ));
+                }
+                return Ok(());
+            }
+            let now = Instant::now();
+            self.shared.frame_ack.lock().note_acked(frame_id, now);
             let sent_ms = wall_clock_ms();
             let received = self.shared.received_binary_bytes.load(Ordering::Relaxed);
             let ack = format_frame_ack(frame_id, held_ms, sent_ms, received);
@@ -770,20 +810,27 @@ async fn run_reader_task(
                             }
                         } else if msg.is_binary() {
                             let bytes = Bytes::from(msg.into_payload());
-                            if bytes.first().copied() == Some(OPCODE_PADDING) {
-                                continue;
-                            }
                             shared
                                 .received_binary_bytes
                                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            if bytes.first().copied() == Some(OPCODE_PADDING) {
+                                continue;
+                            }
 
                             let whole = if bytes.first().copied() == Some(OPCODE_PIECE) {
                                 match piece_reassembler.push(&bytes) {
                                     Ok(res) => {
-                                        if res.pacing.audio_starves || res.pacing.path_narrowed {
-                                            let _ = event_tx
-                                                .send(TransportEvent::PacingHint(res.pacing))
-                                                .await;
+                                        if (res.pacing.audio_starves || res.pacing.path_narrowed)
+                                            && matches!(
+                                                event_tx.try_send(TransportEvent::PacingHint(
+                                                    res.pacing
+                                                )),
+                                                Err(mpsc::error::TrySendError::Closed(_))
+                                            )
+                                        {
+                                            terminal_status = ConnectionStatus::Failed;
+                                            let _ = shared.shutdown_tx.send(true);
+                                            break;
                                         }
                                         let Some(completed) = res.completed else {
                                             continue;
@@ -844,6 +891,23 @@ async fn run_reader_task(
     }
 }
 
+/// Non-blocking enqueue for media events so a slow downstream consumer can never stall the
+/// WebSocket reader loop or block `_ping`/`CLIENT_FRAME_ACK` responses.
+fn try_send_media_event(
+    event_tx: &mpsc::Sender<TransportEvent>,
+    event: TransportEvent,
+    kind: &'static str,
+) -> bool {
+    match event_tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            debug!("ws-client event queue full; dropping {kind}");
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 async fn dispatch_binary_frame(
     frame: Bytes,
     shared: &Arc<SessionShared>,
@@ -859,10 +923,7 @@ async fn dispatch_binary_frame(
                 shared.telemetry.lock().note_audio_bytes(raw_len);
             }
             for pkt in packets {
-                if event_tx
-                    .send(TransportEvent::AudioPacket(pkt))
-                    .await
-                    .is_err()
+                if !try_send_media_event(event_tx, TransportEvent::AudioPacket(pkt), "audio packet")
                 {
                     return false;
                 }
@@ -878,34 +939,34 @@ async fn dispatch_binary_frame(
                 .telemetry
                 .lock()
                 .note_video_frame(stripe.frame_id, raw_len, None, None);
-            event_tx
-                .send(TransportEvent::JpegStripe(stripe))
-                .await
-                .is_ok()
+            try_send_media_event(event_tx, TransportEvent::JpegStripe(stripe), "jpeg stripe")
         }
         Ok(ParsedBinaryFrame::VideoFrame(video)) => {
-            shared
-                .frame_ack
-                .lock()
-                .note_received(video.frame_id, Instant::now());
+            let now = Instant::now();
+            let frame_id = video.frame_id;
+            let received = shared.received_binary_bytes.load(Ordering::Relaxed);
+            shared.frame_ack.lock().note_received(frame_id, now);
             shared.telemetry.lock().note_video_frame(
-                video.frame_id,
+                frame_id,
                 raw_len,
                 Some(u32::from(video.width)),
                 Some(u32::from(video.height)),
             );
-            event_tx
-                .send(TransportEvent::VideoFrame(video))
-                .await
-                .is_ok()
+            let sent_ms = wall_clock_ms();
+            let ack = format_frame_ack(frame_id, 0.0, sent_ms, received);
+            if outbound_tx.try_send(OutboundCommand::RawText(ack)).is_ok() {
+                shared.frame_ack.lock().note_receipt_acked(frame_id, now);
+            }
+            try_send_media_event(event_tx, TransportEvent::VideoFrame(video), "video frame")
         }
         Ok(ParsedBinaryFrame::GzipControl(text)) => {
             handle_control_text(&text, shared, event_tx, outbound_tx, next_clipboard_secret).await
         }
-        Ok(ParsedBinaryFrame::Still(update)) => event_tx
-            .send(TransportEvent::StillUpdate(update))
-            .await
-            .is_ok(),
+        Ok(ParsedBinaryFrame::Still(update)) => try_send_media_event(
+            event_tx,
+            TransportEvent::StillUpdate(update),
+            "still update",
+        ),
         Ok(ParsedBinaryFrame::Padding(_))
         | Ok(ParsedBinaryFrame::MicOpus(_))
         | Ok(ParsedBinaryFrame::Webcam { .. })
@@ -1230,6 +1291,7 @@ mod tests {
                 r#"{"type":"server_settings","settings":{"encoder":{"value":"h264enc"}}}"#,
             )
             .expect("encode gzip settings");
+            let settings_gz_len = settings_gz.len();
             ws.send(Message::binary(settings_gz))
                 .await
                 .expect("send gzipped server_settings");
@@ -1241,8 +1303,10 @@ mod tests {
                 .await
                 .expect("send MK_ACCESS");
 
-            // Path-probe padding (ignored by client).
-            ws.send(Message::binary(encode_padding_frame(32)))
+            // Path-probe padding (ignored by media dispatch, counted in received_binary_bytes).
+            let padding = encode_padding_frame(32);
+            let mut expected_bytes_at_video_42 = (settings_gz_len + padding.len()) as u64;
+            ws.send(Message::binary(padding))
                 .await
                 .expect("send padding");
 
@@ -1260,6 +1324,7 @@ mod tests {
             })
             .expect("encode video");
             for piece in encode_pieces(&video, 6, PIECE_STARVES | PIECE_NARROWED).expect("pieces") {
+                expected_bytes_at_video_42 += piece.len() as u64;
                 ws.send(Message::binary(piece)).await.expect("send piece");
             }
 
@@ -1283,12 +1348,18 @@ mod tests {
             });
             ws.send(Message::binary(still)).await.expect("send still");
 
-            // Receive client frame ack, gzipped large control message, mic opus, and webcam.
-            // Ignore any fallback auto-ack for frame 43 if the host paused for > 25 ms.
+            // VideoFrame 42 triggers an immediate receipt ACK with exact received byte count
+            // (including gzip settings, 0x07 padding, and 0x09 piece framing).
             let ack = loop {
                 let frame = ws.next().await.expect("ack").expect("valid ack");
                 let txt = frame.as_text().expect("ack text").to_owned();
                 if txt.starts_with("CLIENT_FRAME_ACK 42 ") {
+                    let parts: Vec<&str> = txt.split(' ').collect();
+                    assert_eq!(parts.len(), 5, "unexpected ack shape: {txt}");
+                    assert_eq!(
+                        parts[4].parse::<u64>().expect("parse received bytes"),
+                        expected_bytes_at_video_42
+                    );
                     break txt;
                 }
                 assert!(
@@ -1486,7 +1557,7 @@ mod tests {
         assert!(server_seen[5].starts_with("SETTINGS,{"));
         assert_eq!(server_seen[6], "START_VIDEO");
         assert_eq!(server_seen[7], "START_AUDIO");
-        assert!(server_seen[8].starts_with("CLIENT_FRAME_ACK 42 3.2 "));
+        assert!(server_seen[8].starts_with("CLIENT_FRAME_ACK 42 0.0 "));
         let ack_parts: Vec<&str> = server_seen[8].split(' ').collect();
         assert_eq!(
             ack_parts.len(),
@@ -1533,6 +1604,14 @@ mod tests {
         state.note_received(11, t1);
         state.note_acked(11, t1 + Duration::from_millis(4));
         assert_eq!(state.poll_auto_ack(t1 + Duration::from_millis(50)), None);
+
+        // Receipt-acked frames suppress a single duplicate caller ack without blocking others.
+        let t2 = t1 + Duration::from_millis(100);
+        state.note_received(12, t2);
+        state.note_receipt_acked(12, t2);
+        assert!(state.take_receipt_acked(12));
+        assert!(!state.take_receipt_acked(12));
+        assert!(!state.take_receipt_acked(13));
     }
 
     #[test]
@@ -1577,6 +1656,12 @@ mod tests {
             assert_eq!(handshake[6], "START_VIDEO");
             assert_eq!(handshake[7], "START_AUDIO");
 
+            let padding = encode_padding_frame(64);
+            let padding_len = padding.len() as u64;
+            ws.send(Message::binary(padding))
+                .await
+                .expect("send padding frame");
+
             let encoded = encode_video_frame(&EncodedVideoFrame {
                 codec: VideoCodec::H264,
                 is_keyframe: true,
@@ -1589,17 +1674,18 @@ mod tests {
                 payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA]),
             })
             .expect("encode video");
-            let encoded_len = encoded.len() as u64;
+            let expected_received_bytes = padding_len + encoded.len() as u64;
             let sent_at = Instant::now();
             ws.send(Message::binary(encoded))
                 .await
                 .expect("send video frame");
 
-            // Client intentionally does NOT call send_frame_ack: WsTransport must auto-ack
-            // promptly (~25-50 ms) with wall-clock sent_ms and received byte count.
+            // Client intentionally does NOT call send_frame_ack: WsTransport must immediately
+            // ACK VideoFrame on receipt with held_ms=0.0, wall-clock sent_ms, and exact received
+            // byte count (including the preceding 0x07 padding frame).
             let ack_msg = tokio::time::timeout(Duration::from_millis(250), ws.next())
                 .await
-                .expect("timed out waiting for automatic CLIENT_FRAME_ACK")
+                .expect("timed out waiting for immediate receipt CLIENT_FRAME_ACK")
                 .expect("ws stream open")
                 .expect("valid ws frame");
             let elapsed = sent_at.elapsed();
@@ -1610,7 +1696,7 @@ mod tests {
                     break;
                 }
             }
-            (ack_text, encoded_len, elapsed)
+            (ack_text, expected_received_bytes, elapsed)
         });
 
         let cfg = ClientConfig::new(format!("http://{addr}"));
@@ -1631,30 +1717,140 @@ mod tests {
             }
         }
 
-        // Allow the 25 ms auto-ack tick to fire and flush before closing.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Allow the immediate receipt ACK to flush before closing.
+        tokio::time::sleep(Duration::from_millis(20)).await;
         transport.close().await.expect("close cleanly");
 
-        let (ack_text, encoded_len, elapsed) = server_task.await.expect("server task ok");
+        let (ack_text, expected_received_bytes, elapsed) =
+            server_task.await.expect("server task ok");
         let parts: Vec<&str> = ack_text.split(' ').collect();
-        assert_eq!(parts.len(), 5, "unexpected auto-ack: {ack_text}");
+        assert_eq!(parts.len(), 5, "unexpected receipt ack: {ack_text}");
         assert_eq!(parts[0], "CLIENT_FRAME_ACK");
         assert_eq!(parts[1], "77");
-        let held_ms: f64 = parts[2].parse().expect("parse held_ms");
+        assert_eq!(parts[2], "0.0", "receipt ack held_ms must be 0.0");
         let sent_ms: f64 = parts[3].parse().expect("parse sent_ms");
         let received: u64 = parts[4].parse().expect("parse received");
         assert!(
-            (20.0..500.0).contains(&held_ms),
-            "unexpected auto-ack held_ms: {held_ms}"
-        );
-        assert!(
             sent_ms > 1_700_000_000_000.0,
-            "auto-ack sent_ms must be UNIX epoch ms, got {sent_ms}"
+            "receipt ack sent_ms must be UNIX epoch ms, got {sent_ms}"
         );
-        assert_eq!(received, encoded_len);
+        assert_eq!(
+            received, expected_received_bytes,
+            "received byte count must include 0x07 padding and video bytes"
+        );
         assert!(
-            elapsed < Duration::from_millis(200),
-            "auto-ack took too long: {elapsed:?}"
+            elapsed < Duration::from_millis(100),
+            "immediate receipt ack took too long: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_event_queue_never_blocks_ping_pong_or_receipt_frame_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind backpressure loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept tcp");
+            let (_req, mut ws) = ServerBuilder::new()
+                .accept(tcp)
+                .await
+                .expect("accept ws handshake");
+
+            for _ in 0..8 {
+                let _ = ws.next().await.expect("handshake msg").expect("ok");
+            }
+
+            // Overflow the client's bounded event_rx queue without the client draining it.
+            let audio_frame = encode_audio_red_frame(false, 960, &[(480, b"old")], b"opus-flood")
+                .expect("encode flood audio");
+            let mut total_binary_bytes = 0u64;
+            let flood_count = EVENT_CHANNEL_CAPACITY + 256;
+            for _ in 0..flood_count {
+                total_binary_bytes += audio_frame.len() as u64;
+                ws.send(Message::binary(audio_frame.clone()))
+                    .await
+                    .expect("send flood audio");
+            }
+
+            // Add a 0x07 padding frame to confirm padding accounting under saturation.
+            let pad = encode_padding_frame(48);
+            total_binary_bytes += pad.len() as u64;
+            ws.send(Message::binary(pad)).await.expect("send pad");
+
+            // Send _ping and a VideoFrame while event_rx is completely full.
+            ws.send(Message::text("_ping,999"))
+                .await
+                .expect("send ping");
+            let video = encode_video_frame(&EncodedVideoFrame {
+                codec: VideoCodec::H264,
+                is_keyframe: true,
+                is_anchor: false,
+                frame_id: 500,
+                stripe_y: 0,
+                width: 1280,
+                height: 720,
+                reference_frame_id: 500,
+                payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xBB]),
+            })
+            .expect("encode video");
+            total_binary_bytes += video.len() as u64;
+            ws.send(Message::binary(video)).await.expect("send video");
+
+            let mut saw_pong = false;
+            let mut ack_received_bytes = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !(saw_pong && ack_received_bytes.is_some()) {
+                let msg = tokio::time::timeout_at(deadline, ws.next())
+                    .await
+                    .expect("reader stalled while event_rx was full")
+                    .expect("ws stream open")
+                    .expect("valid ws frame");
+                if let Some(txt) = msg.as_text() {
+                    if txt == "_pong,999" {
+                        saw_pong = true;
+                    } else if txt.starts_with("CLIENT_FRAME_ACK 500 0.0 ") {
+                        let parts: Vec<&str> = txt.split(' ').collect();
+                        assert_eq!(parts.len(), 5, "unexpected ack: {txt}");
+                        ack_received_bytes =
+                            Some(parts[4].parse::<u64>().expect("parse ack received bytes"));
+                    }
+                }
+            }
+
+            while let Some(Ok(m)) = ws.next().await {
+                if m.is_close() {
+                    break;
+                }
+            }
+            (saw_pong, ack_received_bytes, total_binary_bytes)
+        });
+
+        let cfg = ClientConfig::new(format!("http://{addr}"));
+        let transport = WsTransport::connect(cfg)
+            .await
+            .expect("connect backpressure loopback");
+
+        // Intentionally never call `transport.recv_event()` while the server floods the queue.
+        let (saw_pong, ack_received_bytes, total_binary_bytes) =
+            tokio::time::timeout(Duration::from_secs(3), async {
+                // Keep transport alive until server confirms both _pong and CLIENT_FRAME_ACK.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                transport.close().await.expect("close cleanly");
+                server_task.await.expect("server task ok")
+            })
+            .await
+            .expect("backpressure test timed out");
+
+        assert!(
+            saw_pong,
+            "_ping must be answered even when event_rx is full"
+        );
+        assert_eq!(
+            ack_received_bytes,
+            Some(total_binary_bytes),
+            "CLIENT_FRAME_ACK must carry exact binary byte total under full event_rx"
         );
     }
 

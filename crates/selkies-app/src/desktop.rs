@@ -78,7 +78,8 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{
-    CursorGrabMode, CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId,
+    CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, ResizeDirection, Window,
+    WindowAttributes, WindowId,
 };
 
 use crate::audio_io::{AudioEngine, enumerate_audio_devices};
@@ -86,7 +87,9 @@ use crate::chrome::{
     ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge, RgbaImageRef,
     composite_frame,
 };
-use crate::front::{FrontController, FrontMode, SealSkinLaunchConfig, WindowAction};
+use crate::front::{
+    FrontController, FrontMode, RemoteCursorUpdate, SealSkinLaunchConfig, WindowAction,
+};
 use crate::gamepad_io::GamepadEngine;
 #[cfg(not(any(
     target_os = "android",
@@ -108,6 +111,10 @@ const STREAMING_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Clipboard poll cadence while streaming.
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(350);
+
+/// Maximum number of decoded remote [`CustomCursor`] bitmaps retained in [`PrimaryWindow`]'s
+/// handle cache before evicting.
+const MAX_REMOTE_CURSOR_CACHE_ENTRIES: usize = 64;
 
 /// Errors returned by [`run_desktop_app`].
 #[derive(Debug, Error)]
@@ -151,6 +158,39 @@ enum WindowRenderer {
     Softbuffer(softbuffer::Surface<Arc<Window>, Arc<Window>>),
 }
 
+/// Deduplication identity for a custom remote cursor bitmap applied to a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteCursorKey {
+    /// Server-provided non-zero cache handle.
+    Handle(u64),
+    /// Monotonic local identifier for unkeyed (`handle == 0`) cursor updates.
+    Anon(u64),
+}
+
+/// Active cursor shape requested by the remote Selkies server.
+#[derive(Clone, Debug, Default)]
+enum ActiveRemoteCursor {
+    /// Standard OS arrow cursor.
+    #[default]
+    Default,
+    /// Hide the OS cursor while hovering over the remote stream.
+    Hidden,
+    /// Custom RGBA8 bitmap cursor received from the server.
+    Custom {
+        key: RemoteCursorKey,
+        cursor: CustomCursor,
+    },
+}
+
+/// Last cursor state actually applied to the primary `winit::Window`, used to avoid redundant
+/// `set_cursor` / `set_cursor_visible` calls on every pointer move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppliedCursor {
+    Icon(CursorIcon),
+    Hidden,
+    RemoteCustom(RemoteCursorKey),
+}
+
 /// Primary window state wrapping `winit::Window`, [`WindowRenderer`], and borderless chrome.
 struct PrimaryWindow {
     window: Arc<Window>,
@@ -164,6 +204,10 @@ struct PrimaryWindow {
     mouse_buttons: u32,
     modifiers: ModifiersState,
     cursor_grabbed: bool,
+    active_remote_cursor: ActiveRemoteCursor,
+    remote_cursor_cache: HashMap<u64, CustomCursor>,
+    applied_cursor: Option<AppliedCursor>,
+    next_custom_cursor_id: u64,
 }
 
 impl PrimaryWindow {
@@ -178,6 +222,47 @@ impl PrimaryWindow {
             )))]
             WindowRenderer::Gl(_) => true,
             WindowRenderer::Softbuffer(_) => false,
+        }
+    }
+
+    /// Applies a standard `CursorIcon` and ensures OS cursor visibility, skipping redundant calls.
+    fn apply_icon_cursor(&mut self, icon: CursorIcon) {
+        let target = AppliedCursor::Icon(icon);
+        if self.applied_cursor == Some(target) {
+            return;
+        }
+        if self.applied_cursor == Some(AppliedCursor::Hidden) || self.applied_cursor.is_none() {
+            self.window.set_cursor_visible(true);
+        }
+        self.window.set_cursor(icon);
+        self.applied_cursor = Some(target);
+    }
+
+    /// Applies [`Self::active_remote_cursor`] while the pointer hovers over the remote stream.
+    fn apply_remote_cursor(&mut self) {
+        match &self.active_remote_cursor {
+            ActiveRemoteCursor::Default => {
+                self.apply_icon_cursor(CursorIcon::Default);
+            }
+            ActiveRemoteCursor::Hidden => {
+                if self.applied_cursor != Some(AppliedCursor::Hidden) {
+                    self.window.set_cursor_visible(false);
+                    self.applied_cursor = Some(AppliedCursor::Hidden);
+                }
+            }
+            ActiveRemoteCursor::Custom { key, cursor } => {
+                let target = AppliedCursor::RemoteCustom(*key);
+                if self.applied_cursor == Some(target) {
+                    return;
+                }
+                if self.applied_cursor == Some(AppliedCursor::Hidden)
+                    || self.applied_cursor.is_none()
+                {
+                    self.window.set_cursor_visible(true);
+                }
+                self.window.set_cursor(cursor.clone());
+                self.applied_cursor = Some(target);
+            }
         }
     }
 }
@@ -260,6 +345,38 @@ impl DesktopApp {
         })
     }
 
+    fn sync_primary_cursor(&mut self) {
+        let Some(p) = self.primary.as_mut() else {
+            return;
+        };
+        let (lx, ly) = p.pointer_logical;
+        let scale = p.window.scale_factor() as f32;
+        let phys = p.window.inner_size();
+        let win_w = (phys.width as f32) / scale.max(0.1);
+        let win_h = (phys.height as f32) / scale.max(0.1);
+        let hit = p.chrome.hit_test(lx, ly, win_w, win_h);
+        match hit {
+            ChromeHit::Resize(edge) => {
+                p.apply_icon_cursor(resize_edge_to_cursor(edge));
+            }
+            ChromeHit::Button(_) => {
+                p.apply_icon_cursor(CursorIcon::Pointer);
+            }
+            ChromeHit::DragTitleBar => {
+                p.apply_icon_cursor(CursorIcon::Default);
+            }
+            ChromeHit::None => {
+                let ui_hit = self.front.ui.hit_test(lx, ly);
+                if self.front.mode != FrontMode::Streaming || ui_hit != HitResult::PassThrough {
+                    let ui_cursor = cursor_kind_to_winit(self.front.ui.cursor_kind());
+                    p.apply_icon_cursor(ui_cursor);
+                } else {
+                    p.apply_remote_cursor();
+                }
+            }
+        }
+    }
+
     fn process_window_actions(&mut self, event_loop: &ActiveEventLoop) {
         let actions = self.front.drain_window_actions();
         for action in actions {
@@ -279,9 +396,78 @@ impl DesktopApp {
                 WindowAction::SetGrab(grabbed) => {
                     if let Some(p) = self.primary.as_mut() {
                         apply_cursor_grab(&p.window, grabbed, &mut p.cursor_grabbed);
+                        if !grabbed {
+                            p.applied_cursor = None;
+                        }
                         p.chrome.grabbed = grabbed;
                         p.window.request_redraw();
                     }
+                    if !grabbed {
+                        self.sync_primary_cursor();
+                    }
+                }
+                WindowAction::SetRemoteCursor(update) => {
+                    if let Some(p) = self.primary.as_mut() {
+                        match update {
+                            RemoteCursorUpdate::Default => {
+                                p.active_remote_cursor = ActiveRemoteCursor::Default;
+                                p.window.set_cursor_visible(true);
+                                p.applied_cursor = None;
+                            }
+                            RemoteCursorUpdate::Hidden => {
+                                p.active_remote_cursor = ActiveRemoteCursor::Hidden;
+                            }
+                            RemoteCursorUpdate::Custom {
+                                handle,
+                                width,
+                                height,
+                                hot_x,
+                                hot_y,
+                                rgba,
+                            } => {
+                                if handle != 0
+                                    && let Some(cached) =
+                                        p.remote_cursor_cache.get(&handle).cloned()
+                                {
+                                    p.active_remote_cursor = ActiveRemoteCursor::Custom {
+                                        key: RemoteCursorKey::Handle(handle),
+                                        cursor: cached,
+                                    };
+                                } else {
+                                    match CustomCursor::from_rgba(rgba, width, height, hot_x, hot_y)
+                                    {
+                                        Ok(source) => {
+                                            let cursor = event_loop.create_custom_cursor(source);
+                                            let key = if handle != 0 {
+                                                if p.remote_cursor_cache.len()
+                                                    >= MAX_REMOTE_CURSOR_CACHE_ENTRIES
+                                                {
+                                                    p.remote_cursor_cache.clear();
+                                                }
+                                                p.remote_cursor_cache
+                                                    .insert(handle, cursor.clone());
+                                                RemoteCursorKey::Handle(handle)
+                                            } else {
+                                                let id = p.next_custom_cursor_id;
+                                                p.next_custom_cursor_id =
+                                                    p.next_custom_cursor_id.saturating_add(1);
+                                                RemoteCursorKey::Anon(id)
+                                            };
+                                            p.active_remote_cursor =
+                                                ActiveRemoteCursor::Custom { key, cursor };
+                                        }
+                                        Err(err) => {
+                                            log::debug!(
+                                                target: "desktop",
+                                                "failed to construct custom cursor ({width}x{height}): {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.sync_primary_cursor();
                 }
                 WindowAction::UpdateWindowTitle(title) => {
                     if let Some(p) = self.primary.as_mut() {
@@ -827,6 +1013,7 @@ impl DesktopApp {
                 }
                 if let Some(p) = self.primary.as_mut() {
                     apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
+                    p.applied_cursor = None;
                     p.chrome.grabbed = false;
                     p.window.request_redraw();
                 }
@@ -855,27 +1042,8 @@ impl DesktopApp {
                     (lx, ly, win_w, win_h, p.mouse_buttons, changed, hit)
                 };
 
-                if let Some(p) = self.primary.as_ref() {
-                    match hit {
-                        ChromeHit::Resize(edge) => {
-                            p.window.set_cursor(resize_edge_to_cursor(edge));
-                        }
-                        ChromeHit::Button(_) => {
-                            p.window.set_cursor(CursorIcon::Pointer);
-                        }
-                        ChromeHit::DragTitleBar => {
-                            p.window.set_cursor(CursorIcon::Default);
-                        }
-                        ChromeHit::None => {
-                            let ui_cursor = cursor_kind_to_winit(self.front.ui.cursor_kind());
-                            p.window.set_cursor(ui_cursor);
-                        }
-                    }
-                }
-
-                if self.front.mode != FrontMode::Streaming
-                    || self.front.ui.hit_test(lx, ly) != HitResult::PassThrough
-                {
+                let ui_hit = self.front.ui.hit_test(lx, ly);
+                if self.front.mode != FrontMode::Streaming || ui_hit != HitResult::PassThrough {
                     self.front
                         .handle_ui_input(&UiInput::PointerMove { x: lx, y: ly });
                 } else if hit == ChromeHit::None
@@ -894,6 +1062,8 @@ impl DesktopApp {
                         0,
                     ));
                 }
+
+                self.sync_primary_cursor();
 
                 if (chrome_changed || self.front.ui.changed())
                     && let Some(p) = self.primary.as_ref()
@@ -1148,12 +1318,18 @@ impl DesktopApp {
                     }
                     if let Some(p) = self.primary.as_mut() {
                         apply_cursor_grab(&p.window, grabbed, &mut p.cursor_grabbed);
+                        if !grabbed {
+                            p.applied_cursor = None;
+                        }
                         p.chrome.grabbed = grabbed;
                         if exit_fullscreen {
                             p.window.set_fullscreen(None);
                             p.chrome.fullscreen = false;
                         }
                         p.window.request_redraw();
+                    }
+                    if !grabbed {
+                        self.sync_primary_cursor();
                     }
                     return;
                 }
@@ -1417,6 +1593,10 @@ impl ApplicationHandler for DesktopApp {
             mouse_buttons: 0,
             modifiers: ModifiersState::empty(),
             cursor_grabbed: false,
+            active_remote_cursor: ActiveRemoteCursor::Default,
+            remote_cursor_cache: HashMap::new(),
+            applied_cursor: None,
+            next_custom_cursor_id: 1,
         });
     }
 
@@ -1495,9 +1675,11 @@ impl ApplicationHandler for DesktopApp {
                         selkies_client_core::input::GrabController::new(shortcut, false);
                     self.front.grab.set_fullscreen(fs);
                     apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
+                    p.applied_cursor = None;
                     p.chrome.grabbed = false;
                 } else {
                     apply_cursor_grab(&p.window, false, &mut p.cursor_grabbed);
+                    p.applied_cursor = None;
                     p.chrome.grabbed = false;
                     if !self.front.has_active_session() {
                         self.audio.reset();
@@ -1505,6 +1687,7 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             self.prev_mode = self.front.mode.clone();
+            self.sync_primary_cursor();
             primary_dirty = true;
         }
 
@@ -1529,6 +1712,10 @@ impl ApplicationHandler for DesktopApp {
         }
 
         self.process_window_actions(event_loop);
+
+        if primary_dirty || self.front.ui.changed() {
+            self.sync_primary_cursor();
+        }
 
         let animating =
             self.front.ui.clock.is_active() || self.front.ui.state.hub.transition.is_active();

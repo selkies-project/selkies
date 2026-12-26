@@ -56,6 +56,17 @@ pub trait VideoDecoder: Send {
     /// Returns the backend identifier for this decoder instance.
     fn backend(&self) -> DecoderBackend;
 
+    /// Returns a human-readable label identifying the active decoder (for example `"h264_cuvid"`,
+    /// `"h264"`, `"openh264"`, or `"jpeg-software"`).
+    fn decoder_label(&self) -> String {
+        self.backend().as_str().to_owned()
+    }
+
+    /// Returns `true` when this decoder instance is using GPU hardware acceleration.
+    fn is_hardware(&self) -> bool {
+        self.backend().is_hardware()
+    }
+
     /// Flushes internal reference buffers and resets decoder state.
     fn reset(&mut self);
 }
@@ -135,6 +146,29 @@ impl AutoVideoDecoder {
     #[must_use]
     pub const fn active_codec(&self) -> Option<VideoCodec> {
         self.active_codec
+    }
+
+    /// Returns a human-readable label for the currently active decoder (for example
+    /// `"h264_cuvid"`, `"h264"`, `"openh264"`, or `"jpeg-software"`).
+    #[must_use]
+    pub fn active_decoder_label(&self) -> String {
+        if self.active_codec == Some(VideoCodec::Jpeg) {
+            return DecoderBackend::SoftwareJpeg.as_str().to_owned();
+        }
+        self.active_decoder
+            .as_ref()
+            .map_or_else(|| "uninitialized".to_owned(), |dec| dec.decoder_label())
+    }
+
+    /// Returns `true` when the currently active decoder is using GPU hardware acceleration.
+    #[must_use]
+    pub fn is_hardware(&self) -> bool {
+        if self.active_codec == Some(VideoCodec::Jpeg) {
+            return false;
+        }
+        self.active_decoder
+            .as_ref()
+            .is_some_and(|dec| dec.is_hardware())
     }
 
     /// Decodes a `0x03` [`EncodedJpegStripe`] directly through the persistent
@@ -276,6 +310,14 @@ impl VideoDecoder for AutoVideoDecoder {
             .map_or(DecoderBackend::SoftwareOpenH264, |dec| dec.backend())
     }
 
+    fn decoder_label(&self) -> String {
+        self.active_decoder_label()
+    }
+
+    fn is_hardware(&self) -> bool {
+        Self::is_hardware(self)
+    }
+
     fn reset(&mut self) {
         if let Some(dec) = self.active_decoder.as_mut() {
             dec.reset();
@@ -293,83 +335,94 @@ mod tests {
     use super::software::test_helpers::encode_solid_jpeg;
     use super::*;
 
-    fn encode_h264_test_frame(width: usize, height: usize, r: u8, g: u8, b: u8) -> Bytes {
+    fn encode_h264_test_sequence(
+        width: usize,
+        height: usize,
+        r: u8,
+        g: u8,
+        b: u8,
+        count: usize,
+    ) -> Vec<Bytes> {
         let mut encoder = Encoder::new().expect("create openh264 encoder");
-        let rgb: Vec<u8> = [r, g, b]
-            .iter()
-            .copied()
-            .cycle()
-            .take(width * height * 3)
-            .collect();
-        let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (width, height)));
-        let bs = encoder.encode(&yuv).expect("encode h264 test frame");
-        Bytes::from(bs.to_vec())
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let delta = u8::try_from(i * 4).unwrap_or(0);
+            let rgb: Vec<u8> = [r.saturating_add(delta), g.saturating_sub(delta), b]
+                .iter()
+                .copied()
+                .cycle()
+                .take(width * height * 3)
+                .collect();
+            let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (width, height)));
+            let bs = encoder.encode(&yuv).expect("encode h264 test frame");
+            out.push(Bytes::from(bs.to_vec()));
+        }
+        out
+    }
+
+    fn decode_h264_until_output(
+        decoder: &mut AutoVideoDecoder,
+        width: u16,
+        height: u16,
+        first_frame_id: u16,
+        payloads: &[Bytes],
+    ) -> DecodedFrame {
+        for (idx, payload) in payloads.iter().enumerate() {
+            let frame_id = first_frame_id.wrapping_add(u16::try_from(idx).unwrap_or(0));
+            let frame = EncodedVideoFrame {
+                codec: VideoCodec::H264,
+                is_keyframe: idx == 0,
+                is_anchor: idx == 0,
+                frame_id,
+                stripe_y: 0,
+                width,
+                height,
+                reference_frame_id: 0,
+                payload: payload.clone(),
+            };
+            if let Some(decoded) = decoder.decode_video(&frame).expect("decode h264 sequence") {
+                return decoded;
+            }
+        }
+        panic!("expected at least one decoded H.264 frame from sequence");
     }
 
     #[test]
     fn auto_video_decoder_round_trips_real_h264_to_rgba8() {
-        let payload = encode_h264_test_frame(96, 64, 40, 180, 220);
-        let frame = EncodedVideoFrame {
-            codec: VideoCodec::H264,
-            is_keyframe: true,
-            is_anchor: true,
-            frame_id: 7,
-            stripe_y: 0,
-            width: 96,
-            height: 64,
-            reference_frame_id: 0,
-            payload,
-        };
+        let payloads = encode_h264_test_sequence(96, 64, 40, 180, 220, 4);
 
         // Default Auto ladder (HW -> FFmpeg dynamic -> OpenH264).
         let mut auto = AutoVideoDecoder::new();
-        let decoded = auto
-            .decode_video(&frame)
-            .expect("auto decode h264")
-            .expect("auto produced RGBA8 frame");
+        let decoded = decode_h264_until_output(&mut auto, 96, 64, 7, &payloads);
         assert_eq!(decoded.width, 96);
         assert_eq!(decoded.height, 64);
         assert_eq!(decoded.stride, 96 * 4);
         assert_eq!(decoded.format, PixelFormat::Rgba8);
         assert_eq!(decoded.pixels.len(), 96 * 64 * 4);
-        assert_eq!(decoded.frame_id, 7);
+        assert!(decoded.frame_id >= 7 && decoded.frame_id < 11);
         assert!(matches!(
             decoded.backend,
             DecoderBackend::FfmpegDynamic | DecoderBackend::SoftwareOpenH264
         ));
+        assert!(!auto.active_decoder_label().is_empty());
 
         // Software-only preference forces built-in OpenH264 explicitly.
         let mut sw = AutoVideoDecoder::with_preference(DecoderPreference::SoftwareOnly);
-        let decoded_sw = sw
-            .decode_video(&frame)
-            .expect("software decode h264")
-            .expect("software produced RGBA8 frame");
+        let decoded_sw = decode_h264_until_output(&mut sw, 96, 64, 7, &payloads);
         assert_eq!(decoded_sw.width, 96);
         assert_eq!(decoded_sw.height, 64);
         assert_eq!(decoded_sw.backend, DecoderBackend::SoftwareOpenH264);
         assert_eq!(sw.backend(), DecoderBackend::SoftwareOpenH264);
+        assert_eq!(sw.active_decoder_label(), "openh264");
+        assert!(!sw.is_hardware());
     }
 
     #[test]
     fn auto_video_decoder_switches_between_h264_and_jpeg_cleanly() {
         let mut decoder = AutoVideoDecoder::new();
 
-        let h264_payload = encode_h264_test_frame(64, 48, 200, 100, 50);
-        let h264_frame = EncodedVideoFrame {
-            codec: VideoCodec::H264,
-            is_keyframe: true,
-            is_anchor: true,
-            frame_id: 1,
-            stripe_y: 0,
-            width: 64,
-            height: 48,
-            reference_frame_id: 0,
-            payload: h264_payload,
-        };
-        let d1 = decoder
-            .decode_video(&h264_frame)
-            .expect("decode h264")
-            .expect("h264 output");
+        let h264_payloads = encode_h264_test_sequence(64, 48, 200, 100, 50, 4);
+        let d1 = decode_h264_until_output(&mut decoder, 64, 48, 1, &h264_payloads);
         assert_eq!((d1.width, d1.height), (64, 48));
 
         // Switch seamlessly to striped JPEG.
@@ -391,12 +444,11 @@ mod tests {
         assert_eq!((d2.width, d2.height), (32, 16));
         assert_eq!(d2.backend, DecoderBackend::SoftwareJpeg);
         assert_eq!(decoder.backend(), DecoderBackend::SoftwareJpeg);
+        assert_eq!(decoder.active_decoder_label(), "jpeg-software");
+        assert!(!decoder.is_hardware());
 
         // Switch back to H.264 cleanly.
-        let d3 = decoder
-            .decode_video(&h264_frame)
-            .expect("re-decode h264")
-            .expect("h264 output after switch");
+        let d3 = decode_h264_until_output(&mut decoder, 64, 48, 10, &h264_payloads);
         assert_eq!((d3.width, d3.height), (64, 48));
     }
 
@@ -424,21 +476,8 @@ mod tests {
         assert!(decoder.decode_video(&oversized).is_err());
 
         // Decoder remains usable after error.
-        let valid_payload = encode_h264_test_frame(64, 48, 80, 160, 240);
-        let recovered = decoder
-            .decode_video(&EncodedVideoFrame {
-                codec: VideoCodec::H264,
-                is_keyframe: true,
-                is_anchor: true,
-                frame_id: 51,
-                stripe_y: 0,
-                width: 64,
-                height: 48,
-                reference_frame_id: 0,
-                payload: valid_payload,
-            })
-            .expect("recover on valid keyframe")
-            .expect("recovered frame");
+        let valid_payloads = encode_h264_test_sequence(64, 48, 80, 160, 240, 4);
+        let recovered = decode_h264_until_output(&mut decoder, 64, 48, 51, &valid_payloads);
         assert_eq!((recovered.width, recovered.height), (64, 48));
 
         // Software-only mode rejects non-H.264/non-JPEG codecs cleanly as Unsupported.

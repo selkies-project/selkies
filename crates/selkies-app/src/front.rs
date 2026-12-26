@@ -9,23 +9,31 @@
 //!
 //! [`FrontController`] manages [`FrontMode`] (`Hub`, `Connecting`, `Streaming`, `Error`),
 //! owns [`SelkiesUi`], [`GrabController`], [`DualMonitorTopology`], [`StillOverlayCompositor`],
-//! [`ClipboardBridge`], [`GamepadStateTracker`], [`ClientVault`], and [`FilePinStore`], and runs
-//! live WebSockets streaming + video decoding + authenticated REST calls on an internal Tokio
-//! runtime without ever blocking the UI/window event loop.
+//! [`ClipboardBridge`], [`GamepadStateTracker`], [`ClientVault`], and [`FilePinStore`], runs live
+//! WebSockets transport and authenticated REST calls on an internal Tokio runtime, and decodes
+//! video frames on a dedicated OS thread into a latest-frame slot without ever blocking Tokio
+//! workers or the UI/window event loop.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+};
 use bytes::Bytes;
+use parking_lot::Mutex;
 use png::{
     ColorType as PngColorType, Decoder as PngDecoder, Limits as PngLimits,
     Transformations as PngTransformations,
 };
 use selkies_client_core::decode::{
-    AutoVideoDecoder, DecodedFrame, StillOverlayCompositor, VideoDecoder as _,
+    AutoVideoDecoder, DecodedFrame, PixelFormat, StillOverlayCompositor, VideoDecoder as _,
 };
 use selkies_client_core::http::{BrowseResponse, RecordingStatus, SelkiesHttpClient};
 use selkies_client_core::input::{
@@ -35,8 +43,8 @@ use selkies_client_core::monitors::{DisplayGeometry, DualMonitorTopology, PRIMAR
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{
-    AudioPacket, AuthConfig, ClientConfig, DisplayPosition, PathPacingHint, TlsPinStore, TlsPolicy,
-    TransportEvent,
+    AudioPacket, AuthConfig, ClientConfig, DisplayPosition, EncodedJpegStripe, EncodedVideoFrame,
+    PathPacingHint, TlsPinStore, TlsPolicy, TransportEvent,
 };
 use selkies_sealskin::{
     Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
@@ -52,9 +60,9 @@ use selkies_ui::input::{DisplayMetrics, UiInput};
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    FileEntry, HubTransitionKind, LaunchProgress as UiLaunchProgress, RunningSessionCard,
-    SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace, TelemetrySample, ToastLevel,
-    UiState,
+    AppEntry, AppJobInfo, FileEntry, HubTransitionKind, LaunchProgress as UiLaunchProgress,
+    RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
+    TelemetrySample, ToastLevel, UiState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -82,6 +90,15 @@ const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 2048;
 
 /// Maximum decoded image memory budget (32 MiB) for a single SealSkin logo or preview image.
 const MAX_PREVIEW_DECODE_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum allowed cursor width or height (in pixels) accepted from remote `cursor,{...}` updates.
+const MAX_REMOTE_CURSOR_DIMENSION: u32 = 512;
+
+/// Maximum width (in pixels) for live video frames downscaled into immediate Hub session previews.
+const MAX_HUB_PREVIEW_WIDTH: u32 = 640;
+
+/// Bounded capacity of the job channel feeding the dedicated OS video decode thread.
+const VIDEO_DECODE_QUEUE_CAPACITY: usize = 8;
 
 /// Eight-byte PNG signature header.
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -128,6 +145,30 @@ impl SealSkinLaunchConfig {
     }
 }
 
+/// Decoded remote server cursor update emitted to the native window host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteCursorUpdate {
+    /// Custom RGBA8 cursor bitmap with validated dimensions (`1..=512`) and clamped hotspot.
+    Custom {
+        /// Server-assigned cache handle (`0` when unkeyed).
+        handle: u64,
+        /// Cursor bitmap width in pixels (`1..=512`).
+        width: u16,
+        /// Cursor bitmap height in pixels (`1..=512`).
+        height: u16,
+        /// Horizontal hotspot offset in pixels (`0..width`).
+        hot_x: u16,
+        /// Vertical hotspot offset in pixels (`0..height`).
+        hot_y: u16,
+        /// Tightly packed straight-alpha RGBA8 pixels (`width * height * 4` bytes).
+        rgba: Vec<u8>,
+    },
+    /// Hide the OS cursor while the pointer hovers over the remote stream.
+    Hidden,
+    /// Restore the default OS arrow cursor (for example when returning to the Hub or disconnecting).
+    Default,
+}
+
 /// Platform host side-effect emitted by [`FrontController`] for desktop/mobile window loops.
 #[derive(Clone, Debug)]
 pub enum WindowAction {
@@ -135,6 +176,8 @@ pub enum WindowAction {
     SetFullscreen(bool),
     /// Enable (`true`) or release (`false`) cursor/keyboard grab on the native window.
     SetGrab(bool),
+    /// Apply a decoded remote cursor bitmap, hide the stream cursor, or restore the default cursor.
+    SetRemoteCursor(RemoteCursorUpdate),
     /// Update the borderless chrome title text.
     UpdateWindowTitle(String),
     /// Update the grab-hotkey badge label rendered in borderless chrome.
@@ -190,8 +233,26 @@ enum SessionCommand {
     BrowseFiles(String),
     CreateFolder(String),
     DownloadFile(String),
+    FetchAppsCatalog {
+        catalog_url: Option<String>,
+    },
+    FetchAppIcon {
+        name: String,
+        icon: String,
+        catalog_url: Option<String>,
+    },
     SetRecording(bool),
     Disconnect,
+}
+
+/// One application entry parsed from a Selkies proot-apps YAML catalog (`metadata.yml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogAppRecord {
+    name: String,
+    full_name: String,
+    description: String,
+    category: String,
+    icon: String,
 }
 
 /// Asynchronous event delivered from the background Tokio session task to [`FrontController`].
@@ -229,6 +290,13 @@ enum SessionUpdate {
     FileDownloaded {
         path: String,
         result: std::result::Result<usize, String>,
+    },
+    AppsCatalogLoaded(std::result::Result<Vec<CatalogAppRecord>, String>),
+    AppIconDecoded {
+        name: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
     },
     RecordingUpdated(std::result::Result<RecordingStatus, String>),
 }
@@ -268,13 +336,45 @@ enum SealSkinUpdate {
     },
 }
 
-/// Active background streaming session channels.
+/// Shared latest-decoded-frame slot overwritten by the dedicated video decode OS thread and
+/// swapped out by [`FrontController::poll_session_events`].
+type LatestVideoSlot = Arc<Mutex<Option<DecodedFrame>>>;
+
+/// Work item dispatched from the Tokio transport reader to the dedicated OS video decode thread.
+enum DecodeJob {
+    VideoFrame(EncodedVideoFrame),
+    JpegStripe(EncodedJpegStripe),
+    Stop,
+}
+
+/// Asynchronous feedback sent from the dedicated OS video decode thread back to the Tokio session
+/// task so frame acknowledgments and keyframe recovery never block decoding.
+enum DecodeFeedback {
+    FrameAck { frame_id: u16, decode_ms: f32 },
+    RequestKeyframe,
+}
+
+/// Drop guard that ensures the dedicated OS video decode thread stops immediately on disconnect
+/// or session task cancellation.
+struct DecodeThreadGuard {
+    tx: std_mpsc::SyncSender<DecodeJob>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for DecodeThreadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.tx.try_send(DecodeJob::Stop);
+    }
+}
+
+/// Active background streaming session channels and latest decoded video slot.
 struct ActiveSession {
     config: ClientConfig,
     cmd_tx: mpsc::Sender<SessionCommand>,
     mic_tx: mpsc::Sender<Bytes>,
     update_rx: mpsc::Receiver<SessionUpdate>,
-    video_rx: mpsc::Receiver<DecodedFrame>,
+    latest_video: LatestVideoSlot,
 }
 
 /// Platform-agnostic application runtime combining `selkies-ui`, `selkies-client-core`, vault,
@@ -655,8 +755,15 @@ impl FrontController {
             let app_id = app.id.clone();
             let path = logo_path.to_owned();
             self.runtime.spawn(async move {
-                let Ok(bytes) = client.fetch_asset(&path).await else {
-                    return;
+                let bytes = match client.fetch_asset(&path).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        log::warn!(
+                            target: "front",
+                            "failed to fetch app logo for {app_id} ({path}): {err}"
+                        );
+                        return;
+                    }
                 };
                 match decode_image_to_rgba8(&bytes) {
                     Ok((width, height, rgba)) => {
@@ -670,7 +777,11 @@ impl FrontController {
                             .await;
                     }
                     Err(err) => {
-                        log::debug!(target: "front", "failed to decode app logo for {app_id}: {err}");
+                        log::warn!(
+                            target: "front",
+                            "failed to decode app logo for {app_id} ({} bytes): {err}",
+                            bytes.len()
+                        );
                     }
                 }
             });
@@ -686,8 +797,15 @@ impl FrontController {
             let tx = self.sealskin_tx.clone();
             let session_id = sess.session_id.clone();
             self.runtime.spawn(async move {
-                let Ok(bytes) = client.session_screenshot(&session_id).await else {
-                    return;
+                let bytes = match client.session_screenshot(&session_id).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        log::warn!(
+                            target: "front",
+                            "failed to fetch screenshot for session {session_id}: {err}"
+                        );
+                        return;
+                    }
                 };
                 match decode_image_to_rgba8(&bytes) {
                     Ok((width, height, rgba)) => {
@@ -701,9 +819,10 @@ impl FrontController {
                             .await;
                     }
                     Err(err) => {
-                        log::debug!(
+                        log::warn!(
                             target: "front",
-                            "failed to decode screenshot for session {session_id}: {err}"
+                            "failed to decode screenshot for session {session_id} ({} bytes): {err}",
+                            bytes.len()
                         );
                     }
                 }
@@ -742,6 +861,15 @@ impl FrontController {
             .clone()
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| self.ui.state.hub.transition.session_id_or_app_id.clone());
+        if !active_session_id.is_empty()
+            && let Some(frame) = self.latest_video.as_ref()
+            && let Some((w, h, rgba)) =
+                downscale_frame_for_hub_preview(frame, MAX_HUB_PREVIEW_WIDTH)
+        {
+            self.ui
+                .state
+                .set_hub_session_preview(&active_session_id, w, h, rgba);
+        }
         self.ui
             .state
             .hub
@@ -759,6 +887,8 @@ impl FrontController {
             .unwrap_or_else(encoder::key_release_all);
         self.send_control(release_verb);
         self.pending_actions.push(WindowAction::SetGrab(false));
+        self.pending_actions
+            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
 
         if let Some(client) = self.sealskin_client.clone() {
             self.last_preview_refresh = Instant::now();
@@ -927,12 +1057,13 @@ impl FrontController {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(256);
         let (mic_tx, mic_rx) = mpsc::channel::<Bytes>(64);
         let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(512);
-        let (video_tx, video_rx) = mpsc::channel::<DecodedFrame>(4);
+        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
 
         let session_config = config.clone();
+        let bg_video_slot = Arc::clone(&latest_video);
         self.next_session_id = self.next_session_id.saturating_add(1);
         self.runtime.spawn(async move {
-            run_background_session(session_config, cmd_rx, mic_rx, update_tx, video_tx).await;
+            run_background_session(session_config, cmd_rx, mic_rx, update_tx, bg_video_slot).await;
         });
 
         self.session = Some(ActiveSession {
@@ -940,7 +1071,7 @@ impl FrontController {
             cmd_tx,
             mic_tx,
             update_rx,
-            video_rx,
+            latest_video,
         });
     }
 
@@ -960,6 +1091,8 @@ impl FrontController {
         self.ui.state.recording.active = false;
         self.ui.mark_dirty();
         self.pending_actions.push(WindowAction::SetGrab(false));
+        self.pending_actions
+            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
         self.pending_actions.push(WindowAction::SetMicCapture {
             enabled: false,
             mic_tx: None,
@@ -1178,15 +1311,11 @@ impl FrontController {
                 );
             }
             UiCommand::AppsAction { op, app, job_id } => {
-                let verb = match (app, job_id) {
-                    (Some(a), Some(j)) => format!("apps,{op},{a},{j}"),
-                    (Some(a), None) => format!("apps,{op},{a}"),
-                    (None, Some(j)) => format!("apps,{op},,{j}"),
-                    (None, None) => format!("apps,{op}"),
-                };
-                self.send_control(verb);
+                self.handle_apps_action(&op, app.as_deref(), job_id.as_deref());
             }
-            UiCommand::RequestAppIcons { .. } => {}
+            UiCommand::RequestAppIcons { names } => {
+                self.request_app_icons(&names);
+            }
             UiCommand::CopyShareLink { slot } => {
                 if let Some(session) = &self.session {
                     let link = format!("{}#{}", session.config.endpoint, slot);
@@ -1520,9 +1649,7 @@ impl FrontController {
         let mut newest_frame: Option<DecodedFrame> = None;
 
         if let Some(session) = self.session.as_mut() {
-            while let Ok(frame) = session.video_rx.try_recv() {
-                newest_frame = Some(frame);
-            }
+            newest_frame = session.latest_video.lock().take();
             while let Ok(update) = session.update_rx.try_recv() {
                 updates.push(update);
             }
@@ -1783,6 +1910,8 @@ impl FrontController {
                 self.mode = FrontMode::Error(err.clone());
                 self.ui.state.snapshot.status = ConnectionStatus::Failed;
                 self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                self.pending_actions
+                    .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                 self.ui.state.push_toast(
                     ToastLevel::Error,
                     format!("Connection failed: {err}"),
@@ -1800,10 +1929,14 @@ impl FrontController {
                     ConnectionStatus::Disconnected => {
                         self.mode = FrontMode::Hub;
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                        self.pending_actions
+                            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                     }
                     ConnectionStatus::Failed => {
                         self.mode = FrontMode::Error("session closed unexpectedly".to_owned());
                         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
+                        self.pending_actions
+                            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                     }
                     ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => {}
                 }
@@ -1823,6 +1956,8 @@ impl FrontController {
             SessionUpdate::ServerSettings(map) => {
                 let parsed = parse_server_settings_map(&map);
                 self.ui.state.settings.apply_server_settings(parsed);
+                self.ui.state.apps.command_enabled =
+                    self.ui.state.settings.policy_flag("command_enabled", false);
                 self.ui.mark_dirty();
                 true
             }
@@ -1882,13 +2017,22 @@ impl FrontController {
                 true
             }
             SessionUpdate::CursorUpdate(cursor) => {
-                log::debug!(target: "front", "received cursor update ({} bytes)", cursor.len());
+                match parse_remote_cursor_update(&cursor) {
+                    Ok(update) => {
+                        self.pending_actions
+                            .push(WindowAction::SetRemoteCursor(update));
+                    }
+                    Err(err) => {
+                        log::debug!(
+                            target: "front",
+                            "ignoring invalid remote cursor update ({} bytes): {err}",
+                            cursor.len()
+                        );
+                    }
+                }
                 false
             }
-            SessionUpdate::ControlText(text) => {
-                log::debug!(target: "front", "received control text ({} bytes)", text.len());
-                false
-            }
+            SessionUpdate::ControlText(text) => self.handle_control_text(&text),
             SessionUpdate::GamepadRumble(cmd) => {
                 self.pending_actions.push(WindowAction::TriggerRumble(cmd));
                 false
@@ -1967,6 +2111,33 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
+            SessionUpdate::AppsCatalogLoaded(result) => {
+                self.ui.state.apps.loading = false;
+                match result {
+                    Ok(records) => {
+                        self.merge_apps_catalog(records);
+                        self.ui.state.apps.error = None;
+                    }
+                    Err(err) => {
+                        log::warn!(target: "front", "failed to fetch apps catalog: {err}");
+                        if self.ui.state.apps.entries.is_empty() {
+                            self.ui.state.apps.error = Some(err);
+                        }
+                    }
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::AppIconDecoded {
+                name,
+                width,
+                height,
+                rgba,
+            } => {
+                self.ui.state.register_app_icon(&name, width, height, rgba);
+                self.ui.mark_dirty();
+                true
+            }
             SessionUpdate::RecordingUpdated(result) => {
                 match result {
                     Ok(status) => {
@@ -1988,6 +2159,445 @@ impl FrontController {
             }
         }
     }
+
+    /// Returns the server-published `apps_catalog` URL, when configured as an HTTP(S) URL.
+    fn apps_catalog_url(&self) -> Option<String> {
+        self.ui
+            .state
+            .settings
+            .server_setting("apps_catalog")
+            .and_then(|entry| entry.value.as_str())
+            .map(str::trim)
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            .map(str::to_owned)
+    }
+
+    /// Sends one JSON-encoded `apps,<json>` operation to the Selkies server and refreshes the
+    /// remote apps catalog YAML on `refresh` / `list`.
+    fn handle_apps_action(&mut self, op: &str, app: Option<&str>, job_id: Option<&str>) {
+        if op == "refresh" || op == "list" {
+            self.send_control(r#"apps,{"op":"list"}"#.to_owned());
+            if let Some(session) = &self.session {
+                let catalog_url = self.apps_catalog_url();
+                let _ = session
+                    .cmd_tx
+                    .try_send(SessionCommand::FetchAppsCatalog { catalog_url });
+            }
+            return;
+        }
+        let mut payload = Map::new();
+        payload.insert("op".to_owned(), Value::String(op.to_owned()));
+        if matches!(op, "launch" | "install" | "remove" | "update") {
+            let Some(app_name) = app.map(str::trim).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            payload.insert("app".to_owned(), Value::String(app_name.to_owned()));
+        } else if matches!(op, "cancel" | "clear") {
+            if let Some(id_num) = job_id.and_then(|s| s.trim().parse::<u64>().ok()) {
+                payload.insert("id".to_owned(), Value::from(id_num));
+            }
+        } else {
+            return;
+        }
+        if let Ok(json_body) = serde_json::to_string(&Value::Object(payload)) {
+            self.send_control(format!("apps,{json_body}"));
+        }
+    }
+
+    /// Queues asynchronous icon downloads for catalog apps that advertise an icon filename and
+    /// have not yet been uploaded into the UI texture atlas.
+    fn request_app_icons(&self, names: &[String]) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let catalog_url = self.apps_catalog_url();
+        for name in names {
+            let Some(entry) = self.ui.state.apps.entries.iter().find(|e| e.name == *name) else {
+                continue;
+            };
+            if entry.icon.trim().is_empty() || entry.icon_tex_id.is_some() {
+                continue;
+            }
+            let _ = session.cmd_tx.try_send(SessionCommand::FetchAppIcon {
+                name: entry.name.clone(),
+                icon: entry.icon.clone(),
+                catalog_url: catalog_url.clone(),
+            });
+        }
+    }
+
+    /// Handles inbound control-plane text frames including `system,{"action":...}` events for the
+    /// in-session Apps panel (`apps_state`, `apps_job`, and `command_error`).
+    fn handle_control_text(&mut self, text: &str) -> bool {
+        let action_owned: String;
+        let action = if let Some(json_str) = text.strip_prefix("system,") {
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(json_str) else {
+                log::debug!(target: "front", "received non-JSON system message ({} bytes)", text.len());
+                return false;
+            };
+            let Some(act) = obj.get("action").and_then(Value::as_str) else {
+                return false;
+            };
+            action_owned = act.to_owned();
+            action_owned.as_str()
+        } else {
+            text
+        };
+
+        if let Some(payload) = action.strip_prefix("apps_state,") {
+            return self.apply_apps_state_json(payload);
+        }
+        if let Some(payload) = action.strip_prefix("apps_job,") {
+            return self.apply_apps_job_json(payload);
+        }
+        if let Some(err_msg) = action.strip_prefix("command_error,") {
+            self.ui.state.push_toast(
+                ToastLevel::Error,
+                format!("Remote command failed: {}", err_msg.trim()),
+                4500,
+            );
+            self.ui.mark_dirty();
+            return true;
+        }
+        log::debug!(target: "front", "received control text ({} bytes)", text.len());
+        false
+    }
+
+    /// Merges server-reported `apps_state,{installed, jobs}` into [`UiState::apps`].
+    fn apply_apps_state_json(&mut self, json_payload: &str) -> bool {
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(json_payload) else {
+            return false;
+        };
+        if let Some(installed_arr) = obj.get("installed").and_then(Value::as_array) {
+            let installed: Vec<String> = installed_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            for entry in &mut self.ui.state.apps.entries {
+                entry.installed = installed.iter().any(|name| name == &entry.name);
+            }
+            for name in &installed {
+                if !self.ui.state.apps.entries.iter().any(|e| e.name == *name) {
+                    self.ui.state.apps.entries.push(AppEntry {
+                        name: name.clone(),
+                        full_name: name.clone(),
+                        description: String::new(),
+                        category: "Installed".to_owned(),
+                        installed: true,
+                        running_job: None,
+                        icon: String::new(),
+                        icon_tex_id: None,
+                    });
+                }
+            }
+        }
+        if let Some(jobs_arr) = obj.get("jobs").and_then(Value::as_array) {
+            self.ui.state.apps.jobs = jobs_arr.iter().filter_map(parse_app_job_value).collect();
+        }
+        self.ui.state.apps.loading = false;
+        self.sync_running_job_badges();
+        self.ui.state.relink_app_icons();
+        self.ui.mark_dirty();
+        true
+    }
+
+    /// Applies one incremental `apps_job,{...}` status/console update into [`UiState::apps`].
+    fn apply_apps_job_json(&mut self, json_payload: &str) -> bool {
+        const MAX_CONSOLE_LINES: usize = 200;
+
+        let Ok(val) = serde_json::from_str::<Value>(json_payload) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return false;
+        };
+        let reset = obj.get("reset").and_then(Value::as_bool).unwrap_or(false);
+        let existing_idx = self.ui.state.apps.jobs.iter().position(|j| j.id == id);
+
+        if existing_idx.is_none() || reset {
+            let Some(job) = parse_app_job_value(&val) else {
+                return false;
+            };
+            if let Some(idx) = existing_idx {
+                self.ui.state.apps.jobs[idx] = job;
+            } else {
+                self.ui.state.apps.jobs.push(job);
+            }
+        } else if let Some(idx) = existing_idx {
+            let job = &mut self.ui.state.apps.jobs[idx];
+            if let Some(state) = obj.get("state").and_then(Value::as_str) {
+                state.clone_into(&mut job.state);
+            }
+            if obj.contains_key("phase") {
+                job.phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+            }
+            if obj.contains_key("progress") {
+                job.progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
+                    let f = p as f32;
+                    if f > 1.0 {
+                        (f / 100.0).clamp(0.0, 1.0)
+                    } else {
+                        f.clamp(0.0, 1.0)
+                    }
+                });
+            }
+            if obj.contains_key("code") {
+                job.code = obj
+                    .get("code")
+                    .and_then(Value::as_i64)
+                    .and_then(|c| i32::try_from(c).ok());
+            }
+            if let Some(append) = obj.get("append").and_then(Value::as_array) {
+                for line in append.iter().filter_map(Value::as_str) {
+                    job.lines.push(line.to_owned());
+                }
+                if job.lines.len() > MAX_CONSOLE_LINES {
+                    let drop_n = job.lines.len() - MAX_CONSOLE_LINES;
+                    job.lines.drain(0..drop_n);
+                }
+            }
+            if let Some(current) = obj.get("current").and_then(Value::as_str) {
+                current.clone_into(&mut job.current);
+            }
+        }
+        self.sync_running_job_badges();
+        self.ui.mark_dirty();
+        true
+    }
+
+    /// Merges parsed YAML catalog entries into [`UiState::apps`] while preserving known installed
+    /// flags and active jobs.
+    fn merge_apps_catalog(&mut self, records: Vec<CatalogAppRecord>) {
+        let installed_names: Vec<String> = self
+            .ui
+            .state
+            .apps
+            .entries
+            .iter()
+            .filter(|e| e.installed)
+            .map(|e| e.name.clone())
+            .collect();
+
+        let mut merged: Vec<AppEntry> = Vec::with_capacity(records.len() + installed_names.len());
+        for rec in records {
+            let is_installed = installed_names.iter().any(|n| n == &rec.name);
+            merged.push(AppEntry {
+                name: rec.name,
+                full_name: rec.full_name,
+                description: rec.description,
+                category: rec.category,
+                installed: is_installed,
+                running_job: None,
+                icon: rec.icon,
+                icon_tex_id: None,
+            });
+        }
+        for name in installed_names {
+            if !merged.iter().any(|e| e.name == name) {
+                merged.push(AppEntry {
+                    name: name.clone(),
+                    full_name: name,
+                    description: String::new(),
+                    category: "Installed".to_owned(),
+                    installed: true,
+                    running_job: None,
+                    icon: String::new(),
+                    icon_tex_id: None,
+                });
+            }
+        }
+        self.ui.state.apps.entries = merged;
+        self.sync_running_job_badges();
+        self.ui.state.relink_app_icons();
+
+        let first_batch: Vec<String> = self
+            .ui
+            .state
+            .apps
+            .entries
+            .iter()
+            .take(24)
+            .map(|e| e.name.clone())
+            .collect();
+        self.request_app_icons(&first_batch);
+    }
+
+    /// Updates [`AppEntry::running_job`] badges from active entries in [`UiState::apps`].
+    fn sync_running_job_badges(&mut self) {
+        for entry in &mut self.ui.state.apps.entries {
+            entry.running_job = self
+                .ui
+                .state
+                .apps
+                .jobs
+                .iter()
+                .rev()
+                .find(|job| job.app == entry.name && job.is_active())
+                .map(|job| format!("{} ({})", job.op, job.state));
+        }
+    }
+}
+
+/// Parses one JSON job object from `apps_state` or `apps_job` into [`AppJobInfo`].
+fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
+    let obj = val.as_object()?;
+    let id = u32::try_from(obj.get("id")?.as_u64()?).ok()?;
+    let app = obj.get("app")?.as_str()?.to_owned();
+    let op = obj
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("install")
+        .to_owned();
+    let state = obj
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("queued")
+        .to_owned();
+    let phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+    let progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
+        let f = p as f32;
+        if f > 1.0 {
+            (f / 100.0).clamp(0.0, 1.0)
+        } else {
+            f.clamp(0.0, 1.0)
+        }
+    });
+    let code = obj
+        .get("code")
+        .and_then(Value::as_i64)
+        .and_then(|c| i32::try_from(c).ok());
+    let mut lines: Vec<String> = obj
+        .get("lines")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if lines.len() > 200 {
+        let drop_n = lines.len() - 200;
+        lines.drain(0..drop_n);
+    }
+    let current = obj
+        .get("current")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some(AppJobInfo {
+        id,
+        app,
+        op,
+        state,
+        phase,
+        progress,
+        code,
+        lines,
+        current,
+    })
+}
+
+/// Parses a Selkies proot-apps YAML catalog (`include:` sequence of application mappings) without
+/// external YAML dependencies, skipping disabled or malformed entries.
+fn parse_apps_catalog_yaml(yaml: &str) -> Vec<CatalogAppRecord> {
+    #[derive(Default)]
+    struct RawEntry {
+        name: String,
+        full_name: String,
+        description: String,
+        category: String,
+        icon: String,
+        disabled: bool,
+    }
+
+    fn unquote(raw: &str) -> String {
+        let s = raw.trim();
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
+            return s[1..s.len() - 1].to_owned();
+        }
+        s.to_owned()
+    }
+
+    fn flush(cur: &mut Option<RawEntry>, out: &mut Vec<CatalogAppRecord>) {
+        if let Some(entry) = cur.take()
+            && !entry.disabled
+            && !entry.name.is_empty()
+        {
+            out.push(CatalogAppRecord {
+                full_name: if entry.full_name.is_empty() {
+                    entry.name.clone()
+                } else {
+                    entry.full_name
+                },
+                name: entry.name,
+                description: entry.description,
+                category: if entry.category.is_empty() {
+                    "Apps".to_owned()
+                } else {
+                    entry.category
+                },
+                icon: entry.icon,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut in_include = false;
+    let mut current: Option<RawEntry> = None;
+
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            flush(&mut current, &mut out);
+            in_include = trimmed == "include:";
+            continue;
+        }
+        if !in_include {
+            continue;
+        }
+        let kv = if let Some(rest) = trimmed.strip_prefix("- ") {
+            flush(&mut current, &mut out);
+            current = Some(RawEntry::default());
+            rest.trim()
+        } else {
+            trimmed
+        };
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, val_raw)) = kv.split_once(':') else {
+            continue;
+        };
+        let val = unquote(val_raw);
+        match key.trim() {
+            "name" => entry.name = val,
+            "full_name" => entry.full_name = val,
+            "description" => entry.description = val,
+            "category" => entry.category = val,
+            "icon" => entry.icon = val,
+            "disabled" => entry.disabled = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut out);
+    out
 }
 
 /// Converts a Selkies server `SETTINGS` JSON object into `selkies-ui`'s `ServerSettingState` map.
@@ -2022,12 +2632,223 @@ fn parse_server_settings_map(raw: &Map<String, Value>) -> BTreeMap<String, Serve
     out
 }
 
+/// Decodes a base64 payload string after stripping any optional `data:...;base64,` URI prefix.
+fn decode_base64_image_str(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty base64 image payload".to_owned());
+    }
+    let b64 = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (_, encoded) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| "data URI missing ';base64,' separator".to_owned())?;
+        encoded.trim()
+    } else {
+        trimmed
+    };
+    BASE64_STANDARD
+        .decode(b64)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(b64))
+        .map_err(|err| format!("base64 image decode error: {err}"))
+}
+
+/// Extracts a signed integer from a JSON object field that may be encoded as a number or string.
+fn json_field_i64(obj: &Map<String, Value>, key: &str) -> i64 {
+    match obj.get(key) {
+        Some(Value::Number(num)) => num.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Extracts an unsigned 64-bit integer from a JSON object field encoded as a number or string.
+fn json_field_u64(obj: &Map<String, Value>, key: &str) -> u64 {
+    match obj.get(key) {
+        Some(Value::Number(num)) => num.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Parses a Selkies server cursor control payload into a [`RemoteCursorUpdate`].
+///
+/// Accepts both the stripped JSON object delivered by `selkies-client-core`'s
+/// `TransportEvent::CursorUpdate` and a raw `"cursor,{...}"` message defensively. An empty
+/// `curdata` field maps to [`RemoteCursorUpdate::Hidden`]; non-empty payloads are base64-decoded,
+/// decoded via [`decode_image_to_rgba8`], validated to `1..=512` pixels in each dimension, and
+/// returned with `hot_x` and `hot_y` clamped inside the decoded bitmap bounds.
+pub fn parse_remote_cursor_update(payload: &str) -> Result<RemoteCursorUpdate, String> {
+    let trimmed = payload.trim();
+    let json_str = trimmed.strip_prefix("cursor,").unwrap_or(trimmed).trim();
+    let parsed: Value = serde_json::from_str(json_str)
+        .map_err(|err| format!("invalid cursor JSON payload: {err}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "cursor payload must be a JSON object".to_owned())?;
+
+    let curdata = obj
+        .get("curdata")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if curdata.is_empty() {
+        return Ok(RemoteCursorUpdate::Hidden);
+    }
+
+    let png_bytes = decode_base64_image_str(curdata)?;
+    let (dec_w, dec_h, rgba) = decode_image_to_rgba8(&png_bytes)?;
+    if dec_w == 0
+        || dec_h == 0
+        || dec_w > MAX_REMOTE_CURSOR_DIMENSION
+        || dec_h > MAX_REMOTE_CURSOR_DIMENSION
+    {
+        return Err(format!(
+            "cursor dimensions {dec_w}x{dec_h} out of allowed 1..={MAX_REMOTE_CURSOR_DIMENSION} range"
+        ));
+    }
+    let width = u16::try_from(dec_w).map_err(|_| "cursor width exceeds u16".to_owned())?;
+    let height = u16::try_from(dec_h).map_err(|_| "cursor height exceeds u16".to_owned())?;
+
+    let raw_hot_x = json_field_i64(obj, "hotx");
+    let raw_hot_y = json_field_i64(obj, "hoty");
+    let max_x = i64::from(width.saturating_sub(1));
+    let max_y = i64::from(height.saturating_sub(1));
+    let hot_x = u16::try_from(raw_hot_x.clamp(0, max_x)).unwrap_or(0);
+    let hot_y = u16::try_from(raw_hot_y.clamp(0, max_y)).unwrap_or(0);
+    let handle = json_field_u64(obj, "handle");
+
+    Ok(RemoteCursorUpdate::Custom {
+        handle,
+        width,
+        height,
+        hot_x,
+        hot_y,
+        rgba,
+    })
+}
+
+/// Downscales a packed RGBA8/BGRA8 [`DecodedFrame`] into an opaque RGBA8 Hub session thumbnail
+/// capped at `max_width` pixels while preserving aspect ratio via box filtering.
+fn downscale_frame_for_hub_preview(
+    frame: &DecodedFrame,
+    max_width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if frame.width == 0 || frame.height == 0 || max_width == 0 {
+        return None;
+    }
+    let swap_rb = match frame.format {
+        PixelFormat::Rgba8 => false,
+        PixelFormat::Bgra8 => true,
+        PixelFormat::Nv12 | PixelFormat::I420 => return None,
+    };
+
+    let src_w = usize::try_from(frame.width).ok()?;
+    let src_h = usize::try_from(frame.height).ok()?;
+    let stride = usize::try_from(frame.stride).ok()?;
+    let min_row_bytes = src_w.checked_mul(4)?;
+    if stride < min_row_bytes {
+        return None;
+    }
+    let required_bytes = stride
+        .checked_mul(src_h.saturating_sub(1))?
+        .checked_add(min_row_bytes)?;
+    if frame.pixels.len() < required_bytes {
+        return None;
+    }
+
+    let (dst_w_u32, dst_h_u32) = if frame.width <= max_width {
+        (frame.width, frame.height)
+    } else {
+        let scaled_h = (u64::from(frame.height) * u64::from(max_width)
+            + u64::from(frame.width) / 2)
+            / u64::from(frame.width);
+        (max_width, u32::try_from(scaled_h).ok()?.max(1))
+    };
+    let dst_w = usize::try_from(dst_w_u32).ok()?;
+    let dst_h = usize::try_from(dst_h_u32).ok()?;
+    let out_len = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
+    let mut out = Vec::with_capacity(out_len);
+
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (((dy + 1) * src_h) / dst_h).max(sy0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w) / dst_w).max(sx0 + 1).min(src_w);
+            let mut r_acc: u64 = 0;
+            let mut g_acc: u64 = 0;
+            let mut b_acc: u64 = 0;
+            let mut count: u64 = 0;
+            for sy in sy0..sy1 {
+                let row_off = sy * stride;
+                for sx in sx0..sx1 {
+                    let off = row_off + sx * 4;
+                    let (r, g, b) = if swap_rb {
+                        (
+                            frame.pixels[off + 2],
+                            frame.pixels[off + 1],
+                            frame.pixels[off],
+                        )
+                    } else {
+                        (
+                            frame.pixels[off],
+                            frame.pixels[off + 1],
+                            frame.pixels[off + 2],
+                        )
+                    };
+                    r_acc += u64::from(r);
+                    g_acc += u64::from(g);
+                    b_acc += u64::from(b);
+                    count += 1;
+                }
+            }
+            let r = u8::try_from((r_acc + count / 2) / count).unwrap_or(255);
+            let g = u8::try_from((g_acc + count / 2) / count).unwrap_or(255);
+            let b = u8::try_from((b_acc + count / 2) / count).unwrap_or(255);
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+
+    Some((dst_w_u32, dst_h_u32, out))
+}
+
+/// Unwraps JSON-wrapped image payloads such as `{"image":"data:image/jpeg;base64,..."}` (or
+/// `"screenshot"` / `"data"` fields) or raw `data:image/...;base64,...` strings into raw bytes.
+fn extract_wrapped_image_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let trimmed = bytes.trim_ascii();
+    if trimmed.starts_with(b"{") {
+        let parsed: Value = serde_json::from_slice(trimmed)
+            .map_err(|err| format!("invalid JSON image wrapper: {err}"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "JSON image wrapper must be an object".to_owned())?;
+        let field = ["image", "screenshot", "data"]
+            .into_iter()
+            .find_map(|key| obj.get(key).and_then(Value::as_str));
+        let Some(encoded) = field else {
+            return Err(
+                "JSON image wrapper missing string field ('image', 'screenshot', or 'data')"
+                    .to_owned(),
+            );
+        };
+        return decode_base64_image_str(encoded).map(Some);
+    }
+    if trimmed.starts_with(b"data:") {
+        let text = std::str::from_utf8(trimmed)
+            .map_err(|err| format!("invalid UTF-8 data URI image payload: {err}"))?;
+        return decode_base64_image_str(text).map(Some);
+    }
+    Ok(None)
+}
+
 /// Decodes a PNG or JPEG image payload into tightly packed straight-alpha RGBA8 pixels.
 ///
 /// Detects PNG via its 8-byte signature (`\x89PNG\r\n\x1a\n`, expanding indexed palettes,
 /// grayscale, grayscale+alpha, and RGB into RGBA8 via `png::Decoder`) and JPEG via its SOI marker
-/// (`0xFF 0xD8`, decoding directly into RGBA8 via `zune_jpeg::JpegDecoder`). Rejects empty,
-/// unrecognized, zero-dimension, and oversized (`> 2048px`) images before allocating buffers.
+/// (`0xFF 0xD8`, decoding directly into RGBA8 via `zune_jpeg::JpegDecoder`). Also unwraps
+/// JSON-encoded base64 or data-URI envelopes (`{"image": ...}`, `{"screenshot": ...}`,
+/// `{"data": ...}`) before decoding. Rejects empty, unrecognized, zero-dimension, and oversized
+/// (`> 2048px`) images before allocating buffers.
 pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.is_empty() {
         return Err("empty image payload".to_owned());
@@ -2039,6 +2860,16 @@ pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String
 
     if bytes.starts_with(JPEG_MAGIC) {
         return decode_jpeg_preview_rgba8(bytes);
+    }
+
+    if let Some(unwrapped) = extract_wrapped_image_bytes(bytes)? {
+        if unwrapped.starts_with(PNG_MAGIC) {
+            return decode_png_preview_rgba8(&unwrapped);
+        }
+        if unwrapped.starts_with(JPEG_MAGIC) {
+            return decode_jpeg_preview_rgba8(&unwrapped);
+        }
+        return Err("unsupported wrapped image format (expected PNG or JPEG)".to_owned());
     }
 
     Err("unsupported image format (expected PNG or JPEG)".to_owned())
@@ -2194,13 +3025,116 @@ pub fn parse_display_position(direction: &str) -> DisplayPosition {
     }
 }
 
-/// Background Tokio task owning `WsTransport`, `AutoVideoDecoder`, and `SelkiesHttpClient`.
+/// Dedicated OS thread loop decoding inbound H.264/H.265/VP8/VP9/AV1 frames and JPEG stripes
+/// off the Tokio runtime and overwriting `latest_video` with the newest decoded frame.
+fn run_video_decode_thread(
+    decode_rx: std_mpsc::Receiver<DecodeJob>,
+    latest_video: LatestVideoSlot,
+    stop: Arc<AtomicBool>,
+    pending_keyframe: Arc<Mutex<Option<EncodedVideoFrame>>>,
+    feedback_tx: mpsc::Sender<DecodeFeedback>,
+) {
+    let mut decoder = AutoVideoDecoder::new();
+    let mut last_keyframe_req: Option<Instant> = None;
+    let mut logged_first_frame = false;
+
+    let mut publish_decoded =
+        |decoded: DecodedFrame, frame_id: u16, decode_ms: f32, dec_label: &str, is_hw: bool| {
+            if !logged_first_frame {
+                logged_first_frame = true;
+                log::info!(
+                    target: "decode",
+                    "decoded first video frame {}x{} via {} ({}, {})",
+                    decoded.width,
+                    decoded.height,
+                    dec_label,
+                    if is_hw { "hardware" } else { "software" },
+                    decoded.backend
+                );
+            }
+            *latest_video.lock() = Some(decoded);
+            let _ = feedback_tx.try_send(DecodeFeedback::FrameAck {
+                frame_id,
+                decode_ms,
+            });
+        };
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Prioritize any replacement keyframe that arrived while the bounded queue was full,
+        // discarding stale pre-keyframe queued jobs first so recovery stays low-latency.
+        let job = if let Some(kf) = pending_keyframe.lock().take() {
+            let mut stopped = false;
+            while let Ok(stale) = decode_rx.try_recv() {
+                if matches!(stale, DecodeJob::Stop) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped || stop.load(Ordering::Acquire) {
+                break;
+            }
+            DecodeJob::VideoFrame(kf)
+        } else {
+            match decode_rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            }
+        };
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        match job {
+            DecodeJob::Stop => break,
+            DecodeJob::VideoFrame(frame) => {
+                let frame_id = frame.frame_id;
+                let t0 = Instant::now();
+                match decoder.decode_video(&frame) {
+                    Ok(Some(decoded)) => {
+                        let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        let dec_label = decoder.active_decoder_label();
+                        let is_hw = decoder.is_hardware();
+                        publish_decoded(decoded, frame_id, decode_ms, &dec_label, is_hw);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        log::debug!(target: "decode", "video frame decode error: {err}");
+                        if last_keyframe_req
+                            .is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_COOLDOWN)
+                        {
+                            last_keyframe_req = Some(Instant::now());
+                            let _ = feedback_tx.try_send(DecodeFeedback::RequestKeyframe);
+                        }
+                    }
+                }
+            }
+            DecodeJob::JpegStripe(stripe) => {
+                let frame_id = stripe.frame_id;
+                let t0 = Instant::now();
+                if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
+                    let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let dec_label = decoder.active_decoder_label();
+                    let is_hw = decoder.is_hardware();
+                    publish_decoded(decoded, frame_id, decode_ms, &dec_label, is_hw);
+                }
+            }
+        }
+    }
+}
+
+/// Background Tokio task owning `WsTransport`, `SelkiesHttpClient`, and the dedicated OS video
+/// decode thread handle.
 async fn run_background_session(
     config: ClientConfig,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     mut mic_rx: mpsc::Receiver<Bytes>,
     update_tx: mpsc::Sender<SessionUpdate>,
-    video_tx: mpsc::Sender<DecodedFrame>,
+    latest_video: LatestVideoSlot,
 ) {
     let endpoint = config.endpoint.clone();
     let http_client = SelkiesHttpClient::new(&config).ok();
@@ -2216,43 +3150,75 @@ async fn run_background_session(
 
     let _ = update_tx.send(SessionUpdate::Connected { endpoint }).await;
 
-    // Dedicated video decode + inbound transport event loop.
+    let (decode_tx, decode_rx) = std_mpsc::sync_channel::<DecodeJob>(VIDEO_DECODE_QUEUE_CAPACITY);
+    let decode_stop = Arc::new(AtomicBool::new(false));
+    let pending_keyframe: Arc<Mutex<Option<EncodedVideoFrame>>> = Arc::new(Mutex::new(None));
+    let (feedback_tx, mut feedback_rx) = mpsc::channel::<DecodeFeedback>(64);
+    let _decode_guard = DecodeThreadGuard {
+        tx: decode_tx.clone(),
+        stop: Arc::clone(&decode_stop),
+    };
+
+    let decode_slot = Arc::clone(&latest_video);
+    let decode_stop_flag = Arc::clone(&decode_stop);
+    let decode_pending_kf = Arc::clone(&pending_keyframe);
+    if let Err(err) = std::thread::Builder::new()
+        .name("selkies-video-decode".to_owned())
+        .spawn(move || {
+            run_video_decode_thread(
+                decode_rx,
+                decode_slot,
+                decode_stop_flag,
+                decode_pending_kf,
+                feedback_tx,
+            );
+        })
+    {
+        log::error!(target: "decode", "failed to spawn selkies-video-decode thread: {err}");
+    }
+
+    // Inbound transport event loop: never blocks Tokio workers on video decode.
     let rx_transport = Arc::clone(&transport);
     let rx_updates = update_tx.clone();
+    let rx_decode_tx = decode_tx;
+    let rx_pending_kf = Arc::clone(&pending_keyframe);
     let reader_task = tokio::spawn(async move {
-        let mut decoder = AutoVideoDecoder::new();
-        let mut last_keyframe_req: Option<Instant> = None;
         while let Some(ev) = rx_transport.recv_event().await {
             match ev {
                 TransportEvent::VideoFrame(frame) => {
-                    let frame_id = frame.frame_id;
-                    let t0 = Instant::now();
-                    match decoder.decode_video(&frame) {
-                        Ok(Some(decoded)) => {
-                            let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                            let _ = rx_transport.send_frame_ack(frame_id, decode_ms).await;
-                            let _ = video_tx.try_send(decoded);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            log::debug!(target: "decode", "video frame decode error: {err}");
-                            if last_keyframe_req
-                                .is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_COOLDOWN)
-                            {
-                                last_keyframe_req = Some(Instant::now());
-                                let _ =
-                                    rx_transport.send_control(encoder::request_keyframe()).await;
+                    let is_keyframe = frame.is_keyframe;
+                    match rx_decode_tx.try_send(DecodeJob::VideoFrame(frame)) {
+                        Ok(()) => {}
+                        Err(std_mpsc::TrySendError::Full(DecodeJob::VideoFrame(frame))) => {
+                            if is_keyframe {
+                                *rx_pending_kf.lock() = Some(frame);
+                                // Retry pushing onto the channel in case the decode thread
+                                // drained the queue concurrently while storing `rx_pending_kf`.
+                                if let Some(kf) = rx_pending_kf.lock().take()
+                                    && let Err(std_mpsc::TrySendError::Full(DecodeJob::VideoFrame(
+                                        kf,
+                                    ))) = rx_decode_tx.try_send(DecodeJob::VideoFrame(kf))
+                                {
+                                    *rx_pending_kf.lock() = Some(kf);
+                                }
+                            } else {
+                                log::debug!(
+                                    target: "decode",
+                                    "dropping non-keyframe while video decode queue is full"
+                                );
                             }
                         }
+                        Err(_) => {}
                     }
                 }
                 TransportEvent::JpegStripe(stripe) => {
-                    let frame_id = stripe.frame_id;
-                    let t0 = Instant::now();
-                    if let Ok(decoded) = decoder.decode_jpeg_stripe(&stripe) {
-                        let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        let _ = rx_transport.send_frame_ack(frame_id, decode_ms).await;
-                        let _ = video_tx.try_send(decoded);
+                    if let Err(std_mpsc::TrySendError::Full(_)) =
+                        rx_decode_tx.try_send(DecodeJob::JpegStripe(stripe))
+                    {
+                        log::debug!(
+                            target: "decode",
+                            "dropping JPEG stripe while video decode queue is full"
+                        );
                     }
                 }
                 TransportEvent::StillUpdate(still) => {
@@ -2320,7 +3286,7 @@ async fn run_background_session(
         }
     });
 
-    // Outbound command + microphone Opus uplink loop.
+    // Outbound command, decode feedback, and microphone Opus uplink loop.
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -2362,6 +3328,46 @@ async fn run_background_session(
                             });
                         }
                     }
+                    Some(SessionCommand::FetchAppsCatalog { catalog_url }) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let res = http
+                                    .fetch_apps_catalog_yaml(catalog_url.as_deref())
+                                    .await
+                                    .map(|yaml| parse_apps_catalog_yaml(&yaml))
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(SessionUpdate::AppsCatalogLoaded(res)).await;
+                            });
+                        }
+                    }
+                    Some(SessionCommand::FetchAppIcon {
+                        name,
+                        icon,
+                        catalog_url,
+                    }) => {
+                        if let Some(http) = http_client.clone() {
+                            let tx = update_tx.clone();
+                            tokio::spawn(async move {
+                                let Ok(bytes) = http
+                                    .fetch_apps_icon(catalog_url.as_deref(), &icon)
+                                    .await
+                                else {
+                                    return;
+                                };
+                                if let Ok((width, height, rgba)) = decode_image_to_rgba8(&bytes) {
+                                    let _ = tx
+                                        .send(SessionUpdate::AppIconDecoded {
+                                            name,
+                                            width,
+                                            height,
+                                            rgba,
+                                        })
+                                        .await;
+                                }
+                            });
+                        }
+                    }
                     Some(SessionCommand::SetRecording(active)) => {
                         if let Some(http) = http_client.clone() {
                             let tx = update_tx.clone();
@@ -2382,10 +3388,18 @@ async fn run_background_session(
                     }
                 }
             }
-            mic = mic_rx.recv() => {
-                if let Some(opus) = mic {
-                    let _ = transport.send_mic_opus(opus).await;
+            Some(fb) = feedback_rx.recv() => {
+                match fb {
+                    DecodeFeedback::FrameAck { frame_id, decode_ms } => {
+                        let _ = transport.send_frame_ack(frame_id, decode_ms).await;
+                    }
+                    DecodeFeedback::RequestKeyframe => {
+                        let _ = transport.send_control(encoder::request_keyframe()).await;
+                    }
                 }
+            }
+            Some(opus) = mic_rx.recv() => {
+                let _ = transport.send_mic_opus(opus).await;
             }
         }
     }
@@ -2628,13 +3642,13 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
         let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
-        let (_video_tx, video_rx) = mpsc::channel::<DecodedFrame>(4);
+        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
             mic_tx,
             update_rx,
-            video_rx,
+            latest_video,
         });
         front.active_sealskin_session_id = Some("sess-42".to_owned());
         front.mode = FrontMode::Streaming;
@@ -2642,12 +3656,16 @@ mod tests {
         front.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
         front.ui.state.hub.transition.origin_rect =
             selkies_ui::contract::Rect::new(40, 80, 320, 180);
+        let mut frame_pixels = vec![0u8; 1920 * 1080 * 4];
+        for px in frame_pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[32, 160, 224, 255]);
+        }
         front.latest_video = Some(DecodedFrame {
             width: 1920,
             height: 1080,
             stride: 1920 * 4,
-            format: selkies_client_core::decode::PixelFormat::Rgba8,
-            pixels: vec![0u8; 1920 * 1080 * 4],
+            format: PixelFormat::Rgba8,
+            pixels: frame_pixels,
             frame_id: 7,
             pts_us: 0,
             backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
@@ -2672,7 +3690,17 @@ mod tests {
             "sess-42"
         );
 
-        // Verify `kr` release was queued and cursor grab was released.
+        // Verify `return_to_hub` immediately seeds a downscaled preview from `latest_video`.
+        let (_, seeded) = front
+            .ui
+            .state
+            .hub_session_preview("sess-42")
+            .expect("return_to_hub should immediately seed hub session preview");
+        assert_eq!((seeded.width, seeded.height), (640, 360));
+        assert_eq!(seeded.rgba.len(), 640 * 360 * 4);
+        assert_eq!(&seeded.rgba[..4], &[32, 160, 224, 255]);
+
+        // Verify `kr` release was queued, cursor grab was released, and default cursor restored.
         assert!(matches!(
             cmd_rx.try_recv(),
             Ok(SessionCommand::SendControl(ref verb)) if verb == "kr"
@@ -2683,6 +3711,10 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, WindowAction::SetGrab(false)))
         );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default)
+        )));
 
         // Resuming via `UiCommand::SetInputOwnership(Streaming)` switches back with ZoomIn.
         front.execute_ui_command(UiCommand::SetInputOwnership(InputOwnership::Streaming));
@@ -2708,29 +3740,39 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
         let (_update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
-        let (video_tx, video_rx) = mpsc::channel::<DecodedFrame>(4);
+        let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
             mic_tx,
             update_rx,
-            video_rx,
+            latest_video: Arc::clone(&latest_video),
         });
 
-        video_tx
-            .try_send(DecodedFrame {
-                width: 1920,
-                height: 1080,
-                stride: 1920 * 4,
-                format: selkies_client_core::decode::PixelFormat::Rgba8,
-                pixels: vec![0u8; 1920 * 1080 * 4],
-                frame_id: 1,
-                pts_us: 0,
-                backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
-            })
-            .expect("enqueue frame");
+        // Write an older frame then overwrite with the newest frame to verify latest-slot behavior.
+        *latest_video.lock() = Some(DecodedFrame {
+            width: 640,
+            height: 360,
+            stride: 640 * 4,
+            format: PixelFormat::Rgba8,
+            pixels: vec![0u8; 640 * 360 * 4],
+            frame_id: 1,
+            pts_us: 0,
+            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+        });
+        *latest_video.lock() = Some(DecodedFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: PixelFormat::Rgba8,
+            pixels: vec![0u8; 1920 * 1080 * 4],
+            frame_id: 2,
+            pts_us: 0,
+            backend: selkies_client_core::decode::DecoderBackend::SoftwareOpenH264,
+        });
 
         assert!(front.poll_session_events());
+        assert_eq!(front.latest_video.as_ref().map(|f| f.frame_id), Some(2));
         assert_eq!(front.topology.primary().physical_width, 1920);
         assert_eq!(front.topology.primary().physical_height, 1080);
 
@@ -2741,5 +3783,201 @@ mod tests {
             .expect("map window center");
         assert!((center.stream_x - 960).abs() <= 1);
         assert!((center.stream_y - 540).abs() <= 1);
+    }
+
+    #[test]
+    fn parse_remote_cursor_update_decodes_png_clamps_hotspots_and_handles_hidden() {
+        let cursor_png =
+            encode_test_png(4, 3, PngColorType::Rgba, &[255, 0, 128, 255].repeat(4 * 3));
+        let b64 = BASE64_STANDARD.encode(&cursor_png);
+
+        // Valid JSON with out-of-bounds positive hotspot gets clamped to (width - 1, height - 1).
+        let payload = json!({
+            "curdata": b64,
+            "width": 4,
+            "height": 3,
+            "hotx": 99,
+            "hoty": 42,
+            "handle": 12345u64
+        })
+        .to_string();
+        let parsed = parse_remote_cursor_update(&payload).expect("parse valid cursor JSON");
+        assert_eq!(
+            parsed,
+            RemoteCursorUpdate::Custom {
+                handle: 12345,
+                width: 4,
+                height: 3,
+                hot_x: 3,
+                hot_y: 2,
+                rgba: [255, 0, 128, 255].repeat(4 * 3),
+            }
+        );
+
+        // Defensively accepts optional "cursor," prefix and clamps negative hotspots to 0.
+        let prefixed = format!(
+            "cursor,{}",
+            json!({
+                "curdata": b64,
+                "width": 4,
+                "height": 3,
+                "hotx": -5,
+                "hoty": -1,
+                "handle": 77u64
+            })
+        );
+        let parsed_prefixed =
+            parse_remote_cursor_update(&prefixed).expect("parse prefixed cursor payload");
+        assert!(matches!(
+            parsed_prefixed,
+            RemoteCursorUpdate::Custom {
+                handle: 77,
+                width: 4,
+                height: 3,
+                hot_x: 0,
+                hot_y: 0,
+                ..
+            }
+        ));
+
+        // Empty curdata maps to Hidden.
+        let hidden = parse_remote_cursor_update(
+            r#"{"curdata":"","width":0,"height":0,"hotx":0,"hoty":0,"handle":0}"#,
+        )
+        .expect("parse hidden cursor");
+        assert_eq!(hidden, RemoteCursorUpdate::Hidden);
+
+        // Oversized (> 512px) cursor bitmap is rejected cleanly.
+        let oversized_png = encode_test_png(513, 1, PngColorType::Rgba, &vec![0u8; 513 * 4]);
+        let oversized_json = json!({
+            "curdata": BASE64_STANDARD.encode(&oversized_png),
+            "width": 513,
+            "height": 1,
+            "hotx": 0,
+            "hoty": 0,
+            "handle": 9u64
+        })
+        .to_string();
+        assert!(parse_remote_cursor_update(&oversized_json).is_err());
+    }
+
+    #[test]
+    fn decode_image_to_rgba8_unwraps_json_data_uri_payloads() {
+        let jpeg = encode_test_solid_jpeg_8x8();
+        let jpeg_uri = format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&jpeg));
+        let wrapped_jpeg = json!({ "image": jpeg_uri }).to_string();
+        let (jw, jh, jrgba) =
+            decode_image_to_rgba8(wrapped_jpeg.as_bytes()).expect("decode JSON-wrapped JPEG");
+        assert_eq!((jw, jh), (8, 8));
+        assert_eq!(jrgba.len(), 8 * 8 * 4);
+        assert!(jrgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        let png = encode_test_png(2, 1, PngColorType::Rgb, &[11, 22, 33, 44, 55, 66]);
+        let png_uri = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&png));
+        let wrapped_screenshot = json!({ "screenshot": png_uri }).to_string();
+        let (pw, ph, prgba) = decode_image_to_rgba8(wrapped_screenshot.as_bytes())
+            .expect("decode JSON-wrapped screenshot PNG");
+        assert_eq!((pw, ph), (2, 1));
+        assert_eq!(prgba, vec![11, 22, 33, 255, 44, 55, 66, 255]);
+
+        let wrapped_data = json!({ "data": BASE64_STANDARD.encode(&png) }).to_string();
+        let (dw, dh, drgba) = decode_image_to_rgba8(wrapped_data.as_bytes())
+            .expect("decode JSON-wrapped raw base64 PNG");
+        assert_eq!((dw, dh), (2, 1));
+        assert_eq!(drgba, vec![11, 22, 33, 255, 44, 55, 66, 255]);
+
+        // Invalid JSON image wrapper fails cleanly.
+        assert!(decode_image_to_rgba8(br#"{"other":"value"}"#).is_err());
+    }
+
+    #[test]
+    fn apps_channel_parses_yaml_catalog_system_actions_and_incremental_jobs() {
+        let yaml = "\
+include:
+  - name: firefox
+    full_name: \"Firefox\"
+    icon: firefox.png
+    description: Fast web browser
+    category: Network
+  - name: hidden
+    full_name: Hidden
+    icon: hidden.png
+    disabled: true
+";
+        let records = parse_apps_catalog_yaml(yaml);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "firefox");
+        assert_eq!(records[0].full_name, "Firefox");
+        assert_eq!(records[0].category, "Network");
+        assert_eq!(records[0].icon, "firefox.png");
+
+        let dir = TempDirGuard::new("apps-channel");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+
+        assert!(front.apply_session_update(SessionUpdate::AppsCatalogLoaded(Ok(records))));
+        assert_eq!(front.ui.state.apps.entries.len(), 1);
+        assert!(!front.ui.state.apps.entries[0].installed);
+
+        let state_msg = format!(
+            "system,{}",
+            json!({
+                "action": format!(
+                    "apps_state,{}",
+                    json!({
+                        "installed": ["firefox", "vlc"],
+                        "jobs": [{
+                            "id": 7,
+                            "app": "vlc",
+                            "op": "install",
+                            "state": "running",
+                            "phase": "download",
+                            "progress": 50,
+                            "lines": ["fetching vlc"],
+                            "current": "50%"
+                        }]
+                    })
+                )
+            })
+        );
+        assert!(front.apply_session_update(SessionUpdate::ControlText(state_msg)));
+        assert_eq!(front.ui.state.apps.entries.len(), 2);
+        assert!(front.ui.state.apps.entries[0].installed);
+        assert_eq!(
+            front.ui.state.apps.entries[1].running_job.as_deref(),
+            Some("install (running)")
+        );
+        assert_eq!(front.ui.state.apps.jobs.len(), 1);
+        assert_eq!(front.ui.state.apps.jobs[0].progress, Some(0.5));
+
+        let job_update = format!(
+            "system,{}",
+            json!({
+                "action": format!(
+                    "apps_job,{}",
+                    json!({
+                        "id": 7,
+                        "app": "vlc",
+                        "state": "done",
+                        "code": 0,
+                        "append": ["installed ok"],
+                        "current": ""
+                    })
+                )
+            })
+        );
+        assert!(front.apply_session_update(SessionUpdate::ControlText(job_update)));
+        assert_eq!(front.ui.state.apps.jobs[0].state, "done");
+        assert_eq!(front.ui.state.apps.jobs[0].code, Some(0));
+        assert_eq!(
+            front.ui.state.apps.jobs[0].lines,
+            vec!["fetching vlc".to_owned(), "installed ok".to_owned()]
+        );
+        assert_eq!(front.ui.state.apps.entries[1].running_job, None);
     }
 }

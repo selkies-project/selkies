@@ -396,6 +396,130 @@ impl SelkiesHttpClient {
         Ok(())
     }
 
+    /// Fetches the apps catalog YAML document either from a server-published remote `http(s)://`
+    /// URL (without attaching session credentials) or from the session's local
+    /// `GET /api/apps/metadata.yml` endpoint (with session auth).
+    pub async fn fetch_apps_catalog_yaml(
+        &self,
+        remote_catalog_url: Option<&str>,
+    ) -> Result<String> {
+        let bytes = if let Some(remote) = remote_catalog_url
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        {
+            let url = Url::parse(remote).map_err(|e| {
+                ClientCoreError::InvalidUrl(format!("invalid apps_catalog URL {remote:?}: {e}"))
+            })?;
+            Self::send_public_get(&url, MAX_JSON_RESPONSE_BYTES).await?
+        } else {
+            let url = self.api_url("/api/apps/metadata.yml")?;
+            self.send_bytes(
+                Method::GET,
+                &url,
+                None,
+                Bytes::new(),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await?
+        };
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| ClientCoreError::Http(format!("apps catalog YAML is not UTF-8: {e}")))
+    }
+
+    /// Fetches one catalog application icon either from `<remote_catalog_base>/img/<icon_name>`
+    /// (without session credentials) or from the session's local `GET /api/apps/img/<icon_name>`.
+    pub async fn fetch_apps_icon(
+        &self,
+        remote_catalog_url: Option<&str>,
+        icon_name: &str,
+    ) -> Result<Bytes> {
+        let clean = icon_name.trim();
+        if clean.is_empty()
+            || clean == "."
+            || clean == ".."
+            || clean.contains('/')
+            || clean.contains('\\')
+            || clean.contains('?')
+            || clean.contains('#')
+        {
+            return Err(ClientCoreError::InvalidUrl(format!(
+                "invalid app icon filename: {icon_name:?}"
+            )));
+        }
+        if let Some(remote) = remote_catalog_url
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        {
+            let base = Url::parse(remote).map_err(|e| {
+                ClientCoreError::InvalidUrl(format!("invalid apps_catalog URL {remote:?}: {e}"))
+            })?;
+            let encoded = percent_encode_upload_path(clean);
+            let url = base.join(&format!("img/{encoded}")).map_err(|e| {
+                ClientCoreError::InvalidUrl(format!("failed to resolve app icon URL: {e}"))
+            })?;
+            Self::send_public_get(&url, MAX_JSON_RESPONSE_BYTES).await
+        } else {
+            let mut url = self.api_url("/api/apps/img")?;
+            url.path_segments_mut()
+                .map_err(|()| ClientCoreError::InvalidUrl("cannot modify URL path".to_owned()))?
+                .push(clean);
+            self.send_bytes(
+                Method::GET,
+                &url,
+                None,
+                Bytes::new(),
+                &[],
+                MAX_JSON_RESPONSE_BYTES,
+            )
+            .await
+        }
+    }
+
+    /// Performs an unauthenticated `GET` against a third-party `http(s)://` URL using system root
+    /// certificates so session tokens and cookies are never sent to external catalog hosts.
+    async fn send_public_get(url: &Url, max_response_bytes: usize) -> Result<Bytes> {
+        let host = url.host_str().unwrap_or("localhost");
+        let tls_cfg = build_rustls_client_config(&crate::types::TlsPolicy::SystemRoots, host)?;
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config((*tls_cfg).clone())
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http);
+        let client: Client<HttpsConnector<HttpConnector>, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(https);
+        let uri: http::Uri = url
+            .as_str()
+            .parse()
+            .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid HTTP URI {url}: {e}")))?;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| ClientCoreError::Http(format!("failed to construct HTTP request: {e}")))?;
+        let response = client
+            .request(request)
+            .await
+            .map_err(|e| ClientCoreError::Http(format!("HTTP request to {url} failed: {e}")))?;
+        let status = response.status();
+        let collected = Limited::new(response.into_body(), max_response_bytes)
+            .collect()
+            .await
+            .map_err(|e| {
+                ClientCoreError::Http(format!("failed to read HTTP response from {url}: {e}"))
+            })?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(ClientCoreError::Http(format!(
+                "HTTP {} from {url}",
+                status.as_u16()
+            )));
+        }
+        Ok(collected)
+    }
+
     /// Resolves a Selkies `/api/...` route under the client's normalized base URL and subfolder
     /// prefix.
     fn api_url(&self, route: &str) -> Result<Url> {

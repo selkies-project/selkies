@@ -920,10 +920,14 @@ impl SealSkinClient {
     }
 
     /// Fetches a session thumbnail/screenshot image via `GET /api/sessions/{session_id}/screenshot`.
+    ///
+    /// Supports both raw binary image responses (JPEG/PNG) and SealSkin JSON responses wrapping a
+    /// base64 or `data:<mime>;base64,...` image string under `"image"`, `"screenshot"`, or `"data"`.
     pub async fn session_screenshot(&self, session_id: &str) -> Result<Bytes> {
         let segment = validate_path_segment("session_id", session_id)?;
         let route = format!("/api/sessions/{segment}/screenshot");
-        self.request_binary(Method::GET, &route).await
+        let raw = self.request_binary(Method::GET, &route).await?;
+        decode_screenshot_payload(raw)
     }
 
     /// Lists user persistent home directories via `GET /api/homedirs`.
@@ -1522,6 +1526,43 @@ fn is_launch_failed_status(status: &str) -> bool {
     )
 }
 
+/// Unwraps a SealSkin session screenshot response into raw image bytes.
+///
+/// If the trimmed body begins with `{`, parses it as JSON, extracts the `"image"`, `"screenshot"`,
+/// or `"data"` string field, strips any `data:<mime>;base64,` prefix, and base64-decodes it.
+/// Non-JSON binary payloads (such as raw PNG or JPEG bytes) are returned unchanged.
+fn decode_screenshot_payload(raw: Bytes) -> Result<Bytes> {
+    if raw.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+        return Ok(raw);
+    }
+
+    let value: serde_json::Value = serde_json::from_slice(&raw)?;
+    let encoded = ["image", "screenshot", "data"]
+        .into_iter()
+        .find_map(|key| value.get(key).and_then(serde_json::Value::as_str))
+        .ok_or_else(|| {
+            SealSkinError::Protocol(
+                "session screenshot JSON missing `image`, `screenshot`, or `data` string field"
+                    .to_owned(),
+            )
+        })?;
+    let trimmed = encoded.trim();
+    let payload = trimmed
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .filter(|(meta, _)| {
+            let lower = meta.to_ascii_lowercase();
+            lower.ends_with(";base64") || lower.contains(";base64;")
+        })
+        .map_or(trimmed, |(_, data)| data)
+        .trim();
+
+    let decoded = BASE64.decode(payload).map_err(|err| {
+        SealSkinError::Protocol(format!("invalid base64 session screenshot payload: {err}"))
+    })?;
+    Ok(Bytes::from(decoded))
+}
+
 /// Extracts a bounded UTF-8 diagnostic snippet from an HTTP error response body.
 fn body_snippet(body: &[u8]) -> String {
     let slice = &body[..body.len().min(256)];
@@ -1674,6 +1715,118 @@ mod tests {
             .await
             .expect("fetch valid logo asset");
         assert_eq!(&fetched[..], b"\x89PNG\r\n\x1a\nlogo");
+        server.await.expect("server ok");
+    }
+
+    #[test]
+    fn decode_screenshot_payload_unwraps_json_data_uris_and_passes_raw_images() {
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\xFF\xD9";
+        let b64_jpeg = BASE64.encode(jpeg_bytes);
+
+        let json_image = Bytes::from(format!(
+            r#"{{"image":"data:image/jpeg;base64,{b64_jpeg}"}}"#
+        ));
+        let unwrapped = decode_screenshot_payload(json_image).expect("unwrap data URI image JSON");
+        assert_eq!(&unwrapped[..], jpeg_bytes);
+
+        let json_screenshot = Bytes::from(format!(
+            r#"  {{"screenshot": " data:image/png;base64, {} "}}  "#,
+            BASE64.encode(b"\x89PNG\r\n\x1a\nSHOT")
+        ));
+        let unwrapped_png =
+            decode_screenshot_payload(json_screenshot).expect("unwrap screenshot field JSON");
+        assert_eq!(&unwrapped_png[..], b"\x89PNG\r\n\x1a\nSHOT");
+
+        let json_plain_b64 = Bytes::from(format!(r#"{{"data":"{b64_jpeg}"}}"#));
+        let unwrapped_plain =
+            decode_screenshot_payload(json_plain_b64).expect("unwrap data field base64");
+        assert_eq!(&unwrapped_plain[..], jpeg_bytes);
+
+        let raw_png = Bytes::from_static(b"\x89PNG\r\n\x1a\nRAW");
+        assert_eq!(
+            decode_screenshot_payload(raw_png.clone()).expect("pass raw PNG"),
+            raw_png
+        );
+
+        let raw_jpeg = Bytes::from_static(jpeg_bytes);
+        assert_eq!(
+            decode_screenshot_payload(raw_jpeg.clone()).expect("pass raw JPEG"),
+            raw_jpeg
+        );
+
+        let missing_field = Bytes::from_static(br#"{"status":"ok"}"#);
+        assert!(matches!(
+            decode_screenshot_payload(missing_field),
+            Err(SealSkinError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_screenshot_handles_json_data_uri_and_raw_binary_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind screenshot loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\xFF\xD9";
+        let png_bytes = b"\x89PNG\r\n\x1a\nSHOT";
+        let json_body = format!(
+            r#"{{"image":"data:image/jpeg;base64,{}"}}"#,
+            BASE64.encode(jpeg_bytes)
+        );
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept tcp");
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.expect("read http req");
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if idx == 0 {
+                    assert!(
+                        req_text.starts_with("GET /api/sessions/sess-json/screenshot HTTP/1.1\r\n"),
+                        "unexpected request 0: {req_text}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        json_body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.expect("write hdr");
+                    stream
+                        .write_all(json_body.as_bytes())
+                        .await
+                        .expect("write json body");
+                } else {
+                    assert!(
+                        req_text.starts_with("GET /api/sessions/sess-raw/screenshot HTTP/1.1\r\n"),
+                        "unexpected request 1: {req_text}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.expect("write hdr");
+                    stream
+                        .write_all(png_bytes)
+                        .await
+                        .expect("write binary body");
+                }
+            }
+        });
+
+        let profile = ServerProfile::new("Loopback", format!("http://{addr}"));
+        let client = SealSkinClient::new(profile).expect("build client");
+
+        let from_json = client
+            .session_screenshot("sess-json")
+            .await
+            .expect("fetch JSON screenshot");
+        assert_eq!(&from_json[..], jpeg_bytes);
+
+        let from_raw = client
+            .session_screenshot("sess-raw")
+            .await
+            .expect("fetch raw PNG screenshot");
+        assert_eq!(&from_raw[..], png_bytes);
+
         server.await.expect("server ok");
     }
 }
