@@ -39,15 +39,23 @@ import { DesktopColorScheme } from "@/panels/appearance";
 import { HideOnBlur } from "@/panels/hide-on-blur";
 import { hostMonitorPanels } from "@/panels/host-monitors";
 
+/** What draws the dashboard in a layout's place; `onFail` has the layout back where it does not start. */
+export type InterfaceComponent = React.ComponentType<{ onFail: () => void }>;
+
+/** What `App` hands on of it. */
+interface InterfaceProps {
+  interface?: InterfaceComponent;
+}
+
 /** The notices, unless the interface the server chose is there and draws them (`rust-ui/interface.tsx`). */
-function Spoken({ interface: Interface }: Pick<AppProps, "interface">) {
+function Spoken({ interface: Interface }: InterfaceProps) {
   const d = useDashboard();
   const drawn = Interface && d.renderable.chrome && (!d.isViewer || d.isViewShare);
   return drawn ? null : <PageNotices />;
 }
 
 /** The layout and what sits beside it, read from the shared state. */
-function Chrome({ interface: Interface }: Pick<AppProps, "interface">) {
+function Chrome({ interface: Interface, onFail }: InterfaceProps & { onFail: () => void }) {
   const d = useDashboard();
   // Mirrored on the document so the surface tokens tint (`index.css` rules)
   // ahead of whichever panel the layout draws next.
@@ -62,7 +70,7 @@ function Chrome({ interface: Interface }: Pick<AppProps, "interface">) {
   if (Interface) {
     return (
       <>
-        <Interface />
+        <Interface onFail={onFail} />
         {d.isViewer && <ViewerControls />}
         {monitors && d.dialog === "displays" && !d.isViewer && !d.isViewShare && <monitors.Manager open onClose={d.closeDialog} />}
       </>
@@ -87,7 +95,7 @@ interface AppProps {
   /** Element the dashboard chrome is portaled into. */
   dashboardRoot: Element;
   /** What draws the dashboard in place of a layout, where the server chose the Rust interface. */
-  interface?: React.ComponentType;
+  interface?: InterfaceComponent;
   /** Whether the server chose that interface and it did not load. */
   missesInterface?: boolean;
 }
@@ -95,11 +103,14 @@ interface AppProps {
 /** Wraps the chrome in the providers every panel relies on. */
 export default function App({ dashboardRoot, interface: Interface, missesInterface = false }: AppProps) {
   const monitors = hostMonitorPanels();
+  const [failed, setFailed] = React.useState(missesInterface);
+  const drawn = failed ? undefined : Interface;
+  const onFail = React.useCallback(() => { setFailed(true); }, []);
   // Every panel listens to the core by now, its effects having run ahead of this one.
   React.useEffect(() => { delete window.__SELKIES_EARLY__; }, []);
   React.useEffect(() => {
-    if (missesInterface) toast.warning(t("notifications.interfaceNotLoaded"), { duration: 15_000 });
-  }, [missesInterface]);
+    if (failed) toast.warning(t("notifications.interfaceNotLoaded"), { duration: 15_000 });
+  }, [failed]);
   return (
     <ThemeProvider defaultTheme="system" storageKey="theme">
       <DesktopColorScheme />
@@ -107,10 +118,10 @@ export default function App({ dashboardRoot, interface: Interface, missesInterfa
       <DashboardProvider>
         <SettingsProvider>
           <TooltipProvider>
-            {ReactDOM.createPortal(<><Chrome interface={Interface} />{monitors && <monitors.Grid />}</>, dashboardRoot)}
+            {ReactDOM.createPortal(<><Chrome interface={drawn} onFail={onFail} />{monitors && <monitors.Grid />}</>, dashboardRoot)}
             <Notices />
             <FileDialogPrompt />
-            <Spoken interface={Interface} />
+            <Spoken interface={drawn} />
           </TooltipProvider>
         </SettingsProvider>
       </DashboardProvider>

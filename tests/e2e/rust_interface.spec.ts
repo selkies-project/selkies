@@ -9,7 +9,8 @@
 // is stored and sent as the dashboard stores and sends it and is there again
 // after a reload, what the server locks is not offered, files are listed,
 // found by typing, and put in new folders, and a viewer is offered nothing of
-// the session's. The interface is one canvas, so a control is found through
+// the session's. Where its module does not load the usual dashboard comes up.
+// The interface is one canvas, so a control is found through
 // the interface's own agent (`window.__selkiesUiAgent`) and pressed where it
 // is, with the browser's own pointer.
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -276,6 +277,28 @@ async function phone(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Without its module the page has the usual dashboard, and says so. */
+async function missing(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-missing');
+    const { url } = await host.start({ label: 'missing', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
+        await ctx.route('**/selkies_ui_wasm.wasm', (route) => route.fulfill({ status: 404 }));
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        await video(page, 'websockets');
+        res.check('the usual dashboard is there', await until(async () => await page.locator('.edge-button, .toolbar, .sidebar').count() > 0));
+        res.check('and nothing of the interface', await page.locator('#selkies-rust-ui-canvas').count() === 0);
+        res.check('the user is told', await until(async () => await page.getByText('did not load').count() > 0));
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** A view-only page draws the interface with nothing of the session's in it. */
 async function viewer(host: Host): Promise<Checks> {
     const res = new Checks('rust-interface-viewer');
@@ -383,6 +406,15 @@ for (const most of [2, 4]) {
         }
     });
 }
+
+test('missing', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await missing(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
 
 test('viewer', async () => {
     const host = new Host(suiteOf(import.meta.filename));

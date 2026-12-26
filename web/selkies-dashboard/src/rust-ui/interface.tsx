@@ -21,8 +21,11 @@ import { PageNotices } from "@/panels/notices";
 import { usePageNotices } from "./page-notices";
 import { mountRustUi, type MountedRustUi } from "./mount";
 
-/** Mounts the interface and hands it the state after every render. */
-export default function RustInterface() {
+/**
+ * Mounts the interface and hands it the state after every render.
+ * @param props `onFail` is told where it does not start.
+ */
+export default function RustInterface({ onFail }: { onFail: () => void }) {
   const place = React.useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = React.useState<MountedRustUi | null>(null);
   const [open, setOpen] = React.useState(false);
@@ -50,12 +53,15 @@ export default function RustInterface() {
       }
       held = made;
       setMounted(made);
-    }).catch((err: unknown) => { console.error("The Rust interface did not start:", err); });
+    }).catch((err: unknown) => {
+      console.error("The Rust interface did not start:", err);
+      if (!gone) onFail();
+    });
     return () => {
       gone = true;
       held?.dispose();
     };
-  }, []);
+  }, [onFail]);
 
   // The interface tells apart what changed; a render without a change costs it a comparison.
   React.useEffect(() => { mounted?.update(session); });
@@ -67,7 +73,7 @@ export default function RustInterface() {
       </div>
       {/* Kept while it is not seen, so that it is where it was dragged to once the interface shuts. */}
       <div hidden={open}><VirtualKeyboardButton /></div>
-      {/* Until the interface is there to draw them, and where it does not start at all. */}
+      {/* Until the interface is there to draw them. */}
       {!mounted && <PageNotices />}
     </>
   );
