@@ -4,11 +4,15 @@
 #
 # Prove the native client's program for Windows on a machine that has none of the tools it was built
 # with: it says its version and answers its interface's checks into a pipe, states its product and
-# publisher, and puts its window up without a console beside it.
+# publisher, and puts its window up without a console beside it. Then the installer puts it in for
+# this user, without taking selkies:// links unless they are asked for, is upgraded with that choice
+# kept, refuses to go back, and is removed with nothing left behind.
 #
-# Usage: verify-client.ps1 <the program> [<picture of the screen>]
-param([Parameter(Mandatory)][string]$Program, [string]$Picture)
+# Usage: verify-client.ps1 <folder of the program and the installer> <folder of a later installer>
+#                          [<picture of the screen>]
+param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later, [string]$Picture)
 $ErrorActionPreference = 'Stop'
+$Program = (Get-Item "$Media/*.exe").FullName
 
 function Assert([bool]$holds, [string]$what) {
     if (-not $holds) { throw "not so: $what" }
@@ -48,3 +52,38 @@ try {
 finally {
     if (-not $client.HasExited) { $client.Kill() }
 }
+
+$folder = Join-Path $env:LOCALAPPDATA 'Programs\Selkies Client'
+$shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Selkies Client.lnk'
+$links = 'HKCU:\Software\Classes\selkies'
+$first = (Get-Item "$Media/*.msi").FullName
+$second = (Get-Item "$Later/*.msi").FullName
+$log = "$data-msi.log"
+
+# Run Windows Installer without a dialog, and show its log where it ends with another code
+function Invoke-Installer([string]$arguments, [int]$expected = 0) {
+    $run = Start-Process msiexec.exe "$arguments /qn /l*v `"$log`"" -Wait -PassThru
+    if ($run.ExitCode -ne $expected) { Get-Content $log | Select-Object -Last 200 | Write-Host }
+    Assert ($run.ExitCode -eq $expected) "msiexec $arguments ends with $expected (it was $($run.ExitCode))"
+}
+function Assert-Gone {
+    foreach ($left in $folder, $shortcut, $links, 'HKCU:\Software\Selkies\Client') {
+        Assert (-not (Test-Path $left)) "$left is gone"
+    }
+}
+
+Invoke-Installer "/i `"$first`""
+Assert ((Test-Path "$folder\selkies-client.exe") -and (Test-Path $shortcut)) 'the program and its shortcut are there'
+Assert (-not (Test-Path $links)) 'nobody asked for the links'
+Invoke-Installer "/x `"$first`""
+Assert-Gone
+Invoke-Installer "/i `"$first`" ADDLOCAL=ALL"
+$command = "`"$folder\selkies-client.exe`" --open-url `"%1`""
+Assert ((Get-ItemPropertyValue "$links\shell\open\command" '(default)') -eq $command) "links open with $command"
+Assert ((Get-ItemPropertyValue $links 'URL Protocol') -eq '') 'and are marked as links'
+Invoke-Installer "/i `"$second`""
+Assert ((Get-ItemPropertyValue "$links\shell\open\command" '(default)') -eq $command) 'and still do after an upgrade'
+Invoke-Installer "/i `"$first`"" 1603
+Assert (Test-Path "$folder\selkies-client.exe") 'an older version is refused and changes nothing'
+Invoke-Installer "/x `"$second`""
+Assert-Gone

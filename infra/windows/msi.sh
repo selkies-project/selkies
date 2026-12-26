@@ -12,6 +12,10 @@
 # that reach the elevated half of an installation, so both are written into the
 # finished tables.
 #
+# Where the directory holds the native client, which build.sh makes in place of the
+# server's programs, the installer is selkies-client-<version>-x86_64.msi
+# (selkies-client.wxs), which needs neither.
+#
 # The folder `driver` in the directory, where build.sh made one, is the signed
 # package of the gamepad driver, which the installer then offers. Without one, as
 # in every release, the installer has nothing of it.
@@ -25,6 +29,13 @@ HERE="$(dirname "$(readlink -f "$0")")"
 # Windows Installer compares three numbers and takes no suffix
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+)((a|b|rc)[0-9]+|\.(post|dev)[0-9]+)?$/\1/p')"
 [ -n "${NUMBERS}" ] || { echo "msi.sh: ${VERSION} is not a version (1.2.3, 2.0.0rc0)" >&2; exit 1; }
+if [ -f "${DIR}/selkies-client.exe" ]; then
+    MSI="${DIR}/selkies-client-${VERSION}-x86_64.msi"
+    wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D "Files=${DIR}" \
+        --output "${MSI}" "${HERE}/selkies-client.wxs"
+    echo "${MSI}"
+    exit
+fi
 MSI="${DIR}/selkies-${VERSION}-x86_64.msi"
 
 # wixl passes over the conditions of the WiX language, so the parts are marked
