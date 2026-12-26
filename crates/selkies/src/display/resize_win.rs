@@ -97,12 +97,18 @@ pub async fn ensure_mode(res_str: &str, refresh: Option<f64>) -> bool {
 pub async fn refresh_output_mode(refresh: Option<f64>) {
     let result = tokio::task::spawn_blocking(move || {
         if let Some(hz) = refresh {
-            let _turn = super::win32_display::KEEPER.lock();
-            let outputs = super::win32_display::outputs();
-            let own =
-                |output: &&super::win32_display::Output| super::sudovda_device::owns(&output.name);
-            if let Some(own) = outputs.iter().find(own) {
-                super::sudovda_device::fit_primary(own.width, own.height, refresh);
+            use super::sudovda_device::{fit_primary, owns, owns_as_primary};
+            use super::win32_display::{KEEPER, fit_second_display};
+            let _turn = KEEPER.lock();
+            let (primary, second): (Vec<_>, Vec<_>) = super::win32_display::outputs()
+                .into_iter()
+                .filter(|output| owns(&output.name))
+                .partition(|output| owns_as_primary(&output.name));
+            if let Some(own) = primary.first() {
+                fit_primary(own.width, own.height, refresh);
+            }
+            if let Some(second) = second.first() {
+                fit_second_display(Some((second.width, second.height)), refresh);
             }
             for output in super::win32_display::outputs() {
                 super::win32_display::set_mode(
@@ -248,7 +254,12 @@ pub async fn apply_extended_layout(
     if layouts.len() == 1
         && let Some(primary) = layouts.get("primary").copied()
     {
-        let _ = tokio::task::spawn_blocking(super::win32_display::leave_clone_topology).await;
+        let _ = tokio::task::spawn_blocking(|| {
+            let _turn = super::win32_display::KEEPER.lock();
+            super::win32_display::leave_clone_topology();
+            super::win32_display::fit_second_display(None, None);
+        })
+        .await;
         let request = format!("{}x{}", primary.w, primary.h);
         let Some((width, height)) = resize_display(&request, refresh, None).await else {
             return false;

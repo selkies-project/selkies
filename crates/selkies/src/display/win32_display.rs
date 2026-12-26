@@ -35,6 +35,9 @@ use windows::core::PCWSTR;
 use super::{Layout, Layouts};
 use crate::input::windows_link::input_is_out_of_reach;
 
+/// The key of the second display, whose monitor is the first after the primary.
+const SECOND_DISPLAY: &str = "display2";
+
 /// How often [`keep_layout`] looks at the displays.
 const LAYOUT_LOOK: Duration = Duration::from_secs(1);
 
@@ -537,7 +540,8 @@ pub fn output_layout(display_id: &str) -> Option<Layout> {
 /// Apply `layouts` to the Windows monitors their keys name. Each layout's key is a logical
 /// display id (`primary` is the primary monitor, `display2` the second, and `displayN` the
 /// Nth) or a Win32 device name; its rectangle is `(x, y, w, h)` in desktop coordinates.
-/// The primary is a monitor of its size where SudoVDA makes one (`sudovda_device`).
+/// The primary is a monitor of its size where SudoVDA makes one (`sudovda_device`), and so is the
+/// second display where the host has no monitor for it.
 /// Dynamic outputs ([`is_dynamic_output`]) take the fitted advertised mode and position and report
 /// their realized rectangle back in `layouts`; physical outputs are never moved or mode-set
 /// and report the geometry Windows already has them at.
@@ -547,6 +551,8 @@ pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
     if let Some(primary) = layouts.get(crate::core::PRIMARY_DISPLAY) {
         super::sudovda_device::fit_primary(primary.w, primary.h, refresh);
     }
+    let second = layouts.get(SECOND_DISPLAY);
+    fit_second_display(second.map(|second| (second.w, second.h)), refresh);
     let outputs = outputs();
     if outputs.is_empty() || layouts.is_empty() {
         return false;
@@ -600,6 +606,33 @@ pub fn apply_layout(layouts: &mut Layouts, refresh: Option<f64>) -> bool {
         announce_change();
     }
     all_ok
+}
+
+/// Whether the second display's monitor is this server's to make, or made by it: the host has none
+/// but the primary.
+fn second_is_to_be_made(outputs: &[Output]) -> bool {
+    layout_monitor(outputs, SECOND_DISPLAY)
+        .is_none_or(|output| super::sudovda_device::owns(&output.name))
+}
+
+/// Have a monitor of the size `second` for the second display where the host has none, or take the
+/// one made for it away. Windows arranges the monitors as the user has them when one comes or goes,
+/// so the page's is made the primary display again, before anybody reads their order.
+pub(super) fn fit_second_display(second: Option<(i32, i32)>, refresh: Option<f64>) {
+    let _turn = KEEPER.lock();
+    let changed = match second {
+        Some((width, height)) => {
+            second_is_to_be_made(&outputs())
+                && super::sudovda_device::fit_second(width, height, refresh)
+        }
+        None => super::sudovda_device::remove_second(),
+    };
+    if changed
+        && VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire)
+        && let Err(error) = keep_virtual_primary()
+    {
+        warn!(target: "display", "The page's virtual monitor is not the primary display: {error}");
+    }
 }
 
 /// Leave clone topology for an extended layout when the session was duplicating displays. Windows
@@ -844,7 +877,7 @@ fn keep_virtual_primary() -> Result<(), String> {
     virtuals.retain(|output| is_dynamic_output(&output.name));
     let own = virtuals
         .iter()
-        .find(|output| super::sudovda_device::owns(&output.name));
+        .find(|output| super::sudovda_device::owns_as_primary(&output.name));
     let stands = match own {
         Some(own) => own.primary,
         None => virtuals.is_empty() || virtuals.iter().any(|output| output.primary),
@@ -932,6 +965,26 @@ mod tests {
     }
 
     /// Logical layout ids and raw Win32 names resolve to the same primary-first monitors.
+    /// A monitor the host has is shown as it is, and none is made in its place.
+    #[test]
+    fn a_second_display_is_made_only_where_the_host_has_none() {
+        let monitor = |name: &str, primary: bool| Output {
+            name: name.to_string(),
+            adapter: String::new(),
+            width: 1920,
+            height: 1080,
+            refresh: 60.0,
+            x: 0,
+            y: 0,
+            primary,
+        };
+        let primary = monitor(r"\\.\DISPLAY9", true);
+        assert!(second_is_to_be_made(&[]));
+        assert!(second_is_to_be_made(std::slice::from_ref(&primary)));
+        let desk = monitor(r"\\.\DISPLAY1", false);
+        assert!(!second_is_to_be_made(&[primary, desk]));
+    }
+
     #[test]
     fn layout_keys_resolve_to_primary_first_windows_monitors() {
         let outputs = vec![

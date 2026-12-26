@@ -198,7 +198,7 @@ The displays of a session are the host's monitors: the primary first, then those
 
 A viewer sees a display other than the primary only while a controller streams that display, and the primary at any other time. The link to a display copied for viewing or for control never holds the token of the page it was copied from.
 
-A page's size changes the mode of a virtual monitor alone, to the largest mode the driver offers that fits the page. Where [SudoVDA](windows-drivers.md#virtual-monitors) is installed, the primary display is a virtual monitor made to the size of the page, and made again as that size changes. A physical monitor keeps its mode and its place, and the page shows the whole picture with bars where the shapes differ.
+A page's size changes the mode of a virtual monitor alone, to the largest mode the driver offers that fits the page. Where [SudoVDA](windows-drivers.md#virtual-monitors) is installed, the primary display is a virtual monitor made to the size of the page, and made again as that size changes. A second display gets one of its page's size too where the host has no other monitor for it; it goes with that page. A physical monitor keeps its mode and its place, and the page shows the whole picture with bars where the shapes differ.
 
 The scale of a monitor is the one Windows' display settings give it. No program can change it for a running desktop, so the dashboard offers no interface scaling and `--scaling-dpi` has no effect.
 
