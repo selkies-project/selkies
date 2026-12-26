@@ -60,7 +60,8 @@ use selkies_ui::runtime::{CursorKind, HitResult};
     target_os = "macos",
     target_family = "wasm"
 )))]
-use selkies_ui::state::{HubTransitionKind, ModalKind};
+use selkies_ui::state::HubTransitionKind;
+use selkies_ui::state::ModalKind;
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",
@@ -1840,10 +1841,7 @@ impl ApplicationHandler for DesktopApp {
             .with_resizable(true)
             // It is shown once a screen reader can be told of it.
             .with_visible(false)
-            .with_inner_size(LogicalSize::new(
-                DEFAULT_WINDOW_WIDTH,
-                DEFAULT_WINDOW_HEIGHT,
-            ));
+            .with_inner_size(first_size(event_loop));
 
         let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
         let Some((window, renderer)) = window.zip(renderer) else {
@@ -2118,6 +2116,34 @@ fn run(mut builder: EventLoopBuilder<()>, config: DesktopLaunchConfig) -> Result
         ));
     }
     Ok(())
+}
+
+/// The size the window opens at: the default, or what the screen has where that is less. The
+/// window draws its own frame, so one that hangs over the edge has its buttons out of reach.
+fn first_size(event_loop: &ActiveEventLoop) -> LogicalSize<f64> {
+    let screen = event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next());
+    let (width, height) = screen.map_or((f64::MAX, f64::MAX), |screen| {
+        let size = screen.size().to_logical::<f64>(screen.scale_factor());
+        (size.width, size.height)
+    });
+    fit_screen(width, height)
+}
+
+/// A screen that says it has no size is one that does not know it.
+fn fit_screen(width: f64, height: f64) -> LogicalSize<f64> {
+    let within = |wanted: f64, there: f64| {
+        if there > 0.0 {
+            wanted.min(there)
+        } else {
+            wanted
+        }
+    };
+    LogicalSize::new(
+        within(DEFAULT_WINDOW_WIDTH, width),
+        within(DEFAULT_WINDOW_HEIGHT, height),
+    )
 }
 
 /// Marks a window as the program's, for the taskbar: on Linux the name of its desktop entry
@@ -2397,6 +2423,13 @@ fn map_winit_key_to_grab_and_keysym(event: &KeyEvent) -> Option<(GrabKey, u32)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_window_is_no_larger_than_the_screen() {
+        assert_eq!(fit_screen(1920.0, 1080.0), LogicalSize::new(1280.0, 800.0));
+        assert_eq!(fit_screen(1024.0, 768.0), LogicalSize::new(1024.0, 768.0));
+        assert_eq!(fit_screen(0.0, 0.0), LogicalSize::new(1280.0, 800.0));
+    }
 
     #[test]
     fn a_window_has_the_programs_icon() {
