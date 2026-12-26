@@ -77,6 +77,7 @@ pub static SUITES: &[Suite] = &[
     },
     suite("tools/audio_worklet_audit.ts", "unit", 120),
     suite("tools/audio_latency_audit.ts", "unit", 120),
+    suite("tools/audio_paths_audit.ts", "unit", 180),
     suite("tools/audio_buffer_audit.ts", "unit", 120),
     suite("tools/socket_worker_audio_audit.ts", "unit", 120),
     suite("tools/socket_worker_sent_probe_audit.ts", "unit", 120),

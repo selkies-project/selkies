@@ -8741,6 +8741,7 @@ class WorkerWebSocket {
                 // mean the same at every frame duration.
                 const samples = (ms) => Math.round(sampleRate * ms / 1000);
                 this.STEP = samples(5);
+                this.BLOCK_MAX = 1024;
                 // Every seam is smoothed over 2 ms: output fades in when priming
                 // ends, the last sample decays to silence when the queue runs
                 // dry, and what follows a cut is blended with what the cut
@@ -8773,6 +8774,16 @@ class WorkerWebSocket {
                 // The first calls that play are the page loading: how long the
                 // queue is dry among them is no measure of the path.
                 this.settling = 1000;
+                // The output device asks for its sound in blocks, each of which
+                // runs so many calls at once: the samples run on one reading of
+                // the clock, and the largest such block of late.
+                this.clock = 0;
+                this.run = 0;
+                this.block = 0;
+                // Underruns in a row at the deepest reserve, and the limit they
+                // set on it (_deepen).
+                this.futile = 0;
+                this.limit = Infinity;
                 // The server says when its silence gate closes (a bare quiet
                 // mark): what is queued then plays out at once, however short,
                 // instead of waiting for packets that are not coming, and
@@ -8811,6 +8822,8 @@ class WorkerWebSocket {
                         else if (!this.senderQuiet && !this.priming) {
                             this.trimMargin = Math.min(this.trimMargin, this.held);
                             this.cleanMargin = Math.min(this.cleanMargin, this.held);
+                            // Later than the lesser reserve covers, and heard all the same.
+                            if (this.held < this.RESERVE_MAX - this._lesser()) this.futile = 0;
                         }
                         this.senderQuiet = false;
                     }
@@ -8869,13 +8882,23 @@ class WorkerWebSocket {
                 // de-interleave into however many output channels were configured.
                 const chans = output.length;
                 const samplesPerBuffer = output[0].length;
+                const now = Date.now();
+                if (Math.abs(now - this.clock) > 1) {
+                    this.block = Math.max(this.run, this.block * 0.999);
+                    this.run = 0;
+                    this.clock = now;
+                }
+                this.run += samplesPerBuffer;
 
                 if (this.priming) {
                     // The next packet is due a packet's length after the newest,
                     // so starting now leaves the reserve once the two together
-                    // cover it and that packet.
+                    // cover it and that packet, or the rest of the block the
+                    // device asks for now, where that is more: no packet comes
+                    // before the block is out.
+                    const due = Math.max(this.frameSamples, Math.min(this.block, this.BLOCK_MAX) - samplesPerBuffer);
                     const covered = this.held + Math.min(this.waited, this.frameSamples);
-                    if (this.held === 0 || (covered < this.reserve + this.frameSamples && !this.senderQuiet)) {
+                    if (this.held === 0 || (covered < this.reserve + due && !this.senderQuiet)) {
                         this.waited += samplesPerBuffer;
                         if (this.underrunPending) this.pendingUnderrunSamples += samplesPerBuffer;
                         this._silence(output, 0);
@@ -8946,6 +8969,8 @@ class WorkerWebSocket {
                     }
                     this.cleanCount = 0;
                     this.cleanMargin = Infinity;
+                    this.futile = 0;
+                    this.limit = Infinity;
                 }
 
                 return true;
@@ -9018,16 +9043,29 @@ class WorkerWebSocket {
              * loads it deepens by the least. It does not wait to see whether the
              * packet was late or the client's clock runs fast: refilled no deeper,
              * a queue that drifts dry is dry again within seconds.
+             *
+             * The third underrun in a row at the deepest reserve, with no clean
+             * stretch and no packet between them that only its depth rode out,
+             * tells of stalls longer than any reserve allowed here: its delay
+             * buys nothing, so the reserve goes back to the lesser one and stays
+             * there until a stretch is clean.
              */
             _deepen() {
                 const most = this.settling > 0 ? this.DEEPEN : 2 * this.DEEPEN;
-                this.reserve = Math.min(this.reserve + Math.min(Math.max(this.pendingUnderrunSamples, this.DEEPEN), most), this._ceiling());
+                if (this.path !== 'starved' && this.reserve >= this.RESERVE_MAX && ++this.futile >= 3) {
+                    this.limit = this.reserve = this._lesser();
+                } else this.reserve = Math.min(this.reserve + Math.min(Math.max(this.pendingUnderrunSamples, this.DEEPEN), most), this._ceiling());
                 this.underrunSamples += this.pendingUnderrunSamples;
                 this.underrunPending = false;
                 this.pendingUnderrunSamples = 0;
                 if (this.settling === 0) this.cleanNeeded = Math.min(2 * this.cleanNeeded, this.CLEAN_MAX);
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
+            }
+
+            /** The reserve kept where the deepest one proves futile. */
+            _lesser() {
+                return this.RESERVE_MIN + 2 * this.DEEPEN;
             }
 
             /** Starts a trim window anew. */
@@ -9068,6 +9106,8 @@ class WorkerWebSocket {
                 this.RESERVE_MAX = this.pickedReserve + Math.max(Math.round(sampleRate * 0.05), frames);
                 this.RESERVE_STARVED = Math.round(sampleRate * (${AUDIO_STARVED_CEILING_MS} - 20) / 1000);
                 this.reserve = this.RESERVE_MIN;
+                this.futile = 0;
+                this.limit = Infinity;
             }
 
             /**
@@ -9093,9 +9133,9 @@ class WorkerWebSocket {
                 this.cleanMargin = Infinity;
             }
 
-            /** How deep the reserve may go: further while the path starves the audio. */
+            /** How deep the reserve may go: further while the path starves the audio, less where depth proved futile. */
             _ceiling() {
-                return this.path === 'starved' ? this.RESERVE_STARVED : this.RESERVE_MAX;
+                return this.path === 'starved' ? this.RESERVE_STARVED : Math.min(this.RESERVE_MAX, this.limit);
             }
 
             /**
@@ -9126,6 +9166,8 @@ class WorkerWebSocket {
                 this.cleanCount = 0;
                 this.cleanMargin = Infinity;
                 this.cleanNeeded = this.CLEAN_MIN;
+                this.futile = 0;
+                this.limit = Infinity;
             }
         }
         registerProcessor('audio-frame-processor', AudioFrameProcessor);

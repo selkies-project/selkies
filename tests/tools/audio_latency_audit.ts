@@ -54,6 +54,9 @@ type ProcessorClass = new (options: { processorOptions: { channels: number; rese
 
 const core = readSource(CORE);
 let registered: ProcessorClass | null = null;
+/** The clock the processor reads, in milliseconds: that of the stream being played. */
+let clock = 0;
+Date.now = (): number => Math.floor(clock);
 Object.assign(globalThis, {
   AudioWorkletProcessor: class {
     port = { onmessage: null, postMessage: (): void => {} };
@@ -92,6 +95,7 @@ function play(frame: number, seconds: number, phase: number, late: (i: number) =
   let next = 0, arrival = phase + late(0), before = 0;
   const waiting = [...picks];
   for (let t = 0; t < seconds * RATE; t += QUANTUM) {
+    clock = (t - t % block) * 1000 / RATE;
     if (waiting.length > 0 && t >= waiting[0].at * RATE) processor.port.onmessage?.({ data: { reserveMs: waiting.shift()!.reserveMs } });
     while (next < count && arrival <= t - t % block) {
       const packet = new Float32Array(frame);

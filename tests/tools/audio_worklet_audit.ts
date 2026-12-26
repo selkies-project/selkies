@@ -85,6 +85,9 @@ interface Processor {
 type ProcessorClass = new (options: { processorOptions: { channels: number } }) => Processor;
 
 let registered: ProcessorClass | null = null;
+/** The clock the processor reads, in milliseconds: three more at each reading, a call to a block. */
+let clock = 0;
+Date.now = (): number => (clock += 3);
 /** What the worklet last posted to the page. */
 let report: { peak?: number } = {};
 Object.assign(globalThis, {
@@ -230,8 +233,14 @@ out.portCarriesThePath = starvedOnPort && p.path === 'wide';
   const path = (p: string): void => q.port.onmessage?.({ data: { path: p } });
   const reserveBefore = q.reserve;
   path('narrowed');
-  starve(40);
-  out.narrowedKeepsCeiling = q.reserve === q.RESERVE_MAX;
+  let deepest = 0;
+  for (let k = 0; k < 40; k++) {
+    starve(1);
+    deepest = Math.max(deepest, q.reserve);
+  }
+  out.narrowedKeepsCeiling = deepest === q.RESERVE_MAX;
+  // Depth that ends no underrun is given up, until a stretch is clean.
+  out.futileDepthGivenUp = q.reserve === q.RESERVE_MIN + 2 * q.DEEPEN;
   path('starved');
   starve(40);
   out.starvedDeepensPastCeiling = q.reserve > q.RESERVE_MAX && q.reserve <= q.RESERVE_STARVED;
