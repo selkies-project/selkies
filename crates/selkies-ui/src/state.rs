@@ -2587,9 +2587,16 @@ impl UiState {
     }
 
     /// Replaces the entire live gamepad list, keeping entries sorted by controller index.
-    pub fn replace_gamepads(&mut self, mut pads: Vec<GamepadSnapshot>) {
+    ///
+    /// Returns `true` when the snapshot list changed so callers can redraw the gamepad preview
+    /// only on actual input updates.
+    pub fn replace_gamepads(&mut self, mut pads: Vec<GamepadSnapshot>) -> bool {
         pads.sort_by_key(|p| p.index);
+        if self.live_gamepads == pads {
+            return false;
+        }
         self.live_gamepads = pads;
+        true
     }
 
     /// Switches the active UI shell to `id` when permitted by [`ShellPolicy`].

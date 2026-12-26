@@ -7,7 +7,7 @@
 //! What the window's thread hands to those that draw the windows.
 
 use super::*;
-use crate::canvas::Scene;
+use crate::canvas::{BarStripTarget, Scene};
 
 impl DesktopApp {
     /// Has nothing drawn while the program is put away. Returns once that is so.
@@ -35,12 +35,19 @@ impl DesktopApp {
 }
 
 /// Hands `canvas` what the window of `size` shows, with its `bar` and as far as it has `zoom`ed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs window scene state for the dedicated draw thread"
+)]
 pub(super) fn hand(
     canvas: &mut Canvas<Presenter>,
     front: &mut FrontController,
     size: PhysicalSize<u32>,
     zoom: Option<VideoZoomState>,
     bar: Option<Small>,
+    chop: bool,
+    bar_crop: Option<(BarEdge, u32)>,
+    bar_strip: Option<BarStripTarget>,
 ) {
     let interface = (front.ui.changed() || !canvas.has_interface()).then(|| front.ui.draw_gpu());
     let streaming = front.mode == FrontMode::Streaming;
@@ -65,13 +72,23 @@ pub(super) fn hand(
         bar,
         pointer: front.pointer_drawn(),
         zoom,
+        chop: chop && streaming,
+        bar_crop: if chop && streaming { bar_crop } else { None },
+        bar_strip: if chop && streaming { bar_strip } else { None },
     };
     canvas.hand(scene, interface);
 }
 
 impl SecondaryWindow {
     /// Hands what the window of `size` shows to the thread that draws it, if one does, with its `bar`.
-    pub(super) fn hand(&mut self, size: PhysicalSize<u32>, bar: Option<Small>) {
+    pub(super) fn hand(
+        &mut self,
+        size: PhysicalSize<u32>,
+        bar: Option<Small>,
+        chop: bool,
+        bar_crop: Option<(BarEdge, u32)>,
+        bar_strip: Option<BarStripTarget>,
+    ) {
         let WindowRenderer::Canvas(canvas) = &mut self.renderer else {
             return;
         };
@@ -82,6 +99,9 @@ impl SecondaryWindow {
             pictures: Some(Arc::clone(&self.newest)),
             still: still.has_active_overlay().then(|| Arc::clone(still)),
             bar,
+            chop,
+            bar_crop: if chop { bar_crop } else { None },
+            bar_strip: if chop { bar_strip } else { None },
             ..Scene::default()
         };
         canvas.hand(scene, None);

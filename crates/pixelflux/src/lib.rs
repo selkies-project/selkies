@@ -79,6 +79,8 @@ mod capture;
 mod capture_remote;
 /// The contract between a system's screen capture and the encoders.
 pub mod capturer;
+/// Y-X banded visible region masks for transparent click-through seamless mode.
+pub mod chop;
 /// The clock frames are stamped with.
 pub mod clock;
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.

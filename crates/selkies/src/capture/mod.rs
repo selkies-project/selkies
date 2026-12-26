@@ -38,6 +38,9 @@ pub mod still;
 pub struct FrameBatch {
     pub frames: Vec<Frame>,
     pub still: Vec<StillUpdate>,
+    /// Serialized Y-X banded chop mask captured atomically with this frame, when seamless mode is
+    /// active on the compositor.
+    pub chop: Option<Arc<[u8]>>,
 }
 
 impl FrameBatch {
@@ -74,6 +77,11 @@ pub fn frame_bytes(frame: &Frame) -> Bytes {
     Bytes::from_owner(SharedBuffer(frame.data.clone()))
 }
 
+/// Shares an `Arc<[u8]>` buffer as zero-copy [`Bytes`].
+pub fn shared_bytes(data: Arc<[u8]>) -> Bytes {
+    Bytes::from_owner(data)
+}
+
 /// Frames the channel holds for a subscriber before it is told it lagged: about a second at
 /// 60 fps, more than any relay's own budget, so lagging is decided by the relay's policy and
 /// never by the channel.
@@ -91,6 +99,15 @@ impl FrameSink for Fanout {
         let _ = self.tx.send(Arc::new(FrameBatch {
             frames,
             still: Vec::new(),
+            chop: None,
+        }));
+    }
+
+    fn frames_with_chop(&self, frames: Vec<Frame>, chop: Option<Arc<[u8]>>) {
+        let _ = self.tx.send(Arc::new(FrameBatch {
+            frames,
+            still: Vec::new(),
+            chop,
         }));
     }
 
@@ -98,6 +115,7 @@ impl FrameSink for Fanout {
         let _ = self.tx.send(Arc::new(FrameBatch {
             frames: Vec::new(),
             still,
+            chop: None,
         }));
     }
 }

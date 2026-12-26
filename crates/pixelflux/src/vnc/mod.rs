@@ -336,6 +336,9 @@ impl VncCapture {
                     }
                     match delivery {
                         Delivery::Frame(frame) => sink.frames(frame),
+                        Delivery::ChoppedFrame(frame, chop) => {
+                            sink.frames_with_chop(frame, Some(chop))
+                        }
                         Delivery::Still(updates) => sink.still(updates),
                     }
                 }

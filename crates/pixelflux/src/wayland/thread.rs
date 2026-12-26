@@ -366,6 +366,9 @@ pub struct WlFrame<B = Vec<u8>> {
     is_animated: bool,
     /// CLOCK_MONOTONIC nanoseconds at which the pixels were in hand.
     captured_ns: i64,
+    /// Serialized Y-X banded chop mask for seamless click-through mode, captured atomically with
+    /// this frame's composite.
+    chop: Option<Arc<[u8]>>,
 }
 
 /// Interior state of `WlFramePool`: the free-buffer list plus the single publish slot.
@@ -1197,7 +1200,7 @@ fn wayland_encode_loop<B: WlPayload>(
         }
         drop(guard);
 
-        let WlFrame { id, buf, .. } = f;
+        let WlFrame { id, buf, chop, .. } = f;
         pool.recycle(id, buf);
         cfg.stats.recycled.fetch_add(1, Ordering::Release);
         // An unserved request stays armed: on an infinite GOP an IDR lost to an encode
@@ -1214,7 +1217,11 @@ fn wayland_encode_loop<B: WlPayload>(
                 socket.write_frame(&out, settings.width, settings.height);
             }
             crate::recorder::wayland_tap(cfg.display_id, &out);
-            let _ = cfg.deliver_tx.send(Delivery::Frame(out));
+            let delivery = match chop {
+                Some(mask) => Delivery::ChoppedFrame(out, mask),
+                None => Delivery::Frame(out),
+            };
+            let _ = cfg.deliver_tx.send(delivery);
         }
         if given_up {
             break;
@@ -1284,7 +1291,13 @@ fn end_zero_copy(cap: &mut wayland::frontend::WlCapture) -> bool {
         return false;
     };
     pool.shutdown();
-    cap.zero_copy = None;
+    // Extract and drop the zero-copy encoder on the calloop thread so its EGLImage/CUDA
+    // teardown never races with the compositor's EGL display or a successor encoder.
+    let zero_copy = cap
+        .zero_copy
+        .take()
+        .and_then(|z| z.lock().unwrap_or_else(|e| e.into_inner()).take());
+    drop(zero_copy);
     cap.gpu_ring.clear();
     cap.host_still = None;
     cap.encode_controls.take_still_read();
@@ -1664,16 +1677,941 @@ where
         if fullscreen_on_top {
             push_layer_elements(renderer, &mut elements, &layer_map, Layer::Top, scale);
         }
-        push_layer_elements(renderer, &mut elements, &layer_map, Layer::Bottom, scale);
-        push_layer_elements(
-            renderer,
-            &mut elements,
-            &layer_map,
-            Layer::Background,
-            scale,
-        );
+        if !scene.wm.is_some_and(|wm| wm.shown_apart) {
+            push_layer_elements(renderer, &mut elements, &layer_map, Layer::Bottom, scale);
+            push_layer_elements(
+                renderer,
+                &mut elements,
+                &layer_map,
+                Layer::Background,
+                scale,
+            );
+        }
     }
     elements
+}
+
+/// Minimum alpha byte (0..255) for a layer or CSD SHM surface pixel to stay in the seamless
+/// chop mask, trimming rounded-corner anti-aliased fringes and outer drop shadows while keeping
+/// translucent bars and menus intact.
+const SURFACE_ALPHA_CUTOFF: u8 = 128;
+
+/// Returns the committed `wl_buffer` attached to `states`, if any.
+fn surface_wl_buffer(
+    states: &smithay::wayland::compositor::SurfaceData,
+) -> Option<smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer> {
+    use smithay::backend::renderer::utils::RendererSurfaceState;
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+    use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes};
+
+    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+    if let Some(BufferAssignment::NewBuffer(b)) = &attrs.current().buffer {
+        return Some(b.clone());
+    }
+    if let Some(mutex) = states.data_map.get::<Mutex<RendererSurfaceState>>()
+        && let Ok(renderer_state) = mutex.try_lock()
+        && let Some(b) = renderer_state.buffer()
+    {
+        let wl_buffer: &WlBuffer = b;
+        return Some(wl_buffer.clone());
+    }
+    None
+}
+
+/// Scans an `ARGB8888` SHM `buffer` covering output-local logical rectangle `surface_geo`,
+/// optionally restricted to surface-local logical rectangle `clip`, pushing physical-pixel
+/// rectangles where alpha >= `cutoff` into `rects`. Returns `true` when `buffer` was a valid
+/// `ARGB8888` SHM buffer (even if completely transparent), or `false` when the caller should fall
+/// back to geometric bounds (opaque `XRGB8888` or GPU dmabuf).
+fn scan_shm_alpha_region(
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    surface_geo: Rectangle<i32, Logical>,
+    clip: Option<Rectangle<i32, Logical>>,
+    scale: f64,
+    cutoff: u8,
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+) -> bool {
+    use smithay::reexports::wayland_server::protocol::wl_shm;
+
+    if surface_geo.size.w <= 0 || surface_geo.size.h <= 0 {
+        return true;
+    }
+    let scanned = with_buffer_contents(buffer, |ptr, len, spec| {
+        if spec.format != wl_shm::Format::Argb8888
+            || spec.width <= 0
+            || spec.height <= 0
+            || spec.offset < 0
+        {
+            return None;
+        }
+        let bw = usize::try_from(spec.width).ok()?;
+        let bh = usize::try_from(spec.height).ok()?;
+        let stride = usize::try_from(spec.stride).ok()?;
+        if stride < bw.saturating_mul(4) {
+            return None;
+        }
+        let offset = usize::try_from(spec.offset).ok()?;
+        let needed = stride.saturating_mul(bh);
+        if offset.saturating_add(needed) > len {
+            return None;
+        }
+        let (bx0, by0, bx1, by1) = match clip {
+            Some(c) => {
+                let lx_to_bx = f64::from(spec.width) / f64::from(surface_geo.size.w);
+                let ly_to_by = f64::from(spec.height) / f64::from(surface_geo.size.h);
+                let x0 = (f64::from(c.loc.x) * lx_to_bx).floor().max(0.0) as usize;
+                let y0 = (f64::from(c.loc.y) * ly_to_by).floor().max(0.0) as usize;
+                let x1 = (f64::from(c.loc.x.saturating_add(c.size.w)) * lx_to_bx)
+                    .ceil()
+                    .max(0.0) as usize;
+                let y1 = (f64::from(c.loc.y.saturating_add(c.size.h)) * ly_to_by)
+                    .ceil()
+                    .max(0.0) as usize;
+                (x0.min(bw), y0.min(bh), x1.min(bw), y1.min(bh))
+            }
+            None => (0, 0, bw, bh),
+        };
+        let (Ok(cw), Ok(ch)) = (
+            u16::try_from(bx1.saturating_sub(bx0)),
+            u16::try_from(by1.saturating_sub(by0)),
+        ) else {
+            return None;
+        };
+        if cw == 0 || ch == 0 {
+            return Some((
+                crate::chop::ChopMask::empty(0, 0),
+                bx0 as i32,
+                by0 as i32,
+                spec.width,
+                spec.height,
+            ));
+        }
+        // SAFETY: smithay maps the SHM pool for `len` bytes for the duration of this closure,
+        // and `offset + needed <= len` is verified above.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let rows = &slice[offset..offset + needed];
+        let mask = crate::chop::ChopMask::from_alpha_rows(cw, ch, |x, y| {
+            let py = by0 + usize::from(y);
+            let px = bx0 + usize::from(x);
+            rows[py * stride + px * 4 + 3] >= cutoff
+        });
+        Some((mask, bx0 as i32, by0 as i32, spec.width, spec.height))
+    })
+    .ok()
+    .flatten();
+
+    let Some((mask, bx0, by0, bw, bh)) = scanned else {
+        return false;
+    };
+    let sx = (f64::from(surface_geo.size.w) * scale) / f64::from(bw);
+    let sy = (f64::from(surface_geo.size.h) * scale) / f64::from(bh);
+    let base_x = f64::from(surface_geo.loc.x) * scale;
+    let base_y = f64::from(surface_geo.loc.y) * scale;
+    for r in mask.iter_rects() {
+        let px0 = (base_x + f64::from(bx0 + i32::from(r.x)) * sx).floor() as i32;
+        let py0 = (base_y + f64::from(by0 + i32::from(r.y)) * sy).floor() as i32;
+        let px1 = (base_x + f64::from(bx0 + i32::from(r.x + r.w)) * sx).ceil() as i32;
+        let py1 = (base_y + f64::from(by0 + i32::from(r.y + r.h)) * sy).ceil() as i32;
+        if px1 > px0 && py1 > py0 {
+            rects.push((px0, py0, px1 - px0, py1 - py0));
+        }
+    }
+    true
+}
+
+/// Extracts the visible physical-pixel rectangles of a `Layer::Top` or `Layer::Overlay`
+/// surface on `output` for seamless chopping.
+///
+/// Fullscreen layer surfaces (such as `selkies-desktop`'s wlr-layer-shell v5 panel and
+/// notifications layers) anchor to all four edges and expose their real geometry via
+/// `wl_surface::set_input_region`, or expand their input region across the whole output while a
+/// popup grabs outside clicks. This reads `input_region` first (skipping empty regions like an
+/// idle notifications layer) and trims the committed `ARGB8888` SHM alpha channel inside those
+/// bounds so rounded floating panels, notification cards, and open menus never leave dark corners.
+fn push_layer_chop_rects(
+    surface: &smithay::desktop::LayerSurface,
+    geo: Rectangle<i32, Logical>,
+    scale: f64,
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+    use smithay::wayland::compositor::{RectangleKind, SurfaceAttributes, with_states};
+
+    enum LayerInput {
+        Empty,
+        Rects {
+            rects: Vec<Rectangle<i32, Logical>>,
+            buffer: Option<WlBuffer>,
+        },
+        ScanBuffer(Option<WlBuffer>),
+    }
+
+    let push_local = |rects: &mut Vec<(i32, i32, i32, i32)>, lx: i32, ly: i32, lw: i32, lh: i32| {
+        if lw <= 0 || lh <= 0 {
+            return;
+        }
+        let x0 = (f64::from(lx) * scale).floor() as i32;
+        let y0 = (f64::from(ly) * scale).floor() as i32;
+        let x1 = (f64::from(lx + lw) * scale).ceil() as i32;
+        let y1 = (f64::from(ly + lh) * scale).ceil() as i32;
+        if x1 > x0 && y1 > y0 {
+            rects.push((x0, y0, x1 - x0, y1 - y0));
+        }
+    };
+
+    let input = with_states(surface.wl_surface(), |states| {
+        let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+        let region_opt = attrs.current().input_region.clone();
+        drop(attrs);
+        match region_opt {
+            Some(region) => {
+                if region.rects.is_empty() {
+                    return LayerInput::Empty;
+                }
+                let mut add_rects = Vec::new();
+                let mut has_subtract = false;
+                let mut covers_full = false;
+                for (kind, r) in &region.rects {
+                    match kind {
+                        RectangleKind::Add => {
+                            if r.loc.x <= 0
+                                && r.loc.y <= 0
+                                && r.loc.x.saturating_add(r.size.w) >= geo.size.w
+                                && r.loc.y.saturating_add(r.size.h) >= geo.size.h
+                            {
+                                covers_full = true;
+                            }
+                            add_rects.push(*r);
+                        }
+                        RectangleKind::Subtract => {
+                            has_subtract = true;
+                        }
+                    }
+                }
+                if add_rects.is_empty() {
+                    LayerInput::Empty
+                } else if covers_full || has_subtract {
+                    LayerInput::ScanBuffer(surface_wl_buffer(states))
+                } else {
+                    LayerInput::Rects {
+                        rects: add_rects,
+                        buffer: surface_wl_buffer(states),
+                    }
+                }
+            }
+            None => LayerInput::ScanBuffer(surface_wl_buffer(states)),
+        }
+    });
+
+    match input {
+        LayerInput::Empty => {}
+        LayerInput::Rects {
+            rects: add_rects,
+            buffer,
+        } => {
+            for r in add_rects {
+                let x0 = r.loc.x.clamp(0, geo.size.w);
+                let y0 = r.loc.y.clamp(0, geo.size.h);
+                let x1 = r.loc.x.saturating_add(r.size.w).clamp(0, geo.size.w);
+                let y1 = r.loc.y.saturating_add(r.size.h).clamp(0, geo.size.h);
+                if x1 > x0 && y1 > y0 {
+                    let clip = Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into());
+                    let scanned = buffer.as_ref().is_some_and(|buf| {
+                        scan_shm_alpha_region(
+                            buf,
+                            geo,
+                            Some(clip),
+                            scale,
+                            SURFACE_ALPHA_CUTOFF,
+                            rects,
+                        )
+                    });
+                    if !scanned {
+                        push_local(rects, geo.loc.x + x0, geo.loc.y + y0, x1 - x0, y1 - y0);
+                    }
+                }
+            }
+        }
+        LayerInput::ScanBuffer(buffer) => {
+            let scanned = buffer.as_ref().is_some_and(|buf| {
+                scan_shm_alpha_region(buf, geo, None, scale, SURFACE_ALPHA_CUTOFF, rects)
+            });
+            if !scanned {
+                push_local(rects, geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+            }
+        }
+    }
+}
+
+/// Maximum corner patch width/height (in buffer pixels) scanned on GPU-backed CSD surfaces to
+/// alpha-trim rounded corners without ever reading or cutting out a window's interior.
+const CORNER_SCAN_MAX: i32 = 32;
+
+/// Cached per-row corner trim offsets (in buffer pixels) for a GPU-backed Wayland surface so
+/// steady-state frames and window drags incur zero GPU readbacks and can never cut out the
+/// window's interior.
+struct SurfaceChopCache {
+    tex_size: (i32, i32),
+    clip_buf: (i32, i32, i32, i32),
+    ch: i32,
+    tl: Vec<u16>,
+    tr: Vec<u16>,
+    bl: Vec<u16>,
+    br: Vec<u16>,
+}
+
+/// Reads a small RGBA8 (`Fourcc::Abgr8888`) patch from `texture`, using direct `copy_texture`
+/// when possible and falling back to an offscreen `GlesTexture` blit for external OES or
+/// y-inverted textures.
+fn read_gles_patch(
+    renderer: &mut GlesRenderer,
+    texture: &smithay::backend::renderer::gles::GlesTexture,
+    region: Rectangle<i32, smithay::utils::Buffer>,
+    src_transform: smithay::utils::Transform,
+) -> Option<Vec<u8>> {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::gles::GlesTexture;
+    use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, Offscreen, Renderer};
+    use smithay::utils::{Buffer as BufferCoord, Physical, Size, Transform};
+
+    let bw = region.size.w;
+    let bh = region.size.h;
+    if bw <= 0 || bh <= 0 {
+        return None;
+    }
+    let direct_mapping = if !texture.is_y_inverted() && src_transform == Transform::Normal {
+        renderer
+            .copy_texture(texture, region, Fourcc::Abgr8888)
+            .ok()
+    } else {
+        None
+    };
+
+    let mapping = match direct_mapping {
+        Some(m) => m,
+        None => {
+            let buf_size = Size::<i32, BufferCoord>::from((bw, bh));
+            let mut scratch: GlesTexture =
+                renderer.create_buffer(Fourcc::Abgr8888, buf_size).ok()?;
+            let mut target = renderer.bind(&mut scratch).ok()?;
+            let dst = Rectangle::<i32, Physical>::from_size((bw, bh).into());
+            let src = Rectangle::<f64, BufferCoord>::new(
+                (f64::from(region.loc.x), f64::from(region.loc.y)).into(),
+                (f64::from(bw), f64::from(bh)).into(),
+            );
+            let sync = renderer
+                .render(&mut target, (bw, bh).into(), Transform::Normal)
+                .and_then(|mut frame| {
+                    frame.clear(Color32F::TRANSPARENT, &[dst])?;
+                    frame.render_texture_from_to(
+                        texture,
+                        src,
+                        dst,
+                        &[dst],
+                        &[],
+                        src_transform,
+                        1.0,
+                        None,
+                        &[],
+                    )?;
+                    frame.finish()
+                })
+                .ok()?;
+            // Do not call unbounded `sync.wait()` on NVIDIA EGL (flush=false deadlocks);
+            // `copy_framebuffer` below executes `glReadPixels` in-order on the same GL context.
+            drop(sync);
+            let full = Rectangle::<i32, BufferCoord>::from_size((bw, bh).into());
+            renderer
+                .copy_framebuffer(&target, full, Fourcc::Abgr8888)
+                .ok()?
+        }
+    };
+
+    let bytes = renderer.map_texture(&mapping).ok()?;
+    let needed = (bw as usize).saturating_mul(bh as usize).saturating_mul(4);
+    if bytes.len() < needed {
+        return None;
+    }
+    Some(bytes[..needed].to_vec())
+}
+
+/// Scans only the four outer corners (`<= CORNER_SCAN_MAX` buffer pixels each) of a GPU-backed
+/// [`GlesTexture`] covering output-local logical rectangle `surface_geo` clipped to `clip`,
+/// keeping the entire interior unconditionally opaque so partial/async XWayland or Chromium tile
+/// commits can never cut off a window or poison the cache.
+///
+/// Results are cached in `surf`'s `SurfaceData` by `(tex_size, clip_buf)` only once all four
+/// corner inner anchors are opaque. Returns `false` when the texture has no alpha channel or is
+/// too small to corner-trim, telling the caller to emit the full clipped rectangle.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "corner alpha scan needs renderer, surface, texture, geometry, clip, transform, and scale"
+)]
+fn scan_gles_alpha_region(
+    renderer: &mut GlesRenderer,
+    surf: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    texture: &smithay::backend::renderer::gles::GlesTexture,
+    surface_geo: Rectangle<i32, Logical>,
+    clip: Rectangle<i32, Logical>,
+    src_transform: smithay::utils::Transform,
+    scale: f64,
+    cutoff: u8,
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+) -> bool {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::Texture;
+    use smithay::utils::Buffer as BufferCoord;
+    use smithay::wayland::compositor::with_states;
+
+    if surface_geo.size.w <= 0 || surface_geo.size.h <= 0 || clip.size.w <= 0 || clip.size.h <= 0 {
+        return false;
+    }
+    if matches!(
+        texture.format(),
+        Some(Fourcc::Xrgb8888 | Fourcc::Xbgr8888 | Fourcc::Rgbx8888 | Fourcc::Bgrx8888)
+    ) {
+        return false;
+    }
+    let tex_size = texture.size();
+    if tex_size.w <= 0 || tex_size.h <= 0 {
+        return false;
+    }
+    let lx_to_bx = f64::from(tex_size.w) / f64::from(surface_geo.size.w);
+    let ly_to_by = f64::from(tex_size.h) / f64::from(surface_geo.size.h);
+    let bx0 = ((f64::from(clip.loc.x) * lx_to_bx).floor() as i32).clamp(0, tex_size.w);
+    let by0 = ((f64::from(clip.loc.y) * ly_to_by).floor() as i32).clamp(0, tex_size.h);
+    let bx1 = ((f64::from(clip.loc.x.saturating_add(clip.size.w)) * lx_to_bx).ceil() as i32)
+        .clamp(0, tex_size.w);
+    let by1 = ((f64::from(clip.loc.y.saturating_add(clip.size.h)) * ly_to_by).ceil() as i32)
+        .clamp(0, tex_size.h);
+    let bw = bx1.saturating_sub(bx0);
+    let bh = by1.saturating_sub(by0);
+    let cw = (bw / 2).min(CORNER_SCAN_MAX);
+    let ch = (bh / 2).min(CORNER_SCAN_MAX);
+    if cw <= 0 || ch <= 0 {
+        return false;
+    }
+
+    let key_tex = (tex_size.w, tex_size.h);
+    let key_clip = (bx0, by0, bw, bh);
+    let emit_trims = |ch: i32,
+                      tl: &[u16],
+                      tr: &[u16],
+                      bl: &[u16],
+                      br: &[u16],
+                      rects: &mut Vec<(i32, i32, i32, i32)>| {
+        let sx = (f64::from(surface_geo.size.w) * scale) / f64::from(tex_size.w);
+        let sy = (f64::from(surface_geo.size.h) * scale) / f64::from(tex_size.h);
+        let base_x = f64::from(surface_geo.loc.x) * scale;
+        let base_y = f64::from(surface_geo.loc.y) * scale;
+        let mut push_band = |ry0: i32, ry1: i32, rx0: i32, rx1: i32| {
+            if rx1 <= rx0 || ry1 <= ry0 {
+                return;
+            }
+            let px0 = (base_x + f64::from(bx0 + rx0) * sx).floor() as i32;
+            let py0 = (base_y + f64::from(by0 + ry0) * sy).floor() as i32;
+            let px1 = (base_x + f64::from(bx0 + rx1) * sx).ceil() as i32;
+            let py1 = (base_y + f64::from(by0 + ry1) * sy).ceil() as i32;
+            if px1 > px0 && py1 > py0 {
+                rects.push((px0, py0, px1 - px0, py1 - py0));
+            }
+        };
+        let emit_strip =
+            |y_base: i32, left: &[u16], right: &[u16], push: &mut dyn FnMut(i32, i32, i32, i32)| {
+                let mut run: Option<(i32, i32, i32)> = None; // (start_y, l, r)
+                for (i, (&l, &r)) in left.iter().zip(right.iter()).enumerate() {
+                    let y = y_base + i as i32;
+                    let rx0 = i32::from(l);
+                    let rx1 = bw.saturating_sub(i32::from(r));
+                    match run {
+                        Some((sy0, rl, rr)) if rl == rx0 && rr == rx1 => {
+                            let _ = sy0;
+                        }
+                        Some((sy0, rl, rr)) => {
+                            push(sy0, y, rl, rr);
+                            run = Some((y, rx0, rx1));
+                        }
+                        None => run = Some((y, rx0, rx1)),
+                    }
+                }
+                if let Some((sy0, rl, rr)) = run {
+                    push(sy0, y_base + left.len() as i32, rl, rr);
+                }
+            };
+        emit_strip(0, tl, tr, &mut push_band);
+        push_band(ch, bh - ch, 0, bw);
+        emit_strip(bh - ch, bl, br, &mut push_band);
+    };
+
+    let cached_hit = with_states(surf, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(|| Mutex::new(None::<SurfaceChopCache>));
+        if let Some(cell) = states.data_map.get::<Mutex<Option<SurfaceChopCache>>>()
+            && let Ok(guard) = cell.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.tex_size == key_tex
+            && cached.clip_buf == key_clip
+        {
+            emit_trims(
+                cached.ch, &cached.tl, &cached.tr, &cached.bl, &cached.br, rects,
+            );
+            return true;
+        }
+        false
+    });
+    if cached_hit {
+        return true;
+    }
+
+    let cw_u = cw as usize;
+    let ch_u = ch as usize;
+    let mut incomplete = false;
+    let mut scan_corner = |rx: i32, ry: i32, from_right: bool, anchor_bottom: bool| -> Vec<u16> {
+        let region = Rectangle::<i32, BufferCoord>::new((rx, ry).into(), (cw, ch).into());
+        let Some(bytes) = read_gles_patch(renderer, texture, region, src_transform) else {
+            incomplete = true;
+            return vec![0; ch_u];
+        };
+        let ax = if from_right { 0 } else { cw_u - 1 };
+        let ay = if anchor_bottom { ch_u - 1 } else { 0 };
+        if bytes[(ay * cw_u + ax) * 4 + 3] < cutoff {
+            // Buffer has not been painted at this corner's inner anchor yet; keep it square and
+            // defer caching until the client finishes painting.
+            incomplete = true;
+            return vec![0; ch_u];
+        }
+        let mut trims = Vec::with_capacity(ch_u);
+        for y in 0..ch_u {
+            let row = y * cw_u * 4;
+            let mut trim = 0u16;
+            if from_right {
+                for x in (0..cw_u).rev() {
+                    if bytes[row + x * 4 + 3] >= cutoff {
+                        break;
+                    }
+                    trim += 1;
+                }
+            } else {
+                for x in 0..cw_u {
+                    if bytes[row + x * 4 + 3] >= cutoff {
+                        break;
+                    }
+                    trim += 1;
+                }
+            }
+            trims.push(trim);
+        }
+        trims
+    };
+
+    let tl = scan_corner(bx0, by0, false, true);
+    let tr = scan_corner(bx0 + bw - cw, by0, true, true);
+    let bl = scan_corner(bx0, by0 + bh - ch, false, false);
+    let br = scan_corner(bx0 + bw - cw, by0 + bh - ch, true, false);
+
+    emit_trims(ch, &tl, &tr, &bl, &br, rects);
+    if !incomplete {
+        with_states(surf, |states| {
+            if let Some(cell) = states.data_map.get::<Mutex<Option<SurfaceChopCache>>>()
+                && let Ok(mut guard) = cell.lock()
+            {
+                *guard = Some(SurfaceChopCache {
+                    tex_size: key_tex,
+                    clip_buf: key_clip,
+                    ch,
+                    tl,
+                    tr,
+                    bl,
+                    br,
+                });
+            }
+        });
+    }
+    true
+}
+
+/// Extracts the visible physical-pixel rectangles of an undecorated Wayland surface tree (such as
+/// a CSD window or popup, including any child subsurfaces) whose window geometry `geo` sits at
+/// layout position `window_loc`.
+///
+/// For each surface in the tree whose clipped bounds intersect `geo`: if the surface's committed
+/// `opaque_region` already covers the clipped area, emits the single rectangle in O(1); otherwise
+/// trims transparent corners and margins via [`scan_shm_alpha_region`] (for `ARGB8888` SHM
+/// buffers) or cached [`scan_gles_alpha_region`] (for GPU/DMA-BUF buffers such as Chromium and
+/// GTK4), falling back to the clipped bounds when opaque or unreadable.
+fn push_surface_chop_rects(
+    renderer: Option<&mut GlesRenderer>,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    window_loc: Point<i32, Logical>,
+    geo: Rectangle<i32, Logical>,
+    origin: Point<i32, Logical>,
+    scale: f64,
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    use smithay::backend::renderer::gles::GlesTexture;
+    use smithay::backend::renderer::utils::RendererSurfaceState;
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+    use smithay::wayland::compositor::{
+        RectangleKind, SubsurfaceCachedState, SurfaceAttributes, TraversalAction, with_states,
+        with_surface_tree_downward,
+    };
+
+    if geo.size.w <= 0 || geo.size.h <= 0 {
+        return;
+    }
+
+    let mut nodes: Vec<(WlSurface, Point<i32, Logical>)> = Vec::new();
+    with_surface_tree_downward(
+        surface,
+        (true, Point::<i32, Logical>::from((0, 0))),
+        |_s, states, &(is_root, parent_loc)| {
+            let loc = if is_root {
+                parent_loc
+            } else {
+                let mut sub = states.cached_state.get::<SubsurfaceCachedState>();
+                parent_loc + sub.current().location
+            };
+            TraversalAction::DoChildren((false, loc))
+        },
+        |s, _, &(_, loc)| {
+            nodes.push((s.clone(), loc));
+        },
+        |_, _, _| true,
+    );
+
+    let mut renderer = renderer;
+    let renderer_id = renderer.as_ref().map(|r| r.context_id());
+    let geo_x0 = geo.loc.x;
+    let geo_y0 = geo.loc.y;
+    let geo_x1 = geo.loc.x.saturating_add(geo.size.w);
+    let geo_y1 = geo.loc.y.saturating_add(geo.size.h);
+
+    let before = rects.len();
+    for (surf, sub_loc) in nodes {
+        let info = with_states(&surf, |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            let current = attrs.current();
+            let buf_scale = current.buffer_scale.max(1);
+            let buf_transform = current.buffer_transform.into();
+            let opaque_rects = current.opaque_region.as_ref().map(|r| r.rects.clone());
+            drop(attrs);
+
+            let buffer = surface_wl_buffer(states);
+            let mut surf_size: Option<(i32, i32)> = None;
+            let mut gles_tex: Option<GlesTexture> = None;
+            if let Some(mutex) = states.data_map.get::<Mutex<RendererSurfaceState>>()
+                && let Ok(rs) = mutex.try_lock()
+            {
+                if let Some(sz) = rs.surface_size() {
+                    surf_size = Some((sz.w, sz.h));
+                }
+                if let Some(rid) = renderer_id.as_ref() {
+                    gles_tex = rs.texture::<GlesTexture>(rid.clone()).cloned();
+                }
+            }
+            if surf_size.is_none()
+                && let Some(buf) = buffer.as_ref()
+            {
+                surf_size = with_buffer_contents(buf, |_, _, spec| {
+                    (spec.width / buf_scale, spec.height / buf_scale)
+                })
+                .ok();
+            }
+            (surf_size, opaque_rects, buffer, gles_tex, buf_transform)
+        });
+
+        let (Some((sw, sh)), opaque_rects, buffer, gles_tex, buf_transform) = info else {
+            continue;
+        };
+        if sw <= 0 || sh <= 0 {
+            continue;
+        }
+        let sx0 = sub_loc.x.max(geo_x0);
+        let sy0 = sub_loc.y.max(geo_y0);
+        let sx1 = sub_loc.x.saturating_add(sw).min(geo_x1);
+        let sy1 = sub_loc.y.saturating_add(sh).min(geo_y1);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            continue;
+        }
+        let local_clip = Rectangle::new(
+            (sx0 - sub_loc.x, sy0 - sub_loc.y).into(),
+            (sx1 - sx0, sy1 - sy0).into(),
+        );
+        let surface_geo = Rectangle::new(
+            (
+                window_loc.x - geo.loc.x + sub_loc.x - origin.x,
+                window_loc.y - geo.loc.y + sub_loc.y - origin.y,
+            )
+                .into(),
+            (sw, sh).into(),
+        );
+        let push_clipped = |rects: &mut Vec<(i32, i32, i32, i32)>| {
+            let lx = window_loc.x + (sx0 - geo.loc.x) - origin.x;
+            let ly = window_loc.y + (sy0 - geo.loc.y) - origin.y;
+            let x0 = (f64::from(lx) * scale).floor() as i32;
+            let y0 = (f64::from(ly) * scale).floor() as i32;
+            let x1 = (f64::from(lx + (sx1 - sx0)) * scale).ceil() as i32;
+            let y1 = (f64::from(ly + (sy1 - sy0)) * scale).ceil() as i32;
+            if x1 > x0 && y1 > y0 {
+                rects.push((x0, y0, x1 - x0, y1 - y0));
+            }
+        };
+
+        let fully_opaque = opaque_rects.as_ref().is_some_and(|region| {
+            let mut has_subtract = false;
+            let mut covers = false;
+            for (kind, r) in region {
+                match kind {
+                    RectangleKind::Add => {
+                        if r.loc.x <= local_clip.loc.x
+                            && r.loc.y <= local_clip.loc.y
+                            && r.loc.x.saturating_add(r.size.w)
+                                >= local_clip.loc.x.saturating_add(local_clip.size.w)
+                            && r.loc.y.saturating_add(r.size.h)
+                                >= local_clip.loc.y.saturating_add(local_clip.size.h)
+                        {
+                            covers = true;
+                        }
+                    }
+                    RectangleKind::Subtract => has_subtract = true,
+                }
+            }
+            covers && !has_subtract
+        });
+        if fully_opaque {
+            push_clipped(rects);
+            continue;
+        }
+        if let Some(buf) = buffer.as_ref()
+            && scan_shm_alpha_region(
+                buf,
+                surface_geo,
+                Some(local_clip),
+                scale,
+                SURFACE_ALPHA_CUTOFF,
+                rects,
+            )
+        {
+            continue;
+        }
+        if let (Some(r), Some(tex)) = (renderer.as_deref_mut(), gles_tex.as_ref())
+            && scan_gles_alpha_region(
+                r,
+                &surf,
+                tex,
+                surface_geo,
+                local_clip,
+                buf_transform,
+                scale,
+                SURFACE_ALPHA_CUTOFF,
+                rects,
+            )
+        {
+            continue;
+        }
+        push_clipped(rects);
+    }
+    // Never let a mapped surface vanish during a transient buffer swap where surface_size is
+    // momentarily unavailable.
+    if rects.len() == before {
+        let lx = window_loc.x - origin.x;
+        let ly = window_loc.y - origin.y;
+        let x0 = (f64::from(lx) * scale).floor() as i32;
+        let y0 = (f64::from(ly) * scale).floor() as i32;
+        let x1 = (f64::from(lx + geo.size.w) * scale).ceil() as i32;
+        let y1 = (f64::from(ly + geo.size.h) * scale).ceil() as i32;
+        if x1 > x0 && y1 > y0 {
+            rects.push((x0, y0, x1 - x0, y1 - y0));
+        }
+    }
+}
+
+/// Computes the serialized Y-X banded [`crate::chop::ChopMask`] for `output` at the instant this
+/// frame is rendered, covering every visible non-wallpaper surface with alpha-trimmed curved
+/// corners (managed windows + SSD frames, CSD windows, popups, X11 override-redirect windows,
+/// top/overlay layers such as panels and notifications, WM overlays, ghosts, and drag icons).
+fn output_chop_mask(
+    state: &AppState,
+    mut renderer: Option<&mut GlesRenderer>,
+    output: &Output,
+    origin: Point<i32, Logical>,
+    size: (i32, i32),
+    scale: f64,
+    drag_icon: Option<(
+        &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        Point<f64, Logical>,
+    )>,
+) -> Option<Arc<[u8]>> {
+    use smithay::desktop::PopupManager;
+    use smithay::wayland::shell::wlr_layer::Layer;
+    let wm = state.wm.as_ref().filter(|wm| wm.shown_apart)?;
+    let (Ok(w), Ok(h)) = (u16::try_from(size.0), u16::try_from(size.1)) else {
+        return None;
+    };
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let push_logical =
+        |rects: &mut Vec<(i32, i32, i32, i32)>, rx: i32, ry: i32, rw: i32, rh: i32| {
+            if rw <= 0 || rh <= 0 {
+                return;
+            }
+            let lx = rx - origin.x;
+            let ly = ry - origin.y;
+            let x0 = (f64::from(lx) * scale).floor() as i32;
+            let y0 = (f64::from(ly) * scale).floor() as i32;
+            let x1 = (f64::from(lx + rw) * scale).ceil() as i32;
+            let y1 = (f64::from(ly + rh) * scale).ceil() as i32;
+            if x1 > x0 && y1 > y0 {
+                rects.push((x0, y0, x1 - x0, y1 - y0));
+            }
+        };
+
+    for window in state.space.elements_for_output(output) {
+        if window
+            .x11_surface()
+            .and_then(|s| s.window_type())
+            .is_some_and(|t| t == smithay::xwayland::xwm::WmWindowType::Desktop)
+        {
+            continue;
+        }
+        let Some(loc) = state.space.element_location(window) else {
+            continue;
+        };
+        let geo = window.geometry();
+        let id = wayland::frontend::window_meta(window).map(|m| m.id);
+        let frame = id.and_then(|id| wm.frames.get(&id));
+        if let Some(effect) = id.and_then(|id| wm.effects.get(&id).copied()) {
+            if effect.alpha > 0.0 && effect.rect.w > 0 && effect.rect.h > 0 {
+                push_logical(
+                    &mut rects,
+                    effect.rect.x,
+                    effect.rect.y,
+                    effect.rect.w,
+                    effect.rect.h,
+                );
+                if let Some(frame) = frame {
+                    let client = id
+                        .and_then(|id| wm.rects.get(&id).copied())
+                        .unwrap_or(crate::wm::Rect::new(loc.x, loc.y, geo.size.w, geo.size.h));
+                    let sx = f64::from(effect.rect.w) / f64::from(client.w.max(1));
+                    let sy = f64::from(effect.rect.h) / f64::from(client.h.max(1));
+                    wayland::wm::push_frame_chop(
+                        frame,
+                        (f64::from(effect.rect.x), f64::from(effect.rect.y)),
+                        (sx, sy),
+                        origin,
+                        scale,
+                        &mut rects,
+                    );
+                }
+            }
+        } else if let Some(frame) = frame {
+            push_logical(&mut rects, loc.x, loc.y, geo.size.w, geo.size.h);
+            wayland::wm::push_frame_chop(
+                frame,
+                (f64::from(loc.x), f64::from(loc.y)),
+                (1.0, 1.0),
+                origin,
+                scale,
+                &mut rects,
+            );
+        } else if let Some(root) = window.wl_surface() {
+            push_surface_chop_rects(
+                renderer.as_deref_mut(),
+                &root,
+                loc,
+                geo,
+                origin,
+                scale,
+                &mut rects,
+            );
+        } else {
+            push_logical(&mut rects, loc.x, loc.y, geo.size.w, geo.size.h);
+        }
+        if let Some(root) = window.wl_surface() {
+            for (popup, at) in PopupManager::popups_for_surface(&root) {
+                let pgeo = popup.geometry();
+                let pat = loc + at;
+                push_surface_chop_rects(
+                    renderer.as_deref_mut(),
+                    popup.wl_surface(),
+                    pat,
+                    pgeo,
+                    origin,
+                    scale,
+                    &mut rects,
+                );
+            }
+        }
+    }
+
+    for overlay in wm.overlays.values() {
+        wayland::wm::push_overlay_chop(overlay, origin, scale, &mut rects);
+    }
+
+    for (&id, ghost) in &wm.ghosts {
+        let client_rect = wm.effects.get(&id).map_or(ghost.geometry, |e| e.rect);
+        push_logical(
+            &mut rects,
+            client_rect.x,
+            client_rect.y,
+            client_rect.w,
+            client_rect.h,
+        );
+        if let Some(frame) = &ghost.frame {
+            let sx = f64::from(client_rect.w) / f64::from(ghost.geometry.w.max(1));
+            let sy = f64::from(client_rect.h) / f64::from(ghost.geometry.h.max(1));
+            wayland::wm::push_frame_chop(
+                frame,
+                (f64::from(client_rect.x), f64::from(client_rect.y)),
+                (sx, sy),
+                origin,
+                scale,
+                &mut rects,
+            );
+        }
+    }
+
+    if let Some((surface, at)) = drag_icon {
+        let icon_geo = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
+        push_logical(
+            &mut rects,
+            origin.x + at.x.floor() as i32 + icon_geo.loc.x,
+            origin.y + at.y.floor() as i32 + icon_geo.loc.y,
+            icon_geo.size.w,
+            icon_geo.size.h,
+        );
+    }
+
+    let layer_map = layer_map_for_output(output);
+    let zone = layer_map.non_exclusive_zone();
+    let logical_w = (f64::from(size.0) / scale).round() as i32;
+    let logical_h = (f64::from(size.1) / scale).round() as i32;
+    let to_px = |v: i32| {
+        ((f64::from(v.max(0)) * scale).round() as i32).clamp(0, i32::from(u16::MAX)) as u16
+    };
+    let insets = if zone.size.w > 0 && zone.size.h > 0 {
+        [
+            to_px(zone.loc.y).min(h),
+            to_px(logical_h - zone.loc.y.saturating_add(zone.size.h)).min(h),
+            to_px(zone.loc.x).min(w),
+            to_px(logical_w - zone.loc.x.saturating_add(zone.size.w)).min(w),
+        ]
+    } else {
+        [0; 4]
+    };
+    for surface in layer_map.layers() {
+        if matches!(surface.layer(), Layer::Top | Layer::Overlay)
+            && let Some(geo) = layer_map.layer_geometry(surface)
+        {
+            push_layer_chop_rects(surface, geo, scale, &mut rects);
+        }
+    }
+
+    crate::chop::ChopMask::from_rects(w, h, &rects)
+        .with_insets(insets)
+        .encode()
+        .map(Arc::from)
 }
 
 /// The surface whose buffer is an output's frame as it stands, or why there is none.
@@ -1889,6 +2827,14 @@ fn stop_capture_on_display(state: &mut AppState, display_id: u32) {
     if let Some(mut cap) = state.output_nodes[idx].capture.take() {
         crate::log::debug!("[Wayland] Capture loop stopped (display {display_id}).");
         let (join, encode_join) = teardown_capture(&mut cap);
+        // Extract and drop the zero-copy encoder synchronously on the calloop thread
+        // (matching `start_capture_on_display`) so its EGLImage/CUDA/NVENC teardown never races
+        // with the compositor's GLES/EGL context or a successor encoder opened right after stop.
+        let zero_copy = cap
+            .zero_copy
+            .take()
+            .and_then(|z| z.lock().unwrap_or_else(|e| e.into_inner()).take());
+        drop(zero_copy);
         release_host_inflight(state.host.as_ref(), &mut cap, display_id, true);
         state.deliver_reaper.extend(join);
         state.encode_reaper.extend(encode_join);
@@ -2854,6 +3800,10 @@ fn start_capture_on_display(
                             Delivery::Frame(stripes) => {
                                 stream_report.tally(&stripes);
                                 cb.frames(stripes);
+                            }
+                            Delivery::ChoppedFrame(stripes, chop) => {
+                                stream_report.tally(&stripes);
+                                cb.frames_with_chop(stripes, Some(chop));
                             }
                             Delivery::Still(updates) => cb.still(updates),
                         }
@@ -4671,6 +5621,13 @@ fn render_node_tick(
         time: cursor_time,
     };
 
+    let apart = state.wm.as_ref().is_some_and(|w| w.shown_apart);
+    let clear_rgba = if apart {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [0.1, 0.1, 0.1, 1.0]
+    };
+
     if !host_mode && state.use_gpu {
         // The zero-copy target the renderer refused often enough to give the session up.
         let mut refused_target: Option<String> = None;
@@ -4803,11 +5760,7 @@ fn render_node_tick(
                                     note_target_bind(c, false);
                                 }
                                 match node.damage_tracker.render_output(
-                                    renderer,
-                                    &mut frame,
-                                    render_age,
-                                    &elements,
-                                    [0.1, 0.1, 0.1, 1.0],
+                                    renderer, &mut frame, render_age, &elements, clear_rgba,
                                 ) {
                                     Ok(result) => {
                                         render_success = true;
@@ -5073,13 +6026,10 @@ fn render_node_tick(
                 };
                 match renderer.bind(&mut image) {
                     Ok(mut frame) => {
-                        match node.damage_tracker.render_output(
-                            renderer,
-                            &mut frame,
-                            render_age,
-                            &elements,
-                            [0.1, 0.1, 0.1, 1.0],
-                        ) {
+                        match node
+                            .damage_tracker
+                            .render_output(renderer, &mut frame, render_age, &elements, clear_rgba)
+                        {
                             Ok(result) => {
                                 render_success = true;
                                 if let Some(c) = cap.as_deref_mut() {
@@ -5215,6 +6165,27 @@ fn render_node_tick(
             .capture
             .as_ref()
             .is_some_and(|c| c.settings.video_streaming_mode);
+    let frame_chop = if render_success && !hold_frame && !host_mode && apart {
+        let mut gles = state.gles_renderer.take();
+        let chop_drag_icon = state
+            .dnd_icon
+            .as_ref()
+            .zip(pointer_local)
+            .map(|((surface, offset), pointer)| (surface, pointer + offset.to_f64()));
+        let mask = output_chop_mask(
+            state,
+            gles.as_mut(),
+            &output,
+            origin,
+            (width, height),
+            output_scale_val,
+            chop_drag_icon,
+        );
+        state.gles_renderer = gles;
+        mask
+    } else {
+        None
+    };
     if render_success
         && !hold_frame
         && let Some(cap) = node.capture.as_mut()
@@ -5239,6 +6210,7 @@ fn render_node_tick(
                     stands,
                     is_animated: node.overlay_state.is_animated(),
                     captured_ns: new_stamp.unwrap_or(composite_ns),
+                    chop: frame_chop,
                 });
                 cap.frame_counter = cap.frame_counter.wrapping_add(1);
             }
@@ -5274,6 +6246,7 @@ fn render_node_tick(
                     stands,
                     is_animated: node.overlay_state.is_animated(),
                     captured_ns: new_stamp.unwrap_or(composite_ns),
+                    chop: frame_chop,
                 });
                 cap.frame_counter = cap.frame_counter.wrapping_add(1);
             }
@@ -8355,6 +9328,7 @@ mod wl_frame_pool_tests {
             stands: false,
             is_animated: false,
             captured_ns: 0,
+            chop: None,
         }
     }
 
@@ -8585,6 +9559,7 @@ mod target_bind_fallback_tests {
             stands: false,
             is_animated: false,
             captured_ns: 0,
+            chop: None,
         });
         let Ok(Delivery::Frame(stripes)) = rx.recv_timeout(Duration::from_secs(20)) else {
             panic!("the readback encoder delivers the frame");

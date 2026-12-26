@@ -41,7 +41,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
 
 use crate::capture::still::StillWindow;
-use crate::capture::{FrameBatch, frame_bytes};
+use crate::capture::{FrameBatch, frame_bytes, shared_bytes};
 use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::display::capture::{CommonFrames, DisplayCapture as CaptureParams, FIRST_FRAME_WAIT_S};
@@ -1605,13 +1605,18 @@ impl WsService {
             .await;
     }
 
-    /// The cursor size a DPI change implies, where the operator configured a base size.
+    /// The cursor size a DPI change implies, using the Wayland default (24 pt) when unset so
+    /// compositor-rendered named cursors stay at the same physical scale as HiDPI surface cursors.
     async fn apply_cursor_size_for_dpi(&self, dpi: f64, display_id: &str, wayland: bool) {
-        let base = settings().cursor_size();
-        if base <= 0 {
+        let configured = settings().cursor_size();
+        let base = if configured > 0 {
+            configured as i32
+        } else if wayland {
+            24
+        } else {
             return;
-        }
-        let size = cursor_size_for_dpi(dpi, base as i32);
+        };
+        let size = cursor_size_for_dpi(dpi, base);
         if wayland {
             if display_id == PRIMARY_DISPLAY
                 && !self.deps.display.wayland_set_cursor_size(size).await
@@ -3793,6 +3798,22 @@ impl WsService {
                 continue;
             }
             self.reg.lock().framed.insert(display_id.clone());
+            let batch_chop = batch
+                .chop
+                .as_ref()
+                .map(|c| shared_bytes(c.clone()))
+                .or_else(|| {
+                    let any_chop = {
+                        let reg = self.reg.lock();
+                        reg.streams_to(&display_id)
+                            .into_iter()
+                            .filter_map(|id| reg.clients.get(&id))
+                            .any(|c| c.wants_chop())
+                    };
+                    any_chop
+                        .then(|| crate::seamless::display_chop(&display_id))
+                        .flatten()
+                });
             for frame in &batch.frames {
                 if frame.data.is_empty() {
                     continue;
@@ -3802,10 +3823,14 @@ impl WsService {
                         frame.data.len(), WS_MESSAGE_SIZE_HARD_CAP);
                     continue;
                 }
+                let chop = (frame.stripe_y_start == 0)
+                    .then(|| batch_chop.clone())
+                    .flatten();
                 self.fan_out(
                     &display_id,
                     RelayItem {
                         data: frame_bytes(frame),
+                        chop,
                         frame_id: (frame.frame_id & 0xFFFF) as u16,
                         capture_ns: frame.timing.capture_ns,
                         encode_start_ns: frame.timing.encode_start_ns,

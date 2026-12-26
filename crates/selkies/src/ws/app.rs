@@ -269,6 +269,7 @@ impl AppCaptureHost {
         let _ = self.tx.send(Arc::new(FrameBatch {
             frames,
             still: Vec::new(),
+            chop: None,
         }));
         true
     }

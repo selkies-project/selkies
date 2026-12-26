@@ -55,6 +55,11 @@ impl Alive {
         self.turns.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub fn turns(&self) -> u32 {
+        self.turns.load(Ordering::Relaxed)
+    }
+
     fn lose(&self) {
         self.lost.store(true, Ordering::Relaxed);
     }

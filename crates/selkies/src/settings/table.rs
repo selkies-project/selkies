@@ -1072,10 +1072,10 @@ pub static DEFINITIONS: &[SettingDef] = &[
     SettingDef {
         name: "ui_rust_shell",
         kind: Kind::Enum,
-        default: "aura",
-        help: "Which pure-Rust UI shell to start with when ui_rust is enabled, and which shells the user may switch between (comma-separated subset of tactile, aura, vector01, pulse). The first listed shell is the default; a single value locks the shell and hides live switching.",
+        default: "pulse",
+        help: "Which pure-Rust UI shell to start with when ui_rust is enabled, and which shells the user may switch between (comma-separated subset of pulse, tactile, vector01, aura). The first listed shell is the default; a single value locks the shell and hides live switching.",
         env_vars: &[],
-        allowed: &["tactile", "aura", "vector01", "pulse"],
+        allowed: &["pulse", "tactile", "vector01", "aura"],
         value_range: None,
         min: None,
         max: None,

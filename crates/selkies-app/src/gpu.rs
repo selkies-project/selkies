@@ -13,6 +13,7 @@
 
 use std::mem::size_of;
 
+use selkies_client_core::chop::ChopMask;
 use selkies_client_core::decode::color::{Colors, Depth, PlaneLayout};
 use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
 use selkies_ui::batch::{UiCmd, UiFrame, UiGrad, UiInstance, UiTextureId};
@@ -496,6 +497,13 @@ pub struct PresentFrame<'a> {
     /// Optional animated Hub-to-session zoom card state. When `Some`, the Hub UI renders behind a
     /// darkening scrim and the rounded-corner video quad renders on top.
     pub video_zoom: Option<VideoZoomState>,
+    /// Optional Y-X banded chop mask for transparent click-through seamless mode. When `Some`,
+    /// the framebuffer clears to transparent `[0, 0, 0, 0]` and only pixels inside the mask are
+    /// composited from the video and still textures.
+    pub chop_mask: Option<&'a ChopMask>,
+    /// Optional vertical crop `[y_start, y_end)` in stream physical pixels shown inside this
+    /// window when a host Wayland layer-shell bar strut renders the reserved bar strip separately.
+    pub chop_crop_y: Option<(u32, u32)>,
 }
 
 /// Screen-space quad draw styling passed to a presenter's quads.

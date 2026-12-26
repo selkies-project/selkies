@@ -55,6 +55,41 @@ pub const PIECE_STARVES: u8 = 0x04;
 /// it held before the path narrowed.
 pub const PIECE_NARROWED: u8 = 0x08;
 
+/// Flag bit in byte 1 of a `0x04` video or `0x03` JPEG header indicating that a
+/// `[chop_len_be16, chop_bytes...]` Y-X banded chop mask precedes the encoded payload.
+pub const FRAME_CHOP: u8 = 0x04;
+
+/// Bytes of a `0x03` JPEG stripe header ahead of the JPEG payload.
+const JPEG_HEADER_LEN: usize = 6;
+/// Bytes of a `0x04` video frame header ahead of the video bitstream.
+const VIDEO_HEADER_LEN: usize = 12;
+
+/// Attaches a serialized Y-X banded chop mask directly to a `0x04` video frame or stripe-0 `0x03`
+/// JPEG frame for seamless click-through clients.
+///
+/// Sets [`FRAME_CHOP`] in byte 1 and inserts `[len_be16, chop...]` immediately after the fixed
+/// header so `frame_id`, codec, keyframe, and dimension fields remain at their standard offsets.
+pub fn splice_chop(frame: &bytes::Bytes, chop: &[u8]) -> Option<bytes::Bytes> {
+    let chop_len = u16::try_from(chop.len()).ok()?;
+    let header_len = match *frame.first()? {
+        OPCODE_VIDEO if frame.len() > VIDEO_HEADER_LEN => VIDEO_HEADER_LEN,
+        OPCODE_JPEG if frame.len() > JPEG_HEADER_LEN && frame[4] == 0 && frame[5] == 0 => {
+            JPEG_HEADER_LEN
+        }
+        _ => return None,
+    };
+    if frame[1] & FRAME_CHOP != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(frame.len() + 2 + chop.len());
+    out.extend_from_slice(&frame[..header_len]);
+    out[1] |= FRAME_CHOP;
+    out.extend_from_slice(&chop_len.to_be_bytes());
+    out.extend_from_slice(chop);
+    out.extend_from_slice(&frame[header_len..]);
+    Some(bytes::Bytes::from(out))
+}
+
 /// Bytes of a `0x06` webcam frame ahead of its payload: opcode, codec, flags.
 pub const WEBCAM_HEADER_LEN: usize = 3;
 
@@ -558,5 +593,40 @@ mod tests {
         assert_eq!(fps_label(60.0), "60");
         assert_eq!(fps_label(60000.0 / 1001.0), "59.94");
         assert_eq!(fps_label(29.5), "29.5");
+    }
+
+    #[test]
+    fn splice_chop_preserves_video_and_jpeg_headers_and_marks_flag() {
+        let chop = pixelflux::chop::ChopMask::from_rects(1280, 720, &[(10, 20, 300, 200)])
+            .encode()
+            .expect("chop encodes");
+        let video = bytes::Bytes::from_static(&[
+            OPCODE_VIDEO,
+            0x11,
+            0x00,
+            0x07,
+            0x00,
+            0x00,
+            0x05,
+            0x00,
+            0x02,
+            0xD0,
+            0x00,
+            0x07,
+            0xAA,
+            0xBB,
+        ]);
+        let spliced = splice_chop(&video, &chop).expect("splices onto 0x04");
+        assert_eq!(spliced[0], OPCODE_VIDEO);
+        assert_eq!(spliced[1], 0x11 | FRAME_CHOP);
+        assert_eq!(&spliced[2..12], &video[2..12]);
+        let len = usize::from(u16::from_be_bytes([spliced[12], spliced[13]]));
+        assert_eq!(len, chop.len());
+        assert_eq!(&spliced[14..14 + len], chop.as_slice());
+        assert_eq!(&spliced[14 + len..], &[0xAA, 0xBB]);
+        assert!(
+            splice_chop(&spliced, &chop).is_none(),
+            "double-splicing is refused"
+        );
     }
 }

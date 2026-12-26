@@ -25,10 +25,14 @@ mod aids;
 pub mod audio_io;
 #[cfg(not(target_family = "wasm"))]
 mod awake;
+#[cfg(not(target_family = "wasm"))]
+pub mod bar_strut;
 pub mod camera;
 #[cfg(not(target_family = "wasm"))]
 pub mod canvas;
 pub mod chrome;
+#[cfg(not(target_family = "wasm"))]
+pub mod clickthrough;
 pub mod clipboard_io;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
 pub mod clipboard_local;

@@ -119,7 +119,7 @@ use crate::ws::client::{BulkPacing, Client, ClientId, Frame, Waiting};
 use crate::ws::flight::FLIGHT_SETTLE_S;
 use crate::ws::link::{DisplayLink, RTT_SAMPLE_SANE_MAX_MS};
 use crate::ws::now;
-use crate::ws::protocol::{OPCODE_PADDING, OPCODE_VIDEO};
+use crate::ws::protocol::{OPCODE_PADDING, OPCODE_VIDEO, splice_chop};
 use crate::ws::steer::ConnectionVerdict;
 
 /// Per-client video backlog bound as seconds of stream at the configured bitrate, floored so
@@ -188,6 +188,8 @@ const VIDEO_HEADER_LEN: usize = 12;
 #[derive(Clone, Debug)]
 pub struct RelayItem {
     pub data: Bytes,
+    /// Optional serialized Y-X banded chop mask captured atomically with this frame.
+    pub chop: Option<Bytes>,
     /// The low sixteen bits of pixelflux's frame counter, as the wire and the acks carry it.
     pub frame_id: u16,
     /// When the frame was captured, `CLOCK_MONOTONIC` nanoseconds, zero where unstamped.
@@ -1354,6 +1356,7 @@ impl VideoRelay {
             let relay = Arc::downgrade(&self);
             Arc::new(move || relay.upgrade().is_some_and(|r| r.waits()))
         };
+        let mut last_chop: Option<Bytes> = None;
         loop {
             // Read before this relay's lock is taken: neither lock is taken under the other,
             // here or where the writer asks `waiting`.
@@ -1427,9 +1430,29 @@ impl VideoRelay {
             let ping_behind = self.host.note_send(self.client.id, &self.display_id, &item);
             let what = format!("Video relay for '{}'", self.display_id);
             let data = item.data;
+            let wire = if self.client.wants_chop() {
+                if let Some(chop) = item.chop {
+                    let is_key = video_header(&data).is_some_and(|h| h.key);
+                    if is_key || last_chop.as_ref() != Some(&chop) {
+                        if let Some(spliced) = splice_chop(&data, &chop) {
+                            last_chop = Some(chop);
+                            spliced
+                        } else {
+                            data.clone()
+                        }
+                    } else {
+                        data.clone()
+                    }
+                } else {
+                    data.clone()
+                }
+            } else {
+                last_chop = None;
+                data.clone()
+            };
             match self
                 .client
-                .send_bulk(Frame::Binary(data.clone()), &what, ping_behind, &waiting)
+                .send_bulk(Frame::Binary(wire), &what, ping_behind, &waiting)
                 .await
             {
                 Ok(()) => {
@@ -1611,6 +1634,7 @@ mod tests {
         data.extend(std::iter::repeat_n(0u8, size));
         RelayItem {
             data: Bytes::from(data),
+            chop: None,
             frame_id,
             capture_ns: 0,
             encode_start_ns: 0,

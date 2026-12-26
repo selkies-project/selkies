@@ -390,6 +390,17 @@ impl SelkiesUi {
                 && (self.keyboard_captured || self.look.takes_window(&self.metrics)))
     }
 
+    /// Releases keyboard focus from an open non-modal dashboard back to the remote session,
+    /// clearing any active text-field edit and focus ring.
+    pub fn release_keyboard_capture(&mut self) {
+        if self.keyboard_captured || self.state.editing.is_some() || self.focused_id.is_some() {
+            self.keyboard_captured = false;
+            self.state.editing = None;
+            self.focused_id = None;
+            self.dirty = true;
+        }
+    }
+
     /// Whether the stream's figures are on the screen.
     pub fn stats_active(&self) -> bool {
         self.state.dashboard_open || self.state.stats_overlay.mode != StatsOverlayMode::Off
@@ -883,7 +894,7 @@ impl SelkiesUi {
             }
             HitResult::BackdropDismiss => return self.step_back(true),
             HitResult::PassThrough => {
-                self.keyboard_captured = false;
+                self.release_keyboard_capture();
                 return Vec::new();
             }
             HitResult::UiControl => self.keyboard_captured = true,

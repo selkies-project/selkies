@@ -27,7 +27,7 @@ use objc2_foundation::{
 use tracing::{trace, warn};
 
 use super::app_state::ApplicationDelegate;
-use super::cursor::cursor_from_icon;
+use super::cursor::{cursor_from_icon, cursor_from_image};
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
@@ -1108,7 +1108,7 @@ impl WindowDelegate {
 
         let cursor = match cursor {
             Cursor::Icon(icon) => cursor_from_icon(icon),
-            Cursor::Custom(cursor) => cursor.inner.0,
+            Cursor::Custom(cursor) => cursor_from_image(&cursor.inner.0, self.scale_factor()),
         };
 
         if view.cursor_icon() == cursor {

@@ -170,6 +170,7 @@ pub fn picture(frame: &ReceivedFrame, frame_id: u16) -> Option<Bytes> {
         height: 0,
         reference_frame_id: frame_id.wrapping_sub(1),
         payload: frame.data.clone(),
+        chop: None,
     })
     .ok()
 }

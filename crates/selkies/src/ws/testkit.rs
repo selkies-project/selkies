@@ -125,6 +125,7 @@ impl FakeCapture {
             let _ = tx.send(Arc::new(FrameBatch {
                 frames: vec![frame],
                 still: Vec::new(),
+                chop: None,
             }));
         }
     }
@@ -135,6 +136,7 @@ impl FakeCapture {
             let _ = tx.send(Arc::new(FrameBatch {
                 frames: Vec::new(),
                 still,
+                chop: None,
             }));
         }
     }

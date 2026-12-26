@@ -228,14 +228,15 @@ impl HeldPlanes for Locked<'_> {
             layout: self.0.layout,
             planes: [(&[], 0); 3],
         };
-        for index in 0..CVPixelBufferGetPlaneCount(buffer).min(2) {
+        let count = CVPixelBufferGetPlaneCount(buffer).min(2);
+        for (index, slot) in planes.planes.iter_mut().enumerate().take(count) {
             let start = CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>();
             let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
             let length = stride * CVPixelBufferGetHeightOfPlane(buffer, index);
             if !start.is_null() {
                 // SAFETY: a locked plane is its rows of `stride` bytes until it is unlocked.
                 let bytes = unsafe { std::slice::from_raw_parts(start, length) };
-                planes.planes[index] = (bytes, stride);
+                *slot = (bytes, stride);
             }
         }
         planes

@@ -56,6 +56,7 @@ use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSur
 use glutin_winit::{ApiPreference, DisplayBuilder};
 use raw_window_handle::HasWindowHandle;
 use raw_window_handle::RawWindowHandle;
+use selkies_client_core::chop::ChopMask;
 use selkies_client_core::monitors::ViewportRect;
 use selkies_ui::batch::{UiFrame, UiInstance, UiTextureFormat, UiTextureId, UiTextureUpload};
 use winit::event_loop::ActiveEventLoop;
@@ -396,6 +397,7 @@ pub struct GlPresenter {
     ui_vbo_cap: usize,
     ui_textures: HashMap<UiTextureId, UiGlTexture>,
     lowered: LoweredUiFrame,
+    read_fbo: Option<glow::Framebuffer>,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     /// Declared last so the OS window outlives the GL surface and context on drop.
@@ -432,7 +434,11 @@ impl GlPresenter {
             .build(event_loop, template, |configs| {
                 configs
                     .reduce(|best, cfg| {
-                        if cfg.num_samples() < best.num_samples() {
+                        let best_alpha = best.supports_transparency().unwrap_or(false);
+                        let cfg_alpha = cfg.supports_transparency().unwrap_or(false);
+                        if (cfg_alpha && !best_alpha)
+                            || (cfg_alpha == best_alpha && cfg.num_samples() < best.num_samples())
+                        {
                             cfg
                         } else {
                             best
@@ -636,6 +642,7 @@ impl GlPresenter {
             ui_vbo_cap: 0,
             ui_textures: HashMap::new(),
             lowered: LoweredUiFrame::default(),
+            read_fbo: None,
             surface,
             context,
             window: Arc::clone(&window),
@@ -653,6 +660,91 @@ impl GlPresenter {
     #[must_use]
     pub fn version_string(&self) -> &str {
         &self.version_string
+    }
+
+    /// Ensures `frame` has been uploaded into the internal RGB video texture so
+    /// [`Self::read_video_strip_rgba`] can read fresh bar pixels even when the main window is
+    /// occluded and not receiving `RedrawRequested`.
+    pub fn ensure_video_uploaded(
+        &mut self,
+        frame: &selkies_client_core::decode::DecodedFrame,
+    ) -> bool {
+        if self.ensure_current().is_err() {
+            return false;
+        }
+        // SAFETY: `self.ensure_current()` succeeded above.
+        unsafe {
+            self.video.show(&self.gl, frame);
+        }
+        self.video.target.size.0 > 0 && self.video.target.size.1 > 0
+    }
+
+    /// Reads back a thin horizontal RGBA8 strip `[y_start, y_start + strip_height)` from the
+    /// latest decoded GPU video texture into `out_rgba`.
+    ///
+    /// Used on Wayland `zwlr_layer_shell_v1` hosts to present the remote desktop bar inside its
+    /// dedicated reserved workarea surface without forcing full-frame CPU readback.
+    pub fn read_video_strip_rgba(
+        &mut self,
+        y_start: u32,
+        strip_height: u32,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        let (tex_w, tex_h) = self.video.target.size;
+        if tex_w == 0 || tex_h == 0 || strip_height == 0 || y_start >= tex_h {
+            return None;
+        }
+        let h = strip_height.min(tex_h - y_start);
+        let needed = (tex_w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if self.ensure_current().is_err() {
+            return None;
+        }
+        out_rgba.resize(needed, 0);
+        // SAFETY: `self.ensure_current()` succeeded and `out_rgba` has `tex_w * h * 4` bytes.
+        unsafe {
+            let fbo = match self.read_fbo {
+                Some(fbo) => fbo,
+                None => {
+                    let created = self.gl.create_framebuffer().ok()?;
+                    self.read_fbo = Some(created);
+                    created
+                }
+            };
+            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            self.gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(self.video.target.texture),
+                0,
+            );
+            let complete = self.gl.check_framebuffer_status(glow::READ_FRAMEBUFFER)
+                == glow::FRAMEBUFFER_COMPLETE;
+            if complete {
+                self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+                self.gl.read_pixels(
+                    0,
+                    i32::try_from(y_start).ok()?,
+                    i32::try_from(tex_w).ok()?,
+                    i32::try_from(h).ok()?,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(out_rgba.as_mut_slice())),
+                );
+            }
+            self.gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                None,
+                0,
+            );
+            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            if !complete {
+                return None;
+            }
+        }
+        Some((tex_w, h))
     }
 
     /// Resizes the OpenGL window surface to `(width, height)` physical pixels.
@@ -696,12 +788,12 @@ impl GlPresenter {
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.disable(glow::DEPTH_TEST);
             self.gl.disable(glow::CULL_FACE);
-            self.gl.clear_color(
-                CANVAS_CLEAR_RGBA[0],
-                CANVAS_CLEAR_RGBA[1],
-                CANVAS_CLEAR_RGBA[2],
-                CANVAS_CLEAR_RGBA[3],
-            );
+            let clear = if frame.chop_mask.is_some() {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                CANVAS_CLEAR_RGBA
+            };
+            self.gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
 
             if let Some(zoom) = frame.video_zoom {
@@ -750,6 +842,8 @@ impl GlPresenter {
                 self.draw_video_and_still(
                     has_video,
                     frame.still_overlay,
+                    frame.chop_mask,
+                    frame.chop_crop_y,
                     frame.fb_width,
                     frame.fb_height,
                 );
@@ -957,12 +1051,18 @@ impl GlPresenter {
 
     /// Draws the letterboxed video frame and optional still-screen overlay.
     ///
+    /// When `chop_mask` is `Some`, only the disjoint Y-X banded rectangles inside the mask are
+    /// blitted from the video and still textures so the rest of the transparent window remains
+    /// clear (`alpha = 0`).
+    ///
     /// # Safety
     /// The OpenGL context owned by `self` must be current on the calling thread.
     unsafe fn draw_video_and_still(
         &mut self,
         has_video: bool,
         still_overlay: Option<StillSource<'_>>,
+        chop_mask: Option<&ChopMask>,
+        chop_crop_y: Option<(u32, u32)>,
         fb_width: u32,
         fb_height: u32,
     ) {
@@ -970,11 +1070,97 @@ impl GlPresenter {
             return;
         }
         let (width, height) = self.video.target.size;
-        let vp = ViewportRect::fit_aspect(fb_width as f32, fb_height as f32, width, height);
+        let crop = chop_crop_y
+            .filter(|&(y0, y1)| y1 > y0 && y0 < height)
+            .map(|(y0, y1)| (y0, y1.min(height)));
+        let eff_h = crop.map_or(height, |(y0, y1)| y1 - y0).max(1);
+        let vp = ViewportRect::fit_aspect(fb_width as f32, fb_height as f32, width, eff_h);
         let dst_rect = [vp.origin_x, vp.origin_y, vp.width, vp.height];
 
         // SAFETY: caller guarantees `self.gl` context is current.
         unsafe {
+            let has_still = self.prepare_still_texture(still_overlay);
+            if let Some(mask) = chop_mask {
+                let mw = f32::from(mask.width().max(1));
+                let mh = f32::from(mask.height().max(1));
+                let (cy0, cy1) = crop.map_or((0.0, mh), |(y0, y1)| {
+                    let sy = mh / (height.max(1) as f32);
+                    ((y0 as f32) * sy, (y1 as f32) * sy)
+                });
+                let crop_span = (cy1 - cy0).max(1.0);
+                self.gl.disable(glow::BLEND);
+                for rect in mask.iter_rects() {
+                    let ry0 = f32::from(rect.y).max(cy0);
+                    let ry1 = f32::from(rect.y.saturating_add(rect.h)).min(cy1);
+                    if ry1 <= ry0 {
+                        continue;
+                    }
+                    let u0 = f32::from(rect.x) / mw;
+                    let v0 = ry0 / mh;
+                    let u1 = f32::from(rect.x.saturating_add(rect.w)) / mw;
+                    let v1 = ry1 / mh;
+                    let dy0 = (ry0 - cy0) / crop_span;
+                    let dy1 = (ry1 - cy0) / crop_span;
+                    let sub_dst = [
+                        vp.origin_x + u0 * vp.width,
+                        vp.origin_y + dy0 * vp.height,
+                        (u1 - u0) * vp.width,
+                        (dy1 - dy0) * vp.height,
+                    ];
+                    self.draw_quad(
+                        Some(self.video.target.texture),
+                        sub_dst,
+                        fb_width,
+                        fb_height,
+                        QuadDrawStyle {
+                            uv_rect: [u0, v0, u1, v1],
+                            force_opaque: true,
+                            ..QuadDrawStyle::default()
+                        },
+                    );
+                }
+                if has_still {
+                    self.gl.enable(glow::BLEND);
+                    self.gl.blend_func_separate(
+                        glow::SRC_ALPHA,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                        glow::ZERO,
+                        glow::ONE,
+                    );
+                    for rect in mask.iter_rects() {
+                        let ry0 = f32::from(rect.y).max(cy0);
+                        let ry1 = f32::from(rect.y.saturating_add(rect.h)).min(cy1);
+                        if ry1 <= ry0 {
+                            continue;
+                        }
+                        let u0 = f32::from(rect.x) / mw;
+                        let v0 = ry0 / mh;
+                        let u1 = f32::from(rect.x.saturating_add(rect.w)) / mw;
+                        let v1 = ry1 / mh;
+                        let dy0 = (ry0 - cy0) / crop_span;
+                        let dy1 = (ry1 - cy0) / crop_span;
+                        let sub_dst = [
+                            vp.origin_x + u0 * vp.width,
+                            vp.origin_y + dy0 * vp.height,
+                            (u1 - u0) * vp.width,
+                            (dy1 - dy0) * vp.height,
+                        ];
+                        self.draw_quad(
+                            Some(self.still_tex),
+                            sub_dst,
+                            fb_width,
+                            fb_height,
+                            QuadDrawStyle {
+                                uv_rect: [u0, v0, u1, v1],
+                                force_opaque: false,
+                                ..QuadDrawStyle::default()
+                            },
+                        );
+                    }
+                }
+                return;
+            }
+
             self.gl.disable(glow::BLEND);
             self.draw_textured_quad(
                 self.video.target.texture,
@@ -984,7 +1170,7 @@ impl GlPresenter {
                 true,
             );
 
-            if self.prepare_still_texture(still_overlay) {
+            if has_still {
                 self.gl.enable(glow::BLEND);
                 self.gl.blend_func_separate(
                     glow::SRC_ALPHA,
@@ -1017,8 +1203,8 @@ impl GlPresenter {
             self.gl.blend_func_separate(
                 glow::SRC_ALPHA,
                 glow::ONE_MINUS_SRC_ALPHA,
-                glow::ZERO,
                 glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
             );
             self.draw_textured_quad(
                 self.chrome_tex,
@@ -1199,12 +1385,13 @@ impl GlPresenter {
             );
             self.gl.uniform_1_i32(self.ui_tex_loc.as_ref(), 0);
             self.gl.enable(glow::BLEND);
-            // UI fragment shader outputs premultiplied RGB (`col.rgb * alpha`); keep window alpha 1.
+            // UI fragment shader outputs premultiplied RGB (`col.rgb * alpha`); accumulate alpha
+            // cleanly over both opaque windows and transparent seamless overlays.
             self.gl.blend_func_separate(
                 glow::ONE,
                 glow::ONE_MINUS_SRC_ALPHA,
-                glow::ZERO,
                 glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
             );
 
             let stride = i32::try_from(UI_INSTANCE_BYTES).unwrap_or(80);
@@ -1490,6 +1677,15 @@ unsafe impl Draws for GlPresenter {
         Self::present(self, frame)
     }
 
+    fn read_video_strip_rgba(
+        &mut self,
+        y_start: u32,
+        strip_height: u32,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        Self::read_video_strip_rgba(self, y_start, strip_height, out_rgba)
+    }
+
     fn finish(&mut self) {
         if self.ensure_current().is_ok() {
             // SAFETY: the context is current on this thread.
@@ -1519,6 +1715,9 @@ impl Drop for GlPresenter {
             self.video.delete(&self.gl);
             self.gl.delete_texture(self.still_tex);
             self.gl.delete_texture(self.chrome_tex);
+            if let Some(fbo) = self.read_fbo.take() {
+                self.gl.delete_framebuffer(fbo);
+            }
             self.gl.delete_buffer(self.ui_vbo);
             self.gl.delete_vertex_array(self.ui_vao);
             self.gl.delete_vertex_array(self.quad_vao);

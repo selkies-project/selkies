@@ -382,10 +382,11 @@ route, verb, or confinement boundary above.
     overflow and strictly clamped to the session display bounds before reaching `selkies-wm` or the compositor.
   - Cached window icons served to clients are size-bounded in bytes and dimensions and opened exclusively through
     confined descriptors (`FileRoot::pin` / `Pinned`), never raw path lookups.
-  - On Linux, Windows, and macOS desktops, chromeless local OS windows carved for remote `selkies-wm` windows (and
-    their popups, override-redirect windows, and undecorated notifications) enforce client-side caps on window count,
-    dimensions, and placement so an untrusted server cannot exhaust OS window handles. Mobile targets omit Seamless
-    mode.
+  - On Linux, Windows, and macOS desktops, Seamless mode runs as a maximized transparent click-through overlay per
+    monitor driven by frame-attached Y-X banded chop masks (`FRAME_CHOP` on `0x04`/`0x03`, strictly bounded to 32 KiB,
+    4096 bands, 8192 disjoint rectangles, and canonical strictly-sorted coordinates) plus optional `panel_edge`
+    placement (`top`/`bottom` allow-listed before reaching `selkies-desktop` IPC). Legacy per-window carving enforces
+    client-side caps on window count, dimensions, and placement. Mobile targets omit Seamless mode.
 
 ## Components that matter most / least
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard, window

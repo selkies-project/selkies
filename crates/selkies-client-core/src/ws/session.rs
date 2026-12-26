@@ -199,6 +199,10 @@ pub fn build_initial_settings(config: &ClientConfig) -> Map<String, Value> {
         "displayScale".to_owned(),
         Value::from(f64::from(config.display_scale)),
     );
+    map.insert(
+        "scaling_dpi".to_owned(),
+        Value::from(crate::monitors::dpi_for_scale(config.display_scale)),
+    );
     if let Some(encoder) = &config.preferred_encoder {
         map.insert("encoder".to_owned(), Value::String(encoder.clone()));
     }
@@ -1721,6 +1725,7 @@ mod tests {
             Some(1440)
         );
         assert_eq!(map.get("displayScale").and_then(Value::as_f64), Some(1.5));
+        assert_eq!(map.get("scaling_dpi").and_then(Value::as_u64), Some(144));
         assert_eq!(map.get("encoder").and_then(Value::as_str), Some("h264enc"));
         assert_eq!(map.get("framerate").and_then(Value::as_u64), Some(60));
         assert_eq!(
@@ -1836,6 +1841,7 @@ mod tests {
                 height: 1080,
                 reference_frame_id: 42,
                 payload: Bytes::from(vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x99, 0xAA]),
+                chop: None,
             })
             .expect("encode video");
             for piece in encode_pieces(&video, 6, PIECE_STARVES | PIECE_NARROWED).expect("pieces") {
@@ -2314,6 +2320,7 @@ mod tests {
                 height: 720,
                 reference_frame_id: 77,
                 payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA]),
+                chop: None,
             })
             .expect("encode video");
             let expected_received_bytes = padding_len + encoded.len() as u64;
@@ -2435,6 +2442,7 @@ mod tests {
                 height: 720,
                 reference_frame_id: 500,
                 payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xBB]),
+                chop: None,
             })
             .expect("encode video");
             total_binary_bytes += video.len() as u64;
@@ -2519,6 +2527,7 @@ mod tests {
                 height: 720,
                 reference_frame_id: 9,
                 payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA]),
+                chop: None,
             });
             let picture = Message::binary(picture.expect("encode video"));
             ws.send(picture).await.expect("send video");
@@ -2628,6 +2637,7 @@ mod tests {
                         height: 720,
                         reference_frame_id: 1,
                         payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65]),
+                        chop: None,
                     })
                     .expect("encode video"),
                 ))

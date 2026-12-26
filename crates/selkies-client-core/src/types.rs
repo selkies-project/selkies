@@ -563,6 +563,8 @@ pub struct EncodedVideoFrame {
     pub reference_frame_id: u16,
     /// Raw encoded bitstream bytes (without the 12-byte Selkies header).
     pub payload: Bytes,
+    /// Optional Y-X banded chop mask attached directly to this frame (`FRAME_CHOP`).
+    pub chop: Option<Arc<crate::chop::ChopMask>>,
 }
 
 /// Encoded JPEG stripe delivered by `0x03` wire messages.
@@ -574,6 +576,8 @@ pub struct EncodedJpegStripe {
     pub stripe_y: u16,
     /// Raw JPEG payload bytes (without the 6-byte Selkies header).
     pub payload: Bytes,
+    /// Optional Y-X banded chop mask attached directly to this frame (`FRAME_CHOP`).
+    pub chop: Option<Arc<crate::chop::ChopMask>>,
 }
 
 /// Lossless PNG still-screen overlay update delivered by `0x08` wire messages.

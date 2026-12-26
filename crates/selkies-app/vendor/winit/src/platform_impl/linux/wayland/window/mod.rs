@@ -626,7 +626,21 @@ impl Window {
     }
 
     #[inline]
-    pub fn focus_window(&self) {}
+    pub fn focus_window(&self) {
+        let Some(xdg_activation) = self.xdg_activation.as_ref() else {
+            return;
+        };
+        let surface = self.surface().clone();
+        let data = XdgActivationTokenData::Attention((surface.clone(), std::sync::Weak::new()));
+        let xdg_activation_token = xdg_activation.get_activation_token(&self.queue_handle, data);
+        if let Some((seat, serial)) =
+            self.window_state.lock().unwrap().latest_pointer_seat_serial()
+        {
+            xdg_activation_token.set_serial(serial, &seat);
+        }
+        xdg_activation_token.set_surface(&surface);
+        xdg_activation_token.commit();
+    }
 
     #[inline]
     pub fn surface(&self) -> &WlSurface {

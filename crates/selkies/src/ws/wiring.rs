@@ -801,4 +801,16 @@ impl InputHost for WsInputHost {
     fn app_compositor_adopted(&self, _display: &str) {
         self.screens.compositor_adopted(self.service.clone());
     }
+
+    fn set_chop(&self, conn: Option<ConnId>, display_id: &str, on: bool) {
+        let Some(id) = conn else {
+            return;
+        };
+        if let Some(client) = self.service.client(id) {
+            client.set_chop(on);
+            if on {
+                self.service.schedule_idr_for_page(id, display_id);
+            }
+        }
+    }
 }

@@ -112,6 +112,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSEvent",
     "NSPasteboard",
     "NSResponder",
+    "NSScreen",
     "NSView",
     "NSWindow",
     "block2",
@@ -137,16 +138,18 @@ objc2-core-media = { version = "0.3", default-features = false, features = ["std
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSProcessInfo", "NSString", "NSValue"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
 libc = "0.2"
 rustix = { version = "1", features = ["event"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11-dl = "2.21"
 # The version the screen readers' and the media keys' libraries have.
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies]
-x11rb = { version = "0.13", features = ["screensaver", "xfixes", "xinput"] }
+x11rb = { version = "0.13", features = ["screensaver", "shape", "xfixes", "xinput"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }

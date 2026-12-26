@@ -433,6 +433,8 @@ pub struct Client {
     still: AtomicBool,
     /// Whether the page sent `_frag,1` and joins `0x09` pieces back together.
     frag: AtomicBool,
+    /// Whether this connection receives frame-attached seamless chop masks (`FRAME_CHOP`).
+    chop: AtomicBool,
     /// The display's steered video rate in kbit/s, `None` at its ceiling, when the steer said,
     /// and the audio written by then with its rate since the tick before, in bytes a second
     /// (`Client::narrowed_path`).
@@ -536,6 +538,7 @@ impl Client {
             pad: AtomicBool::new(false),
             still: AtomicBool::new(false),
             frag: AtomicBool::new(false),
+            chop: AtomicBool::new(false),
             steered: Mutex::new(None),
             primary: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
@@ -651,6 +654,16 @@ impl Client {
     /// Mark the page as laying still tiles over its video; whether it was not already.
     pub fn set_still(&self) -> bool {
         !self.still.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether this connection receives frame-attached seamless chop masks.
+    pub fn wants_chop(&self) -> bool {
+        self.chop.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables frame-attached seamless chop masks on this connection.
+    pub fn set_chop(&self, on: bool) {
+        self.chop.store(on, Ordering::Relaxed);
     }
 
     /// The page sent something (pings and pongs are the browser's own).

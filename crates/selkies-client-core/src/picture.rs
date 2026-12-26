@@ -14,13 +14,14 @@
 mod gate;
 mod pace;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::mpsc;
 
+use crate::chop::ChopMask;
 use crate::decode::{AutoVideoDecoder, DecodedFrame, StreamFormat, VideoDecoder as _};
 use crate::input::encoder;
 use crate::types::{ClientCoreError, EncodedJpegStripe, EncodedVideoFrame};
@@ -222,11 +223,33 @@ impl Shared {
         let mut decoder = AutoVideoDecoder::new();
         // The format last told as one nothing shows, and when: it is told again while it comes.
         let mut said: Option<(StreamFormat, Instant)> = None;
+        let mut active_chop: Option<Arc<ChopMask>> = None;
+        let mut chop_by_frame: HashMap<u16, Arc<ChopMask>> = HashMap::new();
         while let Some(job) = self.next() {
             let begun = Instant::now();
             let (frame_id, decoded) = match job {
-                Job::Frame(frame) => (frame.frame_id, decoder.decode_video(&frame)),
+                Job::Frame(frame) => {
+                    if let Some(chop) = frame.chop.as_ref() {
+                        active_chop = Some(Arc::clone(chop));
+                    }
+                    if let Some(chop) = active_chop.as_ref() {
+                        if chop_by_frame.len() >= 32 {
+                            chop_by_frame.clear();
+                        }
+                        chop_by_frame.insert(frame.frame_id, Arc::clone(chop));
+                    }
+                    (frame.frame_id, decoder.decode_video(&frame))
+                }
                 Job::Stripe(stripe) => {
+                    if let Some(chop) = stripe.chop.as_ref() {
+                        active_chop = Some(Arc::clone(chop));
+                    }
+                    if let Some(chop) = active_chop.as_ref() {
+                        if chop_by_frame.len() >= 32 {
+                            chop_by_frame.clear();
+                        }
+                        chop_by_frame.insert(stripe.frame_id, Arc::clone(chop));
+                    }
                     let drawn = decoder.draw_jpeg_stripe(&stripe);
                     // The stripes that came with it are shown with it.
                     let picture = drawn.and_then(|()| {
@@ -238,9 +261,12 @@ impl Shared {
                 }
             };
             match decoded {
-                Ok(Some(picture)) => {
+                Ok(Some(mut picture)) => {
                     let decode_ms = begun.elapsed().as_secs_f32() * 1000.0;
                     said = None;
+                    picture.chop = chop_by_frame
+                        .remove(&picture.frame_id)
+                        .or_else(|| active_chop.clone());
                     self.queue.lock().pace.decoded();
                     show(picture);
                     let _ = self.tell.try_send(Told::Decoded {
@@ -287,6 +313,7 @@ mod tests {
             height: 0,
             reference_frame_id: 0,
             payload: Bytes::from_static(sample(format).expect("a sample")),
+            chop: None,
         }
     }
 

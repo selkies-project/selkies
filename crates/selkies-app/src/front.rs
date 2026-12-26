@@ -132,8 +132,13 @@ pub const NO_PLACES: &str = "no_window_places";
 /// windows while it is on.
 #[derive(Debug, Default)]
 pub struct Seamless {
-    /// Whether the user wants the session's windows as windows of their own.
+    /// Whether the user wants the session in seamless click-through overlay mode.
     pub wanted: bool,
+    /// `true` once the server confirmed frame-attached seamless chop mode (`{"kind":"chop"}`).
+    pub chop_active: bool,
+    /// Panel edge (`"top"` or `"bottom"`) last sent to the remote desktop shell, re-sent on
+    /// transport reconnect so a restarted server keeps the bar opposite the host taskbar.
+    pub panel_edge: Option<&'static str>,
     /// The session's windows, once the server has told of them; `None` while the mode is off.
     pub desktop: Option<RemoteDesktop>,
     /// Counts the lists applied, so that the host sees a change.
@@ -1784,6 +1789,18 @@ impl FrontController {
     /// the session. One that still connects gets it too: an address given at the start is dialed
     /// before there is a window whose size it could open at.
     pub fn on_window_resized(&mut self, logical_w: u32, logical_h: u32, scale_factor: f32) {
+        self.on_window_resized_with_bar(logical_w, logical_h, 0, scale_factor);
+    }
+
+    /// Like [`Self::on_window_resized`], adding `extra_stream_h` logical pixels to the remote
+    /// stream height when a split host bar strut reserves space outside the main overlay window.
+    pub fn on_window_resized_with_bar(
+        &mut self,
+        logical_w: u32,
+        logical_h: u32,
+        extra_stream_h: u32,
+        scale_factor: f32,
+    ) {
         let mut metrics = self.ui.metrics;
         metrics.width = logical_w.max(1);
         metrics.height = logical_h.max(1);
@@ -1794,12 +1811,24 @@ impl FrontController {
         };
         self.handle_ui_input(&UiInput::Resize(metrics));
 
+        let prev_dpi = self.topology.primary().scaling_dpi;
         self.topology.update_display_size(
             PRIMARY_DISPLAY_ID,
             metrics.width,
-            metrics.height,
+            metrics.height.saturating_add(extra_stream_h),
             metrics.scale,
         );
+        let new_dpi = self.topology.primary().scaling_dpi;
+        if new_dpi != prev_dpi
+            && self
+                .ui
+                .state
+                .settings
+                .client_override("scaling_dpi")
+                .is_none()
+        {
+            self.send_control(encoder::scaling_dpi(new_dpi));
+        }
 
         let own_size = self.ui.state.on("manual_resolution");
         if self.seamless.desktop.is_none() && !own_size {
@@ -2933,7 +2962,7 @@ impl FrontController {
         }
 
         // The session's own windows are cut out of the picture from their first turn on.
-        if !takes && self.seamless.desktop.is_none() {
+        if !takes && self.seamless.desktop.is_none() && !self.seamless.chop_active {
             self.latest_video = None;
         } else if newest.is_some() {
             self.latest_video = newest;
@@ -3313,9 +3342,14 @@ impl FrontController {
                 );
                 self.ui.state.snapshot.transport = carrier::kind(in_use.wire);
                 self.transport_in_use = Some(in_use);
-                // The server tells a connection of the windows, and this may be another one.
+                // Re-request seamless chop mode and panel edge when the transport reconnects.
                 if self.seamless.wanted {
-                    self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+                    self.send_control(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
+                    if let Some(edge) = self.seamless.panel_edge {
+                        self.send_control(format!(
+                            r#"wm,{{"action":"panel_edge","data":"{edge}"}}"#
+                        ));
+                    }
                 }
                 self.ui.mark_dirty();
                 true
@@ -3733,7 +3767,7 @@ impl FrontController {
         (side(primary.physical_width), side(primary.physical_height))
     }
 
-    /// Asks the server for its windows; the host opens one for each once the first list is here.
+    /// Asks the server for frame-attached seamless chop mode.
     /// A server that refused before is asked again, since what its session runs can have changed.
     pub fn start_seamless(&mut self) {
         self.seamless.server_refusal = None;
@@ -3744,14 +3778,16 @@ impl FrontController {
         }
         self.seamless.wanted = true;
         self.ui.state.snapshot.display_mode = DisplayMode::Seamless;
-        self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+        self.send_control(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
     }
 
-    /// Goes back to one window for the whole session.
+    /// Goes back to one opaque window for the whole session.
     pub fn end_seamless(&mut self) {
         if !std::mem::take(&mut self.seamless.wanted) {
             return;
         }
+        self.seamless.chop_active = false;
+        self.seamless.panel_edge = None;
         self.seamless.desktop = None;
         self.seamless.revision = self.seamless.revision.wrapping_add(1);
         if self.ui.state.snapshot.display_mode == DisplayMode::Seamless {
@@ -3759,6 +3795,15 @@ impl FrontController {
         }
         self.send_wm_action(WmAction::SetMode(DisplayMode::Windowed));
         self.ui.mark_dirty();
+    }
+
+    /// Tells the remote desktop shell which edge (`"top"` or `"bottom"`) to place its panel on
+    /// so it does not overlap the host OS taskbar in seamless mode.
+    pub fn send_panel_edge(&mut self, edge: &'static str) {
+        if matches!(edge, "top" | "bottom") {
+            self.seamless.panel_edge = Some(edge);
+            self.send_control(format!(r#"wm,{{"action":"panel_edge","data":"{edge}"}}"#));
+        }
     }
 
     /// Takes the windows of a session that has been out of reach for a while away, so that the
@@ -3802,9 +3847,18 @@ impl FrontController {
         }
         match applied {
             Ok(Applied::Current) => {}
+            Ok(Applied::Chop(available)) => {
+                self.seamless.chop_active = available;
+                if !available {
+                    self.refuse_seamless("no_window_manager");
+                    self.seamless.server_refusal = Some("no_window_manager".to_owned());
+                }
+                self.seamless.revision = self.seamless.revision.wrapping_add(1);
+                return true;
+            }
             Ok(Applied::Lost) => {
                 log::debug!(target: "front", "a change of the window list is missing; asking again");
-                self.send_wm_action(WmAction::SetMode(DisplayMode::Seamless));
+                self.send_control(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
                 return false;
             }
             Ok(Applied::Unavailable(reason)) => {
@@ -6014,7 +6068,7 @@ mod tests {
             }
             verbs
         };
-        let on = r#"wm,{"action":"set_mode","data":"seamless"}"#;
+        let on = r#"wm,{"action":"set_mode","data":"chop"}"#;
         let off = r#"wm,{"action":"set_mode","data":"windowed"}"#;
         let told = |front: &mut FrontController, json: &str| {
             let text = serde_json::json!({ "action": format!("windows,{json}") });
@@ -6023,10 +6077,9 @@ mod tests {
 
         front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Seamless));
         assert_eq!(asked(), [on]);
-        assert!(
-            front.seamless.desktop.is_none(),
-            "nothing opens before the list"
-        );
+        assert!(!front.seamless.chop_active, "not active before server ack");
+        told(&mut front, r#"{"kind":"chop","available":true}"#);
+        assert!(front.seamless.chop_active);
         told(&mut front, FULL);
         assert!(front.seamless.desktop.is_some());
         front.apply_session_update(SessionUpdate::InUse(InUse {
