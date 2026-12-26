@@ -2631,7 +2631,9 @@ const fn winit_button_to_wire_bit(button: WinitMouseButton) -> u32 {
     }
 }
 
-fn modifier_mask_from_winit(
+/// The modifiers that are held once a key's change is done. The key of a modifier counts at once,
+/// as winit tells of its state after the key.
+pub fn modifier_mask_from_winit(
     mods: ModifiersState,
     physical: PhysicalKey,
     state: ElementState,

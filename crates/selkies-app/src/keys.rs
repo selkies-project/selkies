@@ -67,6 +67,18 @@ fn code_of(key: PhysicalKey) -> String {
     }
 }
 
+/// The side of a key. On Windows a modifier's place tells it: Wine calls the right Alt a left one.
+/// Elsewhere a layout may have made another key of it.
+fn side_of(system: System, code: &str, location: KeyLocation) -> Side {
+    match (system, code, location) {
+        (System::Windows, "AltRight" | "ControlRight" | "MetaRight" | "ShiftRight", _)
+        | (_, _, KeyLocation::Right) => Side::Right,
+        (_, _, KeyLocation::Standard) => Side::Standard,
+        (_, _, KeyLocation::Left) => Side::Left,
+        (_, _, KeyLocation::Numpad) => Side::Numpad,
+    }
+}
+
 /// What a key is or types, as a browser calls it.
 fn name_of(key: &Key) -> String {
     match key {
@@ -168,12 +180,7 @@ impl Keys {
             key: &name,
             plain,
             text: event.text.as_deref(),
-            side: match event.location {
-                KeyLocation::Standard => Side::Standard,
-                KeyLocation::Left => Side::Left,
-                KeyLocation::Right => Side::Right,
-                KeyLocation::Numpad => Side::Numpad,
-            },
+            side: side_of(System::here(), &code, event.location),
             repeat: event.repeat,
             down,
         };
@@ -292,6 +299,17 @@ mod tests {
         assert_eq!(name(NamedKey::ZenkakuHankaku), "ZenkakuHankaku");
         assert_eq!(name_of(&Key::Character("п".into())), "п");
         assert_eq!(name_of(&Key::Dead(Some('^'))), "Dead");
+    }
+
+    #[test]
+    fn a_modifiers_place_tells_its_side_on_windows() {
+        let left = KeyLocation::Left;
+        assert_eq!(side_of(System::Windows, "AltRight", left), Side::Right);
+        assert_eq!(side_of(System::Windows, "AltLeft", left), Side::Left);
+        assert_eq!(side_of(System::Linux, "AltRight", left), Side::Left);
+        let standard = KeyLocation::Standard;
+        let bracket = side_of(System::Windows, "BracketRight", standard);
+        assert_eq!(bracket, Side::Standard);
     }
 
     /// Changes one key of a keyboard on which these modifiers are down.
