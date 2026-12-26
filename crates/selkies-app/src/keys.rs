@@ -248,6 +248,12 @@ impl Keys {
         self.board.commit(text)
     }
 
+    /// Whether a key is down.
+    #[must_use]
+    pub fn holds_any(&self) -> bool {
+        self.board.holds_any()
+    }
+
     /// Says which keys are held, where that is due.
     pub fn beat(&mut self, now: Instant) -> Option<String> {
         self.board.beat(now)

@@ -243,6 +243,11 @@ impl<T: Clone + PartialEq> Held<T> {
         left
     }
 
+    /// Whether anything waits for a copy.
+    pub(super) const fn waits(&self) -> bool {
+        self.since.is_some()
+    }
+
     /// Says that the modifiers of a held paste are down, where that is due: its user may have let go of
     /// them, and the session drops a key it hears nothing of, so that a V alone would come.
     pub(super) fn beat(&mut self, now: Instant) -> Option<(T, String)> {

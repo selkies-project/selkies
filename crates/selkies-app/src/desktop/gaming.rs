@@ -337,6 +337,11 @@ impl DesktopApp {
         }
     }
 
+    /// Whether the pointer is the session's alone.
+    pub(super) const fn plays_a_game(&self) -> bool {
+        self.gaming.on || self.gaming.locked
+    }
+
     /// Say how far the mouse went, and end what the interface, the grab's chord, or the session's end
     /// has ended.
     pub(super) fn tick_game(&mut self) {

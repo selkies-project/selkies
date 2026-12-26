@@ -9,7 +9,7 @@
 //!
 //! [`run_desktop_app`] opens a borderless, resizable primary window (`1280x800` default,
 //! `with_decorations(false)`) hosting [`FrontController`], [`ChromeState`], [`AudioEngine`], and
-//! [`GamepadEngine`], and another borderless OS window for each display beside the primary
+//! [`Gamepads`], and another borderless OS window for each display beside the primary
 //! (`LaunchDisplay`). Each window is drawn by [`crate::gpu::Presenter`], the interface through
 //! `SelkiesUi::draw_gpu()` with its full animations, or by `softbuffer` on the processor where the
 //! system has no graphics card for it.
@@ -75,7 +75,7 @@ use crate::front::{
     FrontController, FrontMode, Linked, NO_PLACES, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
     WindowAction, rate_of,
 };
-use crate::gamepad_io::GamepadEngine;
+use crate::gamepad_io::Gamepads;
 use crate::gpu::{PresentFrame, Presenter, VideoSource, VideoZoomState};
 use crate::hold::Hold;
 use crate::keys::{Does, Keys};
@@ -88,6 +88,7 @@ use crate::vault::{ClientVault, resolve_data_dir};
 
 mod across;
 mod beside;
+mod due;
 mod gaming;
 pub(crate) mod hands;
 
@@ -102,9 +103,6 @@ const LINE: f32 = 24.0;
 
 /// How often the windows are asked whether they can be seen: not every system says it by itself.
 const LOOK_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Polling cadence when a streaming session is live (~120 Hz cap for frame & gamepad drain).
-const STREAMING_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Clipboard poll cadence while streaming.
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(350);
@@ -307,7 +305,7 @@ struct DesktopApp {
     launch: DesktopLaunchConfig,
     front: FrontController,
     audio: AudioEngine,
-    gamepad: GamepadEngine,
+    gamepads: Gamepads,
     softbuffer_ctx: Option<softbuffer::Context<Arc<Window>>>,
     /// Whether the system has put the program away, as a phone does.
     away: bool,
@@ -387,6 +385,8 @@ impl DesktopApp {
         });
         #[cfg(target_os = "android")]
         crate::writing::wakes(&front.painter);
+        let painter = Arc::clone(&front.painter);
+        let gamepads = Gamepads::begin(move || painter.wake());
 
         if let Some(ss) = launch.sealskin.clone() {
             if launch.linked {
@@ -408,7 +408,7 @@ impl DesktopApp {
             launch,
             front,
             audio: AudioEngine::new(),
-            gamepad: GamepadEngine::new(),
+            gamepads,
             softbuffer_ctx: None,
             away: false,
             looked: None,
@@ -910,15 +910,13 @@ impl DesktopApp {
                     self.audio.set_mic_enabled(enabled, mic_tx);
                 }
                 WindowAction::SetGamepadEnabled(enabled) => {
-                    for verb in self.gamepad.set_enabled(enabled) {
-                        self.front.send_control(verb);
-                    }
+                    self.gamepads.set_enabled(enabled);
                 }
                 WindowAction::SetGamepadRumble(enabled) => {
-                    self.gamepad.set_rumble_enabled(enabled);
+                    self.gamepads.set_rumble_enabled(enabled);
                 }
                 WindowAction::TriggerRumble(cmd) => {
-                    self.gamepad.apply_rumble(cmd);
+                    self.gamepads.rumble(cmd);
                 }
                 WindowAction::Minimize => {
                     if let Some(p) = self.primary.as_ref() {
@@ -1000,10 +998,8 @@ impl DesktopApp {
 
     /// What has this loop look at what came for a display.
     fn waker(&self) -> impl Fn() + Send + Sync + 'static + use<> {
-        let wake = self.wake.clone();
-        move || {
-            let _ = wake.send_event(());
-        }
+        let painter = Arc::clone(&self.front.painter);
+        move || painter.wake()
     }
 
     /// Open a window for a display beside the primary, and its connection.
@@ -2302,6 +2298,7 @@ impl ApplicationHandler for DesktopApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.front.painter.looks();
         let dt_ms = u32::try_from(now.saturating_duration_since(self.last_tick).as_millis())
             .unwrap_or(16)
             .min(100);
@@ -2372,15 +2369,15 @@ impl ApplicationHandler for DesktopApp {
             self.front.poll_hub_preview_refresh();
         }
 
-        // Poll physical gamepads and OS clipboard while streaming.
-        if self.front.mode == FrontMode::Streaming {
-            let pad_out = self.gamepad.poll();
-            for verb in pad_out.wire_verbs {
-                self.front.send_control(verb);
-            }
-            if !pad_out.ui_snapshots.is_empty() {
-                self.front.ui.state.replace_gamepads(pad_out.ui_snapshots);
-            }
+        // What the controllers say wakes this thread.
+        self.gamepads
+            .follow(self.front.mode == FrontMode::Streaming);
+        let (verbs, pads) = self.gamepads.take();
+        for verb in verbs {
+            self.front.send_control(verb);
+        }
+        if let Some(pads) = pads {
+            self.front.ui.state.replace_gamepads(pads);
         }
         self.tend_clipboard(now);
 
@@ -2413,19 +2410,7 @@ impl ApplicationHandler for DesktopApp {
         self.tick_hands(now);
         self.tick_game();
 
-        // Animations go a step at a time, gamepads are asked while streaming, and the loop sleeps
-        // where neither is: what the stream brings wakes it.
-        if steps {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.steps.next(now)));
-        } else if self.front.has_active_session() || !self.secondaries.is_empty() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + STREAMING_POLL_INTERVAL));
-        } else if let Some(wake_ms) = self.front.ui.next_wake_ms() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                now + Duration::from_millis(u64::from(wake_ms)),
-            ));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        }
+        event_loop.set_control_flow(self.next_turn(now, steps));
     }
 }
 

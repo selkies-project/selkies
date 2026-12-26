@@ -84,9 +84,11 @@ mod heard;
 mod palette;
 mod playing;
 mod seen;
+mod tells;
 
 use playing::{Asked, FORMAT_SETTINGS};
 pub use seen::{Seen, rate_of};
+use tells::Tells;
 
 use crate::audio_io::Unheard;
 use crate::clipboard_io::{
@@ -463,7 +465,7 @@ struct ActiveSession {
     update_rx: mpsc::Receiver<SessionUpdate>,
     latest_video: LatestVideoSlot,
     /// Where a task of this program's reports to, as the session's own does.
-    update_tx: mpsc::Sender<SessionUpdate>,
+    update_tx: Tells<SessionUpdate>,
 }
 
 /// Platform-agnostic application runtime combining `selkies-ui`, `selkies-client-core`, vault,
@@ -535,7 +537,7 @@ pub struct FrontController {
     sealskin_sessions: Vec<SessionInfo>,
     active_sealskin_session_id: Option<String>,
     last_preview_refresh: Instant,
-    sealskin_tx: mpsc::Sender<SealSkinUpdate>,
+    sealskin_tx: Tells<SealSkinUpdate>,
     sealskin_rx: mpsc::Receiver<SealSkinUpdate>,
     pending_actions: Vec<WindowAction>,
     stream_title: String,
@@ -740,7 +742,8 @@ impl FrontController {
             metrics.scale,
         );
 
-        let (sealskin_tx, sealskin_rx) = mpsc::channel::<SealSkinUpdate>(128);
+        let painter = Arc::<Painter>::default();
+        let (sealskin_tx, sealskin_rx) = tells::channel::<SealSkinUpdate>(128, &painter);
         let copied_files = Copies::new(vault.data_dir().join("copied"));
         // macOS asks its user before a program sees the downloads, so there it waits for the first.
         if !cfg!(any(target_os = "macos", test)) {
@@ -789,7 +792,7 @@ impl FrontController {
             stream_title: "Selkies Hub".to_owned(),
             started_at: Instant::now(),
             next_session_id: 1,
-            painter: Arc::default(),
+            painter,
             settling: None,
             saves: BTreeMap::new(),
         })
@@ -1372,7 +1375,7 @@ impl FrontController {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(256);
         let (mic_tx, mic_rx) = mpsc::channel::<Bytes>(64);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(512);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(512, &self.painter);
         let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
 
         let session_config = config.clone();
@@ -1586,6 +1589,11 @@ impl FrontController {
         if let Some(verb) = self.pass_key(None, verb) {
             self.say(verb);
         }
+    }
+
+    /// Whether something is held for a moment that is soon over: a chord, or keys behind a paste.
+    pub fn is_hurried(&self) -> bool {
+        self.chord_end.is_some() || self.held_keys.lock().waits()
     }
 
     /// Takes a verb for `display`, the primary where it is none, and returns it where it goes at once:
@@ -4345,7 +4353,7 @@ async fn run_background_session(
     config: ClientConfig,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     mut mic_rx: mpsc::Receiver<Bytes>,
-    update_tx: mpsc::Sender<SessionUpdate>,
+    update_tx: Tells<SessionUpdate>,
     latest_video: LatestVideoSlot,
     painter: Arc<Painter>,
     clipboard: ClipboardSession,
@@ -4375,7 +4383,6 @@ async fn run_background_session(
     let _ = update_tx.send(SessionUpdate::Connected { endpoint }).await;
 
     let mut first = true;
-    let heard = Arc::clone(&painter);
     let (pictures, mut told) = Pictures::begin(move |picture| {
         if std::mem::take(&mut first) {
             log::info!(
@@ -4389,10 +4396,9 @@ async fn run_background_session(
         painter.wake();
     });
 
-    let (still_tx, still_painter) = (update_tx.clone(), Arc::clone(&heard));
+    let still_tx = update_tx.clone();
     let stills = Stills::begin(move |changes| {
         let _ = still_tx.blocking_send(SessionUpdate::Stills(changes));
-        still_painter.wake();
     });
 
     let copies = tokio::spawn(send_copies(
@@ -4412,12 +4418,10 @@ async fn run_background_session(
                 TransportEvent::StillUpdate(still) => {
                     if let Some(change) = stills.take(still) {
                         let _ = rx_updates.send(SessionUpdate::Stills(vec![change])).await;
-                        heard.wake();
                     }
                 }
                 TransportEvent::AudioPacket(pkt) => {
                     let _ = rx_updates.try_send(SessionUpdate::AudioPacket(pkt));
-                    heard.wake();
                 }
                 TransportEvent::PacingHint(hint) => {
                     let _ = rx_updates.try_send(SessionUpdate::PacingHint(hint));
@@ -4888,7 +4892,7 @@ mod tests {
         .expect("create front controller");
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &front.painter);
         front.session = Some(ActiveSession {
             config: ClientConfig::new("https://host.example"),
             cmd_tx,
@@ -5199,7 +5203,7 @@ mod tests {
         let session = |auth: &AuthConfig| {
             let (cmd_tx, _) = mpsc::channel::<SessionCommand>(16);
             let (mic_tx, _) = mpsc::channel::<Bytes>(4);
-            let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+            let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &Arc::default());
             let mut config = ClientConfig::new(PLACE);
             config.auth = auth.clone();
             ActiveSession {
@@ -5273,7 +5277,7 @@ mod tests {
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &front.painter);
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
@@ -5313,7 +5317,7 @@ mod tests {
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &front.painter);
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
@@ -5438,7 +5442,7 @@ mod tests {
         // Attach a mock active session + latest video frame.
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &front.painter);
         let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
@@ -5532,7 +5536,7 @@ mod tests {
         let mut front = FrontController::new(vault, metrics, native).expect("a front");
         let (cmd_tx, _commands) = mpsc::channel::<SessionCommand>(4);
         let (mic_tx, _mic) = mpsc::channel::<Bytes>(4);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(4, &Arc::default());
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
@@ -5597,7 +5601,7 @@ mod tests {
 
         let (cmd_tx, _cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(4);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(4, &front.painter);
         let latest_video: LatestVideoSlot = Arc::new(Mutex::new(None));
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),

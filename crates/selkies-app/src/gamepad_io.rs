@@ -4,7 +4,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Cross-platform `gilrs` gamepad poller and force-feedback rumble driver.
+//! Cross-platform `gilrs` gamepad reader and force-feedback rumble driver.
+//!
+//! The controllers have a thread of their own ([`Gamepads`]), which sleeps until one of them says
+//! something, tells the window's thread what the session is to hear of it, and rests altogether
+//! while no session is on.
 //!
 //! Reads up to [`MAX_GAMEPAD_SLOTS`] physical controllers via `gilrs`, normalizes button and
 //! analog axis readings into W3C / Selkies standard layout (negating `gilrs`'s upward-positive Y
@@ -13,8 +17,11 @@
 //! visualizer, and triggers dual-motor force-feedback effects on inbound [`RumbleCommand`]s.
 //! Degrades gracefully to a silent no-op if `gilrs` initialization fails in headless environments.
 
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use selkies_client_core::input::{
     GamepadSnapshot as WireGamepadSnapshot, GamepadStateTracker, MAX_GAMEPAD_SLOTS, RumbleCommand,
     STANDARD_AXIS_COUNT, STANDARD_BUTTON_COUNT,
@@ -24,7 +31,18 @@ use selkies_ui::state::GamepadSnapshot as UiGamepadSnapshot;
 #[cfg(not(target_family = "wasm"))]
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
 #[cfg(not(target_family = "wasm"))]
-use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs};
+use gilrs::{Axis, Button, Event, EventType, Gamepad, GamepadId, Gilrs};
+
+/// How often a controller that holds a button is said to be there.
+const HEARTBEAT: Duration = Duration::from_millis(250);
+/// How long the thread sleeps at the longest: with a controller, for the heartbeats, and without
+/// one, for a change of the settings.
+const PLUGGED: Duration = Duration::from_millis(100);
+const UNPLUGGED: Duration = Duration::from_millis(500);
+/// How long while somebody plays on a controller that shakes, as a game may have it do so any time,
+/// and how long after the last touch that is.
+const PLAYED: Duration = Duration::from_millis(8);
+const PLAYS_ON: Duration = Duration::from_secs(10);
 
 /// Output produced by one [`GamepadEngine::poll`] cycle.
 #[derive(Clone, Debug, Default)]
@@ -47,6 +65,8 @@ pub struct GamepadEngine {
     enabled: bool,
     rumble_enabled: bool,
     last_heartbeat: Instant,
+    /// When a controller said something last.
+    touched: Option<Instant>,
 }
 
 impl std::fmt::Debug for GamepadEngine {
@@ -93,6 +113,7 @@ impl GamepadEngine {
             enabled: true,
             rumble_enabled: true,
             last_heartbeat: Instant::now(),
+            touched: None,
         }
     }
 
@@ -110,6 +131,7 @@ impl GamepadEngine {
             enabled: true,
             rumble_enabled: true,
             last_heartbeat: Instant::now(),
+            touched: None,
         }
     }
 
@@ -148,6 +170,57 @@ impl GamepadEngine {
         }
     }
 
+    /// How long to sleep for a controller to say something.
+    #[cfg(not(target_family = "wasm"))]
+    fn patience(&self, now: Instant) -> Duration {
+        let mut pads = self.slot_ids.iter().flatten().peekable();
+        if pads.peek().is_none() {
+            return UNPLUGGED;
+        }
+        let shakes = |id: &GamepadId| {
+            let gilrs = self.gilrs.as_ref();
+            gilrs.is_some_and(|gilrs| gilrs.gamepad(*id).is_ff_supported())
+        };
+        let is_played = self.touched.is_some_and(|at| now - at < PLAYS_ON);
+        if is_played && self.rumble_enabled && pads.any(shakes) {
+            PLAYED
+        } else {
+            PLUGGED
+        }
+    }
+
+    /// Sleeps until a controller says something, or as long as `patience`.
+    #[cfg(not(target_family = "wasm"))]
+    fn wait(&mut self, patience: Duration, out: &mut GamepadPollOutput) {
+        let begun = Instant::now();
+        let event = self
+            .gilrs
+            .as_mut()
+            .and_then(|gilrs| gilrs.next_event_blocking(Some(patience)));
+        if let Some(event) = event {
+            self.take_event(&event, out);
+        } else if begun.elapsed() < patience / 2 {
+            // The library's own thread is gone, or it does not wait here.
+            std::thread::sleep(patience.saturating_sub(begun.elapsed()));
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn take_event(&mut self, event: &Event, out: &mut GamepadPollOutput) {
+        self.touched = Some(Instant::now());
+        if event.event != EventType::Disconnected {
+            return;
+        }
+        for (slot, held) in (0..).zip(&mut self.slot_ids) {
+            if *held == Some(event.id) {
+                *held = None;
+                if let Ok(Some(verb)) = self.tracker.disconnect_slot(slot) {
+                    out.wire_verbs.push(verb);
+                }
+            }
+        }
+    }
+
     /// Polls all connected physical gamepads and returns diffed wire verbs plus UI snapshots.
     pub fn poll(&mut self) -> GamepadPollOutput {
         let mut out = GamepadPollOutput::default();
@@ -161,26 +234,13 @@ impl GamepadEngine {
             self.active_effects
                 .retain(|(expires_at, _)| *expires_at > now);
 
+            // Drain pending gilrs events so internal gamepad state is current.
+            while let Some(event) = self.gilrs.as_mut().and_then(Gilrs::next_event) {
+                self.take_event(&event, &mut out);
+            }
             let Some(gilrs) = self.gilrs.as_mut() else {
                 return out;
             };
-
-            // Drain pending gilrs events so internal gamepad state is current.
-            while let Some(ev) = gilrs.next_event() {
-                if ev.event == EventType::Disconnected {
-                    for slot in 0..MAX_GAMEPAD_SLOTS {
-                        if self.slot_ids[slot] == Some(ev.id) {
-                            self.slot_ids[slot] = None;
-                            if let Ok(Some(verb)) = self
-                                .tracker
-                                .disconnect_slot(u8::try_from(slot).unwrap_or(0))
-                            {
-                                out.wire_verbs.push(verb);
-                            }
-                        }
-                    }
-                }
-            }
 
             // Assign any newly connected physical gamepads to free slots 0..MAX_GAMEPAD_SLOTS.
             let connected_ids: Vec<GamepadId> = gilrs
@@ -225,7 +285,7 @@ impl GamepadEngine {
                 }
             }
 
-            if now.saturating_duration_since(self.last_heartbeat) >= Duration::from_millis(250) {
+            if now.saturating_duration_since(self.last_heartbeat) >= HEARTBEAT {
                 self.last_heartbeat = now;
                 out.wire_verbs.extend(self.tracker.heartbeat_verbs());
             }
@@ -304,6 +364,153 @@ impl GamepadEngine {
     }
 }
 
+/// What the thread of the controllers is told.
+#[derive(Clone, Debug)]
+enum Order {
+    /// Whether a session is on.
+    Session(bool),
+    Enabled(bool),
+    RumbleEnabled(bool),
+    Rumble(RumbleCommand),
+}
+
+/// The controllers, on a thread of their own. It ends as this is dropped.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+pub struct Gamepads {
+    orders: Sender<Order>,
+    in_session: bool,
+    said: Arc<Mutex<Said>>,
+}
+
+/// What the controllers said since the window's thread looked.
+#[derive(Debug, Default)]
+struct Said {
+    verbs: Vec<String>,
+    /// The controllers as they are now, where that changed.
+    pads: Option<Vec<UiGamepadSnapshot>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Gamepads {
+    /// Starts the thread, which calls `wake` where there is something to [`take`](Self::take).
+    #[must_use]
+    pub fn begin(wake: impl Fn() + Send + 'static) -> Self {
+        let (orders, ordered) = channel();
+        let said = Arc::<Mutex<Said>>::default();
+        let says = Arc::clone(&said);
+        let started = std::thread::Builder::new()
+            .name("selkies-gamepads".to_owned())
+            .spawn(move || work(&mut GamepadEngine::new(), &ordered, &says, wake));
+        if let Err(err) = started {
+            log::warn!(target: "gamepad", "no thread reads the controllers: {err}");
+        }
+        Self {
+            orders,
+            in_session: false,
+            said,
+        }
+    }
+
+    // A thread that is not there, as on a system without controllers, needs no order.
+    fn order(&self, order: Order) {
+        let _ = self.orders.send(order);
+    }
+
+    /// Says whether a session is on that hears the controllers.
+    pub fn follow(&mut self, in_session: bool) {
+        if self.in_session != in_session {
+            self.in_session = in_session;
+            self.order(Order::Session(in_session));
+        }
+    }
+
+    /// Enables or disables forwarding; the session is told that they are gone.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.order(Order::Enabled(enabled));
+    }
+
+    /// Enables or disables haptic rumble playback.
+    pub fn set_rumble_enabled(&self, enabled: bool) {
+        self.order(Order::RumbleEnabled(enabled));
+    }
+
+    /// Shakes a controller.
+    pub fn rumble(&self, command: RumbleCommand) {
+        self.order(Order::Rumble(command));
+    }
+
+    /// What the session is to be told, and the controllers as they are now, where that changed.
+    #[must_use]
+    pub fn take(&self) -> (Vec<String>, Option<Vec<UiGamepadSnapshot>>) {
+        let said = std::mem::take(&mut *self.said.lock());
+        (said.verbs, said.pads)
+    }
+}
+
+/// Reads the controllers until nobody gives an order any more.
+#[cfg(not(target_family = "wasm"))]
+fn work(engine: &mut GamepadEngine, orders: &Receiver<Order>, said: &Mutex<Said>, wake: impl Fn()) {
+    if !engine.is_available() {
+        return;
+    }
+    let mut in_session = false;
+    let mut pads = Vec::new();
+    loop {
+        let order = if in_session && engine.enabled {
+            match orders.try_recv() {
+                Ok(order) => Some(order),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        } else {
+            match orders.recv() {
+                Ok(order) => Some(order),
+                Err(_) => return,
+            }
+        };
+        let mut verbs = Vec::new();
+        let now = match order {
+            Some(Order::Session(on)) => {
+                in_session = on;
+                None
+            }
+            Some(Order::Enabled(on)) => {
+                verbs = engine.set_enabled(on);
+                (!on).then(Vec::new)
+            }
+            Some(Order::RumbleEnabled(on)) => {
+                engine.set_rumble_enabled(on);
+                None
+            }
+            Some(Order::Rumble(command)) => {
+                engine.apply_rumble(command);
+                None
+            }
+            None => {
+                let mut out = GamepadPollOutput::default();
+                engine.wait(engine.patience(Instant::now()), &mut out);
+                let read = engine.poll();
+                verbs = out.wire_verbs;
+                verbs.extend(read.wire_verbs);
+                Some(read.ui_snapshots)
+            }
+        };
+        let changed = now.filter(|now| *now != pads);
+        if verbs.is_empty() && changed.is_none() {
+            continue;
+        }
+        let mut said = said.lock();
+        said.verbs.append(&mut verbs);
+        if let Some(now) = changed {
+            pads.clone_from(&now);
+            said.pads = Some(now);
+        }
+        drop(said);
+        wake();
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn snapshot_from_gilrs(gp: Gamepad<'_>) -> WireGamepadSnapshot {
     let mut buttons = vec![0.0f32; STANDARD_BUTTON_COUNT];
@@ -369,6 +576,25 @@ fn ui_snapshot_from_wire(index: u32, wire: &WireGamepadSnapshot) -> UiGamepadSna
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_without_controllers_has_no_thread_that_goes_on() {
+        let (orders, ordered) = channel();
+        let said = Mutex::default();
+        assert!(orders.send(Order::Session(true)).is_ok());
+        work(&mut GamepadEngine::new_headless(), &ordered, &said, || {
+            panic!("there is nothing to hear");
+        });
+        drop(ordered);
+        let mut pads = Gamepads {
+            orders,
+            in_session: false,
+            said: Arc::default(),
+        };
+        pads.follow(true);
+        pads.set_enabled(false);
+        assert_eq!(pads.take(), (Vec::new(), None));
+    }
 
     #[test]
     fn headless_gamepad_engine_polls_and_handles_rumble_without_panicking() {

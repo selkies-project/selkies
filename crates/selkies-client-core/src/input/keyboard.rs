@@ -703,6 +703,12 @@ impl Keyboard {
         out
     }
 
+    /// Whether a key is down.
+    #[must_use]
+    pub fn holds_any(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     /// Says which keys are held, where that is due.
     pub fn beat(&mut self, now: Instant) -> Option<String> {
         if self.held.is_empty() {

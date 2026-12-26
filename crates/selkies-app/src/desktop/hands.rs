@@ -369,6 +369,11 @@ impl DesktopApp {
         on_bar
     }
 
+    /// Whether a finger is on a picture, or what it did there is not over.
+    pub(super) fn hands_are_down(&self) -> bool {
+        self.hands.fingers.values().any(Fingers::is_at_work)
+    }
+
     /// Say what the fingers owe by `now`: the end of a click, a long press, the contacts again.
     pub(super) fn tick_hands(&mut self, now: Instant) {
         // Without a picture to hold anything on, what was held is let go of where the pointer is.

@@ -54,8 +54,10 @@ impl RemoteDisplay {
         let (says, verbs) = mpsc::channel(VERBS);
         let (tells, events) = mpsc::channel(EVENTS);
         runtime.spawn(async move {
-            let ended = serve(config, verbs, &tells, in_memory, wake).await;
+            let wake = Arc::new(wake);
+            let ended = serve(config, verbs, &tells, in_memory, &wake).await;
             let _ = tells.send(DisplayEvent::Ended(ended)).await;
+            wake();
         });
         RemoteDisplay { says, events }
     }
@@ -84,15 +86,14 @@ async fn serve(
     mut verbs: mpsc::Receiver<String>,
     tells: &mpsc::Sender<DisplayEvent>,
     in_memory: bool,
-    wake: impl Fn() + Send + Sync + 'static,
+    wake: &Arc<impl Fn() + Send + Sync + 'static>,
 ) -> String {
     let connection = match Carrier::connect(config).await {
         Ok(connection) => connection,
         Err(e) => return e.to_string(),
     };
     let shown = tells.clone();
-    let wake = Arc::new(wake);
-    let woken = Arc::clone(&wake);
+    let woken = Arc::clone(wake);
     let (pictures, mut told) = Pictures::begin(move |picture| {
         if in_memory {
             picture.pixels();
@@ -102,7 +103,7 @@ async fn serve(
         woken();
     });
     let shown = tells.clone();
-    let woken = Arc::clone(&wake);
+    let woken = Arc::clone(wake);
     let stills = Stills::begin(move |changes| {
         let _ = shown.blocking_send(DisplayEvent::Still(changes));
         woken();

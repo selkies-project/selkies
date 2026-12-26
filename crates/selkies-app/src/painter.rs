@@ -22,6 +22,8 @@ const STEP: Duration = Duration::from_millis(8);
 pub struct Painter {
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     in_memory: AtomicBool,
+    /// Whether it was woken and has not looked since.
+    woken: AtomicBool,
 }
 
 impl std::fmt::Debug for Painter {
@@ -43,11 +45,19 @@ impl Painter {
         self.in_memory.store(in_memory, Ordering::Relaxed);
     }
 
-    /// Has the drawing thread look at what came.
+    /// Has the drawing thread look at what came. It looks at all of it, so that it is woken once for
+    /// a heap.
     pub fn wake(&self) {
-        if let Some(wake) = self.wake.get() {
+        if let Some(wake) = self.wake.get()
+            && !self.woken.swap(true, Ordering::AcqRel)
+        {
             wake();
         }
+    }
+
+    /// The drawing thread looks now: what comes from here on wakes it again.
+    pub fn looks(&self) {
+        self.woken.store(false, Ordering::Release);
     }
 
     /// Brings a picture to where it is drawn from, while the drawing thread does something else.
@@ -105,6 +115,10 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
         });
         painter.wake();
+        painter.wake();
         assert_eq!(woken.load(Ordering::Relaxed), 1);
+        painter.looks();
+        painter.wake();
+        assert_eq!(woken.load(Ordering::Relaxed), 2);
     }
 }

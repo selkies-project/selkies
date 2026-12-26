@@ -366,6 +366,12 @@ impl Fingers {
         said
     }
 
+    /// Whether something comes due by itself: a finger is down, or what one did is not over.
+    #[must_use]
+    pub fn is_at_work(&self) -> bool {
+        !self.down.is_empty() || self.click.is_some() || self.control.is_some()
+    }
+
     /// What has come due by `now`.
     pub fn tick(&mut self, now: Instant) -> Vec<String> {
         let mut said = Vec::new();

@@ -33,7 +33,8 @@ impl Desk {
             .expect("a front");
         let (cmd_tx, told) = mpsc::channel(64);
         let (mic_tx, _) = mpsc::channel(4);
-        let (update_tx, update_rx) = mpsc::channel::<SessionUpdate>(16);
+        let (update_tx, update_rx) =
+            crate::front::tells::channel::<SessionUpdate>(16, &Arc::default());
         front.session = Some(ActiveSession {
             config: ClientConfig::new("wss://host.example/websockets"),
             cmd_tx,
