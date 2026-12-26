@@ -4589,7 +4589,12 @@ async fn run_background_session(
     let auth = config.auth.clone();
     let http_client = SelkiesHttpClient::new(&config).ok();
     // Asked since the program began; the first settings are held to the answers.
-    let _ = tokio::task::spawn_blocking(Abilities::ours).await;
+    let _ = tokio::task::spawn_blocking(|| {
+        Abilities::ours();
+        // The trial had every decoder there is open.
+        crate::spare::give_back();
+    })
+    .await;
     let transport = match Carrier::connect(config).await {
         Ok(carrier) => Arc::new(carrier),
         Err(err) => {

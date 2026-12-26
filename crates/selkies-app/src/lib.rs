@@ -82,6 +82,7 @@ mod soft_keys;
 mod sound_devices;
 #[cfg(target_os = "ios")]
 mod sound_session;
+mod spare;
 pub mod standing;
 #[cfg(not(target_family = "wasm"))]
 pub mod surface;
