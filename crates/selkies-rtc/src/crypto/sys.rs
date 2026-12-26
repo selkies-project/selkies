@@ -23,7 +23,7 @@ use std::ptr::{self, NonNull};
 use aws_lc_sys::{
     EVP_CIPHER_CTX, EVP_CIPHER_CTX_ctrl, EVP_CIPHER_CTX_free, EVP_CIPHER_CTX_new,
     EVP_CTRL_AEAD_GET_TAG, EVP_CTRL_AEAD_SET_IVLEN, EVP_CTRL_AEAD_SET_TAG, EVP_CipherInit_ex,
-    EVP_CipherUpdate, EVP_aes_128_ccm, MD5,
+    EVP_CipherUpdate, EVP_Digest, EVP_aes_128_ccm, EVP_md5,
 };
 use rtc_crypto::{AeadCipher, CryptoError};
 
@@ -38,8 +38,19 @@ const CCM_MAX_MESSAGE_LEN: usize = (1 << 24) - 1;
 /// The MD5 digest of `data`.
 pub(super) fn md5(data: &[u8]) -> [u8; 16] {
     let mut digest = [0u8; 16];
-    // SAFETY: `data` is readable for its length and `digest` is the 16 bytes MD5 writes.
-    unsafe { MD5(data.as_ptr(), data.len(), digest.as_mut_ptr()) };
+    // SAFETY: `data` is readable for its length, `digest` is the 16 bytes MD5 writes, and the
+    // length written and the engine may be null.
+    let done = unsafe {
+        EVP_Digest(
+            data.as_ptr().cast(),
+            data.len(),
+            digest.as_mut_ptr(),
+            ptr::null_mut(),
+            EVP_md5(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(done, 1, "MD5 needs no memory, so nothing in it fails");
     digest
 }
 

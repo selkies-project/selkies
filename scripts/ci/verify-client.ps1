@@ -32,12 +32,11 @@ $data = Join-Path ([IO.Path]::GetTempPath()) 'selkies-client-check'
 $log = "$data.log"
 $client = Start-Process $Program -ArgumentList '--data-dir', $data -RedirectStandardError $log -PassThru
 try {
-    for ($waited = 0; $waited -lt 30 -and -not $client.HasExited -and -not $client.MainWindowHandle; $waited++) {
+    for ($waited = 0; $waited -lt 30 -and -not $client.HasExited -and $client.MainWindowTitle -notlike 'Selkies*'; $waited++) {
         Start-Sleep 1
         $client.Refresh()
     }
-    if ($client.HasExited -or -not $client.MainWindowHandle) { Get-Content $log | Write-Host }
-    Assert (-not $client.HasExited -and $client.MainWindowHandle) "its window is up: $($client.MainWindowTitle)"
+    Assert (-not $client.HasExited -and $client.MainWindowTitle -like 'Selkies*') "its window is up: $($client.MainWindowTitle)"
     Start-Sleep 5
     if ($Picture) {
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -49,8 +48,15 @@ try {
     $client.Refresh()
     Assert (-not $client.HasExited) 'it stays up'
 }
+catch {
+    if ($client.HasExited) { Write-Host "it ended with $($client.ExitCode)" }
+    throw
+}
 finally {
     if (-not $client.HasExited) { $client.Kill() }
+    $client.WaitForExit()
+    Write-Host 'it wrote:'
+    Get-Content $log | Write-Host
 }
 
 $folder = Join-Path $env:LOCALAPPDATA 'Programs\Selkies Client'

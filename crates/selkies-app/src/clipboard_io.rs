@@ -18,6 +18,35 @@ use selkies_client_core::input::{ClipboardEncoder, ClipboardPayload, ClipboardRe
 #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
 use arboard::Clipboard;
 
+/// The text on the clipboard of the system, for a paste into the client's own fields. A phone's
+/// is out of reach yet.
+#[must_use]
+pub fn read_text_once() -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+    {
+        Clipboard::new().ok()?.get_text().ok()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+    {
+        None
+    }
+}
+
+/// Puts `text` on the clipboard of the system, or says why it is not there.
+pub fn write_text_once(text: String) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+    {
+        Clipboard::new()
+            .and_then(|mut held| held.set_text(text))
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+    {
+        drop(text);
+        Err("the clipboard of a phone is out of reach yet".to_owned())
+    }
+}
+
 /// Bidirectional OS clipboard bridge with echo-loop suppression.
 pub struct ClipboardBridge {
     #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]

@@ -82,7 +82,7 @@ fi
 sort "${WORK}/crates"
 while read -r sum; do
     printf '\n%s\n' "----------------------------------------------------------------------"
-    sort -u "${WORK}/texts/${sum}.of" | paste -sd, | sed 's/,/, /g' | fold -s -w 78
+    sort -u "${WORK}/texts/${sum}.of" | paste -sd, - | sed 's/,/, /g' | fold -s -w 78
     printf '\n'
     cat "${WORK}/texts/${sum}"
 done < "${WORK}/order"

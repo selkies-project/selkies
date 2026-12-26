@@ -71,11 +71,32 @@ pub fn aws_lc_provider() -> Arc<CryptoProvider> {
     provider
 }
 
+/// The authorities the system trusts. Android keeps them in a folder of its own, which the usual
+/// search does not know: the newer ones are updated apart from the system, and an older system
+/// has the second folder alone.
+fn system_certs() -> rustls_native_certs::CertificateResult {
+    #[cfg(target_os = "android")]
+    {
+        let folders = [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ];
+        if let Some(folder) = folders
+            .map(std::path::Path::new)
+            .iter()
+            .find(|f| f.is_dir())
+        {
+            return rustls_native_certs::load_certs_from_paths(None, Some(folder));
+        }
+    }
+    rustls_native_certs::load_native_certs()
+}
+
 /// Loads OS native root certificates into a [`RootCertStore`], tolerating partial store warnings.
 #[must_use]
 pub fn load_native_root_store() -> RootCertStore {
     let mut roots = RootCertStore::empty();
-    let result = rustls_native_certs::load_native_certs();
+    let result = system_certs();
     for cert in result.certs {
         let _ = roots.add(cert);
     }

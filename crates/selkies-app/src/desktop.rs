@@ -47,7 +47,7 @@ use selkies_ui::batch::UiFrame;
     target_family = "wasm"
 )))]
 use selkies_ui::contract::Rect as UiRect;
-use selkies_ui::contract::{ClientCapabilities, InputOwnership, UiShellId};
+use selkies_ui::contract::{InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
 use selkies_ui::input::{
     DisplayMetrics, KeyCode as UiKeyCode, Modifiers as UiModifiers, MouseButton as UiMouseButton,
@@ -77,6 +77,8 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder};
 use winit::keyboard::{Key, KeyCode as WinitKeyCode, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "android")]
+pub use winit::platform::android::activity::AndroidApp;
 use winit::window::{
     CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Icon, ResizeDirection, Window,
     WindowAttributes, WindowId,
@@ -199,7 +201,12 @@ struct PrimaryWindow {
     window: Arc<Window>,
     renderer: WindowRenderer,
     chrome: ChromeState,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "macos",
+        target_family = "wasm"
+    )))]
     cached_ui_frame: Option<UiFrame>,
     ui_surface: Option<CpuSurface>,
     chrome_rgba: Vec<u8>,
@@ -354,6 +361,8 @@ struct DesktopApp {
     seamless: Option<SeamlessHost>,
     /// Whether the controls were open, which in seamless mode brings this window back.
     controls_open: bool,
+    /// Whether the program ends because no window could be made.
+    windowless: bool,
 }
 
 impl DesktopApp {
@@ -367,11 +376,11 @@ impl DesktopApp {
             height: DEFAULT_WINDOW_HEIGHT as u32,
             scale: 1.0,
             insets: [0.0; 4],
-            touch: false,
+            touch: cfg!(any(target_os = "android", target_os = "ios")),
             dark_mode: vault.prefs.theme_dark,
         };
 
-        let mut front = FrontController::new(vault, metrics, ClientCapabilities::desktop_native())
+        let mut front = FrontController::new(vault, metrics, crate::app_info().capabilities)
             .map_err(DesktopError::Init)?;
 
         if let Some(shell) = launch.shell {
@@ -404,6 +413,7 @@ impl DesktopApp {
             held_keys: HeldKeys::default(),
             seamless: None,
             controls_open: false,
+            windowless: false,
         })
     }
 
@@ -615,9 +625,7 @@ impl DesktopApp {
                 WindowAction::SetVolume(volume) => self.audio.set_volume(volume),
                 WindowAction::SetMuted(muted) => self.audio.set_muted(muted),
                 WindowAction::CopyText(text) => {
-                    if let Err(err) =
-                        arboard::Clipboard::new().and_then(|mut held| held.set_text(text))
-                    {
+                    if let Err(err) = crate::clipboard_io::write_text_once(text) {
                         log::warn!(target: "desktop", "nothing was put on the clipboard: {err}");
                     }
                 }
@@ -1417,9 +1425,7 @@ impl DesktopApp {
             && !ui_mods.alt
             && is_paste_key(event)
         {
-            if let Ok(mut cb) = arboard::Clipboard::new()
-                && let Ok(text) = cb.get_text()
-            {
+            if let Some(text) = crate::clipboard_io::read_text_once() {
                 let trimmed = text.trim_matches(['\r', '\n']);
                 if !trimmed.is_empty() {
                     self.front
@@ -1718,6 +1724,7 @@ impl ApplicationHandler for DesktopApp {
 
         let (window, renderer) = self.create_primary_window_and_renderer(event_loop, attrs);
         let Some((window, renderer)) = window.zip(renderer) else {
+            self.windowless = true;
             event_loop.exit();
             return;
         };
@@ -1750,7 +1757,12 @@ impl ApplicationHandler for DesktopApp {
             window,
             renderer,
             chrome,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_family = "wasm"
+            )))]
             cached_ui_frame: None,
             ui_surface: None,
             chrome_rgba: Vec::new(),
@@ -1764,6 +1776,13 @@ impl ApplicationHandler for DesktopApp {
             applied_cursor: None,
             next_custom_cursor_id: 1,
         });
+    }
+
+    /// Android takes the surface of a program it puts in the background; [`Self::resumed`] makes
+    /// the window anew. No other system calls this.
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.primary = None;
+        self.softbuffer_ctx = None;
     }
 
     fn window_event(
@@ -1929,13 +1948,37 @@ pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> 
     if config.seamless {
         prefer_places(&mut builder);
     }
+    run(builder, config)
+}
+
+/// Runs the same host in Android's `NativeActivity`, its state in the folder the system gives the
+/// application.
+#[cfg(target_os = "android")]
+pub fn run_android_app(app: AndroidApp) -> Result<(), DesktopError> {
+    use winit::platform::android::EventLoopBuilderExtAndroid as _;
+    let config = DesktopLaunchConfig {
+        data_dir: Some(crate::mobile::android_host_config(&app).data_dir),
+        ..DesktopLaunchConfig::default()
+    };
+    let mut builder = EventLoop::builder();
+    builder.with_android_app(app);
+    run(builder, config)
+}
+
+fn run(mut builder: EventLoopBuilder<()>, config: DesktopLaunchConfig) -> Result<(), DesktopError> {
     let event_loop = builder
         .build()
         .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
     let mut app = DesktopApp::new(config)?;
     event_loop
         .run_app(&mut app)
-        .map_err(|e| DesktopError::EventLoop(e.to_string()))
+        .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
+    if app.windowless {
+        return Err(DesktopError::EventLoop(
+            "the system made no window; the log says why".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Marks a window as the program's, for the taskbar: on Linux the name of its desktop entry

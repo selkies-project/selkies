@@ -19,6 +19,11 @@ workspace = true
 name = "selkies-client"
 path = "src/main.rs"
 
+# What Android loads in place of the program, empty elsewhere
+[lib]
+name = "selkies_client"
+crate-type = ["cdylib"]
+
 [dependencies]
 selkies-app = { path = "../selkies-app" }
 selkies-client-core = { path = "../selkies-client-core" }

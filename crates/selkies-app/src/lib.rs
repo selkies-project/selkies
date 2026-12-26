@@ -19,7 +19,7 @@
 pub mod audio_io;
 pub mod chrome;
 pub mod clipboard_io;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 pub mod desktop;
 pub mod front;
 pub mod gamepad_io;
