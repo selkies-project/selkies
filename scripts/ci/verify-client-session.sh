@@ -327,6 +327,7 @@ fi
 
 # The system's own keyboard: four rows of keys, 63 dp each, under a row of suggestions of 40 dp, the
 # first with ten keys, the second with nine and half a key's room on each side. The space ends the word.
+# Its top is where it cuts off the desktop's lower left field.
 if [ "${WHERE}" = android ]; then
     adb shell settings put secure show_ime_with_hard_keyboard 1
     adb shell setprop debug.selkies.keyboard 1
@@ -334,8 +335,8 @@ if [ "${WHERE}" = android ]; then
     launch
     sleep 15
     look "${OUT}/keyboard"
-    top="$(adb shell dumpsys window windows | tr -d '\r' | sed -n '/Window{[^}]*InputMethod}/,/Window #/p' \
-        | sed -nE 's/.*mGivenContentInsets=\[[0-9]+,([0-9]+)\].*/\1/p' | head -n 1)"
+    "${HERE}/client-picture.sh" fields "${OUT}/keyboard.raw" > "${OUT}/fields"
+    top="$(edge "${OUT}/fields" blue 5)"
     dots="$(adb shell wm density | tr -d '\r' | sed -n 's/.*: //p' | tail -n 1)"
     wide="$(od -An -N4 -tu4 "${OUT}/keyboard.raw" | tr -d ' ')"
     if adb shell dumpsys input_method | grep -q 'mInputShown=true' && [ -n "${top}" ]; then
@@ -357,16 +358,24 @@ if [ "${WHERE}" = android ]; then
     fi
     adb shell "setprop debug.selkies.keyboard ''"
 
-    # Full screen: the system's clock and bars go, and with them what the program keeps clear of
+    # Full screen: the system's clock and bars go, and the program keeps clear of the camera's cutout
+    # alone. The system would lay a hint of its own over it the first time.
+    adb shell settings put secure immersive_mode_confirmations confirmed
     EMULATED="${EMULATED}&fullscreen=1"
     launch
     sleep 15
     look "${OUT}/full"
     left="$(adb logcat -d | sed -n 's/.*insets in pixels: \([0-9 ]*[0-9]\).*/\1/p' | tail -n 1)"
-    if [ "${left:-0 0 0 0}" = "0 0 0 0" ] && ! adb shell dumpsys window | grep -q 'type=statusBars.*visible=true'; then
-        echo "ok: full screen leaves nothing of the system's bars"
+    adb shell dumpsys window displays > "${OUT}/displays.log"
+    # Named as left, top, right, bottom; the program's are top, right, bottom, left
+    cutout="$(sed -nE 's/.*DisplayCutout\{insets=Rect\(([0-9]+), ([0-9]+) - ([0-9]+), ([0-9]+)\).*/\2 \3 \4 \1/p' \
+        "${OUT}/displays.log" | head -n 1)"
+    if [ "${left:-0 0 0 0}" != "${cutout:-0 0 0 0}" ]; then
+        fail full "full screen leaves ${left:-0 0 0 0} pixels to the system, whose cutout has ${cutout:-0 0 0 0}"
+    elif grep -q 'type=statusBars.*visible=true' "${OUT}/displays.log"; then
+        fail full "the system's clock shows in full screen"
     else
-        fail full "full screen leaves the system's bars, of ${left:-unknown} pixels"
+        echo "ok: full screen leaves nothing to the system but the cutout: ${cutout:-0 0 0 0}"
     fi
 fi
 if [ -n "${failed}" ]; then

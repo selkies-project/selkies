@@ -119,9 +119,6 @@ jobs:
           scripts/ci/client-test-server.sh "${RUNNER_TEMP}/server"
       - name: Hold a session with it
         timeout-minutes: 10
-        env:
-          # Where the emulator's keyboard has its keys is only reckoned so far
-          SELKIES_SESSION_PENDING: keyboard
         run: scripts/ci/verify-client-session.sh "${RUNNER_TEMP}/server/server/bin/selkies" session android
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
