@@ -18,7 +18,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use super::dualshock::REPORT_SIZE;
-use super::pad::{Kind, Outputs, State};
+use super::pad::{Outputs, State};
+use super::places::{Kind, Refusal};
 use super::xinput::Report;
 
 /// ViGEm reports success with this value, not zero.
@@ -139,6 +140,38 @@ impl Drop for Controller {
     }
 }
 
+/// Whether the driver answers, asked without a controller coming up.
+pub(super) fn ready() -> Result<(), Refusal> {
+    // SAFETY: the client is this call's own.
+    unsafe {
+        let client = connect()?;
+        vigem_disconnect(client);
+        vigem_free(client);
+    }
+    Ok(())
+}
+
+/// A client of the driver, connected.
+unsafe fn connect() -> Result<*mut c_void, Refusal> {
+    // SAFETY: the client is freed where it does not connect, and the caller's else.
+    unsafe {
+        let handle = vigem_alloc();
+        if handle.is_null() {
+            return Err("vigem_alloc returned no client".to_string().into());
+        }
+        match vigem_connect(handle) {
+            VIGEM_SUCCESS => Ok(handle),
+            status => {
+                vigem_free(handle);
+                Err(match status {
+                    VIGEM_BUS_NOT_FOUND => Refusal::away("ViGEmBus is not installed"),
+                    status => format!("ViGEmBus connect failed: {status:#x}").into(),
+                })
+            }
+        }
+    }
+}
+
 impl Controller {
     /// A new controller of `kind` at the state `state`, whose outputs go to `outputs`.
     pub(super) fn open(
@@ -146,20 +179,9 @@ impl Controller {
         kind: Kind,
         outputs: Arc<Outputs>,
         state: &State,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Refusal> {
         unsafe {
-            let handle = vigem_alloc();
-            if handle.is_null() {
-                return Err("vigem_alloc returned no client".to_string());
-            }
-            let status = vigem_connect(handle);
-            if status != VIGEM_SUCCESS {
-                vigem_free(handle);
-                return Err(match status {
-                    VIGEM_BUS_NOT_FOUND => "ViGEmBus is not installed".to_string(),
-                    status => format!("ViGEmBus connect failed: {status:#x}"),
-                });
-            }
+            let handle = connect()?;
             let target = match kind {
                 Kind::Xbox => vigem_target_x360_alloc(),
                 Kind::DualShock4 => vigem_target_ds4_alloc(),
@@ -167,13 +189,13 @@ impl Controller {
             if target.is_null() {
                 vigem_disconnect(handle);
                 vigem_free(handle);
-                return Err("ViGEmClient made no target".to_string());
+                return Err("ViGEmClient made no target".to_string().into());
             }
             if vigem_target_add(handle, target) != VIGEM_SUCCESS {
                 vigem_target_free(target);
                 vigem_disconnect(handle);
                 vigem_free(handle);
-                return Err("ViGEmBus refused a virtual controller".to_string());
+                return Err("ViGEmBus refused a virtual controller".to_string().into());
             }
             let controller = Self {
                 handle,
@@ -184,9 +206,11 @@ impl Controller {
             match controller.status_of(state) {
                 VIGEM_SUCCESS => {}
                 VIGEM_NOT_SUPPORTED => {
-                    return Err("this ViGEmBus takes no motion; 1.17 and later do".to_string());
+                    return Err("this ViGEmBus takes no motion; 1.17 and later do"
+                        .to_string()
+                        .into());
                 }
-                status => return Err(format!("the controller took no state: {status:#x}")),
+                status => return Err(format!("the controller took no state: {status:#x}").into()),
             }
             // The client keeps the outputs alive past the registration, which its drop removes.
             let outputs = Arc::as_ptr(&outputs).cast_mut().cast();

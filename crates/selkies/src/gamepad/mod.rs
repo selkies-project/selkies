@@ -34,11 +34,11 @@
 //! driving the slot as the system action `rumble,<slot>,<strong>,<weak>,<ms>`, through the
 //! [`GamepadHost`] the transport wires.
 //!
-//! On Windows a slot is an Xbox controller of the driver that `gamepad_driver` names
-//! (`pad_win.rs`), or a DualShock 4 while a client with motion drives it, whose light bar goes to
-//! that client as the system action `light,<slot>,<red>,<green>,<blue>`; there is no interposer
-//! and no kernel device beside it. Without a driver there are no gamepads, which the pages are
-//! told and say ([`GamepadSlots::available`]).
+//! On Windows a slot is, while a client has a pad for it, an Xbox controller of the driver that
+//! `gamepad_driver` names (`pad_win.rs`), or a DualShock 4 while that client's pad has motion, whose
+//! light bar goes to the client as the system action `light,<slot>,<red>,<green>,<blue>`; there is
+//! no interposer and no kernel device beside it. Without a driver there are no gamepads, which the
+//! pages are told and say ([`GamepadSlots::available`]).
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -52,6 +52,8 @@ pub mod motion;
 mod own;
 #[cfg_attr(windows, path = "pad_win.rs")]
 pub mod pad;
+#[cfg(any(windows, test))]
+mod places;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 #[cfg_attr(windows, path = "uinput_win.rs")]
@@ -198,9 +200,12 @@ impl GamepadSlots {
     /// when `uinput_enabled`; `start` brings the servers up.
     pub fn new(socket_dir: &Path, uinput_enabled: bool) -> Arc<GamepadSlots> {
         Arc::new_cyclic(|this: &Weak<GamepadSlots>| {
+            #[cfg(not(windows))]
             let pads: Vec<Arc<Pad>> = (0..GAMEPAD_SLOTS)
                 .map(|i| Pad::new(i, socket_dir, uinput_enabled))
                 .collect();
+            #[cfg(windows)]
+            let pads = Pad::all();
             for pad in &pads {
                 let weak = this.clone();
                 let index = pad.index();
@@ -268,14 +273,16 @@ impl GamepadSlots {
         !self.uinput_enabled && self.available()
     }
 
-    /// Whether the host has gamepads at all: false only on Windows, from a start on that made none.
+    /// Whether the host has gamepads at all: false only on Windows, from a start on that found no
+    /// driver to make them. That no slot has a controller at the moment is no such thing.
     pub fn available(&self) -> bool {
         self.available.load(Ordering::Relaxed)
     }
 
     /// Bring every slot's servers up. Pads already running (a transport switch) are kept. On
-    /// Windows what refuses the first controller refuses them all, so it is asked, and complained
-    /// about, once.
+    /// Windows the driver is asked whether it takes controllers, each of which is plugged in once a
+    /// client has a pad for its slot; what refuses the first refuses them all, so it is asked, and
+    /// complained about, once.
     pub async fn start(&self) {
         if let Err(e) = pixelflux::runtime_dir::prepare(&self.socket_dir) {
             error!(target: "gamepad", "No directory {} for gamepad sockets: {e}", self.socket_dir.display());
@@ -414,6 +421,12 @@ impl GamepadSlots {
             "b" | "a" => {
                 if let (Some(control), Some(value)) = (num(3), num(4)) {
                     pad.send_event(control as u32, value, *cmd == "b");
+                    // Two pages drove the slot, and the later one left; the other announced its pad
+                    // long ago and plays on, for which the slot is to keep its controller.
+                    #[cfg(windows)]
+                    if pad.held_count() > 0 && !self.associations.lock().contains_key(&index) {
+                        self.connect(index, &format!("ClientGamepad{index}"), 0, 0, false, conn);
+                    }
                 }
             }
             "h" => {
@@ -431,9 +444,9 @@ impl GamepadSlots {
     /// A fresh association starts with no heartbeat, so the previous client's last beat
     /// cannot date-stamp it into an immediate sweep, and the kernel device is brought up
     /// before the first input so applications see a plug event rather than a controller
-    /// appearing mid-press. A rumble playing on the slot goes to the new client at once. A pad
-    /// with motion gives the slot motion sensors where it takes them, and one without takes
-    /// them away ([`Pad::apply_motion`]).
+    /// appearing mid-press; on Windows the slot's controller is plugged in from here on. A rumble
+    /// playing on the slot goes to the new client at once. A pad with motion gives the slot motion
+    /// sensors where it takes them, and one without takes them away ([`Pad::apply_motion`]).
     pub fn connect(
         &self,
         index: usize,
@@ -462,10 +475,15 @@ impl GamepadSlots {
                 conn,
             },
         );
-        pad.want_motion(motion);
-        if motion != pad.has_motion() {
-            let pad = pad.clone();
-            tokio::spawn(async move { pad.apply_motion().await });
+        #[cfg(windows)]
+        pad.enter(motion);
+        #[cfg(not(windows))]
+        {
+            pad.want_motion(motion);
+            if motion != pad.has_motion() {
+                let pad = pad.clone();
+                tokio::spawn(async move { pad.apply_motion().await });
+            }
         }
         self.heartbeats.lock().remove(&index);
         let pad = pad.clone();
@@ -481,7 +499,8 @@ impl GamepadSlots {
 
     /// Release one slot's association (or every one, with `None`), neutralizing what it
     /// held: a tab closed mid-press would otherwise leave the in-desktop application with a
-    /// stuck button or deflected stick until a new client re-sends state.
+    /// stuck button or deflected stick until a new client re-sends state. On Windows its
+    /// controller goes a while later, unless a client is back by then.
     pub fn disconnect(&self, index: Option<usize>) {
         let indices: Vec<usize> = match index {
             None => {
@@ -501,6 +520,8 @@ impl GamepadSlots {
                 Some(assoc) => {
                     if let Some(pad) = self.pads.get(idx) {
                         pad.reset_state();
+                        #[cfg(windows)]
+                        pad.leave();
                     }
                     info!(target: "gamepad", "Client controller '{}' disassociated from persistent virtual gamepad slot {idx}.",
                         assoc.client_name);

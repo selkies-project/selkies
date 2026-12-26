@@ -6,26 +6,26 @@
 
 //! Virtual gamepad slots on Windows, which has no way to make a controller without a driver: the
 //! `gamepad_driver` setting says which one is used ([`Driver`]), and only that one is ever touched.
-//! Each slot presents an Xbox controller to the desktop, which every game takes, and drives it from
-//! the browser Gamepad API changes the server receives. While a client with motion drives the
-//! slot it is a DualShock 4 instead ([`super::dualshock`]), as an Xbox one has no sensors:
+//! While a client has a gamepad for a slot, the slot presents an Xbox controller to the desktop,
+//! which every game takes, and drives it from the browser Gamepad API changes the server receives;
+//! [`places`] says when it is plugged in and out, and in which order. While a client with motion
+//! drives the slot it is a DualShock 4 instead ([`super::dualshock`]), as an Xbox one has no sensors:
 //! games read its gyroscope and accelerometer, its touchpad is pressed by the button some
 //! browsers report past the standard ones, and the color a game gives its light bar goes to the
 //! client as its rumble does. The one is unplugged for the other, so the games see a
-//! controller leave and another come. Without a driver `start` reports that no device came up, and
+//! controller leave and another come. Without a driver `start` reports that there can be none, and
 //! the slots tell the pages that there are no gamepads ([`super::GamepadSlots::available`]).
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::GAMEPAD_SLOTS;
 use super::dualshock::DualShock;
 use super::mapper;
 use super::motion::MotionSample;
 #[cfg(feature = "gamepad-driver")]
-use super::own::{self, Controller};
-#[cfg(not(feature = "gamepad-driver"))]
-use super::vigem::Controller;
+use super::own;
+use super::places::{self, Desk, Kind, Lost, Refusal};
+use super::vigem;
 use super::xinput::Report;
 
 /// The client button that is a DualShock's touchpad pressed, past those of the standard mapping.
@@ -95,13 +95,6 @@ impl Outputs {
     }
 }
 
-/// The controllers a slot can be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
-    Xbox,
-    DualShock4,
-}
-
 /// What makes the controllers, as `gamepad_driver` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Driver {
@@ -133,18 +126,41 @@ pub(super) struct State {
     pub(super) shock: DualShock,
 }
 
-/// One virtual controller.
-pub struct Pad {
-    index: usize,
-    driver: Driver,
-    inner: Mutex<Inner>,
-    outputs: Arc<Outputs>,
-    /// Whether the client driving the slot last asked for motion sensors.
-    motion_wanted: AtomicBool,
-    /// Serializes what plugs a controller in or out.
-    change: tokio::sync::Mutex<()>,
+/// A controller of the driver in use.
+enum Controller {
+    #[cfg(feature = "gamepad-driver")]
+    Own(own::Gamepad),
+    Vigem(vigem::Controller),
 }
 
+impl Controller {
+    /// Whether it has motion sensors.
+    fn has_motion(&self) -> bool {
+        match self {
+            #[cfg(feature = "gamepad-driver")]
+            Self::Own(gamepad) => gamepad.has_motion(),
+            Self::Vigem(controller) => controller.has_motion(),
+        }
+    }
+
+    /// Give it the state `state`.
+    fn update(&self, state: &State) {
+        match self {
+            #[cfg(feature = "gamepad-driver")]
+            Self::Own(gamepad) => gamepad.update(state),
+            Self::Vigem(controller) => controller.update(state),
+        }
+    }
+}
+
+/// What a slot's client holds, and its controller while it has one.
+#[derive(Default)]
+struct Slot {
+    inner: Mutex<Inner>,
+    outputs: Arc<Outputs>,
+}
+
+#[derive(Default)]
 struct Inner {
     controller: Option<Controller>,
     state: State,
@@ -159,29 +175,104 @@ impl Inner {
     }
 }
 
-impl Pad {
-    /// A pad for slot `index` of the driver the settings name; nothing is created until
-    /// [`Self::start`].
-    pub fn new(index: usize, _socket_dir: &Path, _uinput_enabled: bool) -> Arc<Pad> {
-        Self::of(
-            Driver::named(crate::settings::settings().gamepad_driver()),
-            index,
-        )
+/// Every slot, and the driver that makes their controllers.
+struct Slots {
+    driver: Driver,
+    slots: [Slot; GAMEPAD_SLOTS],
+}
+
+impl Slots {
+    /// Make a controller for `slot` at the state `state`.
+    fn open(
+        &self,
+        slot: usize,
+        kind: Kind,
+        state: &State,
+        lost: Lost,
+    ) -> Result<Controller, Refusal> {
+        let outputs = &self.slots[slot].outputs;
+        match self.driver {
+            Driver::None => Err(Refusal::away("no gamepad driver is chosen")),
+            #[cfg(feature = "gamepad-driver")]
+            Driver::Own => {
+                own::Gamepad::open(kind, outputs.clone(), state, lost).map(Controller::Own)
+            }
+            // It says nothing of a controller it ended.
+            Driver::Vigem => {
+                drop(lost);
+                let open = |kind| vigem::Controller::open(slot, kind, outputs.clone(), state);
+                let made = match open(kind) {
+                    Err(refusal) if kind == Kind::DualShock4 && !refusal.away => {
+                        log::warn!(target: "gamepad", "slot {slot}: no gamepad with motion: {}", refusal.why);
+                        open(Kind::Xbox)
+                    }
+                    made => made,
+                };
+                made.map(Controller::Vigem)
+            }
+        }
+    }
+}
+
+/// What the desk's thread does; no lock is held while the driver makes a controller or ends one.
+impl places::Maker for Arc<Slots> {
+    fn plug(&self, slot: usize, kind: Kind, lost: Lost) -> Result<(), Refusal> {
+        let inner = &self.slots[slot].inner;
+        let state = inner.lock().map_err(|e| e.to_string())?.state;
+        let controller = self.open(slot, kind, &state, lost)?;
+        let mut inner = inner.lock().map_err(|e| e.to_string())?;
+        inner.controller = Some(controller);
+        inner.update();
+        Ok(())
     }
 
-    /// A pad of `driver` for slot `index`.
-    fn of(driver: Driver, index: usize) -> Arc<Pad> {
-        Arc::new(Pad {
-            index,
+    fn unplug(&self, slot: usize) {
+        let slot = &self.slots[slot];
+        let taken = slot.inner.lock().ok().and_then(|mut i| i.controller.take());
+        drop(taken);
+        slot.outputs.light(None);
+    }
+
+    fn tell(&self, slot: usize) {
+        if let Ok(inner) = self.slots[slot].inner.lock() {
+            inner.update();
+        }
+    }
+}
+
+/// One virtual controller.
+pub struct Pad {
+    index: usize,
+    slots: Arc<Slots>,
+    desk: Arc<Desk>,
+}
+
+impl Pad {
+    /// The pads of every slot, of the driver the settings name; nothing is created until
+    /// [`Self::start`].
+    pub fn all() -> Vec<Arc<Pad>> {
+        Self::of(Driver::named(crate::settings::settings().gamepad_driver()))
+    }
+
+    /// The pads of `driver`.
+    fn of(driver: Driver) -> Vec<Arc<Pad>> {
+        let slots = Arc::new(Slots {
             driver,
-            inner: Mutex::new(Inner {
-                controller: None,
-                state: State::default(),
-            }),
-            outputs: Arc::default(),
-            motion_wanted: AtomicBool::new(false),
-            change: tokio::sync::Mutex::new(()),
-        })
+            slots: Default::default(),
+        });
+        let desk = Arc::new(Desk::default());
+        let pads = (0..GAMEPAD_SLOTS).map(|index| {
+            Arc::new(Pad {
+                index,
+                slots: slots.clone(),
+                desk: desk.clone(),
+            })
+        });
+        pads.collect()
+    }
+
+    fn slot(&self) -> &Slot {
+        &self.slots.slots[self.index]
     }
 
     /// This slot's index.
@@ -191,7 +282,8 @@ impl Pad {
 
     /// Whether a virtual controller is live.
     pub fn running(&self) -> bool {
-        self.inner.lock().is_ok_and(|i| i.controller.is_some())
+        let inner = self.slot().inner.lock();
+        inner.is_ok_and(|i| i.controller.is_some())
     }
 
     /// There is no kernel uinput device on Windows.
@@ -204,15 +296,9 @@ impl Pad {
         self.running()
     }
 
-    /// Ask for a controller with motion sensors, or for one without, as the client now driving
-    /// the slot reports; [`Pad::apply_motion`] makes it so.
-    pub fn want_motion(&self, on: bool) {
-        self.motion_wanted.store(on, Ordering::SeqCst);
-    }
-
     /// Whether the slot's controller has motion sensors.
     pub fn has_motion(&self) -> bool {
-        self.inner.lock().is_ok_and(|inner| {
+        self.slot().inner.lock().is_ok_and(|inner| {
             inner
                 .controller
                 .as_ref()
@@ -220,84 +306,31 @@ impl Pad {
         })
     }
 
-    /// Put the controller last asked for in the place of the one that is there; false where
-    /// the slot has none or the driver refuses it, which leaves an Xbox one. Changes asked
-    /// for in quick succession settle on the last whatever order these run in.
-    pub async fn apply_motion(&self) -> bool {
-        let _change = self.change.lock().await;
-        let on = self.motion_wanted.load(Ordering::SeqCst);
-        if on == self.has_motion() {
-            return true;
-        }
-        if !self.unplug().await {
-            return false;
-        }
-        self.outputs.light(None);
-        if on {
-            match self.plug(Kind::DualShock4).await {
-                Ok(()) => {
-                    log::info!(target: "gamepad", "slot {}: a DualShock 4, for its motion", self.index);
-                    return true;
-                }
-                Err(error) => {
-                    log::warn!(target: "gamepad", "slot {}: no gamepad with motion: {error}", self.index);
-                }
-            }
-        }
-        let plain = self.plug(Kind::Xbox).await;
-        if let Err(error) = &plain {
-            log::warn!(target: "gamepad", "slot {}: virtual gamepad unavailable: {error}", self.index);
-        }
-        plain.is_ok() && !on
-    }
-
     /// Hand one motion sample to the slot's controller, if it has sensors.
     pub fn send_motion(&self, sample: &MotionSample) {
         if self.has_motion()
-            && let Ok(mut inner) = self.inner.lock()
+            && let Ok(mut inner) = self.slot().inner.lock()
         {
             inner.state.shock.set_motion(sample);
             inner.update();
         }
     }
 
-    /// Make the controller, at the state the client holds by then.
-    async fn plug(&self, kind: Kind) -> Result<(), String> {
-        if self.driver == Driver::None {
-            return Err("no gamepad driver is chosen".to_string());
-        }
-        let (index, outputs) = (self.index, self.outputs.clone());
-        let state = self.inner.lock().map_err(|e| e.to_string())?.state;
-        #[cfg(feature = "gamepad-driver")]
-        let open = if self.driver == Driver::Own {
-            Controller::open_own
-        } else {
-            Controller::open_vigem
-        };
-        #[cfg(not(feature = "gamepad-driver"))]
-        let open = Controller::open;
-        let controller = tokio::task::spawn_blocking(move || open(index, kind, outputs, &state))
-            .await
-            .map_err(|e| e.to_string())??;
-        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
-        inner.controller = Some(controller);
-        inner.update();
-        Ok(())
+    /// A client has a gamepad for the slot, with `motion` or without: the slot gets a controller
+    /// of that kind unless it has one.
+    pub fn enter(&self, motion: bool) {
+        let kind = if motion { Kind::DualShock4 } else { Kind::Xbox };
+        self.desk.enter(self.index, kind);
     }
 
-    /// Take the controller away; false where there was none.
-    async fn unplug(&self) -> bool {
-        let taken = self.inner.lock().ok().and_then(|mut i| i.controller.take());
-        let Some(controller) = taken else {
-            return false;
-        };
-        let _ = tokio::task::spawn_blocking(move || drop(controller)).await;
-        true
+    /// The slot's client left, and its controller goes unless one is back soon.
+    pub fn leave(&self) {
+        self.desk.leave(self.index);
     }
 
     /// How many client controls are held away from rest.
     pub fn held_count(&self) -> usize {
-        self.inner.lock().map_or(0, |i| {
+        self.slot().inner.lock().map_or(0, |i| {
             i.state.pad.held_count() + usize::from(i.state.shock.touchpad())
         })
     }
@@ -305,44 +338,52 @@ impl Pad {
     /// Where a game's vibration on this pad is sent: the driver reports it as the levels
     /// change, and the sink relays each report to the driving client.
     pub fn set_on_rumble(&self, sink: Option<RumbleSink>) {
-        if let Ok(mut held) = self.outputs.rumble.lock() {
+        if let Ok(mut held) = self.slot().outputs.rumble.lock() {
             *held = sink;
         }
     }
 
     /// Where the color a game gives the light bar is sent.
     pub fn set_on_light(&self, sink: Option<LightSink>) {
-        if let Ok(mut light) = self.outputs.light.lock() {
+        if let Ok(mut light) = self.slot().outputs.light.lock() {
             light.sink = sink;
         }
     }
 
-    /// Create the virtual controller; false where no driver is chosen, or the one that is makes none.
+    /// Whether the slot can have a controller, which it is given once a client has a gamepad for it;
+    /// false where no driver is chosen, or the one that is takes none.
     pub async fn start(&self) -> bool {
-        if self.driver == Driver::None {
-            return false;
-        }
+        let driver = self.slots.driver;
         // That our own is not installed is how a host is without it, and no warning.
         #[cfg(feature = "gamepad-driver")]
-        if self.driver == Driver::Own && !own::installed() {
+        if driver == Driver::Own && !own::installed() {
             return false;
         }
-        let _change = self.change.lock().await;
-        if self.running() {
-            return true;
-        }
-        let plugged = self.plug(Kind::Xbox).await;
-        if let Err(error) = &plugged {
+        let ready = match driver {
+            Driver::None => return false,
+            #[cfg(feature = "gamepad-driver")]
+            Driver::Own => own::ready,
+            Driver::Vigem => vigem::ready,
+        };
+        let ready = match tokio::task::spawn_blocking(ready).await {
+            Ok(Ok(())) => self
+                .desk
+                .start(self.slots.clone())
+                .map_err(|e| e.to_string()),
+            Ok(Err(refusal)) => Err(refusal.why),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = &ready {
             log::warn!(target: "gamepad", "slot {}: virtual gamepad unavailable: {error}", self.index);
         }
-        plugged.is_ok()
+        ready.is_ok()
     }
 
     /// Apply one browser Gamepad control change to the virtual controller.
     pub fn send_event(&self, client_index: u32, client_value: f64, is_button: bool) {
         let touchpad = is_button && client_index == TOUCHPAD_BUTTON;
         let event = mapper::map_event(client_index, client_value, is_button);
-        let Ok(mut inner) = self.inner.lock() else {
+        let Ok(mut inner) = self.slot().inner.lock() else {
             return;
         };
         if touchpad {
@@ -355,7 +396,7 @@ impl Pad {
 
     /// Release everything the client is holding.
     pub fn reset_state(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.slot().inner.lock() {
             inner.state.pad = Report::default();
             inner.state.shock.release();
             inner.update();
@@ -368,15 +409,13 @@ impl Pad {
     /// Tell the client the light bar's color. Each vibration report is relayed as it
     /// arrives; there is no effect to replay.
     pub fn ff_replay(&self) {
-        self.outputs.replay_light();
+        self.slot().outputs.replay_light();
     }
 
-    /// Remove the virtual controller.
+    /// Remove the virtual controller, and those of every slot: only the end of the server does it.
     pub async fn close(&self) {
-        let _change = self.change.lock().await;
-        if !self.unplug().await {
-            log::debug!(target: "gamepad", "slot {}: no virtual controller to close", self.index);
-        }
+        let desk = self.desk.clone();
+        let _ = tokio::task::spawn_blocking(move || desk.end()).await;
     }
 }
 
@@ -409,6 +448,17 @@ mod tests {
         }
     }
 
+    /// Wait until the desk's thread has come so far.
+    async fn until(there: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if there() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the driver makes the controller within ten seconds");
+    }
+
     #[tokio::test]
     #[ignore = "requires the ViGEmBus driver installed"]
     async fn a_vigem_controller_opens_takes_state_and_relays_rumble() {
@@ -425,8 +475,11 @@ mod tests {
     /// Setting vibration on each XInput index in turn also rumbles a physical pad briefly where
     /// one sits at index 0, which the host's owner has to accept for the run.
     async fn opens_takes_state_and_relays_rumble(driver: Driver) {
-        let pad = Pad::of(driver, 0);
+        let pad = Pad::of(driver).remove(0);
         assert!(pad.start().await, "the driver must be installed");
+        assert!(!pad.running(), "no client, no controller");
+        pad.enter(false);
+        until(|| pad.running()).await;
         pad.send_event(0, 1.0, true);
         assert_eq!(pad.held_count(), 1, "button A is held");
         pad.reset_state();
@@ -498,16 +551,18 @@ mod tests {
     }
 
     async fn a_dualshock_and_the_next_an_xbox_pad(driver: Driver) {
-        let pad = Pad::of(driver, 0);
+        let pad = Pad::of(driver).remove(0);
         assert!(pad.start().await, "the driver must be installed");
+        pad.enter(false);
+        until(|| pad.running()).await;
         assert!(!pad.has_motion());
-        pad.want_motion(true);
-        assert!(pad.apply_motion().await && pad.has_motion());
+        pad.enter(true);
+        until(|| pad.has_motion()).await;
         pad.send_event(TOUCHPAD_BUTTON, 1.0, true);
         pad.send_motion(&MotionSample::default());
         assert_eq!(pad.held_count(), 1, "the touchpad is pressed");
-        pad.want_motion(false);
-        assert!(pad.apply_motion().await && !pad.has_motion() && pad.running());
+        pad.enter(false);
+        until(|| pad.running() && !pad.has_motion()).await;
         pad.close().await;
     }
 
@@ -515,10 +570,10 @@ mod tests {
     async fn without_a_driver_chosen_nothing_is_opened_or_asked_for_again() {
         assert_eq!(Driver::named("none"), Driver::None);
         assert_eq!(Driver::named("vigembus"), Driver::Vigem);
-        let pad = Pad::of(Driver::None, 0);
+        let pad = Pad::of(Driver::None).remove(0);
         assert!(!pad.start().await && !pad.running());
-        pad.want_motion(true);
-        assert!(!pad.apply_motion().await && !pad.has_motion());
+        pad.enter(true);
+        assert!(!pad.running() && !pad.has_motion());
         pad.send_event(0, 1.0, true);
         pad.close().await;
     }
@@ -531,11 +586,28 @@ mod tests {
         if own::installed() {
             return;
         }
-        let pad = Pad::of(Driver::Own, 0);
+        let pad = Pad::of(Driver::Own).remove(0);
         assert!(!pad.start().await && !pad.running());
-        pad.want_motion(true);
-        assert!(!pad.apply_motion().await);
+        assert!(own::ready().is_err_and(|refusal| refusal.away));
         pad.close().await;
+    }
+
+    /// Two pages with a gamepad for one slot: the later one leaves, and the other's next press takes
+    /// the slot again.
+    #[tokio::test]
+    async fn a_page_that_plays_on_after_another_left_has_the_slot() {
+        crate::settings::install(crate::settings::Settings::parse(&[], &|_| None));
+        let slots = super::super::GamepadSlots::new(std::path::Path::new("unused"), false);
+        slots.handle_message(7, "js,c,0,UFJPQkU=,4,17");
+        slots.handle_message(8, "js,c,0,UFJPQkU=,4,17");
+        slots.release_for_conn(8);
+        slots.handle_message(7, "js,b,0,0,0");
+        assert!(slots.associations().is_empty(), "nothing is held");
+        slots.handle_message(7, "js,b,0,0,1");
+        assert_eq!(slots.associations()[&0].conn, 7);
+        assert_eq!(slots.pad(0).unwrap().held_count(), 1, "the press counts");
+        slots.release_for_conn(7);
+        assert!(slots.associations().is_empty());
     }
 
     #[test]

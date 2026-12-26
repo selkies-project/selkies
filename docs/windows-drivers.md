@@ -22,7 +22,7 @@ Windows gives a program no way to make a gamepad without a driver, and the serve
 
 One alternative is left to you, off by default: [ViGEmBus](https://github.com/ViGEm/ViGEmBus). It is a kernel driver nobody maintains any more, its project closed since 2023, so a weakness found in it stays, and one in the kernel gives whoever uses it the whole machine. The server never installs it and does not touch one that is installed, unless you start the server with `--gamepad-driver=vigembus`.
 
-With it, each client gamepad is an Xbox 360 controller to Windows. Variants of the driver that computer makers ship with their own tools use another interface and do not work. Where the driver is missing or refuses, the log says why, once, and the page says that there are no gamepads. Restart the server after installing it.
+With it, each client gamepad is an Xbox 360 controller to Windows, plugged in when a page has a gamepad and unplugged 15 seconds after the page let go of it, so that a page loaded again finds it as it was. A game that looks for controllers only as it starts has to be started once the page has its gamepad. Variants of the driver that computer makers ship with their own tools use another interface and do not work. Where the driver is missing or refuses, the log says why, once, and the page says that there are no gamepads. Restart the server after installing it.
 
 ## Sound
 
