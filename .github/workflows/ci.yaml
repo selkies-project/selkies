@@ -540,13 +540,50 @@ jobs:
     with:
       tests: true
 
+  client-changes:
+    name: Whether the native client changed
+    runs-on: ubuntu-latest
+    outputs:
+      client: ${{ steps.compare.outputs.client }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare with the commit before
+        id: compare
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          client="$(scripts/ci/client-changed.sh "${BASE}")"
+          echo "client=${client}" | tee -a "$GITHUB_OUTPUT"
+
+  # The native client, where anything it is built from changed. The pre-release neither waits for
+  # it nor takes its files
   client:
     name: Native client
-    # Skips its own jobs where nothing the client is built from changed. The pre-release neither
-    # waits for it nor takes its files
+    needs: client-changes
+    if: needs.client-changes.outputs.client == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/client.yaml
+
+  client-macos-tests:
+    name: Native client on macOS, tests
+    needs: client-changes
+    if: needs.client-changes.outputs.client == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/client-macos.yaml
+
+  client-macos-programs:
+    name: Native client on macOS, programs
+    needs: client-changes
+    if: needs.client-changes.outputs.client == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/client-macos.yaml
+    with:
+      programs: true
 
   wheel-smoke:
     name: Smoke test the wheel
@@ -568,10 +605,13 @@ jobs:
 
   # One check for a branch rule to require: the matrices' and called workflows' job names change with
   # them. A job that failed, was cancelled, or was skipped behind one that did fails it; SonarQube
-  # Cloud, which a fork's run skips, and what only a push builds stay out.
+  # Cloud, which a fork's run skips, and what only a push builds stay out. Two kinds do not fail it:
+  # the native client's jobs where nothing of the client changed, and its jobs on a Mac that did not
+  # run, since GitHub may have no such runner. Those are told of in a warning. What it says of them
+  # is `abandoned` where no runner was found.
   gate:
     name: CI gate
-    needs: [lint, web-lint, rust-lint, windows, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, windows-media, windows-tests, client, wheel-smoke, pixelflux-pcmflux]
+    needs: [lint, web-lint, rust-lint, windows, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, windows-media, windows-tests, client-changes, client, client-macos-tests, client-macos-programs, wheel-smoke, pixelflux-pcmflux]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -580,7 +620,24 @@ jobs:
       - name: Every job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: jq -e 'map_values(.result) | ., (all(. == "success") or error("not every job passed"))' <<< "${NEEDS}"
+        run: |
+          jq 'map_values(.result)' <<< "${NEEDS}"
+          ruling="$(jq -r '
+            .["client-changes"] as $changes
+            | ($changes.result == "success" and $changes.outputs.client == "false") as $unchanged
+            | to_entries[] | .key as $job | .value.result as $result
+            | if $result == "success" then empty
+              elif $unchanged and $result == "skipped" and ($job | IN("client", "client-macos-tests", "client-macos-programs")) then empty
+              elif ($job | startswith("client-macos-")) and ($result | IN("abandoned", "cancelled", "skipped")) then "warning \($job) \($result)"
+              else "error \($job) \($result)" end' <<< "${NEEDS}")"
+          while read -r level job result; do
+            [ -n "${level}" ] || continue
+            echo "::${level}::${job} ended as ${result}"
+            [ "${level}" = error ] ||
+              printf '### No Mac for %s\n\nThe job ended as %s, so nothing was checked there. Run it again before relying on it.\n\n' \
+                "${job}" "${result}" >> "${GITHUB_STEP_SUMMARY}"
+          done <<< "${ruling}"
+          ! grep -q '^error ' <<< "${ruling}"
 
   images:
     name: Multi-arch images

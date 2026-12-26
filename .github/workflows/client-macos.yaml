@@ -1,0 +1,110 @@
+name: Native client on macOS
+# The part of client.yaml that takes a Mac: the client's lint and tests, or with
+# `programs` its program for macOS and its bundle for the iOS simulator, each
+# built (infra/client/macos.sh and ios.sh), started, and kept with a picture in
+# an artifact of the run.
+#
+# GitHub has few of these runners, and a job may end without having got one.
+# ci.yaml calls this once for each of the two, so that each has a result of its
+# own: called with others, a job that got no Mac hides that another failed. Its
+# gate lets a job through that did not run, and no job that failed. Every step
+# has a time limit within the job's, since a step out of time fails its job and a
+# job out of time counts as cancelled.
+on:
+  workflow_call:
+    inputs:
+      programs:
+        description: Build and start the programs, in place of the lint and the tests
+        type: boolean
+        default: false
+      package_version:
+        description: Version string stamped into the programs
+        type: string
+        default: 0.0.0.dev0
+
+permissions:
+  contents: read
+
+env:
+  CRATES: -p selkies-client -p selkies-app -p selkies-client-core -p selkies-sealskin -p selkies-ui -p selkies-ui-wasm
+  SELKIES_VERSION: ${{ inputs.package_version }}
+
+jobs:
+  tests:
+    name: Lint and test
+    if: ${{ !inputs.programs }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        timeout-minutes: 10
+        # The pin the server's bundle is built with
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal --component clippy \
+            --target aarch64-apple-ios
+          rustup default "${pin}"
+      - name: Clippy
+        timeout-minutes: 25
+        run: |
+          # shellcheck disable=SC2086  # a list
+          cargo clippy --locked ${CRATES} --all-targets -- -D warnings
+      - name: Test
+        timeout-minutes: 25
+        run: |
+          # shellcheck disable=SC2086  # a list
+          cargo test --locked ${CRATES} --no-fail-fast
+      - name: Clippy for iOS
+        timeout-minutes: 20
+        run: cargo clippy --locked -p selkies-client -p selkies-app -p selkies-sealskin --target aarch64-apple-ios -- -D warnings
+
+  # One job for both systems, since a run may get no runner for a second
+  programs:
+    name: macOS program and iOS simulator
+    if: inputs.programs
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        timeout-minutes: 10
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          scripts/ci/retry.sh 5 60 rustup toolchain install "${pin}" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin --target aarch64-apple-ios-sim
+          rustup default "${pin}"
+      - name: Build the bundle and its disk image
+        timeout-minutes: 30
+        run: infra/client/macos.sh out
+      - name: Open it
+        timeout-minutes: 5
+        run: scripts/ci/verify-client-macos.sh out/selkies-client-*.dmg out/macos.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: client-macos
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build the bundle for the simulator
+        timeout-minutes: 20
+        if: ${{ !cancelled() }}
+        run: infra/client/ios.sh ios
+      - name: Start it on an iPhone of the simulator
+        timeout-minutes: 15
+        if: ${{ !cancelled() }}
+        run: scripts/ci/verify-client-ios.sh ios/*.zip ios/ios.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: client-ios-simulator
+          path: ios/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

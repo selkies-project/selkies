@@ -1,6 +1,6 @@
 # Building and signing the native client
 
-The native client is `crates/selkies-client`. It is experimental: `.github/workflows/client.yaml` builds and checks it, and no release carries it.
+The native client is `crates/selkies-client`. It is experimental: `client.yaml` and `client-macos.yaml` under `.github/workflows` build and check it, and no release carries it.
 
 | System | Script | What it makes |
 | --- | --- | --- |
