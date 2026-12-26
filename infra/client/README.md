@@ -1,0 +1,23 @@
+# Building and signing the native client
+
+The native client is `crates/selkies-client`. It is experimental: `.github/workflows/client.yaml` builds and checks it, and no release carries it.
+
+| System | Script | What it makes |
+| --- | --- | --- |
+| Linux, x86_64 and aarch64 | `infra/client/build.sh <directory>` | `selkies-client-<version>-<arch>-linux-gnu.tar.gz` and `selkies-client-<version>-<arch>.AppImage`, compiled in the builder image of the server's glibc bundle |
+| Windows, x86_64 | `SELKIES_CLIENT=1 infra/windows/build.sh <directory>` on Linux | `selkies-client.exe` and its licenses |
+| macOS, both architectures | `infra/client/macos.sh <directory>` on a Mac | `selkies-client-<version>-macos.dmg` |
+
+`SELKIES_VERSION` stamps the version and `SELKIES_CARGO_PROFILE=iterate` builds faster, for a try. Each program is proved by `scripts/ci/verify-client.sh`, `verify-client.ps1`, or `verify-client-macos.sh`.
+
+None of them takes an address scheme or a file type: `selkies-client --register-handlers` does, when a user runs it. On macOS a bundle can only declare them in its `Info.plist`, which the system acts on without asking, so there they are left out.
+
+## Signing
+
+Nothing is signed with an identity yet, and no key belongs in this repository. What each system asks for, and where it goes:
+
+- **Windows** warns of a program without an Authenticode signature. The signing service takes an artifact of the run and gives it back signed, so it is a job between `windows` and `windows-check` in `client.yaml` that takes `client-windows-x86_64` and uploads what returns under the same name. The fields a signature is held to, the product, the publisher, and the version, are in the program (`infra/windows/build.sh`). It needs the service's organization, project, and policy names, and its token as a secret of an environment that only the default branch reaches.
+- **macOS** refuses a downloaded program that Apple has not notarized until the user allows it in the settings. It needs a membership in Apple's developer program, a *Developer ID Application* certificate with its key, and a key of App Store Connect's for `notarytool`. `infra/client/macos.sh` says where both steps go: the identity in place of the ad-hoc one, with the hardened runtime, which the microphone needs the entitlement `com.apple.security.device.audio-input` under, and where a decoder of the user's own FFmpeg is loaded, `com.apple.security.cs.disable-library-validation`; then the notarization of the finished disk image.
+- **Linux** asks for nothing. The release's checksums and build provenance cover the files as they cover the server's.
+- **Android** installs no package without a signature, and takes an update only from the key that signed the version before. Its key is made once and kept for as long as the application lives: an upload key for the store, which holds the application's own, or one key for packages handed out directly. A build for tests takes a key made for the run.
+- **iOS** runs a program on a device only with a certificate and a provisioning profile of the same Apple membership, and gives it to others through TestFlight or the App Store. The simulator asks for neither.
