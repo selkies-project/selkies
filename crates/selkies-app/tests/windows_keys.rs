@@ -78,7 +78,7 @@ const ROWS: [(&str, &str, &str); 17] = [
     (GERMAN, "+Backquote -Backquote +A -A", "+e2 -e2"),
     (GERMAN, "+Ctrl +Y -Y -Ctrl", "+ffe3 +7a -7a -ffe3"),
     (FRENCH, "+AltGr +3 -3 -AltGr", "+fe03 +23 -23 -fe03"),
-    (RUSSIAN, "+G -G", "+100043f -100043f"),
+    (RUSSIAN, "+G -G", "+6d0 -6d0"),
     (RUSSIAN, "+Ctrl +C -C -Ctrl", "+ffe3 +63 -63 -ffe3"),
 ];
 

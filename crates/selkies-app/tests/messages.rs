@@ -187,7 +187,10 @@ fn root() -> PathBuf {
 }
 
 fn read(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+    let text = fs::read_to_string(path);
+    let text = text.unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    // A checkout on Windows may end its lines in two characters.
+    text.replace("\r\n", "\n")
 }
 
 /// The client's code in `folder`, without its tests.
