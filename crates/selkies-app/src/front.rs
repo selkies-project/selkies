@@ -84,6 +84,9 @@ use crate::vault::{
     parse_grab_shortcut,
 };
 
+/// How long the session's windows stay as they were while its connection is opened again.
+const SEAMLESS_WITHOUT_CONNECTION: Duration = Duration::from_secs(5);
+
 /// What a host that cannot place its windows on its user's desktop says of seamless mode.
 pub const NO_PLACES: &str = "no_window_places";
 
@@ -97,6 +100,8 @@ pub struct Seamless {
     pub desktop: Option<RemoteDesktop>,
     /// Counts the lists applied, so that the host sees a change.
     pub revision: u64,
+    /// When the connection was lost, while another is being opened.
+    lost: Option<Instant>,
     /// The host's reason why it cannot, a key as the server's are.
     pub host_refusal: Option<&'static str>,
     /// The reason the server gave last.
@@ -2029,6 +2034,7 @@ impl FrontController {
         let mut needs_redraw = false;
         let mut updates = Vec::new();
         let mut newest_frame: Option<DecodedFrame> = None;
+        self.drop_lost_windows();
 
         if let Some(session) = self.session.as_mut() {
             newest_frame = session.latest_video.lock().take();
@@ -2330,6 +2336,7 @@ impl FrontController {
                 self.ui.state.snapshot.status = status;
                 match status {
                     ConnectionStatus::Connected => {
+                        self.seamless.lost = None;
                         self.mode = FrontMode::Streaming;
                     }
                     ConnectionStatus::Disconnected => {
@@ -2346,7 +2353,10 @@ impl FrontController {
                         self.pending_actions
                             .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                     }
-                    ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => {}
+                    ConnectionStatus::Reconnecting => {
+                        self.seamless.lost.get_or_insert_with(Instant::now);
+                    }
+                    ConnectionStatus::Connecting => {}
                 }
                 self.ui.mark_dirty();
                 true
@@ -2759,6 +2769,18 @@ impl FrontController {
         }
         self.send_wm_action(WmAction::SetMode(DisplayMode::Windowed));
         self.ui.mark_dirty();
+    }
+
+    /// Takes the windows of a session that has been out of reach for a while away, so that the
+    /// client's own window says so; they come back with the connection.
+    fn drop_lost_windows(&mut self) {
+        let lost = self
+            .seamless
+            .lost
+            .is_some_and(|since| since.elapsed() >= SEAMLESS_WITHOUT_CONNECTION);
+        if lost && self.seamless.desktop.take().is_some() {
+            self.seamless.revision = self.seamless.revision.wrapping_add(1);
+        }
     }
 
     fn refuse_seamless(&mut self, reason: &str) {

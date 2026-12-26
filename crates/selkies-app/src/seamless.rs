@@ -22,8 +22,10 @@
 //!   answer to it and moves nothing here. Where the session settled elsewhere (it keeps a window
 //!   on its screen, a terminal its cells) the size is then taken over and the difference in place
 //!   is kept, so the window stays where its user put it.
-//! - Any other change of place, focus, or state in the session is carried out here, and what the
-//!   local window manager reports of it is known by its value and not sent back.
+//! - Any other change of place, focus, or state in the session is carried out here. What the local
+//!   window manager reports of the window for [`PLACING`] after is on the way there and not its
+//!   user's doing; where it then stands elsewhere it is put there once more, since a desktop may
+//!   drop a place asked for while it was busy with the last, and after that left as it is.
 //!
 //! A local window is presented by the CPU: its pixels are kept in memory as they are, and only a
 //! window whose pixels changed is presented again.
@@ -49,6 +51,12 @@ use crate::front::FrontController;
 
 /// How long after a local change the server's word on that window counts as its answer.
 const SETTLE: Duration = Duration::from_millis(700);
+
+/// How long the local desktop has to carry out a place asked of it.
+const PLACING: Duration = Duration::from_millis(400);
+
+/// How long a window that is given the keyboard may take to appear.
+const APPEARING: Duration = Duration::from_secs(2);
 
 /// The least time between two places sent for a window that is being dragged.
 const GEOMETRY_PERIOD: Duration = Duration::from_millis(16);
@@ -79,6 +87,10 @@ struct LocalWindow {
     offset: (i32, i32),
     /// When its user last moved or sized it, until the session's answer has been taken over.
     changed: Option<Instant>,
+    /// When the window was last put somewhere from here, until that has been checked, and whether
+    /// it has been put there twice.
+    placed: Option<Instant>,
+    again: bool,
     /// A place not sent yet, and when one was last sent.
     unsent: bool,
     sent: Option<Instant>,
@@ -113,15 +125,66 @@ impl LocalWindow {
 
     /// Notes where the window stands; anywhere but where it was put is its user's doing.
     fn moved(&mut self, at: (i32, i32), origin: (i32, i32), now: Instant) {
-        if self.at == at || self.is_popup() || !self.shown || self.meta.fullscreen || self.minimized
+        if self.at == at
+            || self.is_popup()
+            || !self.shown
+            || self.meta.fullscreen
+            || self.minimized
+            || self.placed.is_some()
         {
             return;
         }
+        self.found(at, origin);
+        self.changed = Some(now);
+        self.unsent = true;
+    }
+
+    /// Takes where the window stands as it is.
+    fn found(&mut self, at: (i32, i32), origin: (i32, i32)) {
         self.at = at;
         self.offset = (
             at.0 - origin.0 - self.meta.rect.x,
             at.1 - origin.1 - self.meta.rect.y,
         );
+    }
+
+    /// Puts the window where it is to be.
+    fn put(&mut self, now: Instant) {
+        self.placed = Some(now);
+        self.window
+            .set_outer_position(PhysicalPosition::new(self.at.0, self.at.1));
+        if !self.meta.fullscreen {
+            let size = Rect::new(0, 0, self.size.0, self.size.1);
+            let _ = self.window.request_inner_size(physical(size));
+        }
+    }
+
+    /// Looks where the window stands once the desktop has had the time to put it there.
+    fn check(&mut self, origin: (i32, i32), now: Instant) {
+        if !self
+            .placed
+            .is_some_and(|at| now.saturating_duration_since(at) >= PLACING)
+        {
+            return;
+        }
+        self.placed = None;
+        if self.is_popup() || !self.shown || self.minimized || self.meta.fullscreen {
+            return;
+        }
+        let Ok(at) = self.window.outer_position() else {
+            return;
+        };
+        let size = whole(self.window.inner_size());
+        if (at.x, at.y) == self.at && size == self.size {
+            return;
+        }
+        if !std::mem::replace(&mut self.again, true) {
+            self.put(now);
+            return;
+        }
+        // The desktop has it otherwise, which the session is told as any other place.
+        self.found((at.x, at.y), origin);
+        self.size = size;
         self.changed = Some(now);
         self.unsent = true;
     }
@@ -180,6 +243,8 @@ pub struct SeamlessHost {
     /// The window of ours with the keyboard, and the one the session has it on.
     focus: Option<u32>,
     remote_focus: Option<u32>,
+    /// The window to be given the keyboard, and since when.
+    focus_due: Option<(u32, Instant)>,
     /// When focus was last asked of the session, whose answer moves none here.
     focus_asked: Option<Instant>,
     /// The buttons held over our windows, and the pointer in the session.
@@ -216,6 +281,7 @@ impl SeamlessHost {
             pictures: front.pictures.wrapping_sub(1),
             focus: None,
             remote_focus: None,
+            focus_due: None,
             focus_asked: None,
             buttons: 0,
             pointer: (0, 0),
@@ -265,6 +331,7 @@ impl SeamlessHost {
             self.cut(front, now);
         }
         self.settle(front, now);
+        self.give_focus(now);
         if now.saturating_duration_since(self.minimized_checked) >= MINIMIZED_PERIOD {
             self.minimized_checked = now;
             self.report_minimized(front, now);
@@ -284,6 +351,7 @@ impl SeamlessHost {
         if self.focus.is_some_and(|id| desktop.window(id).is_none()) {
             self.focus = None;
         }
+        self.follow_drag(front, desktop, now);
         for meta in desktop.stacked() {
             if self.windows.contains_key(&meta.id) {
                 self.change(meta, now);
@@ -292,7 +360,6 @@ impl SeamlessHost {
             }
         }
         self.follow_focus(desktop.focus(), now);
-        self.follow_drag(front, desktop);
     }
 
     /// Where a popup's parent, or a window itself, stands apart from where the session has it.
@@ -358,6 +425,8 @@ impl SeamlessHost {
                 size: (meta.rect.w, meta.rect.h),
                 offset: (0, 0),
                 changed: None,
+                placed: Some(now),
+                again: true,
                 unsent: false,
                 sent: None,
                 minimized: false,
@@ -405,13 +474,11 @@ impl SeamlessHost {
             let offset = std::mem::take(&mut local.offset);
             (target.0 - offset.0, target.1 - offset.1)
         };
-        if local.at != target {
-            local.at = target;
-            local
-                .window
-                .set_outer_position(PhysicalPosition::new(target.0, target.1));
+        let size = (meta.rect.w, meta.rect.h);
+        if local.at != target || local.size != size {
+            (local.at, local.size, local.again) = (target, size, false);
+            local.put(now);
         }
-        resize(local, (meta.rect.w, meta.rect.h));
     }
 
     /// Gives the keyboard to the window the session gave it to, unless the session is only
@@ -427,14 +494,27 @@ impl SeamlessHost {
         if asked || self.focus.is_none() || self.focus == focus {
             return;
         }
-        if let Some(local) = focus.and_then(|id| self.windows.get(&id)) {
+        self.focus_due = focus.map(|id| (id, now));
+    }
+
+    /// Gives the keyboard to the window due for it, once it is there to take it.
+    fn give_focus(&mut self, now: Instant) {
+        let Some((id, since)) = self.focus_due else {
+            return;
+        };
+        let due = self.focus != Some(id) && now.saturating_duration_since(since) < APPEARING;
+        let Some(local) = self.windows.get(&id).filter(|_| due) else {
+            self.focus_due = None;
+            return;
+        };
+        if local.shown {
             local.window.focus_window();
         }
     }
 
     /// Hands a drag begun in the session to the local window manager. The session is told that
     /// the button is up first, which ends the drag there.
-    fn follow_drag(&mut self, front: &FrontController, desktop: &RemoteDesktop) {
+    fn follow_drag(&mut self, front: &FrontController, desktop: &RemoteDesktop, now: Instant) {
         let Some(drag) = desktop.drag() else {
             self.drag_taken = false;
             return;
@@ -442,9 +522,13 @@ impl SeamlessHost {
         if self.drag_taken || self.buttons & LEFT == 0 {
             return;
         }
-        let Some(local) = self.windows.get(&drag.id) else {
+        let Some(local) = self.windows.get_mut(&drag.id) else {
             return;
         };
+        // From here on the window's place is its user's: what the session made of the drag so far
+        // is no order to follow.
+        local.placed = None;
+        local.changed = Some(now);
         self.drag_taken = true;
         self.buttons &= !LEFT;
         let (x, y) = self.pointer;
@@ -522,6 +606,7 @@ impl SeamlessHost {
     fn settle(&mut self, front: &FrontController, now: Instant) {
         let origin = self.origin;
         for local in self.windows.values_mut() {
+            local.check(origin, now);
             let Some(changed) = local.changed else {
                 continue;
             };
@@ -550,7 +635,10 @@ impl SeamlessHost {
                 local.at.0 - origin.0 - rect.x,
                 local.at.1 - origin.1 - rect.y,
             );
-            resize(local, (rect.w, rect.h));
+            if local.size != (rect.w, rect.h) && !local.meta.fullscreen {
+                (local.size, local.again) = ((rect.w, rect.h), false);
+                local.put(now);
+            }
         }
     }
 
@@ -602,10 +690,7 @@ impl SeamlessHost {
             WindowEvent::CloseRequested => front.send_wm_action(WmAction::Close(id)),
             WindowEvent::Moved(position) => local.moved((position.x, position.y), origin, now),
             WindowEvent::Resized(size) => {
-                let size = (
-                    i32::try_from(size.width).unwrap_or(i32::MAX),
-                    i32::try_from(size.height).unwrap_or(i32::MAX),
-                );
+                let size = whole(*size);
                 local.window.request_redraw();
                 if local.size != size
                     && size.0 > 0
@@ -613,6 +698,7 @@ impl SeamlessHost {
                     && !local.is_popup()
                     && local.shown
                     && !local.meta.fullscreen
+                    && local.placed.is_none()
                 {
                     local.size = size;
                     local.changed = Some(now);
@@ -625,6 +711,7 @@ impl SeamlessHost {
             }
             WindowEvent::Focused(true) => {
                 self.focus = Some(id);
+                self.focus_due = None;
                 if self.remote_focus != Some(id) || local.meta.minimized {
                     self.focus_asked = Some(now);
                     self.remote_focus = Some(id);
@@ -672,6 +759,7 @@ impl SeamlessHost {
                 button: MouseButton::Left,
                 ..
             } if local.edge.is_some() => {
+                local.placed = None;
                 if let Some(edge) = local.edge
                     && let Err(error) = local.window.drag_resize_window(direction(edge))
                 {
@@ -713,15 +801,12 @@ impl SeamlessHost {
     }
 }
 
-/// Asks for a size, remembered so that its report is known.
-fn resize(local: &mut LocalWindow, size: (i32, i32)) {
-    if local.size == size || local.meta.fullscreen {
-        return;
-    }
-    local.size = size;
-    let _ = local
-        .window
-        .request_inner_size(physical(Rect::new(0, 0, size.0, size.1)));
+/// A size of the window system's in the session's numbers.
+fn whole(size: PhysicalSize<u32>) -> (i32, i32) {
+    (
+        i32::try_from(size.width).unwrap_or(i32::MAX),
+        i32::try_from(size.height).unwrap_or(i32::MAX),
+    )
 }
 
 fn physical(rect: Rect) -> PhysicalSize<u32> {
