@@ -1806,7 +1806,8 @@ mod tests {
         }
     }
 
-    /// Ten seconds of one host frame at 60 fps, the last of which sends nothing.
+    /// One host frame at 60 fps for as long as the encoder's cleanup flows at most
+    /// (`pipeline::cleanup_frames`) and two seconds more, the last of which sends nothing.
     fn still_host_frames_settle(video_cbr_mode: bool) {
         let settings = CaptureSettings {
             width: 256,
@@ -1831,7 +1832,9 @@ mod tests {
             Damage::Area(1.0),
         );
         assert_eq!(first.len(), 1, "the first frame goes");
-        let sent: Vec<usize> = (0..600)
+        let encoder = EncoderQuality::of(pipe.hw.as_ref().expect("a hardware session"));
+        let frames = crate::pipeline::cleanup_frames(&pipe.settings, encoder) + 120;
+        let sent: Vec<usize> = (0..frames)
             .map(|_| {
                 std::thread::sleep(std::time::Duration::from_micros(16_667));
                 pipe.push_host_scaled(&frame, 256 * 4, 256, 240, 1024, 960, true, Damage::None)
@@ -1844,7 +1847,11 @@ mod tests {
         eprintln!(
             "cbr {video_cbr_mode}: bytes sent each second of a still picture: {per_second:?}"
         );
-        assert_eq!(per_second[9], 0, "a still picture settles to nothing sent");
+        assert_eq!(
+            per_second.last(),
+            Some(&0),
+            "a still picture settles to nothing sent"
+        );
     }
 
     /// A dmabuf the surface could not read has already taken the surface's last target, so the

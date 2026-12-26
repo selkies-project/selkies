@@ -2142,11 +2142,13 @@ pub(crate) mod gpu_test_support {
     /// the paint-over at 18 armed or not (`paint_over`): uncapped, and capped at a peak of 300 kbit/s
     /// the scroll overflows and then raised to 100 Mbit/s for the still page. For each, the
     /// PSNR-Y of the last picture shown against the page, the frames sent while still and their
-    /// bytes, and the key frames after the first; `None` where the path declines the host.
+    /// bytes, and the key frames after the first. `Err` says why there is nothing to test: no
+    /// root to paint, a path that declines the host, or an encoder that takes no peak under a
+    /// constant quality, as VA-API's do.
     pub(crate) fn capped_crf_codes_again_what_it_coded_bound(
         capture: Capture,
         paint_over: bool,
-    ) -> Option<[(f64, usize, usize, usize); 2]> {
+    ) -> Result<[(f64, usize, usize, usize); 2], &'static str> {
         use crate::encoders::codec::{FRAME_KEY, VIDEO_HEADER_LEN, parse_video_type};
         use std::sync::atomic::Ordering;
         use std::time::Instant;
@@ -2156,8 +2158,7 @@ pub(crate) mod gpu_test_support {
         const H: usize = 360;
         const SCROLL: usize = 120;
         if !paint_root((0x12, 0x12, 0x12)) {
-            println!("no X root this host can paint (xsetroot, $DISPLAY); nothing to capture");
-            return None;
+            return Err("no X root this host can paint (xsetroot, $DISPLAY)");
         }
         let (conn, screen) = x11rb::connect(None).expect("connect");
         let root = conn.setup().roots[screen].root;
@@ -2183,7 +2184,7 @@ pub(crate) mod gpu_test_support {
                 .expect("put done");
             }
         };
-        let run = |capped: bool| -> Option<(f64, usize, usize, usize)> {
+        let run = |capped: bool| -> Result<(f64, usize, usize, usize), &'static str> {
             paint(0);
             let mut s = settings(Codec::H264);
             s.width = W as i32;
@@ -2203,6 +2204,8 @@ pub(crate) mod gpu_test_support {
             let thread = {
                 let controls = controls.clone();
                 std::thread::spawn(move || {
+                    // A path writes to the report its caller binds, as `super::run_capture` does.
+                    let _report = crate::report::enter(&controls.report);
                     let (tid, _rx) = std::sync::mpsc::channel();
                     capture(s, controls, tid, &mut |stripes| {
                         for st in stripes {
@@ -2220,7 +2223,13 @@ pub(crate) mod gpu_test_support {
                 frames.extend(rx.try_iter());
             }
             if thread.is_finished() {
-                return None;
+                assert!(!capped, "the capped capture");
+                return Err("the path declined this host");
+            }
+            if capped && !controls.report.info().capped {
+                controls.stop.store(true, Ordering::Relaxed);
+                thread.join().expect("capture thread");
+                return Err("the encoder takes no peak under a constant quality");
             }
             for t in 1..=SCROLL {
                 paint(t);
@@ -2263,10 +2272,10 @@ pub(crate) mod gpu_test_support {
                 }
             }
             let psnr = 10.0 * (255.0f64 * 255.0 / (mse / (W * H) as f64)).log10();
-            Some((psnr, sent, bytes, keys))
+            Ok((psnr, sent, bytes, keys))
         };
         let plain = run(false)?;
-        Some([plain, run(true).expect("the capped capture")])
+        Ok([plain, run(true)?])
     }
 }
 

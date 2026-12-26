@@ -708,7 +708,7 @@ pub fn refine_frames(settings: &CaptureSettings) -> i32 {
 }
 
 /// `converge_frames` for the session `encoder` describes (`REFINE_S`).
-fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
+pub fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
     if encoder.holds || (encoder.last.is_none() && !encoder.measures) {
         converge_frames(settings)
     } else {
@@ -7448,6 +7448,19 @@ mod refresh_tests {
     #[test]
     #[ignore]
     fn gpu_a_capped_nvenc_quantizer_refreshes_what_it_coded_bound() {
+        let session = X11Pipeline::new(CaptureSettings {
+            width: W as i32,
+            height: H as i32,
+            codec: Codec::H264,
+            video_bitrate_kbps: 100,
+            video_vbv_multiplier: crate::encoders::CAPPED_VBV_FRAMES,
+            ..Default::default()
+        });
+        if !session.hw.as_ref().is_some_and(|hw| hw.capped()) {
+            println!("this GPU's encoder takes no peak under a constant quality; nothing is bound");
+            return;
+        }
+        drop(session);
         let (plain, _, _, _) = scroll_then_still(Codec::H264, false, 0, 0, 150, false);
         let (capped, still, keys, coarse) =
             scroll_then_still(Codec::H264, false, 100, 100_000, 150, false);

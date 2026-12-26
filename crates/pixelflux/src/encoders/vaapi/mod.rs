@@ -2156,11 +2156,15 @@ impl VaapiEncoder {
     /// H.264 session whose driver takes regions of interest with a quantizer delta, one region a
     /// run of blocks along a row (`Negotiated::roi_regions`), at a constant rate each at most
     /// `REFINE_REACH` steps off the frame's quality. A constant quantizer has no rate control to
-    /// lose and takes the whole delta: held to the reach, a texture beside motion at CRF 35 under
-    /// a paint-over at 18 stopped at 37.6 dB on radeonsi, against 47.7. HEVC takes none: on
-    /// Intel's iHD (N97) refined regions took 1080p text beside a video from 41.4 dB to 25.4 at 8
-    /// Mbit/s and the video from 34.7 to 30.3, and from 47.6 to 44.5 at a constant quantizer, where
-    /// the driver's HEVC path carries the regions as a delta map it lays out wrong.
+    /// lose and takes the delta whole, down to the lowest quantizer a picture is coded at
+    /// (`h264::MIN_QP`): held to the reach, a texture beside motion at CRF 35 under a paint-over at
+    /// 18 stopped at 37.6 dB on radeonsi, against 47.7. At a constant rate the driver adds the delta
+    /// to a quantizer it picks later, and the rate control's own bound at that floor holds the
+    /// regions too: on radeonsi none of their blocks came out under it, at 8 to 150 Mbit/s and 720p.
+    /// HEVC takes none: on Intel's iHD (N97) refined regions took 1080p text beside a video from
+    /// 41.4 dB to 25.4 at 8 Mbit/s and the video from 34.7 to 30.3, and from 47.6 to 44.5 at a
+    /// constant quantizer, where the driver's HEVC path carries the regions as a delta map it lays
+    /// out wrong.
     pub fn refines(&self) -> Option<crate::ledger::Refiner> {
         (self.codec == Codec::H264 && self.negotiated.roi_regions > 0).then_some(
             crate::ledger::Refiner {
