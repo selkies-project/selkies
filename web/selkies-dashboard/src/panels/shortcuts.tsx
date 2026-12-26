@@ -9,6 +9,7 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { SwitchRow } from "@/panels/controls";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, onCoreMessage, storeItem } from "@/utils";
 import { t } from "@/i18n";
+import { CITATION_URL, isRenamed } from "@/lib/credit";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 import { isApplePlatform } from "../../../selkies-web-core/lib/util.ts";
 
@@ -36,7 +37,7 @@ const shortcuts = [
 export function CiteLink({ className }: { className?: string }) {
 	return (
 		<a className={`cite-link text-xs font-semibold text-(--primary-text) underline underline-offset-2 ${className ?? ""}`}
-			target="_blank" rel="noopener noreferrer" href="https://docs.selkies.io/citation/">
+			target="_blank" rel="noopener noreferrer" href={CITATION_URL}>
 			{t('sections.shortcuts.citeNotice')}{" ↗"}
 		</a>
 	);
@@ -48,11 +49,7 @@ export function CiteLink({ className }: { className?: string }) {
  */
 export function PoweredBy() {
 	const d = useDashboard();
-	const renamed = [d.uiTitle, d.serverSettings?.ui_app_name?.value].some((name) => {
-		const text = String(name ?? "").trim();
-		return text !== "" && text !== "Selkies";
-	});
-	if (!renamed) return null;
+	if (!isRenamed(d)) return null;
 	const [before, after = ""] = t('poweredBy').split("{name}");
 	return (
 		<div className="powered-by text-xs text-muted-foreground">

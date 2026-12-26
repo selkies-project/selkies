@@ -251,6 +251,7 @@ pub(super) fn session(make: &Make<'_>) -> Vec<Node> {
     if !viewer {
         out.extend(make.card("leave", "client.session", leave(make)));
     }
+    out.extend(make.tools("about", ""));
     out
 }
 

@@ -204,6 +204,7 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await press(page, 'set:enable_binary_clipboard');
         res.check('but not where pictures are off', await shows(page, 'tool:clipboard:picture', true));
         await press(page, 'set:enable_binary_clipboard');
+        res.check('the paper to cite is linked', await shows(page, 'tool:about:paper'));
 
         // What a host that streams its own monitors says, and what it lacks.
         await ev(page, `window.postMessage({ ...window.__settings, payload: { ...window.__settings.payload, server_os: { value: 'windows' },

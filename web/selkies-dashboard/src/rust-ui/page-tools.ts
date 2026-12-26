@@ -15,7 +15,8 @@ import { t } from '@/i18n';
 import { hostMonitorPanels } from '@/panels/host-monitors';
 import { pelorusPageURL } from '@/pelorus/page-url';
 import { pickClipboardImage, sendClipboardImage } from '@/lib/clipboard-image';
-import { PALETTE_CHORDS, PALETTE_KEYS } from '@/state/dashboard';
+import { CITATION_URL, isRenamed } from '@/lib/credit';
+import { PALETTE_CHORDS, PALETTE_KEYS, PROJECT_URL } from '@/state/dashboard';
 import { getRoutePrefix } from '@/utils';
 import { picksOf, type Session } from './session';
 import type { WasmPageTool } from './wasm-bridge';
@@ -57,6 +58,16 @@ function clipboardTools(session: Session): Tool[] {
   }];
 }
 
+/** The paper to cite, and the credit where the deployment goes by another name. */
+function aboutTools({ dashboard: d }: Session): Tool[] {
+  const link = (id: string, name: string, href: string): Tool => (
+    { card: 'about', id: `about:${id}`, name, on: null, run: () => { window.open(href, '_blank', 'noopener'); } });
+  return [
+    ...(isRenamed(d) ? [link('selkies', t('poweredBy', { name: 'Selkies' }), PROJECT_URL)] : []),
+    ...(d.renderable.shortcuts ? [link('paper', t('sections.shortcuts.citeNotice'), CITATION_URL)] : []),
+  ];
+}
+
 /** The keys a touch client lacks. */
 function keyTools({ dashboard: d }: Session): Tool[] {
   if (!d.isTouch || !d.renderable.softButtons) return [];
@@ -82,7 +93,7 @@ function pelorusTools({ dashboard: d }: Session): Tool[] {
 }
 
 const all = (session: Session): Tool[] => [
-  ...displayTools(session), ...clipboardTools(session), ...keyTools(session), ...pelorusTools(session),
+  ...displayTools(session), ...clipboardTools(session), ...keyTools(session), ...pelorusTools(session), ...aboutTools(session),
 ];
 
 /**
