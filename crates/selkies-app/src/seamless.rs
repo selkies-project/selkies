@@ -909,6 +909,16 @@ fn platform(
     attributes.with_skip_taskbar(popup)
 }
 
+/// A phone has no desktop to put the windows on, and its client offers no seamless mode.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn platform(
+    attributes: WindowAttributes,
+    _meta: &SeamlessWindowMeta,
+    _popup: bool,
+) -> WindowAttributes {
+    attributes
+}
+
 #[cfg(target_os = "macos")]
 fn platform(
     attributes: WindowAttributes,
