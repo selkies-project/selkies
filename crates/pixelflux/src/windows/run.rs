@@ -306,6 +306,7 @@ impl Run {
         }
         if self.settings.capture_cursor != drawn {
             source.capturer.show_cursor(self.settings.capture_cursor);
+            source.renew();
         }
     }
 
