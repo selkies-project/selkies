@@ -60,7 +60,9 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 if from.encrypted() && (demand.is_none() || weak) {
                     demand = Some(Demand::Before);
                 }
-                cursor::arrow(controls);
+                if !controls.stopped() {
+                    cursor::arrow(controls);
+                }
                 println!(
                     "[VNC] Capturing {target} ({name:?}), {}x{}",
                     fb.width(),
