@@ -652,6 +652,12 @@ impl ScreenTransport for WsService {
     async fn republish_second_screen(&self) {
         WsService::republish_second_screen(self).await;
     }
+
+    async fn connect_machine(&self) {
+        if !self.reg.lock().owners.is_empty() {
+            self.connect_machine_again().await;
+        }
+    }
 }
 
 /// `input::InputHost` over the service: what the input stack's verbs do to the stream.

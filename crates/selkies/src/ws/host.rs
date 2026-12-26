@@ -230,8 +230,11 @@ pub trait Display: Send + Sync {
         None
     }
 
-    /// Let the next capture connect to that machine though it refused the last one.
-    fn connect_again(&self) {}
+    /// Let the next capture connect to that machine though it refused the last one. Whether it
+    /// may now: soon after a refusal it is remembered (`remote::Machine::connect_again`).
+    fn connect_again(&self) -> bool {
+        true
+    }
 
     /// The host's monitors, how many there are, where the displays are those.
     async fn host_monitor_count(&self) -> Option<usize> {

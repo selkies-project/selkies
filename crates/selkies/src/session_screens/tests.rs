@@ -624,6 +624,8 @@ impl ScreenTransport for FakeTransport {
     async fn republish_second_screen(&self) {
         *self.republished.lock() += 1;
     }
+
+    async fn connect_machine(&self) {}
 }
 
 #[tokio::test]

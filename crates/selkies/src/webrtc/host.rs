@@ -41,7 +41,9 @@ pub trait DisplayPlane: Send + Sync {
     }
 
     /// Let the next capture connect to it again ([`Display::connect_again`]).
-    fn connect_again(&self) {}
+    fn connect_again(&self) -> bool {
+        true
+    }
 
     /// Whether the displays are the host's monitors ([`Display::host_monitors`]).
     fn host_monitors(&self) -> bool {
@@ -136,8 +138,8 @@ impl DisplayPlane for ServerPlane {
         self.0.machine_trouble()
     }
 
-    fn connect_again(&self) {
-        self.0.connect_again();
+    fn connect_again(&self) -> bool {
+        self.0.connect_again()
     }
 
     async fn host_monitor_count(&self) -> Option<usize> {

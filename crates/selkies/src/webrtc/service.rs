@@ -1278,8 +1278,9 @@ impl WebRtcService {
 
     /// `vnc`: connect to the machine the display shows, which refused the last connection.
     pub(crate) async fn connect_machine_again(&self) {
-        self.deps.display.connect_again();
-        self.start_primary_media().await;
+        if self.deps.display.connect_again() {
+            self.start_primary_media().await;
+        }
         // Also where it was refused just as before, since the page waits for a word.
         self.broadcast_server_settings();
     }
@@ -2445,6 +2446,12 @@ impl crate::session_screens::ScreenTransport for WebRtcService {
     async fn republish_second_screen(&self) {
         self.refresh_second_screen_capacity().await;
         self.broadcast_server_settings();
+    }
+
+    async fn connect_machine(&self) {
+        if !self.consumer_flags("primary").is_empty() {
+            self.connect_machine_again().await;
+        }
     }
 }
 

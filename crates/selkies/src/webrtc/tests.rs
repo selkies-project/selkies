@@ -32,6 +32,7 @@ use crate::http::testing::rerun_alone;
 use crate::input::InputHost;
 use crate::remote::display::RemoteDisplay;
 use crate::remote::{ONE_DISPLAY, tests as remote};
+use crate::session_screens::ScreenTransport;
 use crate::stats::StreamWatch;
 use crate::webrtc::channel::{ChannelOut, ChannelTx};
 use crate::webrtc::engine::{EngineHost, PeerRequest, RtcEngine};
@@ -3874,6 +3875,54 @@ async fn a_webrtc_page_shows_and_drives_another_machine() {
     assert!(arrived);
     clipboard.stop();
     engine.stop_all_rtc_connections().await;
+}
+
+/// A login asked for over WebRTC soon after a refusal goes out at the end of the wait, if a page is
+/// there by then, as over WebSockets (`remote::tests`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_asked_for_too_early_goes_out_later_for_a_page() {
+    if rerun_alone("webrtc::tests::a_login_asked_for_too_early_goes_out_later_for_a_page") {
+        return;
+    }
+    let logins = remote::refusing();
+    let machine = remote::machine();
+    let rig = Rig::with((0, 0), quick(), |deps| {
+        deps.display = Arc::new(ServerPlane(Arc::new(RemoteDisplay::new(machine.clone()))));
+        deps.pipelines = Arc::new(PixelPipelines {
+            captures: Arc::new(Captures {
+                remote: Some(machine.clone()),
+            }),
+        });
+    });
+    let told = || {
+        let payload = rig.service.server_settings_payload("primary");
+        payload["settings"]["machine_trouble"].to_string()
+    };
+    rig.service.begin().await.unwrap();
+    rig.peer("page", ClientType::Controller, "primary").await;
+    rig.service.start_primary_media().await;
+    remote::refused(&logins, 1, told).await;
+    rig.service.connect_machine_again().await;
+    remote::refused(&logins, 2, told).await;
+    rig.service.connect_machine_again().await;
+    assert_eq!(
+        (told().as_str(), *logins.lock()),
+        (r#"{"value":"away"}"#, 2)
+    );
+    let transport: Arc<dyn ScreenTransport> = rig.service.clone();
+    let watch = tokio::spawn(machine.clone().watch([transport]));
+    remote::pass(&machine, Duration::from_secs(3));
+    remote::refused(&logins, 3, told).await;
+
+    rig.service.connect_machine_again().await;
+    rig.service
+        .engine
+        .stop_rtc_connection("page", "controller")
+        .await;
+    remote::pass(&machine, Duration::from_secs(6));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*logins.lock(), 3, "nobody is there");
+    watch.abort();
 }
 
 /// A host whose displays are its monitors.

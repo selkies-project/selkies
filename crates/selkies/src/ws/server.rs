@@ -2155,8 +2155,9 @@ impl WsService {
 
     /// `vnc`: connect to the machine the display shows, which refused the last connection.
     pub(crate) async fn connect_machine_again(&self) {
-        self.deps.display.connect_again();
-        self.reconfigure_displays().await;
+        if self.deps.display.connect_again() {
+            self.reconfigure_displays().await;
+        }
         // Also where it was refused just as before, since the page waits for a word.
         self.tell_settings().await;
     }

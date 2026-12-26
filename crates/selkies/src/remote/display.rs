@@ -75,11 +75,11 @@ impl Display for RemoteDisplay {
     }
 
     fn machine_trouble(&self) -> Option<&'static str> {
-        self.machine.trouble().map(super::word)
+        self.machine.told()
     }
 
-    fn connect_again(&self) {
-        self.machine.connect_again();
+    fn connect_again(&self) -> bool {
+        self.machine.connect_again()
     }
 
     async fn ensure_window_manager(&self, _display_count: usize) {}
