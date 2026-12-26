@@ -75,7 +75,7 @@ pub struct NormalizedWsEndpoint {
 /// Normalizes a user-configured endpoint URL and [`AuthConfig`] into a Selkies WebSocket URI.
 ///
 /// - Maps `http://` -> `ws://` and `https://` -> `wss://`, keeping `ws://` and `wss://`.
-/// - Appends `/websockets` when the path does not already end in `/websockets` or `/ws`.
+/// - Appends `/api/websockets` when the path does not already end in `/websockets` or `/ws`.
 /// - Appends `?token=<token>` when [`AuthConfig::Token`] is configured and no `token` query
 ///   parameter is already present.
 pub fn normalize_ws_endpoint(endpoint: &str, auth: &AuthConfig) -> Result<NormalizedWsEndpoint> {
@@ -113,9 +113,9 @@ pub fn normalize_ws_endpoint(endpoint: &str, auth: &AuthConfig) -> Result<Normal
     let trimmed_path = url.path().trim_end_matches('/');
     if !trimmed_path.ends_with("/websockets") && !trimmed_path.ends_with("/ws") {
         let new_path = if trimmed_path.is_empty() {
-            "/websockets".to_owned()
+            "/api/websockets".to_owned()
         } else {
-            format!("{trimmed_path}/websockets")
+            format!("{trimmed_path}/api/websockets")
         };
         url.set_path(&new_path);
     }
@@ -947,7 +947,7 @@ mod tests {
     fn normalize_ws_endpoint_rewrites_schemes_paths_and_token() {
         let plain = normalize_ws_endpoint("http://127.0.0.1:8080", &AuthConfig::None)
             .expect("http normalize");
-        assert_eq!(plain.uri, "ws://127.0.0.1:8080/websockets");
+        assert_eq!(plain.uri, "ws://127.0.0.1:8080/api/websockets");
         assert!(!plain.is_tls);
         assert_eq!(plain.host_key, "127.0.0.1:8080");
 
@@ -960,7 +960,7 @@ mod tests {
         .expect("https normalize");
         assert_eq!(
             https.uri,
-            "wss://desktop.example.com/sub/websockets?token=tok123"
+            "wss://desktop.example.com/sub/api/websockets?token=tok123"
         );
         assert!(https.is_tls);
         assert_eq!(https.host_key, "desktop.example.com:443");
@@ -1059,7 +1059,7 @@ mod tests {
                     .and_then(|v| v.to_str().ok()),
                 Some(expected_basic.as_str())
             );
-            assert_eq!(req.uri().path(), "/websockets");
+            assert_eq!(req.uri().path(), "/api/websockets");
 
             let mut received_texts = Vec::new();
             // Read capability verbs + initial SETTINGS (6 text messages).

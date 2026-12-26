@@ -4157,10 +4157,36 @@ dependencies = [
 name = "selkies-client-core"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "libloading 0.9.1",
+ "log",
+ "openh264",
+ "opusic-sys",
+ "parking_lot",
+ "png",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
  "selkies-rtc",
  "selkies-ui",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-websockets",
+ "url",
+ "yuv",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5038,10 +5064,13 @@ dependencies = [
  "fastrand",
  "futures-core",
  "futures-sink",
+ "getrandom 0.4.3",
  "http",
  "httparse",
+ "rustls-pki-types",
  "simdutf8",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
 ]
 
