@@ -357,7 +357,11 @@ impl Served<'_> {
                     };
                     for event in events {
                         match event {
-                            Event::Copied(copied) => guests = Some(copied),
+                            Event::Copied(copied) => {
+                                host.clone_from(&copied);
+                                peer.copied_here(copied.clone());
+                                guests = Some(copied);
+                            }
                             Event::Further => {
                                 if let Some(file) = sending.as_mut() {
                                     file.went_on();
@@ -708,6 +712,14 @@ mod tests {
                 text: "한😀".into()
             })
         );
+
+        // The guest is reset: its own copy is what the host has now, not the one before.
+        bridge.open.send_replace(false);
+        bridge.until(|bridge| !bridge.files.is_taken()).await;
+        let mut guest = bridge.guest().await;
+        guest.hears(kind::GRAB).await;
+        guest.say(kind::REQUEST, &[0, 1], b"").await;
+        assert_eq!(guest.hears(kind::CLIPBOARD).await[8..], *"한😀".as_bytes());
     }
 
     #[tokio::test]

@@ -267,10 +267,18 @@ impl Peer {
                 kind,
                 mut data,
             } => {
-                let asked = self.asked.take();
-                let Some(asked) = asked.filter(|asked| *asked as u32 == kind) else {
+                let Some(asked) = self.asked else {
                     return;
                 };
+                if kind != asked as u32 {
+                    // The answer to a question before the last one, or nothing, which may be that
+                    // as well: the one asked for last can still come.
+                    if kind == 0 {
+                        events.push(Event::Copied(None));
+                    }
+                    return;
+                }
+                self.asked = None;
                 // Some agents count the terminator in.
                 if asked == Kind::Text && data.ends_with(&[0]) {
                     data.truncate(data.len() - 1);
@@ -351,6 +359,12 @@ impl Peer {
             .then(|| self.serial.grab());
         let kind = Bytes::copy_from_slice(&kind.to_le_bytes());
         self.about(CLIPBOARD, kind::GRAB, serial, kind);
+    }
+
+    /// The host's clipboard has `copied` from the guest now: what an agent that starts anew, as
+    /// after a reset, is offered.
+    pub fn copied_here(&mut self, copied: Option<Copied>) {
+        self.host = copied;
     }
 
     /// The host's clipboard now has `copied`, or nothing that is carried.
@@ -756,6 +770,28 @@ mod tests {
         assert_eq!(say(&mut peer, kind::GRAB, &[0, 0, 1], b""), []);
         assert_eq!(say(&mut peer, kind::CLIPBOARD, &[0, 1], b"unasked"), []);
         assert_eq!(heard(&mut peer), []);
+    }
+
+    #[test]
+    fn a_copy_arrives_though_the_guest_still_answers_for_the_one_before() {
+        for before in [&[0, 2][..], &[0, 0]] {
+            let mut peer = with(LINUX);
+            say(&mut peer, kind::GRAB, &[0, 0, 2], b"");
+            say(&mut peer, kind::GRAB, &[0, 1, 1], b"");
+            let data = if before[1] == 0 { &b""[..] } else { PNG };
+            say(&mut peer, kind::CLIPBOARD, before, data);
+            assert_eq!(
+                say(&mut peer, kind::CLIPBOARD, &[0, 1], b"x"),
+                [Event::Copied(Some(text("x")))]
+            );
+        }
+        // A guest without an answer has nothing to paste on the host, nor what was there before.
+        let mut peer = with(LINUX);
+        say(&mut peer, kind::GRAB, &[0, 0, 1], b"");
+        assert_eq!(
+            say(&mut peer, kind::CLIPBOARD, &[0, 0], b""),
+            [Event::Copied(None)]
+        );
     }
 
     #[test]
