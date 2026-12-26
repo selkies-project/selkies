@@ -788,6 +788,33 @@ impl WsService {
 
     // ---- the display owner model -------------------------------------------------------------
 
+    /// Whether a connection opened after `client` holds `display_id` for the same tab, or joins its
+    /// owner there: what a page that went over to another connection said first on the last one can
+    /// arrive long after, once the network carries it again.
+    pub(crate) fn has_newer_page(
+        &self,
+        client: ClientId,
+        display_id: &str,
+        tab_id: Option<&str>,
+    ) -> bool {
+        let Some(tab) = tab_id else {
+            return false;
+        };
+        let st = self.st.lock();
+        let display = st.displays.get(display_id);
+        let owned = display.is_some_and(|d| d.tab_id.as_deref() == Some(tab));
+        drop(st);
+        let reg = self.reg.lock();
+        let owner = reg.owners.get(display_id).filter(|_| owned);
+        let beside = reg.co_controllers.iter();
+        let beside =
+            beside.filter(|(_, of)| display_id == PRIMARY_DISPLAY && of.as_deref() == Some(tab));
+        owner
+            .into_iter()
+            .chain(beside.map(|(c, _)| c))
+            .any(|c| *c > client && reg.clients.get(c).is_some_and(|c| !c.closed()))
+    }
+
     /// Whether a controller's `SETTINGS` for the primary makes it a controller beside the
     /// owner: with sharing on, a page of another tab than the live owner's, or one already
     /// beside it. A page naming no tab, or the owner's own tab reloading, takes the display.

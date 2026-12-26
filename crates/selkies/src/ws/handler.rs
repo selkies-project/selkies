@@ -1005,6 +1005,12 @@ impl Connection {
             return Flow::Continue(());
         }
         let display_id = parsed.display_id.clone();
+        let tab = parsed.tab_id.as_deref();
+        if self.display_id.is_none() && service.has_newer_page(id, &display_id, tab) {
+            info!(target: "ws", "Client {} speaks for '{display_id}' after a newer page of its tab. Closing it.", self.client.remote);
+            supersede(&self.client, "a newer page of this tab is connected").await;
+            return Flow::Break(());
+        }
         // Held until the page is seated, which is by the end of this call.
         let mut _place = None;
         if display_id != PRIMARY_DISPLAY {

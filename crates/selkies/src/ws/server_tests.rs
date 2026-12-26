@@ -1424,6 +1424,31 @@ async fn the_decode_pace_holds_the_capture_and_never_outlives_its_page() {
 }
 
 #[tokio::test]
+async fn a_page_that_speaks_late_takes_nothing_from_the_newer_one_of_its_tab() {
+    let rig = Rig::new();
+    let first = r#"SETTINGS,{"tabId":"a","initialClientWidth":1280,"initialClientHeight":720}"#;
+    let mut late = rig.controller().await;
+    let mut other = rig.controller().await;
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    late.say(first).await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(owner.id(), PRIMARY_DISPLAY));
+    assert!(!owner.client().closed());
+    assert!(!owner.has("KILL").await);
+    assert!(late.client().closed(), "nobody is at that end any more");
+
+    // An older page of another tab is somebody else, whoever opened first.
+    other.say(&first.replace(r#""a""#, r#""b""#)).await;
+    settle().await;
+    assert!(!other.client().closed());
+    // The owner goes on as it was.
+    owner.say(r#"SETTINGS,{"framerate":30}"#).await;
+    settle().await;
+    assert!(!owner.client().closed());
+}
+
+#[tokio::test]
 async fn the_same_tab_takes_the_display_over_warm() {
     let rig = Rig::new();
     let owner = rig.owner("a").await;
