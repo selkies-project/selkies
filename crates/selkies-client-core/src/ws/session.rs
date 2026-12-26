@@ -750,12 +750,23 @@ impl NativeTransport for WsTransport {
             .await;
             let _ = self.shared.shutdown_tx.send(true);
             let handles = self.tasks.lock().await.take();
-            if let Some(TaskHandles { reader, writer }) = handles {
-                let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    let _ = writer.await;
-                    let _ = reader.await;
-                })
-                .await;
+            if let Some(TaskHandles {
+                mut reader,
+                mut writer,
+            }) = handles
+            {
+                let both = async {
+                    let _ = (&mut writer).await;
+                    let _ = (&mut reader).await;
+                };
+                // A server that neither reads nor closes would keep them, and its connection.
+                if tokio::time::timeout(Duration::from_secs(1), both)
+                    .await
+                    .is_err()
+                {
+                    writer.abort();
+                    reader.abort();
+                }
             }
             Ok(())
         })
@@ -1479,6 +1490,20 @@ mod tests {
         };
         let (client, said) = tokio::join!(WsTransport::connect(config), server);
         (client.expect("a session"), said)
+    }
+
+    #[tokio::test]
+    async fn a_session_that_was_closed_is_not_kept_by_its_server() {
+        let (client, mut socket) = session_with(async |socket| socket).await;
+        let serving = tokio::spawn(async move {
+            // It reads no close, and goes on.
+            while socket.send(Message::text("still here")).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        client.close().await.expect("closed");
+        let gone = tokio::time::timeout(Duration::from_secs(4), serving).await;
+        gone.expect("the connection ends").expect("a server");
     }
 
     #[tokio::test]

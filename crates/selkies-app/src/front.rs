@@ -4496,6 +4496,9 @@ pub fn parse_display_position(direction: &str) -> DisplayPosition {
     }
 }
 
+/// How long what the window said last to a session it leaves may take to go.
+const LAST_WORDS: Duration = Duration::from_millis(500);
+
 /// Background Tokio task owning the [`Carrier`], `SelkiesHttpClient`, and the picture's decoder.
 async fn run_background_session(
     config: ClientConfig,
@@ -4648,140 +4651,152 @@ async fn run_background_session(
     });
 
     // Outbound command, decode feedback, and microphone Opus uplink loop.
-    loop {
-        tokio::select! {
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(SessionCommand::SendControl(text)) => {
-                        let _ = transport.send_control(text).await;
-                    }
-                    Some(SessionCommand::SendSettings(map)) => {
-                        let _ = transport.send_settings(map).await;
-                    }
-                    Some(SessionCommand::ChooseTransport(choice)) => {
-                        let (chooser, tx) = (Arc::clone(&transport), update_tx.clone());
-                        tokio::spawn(async move {
-                            if let Err(err) = chooser.choose(choice).await {
-                                let _ = tx.send(SessionUpdate::Notice(err.to_string())).await;
+    let work = async {
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(SessionCommand::SendControl(text)) => {
+                            let _ = transport.send_control(text).await;
+                        }
+                        Some(SessionCommand::SendSettings(map)) => {
+                            let _ = transport.send_settings(map).await;
+                        }
+                        Some(SessionCommand::ChooseTransport(choice)) => {
+                            let (chooser, tx) = (Arc::clone(&transport), update_tx.clone());
+                            tokio::spawn(async move {
+                                if let Err(err) = chooser.choose(choice).await {
+                                    let _ = tx.send(SessionUpdate::Notice(err.to_string())).await;
+                                }
+                            });
+                        }
+                        Some(SessionCommand::BrowseFiles(path)) => {
+                            if let Some(http) = http_client.clone() {
+                                let tx = update_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = http.browse_files(&path).await.map_err(|e| e.to_string());
+                                    let _ = tx.send(SessionUpdate::FilesBrowsed { path, result: res }).await;
+                                });
                             }
-                        });
-                    }
-                    Some(SessionCommand::BrowseFiles(path)) => {
-                        if let Some(http) = http_client.clone() {
-                            let tx = update_tx.clone();
-                            tokio::spawn(async move {
-                                let res = http.browse_files(&path).await.map_err(|e| e.to_string());
-                                let _ = tx.send(SessionUpdate::FilesBrowsed { path, result: res }).await;
-                            });
                         }
-                    }
-                    Some(SessionCommand::CreateFolder(path)) => {
-                        if let Some(http) = http_client.clone() {
-                            let tx = update_tx.clone();
-                            tokio::spawn(async move {
-                                let res = http.mkdir(&path).await.map_err(|e| e.to_string());
-                                let _ = tx.send(SessionUpdate::FolderCreated(res)).await;
-                            });
+                        Some(SessionCommand::CreateFolder(path)) => {
+                            if let Some(http) = http_client.clone() {
+                                let tx = update_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = http.mkdir(&path).await.map_err(|e| e.to_string());
+                                    let _ = tx.send(SessionUpdate::FolderCreated(res)).await;
+                                });
+                            }
                         }
-                    }
-                    Some(SessionCommand::DownloadFile(path)) => {
-                        if let Some(http) = http_client.clone() {
-                            let tx = update_tx.clone();
-                            tokio::spawn(async move {
-                                let kept = taken::download(&http, Source::File(&path)).await;
-                                let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
-                            });
+                        Some(SessionCommand::DownloadFile(path)) => {
+                            if let Some(http) = http_client.clone() {
+                                let tx = update_tx.clone();
+                                tokio::spawn(async move {
+                                    let kept = taken::download(&http, Source::File(&path)).await;
+                                    let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
+                                });
+                            }
                         }
-                    }
-                    Some(SessionCommand::DownloadFolder(path)) => {
-                        if let Some(http) = http_client.clone() {
-                            let tx = update_tx.clone();
-                            tokio::spawn(async move {
-                                let kept = taken::download(&http, Source::Folder(&path)).await;
-                                let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
-                            });
+                        Some(SessionCommand::DownloadFolder(path)) => {
+                            if let Some(http) = http_client.clone() {
+                                let tx = update_tx.clone();
+                                tokio::spawn(async move {
+                                    let kept = taken::download(&http, Source::Folder(&path)).await;
+                                    let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
+                                });
+                            }
                         }
-                    }
-                    Some(SessionCommand::FetchAppsCatalog { catalog_url }) => {
-                        if let Some(http) = http_client.clone() {
-                            let tx = update_tx.clone();
-                            tokio::spawn(async move {
-                                let res = http
-                                    .fetch_apps_catalog_yaml(catalog_url.as_deref())
-                                    .await
-                                    .map(|yaml| parse_apps_catalog_yaml(&yaml))
+                        Some(SessionCommand::FetchAppsCatalog { catalog_url }) => {
+                            if let Some(http) = http_client.clone() {
+                                let tx = update_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = http
+                                        .fetch_apps_catalog_yaml(catalog_url.as_deref())
+                                        .await
+                                        .map(|yaml| parse_apps_catalog_yaml(&yaml))
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(SessionUpdate::AppsCatalogLoaded(res)).await;
+                                });
+                            }
+                        }
+                        Some(SessionCommand::FetchAppIcon {
+                            name,
+                            icon,
+                            catalog_url,
+                        }) => {
+                            if let Some(http) = http_client.clone() {
+                                let tx = update_tx.clone();
+                                tokio::spawn(async move {
+                                    let Ok(bytes) = http
+                                        .fetch_apps_icon(catalog_url.as_deref(), &icon)
+                                        .await
+                                    else {
+                                        return;
+                                    };
+                                    if let Ok((width, height, rgba)) = decode_image_to_rgba8(&bytes) {
+                                        let _ = tx
+                                            .send(SessionUpdate::AppIconDecoded {
+                                                name,
+                                                width,
+                                                height,
+                                                rgba,
+                                            })
+                                            .await;
+                                    }
+                                });
+                            }
+                        }
+                        Some(SessionCommand::SetRecording(active)) => {
+                            if let Some(http) = http_client.clone() {
+                                let tx = update_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = if active {
+                                        http.start_recording(None, Some(PRIMARY_DISPLAY_ID)).await
+                                    } else {
+                                        http.stop_recording().await
+                                    }
                                     .map_err(|e| e.to_string());
-                                let _ = tx.send(SessionUpdate::AppsCatalogLoaded(res)).await;
-                            });
+                                    let _ = tx.send(SessionUpdate::RecordingUpdated(res)).await;
+                                });
+                            }
                         }
-                    }
-                    Some(SessionCommand::FetchAppIcon {
-                        name,
-                        icon,
-                        catalog_url,
-                    }) => {
-                        if let Some(http) = http_client.clone() {
-                            let tx = update_tx.clone();
-                            tokio::spawn(async move {
-                                let Ok(bytes) = http
-                                    .fetch_apps_icon(catalog_url.as_deref(), &icon)
-                                    .await
-                                else {
-                                    return;
-                                };
-                                if let Ok((width, height, rgba)) = decode_image_to_rgba8(&bytes) {
-                                    let _ = tx
-                                        .send(SessionUpdate::AppIconDecoded {
-                                            name,
-                                            width,
-                                            height,
-                                            rgba,
-                                        })
-                                        .await;
-                                }
-                            });
-                        }
-                    }
-                    Some(SessionCommand::SetRecording(active)) => {
-                        if let Some(http) = http_client.clone() {
-                            let tx = update_tx.clone();
-                            tokio::spawn(async move {
-                                let res = if active {
-                                    http.start_recording(None, Some(PRIMARY_DISPLAY_ID)).await
-                                } else {
-                                    http.stop_recording().await
-                                }
-                                .map_err(|e| e.to_string());
-                                let _ = tx.send(SessionUpdate::RecordingUpdated(res)).await;
-                            });
-                        }
-                    }
-                    Some(SessionCommand::Disconnect) | None => {
-                        let _ = transport.close().await;
-                        break;
-                    }
-                }
-            }
-            Some(told) = told.recv() => {
-                match told {
-                    Told::Decoded { frame_id, decode_ms } => {
-                        let _ = transport.send_frame_ack(frame_id, decode_ms).await;
-                    }
-                    Told::Undecodable(format) => {
-                        let _ = update_tx.send(SessionUpdate::Undecodable(format)).await;
-                    }
-                    told => {
-                        if let Some(verb) = told.verb() {
-                            let _ = transport.send_control(verb).await;
+                        Some(SessionCommand::Disconnect) | None => {
+                            break;
                         }
                     }
                 }
-            }
-            Some(opus) = mic_rx.recv() => {
-                let _ = transport.send_mic_opus(opus).await;
+                Some(told) = told.recv() => {
+                    match told {
+                        Told::Decoded { frame_id, decode_ms } => {
+                            let _ = transport.send_frame_ack(frame_id, decode_ms).await;
+                        }
+                        Told::Undecodable(format) => {
+                            let _ = update_tx.send(SessionUpdate::Undecodable(format)).await;
+                        }
+                        told => {
+                            if let Some(verb) = told.verb() {
+                                let _ = transport.send_control(verb).await;
+                            }
+                        }
+                    }
+                }
+                Some(opus) = mic_rx.recv() => {
+                    let _ = transport.send_mic_opus(opus).await;
+                }
             }
         }
+    };
+    // The window lets go of a session it leaves. What it said last still goes, but a server that reads
+    // none of it does not keep the session.
+    let left = async {
+        update_tx.closed().await;
+        tokio::time::sleep(LAST_WORDS).await;
+    };
+    tokio::select! {
+        () = work => {}
+        () = left => {}
     }
+    let _ = transport.close().await;
 
     reader_task.abort();
     copies.abort();

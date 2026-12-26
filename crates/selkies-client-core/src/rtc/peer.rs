@@ -60,6 +60,8 @@ const INPUT: &str = "input";
 /// How often the peer is looked after, and how long it may say nothing before it counts as silent.
 /// Its reports come twice a second at the least.
 const LOOK: Duration = Duration::from_millis(250);
+/// How long the signaling socket may take to close.
+const GOODBYE: Duration = Duration::from_millis(500);
 const SILENT: Duration = Duration::from_secs(3);
 /// How often reports go out.
 const REPORT_S: f64 = 1.0;
@@ -507,13 +509,14 @@ impl Peer {
         if let Some(association) = &self.association {
             association.stop();
         }
-        if let Some(signaling) = &mut self.signaling {
-            signaling.close().await;
-        }
         if let Some(resuming) = &self.resuming {
             resuming.abort();
         }
         self.transport.close().await;
+        // Last, as it takes until the server closes its own side.
+        if let Some(signaling) = &mut self.signaling {
+            let _ = tokio::time::timeout(GOODBYE, signaling.close()).await;
+        }
     }
 
     async fn serve(&mut self) -> Ending {

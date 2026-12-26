@@ -401,6 +401,9 @@ impl Session {
 /// A message for the control stream.
 pub(super) type Outgoing = (Kind, Bytes);
 
+/// How long a server may leave the control stream unread before its session counts as over.
+const UNREAD: Duration = Duration::from_secs(30);
+
 /// Write what waits to the control stream, each marked with the bulk messages handed over by then,
 /// until a close has gone or nobody can write any more.
 async fn write_control(
@@ -415,7 +418,8 @@ async fn write_control(
         };
         let head = header(kind, len, taken.load(Ordering::Relaxed));
         let mut parts = [Bytes::copy_from_slice(&head), payload];
-        if control.write_all_chunks(&mut parts).await.is_err() {
+        let written = tokio::time::timeout(UNREAD, control.write_all_chunks(&mut parts)).await;
+        if !matches!(written, Ok(Ok(()))) {
             return;
         }
         if kind == Kind::Close {

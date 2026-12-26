@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -70,6 +70,8 @@ const TRIAL_HELD: Duration = Duration::from_secs(300);
 /// stream may run on beside the next one's.
 const DRAIN: Duration = Duration::from_secs(1);
 const LEAVING: Duration = Duration::from_secs(3);
+/// How long what was sent before a close may take to go, and the close itself.
+const CLOSING: Duration = Duration::from_secs(3);
 /// How soon a connection is asked for again beside a silent session.
 const BESIDE_AGAIN: Duration = Duration::from_millis(500);
 /// The frames whose acknowledgment still belongs to the connection in use.
@@ -104,6 +106,8 @@ enum Told {
 struct Feed {
     events: mpsc::Sender<TransportEvent>,
     told: mpsc::UnboundedSender<Told>,
+    /// Whether the display's owner is gone and nobody has heard of it yet: once is enough.
+    ownerless: AtomicBool,
     /// The connection in use, whose every other word is the session's.
     current: AtomicU64,
     /// The connection whose picture and sound are the session's.
@@ -116,6 +120,8 @@ impl Feed {
     /// Hand on what connection `number` brings until it ends; of one gone over from, the picture and
     /// the sound alone, until the next one's picture begins.
     async fn read(self: Arc<Self>, number: u64, session: Arc<dyn NativeTransport>) {
+        // The mode it said last.
+        let mut last: Option<String> = None;
         while let Some(event) = session.recv_event().await {
             match &event {
                 TransportEvent::VideoFrame(_)
@@ -128,13 +134,18 @@ impl Feed {
                 _ if self.current.load(Ordering::Acquire) != number => {}
                 TransportEvent::ServerSettings(settings) => {
                     let mode = settings.get("mode").and_then(|mode| mode.get("value"));
-                    if let Some(mode) = mode.and_then(Value::as_str) {
+                    if let Some(mode) = mode.and_then(Value::as_str)
+                        && last.as_deref() != Some(mode)
+                    {
+                        last = Some(mode.to_owned());
                         let _ = self.told.send(Told::Mode(number, mode.to_owned()));
                     }
                     let _ = self.events.send(event).await;
                 }
                 TransportEvent::ControlText(text) if text.starts_with("DISPLAY_OWNER ") => {
-                    let _ = self.told.send(Told::Owner(number));
+                    if !self.ownerless.swap(true, Ordering::AcqRel) {
+                        let _ = self.told.send(Told::Owner(number));
+                    }
                 }
                 _ => {
                     let _ = self.events.send(event).await;
@@ -372,6 +383,8 @@ struct Supervisor {
     shared: Arc<Shared>,
     commands: mpsc::Receiver<Command>,
     told: mpsc::UnboundedReceiver<Told>,
+    /// Ends it whatever it waits for.
+    end: watch::Receiver<bool>,
     current: Current,
     /// The mode the server is in.
     mode: String,
@@ -396,6 +409,8 @@ struct Shared {
 pub struct Carrier {
     shared: Arc<Shared>,
     commands: mpsc::Sender<Command>,
+    /// Ends the supervision where the server holds up what it is at ([`Supervisor::run`]).
+    end: watch::Sender<bool>,
     events: AsyncMutex<mpsc::Receiver<TransportEvent>>,
 }
 
@@ -497,9 +512,11 @@ impl Carrier {
         let (events_tx, events) = mpsc::channel(EVENTS);
         let (commands, commands_rx) = mpsc::channel(COMMANDS);
         let (told_tx, told) = mpsc::unbounded_channel();
+        let (end, ends) = watch::channel(false);
         let feed = Arc::new(Feed {
             events: events_tx,
             told: told_tx,
+            ownerless: AtomicBool::new(false),
             current: AtomicU64::new(1),
             streaming: Mutex::new(1),
             frames: Mutex::default(),
@@ -515,6 +532,7 @@ impl Carrier {
             shared: Arc::clone(&shared),
             commands: commands_rx,
             told,
+            end: ends,
             current: Current {
                 silent: first.sockets.as_ref().and_then(|s| s.silent()),
                 open: first,
@@ -538,6 +556,7 @@ impl Carrier {
         Ok(Carrier {
             shared,
             commands,
+            end,
             events: AsyncMutex::new(events),
         })
     }
@@ -597,30 +616,41 @@ impl Supervisor {
         tokio::spawn(Arc::clone(&self.feed).read(self.current.number, session));
     }
 
+    /// Supervise until the session is over or the application leaves it. Whatever is waited for, the
+    /// room a server that does not read leaves for a message among it, ends with the carrier.
     async fn run(mut self) {
+        let mut end = self.end.clone();
+        let closed = tokio::select! {
+            closed = self.supervise() => closed,
+            _ = end.changed() => None,
+        };
+        self.drop_beside();
+        if let Some((left, _)) = self.leaving.take() {
+            let _ = left.close().await;
+        }
+        let _ = self.current.open.session.close().await;
+        if let Some(told) = closed {
+            *self.shared.status.write() = ConnectionStatus::Disconnected;
+            let _ = told.send(());
+        }
+    }
+
+    /// Go on until the end, and return who is to hear of it.
+    async fn supervise(&mut self) -> Option<oneshot::Sender<()>> {
         self.read();
         self.status(ConnectionStatus::Connected).await;
         self.say_wire().await;
         self.plan_trial();
         loop {
-            let closed = match self.step().await {
-                Next::Go => continue,
-                Next::Lost => match self.reconnect().await {
-                    Some(closed) => closed,
-                    None => continue,
-                },
-                Next::Closed(told) => told,
-            };
-            self.drop_beside();
-            if let Some((left, _)) = self.leaving.take() {
-                let _ = left.close().await;
+            match self.step().await {
+                Next::Go => {}
+                Next::Lost => {
+                    if let Some(closed) = self.reconnect().await {
+                        return closed;
+                    }
+                }
+                Next::Closed(told) => return told,
             }
-            let _ = self.current.open.session.close().await;
-            if let Some(told) = closed {
-                *self.shared.status.write() = ConnectionStatus::Disconnected;
-                let _ = told.send(());
-            }
-            return;
         }
     }
 
@@ -636,8 +666,13 @@ impl Supervisor {
                         self.follow().await;
                     }
                 }
-                Told::Owner(number) if number == self.current.number => self.claim().await,
-                Told::Ended(_) | Told::Mode(..) | Told::Owner(_) => {}
+                Told::Owner(number) => {
+                    self.feed.ownerless.store(false, Ordering::Release);
+                    if number == self.current.number {
+                        self.claim().await;
+                    }
+                }
+                Told::Ended(_) | Told::Mode(..) => {}
             },
             command = self.commands.recv() => match command {
                 None => return Next::Closed(None),
@@ -1065,8 +1100,14 @@ impl NativeTransport for Carrier {
     fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let (told, closed) = oneshot::channel();
-            if self.command(Command::Close(told)).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(3), closed).await;
+            let closing = async {
+                if self.command(Command::Close(told)).await.is_ok() {
+                    let _ = closed.await;
+                }
+            };
+            if tokio::time::timeout(CLOSING, closing).await.is_err() {
+                *self.shared.status.write() = ConnectionStatus::Disconnected;
+                let _ = self.end.send(true);
             }
             Ok(())
         })
@@ -1166,6 +1207,39 @@ mod tests {
         assert!(luck.asks() && luck.wait == TRIAL_MAX);
         luck.left(TRIAL_HELD, true);
         assert_eq!(luck.wait, TRIAL);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_nothing_keeps_nobody_who_leaves() {
+        use futures_util::SinkExt as _;
+        use tokio_websockets::{Message, ServerBuilder};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            // It is asked for its mode first, and says none.
+            drop(listener.accept().await.unwrap());
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_, mut socket) = ServerBuilder::new().accept(stream).await.unwrap();
+            for _ in 0..2_000 {
+                socket.send(Message::text("DISPLAY_OWNER ")).await.unwrap();
+            }
+            while socket.send(Message::text("still here")).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let config = ClientConfig::new(format!("http://{address}"));
+        let carrier = Carrier::connect(config).await.unwrap();
+        let more_than_fits = async {
+            loop {
+                let _ = carrier.send_control("k".repeat(1 << 16)).await;
+            }
+        };
+        let filled = tokio::time::timeout(Duration::from_secs(2), more_than_fits).await;
+        assert!(filled.is_err());
+        let left = tokio::time::timeout(Duration::from_secs(6), carrier.close()).await;
+        assert!(left.is_ok(), "whoever leaves is let go");
+        let gone = tokio::time::timeout(Duration::from_secs(4), serving).await;
+        gone.expect("the connection ends as well").unwrap();
     }
 
     /// A server that says `modes` one after another, the last for ever.

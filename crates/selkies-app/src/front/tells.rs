@@ -53,6 +53,11 @@ impl<T> Tells<T> {
         Ok(())
     }
 
+    /// Waits until nobody hears it any more.
+    pub async fn closed(&self) {
+        self.to.closed().await;
+    }
+
     /// Tells it from a thread that may wait.
     ///
     /// # Errors
