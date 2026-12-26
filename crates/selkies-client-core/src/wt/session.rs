@@ -30,7 +30,7 @@ use web_transport_proto::{
 
 use super::Offer;
 use super::reader::Reader;
-use crate::link::{Link, LinkError};
+use crate::link::{CameraWay, Link, LinkError};
 use crate::tls::{aws_lc_provider, normalize_sha256_pin, sha256_fingerprint};
 use crate::ws::protocol::{OPCODE_MIC, OPCODE_WEBCAM};
 
@@ -355,6 +355,8 @@ impl Session {
         id.encode(&mut head);
         // The server learns of the stream from its first bytes, and speaks first on it.
         head.extend_from_slice(&header(Kind::Pong, 0, 0));
+        // What is typed goes ahead of the camera's frames that wait in here.
+        let _ = control.set_priority(1);
         control.write_all(&head).await.map_err(failed)?;
 
         let taken = Arc::new(AtomicU32::new(0));
@@ -392,6 +394,7 @@ impl Session {
             out: Box::pin(out),
             incoming: Box::pin(stream::poll_fn(move |cx| messages.poll_recv(cx))),
             tells_arrivals: true,
+            camera: CameraWay::Beside,
             silent: Some(silent),
             last: None,
         })

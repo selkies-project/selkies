@@ -143,12 +143,24 @@ pub enum Incoming {
 pub type LinkOut = Pin<Box<dyn Sink<Message, Error = LinkError> + Send>>;
 pub type LinkIn = Pin<Box<dyn Stream<Item = Result<Incoming, LinkError>> + Send>>;
 
+/// How a link carries the camera, which says how its queue is found ([`crate::room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraWay {
+    /// Among all else, in order.
+    Among,
+    /// Beside the rest, in an order of its own.
+    Beside,
+    /// The link finds out by itself what it has room for, and says so.
+    Told,
+}
+
 /// An open link.
 pub struct Link {
     pub out: LinkOut,
     pub incoming: LinkIn,
     /// Whether the link tells of arrivals ([`Incoming::Arrived`]).
     pub tells_arrivals: bool,
+    pub camera: CameraWay,
     /// Whether the path has gone silent, for a link that finds that out.
     pub silent: Option<watch::Receiver<bool>>,
     /// When bytes last came, for one that does not.
@@ -163,6 +175,7 @@ impl Link {
             out: Box::pin(out.sink_map_err(LinkError::from)),
             incoming: Box::pin(incoming.map(|got| Ok(Incoming::Message(got?)))),
             tells_arrivals: false,
+            camera: CameraWay::Among,
             silent: None,
             last: Some(last),
         }

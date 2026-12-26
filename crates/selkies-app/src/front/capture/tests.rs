@@ -22,6 +22,13 @@ use crate::failure::Unopened;
 use crate::vault::ClientVault;
 
 #[test]
+fn the_transport_says_what_there_is_room_for() {
+    assert_eq!(word("WEBCAM_BITRATE 700000"), Some(Word::Room(700_000)));
+    assert_eq!(word("WEBCAM_BITRATE 0"), Some(Word::Room(LEAST)));
+    assert_eq!(word("WEBCAM_BITRATE -1"), None);
+}
+
+#[test]
 fn a_demand_is_a_question_until_its_user_answers() {
     let mut switch = Switch::default();
     assert!(switch.demanded(true), "asked");

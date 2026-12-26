@@ -33,6 +33,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rustls::pki_types::PrivateKeyDer;
 use selkies_client_core::audio::{OpusAudioDecoder, OpusMicEncoder};
+use selkies_client_core::camera::{
+    CameraEncoder, Coded, DEFAULT_BITRATE, Matrix, RawFormat, RawPicture, START_BITRATE,
+};
 use selkies_client_core::carrier::Carrier;
 use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder};
 use selkies_client_core::display::{DisplayEvent, RemoteDisplay};
@@ -50,6 +53,7 @@ use selkies_client_core::{
 use selkies_ui::contract::ConnectionStatus;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// A program that ends with the test.
 struct Running(Child);
@@ -72,6 +76,9 @@ fn run(program: &str, args: &[&str]) -> Running {
 struct Network {
     /// Of each thousand datagrams, those that are lost.
     loses: AtomicU32,
+    /// The bits a second that go up, where that is limited. What does not fit waits up to [`QUEUE`], as
+    /// in a router. Past it a datagram is lost, and a connection over TCP is read no further.
+    narrow: AtomicU64,
     udp_gone: AtomicBool,
     /// Counted up as every connection over TCP is cut; none is taken while `tcp_gone`.
     cuts: AtomicU64,
@@ -84,7 +91,31 @@ struct Network {
     sent: Mutex<Vec<Vec<u8>>>,
 }
 
+/// The longest a datagram waits for a narrow link.
+const QUEUE: Duration = Duration::from_millis(300);
+
 impl Network {
+    /// Carry datagrams up a link that may be narrow.
+    async fn climb(
+        self: Arc<Self>,
+        mut datagrams: UnboundedReceiver<(Vec<u8>, Arc<UdpSocket>, Instant)>,
+    ) {
+        let mut free = Instant::now();
+        while let Some((datagram, way, came)) = datagrams.recv().await {
+            let narrow = self.narrow.load(Ordering::Relaxed);
+            if narrow > 0 {
+                free = free.max(came);
+                if free - came > QUEUE {
+                    continue;
+                }
+                let bits = (datagram.len() as f64 + 28.0) * 8.0;
+                free += Duration::from_secs_f64(bits / narrow as f64);
+                tokio::time::sleep_until(free.into()).await;
+            }
+            let _ = way.send(&datagram).await;
+        }
+    }
+
     fn drops(&self, state: &mut u64) -> bool {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -105,7 +136,11 @@ impl Network {
     }
 
     async fn stand_between(self: Arc<Self>, server: SocketAddr) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // What a connection has on the way to here is a queue as well, and no longer than the other.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let listener = socket.listen(64).unwrap();
         let front = listener.local_addr().unwrap();
         let udp = Arc::new(UdpSocket::bind(front).await.unwrap());
         tokio::spawn(Arc::clone(&self).carry_datagrams(udp, server));
@@ -123,6 +158,8 @@ impl Network {
     /// Carry what comes to `udp` to `server`, and its answers back.
     async fn carry_datagrams(self: Arc<Self>, udp: Arc<UdpSocket>, server: SocketAddr) {
         let mut ways = HashMap::<SocketAddr, Arc<UdpSocket>>::new();
+        let (climbs, datagrams) = unbounded_channel();
+        tokio::spawn(Arc::clone(&self).climb(datagrams));
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut packet = vec![0; 65_536];
         while let Ok((len, client)) = udp.recv_from(&mut packet).await {
@@ -152,14 +189,15 @@ impl Network {
                 });
             }
             if !self.drops(&mut state) {
-                let _ = ways[&client].send(&packet[..len]).await;
+                let way = Arc::clone(&ways[&client]);
+                let _ = climbs.send((packet[..len].to_vec(), way, Instant::now()));
             }
         }
     }
 
-    async fn carry(self: Arc<Self>, mut client: TcpStream, server: SocketAddr) {
+    async fn carry(self: Arc<Self>, client: TcpStream, server: SocketAddr) {
         let server = self.instead.get().copied().unwrap_or(server);
-        let Ok(mut server) = TcpStream::connect(server).await else {
+        let Ok(server) = TcpStream::connect(server).await else {
             return;
         };
         let _ = client.set_nodelay(true);
@@ -170,27 +208,38 @@ impl Network {
             sent.push(Vec::new());
             sent.len() - 1
         };
-        let (mut up, mut down) = (vec![0; 65_536], vec![0; 65_536]);
-        let mut tick = tokio::time::interval(Duration::from_millis(20));
-        while self.cuts.load(Ordering::Relaxed) == cuts {
-            tokio::select! {
-                got = client.read(&mut up) => {
-                    let Ok(len @ 1..) = got else { return };
-                    {
-                        let sent = &mut self.sent.lock().unwrap()[number];
-                        let room = 4096usize.saturating_sub(sent.len()).min(len);
-                        sent.extend_from_slice(&up[..room]);
-                    }
-                    if server.write_all(&up[..len]).await.is_err() {
-                        return;
-                    }
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        let climbs = async {
+            let mut up = vec![0; 4096];
+            let mut free = Instant::now();
+            while let Ok(len @ 1..) = from_client.read(&mut up).await {
+                {
+                    let sent = &mut self.sent.lock().unwrap()[number];
+                    let room = 4096usize.saturating_sub(sent.len()).min(len);
+                    sent.extend_from_slice(&up[..room]);
                 }
-                got = server.read(&mut down) => match got {
-                    Ok(len) if len > 0 && client.write_all(&down[..len]).await.is_ok() => {}
-                    _ => return,
-                },
-                _ = tick.tick() => {}
+                let narrow = self.narrow.load(Ordering::Relaxed);
+                if narrow > 0 {
+                    let takes = S.mul_f64(len as f64 * 8.0 / narrow as f64);
+                    free = free.max(Instant::now()) + takes;
+                    tokio::time::sleep_until(free.into()).await;
+                }
+                if to_server.write_all(&up[..len]).await.is_err() {
+                    break;
+                }
             }
+        };
+        let falls = tokio::io::copy(&mut from_server, &mut to_client);
+        let cut = async {
+            while self.cuts.load(Ordering::Relaxed) == cuts {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = climbs => {}
+            _ = falls => {}
+            () = cut => {}
         }
     }
 }
@@ -225,6 +274,8 @@ struct Watched {
     displays: Vec<String>,
     /// And where they are.
     host: HostDisplays,
+    /// The bitrate the connection has room for from a camera.
+    room: u32,
 }
 
 impl Watched {
@@ -237,6 +288,7 @@ impl Watched {
             seen: Seen::default(),
             displays: Vec::new(),
             host: HostDisplays::default(),
+            room: START_BITRATE,
         }
     }
 
@@ -288,6 +340,10 @@ impl Watched {
                 }
                 if let Some(host) = config.and_then(host_displays) {
                     self.host = host;
+                }
+                if let Some(room) = text.strip_prefix("WEBCAM_BITRATE ") {
+                    self.room = room.parse().expect("a bitrate");
+                    eprintln!("  room for {room}");
                 }
                 let message = serde_json::from_str::<serde_json::Value>(&text);
                 if let Ok(message) = message
@@ -1417,4 +1473,197 @@ async fn a_drag_across_webtransport() {
 #[ignore = "needs a server, an X server and a sound server"]
 async fn a_drag_across_webrtc() {
     drags_across(&Desk::of_webrtc(&[]).await).await;
+}
+
+/// What a camera hands over: 1280x720 with a coarse grain that is another in every picture, which
+/// takes all the bits an encoder is given.
+fn grain(phase: u32) -> Vec<u8> {
+    let (w, h) = (1280, 720);
+    let mut samples = vec![128; w * h * 3 / 2];
+    for (at, y) in samples[..w * h].iter_mut().enumerate() {
+        let block = (at / w / 8 * 160 + at % w / 8) as u32;
+        let mixed = (block ^ phase.wrapping_mul(0x9E37_79B9)).wrapping_mul(0x85EB_CA6B);
+        *y = 64 + (mixed >> 25) as u8;
+    }
+    samples
+}
+
+/// A camera on a thread of its own, as the client has it, until it is dropped.
+struct Filming {
+    frames: UnboundedReceiver<Coded>,
+    bitrate: Arc<AtomicU32>,
+}
+
+impl Filming {
+    fn new(bitrate: u32) -> Self {
+        let bitrate = Arc::new(AtomicU32::new(bitrate));
+        let (tx, frames) = unbounded_channel();
+        let within = Arc::clone(&bitrate);
+        let pictures: Vec<Vec<u8>> = (0..10).map(grain).collect();
+        std::thread::spawn(move || {
+            let mut encoder =
+                CameraEncoder::new(within.load(Ordering::Relaxed), 30.0).expect("an encoder");
+            let mut next = Instant::now();
+            for data in pictures.iter().cycle() {
+                encoder
+                    .set_bitrate(within.load(Ordering::Relaxed))
+                    .expect("taken");
+                let picture = RawPicture {
+                    format: RawFormat::I420,
+                    width: 1280,
+                    height: 720,
+                    stride: 1280,
+                    matrix: Matrix::Bt601,
+                    full_range: false,
+                    data,
+                };
+                let coded = encoder.encode(&picture, false).expect("encoded");
+                if coded.is_some_and(|coded| tx.send(coded).is_err()) {
+                    return;
+                }
+                next = (next + S / 30).max(Instant::now());
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        });
+        Self { frames, bitrate }
+    }
+}
+
+async fn filmed(camera: &mut Option<Filming>) -> Coded {
+    match camera {
+        Some(camera) => camera.frames.recv().await.expect("a frame"),
+        None => std::future::pending().await,
+    }
+}
+
+impl Watched {
+    /// What a camera is sent at: what there is room for, or all of it where the environment says so,
+    /// to see what that does.
+    fn camera_bitrate(&self) -> u32 {
+        if std::env::var_os("SELKIES_TEST_WHOLE_CAMERA").is_some() {
+            DEFAULT_BITRATE
+        } else {
+            self.room.min(DEFAULT_BITRATE)
+        }
+    }
+
+    /// Types a line every so often for `time`, beside the pictures of a camera where there is one.
+    /// Returns how long the lines took to arrive, the shortest first.
+    async fn types_beside(
+        &mut self,
+        desk: &mut Desk,
+        time: Duration,
+        mut camera: Option<Filming>,
+        what: &str,
+    ) -> Vec<Duration> {
+        self.seen = Seen::default();
+        let (mut took, mut sent) = (Vec::new(), 0);
+        let begun = Instant::now();
+        let mut look = tokio::time::interval(Duration::from_millis(2));
+        let mut typed: Option<Instant> = None;
+        while begun.elapsed() < time {
+            tokio::select! {
+                coded = filmed(&mut camera) => {
+                    let (codec, flags) = coded.head();
+                    sent += coded.data.len();
+                    let frame = self.client.send_webcam_frame(codec, flags, coded.data.into());
+                    frame.await.expect("sent");
+                }
+                event = self.client.recv_event() => match event.expect("a session") {
+                    // Not decoded: that takes longer here than there is time beside the camera.
+                    TransportEvent::VideoFrame(frame) => {
+                        self.seen.pictures += 1;
+                        let gap = self.seen.last.replace(Instant::now());
+                        let gap = gap.map_or(Duration::ZERO, |last| last.elapsed());
+                        self.seen.gap = self.seen.gap.max(gap);
+                        let _ = self.client.send_frame_ack(frame.frame_id, 5.0).await;
+                    }
+                    event => self.take(event).await,
+                },
+                _ = look.tick() => {}
+            }
+            if let Some(camera) = &camera {
+                camera
+                    .bitrate
+                    .store(self.camera_bitrate(), Ordering::Relaxed);
+            }
+            let there = std::fs::metadata(&desk.typed).map_or(0, |of| of.len());
+            if there >= desk.words.len() as u64 {
+                took.extend(typed.take().map(|at| at.elapsed()));
+            }
+            // Each some time after the last, and no two at once.
+            let due = S / 4 * (took.len() as u32 + 1);
+            if typed.is_none() && begun.elapsed() >= due {
+                desk.words.push_str("x\n");
+                self.types("x\n").await;
+                typed = Some(Instant::now());
+            }
+        }
+        took.extend(typed.map(|at| at.elapsed()));
+        took.sort();
+        eprintln!(
+            "  {what}: {} lines, half within {:?}, the slowest {:?}; {} pictures, longest gap {:?}; {} kbit/s of the camera",
+            took.len(),
+            took[took.len() / 2],
+            took[took.len() - 1],
+            self.seen.pictures,
+            self.seen.gap,
+            sent as u128 * 8 / begun.elapsed().as_millis()
+        );
+        took
+    }
+}
+
+/// A camera on an uplink with less room than it would take: what is typed goes on arriving at once,
+/// and on one with enough the camera is given all it may have.
+async fn a_camera_on_a_narrow_uplink(mut desk: Desk, wire: Wire) {
+    let mut client = desk.client().await;
+    client.on(wire, S).await;
+    client.works(&mut desk, "wide").await;
+    client
+        .types_beside(&mut desk, 3 * S, None, "wide, alone")
+        .await;
+    let camera = Some(Filming::new(client.camera_bitrate()));
+    client
+        .types_beside(&mut desk, 12 * S, camera, "wide, a camera")
+        .await;
+    let given = client.camera_bitrate();
+    desk.network.narrow.store(1_500_000, Ordering::Relaxed);
+    client
+        .types_beside(&mut desk, 3 * S, None, "narrow, alone")
+        .await;
+    let camera = Some(Filming::new(client.camera_bitrate()));
+    client
+        .types_beside(&mut desk, 10 * S, camera, "narrow, a camera")
+        .await;
+    let camera = Some(Filming::new(client.camera_bitrate()));
+    let took = client
+        .types_beside(&mut desk, 10 * S, camera, "narrow, later")
+        .await;
+    let half = took[took.len() / 2];
+    // One frame of the camera takes some 70 ms of such a link, and what is typed behind it waits.
+    assert!(
+        half < S * 3 / 20,
+        "what is typed waits for the camera: {half:?}"
+    );
+    assert_eq!(given, DEFAULT_BITRATE, "a wide link");
+    client.client.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_camera_on_a_narrow_uplink_websocket() {
+    a_camera_on_a_narrow_uplink(Desk::new("websockets").await, Wire::WebSocket).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_camera_on_a_narrow_uplink_webtransport() {
+    a_camera_on_a_narrow_uplink(Desk::new("webtransport").await, Wire::WebTransport).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a server, an X server and a sound server"]
+async fn a_camera_on_a_narrow_uplink_webrtc() {
+    a_camera_on_a_narrow_uplink(Desk::of_webrtc(&[]).await, Wire::WebRtc).await;
 }

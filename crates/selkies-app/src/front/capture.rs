@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use bytes::Bytes;
-use selkies_client_core::camera::{DEFAULT_BITRATE, MAX_LONG_SIDE};
+use selkies_client_core::camera::{DEFAULT_BITRATE, MAX_LONG_SIDE, START_BITRATE};
 use selkies_client_core::carrier::Carrier;
 use selkies_client_core::transport::NativeTransport as _;
 use selkies_client_core::{InUse, Wire};
@@ -47,9 +47,8 @@ use crate::consent;
 pub(super) const ANSWER: &str = "webcam_demand";
 /// The setting the interface shows the switch by.
 pub(super) const SETTING: &str = "webcam_enabled";
-/// What a camera is held to over WebRTC, in bits a second. Nothing tells there how much the way to
-/// the server carries, and what is typed waits behind what does not fit.
-const UNTOLD: u32 = 800_000;
+/// The least the transport may hold a camera to, in bits a second.
+const LEAST: u32 = 100_000;
 
 /// What is said where the server lets nobody here send a camera.
 const REFUSED: &str = "client.camRefused";
@@ -68,6 +67,8 @@ enum Word {
     Disabled,
     /// Its decoder needs a key frame.
     Keyframe,
+    /// The way to it has room for a camera of so many bits a second, which the transport finds out.
+    Room(u32),
 }
 
 /// Reads a verb.
@@ -77,7 +78,10 @@ fn word(text: &str) -> Option<Word> {
         "CAPTURE_DEMAND webcam 0" => Some(Word::Demand(false)),
         "WEBCAM_DISABLED" => Some(Word::Disabled),
         "WEBCAM_KEYFRAME" => Some(Word::Keyframe),
-        _ => None,
+        _ => {
+            let room = text.strip_prefix("WEBCAM_BITRATE ")?.parse::<u32>().ok()?;
+            Some(Word::Room(room.max(LEAST)))
+        }
     }
 }
 
@@ -166,6 +170,9 @@ pub(super) struct Capture {
     /// The size the server gives its programs a camera of, which this one is asked for as it is
     /// opened.
     wish: Wish,
+    /// What the way to the server has room for, in bits a second, which begins anew with each
+    /// connection.
+    room: u32,
     /// The server's settings were read once in this session.
     settled: bool,
     /// They ask for the camera as the session starts, and its user was not asked yet.
@@ -191,6 +198,7 @@ impl Capture {
             takes_jpeg: true,
             bitrate: DEFAULT_BITRATE,
             wish: Wish::default(),
+            room: START_BITRATE,
             settled: false,
             begins: false,
             uplink: None,
@@ -205,7 +213,8 @@ impl Capture {
     }
 
     /// Tells the camera's thread that the connection is another one.
-    fn renewed(&self) {
+    fn renewed(&mut self) {
+        self.room = START_BITRATE;
         if let Some(uplink) = &self.uplink {
             uplink.renewed();
         }
@@ -325,6 +334,7 @@ impl FrontController {
                         uplink.ask_keyframe();
                     }
                 }
+                Some(Word::Room(bitrate)) => self.capture.room = bitrate,
                 None => {}
             },
             _ => {}
@@ -415,11 +425,7 @@ impl FrontController {
                 jpeg: self.ui.state.word("webcam_encoder") == "mjpeg",
                 ..self.capture.wish
             },
-            bitrate: if self.capture.takes_jpeg {
-                self.capture.bitrate
-            } else {
-                self.capture.bitrate.min(UNTOLD)
-            },
+            bitrate: self.capture.bitrate.min(self.capture.room),
         });
         let open = self.capture.uplink.as_ref();
         if open.is_some_and(|open| !aim.is_some_and(|aim| open.follow(aim))) {

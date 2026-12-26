@@ -45,8 +45,9 @@ use tokio_websockets::{CloseCode, Message};
 use super::messages::{self, picture, said, samples, sound, verbs};
 use super::signaling::{Signal, Signaling};
 use crate::decode::{Abilities, StreamFormat};
-use crate::link::{Incoming, Link, LinkError};
+use crate::link::{CameraWay, Incoming, Link, LinkError};
 use crate::monitors::PRIMARY_DISPLAY_ID;
+use crate::room::{self, Look, Room};
 use crate::types::{ClientConfig, ClientCoreError, Result, VideoCodec};
 use crate::ws::protocol::{
     LONGEST_CONTROL_TEXT, MAX_INFLATED_BYTES, OPCODE_GZIP, OPCODE_MIC, OPCODE_STILL, OPCODE_WEBCAM,
@@ -65,9 +66,8 @@ const GOODBYE: Duration = Duration::from_millis(500);
 const SILENT: Duration = Duration::from_secs(3);
 /// How often reports go out.
 const REPORT_S: f64 = 1.0;
-/// How often the way of the camera to the server is looked at, and the least it is taken to send in
-/// bits a second, for what is sent again of the last frames after it went still.
-const CAMERA_LOOK: Duration = Duration::from_millis(500);
+/// The least the camera is taken to send in bits a second, for what is sent again of the last frames
+/// after it went still.
 const CAMERA_LEAST: f64 = 200_000.0;
 /// The packets of the data channel's association that may wait.
 const PACKETS: usize = 4096;
@@ -104,6 +104,7 @@ pub(super) fn ends(
         incoming: Box::pin(stream::poll_fn(move |cx| incoming.poll_recv(cx))),
         // The server knows its frames from RTP's feedback and is told nothing of them here.
         tells_arrivals: false,
+        camera: CameraWay::Told,
         silent: Some(silent),
         last: None,
     }
@@ -531,7 +532,8 @@ impl Peer {
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut report_at = Instant::now();
         let mut looked_at = Instant::now();
-        self.look_at_the_way(CAMERA_LOOK);
+        let mut room = Room::default();
+        self.look_at_the_way(room::EVERY, &mut room);
         let mut drain_at: Option<f64> = None;
         loop {
             let drain =
@@ -586,8 +588,8 @@ impl Peer {
                         report_at = Instant::now();
                         self.report();
                     }
-                    if looked_at.elapsed() >= CAMERA_LOOK {
-                        self.look_at_the_way(looked_at.elapsed());
+                    if looked_at.elapsed() >= room::EVERY {
+                        self.look_at_the_way(looked_at.elapsed(), &mut room);
                         looked_at = Instant::now();
                     }
                 }
@@ -595,16 +597,38 @@ impl Peer {
         }
     }
 
-    /// Holds what is sent again of the camera to a part of what it sent in the `time` since the last
-    /// look. Each packet is sent twice for every time the server misses it, and on a link narrower
-    /// than the camera most of those are lost as well: without a bound they took seven times what the
-    /// camera did, and all else on that way waited behind them.
-    fn look_at_the_way(&mut self, time: Duration) {
+    /// Holds the camera to what its way has room for, and what is sent again of it to a part of what it
+    /// sent in the `time` since the last look. Each packet is sent twice for every time the server
+    /// misses it, and on a link narrower than the camera most of those are lost as well: without a
+    /// bound they took seven times what the camera did, and all else on that way waited behind them.
+    fn look_at_the_way(&mut self, time: Duration, room: &mut Room) {
         let filmed = std::mem::take(&mut self.filmed) as f64 * 8.0 / time.as_secs_f64();
         let window = self.paced.twcc_state().take_window(clock::monotonic());
         if let Some(webcam) = &mut self.webcam {
-            let arrives = window.map(|window| window.goodput_bps as f64);
+            let arrives = window.as_ref().map(|window| window.goodput_bps as f64);
             webcam.set_repair_budget(Some(filmed.max(CAMERA_LEAST)), arrives);
+        }
+        let Some(window) = window else {
+            return;
+        };
+        let queue = window.queue_ms.unwrap_or(0.0);
+        let bitrate = room.look(Look {
+            time,
+            sent: filmed,
+            came: Some(window.goodput_bps as f64),
+            queue: queue.max(window.queue_rising_ms.unwrap_or(0.0)),
+            packets: u32::try_from(window.received + window.lost).unwrap_or(u32::MAX),
+            lost: u32::try_from(window.lost).unwrap_or(u32::MAX),
+        });
+        if let Some(bitrate) = bitrate {
+            log::debug!(
+                "room for {bitrate} bits a second of the camera: {} sent, {} arrive, {} of {} lost, a queue of {queue:.0} ms",
+                window.sent_bps,
+                window.goodput_bps,
+                window.lost,
+                window.received + window.lost
+            );
+            self.hand(Message::text(format!("WEBCAM_BITRATE {bitrate}")));
         }
     }
 

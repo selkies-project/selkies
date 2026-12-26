@@ -15,5 +15,6 @@
 mod encoder;
 mod picture;
 
+pub use crate::room::START as START_BITRATE;
 pub use encoder::{CameraEncoder, Coded, DEFAULT_BITRATE};
 pub use picture::{I420Picture, MAX_LONG_SIDE, MAX_SHORT_SIDE, Matrix, RawFormat, RawPicture};

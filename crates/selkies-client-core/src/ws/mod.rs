@@ -20,6 +20,8 @@ pub mod protocol;
 pub mod session;
 pub mod telemetry;
 
+mod unread;
+
 pub use protocol::{
     AUDIO_QUIET, AudioRedExtractor, FRAME_ANCHOR, FRAME_DELTA, FRAME_INTRA, FRAME_KEY,
     JPEG_HEADER_LEN, MAX_INFLATED_BYTES, MAX_REASSEMBLED_BYTES, OPCODE_AUDIO, OPCODE_GZIP,

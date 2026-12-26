@@ -35,7 +35,7 @@ use tokio_websockets::{ClientBuilder, CloseCode, Connector, Limits, Message};
 use url::Url;
 
 use crate::input::clipboard::ClipboardReceiver;
-use crate::link::{Incoming, LastByte, Link, LinkIn, LinkOut, Noted, Socket};
+use crate::link::{CameraWay, Incoming, LastByte, Link, LinkError, LinkIn, LinkOut, Noted, Socket};
 use crate::monitors::PRIMARY_DISPLAY_ID;
 use crate::stills::Joiner;
 use crate::tls::build_rustls_client_config;
@@ -51,12 +51,15 @@ use crate::ws::protocol::{
     parse_binary_frame, parse_server_control, should_gzip_control,
 };
 use crate::ws::telemetry::TelemetryTracker;
+use crate::ws::unread::Unread;
 
 /// Bounded capacity of the inbound [`TransportEvent`] queue.
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// Bounded capacity of the outbound WebSocket frame queue.
 const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
+/// And the frames of the camera, whose owner bounds them too.
+const CAMERA_CHANNEL_CAPACITY: usize = 32;
 
 /// Maximum number of recently receipt-acknowledged video frame IDs remembered so a subsequent
 /// [`WsTransport::send_frame_ack`] updates decode telemetry without emitting a duplicate ACK.
@@ -435,6 +438,8 @@ struct SessionShared {
     tells_arrivals: bool,
     ending: Mutex<Ending>,
     drained: Notify,
+    /// What the server has not read of the camera, on a link that does not find that out itself.
+    unread: Option<Mutex<Unread>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -459,6 +464,8 @@ struct TaskHandles {
 pub struct WsTransport {
     shared: Arc<SessionShared>,
     outbound_tx: mpsc::Sender<OutboundCommand>,
+    /// The camera's frames, which go once nothing else waits.
+    camera_tx: mpsc::Sender<Bytes>,
     event_rx: AsyncMutex<mpsc::Receiver<TransportEvent>>,
     tasks: AsyncMutex<Option<TaskHandles>>,
     silent: Option<watch::Receiver<bool>>,
@@ -487,6 +494,7 @@ impl WsTransport {
             out: mut ws_sink,
             incoming: ws_reader,
             tells_arrivals,
+            camera,
             silent,
             last,
         } = link;
@@ -527,6 +535,7 @@ impl WsTransport {
         }
 
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (camera_tx, camera_rx) = mpsc::channel(CAMERA_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -541,6 +550,8 @@ impl WsTransport {
             tells_arrivals,
             ending: Mutex::default(),
             drained: Notify::new(),
+            unread: (camera != CameraWay::Told)
+                .then(|| Mutex::new(Unread::new(camera == CameraWay::Among, Instant::now()))),
             shutdown_tx,
         });
 
@@ -557,7 +568,8 @@ impl WsTransport {
         };
         let writer = tokio::spawn(run_writer_task(
             ws_sink,
-            outbound_rx,
+            (outbound_rx, camera_rx),
+            event_tx.clone(),
             shutdown_rx.clone(),
             Arc::clone(&shared),
         ));
@@ -573,6 +585,7 @@ impl WsTransport {
         Ok(Self {
             shared,
             outbound_tx,
+            camera_tx,
             event_rx: AsyncMutex::new(event_rx),
             tasks: AsyncMutex::new(Some(TaskHandles { reader, writer })),
             silent,
@@ -717,8 +730,8 @@ impl NativeTransport for WsTransport {
                 framed,
                 _payload: payload,
             });
-            self.outbound_tx
-                .send(OutboundCommand::Binary(framed))
+            self.camera_tx
+                .send(framed)
                 .await
                 .map_err(|_| ClientCoreError::Transport("WebSocket session is closed".to_owned()))
         })
@@ -940,9 +953,38 @@ async fn goodbye(ws_sink: &mut LinkOut) {
     }
 }
 
+/// Sends a frame of the camera, and ahead of it the ping that tells how long it will wait.
+async fn send_camera(
+    ws_sink: &mut LinkOut,
+    frame: Bytes,
+    shared: &SessionShared,
+    event_tx: &mpsc::Sender<TransportEvent>,
+) -> std::result::Result<(), LinkError> {
+    if let Some(unread) = &shared.unread {
+        let calls = unread.lock().writes(frame.len(), Instant::now());
+        tell_bitrate(calls.bitrate, event_tx);
+        if let Some(number) = calls.ping {
+            let ping = Message::text(format!("_sent,{number}"));
+            ws_sink.send(ping).await?;
+        }
+    }
+    ws_sink.send(Message::binary(frame)).await
+}
+
+/// Tells the camera's owner what the way has room for.
+fn tell_bitrate(bitrate: Option<u32>, event_tx: &mpsc::Sender<TransportEvent>) {
+    if let Some(bitrate) = bitrate {
+        debug!("room for {bitrate} bits a second of the camera");
+        let told = TransportEvent::ControlText(format!("WEBCAM_BITRATE {bitrate}"));
+        // One that finds no place is followed by the next.
+        let _ = event_tx.try_send(told);
+    }
+}
+
 async fn run_writer_task(
     mut ws_sink: LinkOut,
-    mut outbound_rx: mpsc::Receiver<OutboundCommand>,
+    (mut outbound_rx, mut camera_rx): (mpsc::Receiver<OutboundCommand>, mpsc::Receiver<Bytes>),
+    event_tx: mpsc::Sender<TransportEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
     shared: Arc<SessionShared>,
 ) {
@@ -955,6 +997,15 @@ async fn run_writer_task(
             },
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            Some(frame) = camera_rx.recv() => {
+                let sent = send_camera(&mut ws_sink, frame, &shared, &event_tx).await;
+                if let Err(e) = sent {
+                    debug!("ws-client writer send failed: {e}");
+                    let _ = shared.shutdown_tx.send(true);
                     break;
                 }
                 continue;
@@ -1330,7 +1381,14 @@ async fn handle_control_text(
             true
         }
         ServerControlAction::SentEcho(seq) => {
-            shared.telemetry.lock().note_pong_received(seq);
+            let unread = shared.unread.as_ref();
+            let (taken, bitrate) = unread
+                .map(|unread| unread.lock().echoed(seq, Instant::now()))
+                .unwrap_or_default();
+            tell_bitrate(bitrate, event_tx);
+            if !taken {
+                shared.telemetry.lock().note_pong_received(seq);
+            }
             true
         }
         ServerControlAction::PongReceived(maybe_seq) => {
@@ -1678,7 +1736,9 @@ mod tests {
         (TlsAcceptor::from(Arc::new(server_cfg)), fingerprint)
     }
 
-    async fn spawn_plain_loopback_server() -> (SocketAddr, JoinHandle<Vec<String>>) {
+    async fn spawn_plain_loopback_server(
+        filmed: Arc<Notify>,
+    ) -> (SocketAddr, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind plain loopback");
@@ -1852,6 +1912,7 @@ mod tests {
                 parse_webcam_frame(&Bytes::from(cam.into_payload())).expect("parse cam");
             assert_eq!((codec_b, flags_b), (1, 1));
             assert_eq!(&cam_data[..], b"cam-idr");
+            filmed.notify_one();
 
             // Drain until client closes cleanly.
             while let Some(Ok(m)) = ws.next().await {
@@ -1868,7 +1929,8 @@ mod tests {
 
     #[tokio::test]
     async fn plain_ws_loopback_flows_capabilities_control_media_still_and_uplink_end_to_end() {
-        let (addr, server_task) = spawn_plain_loopback_server().await;
+        let filmed = Arc::new(Notify::new());
+        let (addr, server_task) = spawn_plain_loopback_server(Arc::clone(&filmed)).await;
 
         let mut cfg = ClientConfig::new(format!("http://{addr}"));
         cfg.auth = AuthConfig::Basic {
@@ -1980,6 +2042,8 @@ mod tests {
             .send_webcam_frame(1, 1, Bytes::from_static(b"cam-idr"))
             .await
             .expect("send webcam");
+        // Whoever closes waits for no frame of the camera.
+        filmed.notified().await;
 
         let snap = transport.telemetry();
         assert_eq!((snap.width, snap.height), (1920, 1080));
