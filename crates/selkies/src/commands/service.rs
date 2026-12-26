@@ -487,10 +487,18 @@ struct Backoff {
 
 impl Backoff {
     const SETTLED: Duration = Duration::from_secs(60);
+    /// The failures in a row that bring the pause to its longest.
+    const DOUBLINGS: u32 = 7;
 
     /// A server started at `now`.
     fn started(&mut self, now: Instant) {
         self.started = Some(now);
+    }
+
+    /// Whether what becomes of the server is worth an entry: not once it keeps failing at the longest
+    /// pause, which would be two a minute for as long as somebody is signed in.
+    fn told(&self) -> bool {
+        self.failures <= Self::DOUBLINGS
     }
 
     /// It ended, or never started, at `now`; how long to wait.
@@ -500,7 +508,7 @@ impl Backoff {
             self.failures = 0;
         }
         self.failures += 1;
-        Duration::from_secs(1 << (self.failures - 1).min(6)).min(Self::SETTLED)
+        Duration::from_secs(1 << (self.failures - 1).min(Self::DOUBLINGS - 1)).min(Self::SETTLED)
     }
 }
 
@@ -547,19 +555,23 @@ fn supervise<H: Host>(host: &mut H, events: &Receiver<Event>) {
             number += 1;
             match host.start(session, number) {
                 Ok(server) => {
-                    host.note(false, &format!("A server runs in session {session}."));
+                    if backoff.told() {
+                        host.note(false, &format!("A server runs in session {session}."));
+                    }
                     backoff.started(now);
                     running = Some((session, number, server));
                 }
                 Err(error) => {
                     let pause = backoff.failed(now);
-                    host.note(
-                        true,
-                        &format!(
-                            "No server could be started in session {session}, again in {} s: {error}",
-                            pause.as_secs()
-                        ),
-                    );
+                    if backoff.told() {
+                        host.note(
+                            true,
+                            &format!(
+                                "No server could be started in session {session}, again in {} s: {error}",
+                                pause.as_secs()
+                            ),
+                        );
+                    }
                     not_before = now + pause;
                 }
             }
@@ -589,16 +601,29 @@ fn supervise<H: Host>(host: &mut H, events: &Receiver<Event>) {
                 if running.take_if(|(_, number, _)| *number == which).is_some() {
                     let now = Instant::now();
                     let pause = backoff.failed(now);
-                    host.note(
-                        true,
-                        &format!("The server ended, again in {} s.", pause.as_secs()),
-                    );
+                    if backoff.told() {
+                        host.note(true, &ended(pause));
+                    }
                     not_before = now + pause;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// What is noted of a server that ended and is started again after `pause`.
+fn ended(pause: Duration) -> String {
+    let more = if pause < Backoff::SETTLED {
+        ""
+    } else {
+        " It is started again each minute from now on, which is noted no more until one runs for a minute."
+    };
+    format!(
+        "The server ended, again in {} s. Why, its log says: AppData\\Local\\Selkies\\server.log in the profile of \
+         the user who is signed in.{more}",
+        pause.as_secs()
+    )
 }
 
 /// The session a server belongs in: the console's where a user is in it, else the first of `active`,
@@ -1317,8 +1342,13 @@ mod tests {
         assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60]);
         backoff.started(start);
         assert_eq!(backoff.failed(start + Duration::from_secs(5)).as_secs(), 60);
+        assert!(!backoff.told());
         backoff.started(start);
         assert_eq!(backoff.failed(start + Duration::from_secs(61)).as_secs(), 1);
+        assert!(backoff.told());
+        let said = |pause| ended(Duration::from_secs(pause));
+        assert!(said(32).ends_with("of the user who is signed in."));
+        assert!(said(60).contains("noted no more"));
     }
 
     /// A machine whose user is in the sessions of `sessions` one after the other, a look each.
