@@ -60,7 +60,8 @@ use selkies_ui::runtime::{CursorKind, HitResult};
     target_os = "macos",
     target_family = "wasm"
 )))]
-use selkies_ui::state::{HubTransitionKind, ModalKind};
+use selkies_ui::state::HubTransitionKind;
+use selkies_ui::state::ModalKind;
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",

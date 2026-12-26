@@ -1,0 +1,53 @@
+
+running 1 test
+test its_own_certificate_websocket ... xterm: cannot load font "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso10646-1"
+xterm: cannot load font "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso10646-1"
+INFO:server:Serving the web client from /home/ubuntu/build/wt/client-ui/crates/selkies/../../dist/web, this build embedding none
+INFO:gamepad:/dev/uinput is missing or not writable, so gamepads reach applications only through the Input Interposer. Load the uinput module and grant this user write access to enable kernel gamepads.
+INFO:gamepad:4 virtual gamepads ready ('Microsoft X-Box 360 pad', sockets under /home/ubuntu/build/sbx/s15/xdg); kernel uinput off.
+[pixelflux] multi-GPU NVENC ioctl filter installed (GET_ATTACHED_IDS/GET_PROBED_IDS)
+INFO:main:Selkies 0.0.0 starting: websockets transport, X11 (:115) capture, encoder h264enc at 8-240 fps, sized by the client, audio on, gamepads on, access open.
+INFO:server:Starting service: websockets
+INFO:server:Selkies server running on https://127.0.0.1:33387
+  refused: UntrustedCertificate { host: "127.0.0.1", port: 37393, fingerprint: "sha256:992602c0a5a5fa413537369bb128936e26b1d2142b9bc9997a0d81b4dac1d35e", changed: false }
+INFO:input:X11 clipboard: XFixes event monitor active.
+INFO:input:Apps panel enabled: selkies-proot can run here.
+INFO:input:Apps installed in this session: none
+INFO:printing:Print queue Selkies listening on /home/ubuntu/build/sbx/s15/xdg/selkies-cups/cups.sock, spooling to /home/ubuntu/build/sbx/s15/home/.local/state/selkies/print, on A4 paper
+  sent a hello of 1513 bytes and 30 bytes after it
+INFO:ws:Client 127.0.0.1:45206 connected (legacy, role controller, slot null).
+  in use: InUse { wire: WebSocket, mode: "websockets", choice: Automatic, reason: None }
+INFO:audio:Sound server control ready for the microphone (libpulse).
+INFO:ws:Congestion control[primary]: starting at 4000 kbps, climbing to its target
+INFO:ws:Layout calculated: Total Size=800x600. Layouts: {'primary': {'x': 0, 'y': 0, 'w': 800, 'h': 600}}
+[pixelflux] Thread priority -10 refused and rtkit does not grant it; capture threads run at normal priority.
+INFO:ws:Capture started for 'primary': 800x600 at +0+0.
+INFO:ws:Client 127.0.0.1:45206 settings applied for 'primary': 800x600, h264enc 8000 kbps, 30 fps.
+INFO:ws:Received START_VIDEO for 'primary'. Starting its stream.
+INFO:audio:Configured audio device 'output.monitor' is valid.
+INFO:audio:Starting pcmflux audio pipeline: device 'output.monitor', 128000 bps, 2 ch, RED distance 2.
+[pcmflux] SUCCESS: Opus encoder created (2 ch).
+[pcmflux] Capture loop started. Device: output.monitor, Rate: 48000, Channels: 2, Bitrate: 128 kbps, VBR: On, Silence Gate: On
+  first picture after 180.18237ms
+INFO:audio:pcmflux correctly connected to 'output.monitor'
+[pcmflux] First non-silent audio chunk detected! Encoding...
+  trusted: 60 pictures (0 failed), longest gap 39.040527ms, 198 sounds, loudest 0.28
+INFO:ws:Client for 'primary' disconnected (code 1000). Deferring display teardown by 3s for a possible reconnect.
+INFO:ws:Client 127.0.0.1:45218 connected (legacy, role controller, slot null).
+  in use: InUse { wire: WebSocket, mode: "websockets", choice: Automatic, reason: None }
+INFO:audio:Sound server control ready for the microphone (libpulse).
+INFO:ws:Layout calculated: Total Size=800x600. Layouts: {'primary': {'x': 0, 'y': 0, 'w': 800, 'h': 600}}
+INFO:ws:Re-targeted live capture 'primary' to Layout { x: 0, y: 0, w: 800, h: 600 } (no restart).
+INFO:ws:Capture 'primary' followed the new layout live (no restart).
+INFO:ws:Client 127.0.0.1:45218 settings applied for 'primary': 800x600, h264enc 8000 kbps, 30 fps.
+INFO:ws:Received START_VIDEO for 'primary'. Starting its stream.
+  first picture after 73.079771ms
+  [DEBUG] ws-client reader error: WebSocket: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+INFO:ws:Client for 'primary' disconnected (code 1006). Deferring display teardown by 3s for a possible reconnect.
+  asked again after 584.776002ms
+  sent a hello of 1503 bytes and 0 bytes after it
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 5.48s
+
+rc 0
