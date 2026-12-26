@@ -30,7 +30,6 @@ const EVENTS: usize = 32;
 /// What comes of a display.
 #[derive(Debug)]
 pub enum DisplayEvent {
-    Picture(DecodedFrame),
     Still(Vec<StillChange>),
     /// The display is no more, and why; nothing comes after it.
     Ended(String),
@@ -46,20 +45,20 @@ pub struct RemoteDisplay {
 }
 
 impl RemoteDisplay {
-    /// Open the display `config` names, on the side of the primary it names. `in_memory` is whether
-    /// the processor draws its pictures, and `wake` is called as one comes.
+    /// Open the display `config` names, on the side of the primary it names. `show` is given each
+    /// picture on the decoder's thread, and `wake` is called as there is an event.
     #[must_use]
     pub fn open(
         runtime: &Handle,
         config: ClientConfig,
-        in_memory: bool,
+        show: impl FnMut(DecodedFrame) + Send + 'static,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> RemoteDisplay {
         let (says, verbs) = mpsc::channel(VERBS);
         let (tells, events) = mpsc::channel(EVENTS);
         runtime.spawn(async move {
             let wake = Arc::new(wake);
-            let ended = serve(config, verbs, &tells, in_memory, &wake).await;
+            let ended = serve(config, verbs, &tells, show, &wake).await;
             let _ = tells.send(DisplayEvent::Ended(ended)).await;
             wake();
         });
@@ -99,23 +98,14 @@ async fn serve(
     config: ClientConfig,
     mut verbs: mpsc::Receiver<String>,
     tells: &mpsc::Sender<DisplayEvent>,
-    in_memory: bool,
+    show: impl FnMut(DecodedFrame) + Send + 'static,
     wake: &Arc<impl Fn() + Send + Sync + 'static>,
 ) -> String {
     let connection = match Carrier::connect(config).await {
         Ok(connection) => connection,
         Err(e) => return e.to_string(),
     };
-    let shown = tells.clone();
-    let woken = Arc::clone(wake);
-    let (pictures, mut told) = Pictures::begin(move |picture| {
-        if in_memory {
-            picture.pixels();
-        }
-        // A window that is behind shows the next one.
-        let _ = shown.try_send(DisplayEvent::Picture(picture));
-        woken();
-    });
+    let (pictures, mut told) = Pictures::begin(show);
     let shown = tells.clone();
     let woken = Arc::clone(wake);
     let stills = Stills::begin(move |changes| {

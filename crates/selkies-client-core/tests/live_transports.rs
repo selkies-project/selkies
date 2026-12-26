@@ -37,7 +37,7 @@ use selkies_client_core::camera::{
     CameraEncoder, Coded, DEFAULT_BITRATE, Matrix, RawFormat, RawPicture, START_BITRATE,
 };
 use selkies_client_core::carrier::Carrier;
-use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder};
+use selkies_client_core::decode::{AutoVideoDecoder, DecodedFrame, VideoDecoder};
 use selkies_client_core::display::{DisplayEvent, RemoteDisplay};
 use selkies_client_core::http::{SelkiesHttpClient, Source};
 use selkies_client_core::input::copies::{Outgoing, send_copies};
@@ -1186,6 +1186,17 @@ async fn its_own_certificate_webrtc() {
     behind_its_own_certificate("webrtc", Wire::WebRtc).await;
 }
 
+/// Opens a display beside the first, and tells the sizes of its pictures.
+fn open_beside(config: ClientConfig) -> (RemoteDisplay, std::sync::mpsc::Receiver<(u32, u32)>) {
+    let (tells, sizes) = std::sync::mpsc::channel();
+    let show = move |picture: DecodedFrame| {
+        picture.pixels();
+        let _ = tells.send((picture.width, picture.height));
+    };
+    let runtime = tokio::runtime::Handle::current();
+    (RemoteDisplay::open(&runtime, config, show, || {}), sizes)
+}
+
 /// A second display beside the first: a picture of its own size, a pointer and keys that land on it,
 /// and the first one going on as it comes, leaves, and comes back.
 async fn beside_the_primary(desk: &mut Desk, wire: Wire) {
@@ -1207,25 +1218,20 @@ async fn beside_the_primary(desk: &mut Desk, wire: Wire) {
     (config.initial_width, config.initial_height) = (640, 480);
     let mut words = String::new();
     for word in ["beside", "besideagain"] {
-        let mut second = RemoteDisplay::open(
-            &tokio::runtime::Handle::current(),
-            config.clone(),
-            true,
-            || {},
-        );
+        let (mut second, sizes) = open_beside(config.clone());
         let begun = Instant::now();
         let (mut pictures, mut sized) = (0, None);
         first.seen = Seen::default();
         while begun.elapsed() < 4 * S {
             first.until(Duration::from_millis(10), |_| false).await;
+            for size in sizes.try_iter() {
+                pictures += 1;
+                if size == (640, 480) {
+                    sized.get_or_insert_with(|| begun.elapsed());
+                }
+            }
             while let Some(event) = second.try_next() {
                 match event {
-                    DisplayEvent::Picture(picture) => {
-                        pictures += 1;
-                        if (picture.width, picture.height) == (640, 480) {
-                            sized.get_or_insert_with(|| begun.elapsed());
-                        }
-                    }
                     DisplayEvent::Still(_) => {}
                     DisplayEvent::Ended(why) => panic!("{word}: ended: {why}"),
                 }
@@ -1268,20 +1274,22 @@ async fn beside_the_primary(desk: &mut Desk, wire: Wire) {
     }
     // Another opens the same display: it takes it over, and who had it is told so, but over WebRTC,
     // where the server has both of them on it.
-    let runtime = tokio::runtime::Handle::current();
-    let mut mine = Some(RemoteDisplay::open(&runtime, config.clone(), true, || {}));
+    let mut mine = Some(open_beside(config.clone()));
     let mut theirs = None;
     let (mut shown, mut why) = ([false; 2], None);
     let begun = Instant::now();
     while begun.elapsed() < 8 * S && !(shown[1] && (why.is_some() || wire == Wire::WebRtc)) {
         first.until(Duration::from_millis(10), |_| false).await;
         if shown[0] && theirs.is_none() && begun.elapsed() > 2 * S {
-            theirs = Some(RemoteDisplay::open(&runtime, config.clone(), true, || {}));
+            theirs = Some(open_beside(config.clone()));
         }
         for (at, display) in [&mut mine, &mut theirs].into_iter().enumerate() {
-            while let Some(event) = display.as_mut().and_then(RemoteDisplay::try_next) {
+            let Some((display, sizes)) = display else {
+                continue;
+            };
+            shown[at] |= sizes.try_iter().count() > 0;
+            while let Some(event) = display.try_next() {
                 match event {
-                    DisplayEvent::Picture(_) => shown[at] = true,
                     DisplayEvent::Still(_) => {}
                     DisplayEvent::Ended(told) => why = Some(told),
                 }
@@ -1428,7 +1436,7 @@ async fn drags_across(desk: &Desk) {
     "display2".clone_into(&mut config.display_id);
     config.display_position = Some(DisplayPosition::Right);
     (config.initial_width, config.initial_height) = (640, 480);
-    let second = RemoteDisplay::open(&tokio::runtime::Handle::current(), config, true, || {});
+    let (second, _sizes) = open_beside(config);
     let beside = |w: &Watched| w.host.places.get("display2").is_some_and(|p| p.x == 800);
     let there = first.until(8 * S, beside).await;
     there.expect("the second display, right of the first");

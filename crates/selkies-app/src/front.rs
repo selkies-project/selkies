@@ -4627,7 +4627,7 @@ async fn run_background_session(
         });
     }
 
-    let (mut first, mut size) = (true, (0, 0));
+    let mut first = true;
     let (pictures, mut told) = Pictures::begin(move |picture| {
         if std::mem::take(&mut first) {
             log::info!(
@@ -4636,12 +4636,7 @@ async fn run_background_session(
                 picture.width, picture.height, picture.backend
             );
         }
-        painter.prepare(&picture);
-        let other = std::mem::replace(&mut size, (picture.width, picture.height))
-            != (picture.width, picture.height);
-        let old = latest_video.lock().replace(Arc::new(picture));
-        drop(old);
-        painter.show(other);
+        painter.take(&latest_video, picture);
     });
 
     let still_tx = update_tx.clone();

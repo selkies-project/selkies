@@ -4,21 +4,26 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! What the window's thread hands to the one that draws the primary window.
+//! What the window's thread hands to those that draw the windows.
 
 use super::*;
 use crate::canvas::Scene;
+use crate::painter::Painter;
 
 impl DesktopApp {
-    /// Has the primary window drawn by a thread of its own, where the graphics card draws it.
-    pub(super) fn draw_apart(&self, renderer: WindowRenderer) -> Option<WindowRenderer> {
+    /// Has a window drawn by a thread of its own, where the graphics card draws it. `painter` is the
+    /// window's side that its decoder sees.
+    pub(super) fn draw_apart(
+        renderer: WindowRenderer,
+        painter: &Painter,
+    ) -> Option<WindowRenderer> {
         let WindowRenderer::Card(card) = renderer else {
             return Some(renderer);
         };
         match Canvas::begin(*card) {
             Ok(canvas) => {
                 let shower = Box::new(canvas.shower());
-                self.front.painter.drawn_by(Some(shower));
+                painter.drawn_by(Some(shower));
                 Some(WindowRenderer::Canvas(canvas))
             }
             Err(error) => {
@@ -74,4 +79,23 @@ pub(super) fn hand(
         zoom,
     };
     canvas.hand(scene, interface);
+}
+
+impl SecondaryWindow {
+    /// Hands what the window of `size` shows to the thread that draws it, if one does, with its `bar`.
+    pub(super) fn hand(&mut self, size: PhysicalSize<u32>, bar: Option<Small>) {
+        let WindowRenderer::Canvas(canvas) = &mut self.renderer else {
+            return;
+        };
+        let still = &self.still_overlay;
+        let scene = Scene {
+            size: size.into(),
+            logical: size.into(),
+            pictures: Some(Arc::clone(&self.newest)),
+            still: still.has_active_overlay().then(|| Arc::clone(still)),
+            bar,
+            ..Scene::default()
+        };
+        canvas.hand(scene, None);
+    }
 }

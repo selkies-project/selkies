@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use selkies_client_core::ClientConfig;
-use selkies_client_core::decode::{Abilities, DecodedFrame, StillOverlayCompositor};
+use selkies_client_core::decode::{Abilities, StillOverlayCompositor};
 use selkies_client_core::display::{DisplayEvent, RemoteDisplay};
 use selkies_client_core::input::keyboard::Habits;
 use selkies_client_core::input::{
@@ -81,7 +81,7 @@ use crate::gamepad_io::Gamepads;
 use crate::gpu::{PresentFrame, Presenter, StillSource, VideoSource, VideoZoomState};
 use crate::hold::Hold;
 use crate::keys::{Does, Keys};
-use crate::painter::Steps;
+use crate::painter::{LatestPicture, Painter, Steps};
 use crate::place::{self, WindowPlace};
 use crate::seamless::SeamlessHost;
 use crate::soft_keys::{self, Typed};
@@ -285,8 +285,13 @@ struct SecondaryWindow {
     window: Arc<Window>,
     renderer: WindowRenderer,
     chrome: ChromeState,
-    still_overlay: StillOverlayCompositor,
-    latest_video: Option<DecodedFrame>,
+    /// Shared with the thread that draws, as the primary's.
+    still_overlay: Arc<StillOverlayCompositor>,
+    /// The side of the window that its decoder sees.
+    painter: Arc<Painter>,
+    /// The newest picture, and the one that was counted last.
+    newest: LatestPicture,
+    counted: u64,
     /// Counts the pictures that came.
     pictures: u64,
     seen: Seen,
@@ -1036,6 +1041,10 @@ impl DesktopApp {
         let side = config.display_position.unwrap_or_default();
         let attrs = self.beside_the_primary(event_loop, attrs, side);
         let (window, renderer) = self.create_window_and_renderer(event_loop, attrs);
+        let painter = Arc::<Painter>::default();
+        painter.wake_by(self.waker());
+        #[cfg(any(windows, target_os = "linux"))]
+        let renderer = renderer.and_then(|renderer| Self::draw_apart(renderer, &painter));
         let Some((window, renderer)) = window.zip(renderer) else {
             log::warn!(target: "desktop", "nothing draws the window of {id}");
             return;
@@ -1047,9 +1056,12 @@ impl DesktopApp {
         (config.initial_width, config.initial_height) = geom.aligned_stream_size();
         config.display_scale = scale;
         self.front.topology.attach(geom);
-        let in_memory = matches!(renderer, WindowRenderer::Softbuffer(_));
+        painter.draw_from_memory(matches!(renderer, WindowRenderer::Softbuffer(_)));
         let runtime = self.front.runtime().handle().clone();
-        let display = RemoteDisplay::open(&runtime, config, in_memory, self.waker());
+        let newest = LatestPicture::default();
+        let (taker, slot) = (Arc::clone(&painter), Arc::clone(&newest));
+        let show = move |picture| taker.take(&slot, picture);
+        let display = RemoteDisplay::open(&runtime, config, show, self.waker());
 
         let mut chrome = ChromeState::new(&title, self.front.grab.shortcut().display_label());
         chrome.show_hub_button = false;
@@ -1067,8 +1079,10 @@ impl DesktopApp {
                 window,
                 renderer,
                 chrome,
-                still_overlay: StillOverlayCompositor::new(),
-                latest_video: None,
+                still_overlay: Arc::default(),
+                painter,
+                newest,
+                counted: 0,
                 pictures: 0,
                 seen: Seen::default(),
                 covered: false,
@@ -1296,8 +1310,18 @@ impl DesktopApp {
             width: cw,
             height: ch,
         });
+        #[cfg(any(windows, target_os = "linux"))]
+        if matches!(sec.renderer, WindowRenderer::Canvas(_)) {
+            let bar = chrome_ref.is_some().then(|| Small {
+                pixels: std::mem::take(&mut sec.chrome_rgba),
+                width: cw,
+                height: ch,
+            });
+            sec.hand(size, bar);
+            return;
+        }
+        let newest = sec.newest.lock().clone();
         let surface = match &mut sec.renderer {
-            // Only the primary window is drawn by a thread of its own.
             #[cfg(any(windows, target_os = "linux"))]
             WindowRenderer::Canvas(_) => return,
             WindowRenderer::Card(card) => {
@@ -1306,7 +1330,7 @@ impl DesktopApp {
                     fb_height: size.height,
                     logical_width: size.width,
                     logical_height: size.height,
-                    video: sec.latest_video.as_ref().map(VideoSource::Frame),
+                    video: newest.as_deref().map(VideoSource::Frame),
                     still_overlay: Some(StillSource::New(&sec.still_overlay)),
                     ui_frame: None,
                     chrome_rgba: chrome_ref,
@@ -1322,7 +1346,7 @@ impl DesktopApp {
         if surface.resize(nw, nh).is_err() {
             return;
         }
-        let video_ref = sec.latest_video.as_ref().map(|frame| RgbaImageRef {
+        let video_ref = newest.as_ref().map(|frame| RgbaImageRef {
             pixels: frame.pixels(),
             width: frame.width,
             height: frame.height,
@@ -1905,6 +1929,7 @@ impl DesktopApp {
             for verb in sec.seen.look(seen, true, sec.pictures, now) {
                 sec.display.say(verb.to_owned());
             }
+            sec.painter.await_picture(sec.seen.has_stopped());
             lit = lit.or(seen.then_some(&sec.window));
         }
         let lit = lit.filter(|_| self.front.mode == FrontMode::Streaming);
@@ -1920,21 +1945,23 @@ impl DesktopApp {
                 closed.push(*win_id);
                 continue;
             }
+            sec.painter.looks();
             let mut dirty = false;
+            let newest = sec.newest.lock().clone();
+            if let Some(picture) = newest.filter(|picture| picture.serial() != sec.counted) {
+                self.front
+                    .topology
+                    .update_stream_size(&sec.id, picture.width, picture.height);
+                sec.counted = picture.serial();
+                sec.pictures = sec.pictures.wrapping_add(1);
+                dirty = sec.painter.takes_pictures();
+            }
             while let Some(event) = sec.display.try_next() {
                 match event {
-                    DisplayEvent::Picture(picture) => {
-                        let (width, height) = (picture.width, picture.height);
-                        self.front
-                            .topology
-                            .update_stream_size(&sec.id, width, height);
-                        sec.latest_video = Some(picture);
-                        sec.pictures = sec.pictures.wrapping_add(1);
-                        dirty = true;
-                    }
                     DisplayEvent::Still(still) => {
+                        let overlay = Arc::make_mut(&mut sec.still_overlay);
                         for change in &still {
-                            dirty |= sec.still_overlay.change(change).is_ok();
+                            dirty |= overlay.change(change).is_ok();
                         }
                     }
                     DisplayEvent::Ended(why) => {
@@ -1977,6 +2004,10 @@ impl DesktopApp {
             }
             WindowEvent::Occluded(covered) => {
                 sec.covered = covered;
+                #[cfg(any(windows, target_os = "linux"))]
+                if let WindowRenderer::Canvas(canvas) = &sec.renderer {
+                    canvas.cover(covered);
+                }
                 self.looked = None;
             }
             WindowEvent::ModifiersChanged(mods) => sec.modifiers = mods.state(),
@@ -2212,7 +2243,8 @@ impl ApplicationHandler for DesktopApp {
 
         let (window, renderer) = self.create_window_and_renderer(event_loop, attrs);
         #[cfg(any(windows, target_os = "linux"))]
-        let renderer = renderer.and_then(|renderer| self.draw_apart(renderer));
+        let renderer =
+            renderer.and_then(|renderer| Self::draw_apart(renderer, &self.front.painter));
         let Some((window, renderer)) = window.zip(renderer) else {
             self.windowless = true;
             event_loop.exit();
@@ -2355,7 +2387,8 @@ impl ApplicationHandler for DesktopApp {
         if self.front.has_camera() {
             self.front.turn_camera(false);
         }
-        // While the system's connection stands, over which the window is drawn.
+        // While the system's connection stands, over which the windows are drawn.
+        self.secondaries.clear();
         self.leave_primary();
     }
 

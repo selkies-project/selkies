@@ -73,8 +73,17 @@ impl Painter {
         self.awaits.store(awaits, Ordering::Relaxed);
     }
 
+    /// Leaves a picture in `slot`, on the thread that decoded it, and has it shown.
+    pub fn take(&self, slot: &LatestPicture, picture: DecodedFrame) {
+        self.prepare(&picture);
+        let size = (picture.width, picture.height);
+        let old = slot.lock().replace(Arc::new(picture));
+        let other = old.is_none_or(|old| (old.width, old.height) != size);
+        self.show(other);
+    }
+
     /// Has a picture shown that came. `other` is whether it is of another size than the last.
-    pub fn show(&self, other: bool) {
+    fn show(&self, other: bool) {
         if let Some(show) = self.shower.lock().as_ref() {
             show();
         }
@@ -99,7 +108,7 @@ impl Painter {
     }
 
     /// Brings a picture to where it is drawn from, while the window's thread does something else.
-    pub fn prepare(&self, picture: &DecodedFrame) {
+    fn prepare(&self, picture: &DecodedFrame) {
         if self.in_memory.load(Ordering::Relaxed) {
             picture.pixels();
         }
@@ -185,5 +194,29 @@ mod tests {
         painter.draw_from_memory(true);
         assert_eq!(count(false), 1);
         assert_eq!(shown.load(Ordering::Relaxed), 4);
+    }
+    #[test]
+    fn a_picture_of_another_size_is_told_to_the_window_whoever_draws_it() {
+        use selkies_client_core::decode::{DecoderBackend, Picture};
+        let (painter, slot) = (Painter::default(), LatestPicture::default());
+        painter.drawn_by(Some(Box::new(|| {})));
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
+        painter.wake_by(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let took = |id: u16, side: u32| {
+            painter.looks();
+            let pixels = Picture::Rgba(vec![0; (side * side * 4) as usize]);
+            let backend = DecoderBackend::SoftwareOpenH264;
+            let picture = DecodedFrame::new((side, side), id, backend, pixels);
+            painter.take(&slot, picture.expect("a picture"));
+            assert_eq!(slot.lock().as_ref().map(|new| new.frame_id), Some(id));
+            woken.swap(0, Ordering::Relaxed)
+        };
+        assert_eq!(
+            [took(1, 2), took(2, 2), took(3, 4), took(4, 4)],
+            [1, 0, 1, 0]
+        );
     }
 }
