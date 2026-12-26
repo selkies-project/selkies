@@ -620,23 +620,31 @@ fn the_cursor_and_the_clipboard_pass_beside_the_picture() {
         }))
         .unwrap();
 
-    // A cursor that came before anybody registered for it.
+    // What a consumer that registers now is handed: an arrow, until the server sent an image.
+    let shown = || {
+        let images: Arc<Mutex<Vec<CursorImage>>> = Arc::default();
+        let sink = images.clone();
+        capture
+            .set_cursor_sink(Some(Arc::new(move |image| {
+                sink.lock().unwrap().push(image)
+            })))
+            .unwrap();
+        capture.set_cursor_sink(None).unwrap();
+        let first = images.lock().unwrap()[0].clone();
+        assert_eq!(first.kind, "png");
+        let sprite = image::load_from_memory(&first.png).unwrap().to_rgba8();
+        ((first.hot_x, first.hot_y), sprite)
+    };
+    let (tip, arrow) = shown();
+    assert_eq!((tip, arrow.dimensions()), ((0, 0), (12, 19)));
+    let pixels = [(0, 0), (3, 8), (11, 0)].map(|(x, y)| arrow.get_pixel(x, y).0);
+    assert_eq!(pixels, [[0, 0, 0, 255], [255; 4], [0; 4]]);
     peer.update([1, 0, 2, 1], -239, &[1, 2, 3, 0, 4, 5, 6, 0, 0b1100_0000]);
     peer.send(b"\x02\x03\0\0\0\0\0\0\x03tab");
     let text = copied.recv_timeout(PATIENCE).unwrap();
     assert_eq!(text, [("text/plain;charset=utf-8".into(), b"tab".to_vec())]);
-    let shown: Arc<Mutex<Vec<CursorImage>>> = Arc::default();
-    let sink = shown.clone();
-    capture
-        .set_cursor_sink(Some(Arc::new(move |image| {
-            sink.lock().unwrap().push(image)
-        })))
-        .unwrap();
-    let first = shown.lock().unwrap()[0].clone();
-    assert_eq!((first.kind, first.hot_x, first.hot_y), ("png", 1, 0));
-    let sprite = image::load_from_memory(&first.png).unwrap().to_rgba8();
-    assert_eq!(sprite.get_pixel(1, 0).0, [6, 5, 4, 255]);
-    capture.set_cursor_sink(None).unwrap();
+    let (hot, sprite) = shown();
+    assert_eq!((hot, sprite.get_pixel(1, 0).0), ((1, 0), [6, 5, 4, 255]));
 
     let entry = |mime: &str, text: &str| (mime.to_string(), text.as_bytes().to_vec());
     capture

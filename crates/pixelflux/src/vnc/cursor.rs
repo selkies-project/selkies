@@ -9,7 +9,9 @@
 //!
 //! The registered sink is the process's, as the X11 cursor monitor's is: a consumer registers
 //! once and takes the pointer of whichever capture runs. The server sends an image only when it
-//! changes, so the last one is kept for a consumer that registers after it came.
+//! changes, so the last one is kept for a consumer that registers after it came. Until a server
+//! sent its first the consumer has an arrow: some never send any, and one that draws the server's
+//! pointer in place of its own would leave the hand without.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,12 +45,64 @@ pub(crate) fn set_sink(sink: Option<Arc<dyn CursorSink>>) {
     }
 }
 
+/// The arrow, its tip at the top left: `#` for its outline and `.` for its face.
+const ARROW: [&[u8; 12]; 19] = [
+    b"#           ",
+    b"##          ",
+    b"#.#         ",
+    b"#..#        ",
+    b"#...#       ",
+    b"#....#      ",
+    b"#.....#     ",
+    b"#......#    ",
+    b"#.......#   ",
+    b"#........#  ",
+    b"#.........# ",
+    b"#......#####",
+    b"#...#..#    ",
+    b"#..##..#    ",
+    b"#.#  #..#   ",
+    b"##   #..#   ",
+    b"#     #..#  ",
+    b"      #..#  ",
+    b"       ##   ",
+];
+
+/// Hand the consumer the arrow as the pointer of the capture `of`. An image that is there already,
+/// from before a reconnection or a restart, stays in its place as this capture's. Where the server
+/// paints its pointer into the picture there is none.
+pub(super) fn arrow(of: &Controls) {
+    if of.capture_cursor.load(Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut slot = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((whose, _)) = &mut slot.last {
+            *whose = of.report.clone();
+            return;
+        }
+    }
+    let pixels = ARROW.iter().copied().flatten().map(|pixel| match pixel {
+        b'#' => 0xff00_0000,
+        b'.' => 0xffff_ffff,
+        _ => 0,
+    });
+    let pixels: Vec<u32> = pixels.collect();
+    let size = (ARROW[0].len(), ARROW.len());
+    let cap = of.cursor_cap.load(Ordering::Relaxed);
+    hand(of, drawn(&pixels, size, (0, 0), cap));
+}
+
 /// Hand a cursor the server of the capture `of` sent to the consumer, no larger than it asked.
 pub(super) fn deliver(of: &Controls, cursor: &Cursor) {
+    hand(of, image(cursor, of.cursor_cap.load(Ordering::Relaxed)));
+}
+
+/// Hand `image` to the consumer as the pointer of the capture `of`, and keep it.
+fn hand(of: &Controls, image: CursorImage) {
     if crate::SHUTDOWN.load(Ordering::Relaxed) {
         return;
     }
-    let image = image(cursor, of.cursor_cap.load(Ordering::Relaxed));
     let sink = {
         let mut slot = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
         slot.last = Some((of.report.clone(), image.clone()));
@@ -96,7 +150,11 @@ fn argb(cursor: &Cursor) -> Vec<u32> {
 fn image(cursor: &Cursor, cap: i32) -> CursorImage {
     let size = (usize::from(cursor.width), usize::from(cursor.height));
     let hot = (i32::from(cursor.hot_x), i32::from(cursor.hot_y));
-    let (kind, png, hot_x, hot_y) = pointer::to_png(&argb(cursor), size, hot, cap);
+    drawn(&argb(cursor), size, hot, cap)
+}
+
+fn drawn(argb: &[u32], size: (usize, usize), hot: (i32, i32), cap: i32) -> CursorImage {
+    let (kind, png, hot_x, hot_y) = pointer::to_png(argb, size, hot, cap);
     CursorImage {
         kind,
         png,

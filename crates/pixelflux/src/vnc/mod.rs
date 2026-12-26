@@ -460,6 +460,7 @@ impl VncCapture {
             .capture_cursor
             .swap(painted, Ordering::Relaxed);
         if before != painted {
+            cursor::arrow(&self.controls);
             self.controls.outbox.push(Outbound::Encodings);
         }
     }
