@@ -70,7 +70,7 @@ It installs no driver, no printer, no sound or display device, and no certificat
 
 ### What it contacts
 
-The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. An RTC configuration file (`--rtc-config-json`) names yours alone. Any other service is contacted only where you configure it: a TURN server, a webhook of the audit log, another machine over VNC.
+The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. Until you set a TURN server, they use the public one of [Open Relay](https://www.metered.ca/tools/openrelay) as well, which learns the address too and passes the encrypted stream on where the two find no direct path. An RTC configuration file (`--rtc-config-json`) names your servers alone. Any other service is contacted only where you configure it: a webhook of the audit log, another machine over VNC.
 
 ### Without a dialog
 
