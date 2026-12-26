@@ -13,7 +13,11 @@
 //! AltGr ([`ALTGR`]); [`physical`] says which key a number presses. Nothing here calls Windows, so
 //! the table is tested on every platform.
 
+use super::keysyms::character_to_layout_keysym;
 use std::collections::HashMap;
+
+/// X's name for a level that gives nothing.
+const VOID_SYMBOL: u32 = 0x00ff_ffff;
 
 /// The first of the numbers standing for the keypad's twins.
 const TWINS_FROM: u8 = 0x97;
@@ -224,6 +228,11 @@ pub fn on_keypad(vk: u8) -> bool {
 /// gives none by itself there. `typed` answers for a key, with Shift where true, what
 /// `ToUnicodeEx` does: how many characters, less than none for a dead key, and the first.
 ///
+/// They are the keysyms the page names the characters by, whose numbers are other ones outside
+/// Latin-1: X's Arabic heh has the number of the Hebrew qof in Unicode. [`VOID_SYMBOL`] stands
+/// behind the two, or a key with one character would look like a bind of the keyboard shim's, which
+/// has its character on every level, and be bound over.
+///
 /// A dead key keeps its place, or the character beside it would be pressed without its Shift: the
 /// Swiss German `!` is Shift and a key that is dead by itself. The keypad's characters are left
 /// out ([`on_keypad`]).
@@ -234,10 +243,13 @@ pub fn read_characters(
         .filter(|vk| !on_keypad(*vk))
         .filter_map(move |vk| {
             let characters = [false, true].map(|shift| match typed(vk, shift) {
-                (1, character) => u32::from(character),
+                (1, character) => {
+                    char::from_u32(u32::from(character)).map_or(0, character_to_layout_keysym)
+                }
                 _ => 0,
             });
-            (characters != [0, 0]).then(|| (vk, characters.to_vec()))
+            let [plain, shifted] = characters;
+            (characters != [0, 0]).then(|| (vk, vec![plain, shifted, VOID_SYMBOL]))
         })
 }
 
@@ -597,6 +609,31 @@ mod tests {
             let (code, mods, _) = keyboard.resolve(u32::from(character)).unwrap();
             assert_eq!((code, !mods.is_empty()), (vk, shift), "{name}: {character}");
         }
+    }
+
+    /// A letter or a sign outside Latin-1 is the key that has it, one the layout has in one case
+    /// too, and another alphabet's letter with the number of one is none.
+    #[test]
+    fn a_character_outside_latin_1_is_the_key_that_has_it() {
+        let mut keyboard = keyboard(&[
+            (0x31, '۱', '!'),
+            (0x33, '3', '№'),
+            (0x41, 'ф', 'Ф'),
+            (0x42, 'ა', 'ა'),
+            (0x43, 'ק', 'ק'),
+        ]);
+        for (character, keysym, vk, shift) in [
+            ('۱', 0x0100_06f1, 0x31, false),
+            ('№', 0x06b0, 0x33, true),
+            ('ф', 0x06c6, 0x41, false),
+            ('Ф', 0x06e6, 0x41, true),
+            ('ა', 0x0100_10d0, 0x42, false),
+            ('ק', 0x0cf7, 0x43, false),
+        ] {
+            let (code, mods, _) = keyboard.resolve(keysym).unwrap();
+            assert_eq!((code, !mods.is_empty()), (vk, shift), "{character}");
+        }
+        assert!(!keyboard.layout_carries(0x05e7), "the Arabic heh");
     }
 
     /// A dead key by itself is no character, so what it would add is typed as text.

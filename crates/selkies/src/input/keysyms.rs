@@ -257,14 +257,17 @@ fn decode_character(keysym: u32) -> Option<char> {
 /// The canonical keysym for a character (the one a physical keyboard layout binds:
 /// `Cyrillic_ef` for ф, not its Unicode-plane alias), so text typed onto a seat whose layout
 /// carries the script lands on real layout keys instead of overlay binds. Falls back to the
-/// Latin-1/Unicode-plane encoding, which is what every character gets on Windows, where no
-/// libxkbcommon is linked to ask for the layout's own spelling.
+/// Latin-1/Unicode-plane encoding. Where no libxkbcommon is linked to ask, as on Windows, the
+/// browser's table answers, whose spelling the page's own key events have.
 pub fn character_to_layout_keysym(ch: char) -> u32 {
     let codepoint = ch as u32;
     #[cfg(target_os = "linux")]
     let keysym = xkb::utf32_to_keysym(codepoint).raw();
     #[cfg(not(target_os = "linux"))]
-    let keysym = 0;
+    let keysym = LEGACY_UNICODE
+        .iter()
+        .find(|(known, _)| *known == codepoint)
+        .map_or(0, |(_, legacy)| *legacy);
     if keysym != 0 {
         return keysym;
     }
