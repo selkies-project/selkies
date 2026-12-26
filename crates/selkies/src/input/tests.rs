@@ -3004,3 +3004,117 @@ async fn a_message_without_a_transport_gate_is_held_to_the_table() {
     );
     assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
 }
+
+/// What a user typed is in no line of the log, at any level, when none of it arrives: a password
+/// is typed like any other text, and its keys fail with the rest. Every way a key takes fails
+/// here, on Wayland, on a captured host, and on X11, and so do messages no page of ours sends;
+/// the log says what failed and names a key by its kind.
+#[test]
+fn the_log_names_nothing_typed_when_every_injection_fails() {
+    const TYPED: &str = "huntÉ無Q";
+    if crate::http::testing::rerun_alone(
+        "input::tests::the_log_names_nothing_typed_when_every_injection_fails",
+    ) {
+        return;
+    }
+    let tools = tempfile::tempdir().unwrap();
+    let xdotool = tools.path().join("xdotool");
+    std::fs::write(&xdotool, "#!/bin/sh\nexit 1\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&xdotool, mode).unwrap();
+    // SAFETY: the test has a process of its own, which has started no other thread yet.
+    unsafe { std::env::set_var("PATH", tools.path()) };
+    let log = crate::http::testing::Capture::install();
+    log::set_max_level(log::LevelFilter::Trace);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let refusing = |seat: FakeSeat| {
+            seat.refuses
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(seat)
+        };
+        let full = (8u8..=255).map(|kc| (kc, vec![0xFFBE])).collect();
+        let unwilling = FakeLink {
+            refuses: true,
+            ..FakeLink::new(HashMap::new(), Vec::new())
+        };
+        let sessions = [
+            wayland(refusing(FakeSeat::new(&keymap_text("us"))), false),
+            wayland(refusing(FakeSeat::new(&keymap_text("us"))), true),
+            x11(Arc::new(FakeLink::new(full, Vec::new()))),
+            x11(Arc::new(unwilling)),
+        ];
+        for (h, _) in &sessions {
+            h.start_tasks();
+            for ch in TYPED.chars() {
+                for keysym in [
+                    keysyms::character_to_layout_keysym(ch),
+                    keysyms::universal_text_keysym(ch).unwrap(),
+                ] {
+                    let (down, up) = (format!("kd,{keysym}"), format!("ku,{keysym}"));
+                    send(h, &[&down, &up], A).await;
+                }
+            }
+            let (text, bad) = (format!("co,end,{TYPED}"), format!("kd,{TYPED}"));
+            send(h, &[&text, &bad, TYPED, &format!("{TYPED},1")], A).await;
+            h.dispatch(&format!("{TYPED},1"), "primary", A).await;
+            // Held, with no heartbeat after it, until the server lets go of it.
+            send(h, &["kd,65027", "ku,65027", "kd,104"], A).await;
+        }
+        for refused in [
+            super::authority::Admission::UnauthorizedViewer,
+            super::authority::Admission::UnauthorizedSecure,
+        ] {
+            refused.log_refusal("input", "a viewer", "kd,104");
+        }
+        tokio::time::sleep(super::handler::KEY_STALE_WINDOW * 2).await;
+        for (h, _) in &sessions {
+            h.disconnect().await;
+        }
+    });
+
+    let lines = log.lines_for("input");
+    let mut names = vec![TYPED.to_string()];
+    for ch in TYPED.chars() {
+        for keysym in [
+            keysyms::character_to_layout_keysym(ch),
+            keysyms::universal_text_keysym(ch).unwrap(),
+        ] {
+            names.extend([
+                keysym.to_string(),
+                format!("{keysym:#x}"),
+                format!("{keysym:X}"),
+            ]);
+        }
+    }
+    for line in &lines {
+        let words: Vec<&str> = line
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for name in &names {
+            assert!(!words.contains(&name.as_str()), "{name} is named: {line}");
+        }
+        assert!(!line.contains(TYPED), "{line}");
+    }
+    for failed in [
+        "Wayland keymap injection failed for a character",
+        "XTEST inject failed for a character",
+        "xdotool keydown failed for a ",
+        "overlay bind of a character failed",
+        "Malformed client message (kd, ",
+        "Unknown data channel message (no known verb, ",
+        "Dropping unknown message",
+        "DENIED unauthorized message",
+        "Auto-releasing a character",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(failed)),
+            "no line says {failed}: {lines:#?}"
+        );
+    }
+}

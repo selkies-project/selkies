@@ -147,6 +147,19 @@ struct XkbState {
     core_device: u8,
 }
 
+/// A failed request in the words of the log. The X server names the value it refused, which for a
+/// key's request is the key, so that part is left out.
+fn error_text(error: &ReplyError) -> String {
+    match error {
+        ReplyError::X11Error(e) => format!(
+            "the X server refused {} ({:?})",
+            e.request_name.unwrap_or("a request"),
+            e.error_kind
+        ),
+        e => e.to_string(),
+    }
+}
+
 impl X11Link {
     /// Connect to `display` (None for `$DISPLAY`), cache the core keymap, and open the XKB
     /// link where the server offers it.
@@ -225,7 +238,7 @@ impl X11Link {
             if matches!(e, ReplyError::ConnectionError(_)) {
                 self.mark_broken();
             }
-            e.to_string()
+            error_text(&e)
         })
     }
 
@@ -781,5 +794,25 @@ mod tests {
             );
         }
         assert!(link.query_pointer().is_ok());
+    }
+
+    /// The server names the value it refused, for a key's request the key: the log says which
+    /// request it was and how it failed, and never that value.
+    #[test]
+    fn a_refused_request_is_logged_without_the_value_it_refused() {
+        let error = ReplyError::X11Error(x11rb::x11_utils::X11Error {
+            error_kind: x11rb::protocol::ErrorKind::Value,
+            error_code: 2,
+            sequence: 7,
+            bad_value: 0x0100_7121,
+            minor_opcode: 0,
+            major_opcode: 100,
+            extension_name: None,
+            request_name: Some("ChangeKeyboardMapping"),
+        });
+        assert_eq!(
+            error_text(&error),
+            "the X server refused ChangeKeyboardMapping (Value)"
+        );
     }
 }

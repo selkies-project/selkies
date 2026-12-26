@@ -172,6 +172,16 @@ pub(crate) fn ensure_x11_change_watcher() {
     }
 }
 
+/// Why the X server did not take a bind, without the value it names, which is the character.
+fn refused_bind(error: &x11rb::errors::ReplyError) -> String {
+    match error {
+        x11rb::errors::ReplyError::X11Error(e) => {
+            format!("the X server refused the keymap ({:?})", e.error_kind)
+        }
+        e => format!("change_keyboard_mapping check: {e}"),
+    }
+}
+
 impl CuX11Backend {
     /// Connect to the X server named by `DISPLAY` and negotiate XTEST (required for any
     /// injection). XFixes is optional and only gates cursor compositing in screenshots.
@@ -361,7 +371,7 @@ impl CuX11Backend {
                 .change_keyboard_mapping(count, span_lo as u8, per as u8, &bound_syms)
                 .map_err(|e| format!("change_keyboard_mapping: {e}"))?
                 .check()
-                .map_err(|e| format!("change_keyboard_mapping check: {e}"))?;
+                .map_err(|e| refused_bind(&e))?;
             // The binding must be live server-side before the first fake press resolves
             // against it.
             self.sync()?;
@@ -425,7 +435,7 @@ impl CuX11Backend {
                 .change_keyboard_mapping(count, span_lo as u8, cur_per as u8, &restore)
                 .map_err(|e| format!("change_keyboard_mapping: {e}"))?
                 .check()
-                .map_err(|e| format!("change_keyboard_mapping check: {e}"))?;
+                .map_err(|e| refused_bind(&e))?;
         }
         Ok(())
     }

@@ -29,7 +29,7 @@ use log::debug;
 
 use super::keysyms::{
     KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_LEFT_ARROW, KEYSYM_MODE_SWITCH, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R,
-    is_unicode_plane, overlay_bind_keysym,
+    is_unicode_plane, kind, overlay_bind_keysym,
 };
 use super::wayland_keymap::TEXT_SPARES;
 use super::x11_link::{XLink, XkbPlacement};
@@ -339,7 +339,7 @@ impl<L: XLink> XTestKeyboard<L> {
         // Bound at levels 0 and 1 so an accidental Shift cannot change it.
         let value = overlay_bind_keysym(keysym);
         if let Err(e) = self.link.change_keyboard_mapping(kc, &[vec![value, value]]) {
-            debug!(target: "input", "overlay bind of keysym {keysym:#x} failed: {e}");
+            debug!(target: "input", "overlay bind of {} failed: {e}", kind(keysym));
         }
         let _ = self.link.sync();
         self.settle_until = Some(Instant::now() + BIND_SETTLE);
@@ -491,7 +491,7 @@ impl<L: XLink> XTestKeyboard<L> {
                 if refreshed && self.bindings_intact(first_keycode, count) {
                     return;
                 }
-                debug!(target: "input", "Foreign keymap change detected (keycodes {first_keycode}+{count}): invalidating XTEST overlay state.");
+                debug!(target: "input", "Foreign keymap change detected ({count} keycodes): invalidating XTEST overlay state.");
                 self.invalidate_mapping();
             }
         }
@@ -604,7 +604,7 @@ impl<L: XLink> XTestKeyboard<L> {
         if kc == 0 {
             let kc = self
                 .overlay_keycode(keysym)
-                .ok_or_else(|| format!("no keycode for keysym {keysym:#x}"))?;
+                .ok_or_else(|| format!("no keycode for {}", kind(keysym)))?;
             return Ok((kc, Vec::new(), None));
         }
         let mut mods = Vec::new();
@@ -966,6 +966,8 @@ pub(crate) mod testing {
         pub recorded: Arc<Mutex<Recorded>>,
         pub start: Mutex<Instant>,
         pub pointer: Mutex<(i16, i16, u16)>,
+        /// Whether the server refuses every change of its keymap.
+        pub refuses: bool,
     }
 
     impl FakeLink {
@@ -981,6 +983,7 @@ pub(crate) mod testing {
                 recorded: Arc::new(Mutex::new(Recorded::default())),
                 start: Mutex::new(Instant::now()),
                 pointer: Mutex::new((0, 0, 0)),
+                refuses: false,
             }
         }
 
@@ -1052,6 +1055,9 @@ pub(crate) mod testing {
         }
 
         fn change_keyboard_mapping(&self, first: u8, rows: &[Vec<u32>]) -> Result<(), String> {
+            if self.refuses {
+                return Err("refused".into());
+            }
             self.recorded
                 .lock()
                 .unwrap()

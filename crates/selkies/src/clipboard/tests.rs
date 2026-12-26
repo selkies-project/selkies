@@ -2971,3 +2971,23 @@ async fn the_capture_compositor_moves_copies_through_its_real_sink() {
     .await;
     stop_monitor(&h, task).await;
 }
+
+/// A page's clipboard header the server cannot read is not repeated in the log: it may carry
+/// what was copied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_header_is_logged_without_its_words() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    clear_logs();
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::x11(None),
+        None,
+        policy("true", true),
+    );
+    for header in ["cws,id", "cbs,id,text/plain"] {
+        assert!(h.on_message(1, &format!("{header},{HIDDEN_TEXT}")).await);
+    }
+    assert_eq!(lines_with(" message of ").len(), 2);
+    assert!(lines_with(HIDDEN_TEXT).is_empty());
+}

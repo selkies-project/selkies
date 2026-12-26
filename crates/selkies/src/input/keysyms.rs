@@ -88,6 +88,18 @@ pub fn is_modifier(keysym: u32) -> bool {
     MODIFIER_KEYSYMS.contains(&keysym)
 }
 
+/// What the log calls `keysym`: its kind and no more, since the key typed may be one of a
+/// password.
+pub fn kind(keysym: u32) -> &'static str {
+    if is_modifier(keysym) {
+        "a modifier"
+    } else if !is_function_keysym(keysym) && keysym_to_character(keysym).is_some() {
+        "a character"
+    } else {
+        "a named key"
+    }
+}
+
 /// Whether `keysym` is one of `ACTION_MODIFIER_KEYSYMS`.
 pub fn is_action_modifier(keysym: u32) -> bool {
     ACTION_MODIFIER_KEYSYMS.contains(&keysym)

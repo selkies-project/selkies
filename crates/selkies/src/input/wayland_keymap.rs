@@ -662,9 +662,18 @@ pub(crate) mod testing {
         /// The keycodes the seat held down as each of those batches was typed.
         pub fake_input_held: Mutex<Vec<Vec<u32>>>,
         pub location: Mutex<Option<(f64, f64, f64, u64)>>,
+        /// Whether the seat takes no key and no keymap, as one whose compositor is gone.
+        pub refuses: std::sync::atomic::AtomicBool,
     }
 
     impl FakeSeat {
+        fn taken(&self) -> Result<(), Error> {
+            if self.refuses.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Capture("the seat is gone".into()));
+            }
+            Ok(())
+        }
+
         pub fn new(text: &str) -> Self {
             FakeSeat {
                 text: Mutex::new(text.to_string()),
@@ -726,6 +735,7 @@ pub(crate) mod testing {
 
     impl WaylandSeat for FakeSeat {
         fn inject_key(&self, kc: u32, state: u32) -> Result<(), Error> {
+            self.taken()?;
             self.injected.lock().unwrap().push((kc, state));
             self.stamps.lock().unwrap().push(std::time::Instant::now());
             let mut down = self.down.lock().unwrap();
@@ -747,6 +757,7 @@ pub(crate) mod testing {
         }
 
         fn set_keymap_overlay(&self, binds: Vec<(u32, u32)>) -> Result<(), Error> {
+            self.taken()?;
             if let Some(policy) = self.policy.lock().unwrap().as_mut() {
                 policy.set_manual_overlay(&binds);
             }

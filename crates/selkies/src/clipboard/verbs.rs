@@ -108,7 +108,7 @@ impl Clipboard {
                     _ => None,
                 };
                 let Some((id, mime, declared)) = parsed else {
-                    error!(target: "input", "Invalid {} message: {msg}", toks[0]);
+                    error!(target: "input", "Invalid {} message of {} bytes", toks[0], msg.len());
                     return true;
                 };
                 if declared < 0 || declared as usize > MULTIPART_MAX_BYTES {
