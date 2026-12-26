@@ -246,12 +246,13 @@ async fn a_refusal_nobody_reads_still_ends_the_connection() {
     assert!(ended.is_ok(), "still open");
 }
 
-/// A viewer who only asks cannot spend the tickets of everybody else.
+/// A viewer who only asks cannot spend the tickets of everybody else, not with more asks than
+/// there is room for (`TICKETS_MAX`).
 #[tokio::test]
 async fn one_who_only_asks_takes_no_other_pages_ticket() {
     let served = served();
     let controllers = served.offered(Role::Controller, "").await;
-    for _ in 0..1000 {
+    for _ in 0..300 {
         served.offered(Role::Viewer, "").await;
     }
     let (status, _) = served.connect(&controllers, Some(ORIGIN)).await;
