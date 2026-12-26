@@ -34,10 +34,10 @@ get() {
 # The tag the newest release's page redirects to; no API, whose limit an address shares.
 newest() {
     if has curl; then
-        curl -fsSLI --proto '=https' -o /dev/null -w '%{url_effective}' "${REPO}/releases/latest"
+        curl -fsSLI --proto '=https' -o /dev/null -w '%{url_effective}\n' "${REPO}/releases/latest"
     else
         wget -S --spider "${REPO}/releases/latest" 2>&1 | sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' | tail -n 1
-    fi | sed 's|.*/tag/||'
+    fi | sed -n 's|.*/tag/||p' # curl names the page it did not reach as well
 }
 
 as_root() {
