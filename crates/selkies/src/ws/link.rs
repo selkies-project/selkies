@@ -116,6 +116,10 @@ pub const FRAME_WINDOW_S: f64 = 60.0;
 /// with nothing acked is taken for the path holding the stream, not for a queue.
 pub const LINK_CARRIED_SHARE: f64 = 0.8;
 pub const LINK_JITTER_GAIN: f64 = 0.125;
+/// Share of the target a stream makes, sent and left out together, that shows it asks for all of
+/// it, and how long it must while a queue stands: past the second check in a row.
+pub const LINK_ASKS_SHARE: f64 = 0.9;
+pub const LINK_ASKS_S: f64 = 1.5 * BACKPRESSURE_CHECK_INTERVAL_S;
 /// Acked frames kept for the steer's windows.
 pub const LINK_ACK_HISTORY: usize = 64;
 /// Consecutive rising round trips that read as a queue building, one more per
@@ -222,6 +226,9 @@ pub struct DisplayLink {
     waiting_stood_ms: f64,
     /// What the relay left out of a paced path over the last two checks, in bits a second.
     left_out_bps: f64,
+    /// Since when less than half of the target has gone behind a queue, and the stream made all
+    /// of it: the relay left out the rest.
+    asks_since: Option<f64>,
     /// The steer before the last cut, where the path's least round trip showed no queue, until acks
     /// tell of the path again, and when such a cut was last taken back.
     held_cut: Option<HeldCut>,
@@ -1262,6 +1269,21 @@ impl DisplayLink {
                 steer_acked_bps = None;
             }
         }
+        // By what went alone, a stream whose path carries less than half of the target passes for
+        // one that has little to send, and is never cut. One that keeps making all of the target
+        // is no such stream: what the relay left out of the path was asked for too. A quiet one
+        // makes as much for a moment, or loses a few frames of the little it makes.
+        let asks = queue_s > 0.0
+            && !held_unanswered
+            && steer_acked_bps.or(steer_offered_bps).is_some_and(|went| {
+                went < current * 1_000.0 * CongestionSteer::APP_LIMITED
+                    && went + self.left_out_bps >= current * 1_000.0 * LINK_ASKS_SHARE
+            });
+        self.asks_since = asks.then(|| self.asks_since.unwrap_or(now));
+        let asked_past_bps = self
+            .asks_since
+            .filter(|since| now - since >= LINK_ASKS_S)
+            .map_or(0.0, |_| self.left_out_bps);
         let steer = self.link_steer.get_or_insert_with(CongestionSteer::default);
         steer.share_path(
             self.link_shared_from_ms.is_some(),
@@ -1303,8 +1325,12 @@ impl DisplayLink {
                 queue_s: Some(queue_s),
                 // Frames that go unanswered are the path's limit, not the stream's, however
                 // little of it the tick offered.
-                offered_bps: steer_offered_bps.filter(|_| !held_unanswered),
-                acked_offered_bps: steer_acked_bps.filter(|_| !held_unanswered),
+                offered_bps: steer_offered_bps
+                    .filter(|_| !held_unanswered)
+                    .map(|bps| bps + asked_past_bps),
+                acked_offered_bps: steer_acked_bps
+                    .filter(|_| !held_unanswered)
+                    .map(|bps| bps + asked_past_bps),
                 capacity_bps,
                 probed: false,
                 pacer_dropped: false,
@@ -3501,6 +3527,33 @@ mod tests {
         });
         assert!(rates[0] < 8000.0, "{rates:?}");
         assert_eq!(rates, [rates[0]; 3]);
+    }
+
+    #[test]
+    fn a_stream_that_keeps_asking_a_path_for_twice_what_it_carries_is_cut() {
+        // A hop that polices leaves no queue: 3000 kbit/s of the 8000 come through at the floor,
+        // and the relay leaves out the rest. No cut where it does for two checks alone, where
+        // nothing is left out, or where the stream makes a part of the target, over half or not.
+        for (sent_kbps, left_out_bps, checks, cut) in [
+            (3000.0, 5_000_000.0, 6, true),
+            (3000.0, 5_000_000.0, 2, false),
+            (3000.0, 0.0, 6, false),
+            (180.0, 5_000_000.0, 6, false),
+            (180.0, 100_000.0, 6, false),
+        ] {
+            let mut s = Steer::new();
+            s.target = 8000.0;
+            s.state.link_kbps = Some(8000.0);
+            let mut t = s.run(&|_| 50.0, 0.0, 10.0, plan(sent_kbps, sent_kbps, 1));
+            for _ in 0..checks {
+                s.state.left_out_bps = left_out_bps;
+                s.state.waiting_ms = 600.0;
+                s.state.waiting_stood_ms = 600.0;
+                t = s.run(&|_| 50.0, t, 0.5, plan(sent_kbps, sent_kbps, 1));
+            }
+            let what = format!("{sent_kbps} {left_out_bps} {checks}: {:?}", s.rates());
+            assert_eq!(s.current() < 4000.0, cut, "{what}");
+        }
     }
 
     #[test]
