@@ -15,6 +15,8 @@
 #     connects: four fields of color stand in its picture, a click and keys
 #     arrive, also where one or both have a German keyboard, and a copy comes and
 #     goes. While the desktop stands still, the client leaves the processor alone.
+#   - The server says in its log when Windows' firewall keeps other computers out,
+#     and when it does no longer.
 #
 # Each part runs whatever became of the one before, where it can, and one that
 # fails fails the script at its end. Where Windows gives the second user no
@@ -413,6 +415,31 @@ Assert ($busy -lt 0.05) ('the client takes {0:p1} of a processor and draws {1} f
     $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore)
     if ($sound) { Write-Host "::warning::this machine has $($sound.FriendlyName -join ', '), and sound was not tried" }
     else { Write-Host 'This machine has no sound device, so there was no sound to try' }
+}
+
+# --- others, and the firewall ---
+
+Invoke-Part 'The server says when no other computer reaches it' {
+    $networks = @(Get-NetConnectionProfile)
+    Assert ($networks.Count -gt 0) "this machine is in a network: $($networks.Name -join ', ')"
+    $guards = Get-NetFirewallProfile
+    try {
+        # The installer's rule is for private networks, and Windows has a new one as public
+        $networks | Set-NetConnectionProfile -NetworkCategory Public
+        Set-NetFirewallProfile -Name Private, Public -Enabled True
+        Restart-Service Selkies
+        $said = Wait-For 'the server says why others get no answer' 60 {
+            Select-String -SimpleMatch 'through the network that Windows has as public: the rule of' "$state\server.log" -ErrorAction Ignore
+        }
+        "ok: $($said[0].Line)"
+        $networks | Set-NetConnectionProfile -NetworkCategory Private
+        $said = Wait-For 'it says that they reach it' 60 {
+            Select-String -SimpleMatch 'lets other computers reach the server now' "$state\server.log" -ErrorAction Ignore
+        }
+        "ok: $($said[0].Line)"
+    } finally {
+        $guards | ForEach-Object { Set-NetFirewallProfile -Name $_.Name -Enabled $_.Enabled }
+    }
 }
 
 Copy-Item "$state\server.log", "$room\client\client.log", "$room\fields-*.log" $Out -ErrorAction Ignore
