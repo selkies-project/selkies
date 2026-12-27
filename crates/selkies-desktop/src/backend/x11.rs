@@ -1880,13 +1880,18 @@ impl X11Backend {
             {
                 self.sync_desktops();
             } else if event.atom == u32::from(xproto::AtomEnum::RESOURCE_MANAGER) {
-                let old = [self.cursor_arrow, self.cursor_hand, self.cursor_drag];
-                let (arrow, hand, drag) = load_cursors(&self.conn, self.screen);
-                self.cursor_arrow = arrow;
-                self.cursor_hand = hand;
-                self.cursor_drag = drag;
+                let (_arrow, hand, drag) = load_cursors(&self.conn, self.screen);
+                let mut old = [None, None];
+                if hand.is_some() {
+                    old[0] = self.cursor_hand;
+                    self.cursor_hand = hand;
+                }
+                if drag.is_some() {
+                    old[1] = self.cursor_drag;
+                    self.cursor_drag = drag;
+                }
                 self.apply_cursor();
-                if self.drag.is_some() {
+                if self.drag.is_some() && drag.is_some() {
                     let _ = self.conn.change_active_pointer_grab(
                         self.cursor_drag.unwrap_or(x11rb::NONE),
                         self.last_time,
@@ -2309,8 +2314,10 @@ fn set_fixed_geometry(conn: &RustConnection, window: xproto::Window, x: i32, y: 
     );
 }
 
-/// Loads the arrow, hand, and drag cursors from the cursor theme at the size the
-/// session's resources name.
+/// Loads the hand and drag cursors from the cursor theme at the size the
+/// session's resources name.  The arrow is never loaded: the windows inherit
+/// the root window's cursor for it, so it is always the one the window manager
+/// shows.
 fn load_cursors(
     conn: &RustConnection,
     screen: usize,
@@ -2334,7 +2341,7 @@ fn load_cursors(
             .find_map(|n| handle.load_cursor(conn, n).ok().filter(|c| *c != x11rb::NONE))
     };
     (
-        load(&["default", "left_ptr"]),
+        None,
         load(&["pointer", "hand2", "hand1"]),
         load(&["dnd-move", "grabbing", "fleur", "move"]),
     )
@@ -2741,6 +2748,7 @@ mod tests {
     impl Drop for Xvfb {
         fn drop(&mut self) {
             if let Ok(pid) = i32::try_from(self.0.id()) {
+                // SAFETY: kill has no memory preconditions; the pid is our own unreaped child.
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
                 }
@@ -2763,6 +2771,7 @@ mod tests {
     }
 
     fn xvfb() -> (Xvfb, String) {
+        // SAFETY: kill with signal 0 only checks that the process exists.
         let held = |number| lock_holder(number).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
         for number in (160..250).filter(|n| !held(*n)).take(8) {
             let display = format!(":{number}");
@@ -2796,7 +2805,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_arrow_cursor_and_reloads_on_resource_manager_without_scale_change() {
+    fn inherits_root_cursor_and_reloads_cursors_on_resource_manager_without_scale_change() {
         use x11rb::protocol::xfixes;
 
         let (_server, display) = xvfb();
@@ -2807,8 +2816,8 @@ mod tests {
             .expect("xfixes");
         let root = ctrl.setup().roots[screen].root;
 
-        // Put a distinct core glyph cursor (crosshair = 34) on the root window so any child
-        // window left at `x11rb::NONE` visibly inherits `root_serial` instead of `cursor_arrow`.
+        // Put a distinct core glyph cursor (crosshair = 34) on the root window so we can verify
+        // desktop, panel, and shell windows keep `x11rb::NONE` and inherit the WM's root cursor.
         let font = ctrl.generate_id().expect("font id");
         let root_cursor = ctrl.generate_id().expect("cursor id");
         ctrl.open_font(font, b"cursor").expect("open cursor font");
@@ -2864,49 +2873,54 @@ mod tests {
         set_resources(120, 24);
         let mut backend = X11Backend::connect_display(Some(&display)).expect("backend connect");
         assert_eq!(backend.scale, 1);
-        let initial = (
-            backend.cursor_arrow.expect("arrow cursor loaded"),
-            backend.cursor_hand.expect("hand cursor loaded"),
-            backend.cursor_drag.expect("drag cursor loaded"),
-        );
-        assert_ne!(initial.0, x11rb::NONE);
-        assert_ne!(initial.1, x11rb::NONE);
-        assert_ne!(initial.2, x11rb::NONE);
+        assert_eq!(backend.cursor_arrow, None);
+        let initial_hand = backend.cursor_hand.expect("hand cursor loaded");
+        let initial_drag = backend.cursor_drag.expect("drag cursor loaded");
+        assert_ne!(initial_hand, x11rb::NONE);
+        assert_ne!(initial_drag, x11rb::NONE);
 
-        // Both desktop and panel windows receive `cursor_arrow` at startup rather than inheriting
-        // the root window's cursor.
-        let (desktop_serial_24, width_24, _) = cursor_at(backend.desktop.window, 200, 200);
+        // Both desktop and panel windows inherit the root window's cursor at startup.
+        let (desktop_serial_24, _, _) = cursor_at(backend.desktop.window, 200, 200);
         let (panel_serial_24, _, _) = cursor_at(backend.panel.window, 100, 10);
-        assert_ne!(desktop_serial_24, root_serial);
-        assert_eq!(panel_serial_24, desktop_serial_24);
+        assert_eq!(desktop_serial_24, root_serial);
+        assert_eq!(panel_serial_24, root_serial);
 
-        // Updating `Xcursor.size` without a scale change reloads and applies the new arrow cursor
-        // onto live X11 windows.
+        // When pointer_shape is active, the hand cursor is applied.
+        backend.pointer_shape = true;
+        backend.apply_cursor();
+        let _ = backend.conn.flush();
+        let (hand_serial_24, width_hand_24, _) = cursor_at(backend.panel.window, 100, 10);
+        assert_ne!(hand_serial_24, root_serial);
+
+        // Updating `Xcursor.size` without a scale change reloads hand and drag cursors and
+        // reapplies the active hand cursor onto live X11 windows.
         set_resources(120, 48);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             let _ = backend.dispatch(true).expect("dispatch");
-            if backend.cursor_arrow != Some(initial.0) {
+            if backend.cursor_hand != Some(initial_hand) {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
         let _ = backend.conn.flush();
         assert_eq!(backend.scale, 1);
-        assert_ne!(backend.cursor_arrow, Some(initial.0));
-        assert_ne!(backend.cursor_hand, Some(initial.1));
-        assert_ne!(backend.cursor_drag, Some(initial.2));
+        assert_eq!(backend.cursor_arrow, None);
+        assert_ne!(backend.cursor_hand, Some(initial_hand));
+        assert_ne!(backend.cursor_drag, Some(initial_drag));
 
-        let (desktop_serial_48, width_48, height_48) = cursor_at(backend.desktop.window, 200, 200);
-        let (panel_serial_48, _, _) = cursor_at(backend.panel.window, 100, 10);
-        assert_ne!(desktop_serial_48, desktop_serial_24);
-        assert_ne!(desktop_serial_48, root_serial);
-        assert_eq!(panel_serial_48, desktop_serial_48);
-        if width_24 == 24 {
-            assert_eq!((width_48, height_48), (48, 48));
+        let (hand_serial_48, width_hand_48, height_hand_48) =
+            cursor_at(backend.panel.window, 100, 10);
+        assert_ne!(hand_serial_48, hand_serial_24);
+        assert_ne!(hand_serial_48, root_serial);
+        if width_hand_24 == 24 {
+            assert_eq!((width_hand_48, height_hand_48), (48, 48));
         }
 
-        // Newly opened shell windows also receive the active cursor immediately.
+        // Returning to arrow (`pointer_shape = false`) restores root-cursor inheritance on all
+        // windows, including newly opened shell windows.
+        backend.pointer_shape = false;
+        backend.apply_cursor();
         backend.perform(&Request::OpenWindow {
             id: 1,
             title: "Files".to_string(),
@@ -2916,7 +2930,9 @@ mod tests {
             icon_name: "folder",
             icon: None,
         });
+        let (desktop_serial_after, _, _) = cursor_at(backend.desktop.window, 200, 200);
         let (win_serial, _, _) = cursor_at(backend.windows[0].surface.window, 50, 50);
-        assert_eq!(win_serial, desktop_serial_48);
+        assert_eq!(desktop_serial_after, root_serial);
+        assert_eq!(win_serial, root_serial);
     }
 }

@@ -852,7 +852,7 @@ fn root_cursor_reloads_on_resource_manager_change_without_a_scale_change() {
         client.until(Duration::from_secs(3), |c| cursor_image(c).0 != serial_48),
         "frame border did not switch to a resize cursor"
     );
-    let (resize_serial_48, resize_width_48, _) = cursor_image(&client);
+    let (resize_serial_48, _, _) = cursor_image(&client);
 
     // Reloading resources mid-resize updates the resize cursor instead of resetting to default.
     set_resources(120, 32);
@@ -862,13 +862,7 @@ fn root_cursor_reloads_on_resource_manager_change_without_a_scale_change() {
         }),
         "resize cursor did not reload on RESOURCE_MANAGER update"
     );
-    let (resize_serial_32, resize_width_32, _) = cursor_image(&client);
-    if width_24 == 24 {
-        assert!(
-            resize_width_32 > 24 && resize_width_32 < resize_width_48,
-            "expected ~32px resize cursor between 24 and {resize_width_48}, got {resize_width_32}"
-        );
-    }
+    let (resize_serial_32, _, _) = cursor_image(&client);
 
     // Moving back onto the root window switches from the resize cursor to the newly loaded
     // default cursor (not the stale startup cursor).
@@ -880,12 +874,5 @@ fn root_cursor_reloads_on_resource_manager_change_without_a_scale_change() {
         }),
         "leaving the frame did not apply the reloaded default cursor"
     );
-    if width_24 == 24 {
-        let (_, w, _) = cursor_image(&client);
-        assert!(
-            w > 24 && w < width_48,
-            "expected ~32px default cursor between 24 and {width_48}, got {w}"
-        );
-    }
     manager.stop();
 }

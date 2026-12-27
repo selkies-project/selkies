@@ -853,13 +853,16 @@ impl Manager {
     /// engine's active cursor to the root window so theme or size changes take effect without a
     /// DPI scale change.
     fn reload_cursors(&mut self) {
+        let Some(handle) = load_cursor_handle(&self.conn, self.screen) else {
+            return;
+        };
         let old: Vec<xproto::Cursor> = self
             .cursor_cache
             .drain()
             .map(|(_, c)| c)
             .filter(|&c| c != x11rb::NONE)
             .collect();
-        self.cursors = load_cursor_handle(&self.conn, self.screen);
+        self.cursors = Some(handle);
         self.apply(Command::Cursor(self.engine.cursor()));
         for cursor in old {
             let _ = self.conn.free_cursor(cursor);
@@ -2881,10 +2884,7 @@ impl Manager {
     }
 }
 
-/// The id of the output a RandR monitor called `name` is: its place among the names seen so far,
-/// `known`, which the name joins. An id by the monitor's place in the list RandR gives would pass
-/// to the next monitor when one before it goes, and its windows with it. A name's part after an
-/// `@` is the geometry the server gave a logical monitor, not the monitor's own.
+/// Loads the cursor theme handle from the root `RESOURCE_MANAGER` database for `screen`.
 fn load_cursor_handle(conn: &RustConnection, screen: usize) -> Option<x11rb::cursor::Handle> {
     x11rb::resource_manager::new_from_default(conn)
         .ok()
@@ -2895,6 +2895,10 @@ fn load_cursor_handle(conn: &RustConnection, screen: usize) -> Option<x11rb::cur
         })
 }
 
+/// The id of the output a RandR monitor called `name` is: its place among the names seen so far,
+/// `known`, which the name joins. An id by the monitor's place in the list RandR gives would pass
+/// to the next monitor when one before it goes, and its windows with it. A name's part after an
+/// `@` is the geometry the server gave a logical monitor, not the monitor's own.
 fn output_id(known: &mut Vec<String>, name: &str) -> u32 {
     let name = name.split('@').next().unwrap_or_default();
     let at = known.iter().position(|seen| seen == name).unwrap_or_else(|| {
