@@ -38,10 +38,22 @@ NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+)((a|b|
 # the programs while they run.
 # shellcheck disable=SC2016  # the backquotes are the tables' own
 LANGUAGE='UPDATE `File` SET `Language` = '"'1033'"' WHERE `Version` IS NOT NULL'
+SOURCE="$(mktemp --suffix=.wxs)"
+trap 'rm -f "${SOURCE}"' EXIT
+# The description $1 as wixl is to have it. Windows Installer takes a version of zeros, which a
+# development build has, for none, and one in the installer for a newer file: without it, wixl enters
+# the hash of the file instead, and one that is there and the same is let be.
+describe() {
+    case "${NUMBERS}" in
+        0.0.0) sed 's/ DefaultVersion="[^"]*"//' "$1" ;;
+        *) cat "$1" ;;
+    esac > "${SOURCE}"
+}
 if [ -f "${DIR}/selkies-client.exe" ]; then
     MSI="${DIR}/selkies-client-${VERSION}-x86_64.msi"
+    describe "${HERE}/selkies-client.wxs"
     wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D "Files=${DIR}" \
-        --output "${MSI}" "${HERE}/selkies-client.wxs"
+        --output "${MSI}" "${SOURCE}"
     msibuild "${MSI}" -q "${LANGUAGE}"
     echo "${MSI}"
     exit
@@ -51,9 +63,8 @@ MSI="${DIR}/selkies-${VERSION}-x86_64.msi"
 # wixl passes over the conditions of the WiX language, so the parts are marked
 WITHOUT="gamepads"
 [ ! -d "${DIR}/driver" ] || WITHOUT="no gamepads"
-SOURCE="$(mktemp --suffix=.wxs)"
-trap 'rm -f "${SOURCE}"' EXIT
-sed "/<!-- ${WITHOUT} -->/,/<!-- end of ${WITHOUT} -->/d" "${HERE}/selkies.wxs" > "${SOURCE}"
+describe "${HERE}/selkies.wxs"
+sed -i "/<!-- ${WITHOUT} -->/,/<!-- end of ${WITHOUT} -->/d" "${SOURCE}"
 wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D "Files=${DIR}" \
     --output "${MSI}" "${SOURCE}"
 # shellcheck disable=SC2016  # the backquotes are the tables' own

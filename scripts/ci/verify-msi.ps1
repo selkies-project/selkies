@@ -38,6 +38,16 @@ function Invoke-Installer([string]$arguments, [int]$expected = 0) {
     Assert ($run.ExitCode -eq $expected) "msiexec $arguments ends with $expected (it was $($run.ExitCode))"
 }
 
+# A part the rest does not hang on: where it fails, the rest runs, and the script fails at its end
+$failed = @()
+function Invoke-Part([scriptblock]$part) {
+    try { & $part }
+    catch {
+        $script:failed += "$_"
+        Write-Host "::error::$_"
+    }
+}
+
 function Get-Rules { @(Get-NetFirewallRule -DisplayName Selkies -ErrorAction SilentlyContinue) }
 function Get-Installed { Get-CimInstance Win32_Service -Filter "Name='Selkies'" }
 
@@ -123,20 +133,30 @@ $others = (Get-Acl $folder).GetAccessRules($true, $true, [Security.Principal.Sec
 }
 Assert ($null -eq $others) 'users only read the folder'
 
-Remove-Item (Join-Path $folder 'LICENSE.txt')
-Invoke-Installer "/fomus `"$first`""
-Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a repair brings a file back'
-Assert ((Get-Installed).ProcessId -eq $service.ProcessId) 'a repair leaves the service running'
+function Assert-Repair([string]$installer) {
+    $before = Get-Installed
+    Remove-Item (Join-Path $folder 'LICENSE.txt')
+    Invoke-Installer "/fomus `"$installer`""
+    Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a repair brings a file back'
+    Assert ((Get-Installed).ProcessId -eq $before.ProcessId) 'a repair leaves the service running'
+}
+Invoke-Part { Assert-Repair $first }
 # As the button of the installer has it, which writes the programs that are there anew
-Invoke-Installer "/fecmus `"$first`""
-$repaired = Get-Installed
-Assert ($repaired.State -eq 'Running' -and $repaired.ProcessId -ne $service.ProcessId) 'one that writes every program anew starts the service again, and asks for no restart of Windows'
-Assert ($repaired.PathName -eq $service.PathName) 'with its arguments'
-Invoke-Installer "/i `"$first`" REMOVE=Camera"
-Assert (-not (Test-Path $camera)) 'the camera alone is removed'
-Invoke-Installer "/i `"$first`" ADDLOCAL=Camera"
-Assert (Test-Path $camera) 'and comes back'
-Assert ((Get-Installed).ProcessId -eq $repaired.ProcessId) 'and the service runs on through both'
+Invoke-Part {
+    $before = Get-Installed
+    Invoke-Installer "/fecmus `"$first`""
+    $repaired = Get-Installed
+    Assert ($repaired.State -eq 'Running' -and $repaired.ProcessId -ne $before.ProcessId) 'one that writes every program anew starts the service again, and asks for no restart of Windows'
+    Assert ($repaired.PathName -eq $service.PathName) 'with its arguments'
+}
+Invoke-Part {
+    $before = Get-Installed
+    Invoke-Installer "/i `"$first`" REMOVE=Camera"
+    Assert (-not (Test-Path $camera)) 'the camera alone is removed'
+    Invoke-Installer "/i `"$first`" ADDLOCAL=Camera"
+    Assert (Test-Path $camera) 'and comes back'
+    Assert ((Get-Installed).ProcessId -eq $before.ProcessId) 'and the service runs on through both'
+}
 
 & "$folder\selkies.exe" service uninstall
 Assert (-not (Test-Path $source)) 'the program takes the source of events away with the service'
@@ -159,6 +179,8 @@ Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
 Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
 Assert (Test-Path $camera) 'and the camera'
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
+# These programs have a version, by which Windows Installer goes and not by the hash
+Invoke-Part { Assert-Repair $second }
 Invoke-Installer "/i `"$first`"" 1603
 Assert ([bool](Select-String -Quiet -SimpleMatch 'has a higher version than this one' $log)) 'an older version is refused, and the log says so'
 Assert ((Get-Installed).State -eq 'Running') 'and changes nothing'
@@ -182,3 +204,4 @@ Assert-Gone
 Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyContinue).Count -eq 0) 'nor the rule Windows made'
 Assert (-not (Test-Path "$kept\password.txt")) 'the password is gone'
 Assert (Test-Path "$kept\rtc.json") "the user's own file stays"
+if ($failed) { throw "$($failed.Count) parts failed: $($failed -join '; ')" }

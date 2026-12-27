@@ -71,7 +71,8 @@
   Each program is entered with its version (DefaultVersion), which build.sh stamps into it. Before the
   old version goes, Windows Installer decides by the versions of the files that are there which ones it
   is going to install, and a file without one never takes the place of one that has it: the program
-  would go with the old version and not come back.
+  would go with the old version and not come back. msi.sh leaves out a version of zeros, which counts
+  as none.
 
   A pre-release has the version of its release, whose three numbers are all that
   Windows Installer compares, so one of the same version is replaced too.
