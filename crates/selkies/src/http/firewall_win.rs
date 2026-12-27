@@ -89,11 +89,15 @@ fn refusal(network: Network, rules: &[Rule], port: u16) -> Option<String> {
         .filter(|rule| rule.profiles & network.profile.0 != 0);
     let allow =
         "Allow it as administrator, in Windows' settings under \"Allow an app through firewall\"";
-    // The installer's rules let private networks in and keep public ones out.
+    // The installer's rules let private networks in and keep public ones out. Another choice of
+    // network helps nobody where private ones are refused as well, as Cancel may have it.
+    let mut private = named
+        .iter()
+        .filter(|rule| rule.profiles & NET_FW_PROFILE2_PRIVATE.0 != 0)
+        .peekable();
     let is_for_private = network.profile == NET_FW_PROFILE2_PUBLIC
-        && named
-            .iter()
-            .any(|rule| rule.lets_in && rule.profiles & NET_FW_PROFILE2_PRIVATE.0 != 0);
+        && private.peek().is_some()
+        && private.all(|rule| rule.lets_in);
     let refused = here.clone().any(|rule| !rule.lets_in);
     let why = if network.shut {
         "Windows' firewall is set to refuse every connection there".to_string()
@@ -305,6 +309,9 @@ mod tests {
             Some(said),
             "whichever keeps it out"
         );
+        let cancelled = [rule(true, private, "*"), rule(false, i32::MAX, "*")];
+        let said = refusal(CAFE, &cancelled, 8080).unwrap();
+        assert!(said.contains("answered with Cancel"), "{said}");
         let ports = [rule(true, private, "80, 8000-8090")];
         assert_eq!(refusal(HOME, &ports, 8080), None);
         assert!(refusal(HOME, &ports, 8091).is_some());
