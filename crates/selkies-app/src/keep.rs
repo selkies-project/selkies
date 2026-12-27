@@ -31,13 +31,18 @@ const SPARE: u64 = 1 << 30;
 /// How many bytes come between two looks at the room.
 const LOOKED_AT: u64 = 16 << 20;
 
-/// The folder downloads go in.
+/// The folder downloads go in. A Linux desktop that never named its folders has none by the book, but
+/// mostly one of that name.
 pub fn downloads() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join("selkies-app-test-downloads");
     }
     dirs::download_dir()
-        .or_else(dirs::home_dir)
+        .or_else(|| {
+            let home = dirs::home_dir()?;
+            let named = home.join("Downloads");
+            Some(if named.is_dir() { named } else { home })
+        })
         .unwrap_or_else(std::env::temp_dir)
 }
 
