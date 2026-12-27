@@ -18,19 +18,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use aws_lc_rs::rand as lc_rand;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use selkies_client_core::input::{GrabKey, GrabPreset, GrabShortcut};
 use selkies_client_core::{AuthConfig, TlsPinStore, TransportChoice};
 use selkies_ui::contract::UiShellId;
 use selkies_ui::state::{ActivatorEdge, SavedHost, SealSkinAuthKind};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::place::WindowPlace;
 use crate::standing::{Server, address_of};
+use crate::together::merged;
 
 /// Default directory leaf appended to `dirs::config_dir()` when no `--data-dir` is given.
 pub const DEFAULT_DATA_DIR_NAME: &str = "selkies-client";
@@ -55,6 +59,9 @@ const SECRETS_FILE_NAME: &str = "vault.enc";
 
 /// Filename storing non-secret preferences and bookmarks.
 const PREFS_FILE_NAME: &str = "prefs.json";
+
+/// The file that is locked while another is read and written.
+const LOCK_FILE_NAME: &str = "vault.lock";
 
 /// Filename storing persisted TOFU SHA-256 TLS pins.
 const PINS_FILE_NAME: &str = "tls_pins.json";
@@ -312,6 +319,8 @@ pub struct ClientVault {
     pub prefs: ClientPreferences,
     /// Decrypted secret credentials synchronized to `vault.enc`.
     pub secrets: VaultSecrets,
+    /// What both were as this program last read or wrote them.
+    known: Arc<Mutex<[Value; 2]>>,
 }
 
 impl ClientVault {
@@ -338,11 +347,16 @@ impl ClientVault {
             Ok(serde_json::from_slice(&decrypt_blob(&key, raw)?)?)
         })?;
 
+        let known = [
+            serde_json::to_value(&prefs)?,
+            serde_json::to_value(&secrets)?,
+        ];
         Ok(Self {
             data_dir,
             key,
             prefs,
             secrets,
+            known: Arc::new(Mutex::new(known)),
         })
     }
 
@@ -398,18 +412,39 @@ impl ClientVault {
 
     /// Persists non-secret preferences to `prefs.json` atomically.
     pub fn save_prefs(&self) -> VaultResult<()> {
-        let bytes = serde_json::to_vec_pretty(&self.prefs)?;
-        atomic_write(&self.data_dir.join(PREFS_FILE_NAME), &bytes, false)?;
-        Ok(())
+        let read = |raw: &[u8]| Ok(serde_json::from_slice(raw)?);
+        let write = |all: &Value| {
+            let bytes = serde_json::to_vec_pretty(all)?;
+            atomic_write(&self.data_dir.join(PREFS_FILE_NAME), &bytes, false)
+        };
+        let known = &mut self.known.lock()[0];
+        save(
+            &self.data_dir,
+            PREFS_FILE_NAME,
+            &self.prefs,
+            known,
+            read,
+            write,
+        )
     }
 
     /// Encrypts [`Self::secrets`] with `AES-256-GCM` and writes `vault.enc` atomically (`0600` on
     /// Unix).
     pub fn save_secrets(&self) -> VaultResult<()> {
-        let plaintext = serde_json::to_vec(&self.secrets)?;
-        let ciphertext = encrypt_blob(&self.key, &plaintext)?;
-        atomic_write(&self.data_dir.join(SECRETS_FILE_NAME), &ciphertext, true)?;
-        Ok(())
+        let read = |raw: &[u8]| Ok(serde_json::from_slice(&decrypt_blob(&self.key, raw)?)?);
+        let write = |all: &Value| {
+            let ciphertext = encrypt_blob(&self.key, &serde_json::to_vec(all)?)?;
+            atomic_write(&self.data_dir.join(SECRETS_FILE_NAME), &ciphertext, true)
+        };
+        let known = &mut self.known.lock()[1];
+        save(
+            &self.data_dir,
+            SECRETS_FILE_NAME,
+            &self.secrets,
+            known,
+            read,
+            write,
+        )
     }
 
     /// Persists both `prefs.json` and `vault.enc`.
@@ -443,15 +478,13 @@ impl ClientVault {
         self.save_all()
     }
 
-    /// An id for a new host, which neither a kept host nor a kept login has.
-    #[must_use]
-    pub fn free_host_id(&self) -> String {
-        let taken = |id: &String| {
-            self.prefs.saved_hosts.iter().any(|host| host.id == *id)
-                || self.secrets.host_auth.contains_key(id)
-        };
-        let mut ids = (1..).map(|n: usize| format!("host-{n}"));
-        ids.find(|id| !taken(id)).unwrap_or_default()
+    /// An id for a new host or workspace. Another running client makes some too, and a login kept
+    /// under one of both would be sent to the other's server, so it is not counted.
+    pub fn free_id() -> VaultResult<String> {
+        let mut id = [0; 16];
+        lc_rand::fill(&mut id)
+            .map_err(|_| VaultError::Crypto("no random numbers for an id".to_owned()))?;
+        Ok(format!("{:032x}", u128::from_be_bytes(id)))
     }
 
     /// Forgets a host, what signs in to it, and what the user let it do unasked.
@@ -519,6 +552,8 @@ impl ClientVault {
 pub struct FilePinStore {
     path: PathBuf,
     pins: RwLock<BTreeMap<String, String>>,
+    /// What they were as this program last read or wrote them.
+    known: Mutex<Value>,
 }
 
 impl FilePinStore {
@@ -536,6 +571,7 @@ impl FilePinStore {
         })?;
         Ok(Self {
             path,
+            known: Mutex::new(serde_json::to_value(&pins)?),
             pins: RwLock::new(pins),
         })
     }
@@ -562,12 +598,12 @@ impl FilePinStore {
     }
 
     fn flush(&self) -> VaultResult<()> {
-        let bytes = {
-            let guard = self.pins.read();
-            serde_json::to_vec_pretty(&*guard)?
-        };
-        atomic_write(&self.path, &bytes, false)?;
-        Ok(())
+        let read = |raw: &[u8]| Ok(serde_json::from_slice(raw)?);
+        let write = |all: &Value| atomic_write(&self.path, &serde_json::to_vec_pretty(all)?, false);
+        let folder = self.path.parent().unwrap_or(Path::new("."));
+        let name = self.path.file_name().unwrap_or_default();
+        let pins = self.pins.read().clone();
+        save(folder, name, &pins, &mut self.known.lock(), read, write)
     }
 }
 
@@ -595,6 +631,32 @@ impl TlsPinStore for FilePinStore {
 }
 
 /// Loads an existing 32-byte key from `path` or generates and persists a new random key.
+/// Writes `ours` to a file of `folder`, with what another running client made of it since it was
+/// `known`.
+fn save<T: Serialize + DeserializeOwned>(
+    folder: &Path,
+    name: impl AsRef<Path>,
+    ours: &T,
+    known: &mut Value,
+    read: impl FnOnce(&[u8]) -> VaultResult<T>,
+    write: impl FnOnce(&Value) -> VaultResult<()>,
+) -> VaultResult<()> {
+    // Held until this returns. Where the file system knows no locks it is as good as alone.
+    let lock = fs::File::create(folder.join(LOCK_FILE_NAME)).ok();
+    if let Some(lock) = &lock {
+        let _ = lock.lock();
+    }
+    let ours = serde_json::to_value(ours)?;
+    let theirs = fs::read(folder.join(name)).ok();
+    let theirs = theirs.and_then(|raw| serde_json::to_value(read(&raw).ok()?).ok());
+    match theirs {
+        Some(theirs) => write(&merged(known, &ours, &theirs))?,
+        None => write(&ours)?,
+    }
+    *known = ours;
+    Ok(())
+}
+
 /// What a file of the vault holds, or nothing where there is none. One that cannot be made sense of,
 /// as after a crash or from a later version, is put aside, so that the program starts all the same.
 fn read_or_begin<T: Default>(
@@ -794,9 +856,9 @@ mod tests {
         }
     }
 
-    fn host(vault: &ClientVault, url: &str) -> SavedHost {
+    fn host(url: &str) -> SavedHost {
         SavedHost {
-            id: vault.free_host_id(),
+            id: ClientVault::free_id().expect("an id"),
             name: url.to_owned(),
             url: url.to_owned(),
             transport: TransportKind::WebSockets,
@@ -816,27 +878,28 @@ mod tests {
     fn a_new_host_takes_neither_the_place_nor_the_login_of_another() {
         let dir = TempDirGuard::new("numbers");
         let mut vault = ClientVault::open(&dir.0).expect("open vault");
-        for name in ["one", "two", "three"] {
-            let new = host(&vault, name);
+        let ids = ["one", "two", "three"].map(|name| {
+            let new = host(name);
+            let id = new.id.clone();
             vault.upsert_host(new, Some(login(name))).expect("keep");
-        }
-        // As many hosts as the last one's number says, less one
-        vault.remove_host("host-1").expect("remove");
-        let four = host(&vault, "four");
+            id
+        });
+        vault.remove_host(&ids[0]).expect("remove");
+        let four = host("four");
         let id = four.id.clone();
         vault.upsert_host(four, None).expect("keep");
         let urls: Vec<_> = vault.prefs.saved_hosts.iter().map(|h| &h.url).collect();
         assert_eq!(urls, ["two", "three", "four"]);
         assert_eq!(vault.host_auth(&id), AuthConfig::None);
-        assert_eq!(vault.host_auth("host-2"), login("two"));
-        assert_eq!(vault.host_auth("host-3"), login("three"));
+        assert_eq!(vault.host_auth(&ids[1]), login("two"));
+        assert_eq!(vault.host_auth(&ids[2]), login("three"));
     }
 
     #[test]
     fn a_host_moved_to_another_server_loses_its_login() {
         let dir = TempDirGuard::new("moved");
         let mut vault = ClientVault::open(&dir.0).expect("open vault");
-        let mut desk = host(&vault, "https://desk.example");
+        let mut desk = host("https://desk.example");
         let id = desk.id.clone();
         vault
             .upsert_host(desk.clone(), Some(login("desk")))
@@ -850,12 +913,52 @@ mod tests {
     }
 
     #[test]
+    fn two_running_clients_keep_what_either_saved_and_no_login_goes_to_the_others_host() {
+        let dir = TempDirGuard::new("two");
+        let mut one = ClientVault::open(&dir.0).expect("open vault");
+        let mut two = ClientVault::open(&dir.0).expect("open vault");
+        let pins = |vault: &ClientVault| vault.open_pin_store().expect("the pins");
+        let (pins_one, pins_two) = (pins(&one), pins(&two));
+        let (desk, lab) = (host("https://desk.example"), host("https://lab.example"));
+        two.upsert_host(lab.clone(), None).expect("keep");
+        one.upsert_host(desk.clone(), Some(login("desk")))
+            .expect("keep");
+        pins_one.set_pin("desk.example:443", "sha256:1".to_owned());
+        pins_two.set_pin("lab.example:443", "sha256:2".to_owned());
+        two.prefs.theme_dark = !two.prefs.theme_dark;
+        two.save_prefs().expect("saved");
+        one.save_prefs().expect("saved");
+
+        let vault = ClientVault::open(&dir.0).expect("open it again");
+        let hosts = vault.prefs.saved_hosts.iter();
+        let mut logins: Vec<_> = hosts
+            .map(|host| (host.url.as_str(), vault.host_auth(&host.id)))
+            .collect();
+        logins.sort_by_key(|(url, _)| *url);
+        assert_eq!(
+            logins,
+            [
+                ("https://desk.example", login("desk")),
+                ("https://lab.example", AuthConfig::None)
+            ]
+        );
+        assert_eq!(vault.prefs.theme_dark, two.prefs.theme_dark);
+        assert_eq!(pins(&vault).snapshot().len(), 2);
+        one.remove_host(&desk.id).expect("removed");
+        two.save_all().expect("saved");
+        let vault = ClientVault::open(&dir.0).expect("open it again");
+        assert_eq!(vault.prefs.saved_hosts, [lab], "what one forgot is gone");
+        assert!(vault.secrets.host_auth.is_empty());
+    }
+
+    #[test]
     fn a_removed_host_takes_its_login_with_it() {
         let dir = TempDirGuard::new("removed");
         let mut vault = ClientVault::open(&dir.0).expect("open vault");
-        let one = host(&vault, "one");
+        let one = host("one");
+        let id = one.id.clone();
         vault.upsert_host(one, Some(login("one"))).expect("keep");
-        vault.remove_host("host-1").expect("remove");
+        vault.remove_host(&id).expect("remove");
         let vault = ClientVault::open(&dir.0).expect("open it again");
         assert!(vault.prefs.saved_hosts.is_empty());
         assert!(vault.secrets.host_auth.is_empty());
@@ -867,8 +970,7 @@ mod tests {
         let mut vault = ClientVault::open(&dir.0).expect("open vault");
         let left = login("left");
         vault.secrets.host_auth.insert("host-1".to_owned(), left);
-        assert_eq!(vault.free_host_id(), "host-2");
-        let mut new = host(&vault, "new");
+        let mut new = host("new");
         new.id = "host-1".to_owned();
         vault.upsert_host(new, None).expect("keep");
         assert_eq!(vault.host_auth("host-1"), AuthConfig::None);

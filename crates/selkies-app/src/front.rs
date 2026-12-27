@@ -2517,11 +2517,11 @@ impl FrontController {
                     };
                     match payload.into_server_profile("SealSkin") {
                         Ok(profile) => {
+                            let Ok(id) = ClientVault::free_id() else {
+                                return;
+                            };
                             let record = SealSkinProfileRecord {
-                                id: format!(
-                                    "sealskin-{}",
-                                    self.vault.prefs.sealskin_profiles.len() + 1
-                                ),
+                                id,
                                 name: profile.name.clone(),
                                 url: profile.url.clone(),
                                 auth_kind,
@@ -2895,16 +2895,19 @@ impl FrontController {
         if save {
             let id = known
                 .as_ref()
-                .map_or_else(|| self.vault.free_host_id(), |host| host.id.clone());
-            let host = SavedHost {
-                id,
-                name: word("name"),
-                url: url.clone(),
-                transport,
-                tls_fingerprint: pinned.clone(),
-                last_connected_ms: known.and_then(|host| host.last_connected_ms),
-            };
-            if let Err(err) = self.vault.upsert_host(host, Some(auth.clone())) {
+                .map_or_else(ClientVault::free_id, |host| Ok(host.id.clone()));
+            let kept = id.and_then(|id| {
+                let host = SavedHost {
+                    id,
+                    name: word("name"),
+                    url: url.clone(),
+                    transport,
+                    tls_fingerprint: pinned.clone(),
+                    last_connected_ms: known.and_then(|host| host.last_connected_ms),
+                };
+                self.vault.upsert_host(host, Some(auth.clone()))
+            });
+            if let Err(err) = kept {
                 self.ui
                     .state
                     .push_toast(ToastLevel::Error, err.to_string(), 5_000);
@@ -3628,9 +3631,9 @@ impl FrontController {
                     .saved_hosts
                     .iter()
                     .any(|h| h.url == endpoint);
-                if !already_saved {
+                if let Some(id) = ClientVault::free_id().ok().filter(|_| !already_saved) {
                     let host = SavedHost {
-                        id: self.vault.free_host_id(),
+                        id,
                         name: endpoint.clone(),
                         url: endpoint.clone(),
                         transport: self.ui.state.snapshot.transport,
