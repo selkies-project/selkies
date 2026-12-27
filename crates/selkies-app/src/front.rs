@@ -1212,16 +1212,24 @@ impl FrontController {
 
     /// Configures a live [`SealSkinClient`] from `config`, refreshes the catalog and running
     /// sessions asynchronously, and immediately launches `config.launch_app_id` if specified.
+    ///
+    /// Where `config` brings no key, the workspace kept for the same server is opened with its own.
     pub fn configure_sealskin(&mut self, config: SealSkinLaunchConfig) {
-        match self.build_sealskin_profile(&config) {
+        let kept = self.kept_workspace(&config);
+        let built = match &kept {
+            Some(saved) => profile_of(saved, self.vault.sealskin_secret(&saved.id))
+                .map(|profile| (profile, saved.auth_kind, None)),
+            None => self.build_sealskin_profile(&config),
+        };
+        match built {
             Ok((profile, auth_kind, secret_to_store)) => {
-                let record = SealSkinProfileRecord {
+                let record = kept.unwrap_or_else(|| SealSkinProfileRecord {
                     id: "cli-sealskin".to_owned(),
                     name: profile.name.clone(),
                     url: profile.url.clone(),
                     auth_kind,
                     tls_fingerprint: profile.tls_fingerprint.clone(),
-                };
+                });
                 let _ = self.vault.upsert_sealskin_profile(record, secret_to_store);
                 let server_url = profile.url.clone();
                 self.activate_sealskin_profile(
@@ -1238,6 +1246,18 @@ impl FrontController {
         }
         self.sealskin_launch = Some(config);
         self.ui.mark_dirty();
+    }
+
+    /// The workspace used last on the server `config` names, where that brings no key and one is
+    /// kept.
+    fn kept_workspace(&self, config: &SealSkinLaunchConfig) -> Option<SealSkinProfileRecord> {
+        if config.app_key.is_some() || config.key_file.is_some() {
+            return None;
+        }
+        let profiles = self.vault.prefs.sealskin_profiles.iter().rev();
+        let mut there = profiles.filter(|saved| same_server(&saved.url, &config.server_url));
+        let kept = there.find(|saved| self.vault.sealskin_secret(&saved.id).is_some());
+        kept.cloned()
     }
 
     /// Opens the workspace used last again, with the key kept for it.
@@ -5973,6 +5993,54 @@ mod tests {
             let request = asked_for(&asked, "/api/launch/");
             assert!(request.contains(route), "{request}");
         }
+    }
+
+    #[test]
+    fn a_link_to_a_kept_workspace_opens_it_with_its_key() {
+        let dir = TempDirGuard::new("link-kept");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        let (address, asked) = asked_server();
+        let saved = SealSkinProfileRecord {
+            id: "mine".to_owned(),
+            name: "Mine".to_owned(),
+            url: address.clone(),
+            auth_kind: SealSkinAuthKind::ApplicationKey,
+            tls_fingerprint: None,
+        };
+        let key = SealSkinSecret {
+            app_key: Some("ssk_mine_secret123".to_owned()),
+            key_file_path: None,
+            key_file_payload: None,
+        };
+        let kept = vault.upsert_sealskin_profile(saved.clone(), Some(key));
+        kept.expect("kept");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let mut follow = |server_url: String| {
+            front.open_link(Linked::SealSkin(SealSkinLaunchConfig {
+                server_url,
+                ..SealSkinLaunchConfig::default()
+            }));
+            let _ = front.poll_session_events();
+            assert!(front.ui.state.link.is_some(), "it is asked about");
+            front.handle_ui_input(&UiInput::Use {
+                id: "link:open".to_owned(),
+            });
+            front.vault.prefs.sealskin_profiles.clone()
+        };
+        let kept = follow(address);
+        assert!(asked_for(&asked, "/api/").contains("ssk_mine_secret123"));
+        // It is still the one the next start opens.
+        assert_eq!(kept, std::slice::from_ref(&saved));
+
+        // Another server is told nothing of the key.
+        let (other, asked) = asked_server();
+        assert_eq!(follow(other).len(), 2);
+        assert!(!asked_for(&asked, "/api/").contains("ssk_"));
     }
 
     #[test]
