@@ -42,8 +42,8 @@
 //! the prompt from every page (`closed`). The private folders sit under the runtime
 //! directory, else the user's state directory, a folder per dialog readable by this user alone.
 //! A cancelled dialog's folder goes at once, a save's once the page has taken its file or
-//! [`ANSWER_TIMEOUT`] after it was accepted, and an open's, which its application may read at any
-//! time, when the next run starts ([`clear_earlier_runs`]).
+//! [`ANSWER_TIMEOUT`] after it was accepted and last written to, and an open's, which its
+//! application may read at any time, when the next run starts ([`clear_earlier_runs`]).
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
@@ -464,11 +464,21 @@ pub fn clear_earlier_runs() {
     remove_folder(&dialogs_root());
 }
 
-/// Drop a save that was never written or never fetched: its watcher, entry, and folder.
+/// Drop a save that was never finished or never fetched: its watcher, entry, and folder.
 fn expire_save(id: &str) {
     if let Some(saving) = BROKER.lock().saving.remove(id) {
         remove_folder(&saving.folder);
     }
+}
+
+/// How much longer a save's folder is kept: [`ANSWER_TIMEOUT`] from the last write to a file in it,
+/// so that a download may take as long as it does. No longer where nothing is there.
+fn kept(folder: &Path) -> Duration {
+    let files = folder.read_dir().into_iter().flatten().flatten();
+    let written = files.filter_map(|file| file.metadata().ok()?.modified().ok());
+    written.max().map_or(Duration::ZERO, |last| {
+        ANSWER_TIMEOUT.saturating_sub(last.elapsed().unwrap_or_default())
+    })
 }
 
 /// Announce a dialog: its id, the receiver its answer arrives on, and the runtime that waits for
@@ -777,9 +787,13 @@ fn watch_save(id: &str, folder: &Path, name: &str) {
         },
     );
     if let Some(runtime) = BROKER.lock().runtime.clone() {
-        let id = id.to_string();
+        let (id, folder) = (id.to_string(), folder.to_path_buf());
         runtime.spawn(async move {
-            tokio::time::sleep(ANSWER_TIMEOUT).await;
+            let mut left = ANSWER_TIMEOUT;
+            while !left.is_zero() {
+                tokio::time::sleep(left).await;
+                left = kept(&folder);
+            }
             expire_save(&id);
         });
     }
@@ -965,6 +979,28 @@ mod tests {
             "a page may come back"
         );
         assert!(given_up(asked, Some(left), left + NO_PAGE_GRACE).is_some());
+    }
+
+    #[test]
+    fn a_save_is_kept_for_as_long_as_something_is_written_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        assert_eq!(kept(folder), Duration::ZERO, "nothing was written");
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let write = |name: &str, ago: Duration| {
+            let file = std::fs::File::create(folder.join(name)).unwrap();
+            let when = std::time::SystemTime::now() - ago;
+            file.set_modified(when).unwrap();
+        };
+        write("film.mkv", minutes(20));
+        assert_eq!(kept(folder), Duration::ZERO, "nor in the last minutes");
+        write("film.mkv.part", minutes(5));
+        let left = kept(folder);
+        assert!(
+            left <= minutes(10) && left > minutes(9),
+            "a download goes on beside the empty file: {left:?}"
+        );
+        assert_eq!(kept(&folder.join("taken")), Duration::ZERO);
     }
 
     #[test]
