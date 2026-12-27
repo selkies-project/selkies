@@ -80,7 +80,8 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a dialog waits with no controller page connected, which outlasts a page's reload.
 pub const NO_PAGE_GRACE: Duration = Duration::from_secs(20);
 /// How long an empty file that is alone in a save's folder waits for its content. Firefox leaves one
-/// so for up to 15 s while it asks a service about a small download, and until a slow server answers.
+/// so for up to 15 s, while it asks a service about a small download. It makes none before the
+/// server's answer comes in, however slow that is.
 const EMPTY_GRACE: Duration = Duration::from_secs(60);
 /// What a `file://` URI escapes of a path: all but the unreserved characters and the slashes.
 const URI_PATH: &AsciiSet = &NON_ALPHANUMERIC
