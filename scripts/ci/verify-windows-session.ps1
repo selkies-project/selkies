@@ -15,6 +15,8 @@
 #     connects: four fields of color stand in its picture, a click and keys
 #     arrive, also where one or both have a German keyboard, and a copy comes and
 #     goes. While the desktop stands still, the client leaves the processor alone.
+#   - A page sends a webcam, which a browser makes up, and another browser finds it
+#     as a camera of this computer, with the picture that was sent.
 #   - The server says in its log when Windows' firewall keeps other computers out,
 #     and when it does no longer.
 #
@@ -415,6 +417,37 @@ Assert ($busy -lt 0.05) ('the client takes {0:p1} of a processor and draws {1} f
     $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore)
     if ($sound) { Write-Host "::warning::this machine has $($sound.FriendlyName -join ', '), and sound was not tried" }
     else { Write-Host 'This machine has no sound device, so there was no sound to try' }
+}
+
+# --- the webcam ---
+
+Invoke-Part 'An application sees the webcam of a page' {
+    # Where a user lets applications have the camera; the switch for all users is the first
+    foreach ($hive in 'HKLM:', 'HKCU:') {
+        foreach ($name in 'webcam', 'webcam\NonPackaged') {
+            $key = "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$name"
+            $value = if (Test-Path $key) { (Get-Item $key).GetValue('Value') }
+            Write-Host "$hive $name is '$value'"
+            if ($value -eq 'Allow') { continue }
+            if (-not (Test-Path $key)) { New-Item -Force $key | Out-Null }
+            Set-ItemProperty $key Value Allow
+        }
+    }
+    & "$env:ProgramFiles\Selkies\selkies.exe" service uninstall
+    & "$env:ProgramFiles\Selkies\selkies.exe" service install --public --enable-https --webcam-enabled=true --webcam-on-start=true
+    Assert ($LASTEXITCODE -eq 0) 'the service is installed with a webcam'
+    Wait-For 'its page answers' 60 {
+        try { Invoke-WebRequest https://127.0.0.1:8080/ -SkipCertificateCheck -Headers @{ Authorization = "Basic $pair" } } catch { $null }
+    } | Out-Null
+    $env:WEBCAM_CHECK_USER, $env:WEBCAM_CHECK_PASSWORD = $user, $word
+    $browser = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+    & node.exe "$PSScriptRoot\windows-webcam.ts" $browser https://localhost:8080 'Selkies Virtual Camera' "$Out\webcam.png"
+    $end = $LASTEXITCODE
+    $said = @(Select-String -SimpleMatch 'webcam' "$state\server.log" -ErrorAction Ignore | ForEach-Object Line)
+    "the server says:", $said
+    $none = $said -match 'No webcam on this host: a camera for applications takes'
+    if ($none) { Write-Host "::warning::this Windows makes no camera, so the webcam was not tried: $($none[0])" }
+    else { Assert ($end -eq 0) 'the webcam of a page is a camera of this computer' }
 }
 
 # --- others, and the firewall ---

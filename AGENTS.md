@@ -109,7 +109,8 @@ so keep anything shaped like `<name>` or containing braces inside backticks.
   the `lib` modules it imports, the touch gamepad, and the build helpers Node runs with their types stripped
   (`tsconfig.node.json`); the site's `tsc` checks its scripts (`website/scripts`). The Node audits under
   `tests/tools` are TypeScript that Node runs with the types stripped, checked by their own project
-  (`tests/tools/tsconfig.json`) and held to the same lint rules; what they build to stand in for the browser is
+  (`tests/tools/tsconfig.json`), as is what a CI machine runs out of `scripts/ci`, and held to the same lint
+  rules; what they build to stand in for the browser is
   typed as a `StandIn` subset of the interface it stands in for (`tests/tools/stand_in.ts`) wherever one describes
   it, and crosses to that interface through `standIn` alone.
 - TypeScript and JavaScript: a `/** ... @module */` block after the license header is the module docblock;
