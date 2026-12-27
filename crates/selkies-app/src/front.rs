@@ -56,12 +56,14 @@ use selkies_sealskin::{
     LaunchUrlRequest, PairingPayload, ParsedKeyFile, SealSkinClient, SealSkinError, ServerProfile,
     SessionInfo, Uploaded, homes, homes::Home, parse_pairing_payload,
 };
+use selkies_ui::act;
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
     SessionSnapshot, ShellPolicy, StreamKind, TelemetrySnapshot, TransportKind, UI_ABI_VERSION,
     UiCommand, UiShellId, ViewerGrants,
 };
 use selkies_ui::input::{DisplayMetrics, UiInput};
+use selkies_ui::panels::hub::typed_host;
 use selkies_ui::rules::seamless_key;
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
@@ -2965,6 +2967,32 @@ impl FrontController {
         });
     }
 
+    /// The name the form of a host gives the one at `endpoint`, which is its address where the form has
+    /// none or is another's.
+    fn typed_name(&self, endpoint: &str) -> String {
+        let name = self.ui.state.text("host:name").trim();
+        let typed = typed_host(&self.ui.state);
+        let is_it = typed["url"].as_str().map(shown) == Some(shown(endpoint));
+        let name = if is_it && !name.is_empty() {
+            name
+        } else {
+            endpoint
+        };
+        name.to_owned()
+    }
+
+    /// Writes the `http://` that `failure` asks for before an address that was typed without either
+    /// scheme, for the user to try. Where they wrote `https://` themselves it stays.
+    fn write_scheme(&mut self, failure: &Unopened) {
+        let typed = self.ui.state.text("host:url").trim().to_owned();
+        let is_it = !typed.contains("://") && shown(&format!("https://{typed}")) == failure.address;
+        if is_it && failure.says == Unopened::NO_TLS {
+            self.ui
+                .state
+                .set_text("host:url", &format!("http://{typed}"));
+        }
+    }
+
     /// Takes back why no session was opened: another try has said more.
     fn drop_failure(&mut self) {
         if let Some(id) = self.failure.take() {
@@ -3652,7 +3680,7 @@ impl FrontController {
                 if let Some(id) = ClientVault::free_id().ok().filter(|_| !already_saved) {
                     let host = SavedHost {
                         id,
-                        name: endpoint.clone(),
+                        name: self.typed_name(&endpoint),
                         url: endpoint.clone(),
                         transport: self.ui.state.snapshot.transport,
                         tls_fingerprint: None,
@@ -3665,6 +3693,7 @@ impl FrontController {
                         .saved_hosts
                         .clone_from(&self.vault.prefs.saved_hosts);
                 }
+                act::forget_host(&mut self.ui.state);
                 self.offer_to_keep_login(&endpoint);
                 true
             }
@@ -3679,6 +3708,7 @@ impl FrontController {
                 if let Some(tried) = tried.filter(|_| failure.wants_login) {
                     self.ask_login(&tried);
                 }
+                self.write_scheme(&failure);
                 self.ui.mark_dirty();
                 true
             }
@@ -5410,6 +5440,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use selkies_client_core::input::{GrabPreset, GrabShortcut};
+    use selkies_client_core::types::Unreached;
     use selkies_ui::input::ViewportPreset;
     use serde_json::json;
 
@@ -6630,6 +6661,62 @@ mod tests {
         assert_eq!((jw, jh), (8, 8));
         assert_eq!(jrgba.len(), 8 * 8 * 4);
         assert!(jrgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn what_was_typed_of_a_host_stays_until_its_session_opens() {
+        let dir = TempDirGuard::new("typed-host");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let fails = |front: &mut FrontController, address: &str, why| {
+            let err = ClientCoreError::Unreached {
+                why,
+                detail: String::new(),
+            };
+            let failure = Unopened::new(&err, address, &AuthConfig::None);
+            front.apply_session_update(SessionUpdate::ConnectionFailed(failure));
+        };
+        for (field, text) in [
+            ("host:url", "10.0.0.7:8080"),
+            ("host:name", "Workshop"),
+            ("host:user", "ann"),
+            ("host:password", "pw"),
+        ] {
+            front.ui.state.set_text(field, text);
+        }
+        let press = |front: &mut FrontController| {
+            let button = "hub:host:connect";
+            let mut commands = act::named(button, [0.0; 4], &mut front.ui.state);
+            match commands.pop() {
+                Some(UiCommand::HubSaveHost { host, .. }) => host,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(press(&mut front)["url"], "https://10.0.0.7:8080");
+        fails(&mut front, "https://10.0.0.7:8080", Unreached::Refused);
+        assert_eq!(front.ui.state.text("host:url"), "10.0.0.7:8080");
+        assert_eq!(front.ui.state.text("host:password"), "pw");
+
+        // A server without a certificate is a press away, unless its user wrote that it has one.
+        fails(&mut front, "https://10.0.0.7:8080", Unreached::SpeaksNoTls);
+        let again = press(&mut front);
+        assert_eq!(again["url"], "http://10.0.0.7:8080");
+        assert_eq!(again["password"], "pw");
+        front.ui.state.set_text("host:url", "https://10.0.0.7:8080");
+        fails(&mut front, "https://10.0.0.7:8080", Unreached::SpeaksNoTls);
+        assert_eq!(front.ui.state.text("host:url"), "https://10.0.0.7:8080");
+
+        front.ui.state.set_text("host:url", "http://10.0.0.7:8080");
+        let endpoint = "http://10.0.0.7:8080".to_owned();
+        front.apply_session_update(SessionUpdate::Connected { endpoint });
+        assert_eq!(front.vault.prefs.saved_hosts[0].name, "Workshop");
+        for field in ["host:url", "host:name", "host:user", "host:password"] {
+            assert_eq!(front.ui.state.text(field), "", "{field}");
+        }
     }
 
     /// Seamless mode is asked for once it can be had, over again on another connection or where a

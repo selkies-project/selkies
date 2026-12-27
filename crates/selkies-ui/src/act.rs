@@ -450,17 +450,16 @@ fn figures(state: &mut UiState, mode: StatsOverlayMode) -> Vec<UiCommand> {
     }]
 }
 
-/// Hands the host the host that was typed, to keep it, to open a session on it, or both.
+/// Hands the host the host that was typed, to keep it, to open a session on it, or both. What was
+/// typed stays in the form until the session is open: one that does not open is mostly the address's
+/// fault, and is tried again with the same password ([`forget_host`]).
 fn keep_host(state: &mut UiState, save: bool, connect: bool) -> Vec<UiCommand> {
     if state.text("host:url").trim().is_empty() {
         return Vec::new();
     }
     let host = typed_host(state);
-    state.set_text("host:password", "");
     if save {
-        for id in ["host:id", "host:url", "host:name", "host:user"] {
-            state.set_text(id, "");
-        }
+        forget_host(state);
         state.hub.active_tab = HubTab::DirectHosts;
     }
     vec![UiCommand::HubSaveHost {
@@ -468,6 +467,19 @@ fn keep_host(state: &mut UiState, save: bool, connect: bool) -> Vec<UiCommand> {
         save,
         connect,
     }]
+}
+
+/// Empties the form of a host.
+pub fn forget_host(state: &mut UiState) {
+    for id in [
+        "host:id",
+        "host:url",
+        "host:name",
+        "host:user",
+        "host:password",
+    ] {
+        state.set_text(id, "");
+    }
 }
 
 /// Does what a name with something after it stands for.

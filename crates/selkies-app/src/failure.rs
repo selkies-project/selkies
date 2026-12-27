@@ -27,6 +27,9 @@ pub struct Unopened {
 }
 
 impl Unopened {
+    /// The key of what is said of a server that speaks no TLS where it was asked to.
+    pub const NO_TLS: &str = "failure.noTls";
+
     /// What `err` is to a user who opened `endpoint` with `auth`.
     #[must_use]
     pub fn new(err: &ClientCoreError, endpoint: &str, auth: &AuthConfig) -> Self {
@@ -37,7 +40,7 @@ impl Unopened {
                 Unreached::NameNotFound => "failure.name",
                 Unreached::Refused => "failure.refused",
                 Unreached::NoAnswer => "failure.noAnswer",
-                Unreached::SpeaksNoTls => "failure.noTls",
+                Unreached::SpeaksNoTls => Self::NO_TLS,
                 Unreached::SpeaksNoHttp => "failure.noHttp",
                 Unreached::NotSelkies => "failure.notSelkies",
             },
