@@ -480,6 +480,9 @@ pub struct Session {
     /// The desktop's output is discarded rather than written to the launcher's own streams
     /// (`app_logs` off).
     pub quiet_desktop: bool,
+    /// What the session starts from here on gets SIGTERM when the thread that started it ends, so
+    /// that it does not outlast a process that was killed.
+    pub tied: bool,
     /// The quarantine's root and the settings daemons given service files of its own, until the
     /// session bus is up to show whether it reads them ([`Session::settings_daemons`]).
     settings: Option<(PathBuf, Vec<String>)>,
@@ -729,6 +732,7 @@ impl Session {
             requested_display,
             bundle,
             quiet_desktop: false,
+            tied: false,
             settings: None,
         }
     }
@@ -759,8 +763,12 @@ impl Session {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
         let keep = inherit.map(std::os::fd::AsRawFd::as_raw_fd);
+        let tied = self.tied;
         unsafe {
             command.pre_exec(move || {
+                if tied {
+                    follow_parent();
+                }
                 if setpgid(Pid::from_raw(0), Pid::from_raw(group)).is_err() {
                     setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
                 }
@@ -913,6 +921,19 @@ impl Session {
         if self.host && self.host_sound() {
             return true;
         }
+        let Some(server) = self.sound_server() else {
+            log("no sound server came up; the session has no audio");
+            return false;
+        };
+        if !self.host {
+            self.alsa_bridge(&server);
+        }
+        true
+    }
+
+    /// Starts the sound server [`Session::sound`] describes, which `PULSE_SERVER` of
+    /// [`Session::env`] names from then on; its program, or `None` where none came up.
+    pub fn sound_server(&mut self) -> Option<String> {
         let own = self.runtime_dir.join("pulse/native");
         let manager = ["wireplumber", "pipewire-media-session"]
             .into_iter()
@@ -988,13 +1009,9 @@ impl Session {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             log(&format!("{server} serves the session's audio"));
-            if !self.host {
-                self.alsa_bridge(&server);
-            }
-            return true;
+            return Some(server);
         }
-        log("no sound server came up; the session has no audio");
-        false
+        None
     }
 
     /// Make ALSA's PulseAudio plugin the default device of the session's ALSA applications,
@@ -1542,8 +1559,48 @@ impl Session {
         }
     }
 
+    /// Ends what this session started and nothing else, for a process that is no launcher and may
+    /// have children of its own, or its caller's: [`Session::stop`] takes every child of the
+    /// process for one of the session's.
+    ///
+    /// A child is signalled only while it is not collected, which keeps its number, and its
+    /// group's, from naming a stranger; the group goes with it, for what the child started there.
+    pub fn stop_started(&mut self) {
+        let mut held = Vec::new();
+        for child in &mut self.children {
+            if exited(child).is_none() {
+                held.push(Pid::from_raw(child.id() as i32));
+            }
+        }
+        let signal = |signal: Signal| {
+            for pid in &held {
+                let _ = kill(*pid, signal);
+                if let Ok(group) = getpgid(Some(*pid))
+                    && self.groups.contains(&group.as_raw())
+                {
+                    let _ = killpg(group, signal);
+                }
+            }
+        };
+        let runs = |pid: &Pid| {
+            let look = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+            matches!(waitid(Id::Pid(*pid), look), Ok(WaitStatus::StillAlive))
+        };
+        signal(Signal::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while held.iter().any(runs) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        signal(Signal::SIGKILL);
+        for child in &mut self.children {
+            let _ = child.wait();
+        }
+        self.remove_runtime_dir();
+    }
+
     /// Selkies first, so its capture closes before its display, then the session's process
-    /// groups and whatever left them, and a runtime directory made for the session.
+    /// groups and whatever left them, every child of the process among it, and a runtime
+    /// directory made for the session.
     pub fn stop(&mut self) {
         if let Some(index) = self.selkies {
             let child = &mut self.children[index];
@@ -1570,6 +1627,10 @@ impl Session {
             let _ = child.wait();
         }
         self.reap();
+        self.remove_runtime_dir();
+    }
+
+    fn remove_runtime_dir(&self) {
         if self.runtime_kind == RuntimeDir::Temporary {
             let _ = fs::remove_dir_all(&self.runtime_dir);
         }
@@ -2958,6 +3019,43 @@ mod tests {
             !runtime_dir.exists(),
             "the runtime directory goes with the session"
         );
+    }
+
+    /// Beside other tests' children, which it leaves alone.
+    #[test]
+    fn what_a_session_started_ends_without_the_other_children_of_the_process() {
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut over = Command::new("true").spawn().unwrap();
+        let mut session = Session::new_in(None, Env::new()).unwrap();
+        // One that has a helper, and one that does not listen.
+        let helper = session.runtime_dir.join("helper");
+        let deaf = session.runtime_dir.join("deaf");
+        let path = Env::from([("PATH".to_string(), std::env::var("PATH").unwrap())]);
+        for (script, ready) in [
+            ("sleep 60 & echo $! > $0.new; mv $0.new $0; wait", &helper),
+            ("trap '' TERM; echo > $0; sleep 60", &deaf),
+        ] {
+            let ready = ready.to_str().unwrap();
+            let argv = argv(&["sh", "-c", script, ready]);
+            session
+                .spawn(&argv, Some(&path), None, None, false)
+                .unwrap();
+        }
+        wait_for(|| helper.exists() && deaf.exists(), 10, "the two", None).unwrap();
+        let helper: i32 = fs::read_to_string(&helper).unwrap().trim().parse().unwrap();
+        session.stop_started();
+        assert!(session.children.iter_mut().all(|c| exited(c).is_some()));
+        assert!(!session.runtime_dir.exists());
+        let gone = || {
+            fs::read_to_string(format!("/proc/{helper}/stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        };
+        wait_for(gone, 5, "the helper's end", None).unwrap();
+
+        assert!(exited(&mut other).is_none(), "it is not the session's");
+        assert!(over.wait().unwrap().success(), "nor is its end");
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

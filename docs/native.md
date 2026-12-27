@@ -221,7 +221,7 @@ qemu-system-x86_64 -enable-kvm -machine q35 -m 4G -device virtio-vga-gl \
     -display dbus,p2p=yes,gl=on,audiodev=guest-audio \
     -qmp unix:/run/user/$UID/qemu-qmp.sock,server=on,wait=off \
     -device qemu-xhci -device usb-tablet -device usb-kbd disk.qcow2 &
-selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --basic-auth-password=mypasswd
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --basic-auth-password=mypasswd
 ```
 
 [Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the devices for the agent and the webcam, libvirt, containers, and Windows guests. A machine that offers its screen over VNC alone, such as the console of a hosted one, is streamed with [`--vnc-url`](usage.md#another-machines-screen).

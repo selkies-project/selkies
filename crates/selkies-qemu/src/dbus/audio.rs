@@ -1184,7 +1184,7 @@ fn stop_child(child: &SharedChild) {
 }
 
 /// Captures PulseAudio PCM into `microphone` while the guest records, in the format it does, until
-/// shutdown. A missing or failing `parec` is retried without affecting display or playback.
+/// shutdown. A missing or failing `pacat` is retried without affecting display or playback.
 pub async fn run_microphone(
     config: &Config,
     microphone: Arc<Microphone>,
@@ -1245,7 +1245,7 @@ where
                     continue;
                 }
                 warned &= !heard;
-                failed = (!heard).then(|| "parec ended at once".to_owned());
+                failed = (!heard).then(|| "pacat ended at once".to_owned());
             }
         }
         if let Some(error) = failed
@@ -1313,8 +1313,9 @@ fn spawn_capture(
     source: Option<String>,
     format: PcmFormat,
 ) -> Result<(tokio::process::ChildStdout, tokio::process::Child), String> {
-    let mut command = tokio::process::Command::new("parec");
+    let mut command = tokio::process::Command::new("pacat");
     command.args([
+        "--record".to_owned(),
         "--raw".to_owned(),
         format!("--format={}", format.pulse_name()),
         format!("--rate={}", format.rate),
@@ -1336,8 +1337,8 @@ fn spawn_capture(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| format!("start parec: {error}"))?;
-    let output = child.stdout.take().ok_or("parec has no output")?;
+        .map_err(|error| format!("start pacat: {error}"))?;
+    let output = child.stdout.take().ok_or("pacat has no output")?;
     Ok((output, child))
 }
 

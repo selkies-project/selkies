@@ -76,6 +76,8 @@ pub struct DetectedCapabilities {
     pub graphic_consoles: u32,
     pub audio_out: bool,
     pub audio_in: bool,
+    /// Why the sound a virtual machine has is not played, though it was asked for.
+    pub mute: Option<&'static str>,
     pub clipboard: bool,
     pub webcam: bool,
     /// Whether the bridge is the peer of the guest's agent, for pictures and files.
@@ -103,6 +105,7 @@ pub async fn resolve_capabilities(
             graphic_consoles: request.consoles,
             audio_out,
             audio_in: audio_out && request.microphone,
+            mute: None,
             clipboard: request.clipboard,
             webcam: false,
             agent: false,
@@ -114,17 +117,13 @@ pub async fn resolve_capabilities(
 
     let probe = dbus::probe(transport, request.wait_for_qemu, request.consoles, shutdown).await?;
 
-    let pulse_ok = if request.audio_mode == AudioMode::Pulse && probe.has_audio {
-        let missing = missing_for_sound(request.pulse_server.as_deref()).await;
-        if let Some(missing) = missing {
-            warn!(target: "audio", "the guest's sound is not played: {missing}");
-        }
-        missing.is_none()
+    let sounds = request.audio_mode == AudioMode::Pulse && probe.has_audio;
+    let mute = if sounds {
+        missing_for_sound(request.pulse_server.as_deref()).await
     } else {
-        false
+        None
     };
-
-    let audio_out = request.audio_mode == AudioMode::Pulse && probe.has_audio && pulse_ok;
+    let audio_out = sounds && mute.is_none();
     let audio_in = audio_out && request.microphone;
 
     let clipboard = if probe.has_agent {
@@ -172,6 +171,7 @@ pub async fn resolve_capabilities(
         graphic_consoles: probe.graphic_consoles,
         audio_out,
         audio_in,
+        mute,
         clipboard,
         webcam: probe.has_webcam,
         agent: probe.has_agent,
@@ -183,7 +183,7 @@ pub async fn resolve_capabilities(
 
 /// What the guest's sound lacks to be played: `pactl`, which comes with `pacat`, or a PulseAudio or
 /// PipeWire-Pulse server that answers it within a short bound.
-async fn missing_for_sound(pulse_server: Option<&str>) -> Option<&'static str> {
+pub async fn missing_for_sound(pulse_server: Option<&str>) -> Option<&'static str> {
     let mut command = Command::new("pactl");
     command
         .arg("info")
@@ -345,6 +345,7 @@ mod tests {
             graphic_consoles: 1,
             audio_out: false,
             audio_in: false,
+            mute: None,
             clipboard: false,
             webcam: false,
             agent: false,
@@ -400,6 +401,7 @@ mod tests {
             graphic_consoles: 2,
             audio_out: true,
             audio_in: true,
+            mute: None,
             clipboard: true,
             webcam: true,
             agent: true,

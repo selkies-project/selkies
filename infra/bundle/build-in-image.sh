@@ -9,8 +9,8 @@
 # (crates/selkies/src/commands/bundle.rs reads it):
 #
 #   bin/selkies, bin/selkies-desktop
-#   libexec/selkies/  Xvfb, Xwayland, xkbcomp (xservers.sh), pulseaudio, dbus-daemon,
-#                     cups/, the print queue's scheduler (cups.sh)
+#   libexec/selkies/  Xvfb, Xwayland, xkbcomp (xservers.sh), pulseaudio, pacat, pactl,
+#                     dbus-daemon, cups/, the print queue's scheduler (cups.sh)
 #   lib/selkies/      the libraries those link that are not glibc's or the GPU
 #                     driver's, pulse/modules/, alsa-lib/, the ALSA plugin that
 #                     carries ALSA applications to PulseAudio (alsa-pulse.sh),
@@ -132,8 +132,9 @@ fi
 install -Dm755 "${BUILD}/server-root/usr/bin/selkies" "${TREE}/bin/selkies"
 install -Dm755 "${BUILD}/server-root/usr/bin/selkies-desktop" "${TREE}/bin/selkies-desktop"
 
-# PulseAudio with the modules Selkies loads, and dbus-daemon
-install -m755 /usr/bin/pulseaudio "${TOOLCHAIN}/dbus/bin/dbus-daemon" "${TREE}/libexec/selkies/"
+# PulseAudio with the modules Selkies loads, its tools that carry a virtual
+# machine's sound, and dbus-daemon
+install -m755 /usr/bin/pulseaudio /usr/bin/pacat /usr/bin/pactl "${TOOLCHAIN}/dbus/bin/dbus-daemon" "${TREE}/libexec/selkies/"
 modules="$(dirname "$(find /usr/lib64 /usr/lib -name module-null-sink.so 2> /dev/null | head -n 1)")"
 for module in module-native-protocol-unix module-always-sink module-null-sink module-virtual-source; do
     install -m755 "${modules}/${module}.so" "${TREE}/lib/selkies/pulse/modules/"
@@ -302,7 +303,10 @@ for elf in "${LIBDIR}"/alsa-lib/*.so; do
     patchelf --set-rpath "\$ORIGIN/.." "${elf}"
     readelf -d "${elf}" | grep -qF "(RUNPATH)"
 done
-patchelf --force-rpath --set-rpath "\$ORIGIN/../../lib/selkies" "${TREE}/libexec/selkies/pulseaudio"
+for program in pulseaudio pacat pactl; do
+    patchelf --force-rpath --set-rpath "\$ORIGIN/../../lib/selkies" \
+        "${TREE}/libexec/selkies/${program}"
+done
 patchelf --force-rpath --set-rpath "\$ORIGIN/../../../../lib/selkies" \
     "${TREE}/libexec/selkies/cups/sbin/cupsd"
 patchelf --force-rpath --set-rpath "\$ORIGIN/../../../../../../lib/selkies" \

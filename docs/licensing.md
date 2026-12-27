@@ -159,7 +159,7 @@ program or library under its own license, unmodified but for the patches named:
 | OpenSSL libcrypto | Apache-2.0 | linked statically into the X servers for their SHA-1 (RENDER's glyph cache), from the pinned release, with the protocols and algorithms they do not use left out |
 | FreeType | FreeType License (FTL), or GPL-2.0-or-later | linked statically into the X servers, through which they open scalable core fonts; portions of this software are copyright © The FreeType Project (www.freetype.org), all rights reserved |
 | libglvnd (glibc bundles) | MIT-style | `libEGL`, `libGLdispatch`, `libGLES*`, `libOpenGL`, built from the pinned release, which hand every call to the host's driver |
-| PulseAudio | LGPL-2.1-or-later | the daemon and the modules a session loads, with its libraries, built from the pinned release |
+| PulseAudio | LGPL-2.1-or-later | the daemon, `pacat`, `pactl`, and the modules a session loads, with its libraries, built from the pinned release |
 | libsndfile | LGPL-2.1-or-later | linked statically into PulseAudio's shared `libpulsecommon`, without codecs of its own, from the pinned release (`crates/pcmflux/scripts/build-libpulse.sh`) |
 | libltdl | LGPL-2.1-or-later | `lib/selkies/libltdl.so.7`, built from the pinned libtool release, through which the PulseAudio daemon loads its modules |
 | alsa-plugins' PulseAudio plugin | LGPL-2.1-or-later | `lib/selkies/alsa-lib`, its PCM and control modules alone, built from the pinned release with `infra/bundle/patches/alsa` (`infra/bundle/alsa-pulse.sh`), which an application's own libasound loads; no alsa-lib is carried |

@@ -179,33 +179,28 @@ continues with display and input.
 
 `--audio-mode` selects:
 
-- `pulse` (default): lazy-starting, self-healing playback through `pacat` and
-  optional capture through `parec`, both found on `PATH`, the latter only while
-  the guest records. Guest mute and volume controls are applied in-stream, and
-  format changes or PulseAudio restarts respawn the helper cleanly. The sound
-  server itself is never started by this crate.
+- `pulse` (default): lazy-starting, self-healing playback and optional capture
+  through `pacat`, found on `PATH`, the latter only while the guest records.
+  Guest mute and volume controls are applied in-stream, and format changes or
+  PulseAudio restarts respawn the helper cleanly.
 - `stdout`: raw negotiated PCM bytes on standard output (not WAV).
 - `null`: consume playback without producing sound.
 - `off`: do not register audio listeners.
 
 ### Wiring audio into Selkies
 
-Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
-`output` (default `--audio-device-name output.monitor`) and optionally creates
-`output.SelkiesVirtualMic` for browser microphone uplink.
+Where no sound server answers on the host, `selkies qemu` runs one of its own,
+as `selkies session` does, and ends it with itself: the guest's sound reaches
+the browser with nothing to set up. The release's packages and bundle bring all
+it takes. A build of your own takes PulseAudio and its tools from the host: on
+Debian and Ubuntu, `sudo apt-get install pulseaudio pulseaudio-utils`.
 
-The host needs `pactl`, `pacat`, and `parec` and a sound server, which a server
-installation has not: on Debian and Ubuntu, `sudo apt-get install pulseaudio
-pulseaudio-utils`.
-
-1. Run a session PulseAudio daemon (`pulseaudio --start --exit-idle-time=-1`)
-   or headless PipeWire stack (`pipewire`, `wireplumber`, and `pipewire-pulse`
-   sharing an isolated `XDG_RUNTIME_DIR`).
-2. Create the `output` null sink if Selkies has not created it yet:
-   ```sh
-   pactl load-module module-null-sink sink_name=output rate=48000 channels=2
-   ```
-3. Point `selkies qemu` at the same `PULSE_SERVER` and pass `--audio-sink output`.
+It starts none where one answers, as on a desktop, or where `--audio-sink`,
+`--audio-source`, `--pulse-server`, or `PULSE_SERVER` names what to use, nor
+with `--attach`. Selkies captures the sink `output` there (`--audio-device-name
+output.monitor`), which it creates and makes the default as the first browser
+connects. `--audio-sink output` keeps the guest's sound off the host's speakers
+until then.
 
 With `--microphone` the guest records the browser's microphone, once it is
 turned on in the side menu. With `--microphone-on-start=demand` the browser is
@@ -259,7 +254,8 @@ starting the server via `selkies qemu --print-selkies-env`:
     attached.
   - Enables `SELKIES_AUDIO_ENABLED` and audio sidebar controls only when QEMU
     exposes `/org/qemu/Display1/Audio`, `--audio-mode pulse` is selected, and a
-    PulseAudio/PipeWire-Pulse server answers `pactl info`.
+    PulseAudio/PipeWire-Pulse server answers `pactl info`, in integrated mode
+    its own where the host has none.
   - Enables `SELKIES_MICROPHONE_ENABLED` only when audio is active and
     `--microphone` is requested.
   - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
@@ -328,22 +324,22 @@ Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +
 automatic capability-pruned dashboard profile):
 
 ```sh
-selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output \
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait \
   --basic-auth-password=mypasswd
 ```
 
 Open `http://localhost:8080` and sign in with your user name on the host and
 that password. The address answers on the host alone; for browsers on other
-machines add `--public --enable-https=true`. The guest's sound needs a sound
-server on the host, whose sink `--audio-sink` names: see
-[Wiring audio into Selkies](#wiring-audio-into-selkies). Without one the rest
-works, and the log says that the sound is not played.
+machines add `--public --enable-https=true`. On a host whose own sound server
+answers, such as a desktop, see
+[Wiring audio into Selkies](#wiring-audio-into-selkies). Where the sound cannot
+be played the rest works, and the log says why.
 
 The server asks for a login by default and does not start without a password.
 Pass any Selkies server flags right alongside (or after `--`), for example:
 
 ```sh
-selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output \
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait \
   --port 8080 --enable-basic-auth=false
 ```
 
@@ -374,14 +370,14 @@ The bus lets in root and the user QEMU runs as, whatever the socket's
 permissions say. For a VM of your own (`virsh -c qemu:///session`) that is you:
 
 ```sh
-selkies qemu --basic-auth-password=mypasswd --audio-sink output --dbus-addr \
+selkies qemu --basic-auth-password=mypasswd --dbus-addr \
   "unix:path=$(ls $XDG_RUNTIME_DIR/libvirt/qemu/run/dbus/*-my-vm-dbus.sock)"
 ```
 
 For one of the system (`qemu:///system`) it is root:
 
 ```sh
-sudo sh -c 'selkies qemu --basic-auth-password=mypasswd --audio-mode off \
+sudo sh -c 'selkies qemu --basic-auth-password=mypasswd \
   --runtime-dir /run/selkies-vm --dbus-addr \
   "unix:path=$(ls /run/libvirt/qemu/dbus/*-my-vm-dbus.sock)"'
 ```

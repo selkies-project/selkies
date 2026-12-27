@@ -62,8 +62,9 @@ Bridge options:
 
 In integrated mode (default), any other flags (or arguments after `--`) are forwarded to
 Selkies' streaming server (run `selkies --help` for server options). Audio stdout is raw
-negotiated PCM, not WAV. PulseAudio mode uses pacat and parec from PATH and never starts a
-sound server.
+negotiated PCM, not WAV. PulseAudio mode uses pacat and pactl from PATH. Where no sound server
+answers and none of --audio-sink, --audio-source, and --pulse-server is given, integrated mode
+runs one of its own; --attach starts none.
 ";
 
 /// How `selkies-qemu` reaches QEMU's `org.qemu.Display1` control endpoint.
