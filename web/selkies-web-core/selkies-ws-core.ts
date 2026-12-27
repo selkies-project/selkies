@@ -449,7 +449,8 @@ type ServerMessage =
 /** What the video worker posts to the page; `ack` alone answers a chunk the page handed it. */
 type VideoWorkerMessage = { ack?: boolean } & (
   | { type?: undefined }
-  | { type: 'error' | 'presented' | 'resumedFrame' | 'decoderError' }
+  | { type: 'error' | 'presented' | 'resumedFrame' }
+  | { type: 'decoderError'; gap?: boolean }
   | { type: 'needKeyframe'; reason: string }
   | { type: 'lostFrame'; id: number }
   | { type: 'decodePace'; fps: number | null }
@@ -2824,6 +2825,18 @@ function closeDecoder() {
   toldFormat = undefined; toldHardware = null;
 }
 
+// Tells the page of a decoder that failed, and whether it did past frames it was
+// not given (DecodeGate.hasGap). H.264 on WebKit's Linux ports goes through
+// GStreamer's avdec_h264 where nothing outranks it, which fails at the first frame
+// that predicts past others left out. It decodes the stream all the same, so what
+// it takes is a key frame, not another decoder.
+function decoderFailed() {
+  const gap = gate.hasGap() && decConfig.codec.startsWith('avc1')
+    && isSkiaWebKit(navigator.userAgent, navigator.platform);
+  closeDecoder();
+  self.postMessage({ type: 'decoderError', gap: gap });
+}
+
 function configureDecoder(codec, w, h, software, description) {
   closeDecoder();
   startWireStats();
@@ -2833,7 +2846,7 @@ function configureDecoder(codec, w, h, software, description) {
                                const at = statsOpen ? arrivalOf(f.timestamp) : NaN;
                                present(decConfig ? fitFrameToStream(f, decConfig.codedWidth, decConfig.codedHeight) : f, at);
                              },
-                             error: () => { closeDecoder(); self.postMessage({ type: 'decoderError' }); } });
+                             error: decoderFailed });
     // configure() is synchronous, so the next chunk decodes without an async gap and
     // an unsupported config surfaces via error(). The page owns the acceleration
     // preference; unset, the UA default takes a hardware decoder where there is one,
@@ -3584,6 +3597,12 @@ function ensureVideoWorker(): boolean {
       }
       if (m.type === 'decodePace') {
         followDecodePace(m.fps);
+        return;
+      }
+      if (m.type === 'decoderError' && m.gap) {
+        console.info('[VideoWorker] keyframe requested: the decoder failed past frames left out');
+        workerDecoderCodec = null; workerDecoderW = 0; workerDecoderH = 0;
+        requestKeyframe(true);
         return;
       }
       if (m.type === 'decoderError') {
@@ -5295,11 +5314,21 @@ const STRIPE_SOFT_ERROR_WINDOW_MS = 10000;
  * for a full-frame encoder and still healthy the error is handoff noise: the
  * stripe decoder is rebuilt on the next keyframe instead of escalating into
  * the fallback ladder, which closes the socket and reloads. A burst that keeps
- * repeating within the window still reaches the ladder.
+ * repeating within the window still reaches the ladder. A decoder that failed
+ * past frames left out, as the video worker's `decoderFailed` tells it, never
+ * does.
  * @param e The decoder error.
  * @param vncStripeYStart The stripe's row offset, which keys its decoder.
  */
 function handleStripeDecodeError(e: DOMException, vncStripeYStart: number): void {
+    const codec = vncStripeDecoders[vncStripeYStart]?.config?.codec;
+    if (pageGate.hasGap() && codec?.startsWith('avc1') && isVideoEncoder(currentEncoderMode)
+        && isSkiaWebKit(navigator.userAgent, navigator.platform)) {
+        console.info('[Selkies] keyframe requested: the decoder failed past frames left out');
+        dropStripeDecoder(vncStripeYStart);
+        requestKeyframe(true);
+        return;
+    }
     if (decodeInWorker && !workerDecodeFailed && isVideoEncoder(currentEncoderMode)) {
         const now = performance.now();
         const prev = stripeDecodeSoftErrors[vncStripeYStart];
@@ -5307,16 +5336,20 @@ function handleStripeDecodeError(e: DOMException, vncStripeYStart: number): void
         stripeDecodeSoftErrors[vncStripeYStart] = { count: soft, last: now };
         if (soft <= 12) {
             console.warn(`stripe decoder error on Y=${vncStripeYStart} (worker path healthy; soft ${soft}/12):`, e && e.name);
-            const info = vncStripeDecoders[vncStripeYStart];
-            if (info) {
-                try { info.decoder.close(); } catch (_) {}
-                delete vncStripeDecoders[vncStripeYStart];
-            }
+            dropStripeDecoder(vncStripeYStart);
             requestKeyframe();
             return;
         }
     }
     initiateFallback(e, `stripe_decoder_Y=${vncStripeYStart}`);
+}
+
+/** Closes a stripe's decoder; the row's next key frame builds another. */
+function dropStripeDecoder(vncStripeYStart: number): void {
+    const info = vncStripeDecoders[vncStripeYStart];
+    if (!info) return;
+    try { info.decoder.close(); } catch (_) {}
+    delete vncStripeDecoders[vncStripeYStart];
 }
 
 /**

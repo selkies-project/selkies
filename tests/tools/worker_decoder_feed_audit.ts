@@ -23,8 +23,11 @@
  * The worker's decoder, fed so, tells the page every second how many frames
  * it presented, as it does for the socket worker's feed: the page's no-output
  * watchdog reads that, and without it trips on a decoder that is presenting.
- * A decoder the fallback ladder rebuilds asks for its key frame even where the
- * stream stands refused, which the requests of a decoder waiting on one do not.
+ * Of a decoder that fails past frames it was not given, as H.264's does on
+ * WebKit's Linux ports, the page is told that a key frame is all it takes, and
+ * so of no other. A decoder the fallback ladder rebuilds asks for its key frame
+ * even where the stream stands refused, which the requests of a decoder waiting
+ * on one do not.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -154,8 +157,34 @@ for (const framing of ['annexb', 'avcc'] as const) {
         same(resized, ['config', 'key', 'request']), resized);
 }
 
-{
+/** The video worker over a stand-in for the engine's decoder. */
+interface Worker {
+  /** What it told the page, in order. */
+  posted: Record<string, unknown>[];
+  /** The ids of the frames its decoders were given, in order. */
+  given: number[];
+  /** Has it build a decoder for a 720p stream. */
+  configure: () => void;
+  /** Feeds it a frame that predicts from `reference`, or a key frame where it names itself. */
+  frame: (id: number, reference: number) => void;
+  /** Closes a second of its stream. */
+  second: () => void;
+}
+
+const CHROME = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', platform: 'Linux x86_64' };
+const WEBKIT = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15', platform: 'Linux x86_64' };
+
+/**
+ * The worker as the browser runs it, with a decoder built.
+ * @param navigator The engine it runs in.
+ * @param codec The codec of its stream.
+ * @param fails Whether the decoder fails at the frame `id`, `last` being the one it was given before.
+ * @returns The worker.
+ */
+function videoWorker(navigator: { userAgent: string; platform: string }, codec = CODEC,
+  fails: (id: number, last: number) => boolean = () => false): Worker {
   const posted: Record<string, unknown>[] = [];
+  const given: number[] = [];
   const ticks: Array<() => void> = [];
   const scope: Record<string, unknown> = {
     ArrayBuffer,
@@ -164,18 +193,28 @@ for (const framing of ['annexb', 'avcc'] as const) {
       static isConfigSupported(): Promise<{ supported: boolean }> { return Promise.resolve({ supported: true }); }
       state = 'unconfigured';
       decodeQueueSize = 0;
-      private readonly output: (frame: object) => void;
-      constructor(init: { output: (frame: object) => void }) { this.output = init.output; }
+      private last = 0;
+      private readonly init: { output: (frame: object) => void; error: (e: Error) => void };
+      constructor(init: { output: (frame: object) => void; error: (e: Error) => void }) { this.init = init; }
       configure(): void { this.state = 'configured'; }
-      decode(chunk: { timestamp: number }): void {
-        this.output({ format: 'I420', timestamp: chunk.timestamp, displayWidth: 1280, displayHeight: 720, close: (): void => undefined });
+      decode(chunk: { type: string; timestamp: number }): void {
+        const id = chunk.timestamp;
+        given.push(id);
+        if (chunk.type !== 'key' && fails(id, this.last)) {
+          this.state = 'closed';
+          this.init.error(new Error('Decode error'));
+          return;
+        }
+        this.last = id;
+        this.init.output({ format: 'I420', timestamp: id, displayWidth: 1280, displayHeight: 720, close: (): void => undefined });
       }
       reset(): void { this.state = 'unconfigured'; }
       close(): void { this.state = 'closed'; }
     },
     EncodedVideoChunk: class {
+      readonly type: string;
       readonly timestamp: number;
-      constructor(init: { timestamp: number }) { this.timestamp = init.timestamp; }
+      constructor(init: { type: string; timestamp: number }) { this.type = init.type; this.timestamp = init.timestamp; }
     },
     performance,
     setInterval: (fn: () => void): number => ticks.push(fn),
@@ -183,7 +222,7 @@ for (const framing of ['annexb', 'avcc'] as const) {
     setTimeout,
     clearTimeout,
     console,
-    navigator: { userAgent: '', platform: '' },
+    navigator,
   };
   const self: { postMessage: (m: Record<string, unknown>) => void; onmessage: ((e: { data: Record<string, unknown> }) => void) | null } = {
     postMessage: (m: Record<string, unknown>): void => { posted.push(m); },
@@ -192,14 +231,51 @@ for (const framing of ['annexb', 'avcc'] as const) {
   scope.self = self;
   vm.createContext(scope);
   new vm.Script(workerSource(readSource(CORE), 'VIDEO_WORKER_SRC'), { filename: 'video-worker.js' }).runInContext(scope);
-  self.onmessage?.({ data: { type: 'decoderConfig', codec: CODEC, codedWidth: 1280, codedHeight: 720, software: false, description: null } });
-  for (let id = 1; id <= 30; id++) {
-    self.onmessage?.({ data: { type: 'chunk', key: id === 1, data: new ArrayBuffer(8), timestamp: id, frameId: id, reference: id === 1 ? id : id - 1, at: NaN } });
-  }
-  for (const tick of ticks) tick();
-  const stats = posted.filter((m) => m.type === 'wireStats');
+  const configure = (): void => {
+    self.onmessage?.({ data: { type: 'decoderConfig', codec, codedWidth: 1280, codedHeight: 720, software: false, description: null } });
+  };
+  configure();
+  return {
+    posted, given, configure,
+    frame: (id: number, reference: number): void => {
+      self.onmessage?.({ data: { type: 'chunk', key: id === reference, data: new ArrayBuffer(8), timestamp: id, frameId: id, reference, at: NaN } });
+    },
+    second: (): void => { for (const tick of ticks) tick(); },
+  };
+}
+
+{
+  const w = videoWorker({ userAgent: '', platform: '' });
+  for (let id = 1; id <= 30; id++) w.frame(id, id === 1 ? 1 : id - 1);
+  w.second();
+  const stats = w.posted.filter((m) => m.type === 'wireStats');
   check('a decoder the page feeds reports the frames it presented each second, with no socket worker wired to it',
         stats.length === 1 && stats[0].presents === 30, stats);
+}
+
+// GStreamer's avdec_h264: a frame whose number does not follow the last one's fails it.
+const needsEvery = (id: number, last: number): boolean => id !== last + 1;
+
+for (const [what, engine, codec, gap, cured] of [
+  ['H.264 on WebKit\'s Linux ports, failing past frames left out', WEBKIT, CODEC, true, true],
+  ['the same decoder failing with none left out', WEBKIT, CODEC, false, false],
+  ['another codec\'s there', WEBKIT, 'hvc1.1.6.L93.B0', true, false],
+  ['another engine\'s', CHROME, CODEC, true, false],
+] as const) {
+  const w = videoWorker(engine, codec, gap ? needsEvery : (id): boolean => id === 5);
+  for (let id = 1; id <= 4; id++) w.frame(id, id === 1 ? 1 : id - 1);
+  // Frames 5 to 8 were left out on the way, and the encoder predicted past them.
+  w.frame(gap ? 9 : 5, 4);
+  const failures = w.posted.filter((m) => m.type === 'decoderError').map((m) => m.gap);
+  check(`${what}: the page is told ${cured ? 'that a key frame is all it takes' : 'of a decoder that failed'}`,
+        failures.length === 1 && failures[0] === cured, failures);
+  if (!cured) continue;
+  w.configure();
+  w.frame(10, 9);
+  w.frame(11, 11);
+  w.frame(12, 11);
+  check('a decoder built in its place starts from the key frame, not from what comes before it',
+        same(w.given.map(String), ['1', '2', '3', '4', '9', '11', '12']), w.given);
 }
 
 {
