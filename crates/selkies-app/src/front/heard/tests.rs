@@ -222,6 +222,16 @@ fn a_microphone_that_is_open_shows_and_can_be_closed() {
 }
 
 #[test]
+fn a_servers_last_words_are_said_as_its_own() {
+    let mut desk = Desk::new("last-words");
+    let words = "Your password has expired".to_owned();
+    desk.front
+        .apply_session_update(SessionUpdate::Notice(words));
+    let toast = desk.front.ui.state.toasts.last().expect("a notice");
+    assert!(toast.message.contains("host.example"), "{}", toast.message);
+}
+
+#[test]
 fn the_figures_are_asked_for_while_they_show() {
     let mut desk = Desk::new("figures");
     desk.front.ask_figures();

@@ -4065,7 +4065,11 @@ impl FrontController {
                 false
             }
             SessionUpdate::Notice(msg) => {
-                self.ui.state.push_toast(ToastLevel::Info, msg, 3000);
+                // The words may be the server's, which are not to pass for this program's.
+                let from = self.session.as_ref();
+                let from = from.map(|session| shown(&session.config.endpoint));
+                let words = from.map_or(msg.clone(), |from| format!("{from}: {msg}"));
+                self.ui.state.push_toast(ToastLevel::Info, words, 3000);
                 self.ui.mark_dirty();
                 true
             }
