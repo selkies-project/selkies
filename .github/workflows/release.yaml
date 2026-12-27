@@ -241,6 +241,15 @@ jobs:
     with:
       package_version: ${{ needs.check.outputs.version }}
 
+  # Its lints and tests, which the files of macOS wait for as those of the other systems do. They
+  # come after the programs: GitHub may have no second Mac for a run, and gives up on a job then.
+  client-macos-tests:
+    name: Native client on macOS, tests
+    needs: client-macos-programs
+    permissions:
+      contents: read
+    uses: ./.github/workflows/client-macos.yaml
+
   client-macos-programs:
     name: Native client on macOS
     needs: check
@@ -319,7 +328,7 @@ jobs:
 
   release:
     name: Publish the release
-    needs: [check, wheel, wheel-smoke, pixelflux-pcmflux-wheels, images, reference, windows, client, client-macos-programs, client-android]
+    needs: [check, wheel, wheel-smoke, pixelflux-pcmflux-wheels, images, reference, windows, client, client-macos-tests, client-macos-programs, client-android]
     # Every job before it has to have passed but `windows` and the native client's, whose files are
     # left out where they have not
     if: >-
@@ -435,7 +444,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
           CLIENT_LINUX: ${{ needs.client.outputs.linux }}
           CLIENT_WINDOWS: ${{ needs.client.outputs.windows }}
-          CLIENT_MACOS: ${{ needs.client-macos-programs.result }}
+          CLIENT_MACOS: ${{ needs.client-macos-programs.result == 'success' && needs.client-macos-tests.result || needs.client-macos-programs.result }}
           CLIENT_ANDROID: ${{ needs.client.outputs.android == 'failure' && 'failure' || needs.client-android.result }}
         run: source/scripts/ci/collect-client.sh client-artifacts release "${VERSION}"
       - name: List the checksums
