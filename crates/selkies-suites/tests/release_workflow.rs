@@ -448,17 +448,23 @@ fn sha256_hex(data: &[u8]) -> String {
 #[test]
 fn a_release_carries_its_deliverables_and_nothing_else() {
     let mut checks = Checks::new("release-assets");
-    let step =
-        step_script(&workflow("release.yaml"), "- name: Collect release files").unwrap_or_default();
+    let release = workflow("release.yaml");
+    let steps = [
+        "- name: Collect release files",
+        "- name: List the checksums",
+    ]
+    .map(|name| step_script(&release, name).unwrap_or_default());
+    let there = steps.iter().all(|step| !step.trim().is_empty());
     checks.check(
-        "the workflow still has the collect step this runs",
-        !step.trim().is_empty(),
+        "the workflow still has the collect and the checksums steps this runs",
+        there,
         "",
     );
-    if step.trim().is_empty() {
+    if !there {
         checks.finish("");
         return;
     }
+    let step = steps.join("\n");
     let delivered: Vec<String> = DELIVERED.iter().map(|(_, n)| (*n).to_owned()).collect();
     let (on_release, sums) = match released(&step, &delivered) {
         Ok(found) => found,
