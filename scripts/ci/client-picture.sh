@@ -15,14 +15,15 @@
 # verify-client-session.sh: "<field> <left> <top> <right> <bottom>" for each.
 #
 # `button` prints the middle of the first button of the notices in the picture's upper half,
-# "<x> <y>": the uppermost rows that are full of the accent color.
+# "<x> <y>": the uppermost rows that are full of the accent color. `answer` prints the same of the
+# button that a question in the middle of the picture proposes: the tallest such rows there.
 #
 # Usage: client-picture.sh hub <picture> <file with the program's log>
-#        client-picture.sh fields|button <picture>
+#        client-picture.sh fields|button|answer <picture>
 #   The picture is a BMP or what Android's `screencap` writes without -p.
 set -eu
 
-WHAT="${1:?usage: client-picture.sh hub|fields|button <picture> [<log>]}"
+WHAT="${1:?usage: client-picture.sh hub|fields|button|answer <picture> [<log>]}"
 PICTURE="${2:?names no picture}"
 
 # The number of $2 bytes at byte $1 of the picture. Both kinds and all runners are little-endian.
@@ -98,6 +99,24 @@ if [ "${WHAT}" = button ]; then
                 if (most > 20 && many[y] * 2 >= most) { n++; down += y; across += sum[y] / many[y] } else if (n) break
             }
             if (n) print int(across / n), int(down / n)
+        }'
+    exit
+fi
+
+if [ "${WHAT}" = answer ]; then
+    # The button runs from the accent's pink to its violet. So does the line along the question's upper
+    # edge, which is lower than any button.
+    rows "$((height / 4))" "$((height * 3 / 4))" 8 | awk '
+        $3 > 125 && $4 > 55 && $4 < 110 && $5 > 110 { many[$1]++; sum[$1] += $2 }
+        NR == 1 { from = $1 }
+        { last = $1 }
+        END {
+            for (y = from; y <= last + 8; y += 8) {
+                if (many[y] > 12) { n++; down += y; across += sum[y] / many[y]; continue }
+                if (n > best) { best = n; x = across / n; at = down / n }
+                n = down = across = 0
+            }
+            if (best > 2) print int(x), int(at)
         }'
     exit
 fi

@@ -9,7 +9,9 @@
 #   - the four fields stand in the client's picture, each in its place,
 #   - a tap in the middle of a field is a click at that place of the desktop,
 #   - text typed at the client arrives,
-#   - on Android, a word tapped on the system's keyboard, which composes it, arrives.
+#   - on Android, a word tapped on the system's keyboard, which composes it, arrives, and an
+#     application of the desktop is given the file its user picks in the system's own picker, and
+#     saves one where they say.
 # Each is said by itself, and the script fails if any is missing that is not named as pending.
 #
 # Where the client runs:
@@ -30,8 +32,8 @@
 #   SELKIES_SESSION_DISPLAYS  the numbers of the two X servers ("91 92")
 #   SELKIES_SESSION_PORT      the server's port (18480)
 #   SELKIES_SESSION_PENDING   what the client cannot do there yet, of "tap", "text", "away",
-#                             "copies", "keyboard", "full", "link", and "camera": tried all the same, and
-#                             a warning where it fails
+#                             "copies", "keyboard", "full", "link", "camera", and "files": tried all the
+#                             same, and a warning where it fails
 set -eu
 
 SERVER="${1:?usage: verify-client-session.sh <server program> <folder> android|x11 [<program>]}"
@@ -63,7 +65,7 @@ end() {
     [ -z "${volume}" ] || hdiutil detach -quiet -force "${volume}" || true
 }
 
-# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", "link", and "camera", failed, and with what: $2
+# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", "link", "camera", and "files", failed, and with what: $2
 fail() {
     case " ${SELKIES_SESSION_PENDING:-} " in
         *" $1 "*) echo "::warning::pending: $2" ;;
@@ -188,9 +190,26 @@ else
     sleep 2
     "${TOOLS}/x11_fields" "${DESK}" > "${OUT}/desktop.log" &
     started="${started} $!"
+    # A bus of its own, which starts no portal that is installed: the applications ask the server's
+    mkdir -p "${OUT}/files"
+    if [ "${WHERE}" = android ]; then
+        cat > "${OUT}/bus.conf" << EOF
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy>
+</busconfig>
+EOF
+        dbus-daemon --config-file="${OUT}/bus.conf" --nofork --print-address=1 > "${OUT}/bus" &
+        started="${started} $!"
+        sleep 1
+        DBUS_SESSION_BUS_ADDRESS="$(cat "${OUT}/bus")"
+        export DBUS_SESSION_BUS_ADDRESS
+    fi
     DISPLAY="${DESK}" "${SERVER}" --addr=127.0.0.1 --port="${PORT}" --mode=websockets --wayland=false \
         --encoder=h264enc --use-cpu=true --basic-auth-user=u --basic-auth-password=p \
-        --webcam-enabled=true --webcam-on-start=demand --webcam-socket-path="${OUT}" > "${OUT}/server.log" 2>&1 &
+        --webcam-enabled=true --webcam-on-start=demand --webcam-socket-path="${OUT}" \
+        --file-dialogs=true --file-manager-path="${OUT}/files" > "${OUT}/server.log" 2>&1 &
     started="${started} $!"
 fi
 waited=0
@@ -447,6 +466,135 @@ if [ "${WHERE}" = android ]; then
         echo "ok: the camera is asked for twice, and seen on the desktop: ${range}"
     fi
     adb logcat -d | grep -E 'camera (open|closed)|CameraService' | tail -n 20 || true
+
+    # Files: an application of the desktop asks for one, the client asks its user, and the system's
+    # picker gives it. The application prints the file's path, and ends with 1 where it got none.
+    asks() {
+        asked="${OUT}/asked-$1"
+        shift
+        rm -f "${asked}" "${asked}.end"
+        (
+            code=0
+            DISPLAY="${DESK}" GTK_USE_PORTAL=1 GDK_DEBUG=portals GTK_DEBUG=portals GTK_A11Y=none \
+                GSK_RENDERER=cairo timeout 180 zenity --file-selection "$@" > "${asked}" 2> "${asked}.log" || code=$?
+            echo "${code}" > "${asked}.end"
+        ) &
+        started="${started} $!"
+        # The question's own button leads to the picker
+        for _ in $(seq 10); do
+            sleep 2
+            look "${asked}-prompt"
+            button="$("${HERE}/client-picture.sh" answer "${asked}-prompt.raw")"
+            [ -z "${button}" ] || break
+        done
+        # shellcheck disable=SC2086  # the two numbers, one word each
+        [ -z "${button}" ] || tap ${button}
+        in_picker || fail files "the system's picker did not open for ${asked##*-}"
+    }
+    # What the system shows, an element a line
+    shown() {
+        adb shell uiautomator dump /sdcard/shown.xml > /dev/null 2>&1 || true
+        adb shell cat /sdcard/shown.xml | tr '>' '\n'
+    }
+    in_picker() {
+        for _ in $(seq 10); do
+            ! shown | grep -q 'package="com[^"]*documentsui"' || return 0
+            sleep 1
+        done
+        return 1
+    }
+    # Taps the first element that has $1, a pattern, and says whether there was one
+    tap_shown() {
+        at="$(shown | grep -iE "$1" | head -n 1 |
+            sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')"
+        [ -n "${at}" ] || return 1
+        # shellcheck disable=SC2086  # the four numbers, one word each
+        set -- ${at}
+        tap "$((($1 + $3) / 2))" "$((($2 + $4) / 2))"
+    }
+    # Waits for the application's end, and prints what it ended with, or nothing
+    ended() {
+        for _ in $(seq "$1"); do
+            [ ! -s "${asked}.end" ] || { cat "${asked}.end"; return; }
+            sleep 1
+        done
+    }
+
+    head -c 3000000 /dev/urandom > "${OUT}/picked.bin"
+    adb push "${OUT}/picked.bin" /sdcard/Download/picked.bin > /dev/null
+    adb shell content call --uri content://media --method scan_volume --arg external_primary > /dev/null 2>&1 || true
+    # Picks the file for an application that asks as $1, with zenity's options after it
+    opens() {
+        asks "$@"
+        tapped=
+        for step in 1 2 3 4 5 6; do
+            if tap_shown 'text="picked.bin"'; then
+                tapped=1
+                break
+            fi
+            # It may open on the files of late, where one that adb brought is not
+            [ "${step}" != 2 ] || { tap_shown 'content-desc="Show roots"' && sleep 2 && tap_shown 'text="Downloads"'; } || true
+            sleep 2
+        done
+        look "${OUT}/picker-$1"
+        code="$(ended 60)"
+        got="$(tail -n 1 "${asked}")"
+        if [ -z "${tapped}" ]; then
+            fail files "the file is not in the system's picker, for $1"
+        elif [ "${code}" = 0 ] && cmp "${OUT}/picked.bin" "${got}"; then
+            echo "ok: the file picked on the phone is the application's, whole, for $1: ${got##*/}"
+        else
+            fail files "the file picked for $1 did not reach the application: it ended with ${code:-nothing} and '${got}'"
+        fi
+    }
+    opens one
+    # As the interface's own panel asks for them
+    opens several --multiple
+
+    asks back
+    adb shell input keyevent KEYCODE_BACK
+    code="$(ended 20)"
+    if [ "${code}" = 1 ]; then
+        echo "ok: going back in the picker cancels the application's question"
+    else
+        fail files "after going back in the picker the application has: ${code:-no answer}"
+    fi
+
+    # The program's icon, pressed while the picker is open, leads back to the session
+    asks home
+    leave
+    sleep 3
+    back
+    code="$(ended 20)"
+    look "${OUT}/picker-home"
+    if [ "${code}" = 1 ]; then
+        echo "ok: leaving the picker for the program cancels the application's question"
+    else
+        fail files "after the picker was left for the program the application has: ${code:-no answer}"
+        adb shell input keyevent KEYCODE_BACK
+    fi
+
+    asks save --save --filename=report.txt
+    look "${OUT}/picker-save"
+    tap_shown 'resource-id="android:id/button1"' || tap_shown 'text="save"' || true
+    code="$(ended 30)"
+    to="$(tail -n 1 "${asked}")"
+    if [ "${code}" = 0 ] && [ -n "${to}" ]; then
+        printf 'written by the application' > "${to}.part"
+        mv "${to}.part" "${to}"
+    fi
+    got=
+    for _ in $(seq 15); do
+        got="$(adb shell 'cat /sdcard/Download/report*.txt' 2> /dev/null | tr -d '\r')"
+        [ -z "${got}" ] || break
+        sleep 2
+    done
+    if [ "${got}" = 'written by the application' ]; then
+        echo "ok: what the application saves is where the user said on the phone"
+    else
+        fail files "what the application saved, to '${to}' (${code:-no answer}), came to the phone as: '${got}'"
+    fi
+    adb logcat -d | grep -iE 'Picked|picker|no file can be picked|documentsui.*(Exception|Error)' | tail -n 20 || true
 fi
 if [ -n "${failed}" ]; then
     echo "the client says:"
