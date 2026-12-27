@@ -81,7 +81,6 @@ use crate::keys::{Does, Keys};
 use crate::painter::{LatestPicture, Painter, Steps};
 use crate::place::{self, WindowPlace};
 use crate::processor::Processor;
-use crate::seamless::SeamlessHost;
 use crate::soft_keys::{self, Typed};
 use crate::surface;
 use crate::vault::{ClientVault, resolve_data_dir};
@@ -143,7 +142,7 @@ pub struct DesktopLaunchConfig {
     pub fullscreen: bool,
     /// Optional grab shortcut override (`--grab-shortcut`).
     pub grab_shortcut: Option<String>,
-    /// Show the session's windows as windows of their own once connected (`--seamless`).
+    /// Show the session's windows over the user's own desktop once connected (`--seamless`).
     pub seamless: bool,
 }
 
@@ -348,8 +347,6 @@ struct DesktopApp {
     keys: Keys,
     /// Where the input method was last told that the text it writes is, in logical pixels.
     writing_at: Option<[f64; 4]>,
-    /// The session's windows as local ones, while seamless mode is on.
-    seamless: Option<SeamlessHost>,
     /// Whether the transparent maximized click-through seamless overlay is active.
     seamless_overlay: bool,
     /// Whether the primary window was maximized before entering seamless overlay mode.
@@ -442,7 +439,6 @@ impl DesktopApp {
             awake: Awake::default(),
             keys: Keys::default(),
             writing_at: None,
-            seamless: None,
             seamless_overlay: false,
             pre_seamless_maximized: false,
             panel_edge_sent: None,
@@ -1209,9 +1205,6 @@ impl DesktopApp {
                     }
                 }
                 WindowAction::SetRemoteCursor(update) => {
-                    if let Some(host) = self.seamless.as_mut() {
-                        host.cursor_changed();
-                    }
                     if let Some(p) = self.primary.as_mut() {
                         match update {
                             RemoteCursorUpdate::Default => {
@@ -2238,9 +2231,8 @@ impl DesktopApp {
         let sees = |window: &Window, covered: bool| {
             !away && !covered && window.is_minimized() != Some(true)
         };
-        // The session's own windows or layer-shell bar show it even while host windows cover the
-        // primary overlay window.
-        let apart = self.seamless.is_some() || self.seamless_overlay;
+        // The layer-shell bar shows it even while host windows cover the primary overlay window.
+        let apart = self.seamless_overlay;
         let seen = self
             .primary
             .as_ref()
@@ -2430,8 +2422,7 @@ impl DesktopApp {
         let own = self.primary.as_ref().map(|p| &p.window);
         let others = self.secondaries.values().map(|other| &other.window);
         let mut windows = own.into_iter().chain(others);
-        let focused = windows.any(|window| window.has_focus())
-            || self.seamless.as_ref().is_some_and(SeamlessHost::has_focus);
+        let focused = windows.any(|window| window.has_focus());
         self.front.set_focused(focused);
         if now.saturating_duration_since(self.last_clipboard_poll) >= CLIPBOARD_POLL_INTERVAL {
             self.last_clipboard_poll = now;
@@ -2692,28 +2683,6 @@ impl ApplicationHandler for DesktopApp {
             self.handle_primary_event(event_loop, event);
         } else if self.secondaries.contains_key(&window_id) {
             self.handle_secondary_event(window_id, event);
-        } else if let Some(host) = self.seamless.as_mut().filter(|h| h.owns(window_id)) {
-            if matches!(event, WindowEvent::Focused(false)) {
-                self.keys.clear();
-            }
-            match event {
-                WindowEvent::KeyboardInput {
-                    event,
-                    is_synthetic,
-                    ..
-                } => {
-                    if !(is_synthetic && event.state == ElementState::Pressed) {
-                        self.handle_primary_key_event(&event);
-                    }
-                }
-                WindowEvent::Ime(ime) => self.input_method_wrote(ime),
-                WindowEvent::ModifiersChanged(mods) => {
-                    if let Some(p) = self.primary.as_mut() {
-                        p.modifiers = mods.state();
-                    }
-                }
-                event => host.event(window_id, &event, &mut self.front),
-            }
         }
         self.process_window_actions(event_loop);
     }
@@ -2773,8 +2742,6 @@ impl ApplicationHandler for DesktopApp {
         let is_gpu = self.primary.as_ref().is_some_and(PrimaryWindow::is_gpu);
         let painter = &self.front.painter;
         painter.draw_from_memory(!is_gpu);
-        // The session's own windows are cut out of the picture here.
-        painter.want_pictures(self.seamless.is_some());
         let mut primary_dirty = self.front.poll_session_events();
         let moved = self.front.ui.tick(dt_ms, is_gpu);
 

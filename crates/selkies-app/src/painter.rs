@@ -33,8 +33,6 @@ pub struct Painter {
     /// What tells the thread that draws of a picture, where it is not the window's.
     shower: Mutex<Option<Shower>>,
     in_memory: AtomicBool,
-    /// Whether the window's thread has a use for every picture, whoever draws.
-    wants: AtomicBool,
     /// Whether the window's thread waits for a picture.
     awaits: AtomicBool,
     /// Whether it was woken and has not looked since.
@@ -60,19 +58,14 @@ impl Painter {
         self.in_memory.store(in_memory, Ordering::Relaxed);
     }
 
-    /// Says whether the window's thread wants every picture, whoever draws them.
-    pub fn want_pictures(&self, wants: bool) {
-        self.wants.store(wants, Ordering::Relaxed);
-    }
-
     /// Says how the thread that draws is told of a picture, or that the window's draws itself.
     pub fn drawn_by(&self, shower: Option<Shower>) {
         *self.shower.lock() = shower;
     }
 
-    /// Whether the window's thread has the pictures: it draws them itself, or needs their pixels.
+    /// Whether the window's thread has the pictures, as it draws them itself.
     pub fn takes_pictures(&self) -> bool {
-        self.wants.load(Ordering::Relaxed) || self.shower.lock().is_none()
+        self.shower.lock().is_none()
     }
 
     /// Says whether the window's thread wants to know of the next picture that comes.
@@ -200,9 +193,7 @@ mod tests {
         painter.await_picture(false);
         painter.draw_from_memory(true);
         assert_eq!(count(false), 0, "the processor's thread draws it");
-        painter.want_pictures(true);
-        assert_eq!(count(false), 1);
-        assert_eq!(shown.load(Ordering::Relaxed), 5);
+        assert_eq!(shown.load(Ordering::Relaxed), 4);
     }
     #[test]
     fn a_picture_of_another_size_is_told_to_the_window_whoever_draws_it() {

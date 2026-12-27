@@ -44,7 +44,7 @@ use selkies_client_core::monitors::{
     host_displays,
 };
 use selkies_client_core::picture::{Pictures, Told};
-use selkies_client_core::seamless::{Applied, RemoteDesktop, late_mask};
+use selkies_client_core::seamless::{Answer, answer, late_mask};
 use selkies_client_core::stills::{StillChange, Stills};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
@@ -120,20 +120,13 @@ mod prints;
 
 use capture::{Capture, Carried};
 
-/// How long the session's windows stay as they were while its connection is opened again.
-const SEAMLESS_WITHOUT_CONNECTION: Duration = Duration::from_secs(5);
-
 /// How long the interface shows why no session was opened, in milliseconds: it says what to do.
 const FAILURE_STAYS_MS: u32 = 15_000;
-
-/// What a host that cannot place its windows on its user's desktop says of seamless mode.
-pub const NO_PLACES: &str = "no_window_places";
 
 /// How long a server may take to answer that it sends masks: one from before the mode never does.
 const SEAMLESS_ANSWER: Duration = Duration::from_secs(3);
 
-/// Seamless mode as the session and the host stand: what a switch for it shows, and the session's
-/// windows while it is on.
+/// Seamless mode as the session and the host stand, and what a switch for it shows.
 #[derive(Debug, Default)]
 pub struct Seamless {
     /// Whether the user wants the session in seamless click-through overlay mode.
@@ -145,10 +138,6 @@ pub struct Seamless {
     /// Panel edge (`"top"` or `"bottom"`) last sent to the remote desktop shell, re-sent on
     /// transport reconnect so a restarted server keeps the bar opposite the host taskbar.
     pub panel_edge: Option<&'static str>,
-    /// The session's windows, once the server has told of them; `None` while the mode is off.
-    pub desktop: Option<RemoteDesktop>,
-    /// Counts the lists applied, so that the host sees a change.
-    pub revision: u64,
     /// When the connection was lost, while another is being opened.
     lost: Option<Instant>,
     /// The host's reason why it cannot, a key as the server's are.
@@ -2081,7 +2070,7 @@ impl FrontController {
         }
 
         let own_size = self.ui.state.on("manual_resolution");
-        if self.seamless.desktop.is_none() && !own_size {
+        if !own_size {
             let (ew, eh) = self.topology.primary().aligned_stream_size();
             self.send_control(encoder::resize(ew, eh));
         }
@@ -3215,7 +3204,6 @@ impl FrontController {
         let mut needs_redraw = false;
         let mut updates = Vec::new();
         let mut newest = None;
-        self.drop_lost_windows();
         self.give_up_on_masks(Instant::now());
         self.end_chord(Instant::now());
 
@@ -3245,8 +3233,8 @@ impl FrontController {
             }
         }
 
-        // The session's own windows are cut out of the picture from their first turn on.
-        if !takes && self.seamless.desktop.is_none() && !self.seamless.chop_active {
+        // Seamless mode has the window's thread know the mask that came with the picture.
+        if !takes && !self.seamless.chop_active {
             self.latest_video = None;
         } else if newest.is_some() {
             self.latest_video = newest;
@@ -4163,8 +4151,6 @@ impl FrontController {
         self.seamless.chop_active = false;
         self.seamless.asked = None;
         self.seamless.panel_edge = None;
-        self.seamless.desktop = None;
-        self.seamless.revision = self.seamless.revision.wrapping_add(1);
         if self.ui.state.snapshot.display_mode == DisplayMode::Seamless {
             self.ui.state.snapshot.display_mode = DisplayMode::Windowed;
         }
@@ -4178,18 +4164,6 @@ impl FrontController {
         if matches!(edge, "top" | "bottom") {
             self.seamless.panel_edge = Some(edge);
             self.send_control(format!(r#"wm,{{"action":"panel_edge","data":"{edge}"}}"#));
-        }
-    }
-
-    /// Takes the windows of a session that has been out of reach for a while away, so that the
-    /// client's own window says so; they come back with the connection.
-    fn drop_lost_windows(&mut self) {
-        let lost = self
-            .seamless
-            .lost
-            .is_some_and(|since| since.elapsed() >= SEAMLESS_WITHOUT_CONNECTION);
-        if lost && self.seamless.desktop.take().is_some() {
-            self.seamless.revision = self.seamless.revision.wrapping_add(1);
         }
     }
 
@@ -4209,45 +4183,28 @@ impl FrontController {
         }
     }
 
-    /// Follows the server's window list. A change that never came is made good by asking for the
-    /// whole list again; one that arrives after the mode has ended is dropped.
+    /// Takes the server's answer to seamless mode; one that arrives after the mode has ended is
+    /// dropped.
     fn apply_windows_json(&mut self, json: &str) -> bool {
         if !self.seamless.wanted {
             return false;
         }
-        let mut desktop = self.seamless.desktop.take().unwrap_or_default();
-        let applied = desktop.apply(json);
-        if desktop.is_known() {
-            self.seamless.desktop = Some(desktop);
-        }
-        match applied {
-            Ok(Applied::Current) => {}
-            Ok(Applied::Chop(available)) => {
+        let refusal = match answer(json) {
+            Ok(None) => return false,
+            Ok(Some(Answer::Masks(true))) => {
                 self.seamless.asked = None;
-                self.seamless.chop_active = available;
-                if !available {
-                    self.refuse_seamless("no_window_manager");
-                    self.seamless.server_refusal = Some("no_window_manager".to_owned());
-                }
-                self.seamless.revision = self.seamless.revision.wrapping_add(1);
+                self.seamless.chop_active = true;
                 return true;
             }
-            Ok(Applied::Lost) => {
-                log::debug!(target: "front", "a change of the window list is missing; asking again");
-                self.send_control(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
-                return false;
-            }
-            Ok(Applied::Unavailable(reason)) => {
-                self.refuse_seamless(&reason);
-                self.seamless.server_refusal = Some(reason);
-                return true;
-            }
+            Ok(Some(Answer::Masks(false))) => "no_window_manager".to_owned(),
+            Ok(Some(Answer::Unavailable(reason))) => reason,
             Err(error) => {
-                log::warn!(target: "front", "window list not understood: {error}");
+                log::warn!(target: "front", "the answer to seamless mode is not understood: {error}");
                 return false;
             }
-        }
-        self.seamless.revision = self.seamless.revision.wrapping_add(1);
+        };
+        self.refuse_seamless(&refusal);
+        self.seamless.server_refusal = Some(refusal);
         true
     }
 
@@ -6531,8 +6488,6 @@ mod tests {
 
     #[test]
     fn seamless_mode_follows_the_server_and_says_why_it_cannot() {
-        const FULL: &str =
-            r#"{"kind":"full","frame_seq":1,"size":[1280,720],"windows":[],"drag":null}"#;
         let dir = TempDirGuard::new("seamless");
         let vault = ClientVault::open(&dir.0).expect("open vault");
         let mut front = FrontController::new(
@@ -6592,23 +6547,13 @@ mod tests {
         assert!(front.seamless.chop_active);
         front.give_up_on_masks(Instant::now() + SEAMLESS_ANSWER * 2);
         assert!(front.seamless.chop_active, "it answered");
-        told(&mut front, FULL);
-        assert!(front.seamless.desktop.is_some());
         stands(&mut front);
-        assert_eq!(asked(), [on]);
-        told(
-            &mut front,
-            r#"{"kind":"delta","frame_seq":9,"upsert":[],"remove":[],"drag":null}"#,
-        );
         assert_eq!(asked(), [on]);
         front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Windowed));
         assert_eq!(asked(), [off]);
-        assert!(front.seamless.desktop.is_none());
-        told(&mut front, FULL);
-        assert!(
-            front.seamless.desktop.is_none(),
-            "a late list opens nothing"
-        );
+        assert!(!front.seamless.chop_active);
+        told(&mut front, r#"{"kind":"chop","available":true}"#);
+        assert!(!front.seamless.chop_active, "a late answer starts nothing");
 
         front.start_seamless();
         told(
@@ -6907,15 +6852,15 @@ mod tests {
         assert_eq!(front.latest_video.as_ref().map(|f| f.frame_id), Some(2));
         assert!(!front.poll_session_events(), "it was shown");
 
-        // Another thread draws, and the pictures are this one's only for the session's own windows.
+        // Another thread draws, and the pictures are this one's only in seamless mode.
         front.painter.drawn_by(Some(Box::new(|| {})));
         front.poll_session_events();
         assert!(front.latest_video.is_none());
         assert_eq!(front.newest_picture().map(|f| f.frame_id), Some(2));
-        front.seamless.desktop = Some(RemoteDesktop::default());
+        front.seamless.chop_active = true;
         front.poll_session_events();
         assert_eq!(front.latest_video.as_ref().map(|f| f.frame_id), Some(2));
-        front.seamless.desktop = None;
+        front.seamless.chop_active = false;
         assert_eq!(front.topology.primary().physical_width, 1920);
         assert_eq!(front.topology.primary().physical_height, 1080);
 

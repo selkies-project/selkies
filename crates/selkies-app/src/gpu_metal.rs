@@ -1022,24 +1022,6 @@ impl MetalPresenter {
         "Metal"
     }
 
-    /// No-op on Apple platforms (macOS has no public workarea-reservation API for split bars).
-    pub fn ensure_video_uploaded(
-        &mut self,
-        _frame: &selkies_client_core::decode::DecodedFrame,
-    ) -> bool {
-        false
-    }
-
-    /// No-op on Apple platforms (macOS has no public workarea-reservation API for split bars).
-    pub fn read_video_strip_rgba(
-        &mut self,
-        _y_start: u32,
-        _strip_height: u32,
-        _out_rgba: &mut Vec<u8>,
-    ) -> Option<(u32, u32)> {
-        None
-    }
-
     /// Fits the layer to the window, in pixels.
     pub fn resize(&mut self, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));

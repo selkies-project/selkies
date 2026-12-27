@@ -6,8 +6,8 @@
 
 //! Pens over the windows of the session, with their pressure, tilt, eraser, and barrel, where the
 //! server has a tablet for them. Whose a pen is and what the server is told is [`Pen`]'s to know;
-//! elsewhere, on the client's interface, in seamless mode, and while the pointer is locked, a pen
-//! stays what `winit` makes of it.
+//! elsewhere, on the client's interface, and while the pointer is locked, a pen stays what `winit`
+//! makes of it.
 //!
 //! `winit` knows no pen: it makes a pointer of one on X11 and macOS, a finger on Windows, and
 //! nothing on Wayland. [`System`] hears of the pen from the system itself, ahead of `winit`, and
@@ -300,7 +300,7 @@ impl DesktopApp {
         let watches = state.role == SessionRole::Viewer && !state.viewer_grants.input;
         let locked =
             self.front.grab.is_grabbed() && state.input_ownership == InputOwnership::GamingLock;
-        self.front.host.pen && self.seamless.is_none() && !watches && !locked
+        self.front.host.pen && !watches && !locked
     }
 
     /// What is at `at` of window `id`; `None` for a window that shows nothing of the session.

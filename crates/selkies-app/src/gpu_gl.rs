@@ -661,23 +661,6 @@ impl GlPresenter {
         &self.version_string
     }
 
-    /// Ensures `frame` has been uploaded into the internal RGB video texture so
-    /// [`Self::read_video_strip_rgba`] can read fresh bar pixels even when the main window is
-    /// occluded and not receiving `RedrawRequested`.
-    pub fn ensure_video_uploaded(
-        &mut self,
-        frame: &selkies_client_core::decode::DecodedFrame,
-    ) -> bool {
-        if self.ensure_current().is_err() {
-            return false;
-        }
-        // SAFETY: `self.ensure_current()` succeeded above.
-        unsafe {
-            self.video.show(&self.gl, frame);
-        }
-        self.video.target.size.0 > 0 && self.video.target.size.1 > 0
-    }
-
     /// Reads back a thin horizontal RGBA8 strip `[y_start, y_start + strip_height)` from the
     /// latest decoded GPU video texture into `out_rgba`.
     ///

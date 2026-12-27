@@ -12,8 +12,7 @@
 //!
 //! Host-to-UI state flows as [`SessionSnapshot`] values carrying connection state, telemetry,
 //! capabilities, viewer grants, and [`ShellPolicy`]. UI-to-host intent flows as typed
-//! [`UiCommand`] messages. Seamless mode exchanges remote window metadata through
-//! [`SeamlessWindowEvent`] and drives remote window actions through [`WmAction`].
+//! [`UiCommand`] messages, and what the session's window manager is asked as [`WmAction`].
 
 use std::fmt;
 
@@ -710,78 +709,6 @@ impl Rect {
     }
 }
 
-/// Surface role of a remote window replicated in Seamless mode.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SeamlessWindowKind {
-    /// Standard top-level application window.
-    #[default]
-    Toplevel,
-    /// Transient popup, menu, or tooltip anchored to a parent window.
-    Popup,
-    /// Unmanaged override-redirect surface (for example an X11 dropdown or splash).
-    OverrideRedirect,
-    /// Desktop notification surface.
-    Notification,
-}
-
-/// Metadata describing one remote window in virtual-carved Seamless mode.
-///
-/// Local Seamless host windows have no native OS title bars: each local window is a chromeless
-/// surface that carves its rectangle directly out of the single decoded remote desktop frame so
-/// remote decorations, client-side decorations, popups, and menus stay pixel-accurate.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SeamlessWindowMeta {
-    /// Stable remote window identifier assigned by `selkies-wm`.
-    pub id: u32,
-    /// Parent remote window identifier for popups and transient dialogs, if any.
-    pub parent: Option<u32>,
-    /// Semantic surface role of the remote window.
-    pub kind: SeamlessWindowKind,
-    /// Bounding rectangle in remote desktop coordinates to carve from the stream frame.
-    pub rect: Rect,
-    /// Stacking order index (higher values appear above lower values).
-    pub z_order: u32,
-    /// Window title text for taskbars, switchers, and accessibility labels.
-    pub title: String,
-    /// Application identifier (`app_id` on Wayland or `WM_CLASS` on X11).
-    pub app_id: String,
-    /// Content hash of the window icon asset, when available.
-    pub icon_hash: Option<String>,
-    /// Whether the window currently holds keyboard focus.
-    pub focused: bool,
-    /// Whether the window is minimized on the remote desktop.
-    pub minimized: bool,
-    /// Whether the window is maximized on the remote desktop.
-    pub maximized: bool,
-    /// Whether the window is fullscreen on the remote desktop.
-    pub fullscreen: bool,
-    /// Whether the remote window draws no server-side frame decorations.
-    pub undecorated: bool,
-}
-
-/// Window-tree synchronization message pushed from `selkies-wm` to a Seamless client.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SeamlessWindowEvent {
-    /// Complete authoritative snapshot of every visible and tracked remote window.
-    Full {
-        /// Monotonic frame sequence number associated with this layout.
-        frame_seq: u64,
-        /// Every window currently tracked by `selkies-wm`.
-        windows: Vec<SeamlessWindowMeta>,
-    },
-    /// Incremental update inserting or updating changed windows and removing closed ones.
-    Delta {
-        /// Monotonic frame sequence number associated with this diff.
-        frame_seq: u64,
-        /// Windows created or updated since the previous event.
-        upsert: Vec<SeamlessWindowMeta>,
-        /// Window identifiers removed since the previous event.
-        remove: Vec<u32>,
-    },
-}
-
 /// Window management action sent from a Seamless client back to `selkies-wm`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "data", rename_all = "snake_case")]
@@ -1030,38 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn seamless_events_and_setting_precedence_round_trip_json() {
-        let meta = SeamlessWindowMeta {
-            id: 42,
-            parent: Some(10),
-            kind: SeamlessWindowKind::Popup,
-            rect: Rect::new(120, 80, 320, 240),
-            z_order: 5,
-            title: "Menu".to_string(),
-            app_id: "org.example.app".to_string(),
-            icon_hash: Some("sha256:abcd".to_string()),
-            focused: true,
-            minimized: false,
-            maximized: false,
-            fullscreen: false,
-            undecorated: true,
-        };
-        let full = SeamlessWindowEvent::Full {
-            frame_seq: 99,
-            windows: vec![meta.clone()],
-        };
-        let delta = SeamlessWindowEvent::Delta {
-            frame_seq: 100,
-            upsert: vec![meta],
-            remove: vec![1, 2],
-        };
-        for event in [full, delta] {
-            let json = serde_json::to_string(&event).expect("serialize seamless event");
-            let parsed: SeamlessWindowEvent =
-                serde_json::from_str(&json).expect("deserialize seamless event");
-            assert_eq!(parsed, event);
-        }
-
+    fn a_locked_setting_precedes_every_other() {
         assert!(SettingPrecedence::Locked < SettingPrecedence::ExplicitClient);
         assert!(SettingPrecedence::ExplicitClient < SettingPrecedence::ServerOverride);
         assert!(SettingPrecedence::ServerOverride < SettingPrecedence::Conditional);

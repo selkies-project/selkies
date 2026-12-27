@@ -238,27 +238,6 @@ impl BarStrut {
         None
     }
 
-    /// Presents one alpha-masked premultiplied `BGRA8888` bar strip to the Wayland layer-shell
-    /// surface alongside its logical-pixel click-through `input_rects`.
-    pub fn present_bar_strip(
-        &mut self,
-        width_px: u32,
-        height_px: u32,
-        scale: i32,
-        bgra_premul: Vec<u8>,
-        input_rects: Vec<(i32, i32, i32, i32)>,
-    ) {
-        #[cfg(target_os = "linux")]
-        if let LinuxBackend::Wayland(wl) = &self.backend
-            && wl.is_supported()
-            && self.applied.is_active()
-        {
-            wl.present(width_px, height_px, scale, bgra_premul, input_rects);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (width_px, height_px, scale, bgra_premul, input_rects);
-    }
-
     /// Drains any pending pointer events received on a Wayland layer-shell bar surface.
     pub fn drain_pointer_events(&mut self) -> Vec<BarPointerEvent> {
         #[cfg(target_os = "linux")]
@@ -633,24 +612,6 @@ mod wl {
                 thickness_logical,
                 scale,
             });
-            poke_pipe(&self.wake_write);
-        }
-
-        pub(super) fn present(
-            &self,
-            width: u32,
-            height: u32,
-            scale: i32,
-            bgra: Vec<u8>,
-            input_rects: Vec<(i32, i32, i32, i32)>,
-        ) {
-            let _ = self.tx.send(Cmd::Present(PresentPayload {
-                width,
-                height,
-                scale,
-                bgra,
-                input_rects,
-            }));
             poke_pipe(&self.wake_write);
         }
 

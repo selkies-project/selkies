@@ -80,8 +80,6 @@ pub mod place;
 pub mod printing;
 #[cfg(not(target_family = "wasm"))]
 mod processor;
-#[cfg(not(target_family = "wasm"))]
-pub mod seamless;
 pub mod sent;
 #[cfg(not(target_family = "wasm"))]
 mod soft_keys;
