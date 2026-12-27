@@ -23,6 +23,8 @@ Releases from 2.4.0 on carry its programs beside the server's, under names that 
 | Android 9 and later | In no release yet | See below | |
 | iPhone and iPad | There is none for a device yet | | |
 
+Where there is no FUSE, as in most containers, the AppImage says that it cannot be mounted: set `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
+
 What you saved, your desktops and settings, stays in your profile when you update. A release says in its notes for which systems it has the client.
 
 Nothing is signed by a developer your system knows yet, so it asks before it runs the program the first time:
