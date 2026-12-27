@@ -19,13 +19,21 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 
 ## Download and install
 
-Install from PowerShell:
+Install from PowerShell. Choose Selkies alone, or Selkies with optional third-party drivers:
+
+**Selkies only**
 
 ```powershell
 irm https://docs.selkies.io/install.ps1 | iex
 ```
 
-The script downloads `selkies-<version>-x86_64.msi` from the latest release that carries Windows files, verifies its SHA-256 against the release's `SHA256SUMS`, and starts Windows Installer elevated. Set `SELKIES_VERSION` to pin a release tag, `SELKIES_CHANNEL` to `stable` or `prerelease`, or `SELKIES_SILENT=1` with `SELKIES_FEATURES=Selkies,Service,Firewall,Camera` for an unattended install. To read it first, open [the script](https://docs.selkies.io/install.ps1).
+**Selkies with drivers**
+
+```powershell
+$env:SELKIES_OPTIONAL_DRIVERS = 'vdd,audio'; irm https://docs.selkies.io/install.ps1 | iex
+```
+
+The script downloads `selkies-<version>-x86_64.msi` from the latest release that carries Windows files, verifies its SHA-256 against the release's `SHA256SUMS`, and starts Windows Installer elevated. Set `SELKIES_OPTIONAL_DRIVERS` to a comma-separated list of `vdd` ([Virtual Display Driver](windows-drivers.md#virtual-display-driver)), `audio` ([VB-CABLE](windows-drivers.md#sound)), or `gamepad` ([ViGEmBus](windows-drivers.md#gamepads)) to also install those third-party drivers; ViGEmBus is unmaintained and is installed only when named, and VB-CABLE may need a restart. Set `SELKIES_VERSION` to pin a release tag, `SELKIES_CHANNEL` to `stable` or `prerelease`, or `SELKIES_SILENT=1` with `SELKIES_FEATURES=Selkies,Service,Firewall,Camera` for an unattended install. To read it first, open [the script](https://docs.selkies.io/install.ps1).
 
 Or download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
 
