@@ -108,6 +108,7 @@ use crate::printing::{NotTaken, Printing};
 use crate::sent;
 use crate::standing::{self, Server};
 use crate::taken;
+use crate::text_size::TextSize;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
     parse_grab_shortcut,
@@ -715,6 +716,8 @@ pub struct FrontController {
     /// The places of the modifiers the palette holds.
     pub(crate) soft_held: Vec<&'static str>,
     midi: midi::Devices,
+    /// How large the system shows text, once it was asked.
+    text_size: Option<TextSize>,
     /// When the chord of the palette that is held is let go of, and by what.
     chord_end: Option<(Instant, Vec<String>)>,
     /// Whether a window of the session has the focus.
@@ -1006,6 +1009,7 @@ impl FrontController {
             interface_open: false,
             chord_end: None,
             soft_held: Vec::new(),
+            text_size: None,
             midi: midi::Devices::default(),
             assistant: None,
             failure: None,
@@ -3264,6 +3268,7 @@ impl FrontController {
         self.tend_pointer(Instant::now());
         needs_redraw |= self.tend_capture();
         self.tend_midi();
+        self.tend_text_size();
         let awaits = self.settling.is_some() || self.seen.has_stopped();
         self.painter.await_picture(awaits);
         // After all that was heard, as the loop may sleep from here on.
@@ -3481,10 +3486,27 @@ impl FrontController {
         }
     }
 
+    /// Shows the interface in the size the system shows text in.
+    fn tend_text_size(&mut self) {
+        // A test has the size it says, whatever the desktop it runs on.
+        if cfg!(test) {
+            return;
+        }
+        let ask = || TextSize::new(self.runtime.handle(), Arc::clone(&self.painter));
+        if let Some(size) = self.text_size.get_or_insert_with(ask).take() {
+            self.ui.state.text_scale = size;
+            self.ui.rebuild();
+            self.ui.mark_dirty();
+        }
+    }
+
     /// Notes whether a window of the session has the focus.
     pub fn set_focused(&mut self, focused: bool) {
         if self.focused != focused {
             self.focused = focused;
+            if let Some(size) = &self.text_size {
+                size.look();
+            }
             self.poll_local_clipboard();
         }
     }

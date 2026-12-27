@@ -96,6 +96,7 @@ pub mod surface;
 #[cfg(not(target_family = "wasm"))]
 pub mod system_type;
 pub mod taken;
+mod text_size;
 pub mod vault;
 mod viewer;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
