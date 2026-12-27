@@ -32,8 +32,8 @@
 #   SELKIES_SESSION_DISPLAYS  the numbers of the two X servers ("91 92")
 #   SELKIES_SESSION_PORT      the server's port (18480)
 #   SELKIES_SESSION_PENDING   what the client cannot do there yet, of "tap", "text", "away",
-#                             "copies", "keyboard", "full", "link", "camera", and "files": tried all the
-#                             same, and a warning where it fails
+#                             "copies", "keyboard", "full", "link", "camera", "files", and "over": tried
+#                             all the same, and a warning where it fails
 set -eu
 
 SERVER="${1:?usage: verify-client-session.sh <server program> <folder> android|x11 [<program>]}"
@@ -65,7 +65,7 @@ end() {
     [ -z "${volume}" ] || hdiutil detach -quiet -force "${volume}" || true
 }
 
-# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", "link", "camera", and "files", failed, and with what: $2
+# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", "link", "camera", "files", and "over", failed, and with what: $2
 fail() {
     case " ${SELKIES_SESSION_PENDING:-} " in
         *" $1 "*) echo "::warning::pending: $2" ;;
@@ -574,25 +574,43 @@ if [ "${WHERE}" = android ]; then
         adb shell input keyevent KEYCODE_BACK
     fi
 
+    # The application writes where it was told to, and the phone's file $1 has to be just that
+    writes() {
+        code="$(ended 30)"
+        to="$(tail -n 1 "${asked}")"
+        if [ "${code}" = 0 ] && [ -n "${to}" ]; then
+            printf 'written by the application' > "${to}.part"
+            mv "${to}.part" "${to}"
+        fi
+        for _ in $(seq 15); do
+            got="$(adb shell "head -c 100 /sdcard/Download/$1" 2> /dev/null | tr -d '\r\0')"
+            [ "${got}" != 'written by the application' ] || return 0
+            sleep 2
+        done
+        return 1
+    }
     asks save --save --filename=report.txt
     look "${OUT}/picker-save"
-    tap_shown 'resource-id="android:id/button1"' || tap_shown 'text="save"' || true
-    code="$(ended 30)"
-    to="$(tail -n 1 "${asked}")"
-    if [ "${code}" = 0 ] && [ -n "${to}" ]; then
-        printf 'written by the application' > "${to}.part"
-        mv "${to}.part" "${to}"
-    fi
-    got=
-    for _ in $(seq 15); do
-        got="$(adb shell 'cat /sdcard/Download/report*.txt' 2> /dev/null | tr -d '\r')"
-        [ -z "${got}" ] || break
-        sleep 2
-    done
-    if [ "${got}" = 'written by the application' ]; then
+    tap_shown 'resource-id="android:id/button1"' || true
+    if writes report.txt; then
         echo "ok: what the application saves is where the user said on the phone"
     else
         fail files "what the application saved, to '${to}' (${code:-no answer}), came to the phone as: '${got}'"
+    fi
+
+    # Over a file that is there and longer, of which nothing may be left
+    asks over --save --filename=other.txt
+    tap_shown 'text="picked.bin"' || true
+    sleep 2
+    tap_shown 'resource-id="android:id/button1"' || true
+    sleep 2
+    look "${OUT}/picker-over"
+    # The picker asks once more
+    ! shown | grep -q 'package="com[^"]*documentsui"' || tap_shown 'resource-id="android:id/button1"' || true
+    if writes picked.bin; then
+        echo "ok: a file saved over a longer one leaves nothing of it"
+    else
+        fail over "saved over a longer file, '${to}' (${code:-no answer}) came to the phone as: '$(echo "${got}" | cat -v)'"
     fi
     adb logcat -d | grep -iE 'Picked|picker|no file can be picked|documentsui.*(Exception|Error)' | tail -n 20 || true
 fi
