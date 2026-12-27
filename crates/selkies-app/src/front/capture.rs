@@ -180,6 +180,8 @@ pub(super) struct Capture {
     uplink: Option<Uplink>,
     /// The thread of the camera that was open last.
     closing: Option<JoinHandle<()>>,
+    /// The program is out of its user's sight.
+    put_away: bool,
 }
 
 impl Default for Capture {
@@ -194,6 +196,7 @@ impl Capture {
             cameras,
             webcam: Switch::default(),
             sends: None,
+            put_away: false,
             connected: false,
             takes_jpeg: true,
             bitrate: DEFAULT_BITRATE,
@@ -250,7 +253,7 @@ impl FrontController {
         self.capture.close_camera();
         let capture = Capture::of(Arc::clone(&self.capture.cameras));
         let ended = std::mem::replace(&mut self.capture, capture);
-        self.capture.closing = ended.closing;
+        (self.capture.closing, self.capture.put_away) = (ended.closing, ended.put_away);
         self.tend_capture();
     }
 
@@ -392,6 +395,13 @@ impl FrontController {
         self.tend_capture();
     }
 
+    /// Closes the camera while a phone has the program put away, at once, and opens it again after.
+    /// Its switch stays as it is.
+    pub fn film_while_seen(&mut self, seen: bool) {
+        self.capture.put_away = !seen;
+        self.tend_capture();
+    }
+
     /// Opens and closes the camera as its switch and the session have it, and shows the switch as it
     /// is; whether anything of it is to be drawn.
     pub(super) fn tend_capture(&mut self) -> bool {
@@ -417,7 +427,9 @@ impl FrontController {
         self.end_question();
         seen |= self.show_switch();
 
-        let shown = self.session.is_some() && self.mode == FrontMode::Streaming;
+        // A phone takes the camera from a program that is put away.
+        let shown =
+            self.session.is_some() && self.mode == FrontMode::Streaming && !self.capture.put_away;
         let camera = shown && consent::CAMERA.granted(&self.ui.state.settings);
         let aim = camera.then(|| Aim {
             wish: Wish {

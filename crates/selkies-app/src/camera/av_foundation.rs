@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Cameras of macOS over AVFoundation.
+//! Cameras of macOS and iOS over AVFoundation.
 //!
 //! A capture session hands each picture to a delegate on a queue of its own, which copies it into a
 //! [`Latest`]. The pictures are asked for as BGRA: the system converts from whatever matrix the
@@ -13,6 +13,9 @@
 //! The system asks its user before the first use, and ends a program whose bundle does not say what
 //! it wants the camera for (`NSCameraUsageDescription` in its `Info.plist`). So that is looked for
 //! before the question is put.
+//!
+//! An iPhone is held any way round, so there the session is told how the screen is turned, and turns
+//! the pictures by itself. The camera that faces its user comes first.
 
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, mpsc};
@@ -58,7 +61,11 @@ fn video() -> Result<&'static AVMediaType, CameraError> {
 /// Whether the program may use the camera, which the system asks its user where nobody has.
 fn allowed() -> Result<(), CameraError> {
     let refused = || {
-        let place = "it is turned off for Selkies in System Settings, Privacy & Security, Camera";
+        let place = if cfg!(target_os = "ios") {
+            "it is turned off for Selkies in Settings, Privacy & Security, Camera"
+        } else {
+            "it is turned off for Selkies in System Settings, Privacy & Security, Camera"
+        };
         CameraError::Denied(place.to_owned())
     };
     let video = video()?;
@@ -159,6 +166,29 @@ fn copied(image: &CVPixelBuffer, mut data: Vec<u8>) -> Option<Taken> {
     taken
 }
 
+/// The camera that is used where its user picked none.
+fn preferred(video: &AVMediaType) -> Option<Retained<AVCaptureDevice>> {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2_av_foundation::{
+            AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera,
+        };
+        // SAFETY: the media type and the kind of camera are constants of the framework.
+        let front = unsafe {
+            AVCaptureDevice::defaultDeviceWithDeviceType_mediaType_position(
+                AVCaptureDeviceTypeBuiltInWideAngleCamera,
+                Some(video),
+                AVCaptureDevicePosition::Front,
+            )
+        };
+        if front.is_some() {
+            return front;
+        }
+    }
+    // SAFETY: as above.
+    unsafe { AVCaptureDevice::defaultDeviceWithMediaType(video) }
+}
+
 /// The cameras AVFoundation knows.
 pub struct Devices;
 
@@ -166,14 +196,14 @@ impl Cameras for Devices {
     fn list(&self) -> Result<Vec<CameraInfo>, CameraError> {
         let video = video()?;
         // SAFETY: the media type is a constant of the framework.
-        let (preferred, devices) = unsafe {
+        let devices = unsafe {
             #[expect(
                 deprecated,
                 reason = "its successor is told every kind of camera by name"
             )]
-            let devices = AVCaptureDevice::devicesWithMediaType(video);
-            (AVCaptureDevice::defaultDeviceWithMediaType(video), devices)
+            AVCaptureDevice::devicesWithMediaType(video)
         };
+        let preferred = preferred(video);
         let known = |device: &AVCaptureDevice| {
             // SAFETY: properties that are read alone.
             let (id, name) = unsafe { (device.uniqueID(), device.localizedName()) };
@@ -194,12 +224,10 @@ impl Cameras for Devices {
 
     fn open(&self, id: Option<&str>, wish: Wish) -> Result<Box<dyn Camera>, CameraError> {
         allowed()?;
-        // SAFETY: the media type is a constant of the framework.
-        let device = unsafe {
-            match id {
-                Some(id) => AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(id)),
-                None => AVCaptureDevice::defaultDeviceWithMediaType(video()?),
-            }
+        let device = match id {
+            // SAFETY: an id that is none finds nothing.
+            Some(id) => unsafe { AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(id)) },
+            None => preferred(video()?),
         };
         Ok(Box::new(Device::start(
             device.ok_or(CameraError::Missing)?,
@@ -217,6 +245,9 @@ struct Device {
     name: String,
     wish: Wish,
     read: Option<Taken>,
+    /// How the session was told that the screen is turned.
+    #[cfg(target_os = "ios")]
+    held: isize,
     _tap: Retained<Tap>,
 }
 
@@ -275,8 +306,36 @@ impl Device {
                 wish,
                 latest,
                 read: None,
+                #[cfg(target_os = "ios")]
+                held: 0,
                 _tap: tap,
             })
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl Device {
+    /// Has the pictures stand upright as the phone is held now.
+    #[expect(deprecated, reason = "its successor is there from iOS 17 on")]
+    fn stand_upright(&mut self) {
+        let held = crate::surface::turned();
+        if held == self.held || held == 0 {
+            return;
+        }
+        self.held = held;
+        // SAFETY: the two orientations have the same numbers, and the connection says that it
+        // turns its pictures before it is told how.
+        unsafe {
+            let Some(video) = AVMediaTypeVideo else {
+                return;
+            };
+            if let Some(connection) = self.output.connectionWithMediaType(video)
+                && connection.isVideoOrientationSupported()
+            {
+                connection
+                    .setVideoOrientation(objc2_av_foundation::AVCaptureVideoOrientation(held));
+            }
         }
     }
 }
@@ -296,6 +355,8 @@ impl Camera for Device {
     }
 
     fn next(&mut self, wait: Duration) -> Result<Option<RawPicture<'_>>, CameraError> {
+        #[cfg(target_os = "ios")]
+        self.stand_upright();
         let Some(picture) = self.latest.take(self.read.take(), wait)? else {
             // SAFETY: a property that is read alone.
             if !unsafe { self.device.isConnected() } {

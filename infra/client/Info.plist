@@ -38,8 +38,6 @@
   <string>The desktop you open sees your camera when you turn it on there.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>The desktop you open hears your microphone when you turn it on there.</string>
-  <key>NSCameraUsageDescription</key>
-  <string>The desktop you open sees your camera when you turn it on there.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Selkies Client connects to the desktops on your network that you open.</string>
 </dict>

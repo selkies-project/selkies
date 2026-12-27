@@ -7,20 +7,21 @@
 //! The cameras of this device behind one interface: [`Cameras`] lists them and opens one, and an
 //! open [`Camera`] hands over its pictures until it is dropped, which closes the device.
 //!
-//! Linux has them over V4L2 (`v4l2`), Windows over Media Foundation (`media_foundation`), and macOS
-//! over AVFoundation (`av_foundation`); elsewhere there are none ([`SUPPORTED`]). Each says what it
-//! can do as a list of [`Mode`]s, and [`best`] picks among them for all. A camera is asked for its
-//! newest picture and forgets the older ones, so whoever is busy with one when the next comes never
-//! gets behind. [`uplink`] encodes them on a thread of its own and hands them to the session.
+//! Linux has them over V4L2 (`v4l2`), Windows over Media Foundation (`media_foundation`), and
+//! macOS and iOS over AVFoundation (`av_foundation`); elsewhere
+//! there are none ([`SUPPORTED`]). Each says what it can do as a list of [`Mode`]s, and [`best`]
+//! picks among them for all. A camera is asked for its newest picture and forgets the older ones,
+//! so whoever is busy with one when the next comes never gets behind. [`uplink`] encodes them on a
+//! thread of its own and hands them to the session.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use selkies_client_core::camera::{MAX_LONG_SIDE, MAX_SHORT_SIDE, RawFormat, RawPicture};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod av_foundation;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "ios"))]
 mod latest;
 #[cfg(windows)]
 mod media_foundation;
@@ -29,7 +30,12 @@ pub mod uplink;
 mod v4l2;
 
 /// Whether this build knows how to reach a camera.
-pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows, target_os = "macos"));
+pub const SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "ios"
+));
 
 /// The pictures a second it is asked for, and those below which a smaller picture is better.
 const RATE: f32 = 30.0;
@@ -168,17 +174,17 @@ pub fn system() -> Arc<dyn Cameras> {
     return Arc::new(v4l2::Devices);
     #[cfg(windows)]
     return Arc::new(media_foundation::Devices);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     return Arc::new(av_foundation::Devices);
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
     return Arc::new(NoCameras);
 }
 
 /// The cameras of a system none are reached on.
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
 struct NoCameras;
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
 impl Cameras for NoCameras {
     fn list(&self) -> Result<Vec<CameraInfo>, CameraError> {
         Ok(Vec::new())

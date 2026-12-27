@@ -128,6 +128,7 @@ fn x11_see_through(window: &Window, on: bool) -> Result<(), String> {
 pub fn insets(window: &Window) -> [f32; 4] {
     #[cfg(target_os = "ios")]
     let covered = {
+        note_turned();
         let (at, from) = (window.inner_position(), window.outer_position());
         match (at, from) {
             (Ok(at), Ok(from)) => beside(
@@ -144,6 +145,34 @@ pub fn insets(window: &Window) -> [f32; 4] {
     let covered = [0; 4];
     note(covered);
     in_points(covered, window.scale_factor())
+}
+
+/// How the screen is turned, by the system's number for it, as it was drawn last.
+#[cfg(target_os = "ios")]
+static TURNED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// How the screen is turned, by the system's number for it: 1 upright, 2 upside down, 3 and 4 with
+/// the home button to the right and to the left; 0 where nobody knows.
+#[cfg(target_os = "ios")]
+#[must_use]
+pub fn turned() -> isize {
+    TURNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Notes how the screen is turned, which the system tells its own thread alone.
+#[cfg(target_os = "ios")]
+fn note_turned() {
+    use objc2_ui_kit::UIApplication;
+    if let Some(main) = objc2::MainThreadMarker::new() {
+        // SAFETY: the system has it for a program without scenes, and it is a number (NSInteger).
+        let held: isize = unsafe {
+            objc2::msg_send![
+                &UIApplication::sharedApplication(main),
+                statusBarOrientation
+            ]
+        };
+        TURNED.store(held, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Has the window fill the screen, or not any more. A phone's window always does, so there the

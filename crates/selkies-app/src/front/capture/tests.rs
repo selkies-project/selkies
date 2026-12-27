@@ -672,3 +672,23 @@ fn a_camera_is_asked_for_the_size_the_servers_has() {
         assert!(stage.front.capture.uplink.is_some());
     }
 }
+
+#[test]
+fn the_camera_rests_while_the_program_is_put_away() {
+    let mut stage = Stage::new();
+    stage.flip(true);
+    stage.camera(true);
+    stage.front.film_while_seen(false);
+    stage.camera(false);
+    assert!(stage.shown(), "its switch stays on");
+    stage.front.film_while_seen(true);
+    stage.camera(true);
+}
+
+#[test]
+fn a_session_that_ends_out_of_sight_leaves_the_camera_resting() {
+    let mut stage = Stage::new();
+    stage.front.film_while_seen(false);
+    stage.front.end_capture();
+    assert!(stage.front.capture.put_away);
+}

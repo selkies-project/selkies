@@ -2234,6 +2234,7 @@ impl DesktopApp {
         self.front.seen.gone(now);
         self.front.look(false, None, now);
         self.awake.follow(None, self.front.runtime().handle());
+        self.front.film_while_seen(false);
     }
 
     /// Plays the session's sound on the devices there are, and says once where there is none.
@@ -2593,6 +2594,7 @@ impl ApplicationHandler for DesktopApp {
         self.follow_opened();
         (self.away, self.looked) = (false, None);
         self.rest(false);
+        self.front.film_while_seen(true);
         if let Some(p) = &self.primary {
             p.window.request_redraw();
             return;
