@@ -65,6 +65,7 @@
  "client.disconnected": "غير متصل",
  "client.edit": "تعديل",
  "client.failed": "فشل",
+ "client.fileKept": "تم الحفظ: {file}",
  "client.filesPut": "وضع في الحافظة",
  "client.filesReady": "جاهز للصق",
  "client.gamepad": "ذراع التحكم",

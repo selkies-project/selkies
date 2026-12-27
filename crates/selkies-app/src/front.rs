@@ -3116,10 +3116,12 @@ impl FrontController {
 
     /// Says where a file was put.
     fn tell_kept(&mut self, path: &Path) {
-        let _ = self
-            .ui
-            .state
-            .push_toast(ToastLevel::Success, path.display().to_string(), 5_000);
+        let state = &mut self.ui.state;
+        let file = prints::placed(path);
+        let says = state
+            .translator()
+            .t_fmt("client.fileKept", &[("file", &file)]);
+        let _ = state.push_toast(ToastLevel::Success, says, 5_000);
     }
 
     /// Hands a session the settings the user picked in earlier ones, where the server takes them.

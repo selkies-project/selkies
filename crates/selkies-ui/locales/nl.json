@@ -65,6 +65,7 @@
  "client.disconnected": "Niet verbonden",
  "client.edit": "Bewerken",
  "client.failed": "Mislukt",
+ "client.fileKept": "Opgeslagen: {file}",
  "client.filesPut": "Op het klembord zetten",
  "client.filesReady": "Klaar om te plakken",
  "client.gamepad": "Gamepad",

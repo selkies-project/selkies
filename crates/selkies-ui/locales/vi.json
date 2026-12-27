@@ -65,6 +65,7 @@
  "client.disconnected": "Đã ngắt kết nối",
  "client.edit": "Sửa",
  "client.failed": "Thất bại",
+ "client.fileKept": "Đã lưu: {file}",
  "client.filesPut": "Đưa vào bảng nhớ tạm",
  "client.filesReady": "Sẵn sàng để dán",
  "client.gamepad": "Tay cầm",

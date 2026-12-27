@@ -65,6 +65,7 @@
  "client.disconnected": "Отключено",
  "client.edit": "Изменить",
  "client.failed": "Сбой",
+ "client.fileKept": "Сохранено: {file}",
  "client.filesPut": "Поместить в буфер обмена",
  "client.filesReady": "Можно вставлять",
  "client.gamepad": "Геймпад",

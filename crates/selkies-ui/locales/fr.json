@@ -65,6 +65,7 @@
  "client.disconnected": "Déconnecté",
  "client.edit": "Modifier",
  "client.failed": "Échec",
+ "client.fileKept": "Enregistré : {file}",
  "client.filesPut": "Mettre dans le presse-papiers",
  "client.filesReady": "Prêt à coller",
  "client.gamepad": "Manette",

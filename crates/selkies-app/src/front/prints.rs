@@ -55,7 +55,7 @@ const NOTICE: &str = "print:";
 const FILE: &str = "//print/";
 
 /// A file as a notice shows it: its name first, as what is too long for the notice is cut off.
-fn placed(path: &Path) -> String {
+pub(super) fn placed(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let folder = path.parent().unwrap_or(path);
     format!("{name} ({})", folder.display())

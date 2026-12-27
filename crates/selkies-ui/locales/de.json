@@ -65,6 +65,7 @@
  "client.disconnected": "Getrennt",
  "client.edit": "Bearbeiten",
  "client.failed": "Fehlgeschlagen",
+ "client.fileKept": "Gespeichert: {file}",
  "client.filesPut": "In die Zwischenablage legen",
  "client.filesReady": "Bereit zum Einfügen",
  "client.gamepad": "Gamepad",

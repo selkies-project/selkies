@@ -65,6 +65,7 @@
  "client.disconnected": "ตัดการเชื่อมต่อแล้ว",
  "client.edit": "แก้ไข",
  "client.failed": "ล้มเหลว",
+ "client.fileKept": "บันทึกแล้ว: {file}",
  "client.filesPut": "วางไว้ในคลิปบอร์ด",
  "client.filesReady": "พร้อมวางแล้ว",
  "client.gamepad": "เกมแพด",

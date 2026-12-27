@@ -65,6 +65,7 @@
  "client.disconnected": "Hindi nakakonekta",
  "client.edit": "I-edit",
  "client.failed": "Nabigo",
+ "client.fileKept": "Na-save: {file}",
  "client.filesPut": "Ilagay sa clipboard",
  "client.filesReady": "Handa nang i-paste",
  "client.gamepad": "Pad",

@@ -65,6 +65,7 @@
  "client.disconnected": "Bağlantı kesildi",
  "client.edit": "Düzenle",
  "client.failed": "Başarısız",
+ "client.fileKept": "Kaydedildi: {file}",
  "client.filesPut": "Panoya koy",
  "client.filesReady": "Yapıştırmaya hazır",
  "client.gamepad": "Oyun kolu",

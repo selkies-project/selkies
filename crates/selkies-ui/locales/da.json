@@ -65,6 +65,7 @@
  "client.disconnected": "Afbrudt",
  "client.edit": "Rediger",
  "client.failed": "Mislykkedes",
+ "client.fileKept": "Gemt: {file}",
  "client.filesPut": "Læg på udklipsholderen",
  "client.filesReady": "Klar til at indsætte",
  "client.gamepad": "Gamepad",

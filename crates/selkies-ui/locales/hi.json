@@ -65,6 +65,7 @@
  "client.disconnected": "डिस्कनेक्ट",
  "client.edit": "संपादित करें",
  "client.failed": "विफल",
+ "client.fileKept": "सहेजा गया: {file}",
  "client.filesPut": "क्लिपबोर्ड पर रखें",
  "client.filesReady": "पेस्ट करने के लिए तैयार",
  "client.gamepad": "गेमपैड",

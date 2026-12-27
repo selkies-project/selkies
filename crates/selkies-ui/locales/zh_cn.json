@@ -65,6 +65,7 @@
  "client.disconnected": "已断开",
  "client.edit": "编辑",
  "client.failed": "失败",
+ "client.fileKept": "已保存：{file}",
  "client.filesPut": "放入剪贴板",
  "client.filesReady": "可以粘贴",
  "client.gamepad": "手柄",

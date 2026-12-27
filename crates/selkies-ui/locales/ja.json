@@ -65,6 +65,7 @@
  "client.disconnected": "切断済み",
  "client.edit": "編集",
  "client.failed": "失敗",
+ "client.fileKept": "保存しました: {file}",
  "client.filesPut": "クリップボードに入れる",
  "client.filesReady": "貼り付けできます",
  "client.gamepad": "パッド",

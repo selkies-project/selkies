@@ -65,6 +65,7 @@
  "client.disconnected": "Disconnected",
  "client.edit": "Edit",
  "client.failed": "Failed",
+ "client.fileKept": "Saved: {file}",
  "client.filesPut": "Put on the clipboard",
  "client.filesReady": "Ready to paste",
  "client.gamepad": "Pad",
