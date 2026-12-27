@@ -569,6 +569,8 @@ const en: Dictionary = {
         agentKeyOnce: "Copy the key now. It is not shown again.",
         agentRevoke: "Revoke",
         agentCopy: "Copy",
+        agentLast: "Last at work: {when}",
+        agentNever: "Not at work yet",
     },
     layout: {
         title: "Layout",
@@ -1133,6 +1135,8 @@ const es: Dictionary = {
         agentKeyOnce: "Copia la clave ahora. No se volverá a mostrar.",
         agentRevoke: "Revocar",
         agentCopy: "Copiar",
+        agentLast: "Trabajó por última vez: {when}",
+        agentNever: "Aún no ha trabajado",
     },
     layout: {
         title: "Diseño",
@@ -1697,6 +1701,8 @@ const zh_cn: Dictionary = {
         agentKeyOnce: "请立即复制密钥，之后不会再显示。",
         agentRevoke: "撤销",
         agentCopy: "复制",
+        agentLast: "上次工作：{when}",
+        agentNever: "尚未工作过",
     },
     layout: {
         title: "布局",
@@ -2261,6 +2267,8 @@ const zh_tw: Dictionary = {
         agentKeyOnce: "請立即複製金鑰，之後不會再顯示。",
         agentRevoke: "撤銷",
         agentCopy: "複製",
+        agentLast: "上次工作：{when}",
+        agentNever: "尚未工作過",
     },
     layout: {
         title: "版面配置",
@@ -2825,6 +2833,8 @@ const hi: Dictionary = {
         agentKeyOnce: "कुंजी अभी कॉपी करें। यह दोबारा नहीं दिखाई जाएगी।",
         agentRevoke: "रद्द करें",
         agentCopy: "कॉपी करें",
+        agentLast: "पिछली बार काम किया: {when}",
+        agentNever: "अभी तक काम नहीं किया",
     },
     layout: {
         title: "लेआउट",
@@ -3389,6 +3399,8 @@ const pt: Dictionary = {
         agentKeyOnce: "Copie a chave agora. Ela não será mostrada de novo.",
         agentRevoke: "Revogar",
         agentCopy: "Copiar",
+        agentLast: "Trabalhou pela última vez: {when}",
+        agentNever: "Ainda não trabalhou",
     },
     layout: {
         title: "Layout",
@@ -3953,6 +3965,8 @@ const fr: Dictionary = {
         agentKeyOnce: "Copiez la clé maintenant. Elle ne sera plus affichée.",
         agentRevoke: "Révoquer",
         agentCopy: "Copier",
+        agentLast: "Dernière activité : {when}",
+        agentNever: "Pas encore à l'œuvre",
     },
     layout: {
         title: "Disposition",
@@ -4520,6 +4534,8 @@ const ru: Dictionary = {
         agentKeyOnce: "Скопируйте ключ сейчас. Больше он не будет показан.",
         agentRevoke: "Отозвать",
         agentCopy: "Копировать",
+        agentLast: "Последняя работа: {when}",
+        agentNever: "Ещё не работал",
     },
     layout: {
         title: "Расположение",
@@ -5084,6 +5100,8 @@ const de: Dictionary = {
         agentKeyOnce: "Kopieren Sie den Schlüssel jetzt. Er wird nicht noch einmal angezeigt.",
         agentRevoke: "Widerrufen",
         agentCopy: "Kopieren",
+        agentLast: "Zuletzt am Werk: {when}",
+        agentNever: "Noch nicht am Werk gewesen",
     },
     layout: {
         title: "Layout",
@@ -5648,6 +5666,8 @@ const tr: Dictionary = {
         agentKeyOnce: "Anahtarı şimdi kopyalayın. Bir daha gösterilmez.",
         agentRevoke: "İptal et",
         agentCopy: "Kopyala",
+        agentLast: "Son çalışması: {when}",
+        agentNever: "Henüz çalışmadı",
     },
     layout: {
         title: "Düzen",
@@ -6212,6 +6232,8 @@ const it: Dictionary = {
         agentKeyOnce: "Copia la chiave ora. Non verrà mostrata di nuovo.",
         agentRevoke: "Revoca",
         agentCopy: "Copia",
+        agentLast: "Ultima attività: {when}",
+        agentNever: "Non ha ancora lavorato",
     },
     layout: {
         title: "Layout",
@@ -6776,6 +6798,8 @@ const nl: Dictionary = {
         agentKeyOnce: "Kopieer de sleutel nu. Hij wordt niet opnieuw getoond.",
         agentRevoke: "Intrekken",
         agentCopy: "Kopiëren",
+        agentLast: "Laatst aan het werk: {when}",
+        agentNever: "Nog niet aan het werk geweest",
     },
     layout: {
         title: "Indeling",
@@ -7348,6 +7372,8 @@ const ar: Dictionary = {
         agentKeyOnce: "انسخ المفتاح الآن. لن يظهر مرة أخرى.",
         agentRevoke: "إلغاء",
         agentCopy: "نسخ",
+        agentLast: "آخر عمل: {when}",
+        agentNever: "لم يعمل بعد",
     },
     layout: {
         title: "التخطيط",
@@ -7912,6 +7938,8 @@ const ko: Dictionary = {
         agentKeyOnce: "지금 키를 복사하세요. 다시 표시되지 않습니다.",
         agentRevoke: "회수",
         agentCopy: "복사",
+        agentLast: "마지막 작업: {when}",
+        agentNever: "아직 작업한 적 없음",
     },
     layout: {
         title: "레이아웃",
@@ -8476,6 +8504,8 @@ const ja: Dictionary = {
         agentKeyOnce: "今すぐキーをコピーしてください。再表示されません。",
         agentRevoke: "取り消す",
         agentCopy: "コピー",
+        agentLast: "最後の作業: {when}",
+        agentNever: "まだ作業していません",
     },
     layout: {
         title: "レイアウト",
@@ -9040,6 +9070,8 @@ const vi: Dictionary = {
         agentKeyOnce: "Hãy sao chép khóa ngay. Khóa sẽ không hiển thị lại.",
         agentRevoke: "Thu hồi",
         agentCopy: "Sao chép",
+        agentLast: "Làm việc lần cuối: {when}",
+        agentNever: "Chưa làm việc lần nào",
     },
     layout: {
         title: "Bố cục",
@@ -9604,6 +9636,8 @@ const th: Dictionary = {
         agentKeyOnce: "คัดลอกคีย์ตอนนี้ คีย์จะไม่แสดงอีก",
         agentRevoke: "เพิกถอน",
         agentCopy: "คัดลอก",
+        agentLast: "ทำงานล่าสุด: {when}",
+        agentNever: "ยังไม่เคยทำงาน",
     },
     layout: {
         title: "เค้าโครง",
@@ -10168,6 +10202,8 @@ const fil: Dictionary = {
         agentKeyOnce: "Kopyahin ang key ngayon. Hindi na ito ipapakitang muli.",
         agentRevoke: "Bawiin",
         agentCopy: "Kopyahin",
+        agentLast: "Huling gumawa: {when}",
+        agentNever: "Hindi pa gumagawa",
     },
     layout: {
         title: "Layout",
@@ -10732,6 +10768,8 @@ const da: Dictionary = {
         agentKeyOnce: "Kopiér nøglen nu. Den vises ikke igen.",
         agentRevoke: "Tilbagekald",
         agentCopy: "Kopiér",
+        agentLast: "Sidst i gang: {when}",
+        agentNever: "Har ikke været i gang endnu",
     },
     layout: {
         title: "Layout",

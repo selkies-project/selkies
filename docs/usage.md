@@ -125,7 +125,7 @@ Selkies runs the queue itself, as the session user, from the CUPS scheduler a re
 | `session.disconnect` | `transport`, `role`, `slot`, `duration_s` | that connection ends, however it ends |
 | `recording.start` | `filename` | a recording starts through the operator API |
 | `recording.stop` | `filename`, `size_bytes`, `duration_s`, `frames`, `files` | it is stopped and its files are whole: `filename` is the first file and the figures the sums over `files`, one entry per file with its `filename`, `display`, `size_bytes`, `duration_s`, `frames`, `width`, and `height` |
-| `agent.create`, `agent.revoke` | `agent`, `name`, `acts` | an agent is let in over MCP, or its key is revoked: `agent` is the id it is listed under, `acts` whether it may do more than look |
+| `agent.create`, `agent.revoke` | `agent`, `name`, `acts`, `sees` | an agent is let in over MCP, or its key is revoked: `agent` is the id it is listed under, `acts` whether it may do more than look, `sees` whether it is given screenshots |
 | `agent.call` | `agent`, `tool` | such an agent calls a tool, whose arguments are not recorded |
 | `screenshot` | `display`, `size_bytes`, `role` | a screenshot went out through `/api/screenshot`, `display` as the request named it (`primary` when it named none) and `role` the credential's, `viewer` or `controller`; a refused one is not recorded |
 | `capture.demand` | `subject`, `action`, `reader` | under a `demand` webcam or microphone policy, a page is asked for (`ask`) or released from (`release`) its `webcam` or `microphone`, with what the sink named as reading the device |
@@ -237,7 +237,7 @@ Let each agent in by itself, under Settings, Agents on the Pelorus page, or with
 ```bash
 curl -s -X POST "https://${HOST}/api/pelorus/agents" \
   -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
-  -d '{"name": "Helper", "acts": true}'
+  -d '{"name": "Helper", "acts": true, "sees": false}'
 ```
 
 The answer holds the agent's key as `token`, once: the server keeps only its hash. Hand the agent the address and the key as a Bearer token, in whatever form its client is configured:
@@ -255,12 +255,13 @@ The answer holds the agent's key as `token`, once: the server keeps only its has
 ```
 
 - Without `acts` the agent only looks: it is offered no tool that does anything, and a window it reads stays where it is.
+- With `sees` it is given screenshots, which show more than the text does. An address that ends in `?screenshots=0` goes without them, and none can ask for them where the key was made without.
 - The key opens this address and nothing else on the server, and no other credential opens it. It is checked at every request.
-- `GET /api/pelorus/agents` lists the agents, and `DELETE /api/pelorus/agents/<id>` revokes one, which ends the call it is in. An agent also goes with what let it in: with the session token of the controller who made its key, with the master token once that changes, and with a server that is given a login or a master token it did not have.
-- Screenshots are left out unless the address ends in `?screenshots=1`, for a model that takes images.
+- `GET /api/pelorus/agents` lists the agents, as the page does, with when each was last at work. `DELETE /api/pelorus/agents/<id>` revokes one, as the page's bin does, which ends the call it is in.
+- A key also goes with what let it in: with the session token of the controller who made it, with the master token once that changes, and with a server that is given a login or a master token it did not have. A key made under the login is not among these: **changing the login's password lets no agent out**. Look through the list then, and revoke those you do not want.
 - Each tool says whether it only reads (`readOnlyHint`) and whether it may change what cannot be had back (`destructiveHint`), for a client that asks its user before such a call.
 
-While an agent is at work, Pelorus's own chat included, the pages of the session's controllers say so, with buttons that pause it, stop it, and let it go on. Pausing holds each call until it is lifted, and stopping ends the calls under way and refuses those that follow. An agent acts only while nobody uses the session's pointer or keyboard: it waits until they have been still for three seconds, and then looks again before it does anything. Calls run one at a time, whoever makes them.
+While an agent is at work, Pelorus's own chat included, the pages of the session's controllers say so, with buttons that pause it, stop it, and let it go on. The [native client](client.md) does not show it yet. Pausing holds each call, the one under way too: a text goes no further, and what a command answers is kept back, though the command itself runs on. Stopping ends the calls under way, a command among them, and refuses those that follow. No key or button stays pressed after either. An agent acts only while nobody uses the session's pointer or keyboard: it waits until they have been still for three seconds, and then looks again before it does anything. Calls run one at a time, whoever makes them.
 
 ## Microphone and Webcam
 

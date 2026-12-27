@@ -77,6 +77,10 @@ export interface AgentAccess {
   name: string;
   /** Whether it may act, or only look. */
   acts: boolean;
+  /** Whether it is given pictures of the screen. */
+  sees: boolean;
+  /** When it was last at work, in seconds since 1970; null before the first time. */
+  last: number | null;
 }
 
 /** The fields a configuration is saved with; a field left out keeps its value. */
@@ -218,7 +222,7 @@ export const updateModel = (base: string, id: string, draft: ModelDraft): Promis
 export const deleteModel = (base: string, id: string): Promise<unknown> => call(base, `models/${encodeURIComponent(id)}`, "DELETE");
 
 /** Whether an entry is an agent let in. */
-const isAgentAccess = (value: unknown): value is AgentAccess => hasFields(value, { id: "string", name: "string", acts: "boolean" });
+const isAgentAccess = (value: unknown): value is AgentAccess => hasFields(value, { id: "string", name: "string", acts: "boolean", sees: "boolean", last: ["number", "null"] });
 
 /** Lists the agents let in from outside. */
 export async function listAgents(base: string): Promise<AgentAccess[]> {
@@ -227,8 +231,8 @@ export async function listAgents(base: string): Promise<AgentAccess[]> {
 }
 
 /** Lets an agent in; the answer is the only one its key is in. */
-export const letAgentIn = (base: string, name: string, acts: boolean): Promise<AgentAccess & { token: string }> =>
-  call(base, "agents", "POST", { name, acts }).then(read(
+export const letAgentIn = (base: string, name: string, acts: boolean, sees: boolean): Promise<AgentAccess & { token: string }> =>
+  call(base, "agents", "POST", { name, acts, sees }).then(read(
     (value): value is AgentAccess & { token: string } => isAgentAccess(value) && hasFields(value, { token: "string" }), "an agent's key"));
 
 /** Takes an agent's key back, which ends what it does. */

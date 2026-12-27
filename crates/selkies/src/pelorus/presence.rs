@@ -11,7 +11,13 @@
 //! acts waits while a person uses the pointer or the keyboard through a page ([`person_acted`]),
 //! until they have been still for [`QUIET`]. What a person did may have changed what the call was
 //! aimed at, so a call that gave way does nothing and says to look again. A call in several parts
-//! asks between them ([`Turn::interrupted`]), and stops where a person took over.
+//! asks between them ([`Turn::go_on`]): a pause holds it there, and it stops where a person took
+//! over. One that is done as the agents are paused is answered once they go on ([`Turn::held`]).
+//!
+//! What goes to the pointer and the keyboard goes in parts that each let go of every button and key
+//! they press, and are never cut short: a pause, a stop, a revocation, or a client that goes away
+//! ends a call between two of them, and the turn lasts until the part under way is over
+//! ([`Turn::part`]), so nothing stays held down and no other call comes in between.
 //!
 //! The controller pages of the primary display are told who is at work as an `agents` announcement
 //! ([`KIND`]), the same over both transports, and a page that joins is told the latest
@@ -21,8 +27,8 @@
 //! agents that come from outside, which nothing here can end, are refused each call from then on
 //! until a person lets them go on.
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
@@ -53,8 +59,10 @@ const TAKEN_OVER: &str = "The user took the pointer or the keyboard part of the 
                           not done. Look again before you go on.";
 
 const PAUSED: &str = "The user paused the agents. Wait a while, then try again.";
-const PAUSED_PART_WAY: &str =
-    "The user paused the agents part of the way through, so the rest was not done.";
+const PAUSED_PART_WAY: &str = "The user paused the agents part of the way through, so the rest was not done. \
+                               Wait a while, then look again before you go on.";
+const PAUSED_AFTER: &str = "The user paused the agents as this was done, so its result is held back. Wait a \
+                            while, then look again before you go on.";
 const BUSY: &str = "The user is using the desktop. Wait a while, then look again before you go on.";
 
 /// Who is at the desktop, and what a person has asked of the agents.
@@ -220,6 +228,14 @@ impl Agent {
         self.is_stopped(&self.desk.state.borrow())
     }
 
+    fn patience(&self) -> Duration {
+        if self.run.is_some() {
+            RUN_PATIENCE
+        } else {
+            PATIENCE
+        }
+    }
+
     fn is_stopped(&self, state: &State) -> bool {
         match self.run {
             Some(began) => state.stops > began,
@@ -232,12 +248,7 @@ impl Agent {
         let desk = self.desk;
         let call = Call::enter(self);
         let mut state = desk.state.subscribe();
-        let patience = if self.run.is_some() {
-            RUN_PATIENCE
-        } else {
-            PATIENCE
-        };
-        let deadline = Instant::now() + patience;
+        let deadline = Instant::now() + self.patience();
         let mut one = None;
         let mut gave_way = false;
         loop {
@@ -259,7 +270,7 @@ impl Agent {
                     return Ok(Turn {
                         agent: self.clone(),
                         began: desk.epoch.elapsed(),
-                        _one: one,
+                        one: Arc::new(one),
                         _call: call,
                     });
                 }
@@ -361,26 +372,57 @@ impl Drop for Call {
     }
 }
 
+/// Holds the turn while a part of its call is carried out.
+pub type Part = Arc<MutexGuard<'static, ()>>;
+
 /// The turn of one call: no other is carried out while it is held.
 pub struct Turn {
     agent: Agent,
     began: Duration,
-    _one: MutexGuard<'static, ()>,
+    one: Part,
     _call: Call,
 }
 
 impl Turn {
-    /// Why a call in several parts goes no further, `None` while it may.
-    pub fn interrupted(&self) -> Option<&'static str> {
-        let desk = self.agent.desk;
-        if self.agent.stopped() {
-            return Some(STOPPED);
+    /// Taken along by what cannot be ended on its way, which holds the turn until it is over.
+    pub fn part(&self) -> Part {
+        self.one.clone()
+    }
+
+    /// Whether the next part of the call may be carried out, once a pause is over, or why not.
+    pub async fn go_on(&self) -> Result<(), &'static str> {
+        self.resumed(PAUSED_PART_WAY).await?;
+        let person = self.agent.desk.person.load(Ordering::Relaxed);
+        if Duration::from_millis(person) > self.began {
+            return Err(TAKEN_OVER);
         }
-        if desk.state.borrow().paused {
-            return Some(PAUSED_PART_WAY);
+        Ok(())
+    }
+
+    /// Holds the answer of a call that is done back for as long as the agents are paused.
+    pub async fn held(&self) -> Result<(), &'static str> {
+        self.resumed(PAUSED_AFTER).await
+    }
+
+    /// Resolves as soon as the agents are not paused, or with `why` where that takes too long.
+    async fn resumed(&self, why: &'static str) -> Result<(), &'static str> {
+        let mut state = self.agent.desk.state.subscribe();
+        let deadline = Instant::now() + self.agent.patience();
+        loop {
+            {
+                let state = state.borrow_and_update();
+                if self.agent.is_stopped(&state) {
+                    return Err(STOPPED);
+                }
+                if !state.paused {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = state.changed() => {}
+                () = tokio::time::sleep_until(deadline) => return Err(why),
+            }
         }
-        let person = Duration::from_millis(desk.person.load(Ordering::Relaxed));
-        (person > self.began).then_some(TAKEN_OVER)
     }
 
     /// Resolves once a person stops the agents, with what the call is then answered.
@@ -523,7 +565,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         desk.control(Control::Stop);
         assert_eq!(turn.stopped().await, STOPPED);
-        assert_eq!(turn.interrupted(), Some(STOPPED));
+        assert_eq!(turn.go_on().await, Err(STOPPED));
         assert_eq!(waiting.await.unwrap(), Err(STOPPED.to_string()));
         drop(turn);
         assert!(run.stopped());
@@ -546,10 +588,48 @@ mod tests {
     async fn a_person_who_takes_over_ends_the_rest_of_a_call() {
         let desk = desk();
         let turn = outside(desk).begin(true).await.unwrap();
-        assert_eq!(turn.interrupted(), None);
+        assert_eq!(turn.go_on().await, Ok(()));
         tokio::time::sleep(Duration::from_millis(50)).await;
         desk.person_acted();
-        assert_eq!(turn.interrupted(), Some(TAKEN_OVER));
+        assert_eq!(turn.go_on().await, Err(TAKEN_OVER));
+        assert_eq!(turn.held().await, Ok(()), "what was done is told");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_holds_a_call_that_is_on_its_way() {
+        let desk = desk();
+        let turn = outside(desk).begin(true).await.unwrap();
+        for person_acts in [false, true] {
+            desk.control(Control::Pause);
+            let began = Instant::now();
+            let resume = async {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                if person_acts {
+                    desk.person_acted();
+                }
+                desk.control(Control::Resume);
+            };
+            let (next, held, ()) = tokio::join!(turn.go_on(), turn.held(), resume);
+            assert!(began.elapsed() >= Duration::from_secs(9));
+            let wanted = if person_acts { Err(TAKEN_OVER) } else { Ok(()) };
+            assert_eq!((next, held), (wanted, Ok(())));
+        }
+        desk.control(Control::Pause);
+        assert_eq!(turn.go_on().await, Err(PAUSED_PART_WAY));
+        assert_eq!(turn.held().await, Err(PAUSED_AFTER));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_call_begins_before_the_last_part_of_another_is_over() {
+        let desk = desk();
+        let turn = outside(desk).begin(true).await.unwrap();
+        let part = turn.part();
+        drop(turn);
+        let next = tokio::spawn(async move { outside(desk).begin(true).await.is_ok() });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!next.is_finished());
+        drop(part);
+        assert!(next.await.unwrap());
     }
 
     #[tokio::test(start_paused = true)]

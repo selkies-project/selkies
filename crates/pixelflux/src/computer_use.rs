@@ -1557,6 +1557,74 @@ mod tests {
         }
     }
 
+    /// What each action holds down as it ends: the keys and buttons pressed and not let go.
+    #[derive(Default)]
+    struct Pressed(std::sync::Mutex<(usize, std::collections::BTreeSet<String>)>);
+
+    impl Pressed {
+        fn turn(&self, what: String, pressed: bool) {
+            let (presses, held) = &mut *self.0.lock().unwrap();
+            if pressed {
+                *presses += 1;
+                held.insert(what);
+            } else {
+                held.remove(&what);
+            }
+        }
+    }
+
+    impl super::CuBackend for Pressed {
+        fn name(&self) -> &'static str {
+            "pressed"
+        }
+        fn fb_size(&self) -> Result<(i32, i32), String> {
+            Ok((1280, 720))
+        }
+        fn key(&self, scancode: u32, pressed: bool) {
+            self.turn(format!("key {scancode}"), pressed);
+        }
+        fn mouse_move(&self, _x: f64, _y: f64) {}
+        fn button(&self, btn: super::CuButton, pressed: bool) {
+            self.turn(format!("button {}", btn as u32), pressed);
+        }
+        fn scroll(&self, _dx: f64, _dy: f64) {}
+        fn screenshot_png(&self, _display: u32) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn cursor_pos(&self) -> Result<(f64, f64), String> {
+            Ok((0.0, 0.0))
+        }
+        fn resolve_keysyms(&self, keysyms: &[u32]) -> Vec<(u32, u32)> {
+            // Every other one behind Shift and AltGr.
+            keysyms.iter().map(|k| (k % 200 + 9, k % 4)).collect()
+        }
+    }
+
+    /// An action that presses anything lets go of it before it ends, but for the one whose
+    /// purpose is to hold a button. Whoever ends a run of them between two leaves nothing held.
+    #[test]
+    fn an_action_lets_go_of_what_it_presses() {
+        for action in [
+            serde_json::json!({"action": "left_click", "coordinate": [5, 5], "text": "ctrl"}),
+            serde_json::json!({"action": "right_click", "coordinate": [5, 5]}),
+            serde_json::json!({"action": "middle_click"}),
+            serde_json::json!({"action": "double_click", "coordinate": [5, 5]}),
+            serde_json::json!({"action": "triple_click", "text": "shift"}),
+            serde_json::json!({"action": "left_click_drag", "start_coordinate": [1, 1], "coordinate": [9, 9]}),
+            serde_json::json!({"action": "type", "text": "Aa1!\u{e9}\n"}),
+            serde_json::json!({"action": "key", "text": "ctrl+shift+t"}),
+            serde_json::json!({"action": "key", "text": "super"}),
+            serde_json::json!({"action": "hold_key", "text": "a", "duration": 0.01}),
+            serde_json::json!({"action": "scroll", "scroll_direction": "down", "text": "ctrl"}),
+        ] {
+            let backend = Pressed::default();
+            super::handle_action(serde_json::from_value(action.clone()).unwrap(), &backend);
+            let (presses, held) = &*backend.0.lock().unwrap();
+            assert!(*presses > 0, "{action}");
+            assert!(held.is_empty(), "{action}: {held:?}");
+        }
+    }
+
     /// A point on a monitor beside the primary is left as it is, and one beyond them all is held
     /// to the last pixel.
     #[test]

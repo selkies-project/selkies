@@ -16,9 +16,10 @@
 //! or its client goes away.
 //!
 //! No state is kept between requests, as the current revision of the protocol has it; a client of
-//! an earlier one is answered its `initialize` and served the same way, without a session. A
-//! picture is sent only to a client whose address asks for them (`?screenshots=1`): it is many
-//! times the text's size, and of no use to a model that does not see.
+//! an earlier one is answered its `initialize` and served the same way, without a session. Whether
+//! an agent is given pictures of the screen, which show more than the text does, is its
+//! credential's to say as well; its address can go without them (`?screenshots=0`), and cannot ask
+//! for them where the credential has none.
 
 use std::sync::Arc;
 
@@ -131,6 +132,7 @@ impl ServerHandler for Session {
                 None,
             ));
         }
+        credentials::used(&self.granted);
         let args = Json::Object(request.arguments.unwrap_or_default());
         let mut fields = Map::new();
         fields.insert("agent".into(), json!(self.granted.id));
@@ -148,10 +150,10 @@ impl ServerHandler for Session {
     }
 }
 
-/// Whether a request's address asks for pictures.
-fn asks_for_screenshots(query: Option<&str>) -> bool {
+/// Whether a request's address goes without pictures.
+fn declines_screenshots(query: Option<&str>) -> bool {
     url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
-        .any(|(name, value)| name == "screenshots" && matches!(&*value, "1" | "true"))
+        .any(|(name, value)| name == "screenshots" && matches!(&*value, "0" | "false"))
 }
 
 /// `POST /api/pelorus/mcp`: one message of the protocol; any other method is answered 405.
@@ -159,9 +161,10 @@ pub async fn handle(Extension(granted): Extension<Granted>, request: Request) ->
     let Ok(_place) = PENDING.try_acquire() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "too many requests at once");
     };
+    let sees = granted.sees && !declines_screenshots(request.uri().query());
     let capabilities = Capabilities {
         looking: !granted.acts,
-        ..tools::capabilities(asks_for_screenshots(request.uri().query())).await
+        ..tools::capabilities(sees).await
     };
     let session = move || {
         Ok(Session {
@@ -233,11 +236,10 @@ mod tests {
     }
 
     #[test]
-    fn pictures_are_sent_where_the_address_asks_for_them() {
-        assert!(asks_for_screenshots(Some("screenshots=1")));
-        assert!(asks_for_screenshots(Some("a=b&screenshots=true")));
-        assert!(!asks_for_screenshots(Some("screenshots=0")));
-        assert!(!asks_for_screenshots(Some("screenshots")));
-        assert!(!asks_for_screenshots(None));
+    fn an_address_can_go_without_pictures() {
+        assert!(declines_screenshots(Some("screenshots=0")));
+        assert!(declines_screenshots(Some("a=b&screenshots=false")));
+        assert!(!declines_screenshots(Some("screenshots=1")));
+        assert!(!declines_screenshots(None));
     }
 }

@@ -7,14 +7,15 @@
 //! The credentials agents from outside carry on [`super::mcp`]'s route, and on no other.
 //!
 //! A controller makes one for each agent while the server runs, with a name to know it by and
-//! what it may do: look alone, or look and act. The token is shown in that answer and never
+//! what it may do: look alone, or look and act, and whether it is given pictures of the screen. The token is shown in that answer and never
 //! again, since only its SHA-256 is kept, in `pelorus-agents.json` beside the model
 //! configurations. It is a random 256-bit value, so its hash needs no salt and no slow function.
 //!
 //! The gate asks [`grant`] on every request, so a credential is gone with the request after it is
 //! revoked, and a call under way ends with it ([`revoked`]). It also goes with what it was made
 //! under ([`maker`]): a controller whose session token is taken away leaves no agent behind, and
-//! one made on a server without a login does not outlive the day that server is given one.
+//! one made on a server without a login does not outlive the day that server is given one. A
+//! changed login password leaves them in, as nothing of it is kept to tell by.
 
 use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -46,6 +47,9 @@ const KEPT_MOST: usize = 32;
 /// The most characters a name keeps; a longer one is cut.
 const NAME_MOST: usize = 80;
 
+/// How long the file may be behind on when an agent was last at work, in seconds.
+const LAST_KEPT_EVERY: i64 = 60 * 60;
+
 /// What a credential made on a server that asks nobody for one was made under.
 const OPEN: &str = "open";
 
@@ -59,17 +63,23 @@ struct Credential {
     name: String,
     /// Whether the agent may act, or only look.
     acts: bool,
+    /// Whether it may be given pictures of the screen.
+    sees: bool,
     /// The SHA-256 of its token.
     hash: String,
     /// What it was made under ([`maker`]), and goes with.
     made_under: String,
     /// When it was made, in seconds since 1970.
     made: i64,
+    /// When it was last used, in the same seconds; the file may be behind
+    /// ([`LAST_KEPT_EVERY`]).
+    last: Option<i64>,
 }
 
 impl Credential {
     fn listed(&self) -> Json {
-        json!({"id": self.id, "name": self.name, "acts": self.acts, "made": self.made})
+        json!({"id": self.id, "name": self.name, "acts": self.acts, "sees": self.sees,
+               "made": self.made, "last": self.last})
     }
 }
 
@@ -123,6 +133,18 @@ impl Kept {
             id: found.id,
             name: found.name,
             acts: found.acts,
+            sees: found.sees,
+        })
+    }
+
+    /// Note that the credential `id` was used at `now`, and give the list where its file is due.
+    fn used(&self, id: &str, now: i64) -> Option<Vec<Credential>> {
+        self.with(|list| {
+            let credential = list.iter_mut().find(|c| c.id == id)?;
+            let before = credential.last.replace(now);
+            before
+                .is_none_or(|before| before / LAST_KEPT_EVERY != now / LAST_KEPT_EVERY)
+                .then(|| list.clone())
         })
     }
 
@@ -143,6 +165,21 @@ pub struct Granted {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) acts: bool,
+    pub(super) sees: bool,
+}
+
+/// A name as others are shown it: one line of [`NAME_MOST`] characters, without those that only
+/// steer how a line is written, which could have it read as something else.
+fn shown_name(name: &str) -> String {
+    let steers = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+    };
+    let shown: String = name.chars().filter(|c| !steers(*c)).collect();
+    let shown: String = shown.trim().chars().take(NAME_MOST).collect();
+    shown.trim_end().to_string()
 }
 
 fn hash(secret: &str) -> String {
@@ -160,6 +197,16 @@ pub fn grant(state: &AppState, headers: &HeaderMap) -> Option<Granted> {
 /// Resolves once a grant's credential is revoked.
 pub(super) async fn revoked(granted: &Granted) {
     KEPT.revoked(&granted.id).await;
+}
+
+/// Note that a grant's agent is at work.
+pub(super) fn used(granted: &Granted) {
+    let due = KEPT.used(&granted.id, jiff::Timestamp::now().as_second());
+    if let Some(list) = due
+        && let Err(e) = write(&list)
+    {
+        log::debug!(target: "pelorus", "when an agent was last at work is not kept: {e}");
+    }
 }
 
 /// The refusal of a request without a credential.
@@ -226,6 +273,7 @@ fn audit(event: &str, credential: &Credential) {
     fields.insert("agent".into(), json!(credential.id));
     fields.insert("name".into(), json!(credential.name));
     fields.insert("acts".into(), json!(credential.acts));
+    fields.insert("sees".into(), json!(credential.sees));
     crate::http::audit::emit(event, fields);
 }
 
@@ -236,7 +284,7 @@ pub async fn handle_list(_grant: Grant) -> Response {
 }
 
 /// `POST /api/pelorus/agents`: make a credential for the agent `name`, which looks alone unless
-/// `acts` is true. The answer is the only one that carries its `token`.
+/// `acts` is true, and is given no picture unless `sees` is. The answer is the only one that carries its `token`.
 pub async fn handle_create(
     grant: Grant,
     State(state): State<AppState>,
@@ -246,13 +294,7 @@ pub async fn handle_create(
     let Ok(request) = crate::http::routes::json_body(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "the body must be JSON");
     };
-    let name = request.get("name").and_then(Json::as_str).unwrap_or("");
-    let name: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(NAME_MOST)
-        .collect();
-    let name = name.trim();
+    let name = shown_name(request.get("name").and_then(Json::as_str).unwrap_or(""));
     if name.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "`name` is required");
     }
@@ -262,11 +304,13 @@ pub async fn handle_create(
     let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
     let credential = Credential {
         id: format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
-        name: name.to_string(),
+        name: name.clone(),
         acts: request.get("acts") == Some(&Json::Bool(true)),
+        sees: request.get("sees") == Some(&Json::Bool(true)),
         hash: hash(&token),
         made_under,
         made: jiff::Timestamp::now().as_second(),
+        last: None,
     };
     let written = KEPT.with(|list| {
         if list.len() >= KEPT_MOST {
@@ -321,4 +365,43 @@ pub async fn handle_revoke(_grant: Grant, Path(id): Path<String>) -> Response {
         );
     }
     axum::Json(json!({"status": "ok"})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_one_short_line_that_reads_as_it_was_written() {
+        assert_eq!(shown_name("  My helper  "), "My helper");
+        assert_eq!(shown_name("a\r\nWARNING:x\u{1b}[2J"), "aWARNING:x[2J");
+        assert_eq!(shown_name("a\u{202e}gpj.exe\u{2066}\u{200b}"), "agpj.exe");
+        assert_eq!(shown_name("도우미 \u{1f916}"), "도우미 \u{1f916}");
+        assert_eq!(shown_name(&"x".repeat(500)).chars().count(), NAME_MOST);
+        assert_eq!(shown_name("\u{200b} \n"), "");
+    }
+
+    #[test]
+    fn when_an_agent_was_last_at_work_is_written_once_an_hour() {
+        let kept = Kept::new(Some(vec![Credential {
+            id: "a".into(),
+            name: "A".into(),
+            acts: false,
+            sees: false,
+            hash: hash("t"),
+            made_under: OPEN.into(),
+            made: 0,
+            last: None,
+        }]));
+        let hour = 7200;
+        assert!(kept.used("a", hour).is_some(), "its first time");
+        assert!(kept.used("a", hour + 5).is_none());
+        assert!(kept.used("a", hour + 3599).is_none());
+        let due = kept.used("a", hour + 3600).unwrap();
+        assert_eq!(due[0].last, Some(hour + 3600));
+        assert!(kept.used("gone", hour).is_none());
+        assert_eq!(kept.find("t", |under| under == OPEN).unwrap().id, "a");
+        assert_eq!(kept.find("t", |_| false), None, "its maker is gone");
+        assert_eq!(kept.find("T", |_| true), None);
+    }
 }

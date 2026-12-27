@@ -10,8 +10,8 @@
 //
 // The page says who is at work, and its buttons pause the agent, let it go on,
 // and stop it. The agent holds back while the page's user moves the pointer,
-// types what it was asked to otherwise, sees pictures only where its address
-// asks for them, and is out once its key is revoked. One that may only look is
+// types what it was asked to otherwise, sees pictures only where its key was
+// made with them, and is out once its key is revoked. One that may only look is
 // offered nothing that acts.
 //
 // websockets: on X11. webrtc: the same over WebRTC. wayland: the server's own
@@ -104,8 +104,8 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
             env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_WM: 'true', SELKIES_PELORUS: 'true', SELKIES_PELORUS_MCP: 'true', SELKIES_COMMAND_ENABLED: 'true', XDG_CONFIG_HOME: dir },
         });
         const api = `${url.replace(/\/$/, '')}/api/pelorus`;
-        const letIn = async (name: string, acts: boolean): Promise<{ id: string; token: string }> => {
-            const answer = await fetch(`${api}/agents`, { method: 'POST', body: JSON.stringify({ name, acts }) });
+        const letIn = async (name: string, acts: boolean, sees: boolean): Promise<{ id: string; token: string }> => {
+            const answer = await fetch(`${api}/agents`, { method: 'POST', body: JSON.stringify({ name, acts, sees }) });
             const made: unknown = await answer.json();
             if (!hasFields(made, { id: 'string', token: 'string' })) throw new Error(`no key for ${name}: ${JSON.stringify(made)}`);
             return { id: String(made.id), token: String(made.token) };
@@ -113,10 +113,10 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
         const { page, browser } = await launchClient(url, { mode });
         try {
             res.check(`[${tag}] video flows`, Boolean(await (mode === 'webrtc' ? waitWrVideo(page, 90) : waitWsVideo(page, 60))), '');
-            const helper = await letIn('Helper', true);
-            const looker = await letIn('Looker', false);
-            const agent = new Agent(`${api}/mcp`, helper.token);
-            const watcher = new Agent(`${api}/mcp`, looker.token);
+            const helper = await letIn('Helper', true, false);
+            const looker = await letIn('Looker', false, true);
+            const agent = new Agent(`${api}/mcp?screenshots=1`, helper.token);
+            const watcher = new Agent(`${api}/mcp?screenshots=0`, looker.token);
             const started = await agent.call('shell', { command: `xterm -T Notes -e sh -c 'cat > ${typed}' >/dev/null 2>&1 &` });
             res.check(`[${tag}] an agent starts a program`, !started.failed, started);
             let seen = await agent.call('look');
@@ -133,9 +133,9 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
 
             const offered = await watcher.tools();
             res.check(`[${tag}] one that may only look is offered nothing that acts`, offered.join() === 'look,wait', offered);
-            const pictures = new Agent(`${api}/mcp?screenshots=1`, looker.token);
+            const pictures = new Agent(`${api}/mcp`, looker.token);
             const shot = await pictures.call('screenshot');
-            res.check(`[${tag}] a picture comes where the address asks for one`, shot.picture && !(await agent.tools()).includes('screenshot'), shot.text);
+            res.check(`[${tag}] a picture comes where the key was made with them, whatever the address asks`, shot.picture && !(await agent.tools()).includes('screenshot'), shot.text);
 
             await agent.call('look', { window: Number(number) });
             const line = `written by an agent ${'x'.repeat(250)}`;
@@ -161,6 +161,16 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
             res.check(`[${tag}] a pause holds its call until it is let go on`, !resumed.failed && resumed.ms > 1400, resumed);
 
             await sleep(3500);
+            const text = 'y'.repeat(300);
+            const typing = agent.call('type', { text });
+            await sleep(1200);
+            await page.getByRole('button', { name: 'Pause', exact: true }).click();
+            await notice('The agents are paused').waitFor({ timeout: 5000 });
+            await sleep(1500);
+            await page.getByRole('button', { name: 'Let them go on' }).click();
+            const typedOn = await typing;
+            res.check(`[${tag}] a pause holds a text that is being typed, which goes on after it`, !typedOn.failed && typedOn.ms > 6000, typedOn);
+
             const long = agent.call('shell', { command: 'sleep 60', timeout: 60 });
             await sleep(4000);
             await page.getByRole('button', { name: 'Stop', exact: true }).click();

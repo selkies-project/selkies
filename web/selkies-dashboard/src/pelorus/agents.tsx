@@ -8,7 +8,6 @@
  * The agents let in from outside: the list with what each may do, the form
  * one is let in with, and the address and key it is given. The server gives a
  * key once, so it stays on screen until the next is made or the panel closes.
- * An agent that takes images is given an address that asks for them.
  * @module
  */
 import * as React from "react";
@@ -40,6 +39,13 @@ function Given({ id, label, value }: { id: string; label: string; value: string 
   );
 }
 
+/** When an agent was last at work, in the page's language. */
+function lastAtWork({ last }: AgentAccess): string {
+  if (last === null) return t("pelorus.agentNever");
+  const when = new Date(last * 1000).toLocaleString(document.documentElement.lang || undefined, { dateStyle: "medium", timeStyle: "short" });
+  return t("pelorus.agentLast", { when });
+}
+
 /** Renders the agents let in, and lets one in or takes its key back. */
 export function AgentAccessSettings({ base }: { base: string }) {
   const [agents, setAgents] = React.useState<AgentAccess[] | null>(null);
@@ -60,8 +66,8 @@ export function AgentAccessSettings({ base }: { base: string }) {
   const letIn = async () => {
     setError(null);
     try {
-      const { token, ...agent } = await letAgentIn(base, name.trim(), acts);
-      const address = new URL(`${base}/mcp${pictures ? "?screenshots=1" : ""}`, document.baseURI).href;
+      const { token, ...agent } = await letAgentIn(base, name.trim(), acts, pictures);
+      const address = new URL(`${base}/mcp`, document.baseURI).href;
       setGiven({ id: agent.id, address, token });
       setName("");
       setAgents((list) => [...(list ?? []), agent]);
@@ -87,7 +93,11 @@ export function AgentAccessSettings({ base }: { base: string }) {
         {agents?.length === 0 && <p>{t("pelorus.agentsNone")}</p>}
         {agents?.map((agent) => (
           <div key={agent.id} className="flex items-center gap-3 rounded-lg border border-border bg-card px-3 py-2">
-            <span className="min-w-0 flex-1 truncate font-medium">{agent.name}</span>
+            <div className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate font-medium" title={agent.name}>{agent.name}</span>
+              <span className="truncate text-xs text-muted-foreground">{lastAtWork(agent)}</span>
+            </div>
+            {agent.sees && <Badge variant="secondary">{t("pelorus.vision")}</Badge>}
             <Badge variant="secondary">{t(agent.acts ? "pelorus.agentLooksAndActs" : "pelorus.agentLooksOnly")}</Badge>
             <Button variant="ghost" size="icon-sm" className="hover:text-destructive" title={t("pelorus.agentRevoke")} aria-label={`${t("pelorus.agentRevoke")}: ${agent.name}`}
               onClick={() => void revoke(agent)}><Trash2 /></Button>

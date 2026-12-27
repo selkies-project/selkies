@@ -3643,7 +3643,8 @@ async fn an_agent_takes_its_own_credential_for_as_long_as_it_holds() {
     let app = TestServer::start(build(state.clone(), vec![routes])).await;
     let controller = bearer(CTRL);
     let let_in = async |name: &str, acts: bool, by: &str| {
-        let body = json!({"name": name, "acts": acts}).to_string();
+        // The one that acts is given no pictures.
+        let body = json!({"name": name, "acts": acts, "sees": !acts}).to_string();
         let by = [("authorization", by)];
         let made = app
             .call_body("POST", "/api/pelorus/agents", &by, body.as_bytes())
@@ -3678,10 +3679,12 @@ async fn an_agent_takes_its_own_credential_for_as_long_as_it_holds() {
     };
     let looks = offers(&looker, "").await;
     assert!(looks.contains(&"wait".to_string()) && !looks.contains(&"click".to_string()));
-    assert!(!looks.contains(&"screenshot".to_string()), "{looks:?}");
-    let looks = offers(&looker, "?screenshots=1").await;
     assert!(looks.contains(&"screenshot".to_string()), "{looks:?}");
-    assert!(offers(&helper, "").await.contains(&"click".to_string()));
+    let looks = offers(&looker, "?screenshots=0").await;
+    assert!(!looks.contains(&"screenshot".to_string()), "{looks:?}");
+    let acts = offers(&helper, "?screenshots=1").await;
+    assert!(acts.contains(&"click".to_string()));
+    assert!(!acts.contains(&"screenshot".to_string()), "{acts:?}");
     let refused = parsed(&mcp_call(&app, &looker, "", "tools/call", "click").await);
     assert_eq!(refused["error"]["code"], -32602, "{refused}");
 

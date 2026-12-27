@@ -70,9 +70,9 @@ const SHELL_OUTPUT: usize = 6000;
 const SHELL_TIMEOUT: u64 = 30;
 const SHELL_TIMEOUT_MAX: u64 = 300;
 
-/// The most characters typed at once, a few seconds' worth: between two parts a person can take
-/// over or stop the rest.
-const TYPED_AT_ONCE: usize = 200;
+/// The most characters typed at once, about a second's worth: between two parts a person can take
+/// over, pause the rest, or stop it.
+const TYPED_AT_ONCE: usize = 50;
 
 /// What a tool answers: text for the model, a PNG where it asked for a picture, and whether
 /// the call failed.
@@ -358,17 +358,24 @@ fn format_wait_reply(
     lines.join("\n")
 }
 
-/// Carry out input actions in order, for as long as nobody takes over from `turn`, and answer with
-/// what they changed among the windows.
+/// Carry out input actions in order, for as long as `turn` goes on, and answer with what they
+/// changed among the windows. Each action lets go of what it presses and is carried out whole,
+/// whatever becomes of the call.
 async fn act(turn: &Turn, actions: Vec<Json>) -> Output {
     let before = desktop().await;
     for (done, action) in actions.into_iter().enumerate() {
         if done > 0
-            && let Some(why) = turn.interrupted()
+            && let Err(why) = turn.go_on().await
         {
             return Output::fail(why);
         }
-        if let Err(e) = computer(action).await {
+        let part = turn.part();
+        let action = tokio::spawn(async move {
+            let answer = computer(action).await;
+            drop(part);
+            answer
+        });
+        if let Err(e) = action.await.unwrap_or_else(|e| Err(e.to_string())) {
             return Output::fail(format!("The action failed: {e}"));
         }
     }
@@ -456,7 +463,16 @@ async fn look(args: &Json, looking: bool) -> Output {
     let Some(id) = id.as_u64().and_then(|id| u32::try_from(id).ok()) else {
         return Output::fail("`window` must be a window number from the window list");
     };
-    if !looking && !surfaces::is_surface(id) {
+    if looking {
+        let there = desktop().await.map(|(windows, _)| windows);
+        let window = there.and_then(|windows| windows.into_iter().find(|w| w.id == id));
+        if window.is_some_and(|w| w.minimized || w.elsewhere) {
+            return Output::fail(format!(
+                "Window #{id} is minimized or on another desktop, and you may not bring it up. Ask the \
+                 user to."
+            ));
+        }
+    } else if !surfaces::is_surface(id) {
         let raised = tokio::task::spawn_blocking(move || {
             session::window_request(id, Request::Unminimize);
             session::window_request(id, Request::Activate)
@@ -933,9 +949,13 @@ pub async fn call(name: &str, args: &Json, capabilities: Capabilities, agent: &A
             _ => Output::fail(format!("There is no tool named `{name}` in this session.")),
         }
     };
-    tokio::select! {
+    let output = tokio::select! {
         output = done => output,
-        why = turn.stopped() => Output::fail(why),
+        why = turn.stopped() => return Output::fail(why),
+    };
+    match turn.held().await {
+        Ok(()) => output,
+        Err(why) => Output::fail(why),
     }
 }
 
