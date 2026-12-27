@@ -945,6 +945,7 @@ fn an_address_longer_than_a_line_is_asked_about_to_its_end() {
                 address: address.clone(),
                 signs_in: false,
                 starts: None,
+                opens: None,
             });
             ui.rebuild();
             let place = format!("{} at {scale}", preset.as_str());
@@ -1040,11 +1041,13 @@ fn a_link_is_asked_about_whole_on_every_device_and_left_by_default() {
                 address: "https://desk.example:8443/seat".to_owned(),
                 signs_in: true,
                 starts: Some("firefox".to_owned()),
+                opens: Some("https://page.example/".to_owned()),
             });
             ui.rebuild();
             for (id, says) in [
                 ("link:address", "https://desk.example:8443/seat"),
                 ("link:app", "firefox"),
+                ("link:opens", "https://page.example/"),
             ] {
                 let shown = ui.scene().find(id).map(|item| item.node.name.clone());
                 assert_eq!(shown.as_deref(), Some(says), "{place}");

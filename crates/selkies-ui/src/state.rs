@@ -1013,6 +1013,8 @@ pub struct LinkAsk {
     pub signs_in: bool,
     /// The application it has a SealSkin server start.
     pub starts: Option<String>,
+    /// The page it has that application open, or the one its user picks where it names none.
+    pub opens: Option<String>,
 }
 
 /// Text an input method has not finished, over the session's field it is written in.

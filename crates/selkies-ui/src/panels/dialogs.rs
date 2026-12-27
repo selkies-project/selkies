@@ -234,6 +234,13 @@ fn link(make: &Make<'_>, asked: &LinkAsk) -> Dialog {
             Node::text("link:app", clean(app), Prose::Console),
         ]);
     }
+    if let Some(page) = asked.opens.as_deref().map(clean) {
+        let says = match asked.starts {
+            Some(_) => page,
+            None => make.t.t("client.openingSays").replace("{name}", &page),
+        };
+        body.push(Node::text("link:opens", says, Prose::Body));
+    }
     Dialog {
         title: make.words("link.title"),
         size: [480.0, 480.0],

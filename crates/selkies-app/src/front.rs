@@ -1348,11 +1348,11 @@ impl FrontController {
                 let client = Arc::new(client);
                 self.sealskin_client = Some(Arc::clone(&client));
                 self.spawn_sealskin_refresh(Arc::clone(&client));
+                let opens = auto_open_url.map(Opens::Link);
                 if let Some(app_id) = auto_launch_app {
-                    self.spawn_sealskin_launch(
-                        client,
-                        Launch::of(app_id, auto_open_url.map(Opens::Link)),
-                    );
+                    self.spawn_sealskin_launch(client, Launch::of(app_id, opens));
+                } else if let Some(opens) = opens {
+                    self.take_in_hand(opens);
                 }
             }
             Err(err) => {
@@ -1877,16 +1877,19 @@ impl FrontController {
             }
         });
         let link = self.link_question.as_ref().and_then(|link| {
-            let (signs_in, starts) = match link {
-                Linked::Session(config) => (config.auth != AuthConfig::None, None),
-                Linked::SealSkin(config) => {
-                    (config.app_key.is_some(), config.launch_app_id.clone())
-                }
+            let (signs_in, starts, opens) = match link {
+                Linked::Session(config) => (config.auth != AuthConfig::None, None, None),
+                Linked::SealSkin(config) => (
+                    config.app_key.is_some(),
+                    config.launch_app_id.clone(),
+                    config.open_url.clone(),
+                ),
             };
             Some(LinkAsk {
                 address: link.address()?.to_string(),
                 signs_in,
                 starts,
+                opens,
             })
         });
         // What the session runs can have changed since the server refused: it is asked anew by who
@@ -2482,9 +2485,7 @@ impl FrontController {
             }
             UiCommand::HubLaunchApp { app_id } => {
                 if let Some(client) = self.sealskin_client.clone() {
-                    let asked = self.sealskin_launch.as_ref();
-                    let asked = asked.and_then(|cfg| cfg.open_url.clone()).map(Opens::Link);
-                    let opens = self.leave_hand().or(asked);
+                    let opens = self.leave_hand();
                     self.spawn_sealskin_launch(client, Launch::of(app_id, opens));
                 } else {
                     self.notice(ToastLevel::Warn, "client.noWorkspace", "");
@@ -5905,6 +5906,73 @@ mod tests {
 
         front.open_link(to("file:///etc/passwd", AuthConfig::None));
         assert!(front.link_question.is_none() && front.session.is_none());
+    }
+
+    /// The address of a server that answers every request with next to nothing, and what it was asked.
+    fn asked_server() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = format!("http://{}", listener.local_addr().expect("its address"));
+        let (tell, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("a request");
+                let mut request = [0; 4096];
+                let length = stream.read(&mut request).unwrap_or(0);
+                let _ = tell.send(String::from_utf8_lossy(&request[..length]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                      content-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        (address, asked)
+    }
+
+    /// The next request for `route`.
+    fn asked_for(asked: &std::sync::mpsc::Receiver<String>, route: &str) -> String {
+        loop {
+            let request = asked.recv_timeout(Duration::from_secs(10));
+            let request = request.expect("a request");
+            if request.contains(route) {
+                return request;
+            }
+        }
+    }
+
+    #[test]
+    fn a_links_page_is_told_and_opens_in_one_application() {
+        let dir = TempDirGuard::new("link-page");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let (address, asked) = asked_server();
+        let page = "https://page.example/".to_owned();
+        front.open_link(Linked::SealSkin(SealSkinLaunchConfig {
+            server_url: address,
+            open_url: Some(page.clone()),
+            ..SealSkinLaunchConfig::default()
+        }));
+        let _ = front.poll_session_events();
+        let link = front.ui.state.link.clone().expect("a question");
+        assert_eq!((link.starts, link.opens), (None, Some(page.clone())));
+        front.handle_ui_input(&UiInput::Use {
+            id: "link:open".to_owned(),
+        });
+        // It waits for the application its user picks, and the one after is started for itself.
+        let held = front.ui.state.hub.sealskin.as_ref().expect("a workspace");
+        assert_eq!(held.opening.as_ref().map(|o| &o.name), Some(&page));
+        for route in ["/api/launch/url", "/api/launch/simple"] {
+            front.execute_ui_command(UiCommand::HubLaunchApp {
+                app_id: "firefox".to_owned(),
+            });
+            let request = asked_for(&asked, "/api/launch/");
+            assert!(request.contains(route), "{request}");
+        }
     }
 
     #[test]
