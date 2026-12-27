@@ -44,7 +44,7 @@ use selkies_client_core::monitors::{
     host_displays,
 };
 use selkies_client_core::picture::{Pictures, Told};
-use selkies_client_core::seamless::{Applied, RemoteDesktop};
+use selkies_client_core::seamless::{Applied, RemoteDesktop, late_mask};
 use selkies_client_core::stills::{StillChange, Stills};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
@@ -5174,6 +5174,10 @@ async fn run_background_session(
                     }));
                 }
                 TransportEvent::ControlText(text) => {
+                    if let Some((after, mask)) = late_mask(&text) {
+                        pictures.mask(after, mask);
+                        continue;
+                    }
                     let _ = rx_updates.try_send(SessionUpdate::ControlText(text));
                 }
                 TransportEvent::Refused(err) => {

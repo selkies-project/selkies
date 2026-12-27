@@ -3908,12 +3908,16 @@ impl WsService {
         mut rx: broadcast::Receiver<Arc<FrameBatch>>,
     ) {
         let mut masks = crate::seamless::AskedMasks::default();
-        let wants_chop = || {
+        // The last frame offered, which a mask that is told by itself comes after.
+        let mut last = 0;
+        let masked = || -> Vec<Arc<Client>> {
             let reg = self.reg.lock();
             reg.streams_to(&display_id)
                 .into_iter()
                 .filter_map(|id| reg.clients.get(&id))
-                .any(|c| c.wants_chop())
+                .filter(|c| c.wants_chop())
+                .cloned()
+                .collect()
         };
         let ask = || {
             let display = display_id.clone();
@@ -3930,10 +3934,16 @@ impl WsService {
                 biased;
                 received = rx.recv() => received,
                 () = quiet => {
-                    if !wants_chop() {
+                    let clients = masked();
+                    if clients.is_empty() {
                         masks = crate::seamless::AskedMasks::default();
-                    } else if masks.has_changed(ask()).await {
-                        self.schedule_idr(&display_id, KeyFrameCause::Mask);
+                    } else if let Some(mask) = masks.late(ask()).await {
+                        let told = crate::seamless::late_mask(last, &mask);
+                        for client in clients {
+                            // Its next frame brings the mask whatever the last one brought.
+                            client.lose_chop();
+                            self.send_system_action(&told, Some(client.id));
+                        }
                     }
                     continue;
                 }
@@ -3972,7 +3982,7 @@ impl WsService {
             self.reg.lock().framed.insert(display_id.clone());
             let batch_chop = match &batch.chop {
                 Some(chop) => Some(shared_bytes(chop.clone())),
-                None if wants_chop() => masks.next(ask()).await,
+                None if !masked().is_empty() => masks.next(ask()).await,
                 None => None,
             };
             for frame in &batch.frames {
@@ -3984,13 +3994,14 @@ impl WsService {
                         frame.data.len(), WS_MESSAGE_SIZE_HARD_CAP);
                     continue;
                 }
+                last = (frame.frame_id & 0xFFFF) as u16;
                 self.fan_out(
                     &display_id,
                     RelayItem {
                         data: frame_bytes(frame),
                         // On each stripe: a relay sends it with the first that goes out.
                         chop: batch_chop.clone(),
-                        frame_id: (frame.frame_id & 0xFFFF) as u16,
+                        frame_id: last,
                         capture_ns: frame.timing.capture_ns,
                         encode_start_ns: frame.timing.encode_start_ns,
                         encode_end_ns: frame.timing.encode_end_ns,

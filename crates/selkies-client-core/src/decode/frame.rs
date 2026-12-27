@@ -136,16 +136,16 @@ pub struct DecodedFrame {
     serial: u64,
     /// What the samples of its planes stand for.
     pub colors: Colors,
-    picture: Picture,
+    picture: Arc<Picture>,
     /// The picture in memory, once somebody asked.
-    pixels: OnceLock<Vec<u8>>,
+    pixels: Arc<OnceLock<Vec<u8>>>,
     /// Optional Y-X banded chop mask paired atomically with this frame (`FRAME_CHOP`).
     pub chop: Option<Arc<ChopMask>>,
 }
 
 impl fmt::Debug for DecodedFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match &self.picture {
+        let kind = match &*self.picture {
             Picture::Rgba(_) => "RGBA".to_owned(),
             Picture::Planes(held) => format!("{:?}", held.planes().layout),
             Picture::Card(_) => "on the graphics card".to_owned(),
@@ -188,18 +188,29 @@ impl DecodedFrame {
             backend,
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             colors: Colors::default(),
-            picture,
-            pixels: OnceLock::new(),
+            picture: Arc::new(picture),
+            pixels: Arc::default(),
             chop: None,
         })
     }
 
+    /// The same picture under another mask. It shares what it holds, and the serial.
     #[must_use]
-    pub const fn picture(&self) -> &Picture {
+    pub fn under(&self, chop: Option<Arc<ChopMask>>) -> Self {
+        Self {
+            picture: Arc::clone(&self.picture),
+            pixels: Arc::clone(&self.pixels),
+            chop,
+            ..*self
+        }
+    }
+
+    #[must_use]
+    pub fn picture(&self) -> &Picture {
         &self.picture
     }
 
-    /// A number no other picture has.
+    /// A number no other picture has, but the same one under another mask.
     #[must_use]
     pub const fn serial(&self) -> u64 {
         self.serial
@@ -208,11 +219,11 @@ impl DecodedFrame {
     /// The picture as tightly packed RGBA of 8 bits, brought into memory and converted the first
     /// time. One that cannot be is black.
     pub fn pixels(&self) -> &[u8] {
-        if let Picture::Rgba(pixels) = &self.picture {
+        if let Picture::Rgba(pixels) = &*self.picture {
             return pixels;
         }
         self.pixels.get_or_init(|| {
-            let pixels = match &self.picture {
+            let pixels = match &*self.picture {
                 Picture::Rgba(_) => Ok(Vec::new()),
                 Picture::Planes(held) => held.planes().to_rgba8(self.colors),
                 Picture::Card(card) => card

@@ -182,6 +182,9 @@ pub enum Message {
     },
     /// Frame-attached chop mode is active on this display's stream.
     Chop { available: bool },
+    /// The mask of the picture as it stands since frame `after`, whose own came too late for it:
+    /// [`AskedMasks`]. `data` is what a frame carries, in base64.
+    Mask { after: u16, data: String },
     /// The session's windows are not to be had; `reason` is a key for the client to explain.
     Unavailable { reason: &'static str },
 }
@@ -659,12 +662,14 @@ pub(crate) const MASK_QUIET: Duration = Duration::from_millis(100);
 /// of everybody who watches the display stand behind the one that waits. So a frame waits only
 /// [`MASK_WAIT`] and then goes without, by which a client keeps the mask it has, and the answer
 /// goes with the next frame after it. Where none comes, the picture stands still under a mask of
-/// before: the masks are [`stale`](Self::stale) then, and [`has_changed`](Self::has_changed) says
-/// whether a frame is needed to carry the right one.
+/// before: the masks are [`stale`](Self::stale) then, and [`late`](Self::late) has the right one,
+/// which is told by itself ([`late_mask`]). No frame is asked for: it would be one for everybody.
 #[derive(Default)]
 pub(crate) struct AskedMasks {
     asked: Option<tokio::task::JoinHandle<Option<bytes::Bytes>>>,
-    /// The mask the last frame that had one went with.
+    /// Whether a frame came after that was asked.
+    old: bool,
+    /// The mask that was given last.
     given: Option<bytes::Bytes>,
     stale: bool,
 }
@@ -675,6 +680,7 @@ impl AskedMasks {
         &mut self,
         ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
     ) -> Option<bytes::Bytes> {
+        self.old = self.asked.is_some();
         let mask = self.answer(ask).await?;
         self.given = Some(mask.clone());
         Some(mask)
@@ -685,29 +691,40 @@ impl AskedMasks {
         self.stale
     }
 
-    /// Whether the mask is another by now than the last frame's, asked while no frame comes.
-    pub(crate) async fn has_changed(
+    /// The mask, where it is another by now than the last one given, asked while no frame comes.
+    pub(crate) async fn late(
         &mut self,
         ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
-    ) -> bool {
-        let mask = self.answer(ask).await;
-        !self.stale && mask.is_some() && mask != self.given
+    ) -> Option<bytes::Bytes> {
+        let mask = self.answer(ask).await?;
+        if self.stale || self.given.as_ref() == Some(&mask) {
+            return None;
+        }
+        self.given = Some(mask.clone());
+        Some(mask)
     }
 
     async fn answer(
         &mut self,
         ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
     ) -> Option<bytes::Bytes> {
-        let late = self.asked.is_some();
         self.stale = true;
         let asked = self
             .asked
             .get_or_insert_with(|| tokio::task::spawn_blocking(ask));
         let mask = tokio::time::timeout(MASK_WAIT, asked).await.ok()?;
         self.asked = None;
-        self.stale = late;
+        self.stale = std::mem::take(&mut self.old);
         mask.ok().flatten()
     }
+}
+
+/// What tells a client of `mask`, which is that of the picture since frame `after`.
+pub(crate) fn late_mask(after: u16, mask: &[u8]) -> String {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(mask);
+    let message = serde_json::to_string(&Message::Mask { after, data }).unwrap_or_default();
+    format!("windows,{message}")
 }
 
 /// Computes a fallback Y-X banded chop mask for `display_id` from [`crate::wm::desktop_view`]
@@ -958,14 +975,41 @@ mod tests {
         assert!(masks.stale(), "the answer is from before the frame");
         while masks.stale() {
             let same = mask.clone();
-            assert!(!masks.has_changed(move || Some(same)).await);
+            assert_eq!(masks.late(move || Some(same)).await, None);
         }
         let begun = std::time::Instant::now();
         let moved = || Some(bytes::Bytes::from_static(b"moved"));
-        while !masks.has_changed(moved).await {
+        let told = loop {
+            if let Some(mask) = masks.late(moved).await {
+                break mask;
+            }
             assert!(begun.elapsed() < Duration::from_secs(5));
-        }
-        assert!(!masks.stale(), "a frame is asked for once");
+        };
+        assert_eq!(told, moved().unwrap());
+        assert!(!masks.stale());
+        assert_eq!(masks.late(moved).await, None, "it is told once");
+        // One that never answers within a frame's wait is heard all the same
+        let slow = |mask: &'static [u8]| {
+            move || {
+                std::thread::sleep(MASK_WAIT * 4);
+                Some(bytes::Bytes::from_static(mask))
+            }
+        };
+        assert_eq!(masks.next(slow(b"before the frame")).await, None);
+        assert_eq!(masks.next(slow(b"unasked")).await, None);
+        let begun = std::time::Instant::now();
+        let told = loop {
+            if let Some(mask) = masks.late(slow(b"after it")).await {
+                break mask;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(5));
+        };
+        assert_eq!(told, b"after it".as_slice());
+        assert!(!masks.stale());
+        assert_eq!(
+            late_mask(7, b"mask"),
+            r#"windows,{"kind":"mask","after":7,"data":"bWFzaw=="}"#
+        );
         let now = {
             let mask = mask.clone();
             move || Some(mask)

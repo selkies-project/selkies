@@ -31,6 +31,8 @@ use pace::Pace;
 
 /// The stripes that may: a JPEG comes in many.
 const WAITING_STRIPES: usize = 64;
+/// How many frames before the one it comes after a mask by itself may overtake on their way here.
+const OVERTAKEN: u16 = 64;
 /// The reports that may wait for the connection.
 const REPORTS: usize = 64;
 /// How long the server has for a key frame before it is asked again.
@@ -68,6 +70,8 @@ impl Told {
 enum Job {
     Frame(EncodedVideoFrame),
     Stripe(EncodedJpegStripe),
+    /// The mask of the picture that was sent last.
+    Mask(Arc<ChopMask>),
 }
 
 /// The decoder of one display. Its thread ends as it is dropped.
@@ -94,9 +98,29 @@ struct Queue {
     /// The mask of a frame or a stripe that was let go. The server sends each once, so the next
     /// one that is decoded brings it.
     mask: Option<Arc<ChopMask>>,
+    /// The frame the last mask that came by itself is newer than.
+    after: Option<u16>,
+    /// The last frame that brought a mask.
+    masked: Option<u16>,
 }
 
 impl Queue {
+    /// Notes the mask a frame comes with, and takes one off that is older than the mask which came
+    /// by itself and overtook the frame. A key frame keeps its own: a new stream begins with one, and
+    /// counts from the start.
+    fn note_mask(&mut self, frame_id: u16, key: bool, mask: &mut Option<Arc<ChopMask>>) {
+        if let Some(after) = self.after {
+            if !key && after.wrapping_sub(frame_id) < OVERTAKEN {
+                *mask = None;
+                return;
+            }
+            self.after = None;
+        }
+        if mask.is_some() {
+            self.masked = Some(frame_id);
+        }
+    }
+
     /// Notes the newest mask that is let go.
     fn keep_mask(&mut self, mask: Option<&Arc<ChopMask>>) {
         if let Some(mask) = mask {
@@ -117,7 +141,7 @@ impl Queue {
         for job in std::mem::take(&mut self.waiting) {
             match job {
                 Job::Frame(frame) => self.keep_mask(frame.chop.as_ref()),
-                stripe @ Job::Stripe(_) => self.waiting.push_back(stripe),
+                other => self.waiting.push_back(other),
             }
         }
         self.keep_mask(kept.as_ref());
@@ -163,6 +187,7 @@ impl Pictures {
         let mut queue = self.0.queue.lock();
         let now = Instant::now();
         self.0.count(&mut queue, now);
+        queue.note_mask(frame.frame_id, frame.is_keyframe, &mut frame.chop);
         let is_frame = |job: &&Job| matches!(job, Job::Frame(_));
         let waiting = queue.waiting.iter().filter(is_frame).count();
         let (id, reference) = (frame.frame_id, frame.reference_frame_id);
@@ -202,9 +227,26 @@ impl Pictures {
         }
     }
 
+    /// Takes a mask that came without a frame, for the picture as it is since frame `after`. It is
+    /// shown under it at once, and so are the frames up to that one which are still on their way.
+    pub fn mask(&self, after: u16, mask: ChopMask) {
+        let mut queue = self.0.queue.lock();
+        let ahead = queue.masked.map_or(0, |id| id.wrapping_sub(after));
+        if (1..=u16::MAX / 2).contains(&ahead) {
+            // A frame after that one was faster, and has brought its own.
+            return;
+        }
+        queue.mask = None;
+        queue.after = Some(after);
+        queue.waiting.retain(|job| !matches!(job, Job::Mask(_)));
+        queue.waiting.push_back(Job::Mask(Arc::new(mask)));
+        self.0.work.notify_one();
+    }
+
     /// Takes a stripe of a JPEG, or leaves it out where too many wait.
     pub fn stripe(&self, mut stripe: EncodedJpegStripe) {
         let mut queue = self.0.queue.lock();
+        queue.note_mask(stripe.frame_id, false, &mut stripe.chop);
         if queue.waiting.len() >= WAITING_STRIPES {
             log::debug!(target: "decode", "the decoder is behind; a stripe is left out");
             queue.keep_mask(stripe.chop.as_ref());
@@ -261,6 +303,8 @@ impl Shared {
         let mut said: Option<(StreamFormat, Instant)> = None;
         let mut active_chop: Option<Arc<ChopMask>> = None;
         let mut chop_by_frame: HashMap<u16, Arc<ChopMask>> = HashMap::new();
+        // The picture shown last, while there are masks: another may come for it.
+        let mut shown: Option<DecodedFrame> = None;
         while let Some(job) = self.next() {
             let begun = Instant::now();
             let (frame_id, decoded) = match job {
@@ -295,6 +339,15 @@ impl Shared {
                     });
                     (stripe.frame_id, picture)
                 }
+                Job::Mask(mask) => {
+                    // A frame that is decoded already and not shown yet is under it too.
+                    chop_by_frame.clear();
+                    active_chop = Some(Arc::clone(&mask));
+                    if let Some(picture) = shown.as_ref() {
+                        show(picture.under(Some(mask)));
+                    }
+                    continue;
+                }
             };
             match decoded {
                 Ok(Some(mut picture)) => {
@@ -304,6 +357,7 @@ impl Shared {
                         .remove(&picture.frame_id)
                         .or_else(|| active_chop.clone());
                     self.queue.lock().pace.decoded();
+                    shown = picture.chop.as_ref().map(|_| picture.under(None));
                     show(picture);
                     let _ = self.tell.try_send(Told::Decoded {
                         frame_id,
@@ -358,6 +412,7 @@ mod tests {
         let ids = queue.waiting.iter().map(|job| match job {
             Job::Frame(frame) => frame.frame_id,
             Job::Stripe(stripe) => stripe.frame_id,
+            Job::Mask(_) => 0,
         });
         ids.collect()
     }
@@ -368,6 +423,7 @@ mod tests {
         let masks = queue.waiting.iter().map(|job| match job {
             Job::Frame(frame) => frame.chop.as_ref(),
             Job::Stripe(stripe) => stripe.chop.as_ref(),
+            Job::Mask(mask) => Some(mask),
         });
         masks.map(|mask| mask.map(|mask| mask.width())).collect()
     }
@@ -421,6 +477,58 @@ mod tests {
         pictures.0.queue.lock().waiting.pop_front();
         pictures.stripe(stripe(902, None));
         assert_eq!(masks(&pictures).last(), Some(&Some(3)));
+    }
+
+    #[test]
+    fn a_mask_by_itself_stands_between_the_frames_it_is_between() {
+        let plain = StreamFormat::plain(VideoCodec::H264);
+        let with = |id: u16, width: Option<u16>| EncodedVideoFrame {
+            chop: width.map(|width| Arc::new(ChopMask::full(width, 9))),
+            reference_frame_id: id.wrapping_sub(1),
+            ..frame(id, id == 5 || id == u16::MAX, plain)
+        };
+        let last = |pictures: &Pictures| masks(pictures).last().copied().flatten();
+        let (pictures, _told) = Pictures::idle();
+        pictures.frame(with(5, Some(1)));
+        pictures.mask(7, ChopMask::full(2, 9));
+        assert_eq!(last(&pictures), Some(2));
+        // The frames up to 7 were on their way, with the mask of before
+        pictures.frame(with(6, Some(1)));
+        pictures.frame(with(7, Some(1)));
+        assert_eq!(last(&pictures), None);
+        pictures.frame(with(8, Some(3)));
+        assert_eq!(last(&pictures), Some(3));
+        // One that is slower than the frame after it is too late
+        let before = masks(&pictures);
+        pictures.mask(7, ChopMask::full(2, 9));
+        assert_eq!(masks(&pictures), before);
+        pictures.mask(8, ChopMask::full(4, 9));
+        assert_eq!(last(&pictures), Some(4));
+        // A new stream's numbers may lie close, and they go on past their end
+        pictures.frame(with(u16::MAX, Some(5)));
+        assert_eq!(last(&pictures), Some(5));
+        pictures.mask(u16::MAX, ChopMask::full(6, 9));
+        assert_eq!(last(&pictures), Some(6));
+        pictures.frame(with(0, Some(7)));
+        assert_eq!(last(&pictures), Some(7));
+    }
+
+    #[test]
+    fn a_mask_by_itself_shows_the_same_picture_again() {
+        let (shown, pictures_shown) = std::sync::mpsc::channel();
+        let (pictures, _told) = Pictures::begin(move |picture| {
+            let width = picture.chop.as_ref().map(|mask| mask.width());
+            let _ = shown.send((picture.serial(), width));
+        });
+        let next = || pictures_shown.recv_timeout(Duration::from_secs(10));
+        pictures.frame(EncodedVideoFrame {
+            chop: Some(Arc::new(ChopMask::full(3, 9))),
+            ..frame(7, true, StreamFormat::plain(VideoCodec::H264))
+        });
+        let (serial, width) = next().expect("a picture");
+        assert_eq!(width, Some(3));
+        pictures.mask(7, ChopMask::full(4, 9));
+        assert_eq!(next(), Ok((serial, Some(4))));
     }
 
     #[test]

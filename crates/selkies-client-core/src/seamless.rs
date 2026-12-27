@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use selkies_ui::contract::{Rect, SeamlessWindowMeta};
 use serde::Deserialize;
 
+use crate::chop::ChopMask;
+
 /// The most windows followed; a longer list is cut to its topmost ones.
 pub const MAX_WINDOWS: usize = 128;
 
@@ -92,9 +94,46 @@ enum Message {
     Chop {
         available: bool,
     },
+    Mask {
+        after: u16,
+        data: String,
+    },
     Unavailable {
         reason: String,
     },
+}
+
+/// The mask a control message tells of by itself, as no frame came to carry it, and the frame
+/// after which it is the picture's; `None` for every other message.
+#[must_use]
+pub fn late_mask(text: &str) -> Option<(u16, ChopMask)> {
+    use base64::Engine as _;
+    #[derive(Deserialize)]
+    struct System {
+        action: String,
+    }
+    let json = text.strip_prefix("system,")?;
+    // Most of what comes is something else, and long.
+    if !json.contains("windows,") || !json.contains("mask") {
+        return None;
+    }
+    let system: System = serde_json::from_str(json).ok()?;
+    let Ok(Message::Mask { after, data }) =
+        serde_json::from_str(system.action.strip_prefix("windows,")?)
+    else {
+        return None;
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data);
+    let mask = bytes
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| ChopMask::decode(&bytes));
+    match mask {
+        Ok(mask) => Some((after, mask)),
+        Err(error) => {
+            log::warn!(target: "decode", "a mask is not understood: {error}");
+            None
+        }
+    }
 }
 
 /// What a message came to.
@@ -179,6 +218,8 @@ impl RemoteDesktop {
             Message::Chop { available } => {
                 return Ok(Applied::Chop(available));
             }
+            // The picture's, which takes it ahead of this: [`late_mask`].
+            Message::Mask { .. } => return Ok(Applied::Current),
             Message::Unavailable { reason } => {
                 *self = Self::default();
                 return Ok(Applied::Unavailable(reason));
@@ -531,6 +572,27 @@ mod tests {
             r#"{{"id":{id},"parent":null,"kind":"toplevel","rect":{{"x":{x},"y":0,"w":10,"h":10}},"z_order":{z},"title":"t","app_id":"a","icon_hash":null,"focused":{},"minimized":false,"maximized":false,"fullscreen":false,"undecorated":false}}"#,
             id == 2
         )
+    }
+
+    #[test]
+    fn a_mask_is_told_by_itself() {
+        use base64::Engine as _;
+        let mask = ChopMask::from_rects(640, 360, &[(10, 20, 30, 40)]);
+        let told = |bytes: &[u8]| {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let action = format!(r#"windows,{{"kind":"mask","after":7,"data":"{data}"}}"#);
+            format!("system,{}", serde_json::json!({ "action": action }))
+        };
+        let bytes = mask.encode().unwrap();
+        assert_eq!(late_mask(&told(&bytes)), Some((7, mask)));
+        assert_eq!(late_mask(&told(&bytes[1..])), None);
+        assert_eq!(
+            late_mask(r#"system,{"action":"apps_state,windows,mask"}"#),
+            None
+        );
+        let chop = r#"windows,{"kind":"chop","available":true,"x":"mask"}"#;
+        let chop = format!("system,{}", serde_json::json!({ "action": chop }));
+        assert_eq!(late_mask(&chop), None);
     }
 
     #[test]

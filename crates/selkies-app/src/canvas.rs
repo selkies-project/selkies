@@ -44,6 +44,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
+use selkies_client_core::chop::ChopMask;
 use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
 use selkies_ui::batch::{UiFrame, UiTextureFormat, UiTextureUpload};
 use selkies_ui::draw::CpuSurface;
@@ -441,7 +442,7 @@ struct Shown {
     /// Whether the still picture is on the graphics card and to be seen.
     still: bool,
     bar_strip_rgba: Vec<u8>,
-    bar_presented_serial: Option<u64>,
+    bar_presented: Option<(u64, Option<Arc<ChopMask>>)>,
     bar_presented_split: Option<(BarEdge, u32)>,
 }
 
@@ -514,7 +515,8 @@ impl Shown {
                 (&self.scene.bar_strip, self.picture.as_deref(), chop_mask)
         {
             let split = (target.edge, target.thickness_px);
-            if self.bar_presented_serial != Some(frame.serial())
+            let presented = (frame.serial(), frame.chop.clone());
+            if self.bar_presented.as_ref() != Some(&presented)
                 || self.bar_presented_split != Some(split)
             {
                 let strip_y = match target.edge {
@@ -541,12 +543,12 @@ impl Shown {
                         scale_f,
                     );
                     target.sink.present(sw, sh, scale_i, bgra, input_rects);
-                    self.bar_presented_serial = Some(frame.serial());
+                    self.bar_presented = Some(presented);
                     self.bar_presented_split = Some(split);
                 }
             }
         } else if self.scene.bar_strip.is_none() {
-            self.bar_presented_serial = None;
+            self.bar_presented = None;
             self.bar_presented_split = None;
         }
         if let Some(interface) = self.interface.as_mut().filter(|_| pointed) {

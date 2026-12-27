@@ -18,6 +18,7 @@ use crate::carrier::Carrier;
 use crate::decode::DecodedFrame;
 use crate::input::Backlog;
 use crate::picture::{Pictures, Told};
+use crate::seamless::late_mask;
 use crate::stills::{StillChange, Stills};
 use crate::transport::NativeTransport as _;
 use crate::types::{ClientConfig, TransportEvent};
@@ -140,6 +141,11 @@ async fn serve(
                 if let Some(change) = stills.take(still) {
                     let _ = tells.send(DisplayEvent::Still(vec![change])).await;
                     wake();
+                }
+            }
+            Some(TransportEvent::ControlText(text)) => {
+                if let Some((after, mask)) = late_mask(&text) {
+                    pictures.mask(after, mask);
                 }
             }
             Some(TransportEvent::Notice(notice)) => why = notice,
