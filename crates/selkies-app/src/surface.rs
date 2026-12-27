@@ -233,13 +233,14 @@ fn beside(at: (i32, i32), inner: PhysicalSize<u32>, outer: PhysicalSize<u32>) ->
 }
 
 #[cfg(target_os = "android")]
-pub use android::{activity, ask, belongs_to, class, keep_on, turned, with_env};
+pub use android::{activity, ask, ask_as_it_settles, belongs_to, class, keep_on, turned, with_env};
 
 /// Android's insets, which only its views know. They are read on the thread the views belong to
 /// and kept here for the thread that draws.
 #[cfg(target_os = "android")]
 mod android {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use android_activity::AndroidApp;
@@ -252,10 +253,20 @@ mod android {
     /// The least time between two readings: nothing tells the drawing thread of a change.
     const PAUSE: Duration = Duration::from_millis(500);
 
+    /// The waits before each reading that follows a new size of the window. The system lays it out
+    /// anew in its own time, and answers with the insets from before until then.
+    const SETTLES: [Duration; 3] = [
+        Duration::from_millis(100),
+        Duration::from_millis(400),
+        Duration::from_millis(1500),
+    ];
+
     /// The last activity that was made: the system may make a new one in the same process.
     static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
     static COVERED: Mutex<[i32; 4]> = Mutex::new([0; 4]);
     static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+    /// How many sizes the window has had.
+    static SIZES: AtomicU64 = AtomicU64::new(0);
 
     /// Names the activity whose window is drawn on.
     pub fn belongs_to(app: &AndroidApp) {
@@ -393,6 +404,33 @@ mod android {
             }
             *asked = Some(now);
         }
+        read_anew(&app, window);
+    }
+
+    /// Has the insets read a few times after `window` got another size: a program that stands still
+    /// draws once then, and asks no more.
+    pub fn ask_as_it_settles(window: &Arc<Window>) {
+        let size = SIZES.fetch_add(1, Ordering::Relaxed) + 1;
+        let window = Arc::downgrade(window);
+        let settles = move || {
+            for wait in SETTLES {
+                std::thread::sleep(wait);
+                let (Some(app), Some(window)) = (activity(), window.upgrade()) else {
+                    return;
+                };
+                if SIZES.load(Ordering::Relaxed) != size {
+                    return;
+                }
+                read_anew(&app, &window);
+            }
+        };
+        let thread = std::thread::Builder::new().name("selkies-insets".to_owned());
+        if let Err(err) = thread.spawn(settles) {
+            log::warn!(target: "desktop", "the window's insets may be old: {err}");
+        }
+    }
+
+    fn read_anew(app: &AndroidApp, window: &Arc<Window>) {
         let (app_there, window) = (app.clone(), Arc::clone(window));
         app.run_on_java_main_thread(Box::new(move || match read(&app_there) {
             Ok(Some(covered)) => {

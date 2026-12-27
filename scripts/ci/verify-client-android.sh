@@ -56,6 +56,11 @@ adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
 alive 5 "${first}"
 look "${PICTURE%.png}-landscape.png"
+# The three buttons of the emulator's system are beside a phone's window that lies on its side
+if ! sed -n 's/.*insets in pixels: //p' "${WORK}/log" | tail -n 1 | awk '{ exit !($2 + $4 > 0) }'; then
+    echo "::error::the program goes by the insets of the upright screen after it was turned"
+    failed=1
+fi
 adb shell settings put system user_rotation 0
 alive 5 "${first}"
 adb shell input keyevent KEYCODE_HOME

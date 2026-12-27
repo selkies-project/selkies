@@ -1675,6 +1675,8 @@ impl DesktopApp {
             WindowEvent::Resized(phys) => {
                 self.placed = true;
                 if let Some(p) = self.primary.as_mut() {
+                    #[cfg(target_os = "android")]
+                    surface::ask_as_it_settles(&p.window);
                     let scale = p.window.scale_factor() as f32;
                     p.chrome.maximized = p.window.is_maximized();
                     p.chrome.fullscreen = p.window.fullscreen().is_some();
