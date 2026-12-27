@@ -198,7 +198,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
 | Desktop audio | What every playback device plays (before Windows 11 and with surround sound the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
 | Microphone | Played into a virtual cable, which applications record |
-| Webcam | On Windows 11, a camera that applications find beside the others, [where the installer brought it](#webcam) |
+| Webcam | On Windows 11, a camera that applications find beside the others, [where the installer brought it](#webcam); not seen on a real computer yet |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |
 | Pen | A Windows pen with pressure, tilt, twist, barrel button, and eraser, from Windows 10 version 1809 on; the mouse before it |
 | Touch | A touchscreen of ten contacts, from Windows 10 version 1809 on, while the page is in [direct touch](usage.md#touch); the mouse before it |
@@ -215,7 +215,7 @@ Not there yet: MIDI inputs for a client's MIDI devices, forwarding of USB device
 
 ## Webcam
 
-On Windows 11 the webcam of a client is a camera of the computer, **Selkies Virtual Camera**, which needs no driver. Two things turn it on:
+On Windows 11 the webcam of a client can be a camera of the computer, **Selkies Virtual Camera**, which needs no driver. This is there to try: nobody has seen its picture on a real computer yet, so [tell us](https://github.com/selkies-project/selkies/issues) what you find. Two things turn it on:
 
 - Tick **Bring a camera for applications** in the installer. To add it later, run `msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Camera` with the installer of the version you have, in a prompt started as administrator, and restart the server.
 - Start the server with `--webcam-enabled=true`, and turn the webcam on in the page.
