@@ -1396,8 +1396,9 @@ impl DesktopApp {
             }
             Err(why) => {
                 log::info!(target: "desktop", "the processor draws: {why}");
+                // What the processor draws has no alpha: a window with a channel for it would be clear.
                 let window = event_loop
-                    .create_window(attrs)
+                    .create_window(attrs.with_transparent(false))
                     .inspect_err(|err| failed("there is no window", err));
                 let window = Arc::new(window.ok()?);
                 let drawer = Processor::new(&window)
@@ -2605,6 +2606,10 @@ impl ApplicationHandler for DesktopApp {
             event_loop.exit();
             return;
         };
+        if !renderer.is_gpu {
+            // It would be an opaque picture over the whole desktop.
+            self.front.seamless.host_refusal = Some("no_graphics_card");
+        }
         self.voice = Some(Voice::new(event_loop, &window, &self.wake));
         window.set_visible(true);
         // A window manager of X11 does not hear it of a window that is not shown.
