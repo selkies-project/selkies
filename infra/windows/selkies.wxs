@@ -59,7 +59,9 @@
   through by another account, does not know whose.
 
   No password is a property here, since the installer's log holds every property.
-  The last dialog and the Start menu run `selkies service password` as the user.
+  The last dialog and the Start menu run `selkies service password` as the user. The
+  Start menu also has the program itself, which streams until its window is closed, or
+  says where the page of the service is: without the service nothing else starts it.
 
   The choices can be changed later, in Windows' settings or with the installer of the version that is
   there. The dialog then has a tick where a choice is installed (!Service and the like). A service
@@ -157,6 +159,8 @@
           <RegistryValue Root="HKLM" Key="Software\Selkies\Setup" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
           <Shortcut Id="PasswordShortcut" Name="Selkies password" Description="Set the password of your Selkies server"
                     Target="[#selkies.exe]" Arguments="service password" Icon="selkies.ico" IconIndex="0" />
+          <Shortcut Id="ServerShortcut" Name="Selkies server" Description="Stream this desktop, or see where its page is"
+                    Target="[#selkies.exe]" WorkingDirectory="InstallFolder" Icon="selkies.ico" IconIndex="0" />
         </Component>
       </Directory>
     </Directory>

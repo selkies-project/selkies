@@ -19,6 +19,7 @@ $first = (Get-Item "$Media/*.msi").FullName
 $second = (Get-Item "$Later/*.msi").FullName
 $camera = 'HKLM:\Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}'
 $source = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies'
+$shortcuts = 'Selkies server', 'Selkies password' | ForEach-Object { Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\$_.lnk" }
 $log = Join-Path ([IO.Path]::GetTempPath()) 'selkies-msi.log'
 
 function Assert([bool]$holds, [string]$what) {
@@ -49,7 +50,7 @@ function Assert-Gone {
     Assert ($null -eq (Get-Printer Selkies -ErrorAction SilentlyContinue)) 'no printer is left'
     Assert (@(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -Like '*\Selkies\print\*').Count -eq 0) 'no port is left'
     Assert (-not (Test-Path $source)) 'no source of events is left'
-    Assert (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Selkies password.lnk'))) 'no shortcut is left'
+    foreach ($shortcut in $shortcuts) { Assert (-not (Test-Path $shortcut)) "$shortcut is gone" }
 }
 
 $version = & (Get-Item "$Media/*.exe").FullName --version
@@ -83,6 +84,7 @@ Invoke-Installer "/i `"$first`""
 $listed = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Selkies'
 Assert ($null -ne $listed -and $listed.NoModify -ne 1) "Windows' settings offer to change the choices"
 foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
+foreach ($shortcut in $shortcuts) { Assert (Test-Path $shortcut) "$shortcut is there" }
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
 Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'
 Assert (-not (Test-Path $camera) -and -not (Test-Path "$folder\selkies-camera.dll")) 'nobody asked for the camera'
@@ -145,7 +147,11 @@ $path = (Get-Installed).PathName
 # As a release has it, whose programs have a version: these have none but zeros
 Copy-Item "$env:windir\System32\where.exe" "$folder\selkies-display-agent.exe" -Force
 Get-Rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'TCP' } | Set-NetFirewallRule -RemoteAddress 192.0.2.1
+$kept = Join-Path $env:LOCALAPPDATA 'Selkies'
+'the password' | & "$folder\selkies.exe" service password
+Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
 Invoke-Installer "/i `"$second`""
+Assert (Test-Path "$kept\password.txt") 'an upgrade leaves the password'
 $service = Get-Installed
 Assert-Fields "$folder\selkies-display-agent.exe"
 Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
@@ -164,9 +170,6 @@ Assert ((Get-Installed).PathName -match ' --public --enable-https ') 'one made b
 # case, and what is kept of the user
 $rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe".ToLower(); Direction = 'Inbound'; Action = 'Block' }
 New-NetFirewallRule @rule | Out-Null
-$kept = Join-Path $env:LOCALAPPDATA 'Selkies'
-'the password' | & "$folder\selkies.exe" service password
-Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
 Set-Content "$kept\rtc.json" '{}'
 $said = & "$folder\selkies.exe" printer install 2>&1
 if ($LASTEXITCODE -eq 0) {

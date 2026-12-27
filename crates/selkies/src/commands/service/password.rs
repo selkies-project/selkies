@@ -55,8 +55,13 @@ fn told(path: &Path, service: Option<&[String]>, env: &dyn Fn(&str) -> Option<St
     let user = settings.basic_auth_user();
     let kept = format!("the password is in {}", path.display());
     let Some(args) = service else {
+        let program = std::env::current_exe().map_or_else(
+            |_| "selkies.exe".to_string(),
+            |program| program.display().to_string(),
+        );
         return format!(
-            "{kept}; sign in to the page as {user}. A server that runs takes a new one when it is started again"
+            "{kept}. Nothing starts the server by itself here: open {program}, which says where its page is, and \
+             sign in as {user}. A server that runs already takes the new password when it is started again"
         );
     };
     if let Some(named) = other_file(path, args, env) {
@@ -187,7 +192,8 @@ const TRIES: usize = 3;
 
 /// The password `prompted` answers twice the same, or why none was in [`TRIES`].
 fn twice(mut prompted: impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
-    let mut prompt = "A password for this user's Selkies server: ".to_string();
+    let mut prompt =
+        "What you type is not shown. A password for this user's Selkies server: ".to_string();
     let mut wrong = String::new();
     for _ in 0..TRIES {
         let typed = prompted(&prompt).and_then(|password| {
@@ -305,7 +311,7 @@ mod tests {
         assert!(other.contains(r"reads another file, D:\p.txt"), "{other}");
         let none = of(None);
         assert!(
-            !none.contains("service") && none.contains("as Tester"),
+            none.contains(".exe, which says where its page is") && none.contains("as Tester"),
             "{none}"
         );
     }
