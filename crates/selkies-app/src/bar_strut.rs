@@ -1519,7 +1519,6 @@ mod x11 {
                 return;
             };
             let mon_pos = monitor.position();
-            let mon_size = monitor.size();
 
             if self.conn.is_none() {
                 let Ok((conn, screen_num)) = RustConnection::connect(None) else {
@@ -1570,15 +1569,22 @@ mod x11 {
             let (Some(conn), Some(win)) = (&self.conn, self.win) else {
                 return;
             };
-            let start_x = u32::try_from(mon_pos.x.max(0)).unwrap_or(0);
-            let end_x = start_x.saturating_add(mon_size.width.saturating_sub(1));
-            let t = reserve.thickness_px;
-            // [left, right, top, bottom, left_start_y, left_end_y, right_start_y, right_end_y,
-            //  top_start_x, top_end_x, bottom_start_x, bottom_end_x]
-            let partial: [u32; 12] = match edge {
-                BarEdge::Top => [0, 0, t, 0, 0, 0, 0, 0, start_x, end_x, 0, 0],
-                BarEdge::Bottom => [0, 0, 0, t, 0, 0, 0, 0, 0, 0, start_x, end_x],
+            // The screen may have grown since the connection was made
+            let root = conn.setup().roots.first().map_or(0, |screen| screen.root);
+            let screen = conn
+                .get_geometry(root)
+                .ok()
+                .and_then(|got| got.reply().ok());
+            let Some(screen) = screen else {
+                return;
             };
+            let part = |monitor: &winit::monitor::MonitorHandle| {
+                let (at, size) = (monitor.position(), monitor.size());
+                (at.x, at.y, size.width, size.height)
+            };
+            let others: Vec<_> = window.available_monitors().map(|m| part(&m)).collect();
+            let (own, high) = (part(&monitor), screen.height.into());
+            let partial = strut(own, &others, high, edge, reserve.thickness_px);
             if let Ok(atom) = intern(conn, b"_NET_WM_STRUT_PARTIAL") {
                 let _ = conn.change_property32(
                     PropMode::REPLACE,
@@ -1612,6 +1618,68 @@ mod x11 {
         fn drop(&mut self) {
             self.destroy();
         }
+    }
+
+    /// A monitor's left, top, width, and height on the screen.
+    type Part = (i32, i32, u32, u32);
+
+    /// The strut of a bar as thick as `thickness` along `edge` of the monitor `own`, on a screen as
+    /// high as `screen`. It counts from the edge of the screen, which has all the `monitors` on it, and
+    /// not from the monitor's: of one shorter than its neighbor, what is left there is counted too. All
+    /// zero where another monitor lies in between, which would lose its room with it.
+    ///
+    /// In it are left, right, top, and bottom, then from where to where each reaches.
+    fn strut(
+        own: Part,
+        monitors: &[Part],
+        screen: u32,
+        edge: BarEdge,
+        thickness: u32,
+    ) -> [u32; 12] {
+        let sides = |(left, top, width, height): Part| {
+            let (left, top) = (left.max(0).unsigned_abs(), top.max(0).unsigned_abs());
+            let (right, bottom) = (left.saturating_add(width), top.saturating_add(height));
+            (left, top, right, bottom)
+        };
+        let (left, top, right, bottom) = sides(own);
+        let between = monitors.iter().any(|monitor| {
+            let other = sides(*monitor);
+            let beyond = match edge {
+                BarEdge::Top => other.3 <= top,
+                BarEdge::Bottom => other.1 >= bottom,
+            };
+            beyond && other.0 < right && left < other.2
+        });
+        if between {
+            return [0; 12];
+        }
+        let last = right.saturating_sub(1);
+        let above = top.saturating_add(thickness);
+        let below = screen.saturating_sub(bottom).saturating_add(thickness);
+        match edge {
+            BarEdge::Top => [0, 0, above, 0, 0, 0, 0, 0, left, last, 0, 0],
+            BarEdge::Bottom => [0, 0, 0, below, 0, 0, 0, 0, 0, 0, left, last],
+        }
+    }
+
+    #[test]
+    fn a_strut_counts_from_the_edge_of_the_screen_and_takes_no_other_monitor() {
+        let above = (0, 0, 1920, 1080);
+        let below = (0, 1080, 1280, 1024);
+        let beside = (1920, 200, 1280, 800);
+        let of = |own, edge| {
+            let strut = strut(own, &[above, below, beside], 2104, edge, 40);
+            match edge {
+                BarEdge::Top => (strut[2], strut[8], strut[9]),
+                BarEdge::Bottom => (strut[3], strut[10], strut[11]),
+            }
+        };
+        assert_eq!(of(above, BarEdge::Top), (40, 0, 1919));
+        assert_eq!(of(below, BarEdge::Top), (0, 0, 0));
+        assert_eq!(of(below, BarEdge::Bottom), (40, 0, 1279));
+        assert_eq!(of(above, BarEdge::Bottom), (0, 0, 0));
+        assert_eq!(of(beside, BarEdge::Top), (240, 1920, 3199));
+        assert_eq!(of(beside, BarEdge::Bottom), (1144, 1920, 3199));
     }
 
     fn intern(conn: &RustConnection, name: &[u8]) -> Result<u32, String> {
