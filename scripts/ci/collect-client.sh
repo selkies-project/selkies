@@ -40,8 +40,8 @@ take() {
   esac
   for file in "$@"; do
     at="$(find "${FROM}" -type f -name "${file}" -print -quit)"
-    [ -n "${at}" ] || { echo "::error::no ${file} in the run's artifacts"; exit 1; }
-    [ ! -e "${TO}/${file}" ] || { echo "::error::${file} is there already"; exit 1; }
+    [[ -n "${at}" ]] || { echo "::error::no ${file} in the run's artifacts"; exit 1; }
+    [[ ! -e "${TO}/${file}" ]] || { echo "::error::${file} is there already"; exit 1; }
     mv "${at}" "${TO}/"
   done
   carried+=("${system}")
@@ -52,7 +52,7 @@ take Linux "${CLIENT:-}" "${NAME}-x86_64-linux-gnu.tar.gz" "${NAME}-aarch64-linu
   "${NAME}-x86_64.AppImage" "${NAME}-aarch64.AppImage"
 take Windows "${CLIENT:-}" "${NAME}-x86_64.msi" "${NAME}-x86_64.exe"
 take macOS "${CLIENT_MACOS:-}" "${NAME}-macos.dmg"
-if [ "${CLIENT_ANDROID:-}" = success ] && [ -z "$(find "${FROM}" -type f -name "${NAME}-android.apk" -print -quit)" ]; then
+if [[ "${CLIENT_ANDROID:-}" = success && -z "$(find "${FROM}" -type f -name "${NAME}-android.apk" -print -quit)" ]]; then
   say notice "the package for Android is left out until its permanent key exists"
 else
   take Android "${CLIENT_ANDROID:-}" "${NAME}-android.apk"

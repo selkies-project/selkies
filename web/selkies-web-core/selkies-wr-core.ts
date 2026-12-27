@@ -1084,12 +1084,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			try {
 				return packetsHeard(await pc.getStats());
 			} catch (_) {
-				return NaN;
+				return Number.NaN;
 			}
 		};
 		let busy = false;
 		/** The count the network was found cut at, which is asked about once. */
-		let cutAt = NaN;
+		let cutAt = Number.NaN;
 		const watch = setInterval(async (): Promise<void> => {
 			if (busy) return;
 			if (document.hidden) {

@@ -37,7 +37,7 @@ export interface PathSilence {
 
 /** Creates the watch, one per connection. */
 export function createPathSilence(): PathSilence {
-  let last = NaN;
+  let last = Number.NaN;
   let heardAt = 0;
   let steadyFrom = 0;
   let lookedAt = 0;
@@ -61,7 +61,7 @@ export function createPathSilence(): PathSilence {
       return now - heardAt >= SILENT_MS && heardAt - steadyFrom >= STEADY_FOR_MS;
     },
     reset(): void {
-      last = NaN;
+      last = Number.NaN;
     },
   };
 }
@@ -71,8 +71,8 @@ export function createPathSilence(): PathSilence {
  * does not count those, its streams' and the reports on them.
  */
 export function packetsHeard(stats: RTCStatsReport): number {
-  let transport = NaN;
-  let streams = NaN;
+  let transport = Number.NaN;
+  let streams = Number.NaN;
   stats.forEach((report: Record<string, unknown>): void => {
     const add = (n: unknown): void => {
       if (typeof n === 'number') streams = (Number.isNaN(streams) ? 0 : streams) + n;

@@ -809,12 +809,17 @@ fn watch_save(id: &str, folder: &Path, name: &str) {
 async fn await_content(id: &str, name: &str, file: &Path, grace: Duration) {
     loop {
         tokio::time::sleep(grace).await;
-        let folder = file.parent().and_then(|folder| folder.read_dir().ok());
-        let alone = folder.is_some_and(|files| files.count() == 1);
-        // Read last, or a file moved over this one between the two looks is told of as empty.
-        if !std::fs::metadata(file).is_ok_and(|m| m.len() == 0) {
+        let file = file.to_owned();
+        let looked = tokio::task::spawn_blocking(move || {
+            let folder = file.parent().and_then(|folder| folder.read_dir().ok());
+            let alone = folder.is_some_and(|files| files.count() == 1);
+            // Read last, or a file moved over this one between the two looks is told of as empty.
+            let empty = std::fs::metadata(&file).is_ok_and(|m| m.len() == 0);
+            (empty, alone)
+        });
+        let Ok((true, alone)) = looked.await else {
             return;
-        }
+        };
         if alone {
             landed(id, name, 0);
             return;
