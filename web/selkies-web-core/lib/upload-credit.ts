@@ -59,8 +59,14 @@ const BUFFERED_MS = 5;
 const STAMP_BYTES = 8;
 /** A socket the server has not spoken on by then is one a proxy holds. */
 const OPEN_TIMEOUT_MS = 5000;
-/** How long of its pace the page may send at once, which is what a timer can be late by. */
+/** How long of its pace the page may send at once after a time with nothing to send. */
 const PACE_BURST_MS = 5;
+/**
+ * How long of it the page may make up for where a timer that held bytes back
+ * was late, as a busy client's are: what is not made up for is sent slower
+ * than the path carries, and the server takes that for the path's rate.
+ */
+const PACE_LATE_MS = 25;
 /** The least time between two progress reports. */
 const PROGRESS_MS = 100;
 
@@ -105,6 +111,8 @@ export function createCreditSender(report: (report: CreditReport) => void): (upl
     let allowed = 0;
     let allowedAt = 0;
     let paced = 0;
+    /** Whether the pace is what holds the page back. */
+    let held = false;
     let reportedAt = 0;
 
     const end = (last: CreditReport): void => {
@@ -151,8 +159,10 @@ export function createCreditSender(report: (report: CreditReport) => void): (upl
         if (!from || !socket || messageBytes <= 0) return;
         clearTimeout(paced);
         const now = performance.now();
-        allowed = Math.min(Math.max(pace * PACE_BURST_MS, 2 * messageBytes), allowed + (now - allowedAt) * pace);
+        const most = pace * (held ? PACE_LATE_MS : PACE_BURST_MS);
+        allowed = Math.min(Math.max(most, 2 * messageBytes), allowed + (now - allowedAt) * pace);
         allowedAt = now;
+        held = false;
         while (out < limit && from.sent < from.upload.file.size) {
             const bytes = Math.min(messageBytes, limit - out, from.upload.file.size - from.sent);
             if (from.sent + bytes > from.read) break;
@@ -161,6 +171,7 @@ export function createCreditSender(report: (report: CreditReport) => void): (upl
                 break;
             }
             if (pace > 0 && allowed < bytes) {
+                held = true;
                 paced = self.setTimeout(resume, (bytes - allowed) / pace);
                 break;
             }

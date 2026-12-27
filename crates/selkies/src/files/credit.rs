@@ -56,6 +56,10 @@
 //! sender fills its own buffer, as with a body it posts. Credit keeps the hop's queue short of
 //! dropping anything, so a loss under it is the path's own.
 //!
+//! **Behind a proxy** this end's segments are those of the proxy's leg and tell no such thing. What
+//! a loss does there is to hold up the messages behind it, and while that is frequent the window is
+//! widened a little ([`Waits`]). It is a window still, since other things hold them up as well.
+//!
 //! The queue of a message is how much longer than the least its way here took, on the page's
 //! stamp, or how much longer than the least its credit took to come back as bytes, whichever is
 //! less. The first reads the uplink alone but on two clocks, which drift apart; the second is on
@@ -270,6 +274,60 @@ impl Losses {
     }
 }
 
+/// How long what an upload has on its way is held up, on a path whose far part a proxy ends. All
+/// that follows a lost packet waits in the proxy's kernel for the round trip that one takes to
+/// come again, and nothing comes when it could have: a round trip after its credit was given and
+/// no sooner than the message before it. Behind a queue or on a slower link each message is late,
+/// but none by much more than the last. A busy client goes tens of milliseconds without sending
+/// what it may, which looks the same but comes about once a second; at a loss in 200 packets it
+/// is ten times that.
+///
+/// For as long as they come that often the window is widened ([`Waits::bridge`]), so that TCP has
+/// more to send than it takes. That is by no more than does it, and far less than a hop's queue
+/// holds: one that overflowed would lose packets of its own, and keep itself wide by them. It is
+/// not for the busy client's waits, since a queue that lasts through one stands all the time
+/// between them.
+#[derive(Default)]
+struct Waits {
+    /// When messages began to come.
+    since: Option<f64>,
+    /// The last waits: when each ended, and how long it was, in seconds.
+    past: VecDeque<(f64, f64)>,
+}
+
+impl Waits {
+    /// The shortest wait that counts is half a round trip, within these, in seconds: past what an
+    /// end takes to wake up, and past jitter.
+    const LEAST_S: (f64, f64) = (0.005, 0.01);
+    /// How long one counts, in seconds, and how many in a second and what share of it tell of a
+    /// path that loses packets, over a second at the least.
+    const PAST_S: f64 = 3.0;
+    const OFTEN: f64 = 3.0;
+    const SHARE: f64 = 0.1;
+    /// The window is widened by half a round trip, and at the least by this, in seconds.
+    const BRIDGE_LEAST_S: f64 = 0.02;
+
+    /// Take in a message that came at `now`, `wait` seconds later than it could have over a path
+    /// of `trip`.
+    fn arrive(&mut self, wait: f64, trip: f64, now: f64) {
+        self.since.get_or_insert(now);
+        if wait >= (trip / 2.0).clamp(Self::LEAST_S.0, Self::LEAST_S.1) {
+            self.past.push_back((now, wait));
+        }
+    }
+
+    /// How much longer than a path of `trip` needs the window is to last at `now`, in seconds.
+    fn bridge(&mut self, trip: f64, now: f64) -> f64 {
+        self.past.retain(|&(at, _)| now - at <= Self::PAST_S);
+        let all: f64 = self.past.iter().map(|&(_, wait)| wait).sum();
+        let span = (now - self.since.unwrap_or(now)).clamp(1.0, Self::PAST_S);
+        if (self.past.len() as f64) < Self::OFTEN * span || all < Self::SHARE * span {
+            return 0.0;
+        }
+        (trip / 2.0).max(Self::BRIDGE_LEAST_S)
+    }
+}
+
 /// The credit of one upload socket (module docs). Times are seconds on one monotonic clock.
 pub struct Credit {
     window: f64,
@@ -310,6 +368,10 @@ pub struct Credit {
     /// Bytes the pace lets out at once, and when that was counted.
     bucket: (f64, f64),
     losses: Losses,
+    /// Behind a proxy, how long messages are held up, and what the window is widened by for it,
+    /// in seconds.
+    waits: Option<Waits>,
+    bridge: f64,
     /// When the losses were last read, and once the page is let go, when it was last told so.
     looked: f64,
     released: bool,
@@ -343,6 +405,8 @@ impl Credit {
     const MESSAGE_S: f64 = 0.0015;
     /// Or two units where they take no longer than this, for the overhead of small messages.
     const PAIR_S: f64 = 0.004;
+    /// And up to this on a path that loses packets behind a proxy.
+    const FULL: usize = 8 * UNIT;
     /// The most a message carries.
     pub const MESSAGE_MAX: usize = 45 * UNIT;
     /// The first messages of a train, which a hop that saves up a burst lets go at once.
@@ -414,8 +478,19 @@ impl Credit {
             level: 0,
             bucket: (0.0, now),
             losses: Losses::default(),
+            waits: None,
+            bridge: 0.0,
             looked: now,
             released: false,
+        }
+    }
+
+    /// The credit of a socket a proxy passes on, whose own segments say nothing of the page's
+    /// path.
+    pub fn proxied(now: f64) -> Credit {
+        Credit {
+            waits: Some(Waits::default()),
+            ..Credit::new(now)
         }
     }
 
@@ -442,7 +517,13 @@ impl Credit {
         let pair = (rate * Self::PAIR_S)
             .min(self.window / 10.0)
             .min(2.0 * UNIT as f64);
-        let units = long.max(pair) as usize / UNIT;
+        // Losses take packets, full or not, and a short message leaves its last one part empty.
+        let full = if self.bridge > 0.0 {
+            (self.window / 8.0).min(Self::FULL as f64)
+        } else {
+            0.0
+        };
+        let units = long.max(pair).max(full) as usize / UNIT;
         (units * UNIT).clamp(UNIT, Self::MESSAGE_MAX)
     }
 
@@ -628,6 +709,14 @@ impl Credit {
         if self.released {
             return;
         }
+        let own = self.rate.map_or(0.0, |rate| bytes as f64 / rate);
+        if let Some(waits) = &mut self.waits
+            && let (Some(floor), Some(&(_, given, true))) =
+                (self.round_trip.floor(), self.given.front())
+        {
+            let wait = now - self.round.last.max(given + floor) - own;
+            waits.arrive(wait, floor, now);
+        }
         let mut trip = None;
         while let Some(&(from, given, whole)) = self.given.front()
             && from < self.arrived
@@ -637,7 +726,6 @@ impl Credit {
             self.told += 1;
         }
         let way = now - stamp;
-        let own = self.rate.map_or(0.0, |rate| bytes as f64 / rate);
         let queue = (way - self.way_here.observe(way, now) - own).max(0.0);
         let round = &mut self.round;
         if let Some((trip, whole)) = trip {
@@ -771,7 +859,12 @@ impl Credit {
         self.recent.push_back(rate);
         self.covered = late;
         let standing = self.standing(rate);
-        let needed = rate * (floor + self.jitter.delay + standing) + self.fastest() * late;
+        self.bridge = self
+            .waits
+            .as_mut()
+            .map_or(0.0, |waits| waits.bridge(floor, now));
+        let trip = floor + self.jitter.delay + standing + self.bridge;
+        let needed = rate * trip + self.fastest() * late;
         if self.starting {
             if queued {
                 self.starting = false;
@@ -837,6 +930,9 @@ mod tests {
         jitter: f64,
         /// Packets another sender keeps on its way, each sent again as it is answered.
         rival: u32,
+        /// One packet in this many is lost, and its message is here a round trip and a quarter
+        /// later with all that follows it.
+        loss: u64,
     }
 
     const HICCUP_S: f64 = 0.045;
@@ -854,6 +950,7 @@ mod tests {
             hiccup: f64::INFINITY,
             jitter: 0.0,
             rival: 0,
+            loss: u64::MAX,
         }
     }
 
@@ -868,8 +965,14 @@ mod tests {
 
     /// Upload `size` bytes: how long it took, and the queue at each message sent.
     fn upload(link: Link, size: u64) -> (f64, Vec<(f64, f64)>) {
+        let (took, queues, _) = upload_on(Credit::new(link.delay), link, size);
+        (took, queues)
+    }
+
+    /// The same on `credit`, and the share of the time its window was widened.
+    fn upload_on(mut credit: Credit, link: Link, size: u64) -> (f64, Vec<(f64, f64)>, f64) {
         let clock = |now: f64| 5000.0 + now * (1.0 + link.drift);
-        let mut credit = Credit::new(link.delay);
+        let (mut widened, mut before) = (0.0, 0.0);
         credit.begin(clock(0.0), link.delay);
         let mut events = BinaryHeap::new();
         let mut kept = Vec::new();
@@ -921,6 +1024,10 @@ mod tests {
                         dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                         let shift = (dice >> 33) as f64 / f64::from(1u32 << 30) - 1.0;
                         last = last.max(free + link.delay + link.jitter * shift);
+                        let every = link.loss.saturating_mul(UNIT as u64);
+                        if sent / every != (sent - bytes) / every {
+                            last += 2.5 * link.delay;
+                        }
                         let mut when = last;
                         if link.wakes > 0.0 {
                             when = (when / link.wakes).ceil() * link.wakes;
@@ -931,8 +1038,12 @@ mod tests {
                 }
                 Event::Arrived(bytes, stamp) => {
                     credit.arrive(bytes, stamp, now);
+                    if credit.bridge > 0.0 {
+                        widened += now - before;
+                    }
+                    before = now;
                     if credit.arrived() == size {
-                        return (now, queues);
+                        return (now, queues, widened / now);
                     }
                 }
                 Event::Frame => {
@@ -1020,6 +1131,67 @@ mod tests {
                 disordered,
             };
             assert!(!losses.read(segments), "{segments:?}");
+        }
+    }
+
+    #[test]
+    fn behind_a_proxy_the_window_is_widened_where_messages_wait() {
+        for (mbit, delay) in [(6.0, 0.04), (20.0, 0.025), (100.0, 0.02)] {
+            let link = link(mbit, delay);
+            let size = (link.rate.0 * 12.0) as u64;
+            for loss in [50, 100] {
+                let widened = upload_on(Credit::proxied(delay), Link { loss, ..link }, size).2;
+                assert!(widened > 0.5, "{mbit} {delay}, 1 in {loss}: {widened}");
+                let widened = upload_on(Credit::new(delay), Link { loss, ..link }, size).2;
+                assert_eq!(widened, 0.0, "with no proxy its segments tell");
+            }
+            let slower = Link {
+                step: 2.0,
+                rate: (link.rate.0, link.rate.0 / 3.0),
+                ..link
+            };
+            let (jitter, hiccup) = (0.008, 1.0);
+            for (which, held) in [link, Link { hiccup, ..link }, slower]
+                .into_iter()
+                .enumerate()
+            {
+                let widened = upload_on(Credit::proxied(delay), held, size).2;
+                assert_eq!(widened, 0.0, "{mbit} {delay}, link {which}");
+            }
+            let jitters = Link { jitter, ..link };
+            let (took, queues, _) = upload_on(Credit::proxied(delay), jitters, size);
+            let (plain, standing) = (upload(jitters, size).0, queue(&queues, 3.0).1);
+            assert!(
+                took < 1.02 * plain,
+                "{mbit} {delay}: {took} against {plain}"
+            );
+            assert!(standing < 0.02, "{mbit} {delay}: {standing}");
+        }
+    }
+
+    #[test]
+    fn the_window_is_widened_by_frequent_waits_and_only_while_they_go_on() {
+        let after = |waits: &mut Waits, now: &mut f64, wait: f64| {
+            *now += 0.01 + wait;
+            waits.arrive(wait, 0.05, *now);
+            waits.bridge(0.05, *now)
+        };
+        // One message in ten waits 40 ms, seven a second.
+        let (mut waits, mut now) = (Waits::default(), 0.0);
+        let mut bridge = 0.0;
+        for n in 0..300 {
+            let wait = if n % 10 == 0 { 0.04 } else { 0.0 };
+            bridge = after(&mut waits, &mut now, wait);
+        }
+        assert_eq!(bridge, 0.025);
+        assert_eq!(waits.bridge(0.01, now), 0.02, "on a short path");
+        let gone = (0..400).find(|_| after(&mut waits, &mut now, 0.0) == 0.0);
+        assert!(gone.is_some_and(|gone| gone <= 301), "{gone:?} of 10 ms");
+        // A client that is held up for 60 ms twice a second.
+        let (mut waits, mut now) = (Waits::default(), 0.0);
+        for n in 0..1000 {
+            let wait = if n % 44 == 0 { 0.06 } else { 0.0 };
+            assert_eq!(after(&mut waits, &mut now, wait), 0.0, "{n}");
         }
     }
 

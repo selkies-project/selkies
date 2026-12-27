@@ -12,7 +12,8 @@
  * to the uplink's pace, so that input and acknowledgments do not wait behind
  * it. Where the server could not, its answer offers credit, and from then on a
  * file of `UPLOAD_CREDIT_BYTES` or more goes over a WebSocket of its own to the
- * same route, sent on that (`lib/upload-credit.ts`). A smaller one is over before a
+ * same route, sent on that (`lib/upload-credit.ts`). Behind a proxy it never can,
+ * so the page asks before its first such file. A smaller one is over before a
  * queue matters, and a page whose socket does not open goes on posting.
  *
  * The POST's destination path rides URL-encoded in the `X-Upload-Path`
@@ -54,6 +55,8 @@ const UPLOAD_ENDPOINT = 'api/upload';
 const UPLOAD_CREDIT_BYTES = 4 * 1024 * 1024;
 /** How long a question about a delivery may take, which the server answers well before. */
 const ASK_TIMEOUT_MS = 60000;
+/** How long the question whether to send on credit may take. */
+const CREDIT_TIMEOUT_MS = 5000;
 /** How long an upload's worker and socket wait for a next file. */
 const WORKER_IDLE_MS = 5000;
 
@@ -98,6 +101,8 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     let sending = 0;
     /** Whether a file goes on credit: once the server offers it, until a socket or its worker is refused. */
     let creditOffered = false;
+    /** The page's question whether to send its first larger file so, until it goes unanswered. */
+    let asked: Promise<void> | null = null;
     /** The worker the last upload on credit ran in, kept a moment for the next. */
     let worker: Worker | null = null;
     let idle = 0;
@@ -181,6 +186,31 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     }
 
     /**
+     * Asks the server once, on the path an upload takes, whether to send the
+     * larger ones on credit from the first on: it is where a proxy is in
+     * front, whose connection is all the server could hold. A server that
+     * does not know the question refuses it, and the file is posted.
+     * @returns Once it answered, or took too long.
+     */
+    function askCredit(): Promise<void> {
+        return (asked ??= ask());
+    }
+
+    async function ask(): Promise<void> {
+        try {
+            const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(CREDIT_TIMEOUT_MS) : undefined;
+            const answer = await fetch(new URL(UPLOAD_ENDPOINT, window.location.href).href, {
+                method: 'POST', credentials: 'include', cache: 'no-store', signal,
+                headers: sessionAuthHeaders({ 'X-Upload-Ask': 'credit' }),
+            });
+            if (answer.ok && answer.headers.get('X-Upload-Credit')) creditOffered = true;
+        } catch {
+            // This file is posted, and the next one asks again.
+            asked = null;
+        }
+    }
+
+    /**
      * Sends one file on the server's credit.
      * @param pathToSend Destination path.
      * @param file The file.
@@ -243,7 +273,9 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         sending++;
         try {
             const url = new URL(endpoint, window.location.href).href;
-            if (creditOffered && endpoint === UPLOAD_ENDPOINT && file.size >= UPLOAD_CREDIT_BYTES) {
+            const larger = endpoint === UPLOAD_ENDPOINT && file.size >= UPLOAD_CREDIT_BYTES;
+            if (larger) await askCredit();
+            if (creditOffered && larger) {
                 creditOffered = await uploadOnCredit(pathToSend, file, (arrived) => {
                     report('progress', { progress: percentOf(arrived) });
                 }, delivering);
@@ -347,6 +379,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             console.log("File upload blocked (shared/viewer session).");
             return;
         }
+        void askCredit();
         const detail = (event as CustomEvent<Record<string, unknown>> | undefined)?.detail as { directory?: unknown } | undefined;
         const directory = detail?.directory;
         pickerDirectory = typeof directory === 'string' ? directory.split('/').filter(Boolean).join('/') : '';
@@ -392,6 +425,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     function handleDragOver(ev: DragEvent): void {
         ev.preventDefault();
         ev.dataTransfer!.dropEffect = canUpload() ? 'copy' : 'none';
+        if (canUpload()) void askCredit();
     }
 
     async function handleDrop(ev: DragEvent): Promise<void> {

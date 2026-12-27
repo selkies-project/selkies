@@ -162,6 +162,19 @@ const data = new Uint8Array(3 * 1024 * 1024 + 123).map((_, i) => (i * 7) % 251);
 }
 
 {
+  // 1000 bytes a millisecond, and a client that comes to nothing for 60 of them, more than is made up for.
+  const { socket } = start(new Blob([data]));
+  await settle();
+  socket.tell({ limit: 2_000_000, message: 1400, pace: 1_000_000, arrived: 0 });
+  await new Promise((resolve) => { setTimeout(resolve, 20); });
+  const before = socket.out;
+  for (const until = performance.now() + 60; performance.now() < until;);
+  await new Promise((resolve) => { setTimeout(resolve, 0); });
+  const madeUp = socket.out - before;
+  check('what a late timer held back is made up for, and no more than 25 ms of it', madeUp > 15_000 && madeUp <= 30_000, madeUp);
+}
+
+{
   // A server that lifts the limit, and a network that takes a mebibyte at a time.
   FakeSocket.holds = true;
   const big = new Uint8Array(24 * 1024 * 1024).map((_, i) => (i * 11) % 249);
