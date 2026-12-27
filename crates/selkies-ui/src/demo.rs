@@ -168,7 +168,7 @@ fn seed_demo_grants(state: &mut UiState) {
 }
 
 /// Populates saved direct hosts and a SealSkin catalog for native desktop demo constructors.
-fn seed_demo_hub(state: &mut UiState) {
+pub(crate) fn seed_demo_hub(state: &mut UiState) {
     state.hub.saved_hosts = vec![
         SavedHost {
             id: "workstation".to_owned(),

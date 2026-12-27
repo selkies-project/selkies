@@ -680,10 +680,13 @@ fn on_hub(rest: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
             else {
                 return Vec::new();
             };
+            // One that nobody named is called by its address, whichever that comes to be.
+            let is_named = host.name != host.url;
+            let name = if is_named { host.name.as_str() } else { "" };
             for (field, text) in [
-                ("host:id", &host.id),
+                ("host:id", host.id.as_str()),
                 ("host:url", &host.url),
-                ("host:name", &host.name),
+                ("host:name", name),
             ] {
                 state.set_text(field, text);
             }
@@ -744,6 +747,21 @@ fn on_hub(rest: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_nobody_named_is_not_called_by_the_address_it_had() {
+        let mut state = UiState::new();
+        crate::demo::seed_demo_hub(&mut state);
+        let named = |state: &mut UiState| {
+            on_hub("edit:workstation", [0.0; 4], state);
+            state.set_text("host:url", "https://desk.lan");
+            typed_host(state)["name"].clone()
+        };
+        assert_eq!(named(&mut state), "Linux Workstation");
+        let host = &mut state.hub.saved_hosts[0];
+        host.name.clone_from(&host.url);
+        assert_eq!(named(&mut state), "https://desk.lan");
+    }
 
     #[test]
     fn a_workspace_takes_links_and_home_names_as_its_server_does() {
