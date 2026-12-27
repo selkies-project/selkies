@@ -17,6 +17,9 @@
 #   SELKIES_SILENT    1 to install without a dialog
 #   SELKIES_FEATURES  what the dialog would have asked: any of Service, Firewall,
 #                     and Camera, with commas between
+#   SELKIES_OPTIONAL_DRIVERS  optional third-party drivers to install: vdd, audio, gamepad
+#                     (default: none; installs only Selkies; comma-separated), in a
+#                     PowerShell started as administrator
 #
 # Runs in Windows PowerShell 5.1 and in PowerShell 7. A block of its own, so that
 # nothing of it stays in the window it was pasted into, and half a download runs
@@ -70,6 +73,44 @@
             Stop-Install "there is no feature ${feature}: Service, Firewall, or Camera"
         }
     }
+    $Drivers = @()
+    if ($env:SELKIES_OPTIONAL_DRIVERS) {
+        $rawDrivers = $env:SELKIES_OPTIONAL_DRIVERS.ToLowerInvariant()
+        $driverAliases = @{
+            "vdd" = "vdd"
+            "display" = "vdd"
+            "audio" = "audio"
+            "sound" = "audio"
+            "vb-cable" = "audio"
+            "cable" = "audio"
+            "gamepad" = "gamepad"
+            "vigembus" = "gamepad"
+        }
+        foreach ($item in ($rawDrivers -split "[,\s]+")) {
+            if (-not $item) { continue }
+            if (-not $driverAliases.ContainsKey($item)) {
+                throw "Unknown SELKIES_OPTIONAL_DRIVERS entry '$item'. Use a comma-separated list of vdd, audio, and gamepad."
+            }
+            $driverName = $driverAliases[$item]
+            if ($Drivers -notcontains $driverName) { $Drivers += $driverName }
+        }
+    }
+
+    function Assert-FileHash([string]$Path, [string]$Expected, [string]$What) {
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+        if ($actual -ne $Expected.ToLowerInvariant()) {
+            throw "Checksum mismatch for $What."
+        }
+    }
+
+    function Assert-SignedBy([string]$Path, [string]$SubjectPrefix, [string]$What) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path
+        $signer = $signature.SignerCertificate
+        if ($signature.Status -ne "Valid" -or -not $signer -or -not $signer.Subject.StartsWith($SubjectPrefix)) {
+            throw "$What signature is not valid or is not from $SubjectPrefix ($($signature.Status))."
+        }
+    }
+
     $what = if ($client) { 'Selkies Client' } else { 'Selkies' }
     # The list names the file: a pre-release's tag is a commit, its files' version is not
     $file = if ($client) { 'selkies-client-\d[^-]*-x86_64\.msi' } else { 'selkies-\d[^-]*-x86_64\.msi' }
@@ -104,6 +145,126 @@
     if (-not $listed) { Stop-Install "$kind $version has no installer of $what for Windows" }
     $sum, $file = $listed -split ' [ *]'
     Write-Host "$what ${version}: $file"
+
+    function Install-VirtualDisplayDriver([string]$TempRoot) {
+        $existing = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like "ROOT\MTTVDD*" })
+        if ($existing.Count -gt 0) {
+            Write-Host "Virtual Display Driver is already installed."
+            return
+        }
+        Write-Host "Installing Virtual Display Driver..."
+        $vddUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip"
+        $vddSha256 = "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
+        $nefUrl = "https://github.com/nefarius/nefcon/releases/download/v1.21.1/nefcon_v1.21.1.zip"
+        $nefSha256 = "28292f4b1417484db6ad23c47ffc18ea99d3de3bdb3bbbe60c8ed11703a3780a"
+        $vddZip = Join-Path $TempRoot "vdd.zip"
+        $nefZip = Join-Path $TempRoot "nefcon.zip"
+        Invoke-WebRequest -Uri $vddUrl -OutFile $vddZip -UseBasicParsing
+        Invoke-WebRequest -Uri $nefUrl -OutFile $nefZip -UseBasicParsing
+        Assert-FileHash $vddZip $vddSha256 "Virtual Display Driver 26.12.3"
+        Assert-FileHash $nefZip $nefSha256 "nefcon 1.21.1"
+
+        $vddDir = Join-Path $TempRoot "vdd"
+        $nefDir = Join-Path $TempRoot "nefcon"
+        Expand-Archive -LiteralPath $vddZip -DestinationPath $vddDir -Force
+        Expand-Archive -LiteralPath $nefZip -DestinationPath $nefDir -Force
+        $cat = Join-Path $vddDir "MttVDD.cat"
+        $dll = Join-Path $vddDir "MttVDD.dll"
+        $inf = Join-Path $vddDir "MttVDD.inf"
+        foreach ($file in @($cat, $dll, $inf)) {
+            if (-not (Test-Path -LiteralPath $file)) {
+                throw "Virtual Display Driver package is missing $(Split-Path -Leaf $file)."
+            }
+        }
+        Assert-SignedBy $cat "CN=SignPath Foundation" "Virtual Display Driver catalog"
+        Assert-SignedBy $dll "CN=SignPath Foundation" "Virtual Display Driver DLL"
+
+        $settingsDir = "C:\VirtualDisplayDriver"
+        if (-not (Test-Path -LiteralPath $settingsDir)) {
+            New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        }
+        $settingsSrc = Join-Path $vddDir "vdd_settings.xml"
+        $settingsDst = Join-Path $settingsDir "vdd_settings.xml"
+        if ((Test-Path -LiteralPath $settingsSrc) -and -not (Test-Path -LiteralPath $settingsDst)) {
+            Copy-Item -LiteralPath $settingsSrc -Destination $settingsDst
+        }
+
+        $nefExe = Join-Path $nefDir "x64\nefconw.exe"
+        if (-not (Test-Path -LiteralPath $nefExe)) {
+            throw "nefcon package is missing x64\nefconw.exe."
+        }
+        Assert-SignedBy $nefExe "CN=Nefarius Software Solutions e.U." "nefcon"
+        Push-Location $vddDir
+        try {
+            & $nefExe install $inf "Root\MttVDD" | Out-Null
+            $code = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        if ($code -ne 0) {
+            throw "Virtual Display Driver installation exited with $code."
+        }
+        $found = $false
+        for ($i = 0; $i -lt 20; $i++) {
+            if (@(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like "ROOT\MTTVDD*" }).Count -gt 0) {
+                $found = $true
+                break
+            }
+            Start-Sleep -Seconds 1
+        }
+        if ($found) {
+            Write-Host "Virtual Display Driver installed."
+        } else {
+            Write-Host "Virtual Display Driver installed; Windows may need a moment to enumerate it."
+        }
+    }
+
+    function Install-VbCable([string]$TempRoot) {
+        $existing = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+            $_.FriendlyName -like "*CABLE*" -or $_.FriendlyName -like "*VB-Audio*"
+        })
+        if ($existing.Count -gt 0 -or (Get-Service -Name "VBAudioVBCable" -ErrorAction SilentlyContinue)) {
+            Write-Host "VB-CABLE is already installed."
+            return
+        }
+        Write-Host "Installing VB-CABLE..."
+        $zipUrl = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"
+        $zipSha256 = "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90"
+        $zip = Join-Path $TempRoot "vbcable.zip"
+        $dir = Join-Path $TempRoot "vbcable"
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zip -UseBasicParsing
+        Assert-FileHash $zip $zipSha256 "VB-CABLE Driver Pack 46"
+        Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+        $setup = Join-Path $dir "VBCABLE_Setup_x64.exe"
+        if (-not (Test-Path -LiteralPath $setup)) {
+            throw "VB-CABLE package is missing VBCABLE_Setup_x64.exe."
+        }
+        Assert-SignedBy $setup "CN=BUREL VINCENT" "VB-CABLE setup"
+        $proc = Start-Process -FilePath $setup -ArgumentList @("-i", "-h") -WorkingDirectory $dir -Wait -PassThru
+        if ($proc.ExitCode -notin @(0, 3010, 1641)) {
+            throw "VB-CABLE setup exited with $($proc.ExitCode)."
+        }
+        Write-Host "VB-CABLE installed. Restart Windows if the device does not appear yet."
+    }
+
+    function Install-ViGEmBus([string]$TempRoot) {
+        if (Get-Service -Name "ViGEmBus" -ErrorAction SilentlyContinue) {
+            Write-Host "ViGEmBus is already installed."
+            return
+        }
+        Write-Host "Installing ViGEmBus..."
+        $url = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe"
+        $expected = "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a"
+        $exe = Join-Path $TempRoot "ViGEmBusSetup.exe"
+        Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing
+        Assert-FileHash $exe $expected "ViGEmBus 1.22.0"
+        Assert-SignedBy $exe "CN=Nefarius Software Solutions e.U." "ViGEmBus setup"
+        $proc = Start-Process -FilePath $exe -ArgumentList @("/exenoui", "/qn", "/norestart") -Wait -PassThru
+        if ($proc.ExitCode -notin @(0, 3010, 1641)) {
+            throw "ViGEmBus setup exited with $($proc.ExitCode)."
+        }
+        Write-Host "ViGEmBus installed. Start Selkies with --gamepad-driver=vigembus to use gamepads."
+    }
 
     $folder = Join-Path ([IO.Path]::GetTempPath()) "selkies-$([guid]::NewGuid())"
     New-Item -ItemType Directory $folder | Out-Null
@@ -255,6 +416,13 @@ exit $code
             default {
                 $why = if ($silent) { '; without SELKIES_SILENT it says why' }
                 Stop-Install "the installer ended with $_$why"
+            }
+        }
+        foreach ($driverName in $Drivers) {
+            switch ($driverName) {
+                "vdd" { Install-VirtualDisplayDriver $folder }
+                "audio" { Install-VbCable $folder }
+                "gamepad" { Install-ViGEmBus $folder }
             }
         }
     } finally { Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue }

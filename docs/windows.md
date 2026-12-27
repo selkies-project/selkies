@@ -45,6 +45,11 @@ Where the line fails, it says why. What helps:
 | There is no installer for ARM64 | Selkies has none for Windows on ARM |
 
 On some computers with Windows 11 **Smart App Control** blocks the installer, whichever way you take it, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)), so Selkies does not run there while it is on.
+`SELKIES_OPTIONAL_DRIVERS` is a comma-separated list of `vdd` ([Virtual Display Driver](windows-drivers.md#virtual-display-driver)), `audio` ([VB-CABLE](windows-drivers.md#sound)), or `gamepad` ([ViGEmBus](windows-drivers.md#gamepads)) to also install those third-party drivers, in a PowerShell started as administrator:
+
+```powershell
+$env:SELKIES_OPTIONAL_DRIVERS = 'vdd,audio'; irm https://docs.selkies.io/install.ps1 | iex
+```
 
 ### By hand
 
