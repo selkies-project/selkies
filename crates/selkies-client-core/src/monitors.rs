@@ -297,23 +297,6 @@ impl MonitorTopology {
         })
     }
 
-    /// Updates logical size and scale factor for `display_id`, recomputing physical pixels and DPI.
-    /// Returns `false` if `display_id` is not present.
-    pub fn update_display_size(
-        &mut self,
-        display_id: &str,
-        logical_width: u32,
-        logical_height: u32,
-        scale_factor: f32,
-    ) -> bool {
-        let Some(display) = self.display_mut(display_id) else {
-            return false;
-        };
-        *display =
-            DisplayGeometry::from_logical(display_id, logical_width, logical_height, scale_factor);
-        true
-    }
-
     /// Takes the size a display's stream has, which the server may have made another than asked for;
     /// its DPI stays.
     pub fn update_stream_size(&mut self, display_id: &str, width: u32, height: u32) {
@@ -561,10 +544,14 @@ mod tests {
     #[test]
     fn a_size_in_points_is_one_in_pixels() {
         let mut topology = MonitorTopology::new(at(PRIMARY_DISPLAY_ID, 1920, 1080));
-        assert!(topology.update_display_size(PRIMARY_DISPLAY_ID, 1001, 701, 1.5));
+        topology.attach(DisplayGeometry::from_logical(
+            PRIMARY_DISPLAY_ID,
+            1001,
+            701,
+            1.5,
+        ));
         assert_eq!(topology.primary().aligned_stream_size(), (1502, 1052));
         assert_eq!(topology.primary().scaling_dpi, 144);
-        assert!(!topology.update_display_size("display2", 100, 100, 1.0));
         assert!(!topology.set_display_dpi("display2", 96));
         assert!(topology.set_display_dpi(PRIMARY_DISPLAY_ID, 5000));
         assert_eq!(topology.primary().scaling_dpi, MAX_DPI);

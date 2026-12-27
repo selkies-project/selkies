@@ -654,6 +654,8 @@ pub struct FrontController {
     pub grab: GrabController,
     /// Dual-monitor geometry, DPI, and letterbox coordinate mapper.
     pub topology: MonitorTopology,
+    /// The primary display as its window would have it, whatever size its stream has now.
+    window: DisplayGeometry,
     /// The displays the server says are attached, and how many it has room for.
     server_displays: Vec<String>,
     displays_max: usize,
@@ -994,7 +996,8 @@ impl FrontController {
             mode: FrontMode::Hub,
             ui,
             grab,
-            topology: MonitorTopology::new(primary_geom),
+            topology: MonitorTopology::new(primary_geom.clone()),
+            window: primary_geom,
             server_displays: Vec::new(),
             host: HostDisplays::default(),
             displays_max: DISPLAYS,
@@ -1729,12 +1732,7 @@ impl FrontController {
             };
         }
 
-        self.topology.update_display_size(
-            PRIMARY_DISPLAY_ID,
-            self.ui.metrics.width,
-            self.ui.metrics.height,
-            self.ui.metrics.scale,
-        );
+        self.topology.attach(self.window.clone());
         let (aligned_w, aligned_h) = self.topology.primary().aligned_stream_size();
         config.initial_width = aligned_w;
         config.initial_height = aligned_h;
@@ -2073,39 +2071,38 @@ impl FrontController {
         }
     }
 
-    /// Updates primary display logical geometry and sends a Selkies `r,<w>x<h>` resize request to
-    /// the session. One that still connects gets it too: an address given at the start is dialed
-    /// before there is a window whose size it could open at.
-    pub fn on_window_resized(&mut self, logical_w: u32, logical_h: u32, scale_factor: f32) {
-        self.on_window_resized_with_bar(logical_w, logical_h, 0, scale_factor);
+    /// Takes the size of the primary window in physical pixels, and asks the session for one like it.
+    /// One that still connects is asked too: an address given at the start is dialed before there is a
+    /// window whose size it could open at.
+    pub fn on_window_resized(&mut self, size: (u32, u32), scale_factor: f32) {
+        self.on_window_resized_with_bar(size, 0, scale_factor);
     }
 
-    /// Like [`Self::on_window_resized`], adding `extra_stream_h` logical pixels to the remote
-    /// stream height when a split host bar strut reserves space outside the main overlay window.
-    pub fn on_window_resized_with_bar(
-        &mut self,
-        logical_w: u32,
-        logical_h: u32,
-        extra_stream_h: u32,
-        scale_factor: f32,
-    ) {
+    /// Like [`Self::on_window_resized`], with the `bar` of physical pixels the remote desktop has
+    /// below or above the window where a split host bar strut is a window of its own.
+    pub fn on_window_resized_with_bar(&mut self, size: (u32, u32), bar: u32, scale_factor: f32) {
         let mut metrics = self.ui.metrics;
-        metrics.width = logical_w.max(1);
-        metrics.height = logical_h.max(1);
         metrics.scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor
+            scale_factor.max(0.1)
         } else {
             1.0
         };
+        let logical = |side: u32| {
+            (f64::from(side) / f64::from(metrics.scale))
+                .round()
+                .max(1.0)
+        };
+        (metrics.width, metrics.height) = (logical(size.0) as u32, logical(size.1) as u32);
         self.handle_ui_input(&UiInput::Resize(metrics));
 
         let prev_dpi = self.topology.primary().scaling_dpi;
-        self.topology.update_display_size(
+        self.window = DisplayGeometry::from_physical(
             PRIMARY_DISPLAY_ID,
-            metrics.width,
-            metrics.height.saturating_add(extra_stream_h),
+            size.0,
+            size.1.saturating_add(bar),
             metrics.scale,
         );
+        self.topology.attach(self.window.clone());
         let new_dpi = self.topology.primary().scaling_dpi;
         if new_dpi != prev_dpi
             && self
@@ -3086,7 +3083,8 @@ impl FrontController {
                     let side = |key: &str| self.ui.state.number(key) as u32;
                     (side("manual_width"), side("manual_height"))
                 } else {
-                    self.topology.primary().aligned_stream_size()
+                    // The stream has the size that was picked until now, and the window its own.
+                    self.window.aligned_stream_size()
                 };
                 if w > 0 && h > 0 {
                     self.send_control(encoder::resize(w, h));
@@ -6708,7 +6706,7 @@ mod tests {
             ClientCapabilities::mobile_native(),
         )
         .expect("create front controller");
-        front.on_window_resized(300, 500, 1.0);
+        front.on_window_resized((300, 500), 1.0);
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
         let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
@@ -6722,7 +6720,7 @@ mod tests {
             latest_video: Arc::new(Mutex::new(None)),
         });
         front.mode = FrontMode::Connecting;
-        front.on_window_resized(412, 915, 2.0);
+        front.on_window_resized((824, 1830), 2.0);
         let mut sizes = Vec::new();
         while let Ok(command) = cmd_rx.try_recv() {
             if let SessionCommand::SendControl(verb) = command
@@ -6732,6 +6730,49 @@ mod tests {
             }
         }
         assert_eq!(sizes, ["r,824x1830"]);
+    }
+
+    /// The stream still has the size that was picked by hand when the window's is asked for again.
+    #[test]
+    fn a_desktop_goes_back_to_the_size_of_its_window() {
+        let dir = TempDirGuard::new("size-of-the-window");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        // At this scale the size in points is no whole one, and the desktop has every pixel.
+        front.on_window_resized((1401, 901), 1.75);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let (mic_tx, _mic_rx) = mpsc::channel::<Bytes>(4);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &front.painter);
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::new(Mutex::new(None)),
+        });
+        front.mode = FrontMode::Streaming;
+        let mut asked = |front: &mut FrontController, size| {
+            for command in front.ui.state.set_resolution(size) {
+                front.execute_ui_command(command);
+            }
+            let mut sizes = Vec::new();
+            while let Ok(command) = cmd_rx.try_recv() {
+                if let SessionCommand::SendControl(verb) = command
+                    && verb.starts_with("r,")
+                {
+                    sizes.push(verb);
+                }
+            }
+            sizes
+        };
+        assert_eq!(asked(&mut front, Some((1024, 768))), ["r,1024x768"]);
+        front.sync_primary_stream_size(1024, 768);
+        assert_eq!(asked(&mut front, None), ["r,1400x900"]);
     }
 
     #[test]

@@ -1649,12 +1649,6 @@ impl DesktopApp {
                 self.placed = true;
                 if let Some(p) = self.primary.as_mut() {
                     let scale = p.window.scale_factor() as f32;
-                    let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
-                        .round()
-                        .max(1.0) as u32;
-                    let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
-                        .round()
-                        .max(1.0) as u32;
                     p.chrome.maximized = p.window.is_maximized();
                     p.chrome.fullscreen = p.window.fullscreen().is_some();
                     self.front.grab.set_fullscreen(p.chrome.fullscreen);
@@ -1667,11 +1661,9 @@ impl DesktopApp {
                         };
                     }
                     self.front.ui.metrics.insets = surface::insets(&p.window);
-                    let extra_h = p.bar_strut.active_split().map_or(0, |(_, px)| {
-                        (f64::from(px) / f64::from(scale.max(0.1))).round().max(0.0) as u32
-                    });
+                    let bar = p.bar_strut.active_split().map_or(0, |(_, px)| px);
                     self.front
-                        .on_window_resized_with_bar(lw, lh, extra_h, scale);
+                        .on_window_resized_with_bar((phys.width, phys.height), bar, scale);
                     p.window.request_redraw();
                 }
             }
@@ -1679,18 +1671,10 @@ impl DesktopApp {
                 if let Some(p) = self.primary.as_mut() {
                     let phys = surface::size(&p.window);
                     let scale = scale_factor as f32;
-                    let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
-                        .round()
-                        .max(1.0) as u32;
-                    let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
-                        .round()
-                        .max(1.0) as u32;
                     self.front.ui.metrics.insets = surface::insets(&p.window);
-                    let extra_h = p.bar_strut.active_split().map_or(0, |(_, px)| {
-                        (f64::from(px) / f64::from(scale.max(0.1))).round().max(0.0) as u32
-                    });
+                    let bar = p.bar_strut.active_split().map_or(0, |(_, px)| px);
                     self.front
-                        .on_window_resized_with_bar(lw, lh, extra_h, scale);
+                        .on_window_resized_with_bar((phys.width, phys.height), bar, scale);
                     p.window.request_redraw();
                 }
             }
@@ -2286,21 +2270,14 @@ impl DesktopApp {
         match event {
             WindowEvent::CloseRequested => self.close_display(win_id),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                let (width, height, scale) = sec.size();
-                let (width, height) = (width.round().max(1.0), height.round().max(1.0));
-                let extra_h = sec.bar_strut.active_split().map_or(0, |(_, px)| {
-                    (f64::from(px) / f64::from(scale.max(0.1))).round().max(0.0) as u32
-                });
-                self.front.topology.update_display_size(
-                    &sec.id,
-                    width as u32,
-                    (height as u32).saturating_add(extra_h),
-                    scale,
-                );
-                if let Some(geom) = self.front.topology.display(&sec.id) {
-                    let (width, height) = geom.aligned_stream_size();
-                    sec.display.say(encoder::resize(width, height));
-                }
+                let (size, scale) = (surface::size(&sec.window), sec.window.scale_factor());
+                let bar = sec.bar_strut.active_split().map_or(0, |(_, px)| px);
+                let height = size.height.saturating_add(bar);
+                let geom =
+                    DisplayGeometry::from_physical(&sec.id, size.width, height, scale as f32);
+                let (width, height) = geom.aligned_stream_size();
+                self.front.topology.attach(geom);
+                sec.display.say(encoder::resize(width, height));
                 sec.chrome.maximized = sec.window.is_maximized();
                 sec.chrome.fullscreen = sec.window.fullscreen().is_some();
                 sec.window.request_redraw();
@@ -2591,14 +2568,9 @@ impl ApplicationHandler for DesktopApp {
 
         let scale = window.scale_factor() as f32;
         let phys = surface::size(&window);
-        let lw = ((f64::from(phys.width)) / f64::from(scale.max(0.1)))
-            .round()
-            .max(1.0) as u32;
-        let lh = ((f64::from(phys.height)) / f64::from(scale.max(0.1)))
-            .round()
-            .max(1.0) as u32;
         self.front.ui.metrics.insets = surface::insets(&window);
-        self.front.on_window_resized(lw, lh, scale);
+        self.front
+            .on_window_resized((phys.width, phys.height), scale);
         window.request_redraw();
 
         self.primary = Some(PrimaryWindow {
