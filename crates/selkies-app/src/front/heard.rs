@@ -20,6 +20,7 @@
 use selkies_client_core::decode::DecoderBackend;
 use selkies_ui::contract::{ConnectionStatus, SessionRole, StreamKind, UiCommand};
 use selkies_ui::i18n::{Locale, Translator};
+use selkies_ui::settings::is_per_display_setting;
 use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample, ToastLevel};
 use serde_json::{Value, json};
 
@@ -201,7 +202,12 @@ impl FrontController {
         let Some(said) = message.get("settings").and_then(Value::as_object) else {
             return false;
         };
-        for (key, value) in said.iter().filter(|(_, value)| !value.is_null()) {
+        // Of anything else, this device's own above all, the switch would show what is not so.
+        let of_stream = |key: &str| is_per_display_setting(key);
+        let said = said
+            .iter()
+            .filter(|(key, value)| of_stream(key) && !value.is_null());
+        for (key, value) in said {
             self.ui.state.settings.hold(key, value.clone());
         }
         true

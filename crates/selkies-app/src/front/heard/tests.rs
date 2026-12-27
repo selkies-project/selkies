@@ -145,6 +145,25 @@ fn a_shared_display_shows_what_it_streams_with() {
 }
 
 #[test]
+fn a_display_is_told_of_and_no_switch_of_this_devices() {
+    let mut desk = Desk::new("not-of-a-display");
+    desk.front.turn_microphone(true);
+    desk.front.poll_session_events();
+    let mut said = json!({"microphone_enabled": false, "webcam_enabled": true, "clipboard_send": false,
+        "video_crf": 33});
+    for n in 0..1_000 {
+        said[format!("key{n}")] = json!(n);
+    }
+    desk.hear(&json!({"type": "display_settings", "settings": said}).to_string());
+    desk.front.poll_session_events();
+    assert!(desk.on("microphone_enabled"), "it is open");
+    assert!(!desk.on("webcam_enabled") && desk.on("clipboard_send"));
+    let settings = &desk.front.ui.state.settings;
+    assert_eq!(settings.held("video_crf"), Some(&json!(33)));
+    assert!(settings.held("key7").is_none(), "nor is it kept");
+}
+
+#[test]
 fn the_figures_are_asked_for_while_they_show() {
     let mut desk = Desk::new("figures");
     desk.front.ask_figures();
