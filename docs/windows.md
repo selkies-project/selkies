@@ -212,7 +212,7 @@ A file elsewhere may be read by one user beside SYSTEM and the Administrators, a
 
 The service itself opens no port. It finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
 
-Before anyone has signed in there is no server to connect to. The page shows the lock screen as far as its clock, and neither where it asks for the password nor the prompt for administrator rights, unless the service is told to show them. The picture goes on when they are gone. On Windows 10 all of it is in the picture, also of a server that was started by hand, and the page cannot answer it.
+Before anyone has signed in there is no server to connect to. On Windows 11 the page shows the lock screen as far as its clock, and neither where it asks for the password nor the prompt for administrator rights; the picture goes on when they are gone. On Windows 10 the page shows all of them, also from a server that was started by hand, and can answer none. On both, the service can be told [to show them and let the page answer](#the-lock-screen-and-prompts-for-administrator-rights).
 
 ### The lock screen and prompts for administrator rights
 
@@ -240,7 +240,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 
 | Capability | On Windows |
 | --- | --- |
-| Screen | Any monitor of the host, one stream each. Windows 10 draws a thin orange line around a monitor while it is streamed, which the page does not show. With `PIXELFLUX_WINDOWS_CAPTURE=dda` in the server's environment the screen comes from Desktop Duplication, which draws none |
+| Screen | Any monitor of the host, one stream each. Windows 10 draws a thin orange line around a monitor while it is streamed, which the page does not show. With `PIXELFLUX_WINDOWS_CAPTURE=dda` in the server's environment the screen comes from Desktop Duplication, which draws none, and shows no more of the lock screen and of prompts than on Windows 11 |
 | Encoders | NVENC on NVIDIA; H.264, H.265, and AV1 through Media Foundation where the driver of an AMD, Intel, or Qualcomm GPU brings an encoder of them; the software encoders of the build elsewhere |
 | Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
 | Desktop audio | What every playback device plays (with surround sound, and where Windows [cannot leave out what the server plays](windows-drivers.md#sound), the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
