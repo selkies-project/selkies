@@ -515,21 +515,26 @@ impl Device {
         })
     }
 
-    /// Whether what is there is to be left alone: a copy of files, or one a password manager marked.
+    /// Whether what is there is to be left alone, as a password manager marked it; an error where it is
+    /// files.
     fn left_alone(&self) -> Result<bool, Unread> {
         let is_files = |kind: &String| kind == GNOME_FILES;
         if self.link.shared.there.lock().types.iter().any(is_files) {
-            return Ok(true);
+            return Err(Unread::Files);
         }
         let hint = self.link.first(&[KDE_HINT])?;
         if hint.is_some_and(|(_, hint)| hint.starts_with(b"secret")) {
             return Ok(true);
         }
         let named = self.link.first(&[URI_LIST])?;
-        Ok(named.is_some_and(|(_, named)| {
+        let is_files = named.is_some_and(|(_, named)| {
             let mut lines = named.split(|b| *b == b'\n');
             lines.any(|line| line.starts_with(b"file:"))
-        }))
+        });
+        if is_files {
+            return Err(Unread::Files);
+        }
+        Ok(false)
     }
 
     /// What is there, as [`crate::clipboard_local`] reads it elsewhere.
@@ -685,7 +690,7 @@ mod tests {
         assert!(read == Some(Copied::Picture(picture.clone())), "{read:?}");
         copy(URI_LIST, b"file:///etc/hosts\r\n");
         assert!(changes(&mut device));
-        assert_eq!(device.read(true), Ok(None), "files do not go up");
+        assert_eq!(device.read(true), Err(Unread::Files));
 
         let ours = Copied::Text("ours".into());
         device.write(&ours, false).expect("written");

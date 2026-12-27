@@ -66,6 +66,7 @@
  "client.edit": "编辑",
  "client.failed": "失败",
  "client.fileKept": "已保存：{file}",
+ "client.filesNotPasted": "复制的文件不会粘贴到会话中。请将它们拖放到会话窗口。",
  "client.filesPut": "放入剪贴板",
  "client.filesReady": "可以粘贴",
  "client.gamepad": "手柄",

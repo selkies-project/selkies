@@ -66,6 +66,7 @@
  "client.edit": "I-edit",
  "client.failed": "Nabigo",
  "client.fileKept": "Na-save: {file}",
+ "client.filesNotPasted": "Hindi napi-paste sa session ang mga kinopyang file. I-drop ang mga ito sa window nito.",
  "client.filesPut": "Ilagay sa clipboard",
  "client.filesReady": "Handa nang i-paste",
  "client.gamepad": "Pad",

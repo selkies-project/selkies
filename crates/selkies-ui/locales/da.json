@@ -66,6 +66,7 @@
  "client.edit": "Rediger",
  "client.failed": "Mislykkedes",
  "client.fileKept": "Gemt: {file}",
+ "client.filesNotPasted": "Kopierede filer indsættes ikke i sessionen. Slip dem på dens vindue i stedet.",
  "client.filesPut": "Læg på udklipsholderen",
  "client.filesReady": "Klar til at indsætte",
  "client.gamepad": "Gamepad",

@@ -66,6 +66,7 @@
  "client.edit": "Editar",
  "client.failed": "Falhou",
  "client.fileKept": "Salvo: {file}",
+ "client.filesNotPasted": "Arquivos copiados não são colados na sessão. Solte-os na janela dela.",
  "client.filesPut": "Colocar na área de transferência",
  "client.filesReady": "Pronto para colar",
  "client.gamepad": "Controle",

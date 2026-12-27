@@ -219,8 +219,8 @@ mod system {
             self.0 = count();
         }
 
-        /// Whether what is there is to be left alone: a copy of files, or one its program wants no
-        /// other to keep.
+        /// Whether what is there is to be left alone, as its program wants no other to keep it; an
+        /// error where it is files.
         pub fn left_alone(&mut self) -> Result<bool, Unread> {
             super::marks::left_alone()
         }
@@ -301,8 +301,11 @@ mod marks {
                 wishes.map(|wish| (wish, IsClipboardFormatAvailable(wish) != 0)),
             )
         };
-        if files || excluded {
+        if excluded {
             return Ok(true);
+        }
+        if files {
+            return Err(Unread::Files);
         }
         if !wishes.iter().any(|(_, there)| *there) {
             return Ok(false);
@@ -340,18 +343,24 @@ mod marks {
 
     use crate::clipboard_io::Unread;
 
-    const MARKS: [&str; 4] = [
+    const MARKS: [&str; 2] = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
-        "public.file-url",
-        "NSFilenamesPboardType",
     ];
+    const FILES: [&str; 2] = ["public.file-url", "NSFilenamesPboardType"];
 
-    #[expect(clippy::unnecessary_wraps, reason = "Windows may not say")]
     pub fn left_alone() -> Result<bool, Unread> {
         let types = NSPasteboard::generalPasteboard().types();
-        let marked = |kind: String| MARKS.contains(&kind.as_str());
-        Ok(types.is_some_and(|types| types.iter().any(|kind| marked(kind.to_string()))))
+        let types = types.map(|types| types.iter().map(|kind| kind.to_string()).collect());
+        let types: Vec<String> = types.unwrap_or_default();
+        let one_of = |kinds: [&str; 2]| types.iter().any(|kind| kinds.contains(&kind.as_str()));
+        if one_of(MARKS) {
+            return Ok(true);
+        }
+        if one_of(FILES) {
+            return Err(Unread::Files);
+        }
+        Ok(false)
     }
 }
 
@@ -466,7 +475,7 @@ mod tests {
         );
         assert_eq!(pasted("application/x-kde-cutselection"), "0");
         assert_eq!(pasted("UTF8_STRING"), "", "what was there before");
-        assert_eq!(device.read(true), Ok(None), "files do not go up");
+        assert_eq!(device.read(true), Err(Unread::Files));
         copy("UTF8_STRING", b"after");
         assert!(changes(&mut device));
         assert_eq!(pasted("UTF8_STRING"), "after");

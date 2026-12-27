@@ -66,6 +66,7 @@
  "client.edit": "Modifier",
  "client.failed": "Échec",
  "client.fileKept": "Enregistré : {file}",
+ "client.filesNotPasted": "Les fichiers copiés ne se collent pas dans la session. Déposez-les sur sa fenêtre.",
  "client.filesPut": "Mettre dans le presse-papiers",
  "client.filesReady": "Prêt à coller",
  "client.gamepad": "Manette",

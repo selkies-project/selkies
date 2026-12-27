@@ -66,6 +66,7 @@
  "client.edit": "Sửa",
  "client.failed": "Thất bại",
  "client.fileKept": "Đã lưu: {file}",
+ "client.filesNotPasted": "Tệp đã sao chép không dán được vào phiên. Hãy thả chúng vào cửa sổ của phiên.",
  "client.filesPut": "Đưa vào bảng nhớ tạm",
  "client.filesReady": "Sẵn sàng để dán",
  "client.gamepad": "Tay cầm",

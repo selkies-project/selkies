@@ -66,6 +66,7 @@
  "client.edit": "Bewerken",
  "client.failed": "Mislukt",
  "client.fileKept": "Opgeslagen: {file}",
+ "client.filesNotPasted": "Gekopieerde bestanden worden niet in de sessie geplakt. Sleep ze naar het venster ervan.",
  "client.filesPut": "Op het klembord zetten",
  "client.filesReady": "Klaar om te plakken",
  "client.gamepad": "Gamepad",

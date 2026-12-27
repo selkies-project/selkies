@@ -66,6 +66,7 @@
  "client.edit": "संपादित करें",
  "client.failed": "विफल",
  "client.fileKept": "सहेजा गया: {file}",
+ "client.filesNotPasted": "कॉपी की गई फ़ाइलें सत्र में पेस्ट नहीं होतीं। उन्हें उसकी विंडो पर छोड़ें।",
  "client.filesPut": "क्लिपबोर्ड पर रखें",
  "client.filesReady": "पेस्ट करने के लिए तैयार",
  "client.gamepad": "गेमपैड",

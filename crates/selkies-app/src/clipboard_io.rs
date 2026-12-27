@@ -22,7 +22,7 @@
 //! made on either side meanwhile crosses as one gets it. What this device's user copied without the
 //! session's focus wins over all that the session copied in that time, whichever came later: it was
 //! made to be pasted, there or here. What a program marks as nobody's to keep, as password managers do,
-//! and copies of files are left alone. A secret of the session's stays off the clipboard until its user
+//! and copies of files are left alone; a paste in the session that comes after files is told so. A secret of the session's stays off the clipboard until its user
 //! asks for it, and is taken back from there after a minute, or as soon as the session lets go of it,
 //! another begins, or the program ends.
 //!
@@ -148,6 +148,8 @@ pub enum Unread {
     Occupied,
     /// What is there does not cross, and why.
     Unfit(String),
+    /// Files are there, which go into a session as files and by no paste.
+    Files,
 }
 
 /// A device's clipboard.
@@ -247,6 +249,8 @@ struct Shared {
     files: Mutex<Option<(Vec<PathBuf>, bool)>>,
     /// The last copy did not get to the session.
     lost: AtomicBool,
+    /// The last copy was of files, and no paste was told so yet.
+    only_files: AtomicBool,
     /// The number of the last copy whose way to the session is over.
     settled: AtomicU64,
 }
@@ -260,6 +264,8 @@ pub enum Failure {
     NotPut(String),
     /// It did not go to the session, and why.
     NotSent(String),
+    /// Files were copied, and a paste into the session finds what was there before.
+    Files,
 }
 
 impl Shared {
@@ -542,6 +548,7 @@ impl<L: Local> Exchange<L> {
         };
         self.local.write(copy, secret).map_err(not_put)?;
         self.shared.changes.fetch_add(1, Ordering::AcqRel);
+        self.shared.only_files.store(false, Ordering::Release);
         (self.same, self.waits, self.secret) = (Some(print(copy)), false, None);
         Ok(())
     }
@@ -549,8 +556,12 @@ impl<L: Local> Exchange<L> {
     /// Offers the session what is on this device's clipboard, unless it has that already.
     fn offer(&mut self, policy: ClipboardPolicy, session: u64) -> Result<(), Failure> {
         let begun = Instant::now();
-        let copy = match self.local.read(policy.pictures) {
+        let read = self.local.read(policy.pictures);
+        let only_files = read == Err(Unread::Files);
+        self.shared.only_files.store(only_files, Ordering::Release);
+        let copy = match read {
             Ok(copy) => copy,
+            Err(Unread::Files) => None,
             Err(Unread::Unfit(why)) => return Err(Failure::NotSent(why)),
             Err(Unread::Occupied) => {
                 let since = *self.occupied.get_or_insert(begun);
@@ -777,6 +788,7 @@ impl ClipboardBridge {
         drop(out);
         self.shared.shut.store(false, Ordering::Release);
         self.shared.lost.store(false, Ordering::Release);
+        self.shared.only_files.store(false, Ordering::Release);
         *self.shared.secret.lock() = None;
         self.shared.leave(|orders| {
             *orders = Orders {
@@ -879,6 +891,13 @@ impl ClipboardBridge {
         self.shared.leave(|orders| orders.asked = asked);
     }
 
+    /// Notes that the user pastes in the session, which files copied here do not get into.
+    pub fn pastes(&self) {
+        if self.shared.only_files.swap(false, Ordering::AcqRel) {
+            *self.shared.failed.lock() = Some(Failure::Files);
+        }
+    }
+
     /// The last copy that did not get where it was to go, told once.
     pub fn take_failure(&self) -> Option<Failure> {
         self.shared.failed.lock().take()
@@ -957,6 +976,9 @@ mod tests {
             self.reads += 1;
             if self.occupied {
                 return Err(Unread::Occupied);
+            }
+            if matches!(self.held, Some(Copied::Files(_))) {
+                return Err(Unread::Files);
             }
             let picture = matches!(self.held, Some(Copied::Picture(_)));
             Ok(self.held.clone().filter(|_| pictures || !picture))
@@ -1138,6 +1160,35 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_of_files_copied_here_is_told_once_that_they_do_not_go_that_way() {
+        let (shelf, bridge, session, copies) = bridged();
+        ends(&session, &copies, Ok(()));
+        let shared = Arc::clone(&bridge.shared);
+        let known = || shared.only_files.load(Ordering::Acquire);
+        let copies_files = || {
+            shelf.puts(Copied::Files(vec![PathBuf::from("/here/a.txt")]));
+            assert!(soon(known));
+        };
+        copies_files();
+        assert_eq!(bridge.take_failure(), None, "nobody pasted");
+        assert_eq!(bridge.way(), Way::Clear, "the session's own is still there");
+        bridge.pastes();
+        assert_eq!(bridge.take_failure(), Some(Failure::Files));
+        bridge.pastes();
+        assert_eq!(bridge.take_failure(), None);
+
+        // What is copied after them is what a paste finds.
+        copies_files();
+        session.take(theirs("more"));
+        assert!(soon(|| !known()));
+        copies_files();
+        shelf.copies("ours");
+        assert!(soon(|| !known()));
+        bridge.pastes();
+        assert_eq!(bridge.take_failure(), None);
+    }
+
+    #[test]
     fn files_do_not_take_the_place_of_what_was_copied_while_they_came() {
         let files = vec![PathBuf::from("/copied/a.txt")];
         let (shelf, bridge, session, copies) = bridged();
@@ -1303,8 +1354,12 @@ mod tests {
 
     impl Shelf {
         fn copies(&self, what: &str) {
+            self.puts(text(what));
+        }
+
+        fn puts(&self, copy: Copied) {
             let mut paper = self.0.lock();
-            (paper.held, paper.changed) = (Some(text(what)), true);
+            (paper.held, paper.changed) = (Some(copy), true);
         }
 
         fn has(&self, what: &str) -> bool {

@@ -66,6 +66,7 @@
  "client.edit": "編輯",
  "client.failed": "失敗",
  "client.fileKept": "已儲存：{file}",
+ "client.filesNotPasted": "複製的檔案不會貼到工作階段中。請將它們拖放到其視窗。",
  "client.filesPut": "放入剪貼簿",
  "client.filesReady": "可以貼上",
  "client.gamepad": "手把",

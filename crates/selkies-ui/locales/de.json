@@ -66,6 +66,7 @@
  "client.edit": "Bearbeiten",
  "client.failed": "Fehlgeschlagen",
  "client.fileKept": "Gespeichert: {file}",
+ "client.filesNotPasted": "Kopierte Dateien werden nicht in die Sitzung eingefügt. Ziehen Sie sie stattdessen auf ihr Fenster.",
  "client.filesPut": "In die Zwischenablage legen",
  "client.filesReady": "Bereit zum Einfügen",
  "client.gamepad": "Gamepad",

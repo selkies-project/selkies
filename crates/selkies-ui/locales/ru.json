@@ -66,6 +66,7 @@
  "client.edit": "Изменить",
  "client.failed": "Сбой",
  "client.fileKept": "Сохранено: {file}",
+ "client.filesNotPasted": "Скопированные файлы не вставляются в сеанс. Перетащите их в его окно.",
  "client.filesPut": "Поместить в буфер обмена",
  "client.filesReady": "Можно вставлять",
  "client.gamepad": "Геймпад",

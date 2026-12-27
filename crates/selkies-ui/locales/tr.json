@@ -66,6 +66,7 @@
  "client.edit": "Düzenle",
  "client.failed": "Başarısız",
  "client.fileKept": "Kaydedildi: {file}",
+ "client.filesNotPasted": "Kopyalanan dosyalar oturuma yapıştırılmaz. Bunun yerine penceresine bırakın.",
  "client.filesPut": "Panoya koy",
  "client.filesReady": "Yapıştırmaya hazır",
  "client.gamepad": "Oyun kolu",

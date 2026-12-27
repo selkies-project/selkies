@@ -230,7 +230,7 @@ impl System {
         let told = offered.is_some();
         self.offered = offered.unwrap_or_else(|| vec![KDE_HINT, UTF8_STRING, STRING]);
         if self.offered.contains(&GNOME_FILES) {
-            return Ok(true);
+            return Err(Unread::Files);
         }
         let hint = match self.first(&[KDE_HINT]) {
             // One that does not say whether it is a secret either is taken for one.
@@ -241,10 +241,14 @@ impl System {
             return Ok(true);
         }
         let named = self.first(&[URI_LIST])?;
-        Ok(named.is_some_and(|named| {
+        let is_files = named.is_some_and(|named| {
             let lines = named.value.split(|b| *b == b'\n');
             lines.into_iter().any(|line| line.starts_with(b"file:"))
-        }))
+        });
+        if is_files {
+            return Err(Unread::Files);
+        }
+        Ok(false)
     }
 
     /// Whether a copy can be handed to the programs of this server: `arboard` does so in one piece,

@@ -2032,7 +2032,10 @@ impl FrontController {
     /// a paste waits for the copy it is to paste, and the keys after it for the paste.
     pub fn pass_key(&self, display: Option<&str>, verb: String) -> Option<String> {
         // A window that has just gained the focus may have a copy to send that nobody looked for yet.
-        let busy = || !self.focused || self.clipboard.way() == Way::Busy;
+        let busy = || {
+            self.clipboard.pastes();
+            !self.focused || self.clipboard.way() == Way::Busy
+        };
         let mut held = self.held_keys.lock();
         let passed = held.pass(display.map(str::to_owned), verb, busy);
         passed.map(|(_, verb)| verb)
@@ -2052,6 +2055,10 @@ impl FrontController {
         let beat = held.beat(Instant::now());
         let gone = held.due(|| self.clipboard.way());
         drop(held);
+        if !gone.verbs.is_empty() {
+            // What was copied may have been found to be files while the paste waited for it.
+            self.clipboard.pastes();
+        }
         let mut others = Vec::new();
         for (display, verb) in beat.into_iter().chain(gone.verbs) {
             match display {
@@ -3650,6 +3657,10 @@ impl FrontController {
             Some(Failure::PictureNotPut(why)) => ("notifications.clipboardImageWriteFailed", why),
             Some(Failure::NotPut(why)) => ("client.copyNotHere", why),
             Some(Failure::NotSent(why)) => ("client.copyLost", why),
+            Some(Failure::Files) if self.ui.state.renderable().file_upload => {
+                ("client.filesNotPasted", String::new())
+            }
+            Some(Failure::Files) => ("client.copyLost", String::new()),
         };
         self.notice(ToastLevel::Warn, key, &why);
     }

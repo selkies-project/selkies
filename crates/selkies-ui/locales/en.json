@@ -66,6 +66,7 @@
  "client.edit": "Edit",
  "client.failed": "Failed",
  "client.fileKept": "Saved: {file}",
+ "client.filesNotPasted": "Copied files are not pasted into the session. Drop them on its window instead.",
  "client.filesPut": "Put on the clipboard",
  "client.filesReady": "Ready to paste",
  "client.gamepad": "Pad",

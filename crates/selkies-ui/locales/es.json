@@ -66,6 +66,7 @@
  "client.edit": "Editar",
  "client.failed": "Falló",
  "client.fileKept": "Guardado: {file}",
+ "client.filesNotPasted": "Los archivos copiados no se pegan en la sesión. Suéltalos en su ventana.",
  "client.filesPut": "Poner en el portapapeles",
  "client.filesReady": "Listo para pegar",
  "client.gamepad": "Mando",

@@ -66,6 +66,7 @@
  "client.edit": "تعديل",
  "client.failed": "فشل",
  "client.fileKept": "تم الحفظ: {file}",
+ "client.filesNotPasted": "لا تُلصق الملفات المنسوخة في الجلسة. أفلتها على نافذتها بدلاً من ذلك.",
  "client.filesPut": "وضع في الحافظة",
  "client.filesReady": "جاهز للصق",
  "client.gamepad": "ذراع التحكم",

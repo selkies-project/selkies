@@ -66,6 +66,7 @@
  "client.edit": "Modifica",
  "client.failed": "Non riuscito",
  "client.fileKept": "Salvato: {file}",
+ "client.filesNotPasted": "I file copiati non si incollano nella sessione. Trascinali sulla sua finestra.",
  "client.filesPut": "Metti negli appunti",
  "client.filesReady": "Pronto da incollare",
  "client.gamepad": "Pad",

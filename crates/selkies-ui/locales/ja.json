@@ -66,6 +66,7 @@
  "client.edit": "編集",
  "client.failed": "失敗",
  "client.fileKept": "保存しました: {file}",
+ "client.filesNotPasted": "コピーしたファイルはセッションに貼り付けられません。ウィンドウにドロップしてください。",
  "client.filesPut": "クリップボードに入れる",
  "client.filesReady": "貼り付けできます",
  "client.gamepad": "パッド",

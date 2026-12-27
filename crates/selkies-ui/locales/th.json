@@ -66,6 +66,7 @@
  "client.edit": "แก้ไข",
  "client.failed": "ล้มเหลว",
  "client.fileKept": "บันทึกแล้ว: {file}",
+ "client.filesNotPasted": "ไฟล์ที่คัดลอกจะไม่ถูกวางลงในเซสชัน ให้ลากไปวางบนหน้าต่างของเซสชันแทน",
  "client.filesPut": "วางไว้ในคลิปบอร์ด",
  "client.filesReady": "พร้อมวางแล้ว",
  "client.gamepad": "เกมแพด",
