@@ -358,42 +358,53 @@ or installer running at `1920x1080`), add `--fixed-resolution 1920x1080` (and
 
 #### Windows with Venus (experimental)
 
-In a single-display Windows Server 2022 VM, [vgpu3d](https://github.com/fastchain/vgpu3d)
-can provide Vulkan through Venus and translated Direct3D 12. This setup used a
-test-signed driver in a disposable, trusted guest. Keep the GPU on the Linux
-host. Use a QEMU build and virglrenderer with Venus support.
+[vgpu3d](https://github.com/fastchain/vgpu3d) gives a Windows guest Vulkan
+through Venus, and Direct3D 12 on top of it, while the GPU stays with the host.
+It was tried with one display on Windows Server 2022; the driver itself is made
+for Windows 11.
 
-In the QEMU command above, replace the video device and display options with the
-following two lines. Use the host GPU's render node in place of `renderD128`.
+**Use it only for a guest you trust and can do without.** Its driver is
+test-signed, which costs protection on both sides:
+
+- **The guest** has to run without Secure Boot being enforced and with Windows'
+  test signing on, and trusts a certificate made in it. Windows then loads
+  kernel drivers that nobody has vouched for, this one and any other that an
+  administrator of the guest is talked into. Removing the driver leaves test
+  signing on: `bcdedit /set testsigning off` and a restart end it.
+- **The host** runs what the guest sends to its GPU in its own Vulkan driver, in
+  a process beside QEMU. A guest that attacks that driver attacks the host. With
+  libvirt the driver's guide also turns QEMU's `seccomp_sandbox` off, for every
+  machine of that host.
+
+The [driver's guide](https://github.com/fastchain/vgpu3d#readme) prepares the
+host and installs the driver. The host needs a virglrenderer with Venus and its
+render server, which Debian has in a package of its own (`virgl-server`). In the
+QEMU command above, replace the video device and the display with these, with the
+render node of the GPU:
 
 ```sh
 -device virtio-vga-gl,hostmem=4G,blob=true,venus=true \
 -display dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD128,audiodev=guest-audio
 ```
 
-Set `SELKIES_RENDER_DRI` and `SELKIES_ENCODE_DRI` to that same path in the
-environment of the Selkies server. NVENC can start even when the compositor
-uses Pixman and cannot import the guest's buffers. Look for
-`DMA-BUF scanout imported` in the bridge's debug log.
+Selkies takes the same GPU by itself (see above). With `--debug`, its log says
+`DMA-BUF scanout imported` once it shows the guest's pictures from there; that
+the encoder runs on a GPU does not say so. On a host with several NVIDIA cards,
+`nvidia-smi --query-gpu=pci.bus_id,name --format=csv` and
+`ls -l /dev/dri/by-path` tell which node is which.
 
-Use the **matching** `vgpusrv.exe` and `viogpuap.exe` from the 3D driver.
-The [3D driver](https://github.com/fastchain/vgpu3d/blob/24abf2cee71fa129d88e71e4e6283c3de156db88/src/kmd3d/viogpu/viogpu3d/viogpu_adapter.cpp#L1416-L1446)
-expects a larger request than the display-only virtio-win helper sends.
+To follow the page's size later on, this driver needs a `vgpusrv.exe` and
+`viogpuap.exe` of its own build, installed as [above](#guest-agent): it
+[refuses](https://github.com/fastchain/vgpu3d/blob/24abf2cee71fa129d88e71e4e6283c3de156db88/src/kmd3d/viogpu/viogpu3d/viogpu_adapter.cpp#L1416-L1446)
+the shorter requests of those from the virtio-win ISO.
 
-1. In Windows, check that `vgpusrv` is running and that `viogpuap.exe` runs in
-   the signed-in user's session. The service alone can leave Windows at its
-   startup resolution.
-2. If the helper is missing, open a console as that user. For a test, run the
-   matching `viogpuap.exe` by its full path without arguments before connecting.
-   Leave the console open. Type `q` and press Enter to stop it after the test.
-3. Resize the browser with automatic resolution enabled. Check the new mode
-   in Windows Display settings and try clicking and typing in the guest.
-   A larger video frame can still contain the old desktop scaled to fit.
-
-An application can also use [Lupine](https://github.com/lupinemachines/lupine)
-for CUDA on the host over a separate authenticated connection. The display
-path works independently of it. Running both together does not establish
-that CUDA and Direct3D can share textures.
+1. Check that `viogpuap.exe` runs in the session of the user who is signed in.
+   The service `vgpusrv` can run without having started it there, and Windows
+   then keeps the size it started with.
+2. If it does not run, start it by its full path, without arguments, in a
+   console of that user, and leave the console open. `q` and Enter end it.
+3. Resize the browser's window, and look at the size in Windows' display
+   settings. A picture that fills the page can still be the old size, scaled.
 
 ### Mode 2: libvirt or a `dbus-daemon` message bus (`--dbus-addr`)
 
