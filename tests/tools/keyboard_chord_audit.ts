@@ -81,6 +81,8 @@ interface KeyArg {
     ctrl?: boolean;
     meta?: boolean;
     composing?: boolean;
+    /** An autorepeat of the key down before it. */
+    repeat?: boolean;
     /** The event's time stamp, where it repeats another's; its place in the steps where absent. */
     at?: number;
 }
@@ -604,7 +606,7 @@ async function compose(engineName: string, steps: ComposeStep[]): Promise<string
         if (type === 'keypress' && canceled) continue;
         if (type === 'keydown' || type === 'keypress' || type === 'keyup') {
             const event = standIn<KeyboardEvent>({ ...base, key: arg.key, code: arg.code, location: LOCATION[arg.code] || 0,
-                            keyCode: arg.keyCode || 0, isComposing: !!arg.composing, repeat: false,
+                            keyCode: arg.keyCode || 0, isComposing: !!arg.composing, repeat: !!arg.repeat,
                             timeStamp: arg.at ?? i,
                             altKey: !!arg.alt, ctrlKey: !!arg.ctrl, metaKey: !!arg.meta, shiftKey: false,
                             getModifierState: (name: string) => (name === 'Alt' && !!arg.alt) || (name === 'Control' && !!arg.ctrl) || (name === 'Meta' && !!arg.meta) });
@@ -736,6 +738,76 @@ for (const [text, name, steps] of [
 ] satisfies [string, string, ComposeStep[]][]) {
     const sent = await compose('blink-pc', steps);
     check(`blink-pc: a dead key, then ${name} writes ${text}`, typed(sent) === text, `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
+}
+
+// Dead keys on ChromeOS, as Chrome 158 delivered ChromeOS's US International layout
+// to a plain field: Linux Blink's events, a keydown `Dead` with no keypress, then the
+// next key's keydown naming its own character and a keypress with what the two make.
+// A BackSpace, an Enter, or an arrow after a dead key is a keydown `Process` the field
+// wrote nothing for and moved nothing at, and Enter's keyup never came. A shortcut after
+// a dead key is the shortcut, and the plain US layout has no dead key to wait on.
+/** The keysyms a wire leaves down. */
+const leftDown = (sent: string[]): string[] => {
+    const down = new Set<string>();
+    for (const msg of sent) {
+        const [verb, keysym] = msg.split(',');
+        if (verb === 'kd') down.add(keysym); else if (verb === 'ku') down.delete(keysym);
+    }
+    return [...down];
+};
+const quoteDead: ComposeStep[] = [['keydown', { key: 'Dead', code: 'Quote' }], ['keyup', { key: 'Dead', code: 'Quote' }]];
+const shiftDown: ComposeStep = ['keydown', { key: 'Shift', code: 'ShiftRight' }];
+const shiftUp: ComposeStep = ['keyup', { key: 'Shift', code: 'ShiftRight' }];
+for (const [name, text, steps] of [
+    ["' then E", 'é', [...quoteDead, ['keydown', { key: 'e', code: 'KeyE' }], ['keypress', { key: 'é', code: '' }],
+                       ['keyup', { key: 'e', code: 'KeyE' }]]],
+    ["' then the space bar", "'", [...quoteDead, ['keydown', { key: ' ', code: 'Space' }], ['keypress', { key: "'", code: '' }],
+                                   ['keyup', { key: ' ', code: 'Space' }]]],
+    ["' twice", '´', [...quoteDead, ['keydown', { key: 'Dead', code: 'Quote' }], ['keypress', { key: '´', code: '' }],
+                      ['keyup', { key: 'Dead', code: 'Quote' }]]],
+    ["Shift+' then A", 'ä', [shiftDown, ...quoteDead, shiftUp, ['keydown', { key: 'a', code: 'KeyA' }],
+                             ['keypress', { key: 'ä', code: '' }], ['keyup', { key: 'a', code: 'KeyA' }]]],
+    ["Shift+' twice", '¨', [shiftDown, ...quoteDead, shiftUp, shiftDown,
+                            ['keydown', { key: 'Shift', code: 'ShiftRight', repeat: true }],
+                            ['keydown', { key: 'Shift', code: 'ShiftRight', repeat: true }],
+                            ['keydown', { key: 'Dead', code: 'Quote' }], ['keypress', { key: '¨', code: '' }],
+                            ['keyup', { key: 'Dead', code: 'Quote' }], shiftUp]],
+    ["' then E, held", 'ée', [...quoteDead, ['keydown', { key: 'e', code: 'KeyE' }], ['keypress', { key: 'é', code: '' }],
+                              ['keydown', { key: 'e', code: 'KeyE', repeat: true }],
+                              ['keypress', { key: 'e', code: 'KeyE', repeat: true }], ['keyup', { key: 'e', code: 'KeyE' }]]],
+] satisfies [string, string, ComposeStep[]][]) {
+    const sent = await compose('blink-cros', steps);
+    check(`blink-cros: ${name} writes ${text} and leaves no key down`, typed(sent) === text && leftDown(sent).length === 0,
+          `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
+}
+for (const [name, steps] of [
+    ["' then BackSpace", [...quoteDead, ['keydown', { key: 'Process', code: 'Backspace', keyCode: 229 }],
+                          ['keyup', { key: 'Backspace', code: 'Backspace' }]]],
+    ["' then Enter, whose keyup never comes", [...quoteDead, ['keydown', { key: 'Process', code: 'Enter', keyCode: 229 }]]],
+    ["' then the left arrow", [...quoteDead, ['keydown', { key: 'Process', code: 'ArrowLeft', keyCode: 229 }],
+                               ['keyup', { key: 'ArrowLeft', code: 'ArrowLeft' }]]],
+] satisfies [string, ComposeStep[]][]) {
+    const sent = await compose('blink-cros', steps);
+    check(`blink-cros: ${name} sends nothing`, sent.length === 0, sent.join(' '));
+}
+{
+    const sent = await compose('blink-cros', [...quoteDead, ['keydown', { key: 'Control', code: 'ControlLeft', ctrl: true }],
+        ['keydown', { key: 'c', code: 'KeyC', ctrl: true }], ['keyup', { key: 'c', code: 'KeyC', ctrl: true }],
+        ['keyup', { key: 'Control', code: 'ControlLeft' }]]);
+    check("blink-cros: ' then Ctrl+C is Ctrl+C alone", sent.join(' ') === `kd,${XK.Control_L} kd,99 ku,99 ku,${XK.Control_L}`,
+          sent.join(' '));
+    const plainKey = (key: string, code: string): ComposeStep[] =>
+        [['keydown', { key, code }], ['keypress', { key, code }], ['keyup', { key, code }]];
+    const plainUs: ComposeStep[] = [...plainKey("'", 'Quote'), ...plainKey('e', 'KeyE'), shiftDown, ...plainKey('"', 'Quote'), shiftUp,
+        ...plainKey('a', 'KeyA'), ...plainKey("'", 'Quote'), ['keydown', { key: 'Control', code: 'ControlLeft', ctrl: true }],
+        ['keydown', { key: 'c', code: 'KeyC', ctrl: true }], ['keyup', { key: 'c', code: 'KeyC', ctrl: true }],
+        ['keyup', { key: 'Control', code: 'ControlLeft' }]];
+    const cros = await compose('blink-cros', plainUs);
+    const linux = await compose('blink-pc', plainUs);
+    const text = typed(cros.slice(0, cros.indexOf(`kd,${XK.Control_L}`)));
+    check('blink-cros: the plain US layout types \'e"a\' and Ctrl+C as Chrome on Linux does',
+          text === '\'e"a\'' && cros.join(' ') === linux.join(' ') && leftDown(cros).length === 0,
+          `${JSON.stringify(text)} from ${cros.join(' ')} / ${linux.join(' ')}`);
 }
 
 // The key after a dead one is still a key: held, it is held in the session too,
