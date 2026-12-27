@@ -13,10 +13,16 @@
  * for fewer frames removes both. Once the decoder has stood behind for
  * ENGAGE_S seconds in a row, the pace is CAP_SHARE of the frames it turned out
  * over them, never under CAP_FLOOR, and falls again the same way while it
- * stays behind. After a wait of LIFT_S seconds keeping up the pace rises by
- * LIFT_STEP, and falling behind within REGRET_S of a rise takes the rise back
- * and doubles the wait before the next. A pace rising to CAP_CEILING asks for
- * nothing. A second without frames, a still screen's, counts neither way.
+ * stays behind. After a wait of LIFT_S seconds keeping up the pace rises, and
+ * falling behind within REGRET_S of a rise takes the rise back and doubles the
+ * wait before the next.
+ *
+ * Seconds behind can be another program's doing, or the page's own as it
+ * opens, and the pace is then far under what the decoder does. So each rise
+ * goes to SEARCH_STEP times the pace until one is taken back. The seconds
+ * behind it show what the decoder does, and the pace starts again from there,
+ * by LIFT_STEP a rise. A pace rising to CAP_CEILING asks for nothing. A second
+ * without frames, a still screen's, counts neither way.
  * @module
  */
 
@@ -30,7 +36,9 @@ export const CAP_SHARE = 0.93;
 export const CAP_FLOOR = 10;
 /** Seconds keeping up before the pace rises, doubled at each regret. */
 export const LIFT_S = 20;
-/** How far each rise goes. */
+/** How far each rise goes until one is taken back. */
+export const SEARCH_STEP = 2;
+/** How far each rise goes from then on. */
 export const LIFT_STEP = 1.1;
 /** How soon after a rise falling behind takes it back, in seconds. */
 export const REGRET_S = 10;
@@ -51,6 +59,7 @@ export class DecodePace {
   private _second: number;
   private _raisedAt: number;
   private _beforeRise: number | null;
+  private _searching: boolean;
 
   constructor() {
     this.cap = null;
@@ -65,6 +74,7 @@ export class DecodePace {
     this._second = 0;
     this._raisedAt = -Infinity;
     this._beforeRise = null;
+    this._searching = true;
   }
 
   /** A new decoder or stream, or a rate the user chose: the pace asks for nothing. */
@@ -81,6 +91,7 @@ export class DecodePace {
     this._second = 0;
     this._raisedAt = -Infinity;
     this._beforeRise = null;
+    this._searching = true;
   }
 
   /**
@@ -138,7 +149,8 @@ export class DecodePace {
         this._behind = 0;
         this._behindFrames = 0;
         if (this._beforeRise !== null && now - this._raisedAt <= REGRET_S) {
-          this.cap = this._beforeRise;
+          this.cap = this._searching ? Math.max(this._beforeRise, pace) : this._beforeRise;
+          this._searching = false;
           this._wait *= 2;
         } else if (this.cap === null || pace < this.cap) {
           this.cap = pace;
@@ -150,7 +162,7 @@ export class DecodePace {
       this._behindFrames = 0;
       if (this.cap !== null && ++this._keeping >= this._wait) {
         this._keeping = 0;
-        const raised = Math.ceil(this.cap * LIFT_STEP);
+        const raised = Math.ceil(this.cap * (this._searching ? SEARCH_STEP : LIFT_STEP));
         this._beforeRise = this.cap;
         this._raisedAt = now;
         this.cap = raised >= CAP_CEILING ? null : raised;
