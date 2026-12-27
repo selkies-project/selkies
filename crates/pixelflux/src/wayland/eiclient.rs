@@ -1846,8 +1846,8 @@ mod tests {
         /// The keysym of each key pressed, as the keyboard's keymap reads it at its layout: a
         /// dead key types no text, so only this shows it.
         syms: Vec<u32>,
-        /// When each of those came.
-        at: Vec<Instant>,
+        /// When each of those was sent, by the frame it was in, in microseconds.
+        at: Vec<u64>,
         /// Each pointer event, how far right it moved or 0 for a button, and how many keys had
         /// been pressed by then.
         pointer: Vec<(f32, usize)>,
@@ -2227,7 +2227,7 @@ mod tests {
                         }
                         let changed = if press {
                             out.syms.push(state.key_get_one_sym(code).raw());
-                            out.at.push(Instant::now());
+                            out.at.push(k.time);
                             let text = state.key_get_utf8(code);
                             if !text.chars().any(char::is_control) {
                                 out.typed.push_str(&text);
@@ -2462,20 +2462,24 @@ mod tests {
         injector.key(50, true);
         tap(33);
         injector.key(50, false);
-        tap(33);
-        tap(33);
-        let want = [0x70, 0xfe51, 0x65, 0xffe1, 0x50, 0x70, 0x70];
+        const PLAIN: u32 = 40;
+        for _ in 0..PLAIN {
+            tap(33);
+        }
+        let mut want = vec![0x70, 0xfe51, 0x65, 0xffe1, 0x50];
+        want.extend([0x70; PLAIN as usize]);
         assert_eq!(mutter.wait_syms(&want), want);
         let at = mutter.seen.lock().unwrap().at.clone();
-        let gap = |a: usize, b: usize| at[b] - at[a];
+        let gap = |a: usize, b: usize| Duration::from_micros(at[b] - at[a]);
         for (a, b) in [(0, 1), (1, 2), (2, 4)] {
             assert!(
-                gap(a, b) >= Duration::from_millis(5),
+                gap(a, b) >= DEAD_KEY_GAP - Duration::from_millis(1),
                 "{a} to {b}: {:?}",
                 gap(a, b)
             );
         }
-        assert!(gap(4, 6) < DEAD_KEY_GAP * 2, "{:?}", gap(4, 6));
+        let plain = gap(4, want.len() - 1);
+        assert!(plain < DEAD_KEY_GAP * PLAIN, "{plain:?}");
     }
 
     /// The gaps of a long run of accented letters hold the keys behind, not the pointer: motion
