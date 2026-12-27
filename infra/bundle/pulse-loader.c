@@ -95,6 +95,9 @@ FORWARD(pa_operation *, pa_context_move_source_output_by_index,
         void *userdata), (c, idx, source_idx, cb, userdata), NULL)
 FORWARD(pa_context *, pa_context_new,
         (pa_mainloop_api *mainloop, const char *name), (mainloop, name), NULL)
+FORWARD(pa_context *, pa_context_new_with_proplist,
+        (pa_mainloop_api *mainloop, const char *name, const pa_proplist *proplist),
+        (mainloop, name, proplist), NULL)
 FORWARD(pa_context *, pa_context_ref, (pa_context *c), (c), NULL)
 FORWARD(pa_operation *, pa_context_set_default_sink,
         (pa_context *c, const char *name, pa_context_success_cb_t cb, void *userdata),
@@ -119,6 +122,10 @@ FORWARD_VOID(pa_operation_unref, (pa_operation *o), (o))
 FORWARD_VOID(pa_proplist_free, (pa_proplist *p), (p))
 FORWARD(const char *, pa_proplist_gets, (const pa_proplist *p, const char *key), (p, key), NULL)
 FORWARD(const char *, pa_proplist_iterate, (const pa_proplist *p, void **state), (p, state), NULL)
+FORWARD(pa_proplist *, pa_proplist_new, (void), (), NULL)
+FORWARD(int, pa_proplist_sets,
+        (pa_proplist *p, const char *key, const char *value), (p, key, value),
+        -PA_ERR_NOTSUPPORTED)
 FORWARD(int, pa_stream_connect_playback,
         (pa_stream *s, const char *dev, const pa_buffer_attr *attr, pa_stream_flags_t flags,
         const pa_cvolume *volume, pa_stream *sync_stream),
@@ -128,6 +135,7 @@ FORWARD(int, pa_stream_connect_record,
         (s, dev, attr, flags), -PA_ERR_NOTSUPPORTED)
 FORWARD(int, pa_stream_disconnect, (pa_stream *s), (s), -PA_ERR_NOTSUPPORTED)
 FORWARD(int, pa_stream_drop, (pa_stream *p), (p), -PA_ERR_NOTSUPPORTED)
+FORWARD(const pa_sample_spec *, pa_stream_get_sample_spec, (pa_stream *s), (s), NULL)
 FORWARD(pa_stream_state_t, pa_stream_get_state, (const pa_stream *p), (p), PA_STREAM_FAILED)
 FORWARD(pa_stream *, pa_stream_new,
         (pa_context *c, const char *name, const pa_sample_spec *ss, const pa_channel_map *map),
