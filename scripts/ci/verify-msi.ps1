@@ -253,7 +253,8 @@ function Get-Done([string]$msi) {
 `$done = foreach (`$name in `$tries.Keys) { try { & `$tries[`$name]; `$name } catch { } }
 [IO.File]::WriteAllText('$env:PUBLIC\selkies-done.txt', (`$done -join ', '))
 "@
-    $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    # net.exe asks about a password of more than 14 characters, and nobody answers
+    $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
     net.exe user selkies-plain $password /add | Out-Null
     try {
         $who = [pscredential]::new("$env:COMPUTERNAME\selkies-plain", (ConvertTo-SecureString $password -AsPlainText -Force))
@@ -267,7 +268,8 @@ function Get-Done([string]$msi) {
 }
 Invoke-Part {
     try {
-        Invoke-Line powershell.exe 1 '' -Exchange
+        # In quotes: a bare one would be a parameter of Invoke-Line, which has none of that name
+        Invoke-Line powershell.exe 1 '' '-Exchange'
         Assert ($said.Contains('afilechangedafteritwaschecked')) 'a file exchanged after it was checked is refused'
         $env:SELKIES_VERSION = '../../../../someone/else/releases/download/v1'
         Invoke-Line powershell.exe 1 ''
@@ -309,9 +311,11 @@ Invoke-Part {
         Assert-Gone
 
         # One that was installed from elsewhere, as the line did it before it kept the installer
-        Copy-Item $first "$env:windir\Temp\selkies-before.msi"
-        Invoke-Installer "/i `"$env:windir\Temp\selkies-before.msi`""
-        Remove-Item "$env:windir\Temp\selkies-before.msi"
+        $before = New-Item -ItemType Directory "$env:windir\Temp\selkies-before"
+        # Under its own name, by which Windows Installer looks for it in the next folder
+        Copy-Item $first $before
+        Invoke-Installer "/i `"$before\$(Split-Path -Leaf $first)`""
+        Remove-Item -Recurse $before
         Invoke-Line powershell.exe 0 ''
         $from = Get-Source
         if ($from.StartsWith("$setup\")) { Write-Host "ok: the line takes the source of the same version over: $from" }
