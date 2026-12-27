@@ -704,6 +704,7 @@ mod tests {
         Definition {
             name: "look",
             description: "Read the screen.",
+            effect: ::pelorus::tools::Effect::Reads,
             parameters: json!({"type": "object", "properties": {}}),
         }
     }

@@ -13,6 +13,8 @@
  * core's `transportAdvice` raises while its media path keeps failing beside a
  * working signaling socket (withdrawn once a session connects, offering the
  * switch to WebSockets where the settings would: dual mode on, not a viewer),
+ * the standing one while an agent is at work on the desktop (`agents`), which
+ * pauses it, stops it, and lets it go on,
  * and the mark over the stream while the server finds this page's connection
  * poor (`connection` in `window.stream_client`), which takes no pointer
  * input and sits above the soft keys (`--soft-keys-top`).
@@ -22,7 +24,7 @@
  * arrive while the user is somewhere else in the interface.
  * @module
  */
-import { useEffect, useRef, useState, type FocusEvent } from "react";
+import { useEffect, useRef, useState, type FocusEvent, type MouseEvent } from "react";
 import { toast, Toaster as Sonner } from "sonner";
 import { Printer, TriangleAlert, CircleCheck, Info, OctagonX, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -33,11 +35,13 @@ import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { STATS_EVENT } from "../../../selkies-web-core/lib/stream-stats.ts";
 import { downloadSessionFiles } from "@/lib/session-files";
 import { t } from "@/i18n";
+import { agentsOf, type Agents } from "../../../selkies-web-core/lib/agents.ts";
 import { copiedFiles } from "../../../selkies-web-core/lib/copied-files.ts";
 import { fields, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 
 
 const TRANSPORT_TOAST_ID = "transport-advice";
+const AGENTS_TOAST_ID = "agents";
 /** One offer at a time, as there is one clipboard. */
 const COPIED_TOAST_ID = "clipboard-files";
 /** How long a copy of files is offered. */
@@ -80,6 +84,46 @@ export function Toaster() {
       />
     </div>
   );
+}
+
+/** How long the toaster takes to be done with a toast its cancel button closed; one raised under its name before is lost with it. */
+const TOAST_GONE_MS = 400;
+/** The agents as the server last told them. */
+let agentsTold: Agents = { state: "none", names: [] };
+
+/** Asks something of the agents; the server's answer is the notice that follows. */
+function askAgents(action: "pause" | "resume" | "stop"): void {
+  window.postMessage({ type: "agentControl", action }, window.location.origin);
+}
+
+/** Says who is at work on the desktop, for as long as anyone is or is held back from it. */
+function showAgents(agents: Agents): void {
+  const { state, names } = agents;
+  agentsTold = agents;
+  if (state === "none") {
+    toast.dismiss(AGENTS_TOAST_ID);
+    return;
+  }
+  const held = state === "paused" || state === "stopped";
+  const title = {
+    working: () => t("pelorus.agentAtWork", { names: names.join(", ") }),
+    waiting: () => t("pelorus.agentWaiting", { names: names.join(", ") }),
+    paused: () => t("pelorus.agentsPaused"),
+    stopped: () => t("pelorus.agentsStopped"),
+  }[state]();
+  toast.info(title, {
+    id: AGENTS_TOAST_ID,
+    duration: Infinity,
+    action: { label: t(held ? "pelorus.agentsGoOn" : "pelorus.agentPause"), onClick: (event?: MouseEvent) => {
+      // The notice stays: the server's answer changes it.
+      event?.preventDefault();
+      askAgents(held ? "resume" : "pause");
+    } },
+    cancel: state === "stopped" ? undefined : { label: t("pelorus.stop"), onClick: () => {
+      askAgents("stop");
+      setTimeout(() => { showAgents(agentsTold); }, TOAST_GONE_MS);
+    } },
+  });
 }
 
 /**
@@ -125,6 +169,10 @@ export function Notices() {
           </div>,
           { id: url, duration: Infinity, classNames: { content: 'min-w-0 flex-1', title: 'w-full' } },
         );
+        return;
+      }
+      if (message.type === "agents") {
+        showAgents(agentsOf(message));
         return;
       }
       if (message.type === "clipboardFiles") {

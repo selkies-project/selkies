@@ -39,6 +39,7 @@ use serde_json::{Value as Json, json};
 use tokio::sync::mpsc;
 
 use super::model::{self, Model, Return, Stop, Turn, Wire};
+use super::presence::Agent;
 use super::{configs, tools};
 use crate::http::auth::Grant;
 use crate::http::routes::json_error;
@@ -218,8 +219,10 @@ async fn screen(watch: &Watch, when: &'static str) -> Option<Event> {
 }
 
 /// Run the model on a conversation until it ends, telling `emit` each event; `emit` answers
-/// whether anyone still listens. Returns the conversation with the run added.
+/// whether anyone still listens. A person who stops the agents ends it as well
+/// ([`super::presence`]). Returns the conversation with the run added.
 pub async fn run(
+    agent: &Agent,
     model: &Model,
     mut turns: Vec<Turn>,
     max_steps: usize,
@@ -290,7 +293,7 @@ pub async fn run(
                             arguments: call.arguments.clone(),
                         });
                     let output = if heard {
-                        tools::call(&call.name, &call.arguments, capabilities).await
+                        tools::call(&call.name, &call.arguments, capabilities, agent).await
                     } else {
                         tools::Output {
                             text: "The run was stopped before this was done.".to_string(),
@@ -320,6 +323,13 @@ pub async fn run(
                 }
                 turns.push(Turn::Returns(returns));
                 if !heard {
+                    return turns;
+                }
+                if agent.stopped() {
+                    emit(Event::Done {
+                        success: false,
+                        text: "The run was stopped.".to_string(),
+                    });
                     return turns;
                 }
             }
@@ -411,6 +421,7 @@ pub async fn handle_run(_grant: Grant, body: Bytes) -> Response {
         );
     };
     turns.push(Turn::User(prompt));
+    let agent = Agent::run(&session);
     log::info!(target: "pelorus", "agent run on {} ({}), session {session}", model.name, model.provider.id);
     let start = Event::Start {
         session: session.clone(),
@@ -424,7 +435,7 @@ pub async fn handle_run(_grant: Grant, body: Bytes) -> Response {
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
         tokio::spawn(async move {
             let _ = tx.send(start);
-            let turns = run(&model, turns, max_steps, &watch, |event| {
+            let turns = run(&agent, &model, turns, max_steps, &watch, |event| {
                 tx.send(event).is_ok()
             })
             .await;
@@ -441,7 +452,7 @@ pub async fn handle_run(_grant: Grant, body: Bytes) -> Response {
     }
     let mut events = vec![start.json()];
     let mut outcome = (false, String::new());
-    let turns = run(&model, turns, max_steps, &watch, |event| {
+    let turns = run(&agent, &model, turns, max_steps, &watch, |event| {
         match &event {
             Event::Done { success, text } => outcome = (*success, text.clone()),
             Event::Error(message) => outcome = (false, message.clone()),

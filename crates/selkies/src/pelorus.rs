@@ -28,15 +28,21 @@
 //! `--pelorus` is on. The API sits under `/api/` so the session cookie, scoped to `/api/`,
 //! reaches it from the page; the gate refuses a write from another site's page on any server
 //! ([`crate::http::auth`]), since a run or a tool call acts as the session user.
+//!
+//! An agent that brings its own model comes in by [`mcp`] instead, on a credential of its own. Who
+//! is at work, and what a person does about it, is [`presence`]'s.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 mod agent;
 pub mod apps;
 pub mod configs;
+pub mod credentials;
 #[cfg_attr(windows, path = "pelorus/launch_win.rs")]
 mod launch;
+mod mcp;
 mod model;
+pub mod presence;
 #[cfg_attr(windows, path = "pelorus/session_win.rs")]
 mod session;
 mod surfaces;
@@ -49,6 +55,7 @@ use axum::response::{IntoResponse, Response};
 use pixelflux::wm::{DesktopView, OutputInfo, Rect, Request, WindowKind, WindowView};
 use serde_json::{Value as Json, json};
 
+use crate::http::AppState;
 use crate::http::access::{Access, Refusal, Routes};
 use crate::http::auth::Grant;
 use crate::http::routes::json_error;
@@ -90,6 +97,17 @@ pub fn routes() -> Routes {
         .delete("/models/{id}", CONTROLLER, configs::handle_delete)
         .post("/run", CONTROLLER, agent::handle_run)
         .delete("/session/{id}", CONTROLLER, agent::handle_forget)
+        .nest(API_PREFIX)
+}
+
+/// The routes for agents from outside under [`API_PREFIX`], served with `--pelorus-mcp`: the one
+/// they come in by, on a credential of their own, and a controller's to make and revoke those.
+pub fn agent_routes() -> Routes<AppState> {
+    Routes::new()
+        .any(mcp::ROUTE, Access::Agent, mcp::handle)
+        .get("/agents", CONTROLLER, credentials::handle_list)
+        .post("/agents", CONTROLLER, credentials::handle_create)
+        .delete("/agents/{id}", CONTROLLER, credentials::handle_revoke)
         .nest(API_PREFIX)
 }
 

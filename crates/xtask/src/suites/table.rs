@@ -1067,6 +1067,13 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     Suite {
+        path: "e2e/agents.spec.ts",
+        tier: "e2e",
+        timeout: 600,
+        selectors: &["websockets", "webrtc", "wayland"],
+        name: None,
+    },
+    Suite {
         path: "e2e/dashboard_look.spec.ts",
         tier: "e2e",
         timeout: 1800,

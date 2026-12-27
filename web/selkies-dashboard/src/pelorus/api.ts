@@ -67,6 +67,16 @@ export interface ModelList {
   shell: boolean;
   windows: boolean;
   max_steps: number;
+  /** Whether agents that bring their own model are let in over MCP. */
+  mcp: boolean;
+}
+
+/** An agent let in from outside, without its key. */
+export interface AgentAccess {
+  id: string;
+  name: string;
+  /** Whether it may act, or only look. */
+  acts: boolean;
 }
 
 /** The fields a configuration is saved with; a field left out keeps its value. */
@@ -138,7 +148,7 @@ function isProviderDefaults(value: unknown): value is ProviderDefaults {
 /** Whether an answer is the model list. */
 function isModelList(value: unknown): value is ModelList {
   return hasFields(value, { locked: "boolean", models: "object", providers: "object", efforts: "object", shell: "boolean",
-    windows: "boolean", max_steps: "number" })
+    windows: "boolean", max_steps: "number", mcp: "boolean" })
     && Array.isArray(value.models) && value.models.every(isModelConfig)
     && Array.isArray(value.providers) && value.providers.every(isProviderDefaults)
     && Array.isArray(value.efforts) && value.efforts.every((e: unknown): boolean => typeof e === "string");
@@ -206,6 +216,23 @@ export const updateModel = (base: string, id: string, draft: ModelDraft): Promis
 
 /** Forgets a saved configuration. */
 export const deleteModel = (base: string, id: string): Promise<unknown> => call(base, `models/${encodeURIComponent(id)}`, "DELETE");
+
+/** Whether an entry is an agent let in. */
+const isAgentAccess = (value: unknown): value is AgentAccess => hasFields(value, { id: "string", name: "string", acts: "boolean" });
+
+/** Lists the agents let in from outside. */
+export async function listAgents(base: string): Promise<AgentAccess[]> {
+  const agents = fields(await call(base, "agents")).agents;
+  return Array.isArray(agents) ? agents.filter(isAgentAccess) : [];
+}
+
+/** Lets an agent in; the answer is the only one its key is in. */
+export const letAgentIn = (base: string, name: string, acts: boolean): Promise<AgentAccess & { token: string }> =>
+  call(base, "agents", "POST", { name, acts }).then(read(
+    (value): value is AgentAccess & { token: string } => isAgentAccess(value) && hasFields(value, { token: "string" }), "an agent's key"));
+
+/** Takes an agent's key back, which ends what it does. */
+export const revokeAgent = (base: string, id: string): Promise<unknown> => call(base, `agents/${encodeURIComponent(id)}`, "DELETE");
 
 /**
  * Asks a provider which models it offers.

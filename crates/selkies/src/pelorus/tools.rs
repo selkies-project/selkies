@@ -12,8 +12,10 @@
 //! (`pixelflux::computer_use::act`), the same injection a Computer Use client gets, and
 //! answers with what its action changed among the windows, read a moment after it so a window
 //! the action opens is there to be seen. `look` at a window activates it first: a control it
-//! lists is then one a click reaches, not one under another window. Calls run one at a time,
-//! since two callers moving one pointer would each be told of the other's changes.
+//! lists is then one a click reaches, not one under another window; for a caller that may only
+//! look it leaves the window where it is and gives points in place of references. Calls run one at
+//! a time, since two callers moving one pointer would each be told of the other's changes, and
+//! give way to a person ([`super::presence`]).
 //!
 //! `look` numbers the controls it lists and this module keeps where each number points
 //! ([`References`]); the pointer tools take the number. Numbers are never reused, so one from
@@ -34,7 +36,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ::pelorus::summary::{self, WindowLine};
-use ::pelorus::tools::{Capabilities, definitions};
+use ::pelorus::tools::{Capabilities, Effect, definitions};
 use ::pelorus::{Rect as PxRect, outline};
 use axum::body::Bytes;
 use axum::http::StatusCode;
@@ -44,6 +46,7 @@ use pixelflux::wm::{DesktopView, Request, WindowType};
 use serde_json::{Value as Json, json};
 use tokio::io::AsyncReadExt as _;
 
+use super::presence::{Agent, Turn};
 use super::session;
 use super::surfaces::{self, Surface};
 use super::{OUTLINE_LINES, px_rect, read_window, scale_at};
@@ -66,6 +69,10 @@ const SHELL_OUTPUT: usize = 6000;
 /// The default and the longest a command may run, in seconds.
 const SHELL_TIMEOUT: u64 = 30;
 const SHELL_TIMEOUT_MAX: u64 = 300;
+
+/// The most characters typed at once, a few seconds' worth: between two parts a person can take
+/// over or stop the rest.
+const TYPED_AT_ONCE: usize = 200;
 
 /// What a tool answers: text for the model, a PNG where it asked for a picture, and whether
 /// the call failed.
@@ -143,9 +150,6 @@ static REFERENCES: Mutex<References> = Mutex::new(References {
     current: BTreeMap::new(),
 });
 
-/// One tool call at a time.
-static ACTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// What this session offers a model that does or does not take images.
 pub async fn capabilities(vision: bool) -> Capabilities {
     let windows = tokio::task::spawn_blocking(|| session::desktop_view().is_some())
@@ -157,6 +161,7 @@ pub async fn capabilities(vision: bool) -> Capabilities {
         vision,
         windows,
         apps,
+        looking: false,
     }
 }
 
@@ -353,10 +358,16 @@ fn format_wait_reply(
     lines.join("\n")
 }
 
-/// Carry out input actions in order and answer with what they changed among the windows.
-async fn act(actions: Vec<Json>) -> Output {
+/// Carry out input actions in order, for as long as nobody takes over from `turn`, and answer with
+/// what they changed among the windows.
+async fn act(turn: &Turn, actions: Vec<Json>) -> Output {
     let before = desktop().await;
-    for action in actions {
+    for (done, action) in actions.into_iter().enumerate() {
+        if done > 0
+            && let Some(why) = turn.interrupted()
+        {
+            return Output::fail(why);
+        }
         if let Err(e) = computer(action).await {
             return Output::fail(format!("The action failed: {e}"));
         }
@@ -428,7 +439,7 @@ fn window_id(args: &Json) -> Result<u32, String> {
         .ok_or_else(|| "`window` must be a window number from the window list".to_string())
 }
 
-async fn look(args: &Json) -> Output {
+async fn look(args: &Json, looking: bool) -> Output {
     let Some(id) = args.get("window").filter(|v| !v.is_null()) else {
         let screen = screen_counter().await;
         return match desktop().await {
@@ -445,7 +456,7 @@ async fn look(args: &Json) -> Output {
     let Some(id) = id.as_u64().and_then(|id| u32::try_from(id).ok()) else {
         return Output::fail("`window` must be a window number from the window list");
     };
-    if !surfaces::is_surface(id) {
+    if !looking && !surfaces::is_surface(id) {
         let raised = tokio::task::spawn_blocking(move || {
             session::window_request(id, Request::Unminimize);
             session::window_request(id, Request::Activate)
@@ -463,19 +474,27 @@ async fn look(args: &Json) -> Output {
         Ok(Ok(read)) => {
             let outline_text = {
                 let covered = |x: i32, y: i32| read.above.iter().any(|frame| frame.contains(x, y));
-                let mut references = REFERENCES.lock().unwrap_or_else(|p| p.into_inner());
-                let first = references.begin(id);
-                let outline = outline::write(
-                    &read.tree,
-                    &outline::Options {
-                        marks: outline::Marks::Refs { first },
-                        clip: read.clip,
-                        covered: &covered,
-                        lines: OUTLINE_LINES,
-                    },
-                );
-                references.keep(id, first, outline.points);
-                outline.text
+                let write = |marks| {
+                    outline::write(
+                        &read.tree,
+                        &outline::Options {
+                            marks,
+                            clip: read.clip,
+                            covered: &covered,
+                            lines: OUTLINE_LINES,
+                        },
+                    )
+                };
+                if looking {
+                    // The references are for those who act, whose last look stays good.
+                    write(outline::Marks::Points).text
+                } else {
+                    let mut references = REFERENCES.lock().unwrap_or_else(|p| p.into_inner());
+                    let first = references.begin(id);
+                    let outline = write(outline::Marks::Refs { first });
+                    references.keep(id, first, outline.points);
+                    outline.text
+                }
             };
             let screen = screen_counter().await;
             Output::ok(format!(
@@ -491,7 +510,7 @@ async fn look(args: &Json) -> Output {
     }
 }
 
-async fn click(args: &Json) -> Output {
+async fn click(turn: &Turn, args: &Json) -> Output {
     let (x, y) = match target(args, "ref", "at") {
         Ok(at) => at,
         Err(e) => return Output::fail(e),
@@ -510,10 +529,21 @@ async fn click(args: &Json) -> Output {
             );
         }
     };
-    act(vec![json!({"action": action, "coordinate": [x, y]})]).await
+    act(turn, vec![json!({"action": action, "coordinate": [x, y]})]).await
 }
 
-async fn type_text(args: &Json) -> Output {
+/// `text` in the parts it is typed in; an empty one is typed as it is.
+fn typed_parts(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let cut = text.char_indices().nth(TYPED_AT_ONCE).map(|(at, _)| at);
+        rest = cut.map(|at| &text[at..]);
+        Some(&text[..cut.unwrap_or(text.len())])
+    })
+}
+
+async fn type_text(turn: &Turn, args: &Json) -> Output {
     let Some(text) = args.get("text").and_then(Json::as_str) else {
         return Output::fail("`text` is required");
     };
@@ -528,23 +558,23 @@ async fn type_text(args: &Json) -> Output {
     if flag("replace") {
         actions.push(json!({"action": "key", "text": "ctrl+a"}));
     }
-    actions.push(json!({"action": "type", "text": text}));
+    actions.extend(typed_parts(text).map(|part| json!({"action": "type", "text": part})));
     if flag("enter") {
         actions.push(json!({"action": "key", "text": "Return"}));
     }
-    act(actions).await
+    act(turn, actions).await
 }
 
-async fn key(args: &Json) -> Output {
+async fn key(turn: &Turn, args: &Json) -> Output {
     match args.get("keys").and_then(Json::as_str) {
         Some(keys) if !keys.trim().is_empty() => {
-            act(vec![json!({"action": "key", "text": keys})]).await
+            act(turn, vec![json!({"action": "key", "text": keys})]).await
         }
         _ => Output::fail("`keys` is required"),
     }
 }
 
-async fn scroll(args: &Json) -> Output {
+async fn scroll(turn: &Turn, args: &Json) -> Output {
     let (x, y) = match target(args, "ref", "at") {
         Ok(at) => at,
         Err(e) => return Output::fail(e),
@@ -561,26 +591,32 @@ async fn scroll(args: &Json) -> Output {
         .and_then(Json::as_i64)
         .unwrap_or(3)
         .clamp(1, 50);
-    act(vec![json!({
-        "action": "scroll",
-        "coordinate": [x, y],
-        "scroll_direction": direction,
-        "scroll_amount": amount,
-    })])
+    act(
+        turn,
+        vec![json!({
+            "action": "scroll",
+            "coordinate": [x, y],
+            "scroll_direction": direction,
+            "scroll_amount": amount,
+        })],
+    )
     .await
 }
 
-async fn drag(args: &Json) -> Output {
+async fn drag(turn: &Turn, args: &Json) -> Output {
     match (
         target(args, "from_ref", "from"),
         target(args, "to_ref", "to"),
     ) {
         (Ok(from), Ok(to)) => {
-            act(vec![json!({
-                "action": "left_click_drag",
-                "start_coordinate": [from.0, from.1],
-                "coordinate": [to.0, to.1],
-            })])
+            act(
+                turn,
+                vec![json!({
+                    "action": "left_click_drag",
+                    "start_coordinate": [from.0, from.1],
+                    "coordinate": [to.0, to.1],
+                })],
+            )
             .await
         }
         (Err(e), _) | (_, Err(e)) => Output::fail(e),
@@ -856,30 +892,49 @@ pub fn acts(name: &str) -> bool {
     )
 }
 
-/// Carry out one tool call. An unknown tool, or one this session does not offer, fails with a
-/// sentence the model can act on.
-pub async fn call(name: &str, args: &Json, capabilities: Capabilities) -> Output {
-    if !definitions(capabilities)
-        .iter()
-        .any(|tool| tool.name == name)
-    {
+/// Whether a call does something a person at the desktop would be disturbed by, which a tool that
+/// acts does not with every argument.
+fn disturbs(effect: Effect, name: &str, args: &Json) -> bool {
+    let only_reads = match name {
+        "look" => args.get("window").is_none_or(Json::is_null),
+        "apps" => super::apps::only_reads(args),
+        _ => false,
+    };
+    effect != Effect::Reads && !only_reads
+}
+
+/// Carry out one tool call for `agent`, in its turn. An unknown tool, or one this session does not
+/// offer, fails with a sentence the model can act on, as does a call that a person stops or does
+/// not let through.
+pub async fn call(name: &str, args: &Json, capabilities: Capabilities, agent: &Agent) -> Output {
+    let offered = definitions(capabilities);
+    let Some(tool) = offered.iter().find(|tool| tool.name == name) else {
         return Output::fail(format!("There is no tool named `{name}` in this session."));
-    }
-    let _one = ACTING.lock().await;
-    match name {
-        "look" => look(args).await,
-        "click" => click(args).await,
-        "type" => type_text(args).await,
-        "key" => key(args).await,
-        "scroll" => scroll(args).await,
-        "drag" => drag(args).await,
-        "window" => window(args).await,
-        "launch" => super::launch::launch(args).await,
-        "apps" => super::apps::call(args, capabilities.windows).await,
-        "shell" => shell(args).await,
-        "screenshot" => screenshot(args).await,
-        "wait" => wait_for_change(args).await,
-        _ => Output::fail(format!("There is no tool named `{name}` in this session.")),
+    };
+    let turn = match agent.begin(disturbs(tool.effect, name, args)).await {
+        Ok(turn) => turn,
+        Err(why) => return Output::fail(why),
+    };
+    let done = async {
+        match name {
+            "look" => look(args, capabilities.looking).await,
+            "click" => click(&turn, args).await,
+            "type" => type_text(&turn, args).await,
+            "key" => key(&turn, args).await,
+            "scroll" => scroll(&turn, args).await,
+            "drag" => drag(&turn, args).await,
+            "window" => window(args).await,
+            "launch" => super::launch::launch(args).await,
+            "apps" => super::apps::call(args, capabilities.windows).await,
+            "shell" => shell(args).await,
+            "screenshot" => screenshot(args).await,
+            "wait" => wait_for_change(args).await,
+            _ => Output::fail(format!("There is no tool named `{name}` in this session.")),
+        }
+    };
+    tokio::select! {
+        output = done => output,
+        why = turn.stopped() => Output::fail(why),
     }
 }
 
@@ -907,7 +962,13 @@ pub async fn handle_tool(_grant: Grant, body: Bytes) -> Response {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let output = call(name, &args, capabilities(true).await).await;
+    let output = call(
+        name,
+        &args,
+        capabilities(true).await,
+        &Agent::outside("api", "API"),
+    )
+    .await;
     let image = output
         .image
         .map(|png| base64::engine::general_purpose::STANDARD.encode(png));
@@ -926,6 +987,38 @@ mod tests {
         assert!(cut.ends_with("END"));
         assert!(cut.starts_with("… (3 earlier characters not shown)"));
         assert_eq!(tail(b"short"), "short");
+    }
+
+    #[test]
+    fn a_long_text_is_typed_in_parts_and_none_of_it_is_lost() {
+        let text = "한글 text ".repeat(100);
+        let parts: Vec<&str> = typed_parts(&text).collect();
+        assert_eq!(parts.concat(), text);
+        assert!(parts.iter().all(|p| p.chars().count() <= TYPED_AT_ONCE));
+        assert_eq!(typed_parts("short").collect::<Vec<_>>(), ["short"]);
+        assert_eq!(typed_parts("").collect::<Vec<_>>(), [""]);
+        let whole = "x".repeat(TYPED_AT_ONCE);
+        assert_eq!(typed_parts(&whole).count(), 1);
+    }
+
+    #[test]
+    fn only_a_call_that_does_something_waits_for_a_person() {
+        let none = json!({});
+        assert!(!disturbs(Effect::Moves, "look", &none));
+        assert!(disturbs(Effect::Moves, "look", &json!({"window": 3})));
+        assert!(!disturbs(Effect::Reads, "look", &json!({"window": 3})));
+        assert!(!disturbs(Effect::Reads, "wait", &none));
+        assert!(disturbs(Effect::Changes, "click", &none));
+        assert!(!disturbs(
+            Effect::Changes,
+            "apps",
+            &json!({"action": "status"})
+        ));
+        assert!(disturbs(
+            Effect::Changes,
+            "apps",
+            &json!({"action": "remove"})
+        ));
     }
 
     #[test]

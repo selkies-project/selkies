@@ -21,11 +21,12 @@ use crate::files::winspool::PORT_FILE;
 /// The files the server and its commands make in the state directory, but for the saved display
 /// layout, which goes as it is put back: a server that still runs holds it, and needs it yet, and
 /// one that Windows refuses is the only record of how the user had the displays.
-const MADE: [&str; 7] = [
+const MADE: [&str; 8] = [
     "selkies.pem",
     "selkies.key",
     super::password::FILE,
     crate::pelorus::configs::FILE,
+    crate::pelorus::credentials::FILE,
     "server.log",
     "server.old.log",
     "display-layout.lock",

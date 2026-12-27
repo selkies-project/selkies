@@ -184,18 +184,18 @@ fn from_settings() -> Saved {
     }
 }
 
-/// The file the saved configurations are kept in: under `XDG_CONFIG_HOME`, else `~/.config`. A
-/// relative `XDG_CONFIG_HOME` is ignored, as the XDG Base Directory specification has it. On
-/// Windows it is in the server's own folder ([`crate::core::state_dir`]).
-fn path() -> Option<PathBuf> {
+/// Where a file of Pelorus's is kept: under `XDG_CONFIG_HOME`, else `~/.config`. A relative
+/// `XDG_CONFIG_HOME` is ignored, as the XDG Base Directory specification has it. On Windows it is
+/// in the server's own folder ([`crate::core::state_dir`]).
+fn path_of(file: &str) -> Option<PathBuf> {
     #[cfg(windows)]
-    let file = crate::core::state_dir()?.join(FILE);
+    let path = crate::core::state_dir()?.join(file);
     #[cfg(target_os = "linux")]
-    let file = config_dir()?.join(FILE);
-    Some(file)
+    let path = config_dir()?.join(file);
+    (path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)).then_some(path)
 }
 
-/// The name of that file.
+/// The name of the file the saved configurations are kept in.
 pub const FILE: &str = "pelorus.json";
 
 /// The folder of the user's configuration of Selkies.
@@ -208,14 +208,10 @@ fn config_dir() -> Option<PathBuf> {
     Some(base.join("selkies"))
 }
 
-/// The saved configurations the file holds; `None` where there is no file to read, its path is
-/// not absolute and free of `..`, or it does not parse.
-fn read_saved() -> Option<Vec<Saved>> {
-    let path = path()?;
-    if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
-        return None;
-    }
-    let bytes = std::fs::read(&path).ok()?;
+/// The list a file of Pelorus's holds; `None` where there is no file to read, its path is not
+/// absolute and free of `..`, or it does not parse.
+pub(super) fn read_list<T: serde::de::DeserializeOwned>(file: &str) -> Option<Vec<T>> {
+    let bytes = std::fs::read(path_of(file)?).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -229,30 +225,24 @@ fn saved<T>(with: impl FnOnce(&mut Vec<Saved>) -> T) -> T {
         return with(&mut Vec::new());
     }
     let mut slot = SAVED.lock().unwrap_or_else(|p| p.into_inner());
-    let list = slot.get_or_insert_with(|| read_saved().unwrap_or_default());
+    let list = slot.get_or_insert_with(|| read_list(FILE).unwrap_or_default());
     let before = list.clone();
     let result = with(list);
-    if *list != before {
-        write(list);
+    if *list != before
+        && let Err(e) = write_list(FILE, list)
+    {
+        log::warn!(target: "pelorus", "model configurations are not kept: {e}");
     }
     result
 }
 
-/// Write the saved configurations, readable by the server's user alone; a failure is logged
-/// and the configurations stay as they are in memory.
+/// Write a list to a file of Pelorus's, readable by the server's user alone.
 #[expect(
     clippy::disallowed_methods,
     reason = "the server's own configuration file under XDG_CONFIG_HOME"
 )]
-fn write(list: &[Saved]) {
-    let Some(path) = path() else {
-        log::warn!(target: "pelorus", "model configurations are not kept: no configuration directory");
-        return;
-    };
-    if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
-        log::warn!(target: "pelorus", "model configurations are not kept: {} is not an absolute path without '..'", path.display());
-        return;
-    }
+pub(super) fn write_list<T: Serialize>(file: &str, list: &[T]) -> Result<(), String> {
+    let path = path_of(file).ok_or("there is no configuration directory of an absolute path")?;
     let result = (|| {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -277,9 +267,7 @@ fn write(list: &[Saved]) {
         drop(file);
         std::fs::rename(&staged, &path)
     })();
-    if let Err(e) = result {
-        log::warn!(target: "pelorus", "model configurations could not be written to {}: {e}", path.display());
-    }
+    result.map_err(|e: std::io::Error| format!("{} could not be written: {e}", path.display()))
 }
 
 /// Every configuration, the server's first where it can run, with whether each can be edited.
@@ -511,6 +499,7 @@ pub async fn handle_list(_grant: Grant) -> Response {
         "shell": capabilities.shell,
         "windows": capabilities.windows,
         "max_steps": settings().pelorus_max_steps(),
+        "mcp": settings().pelorus_mcp().on,
     }))
     .into_response()
 }

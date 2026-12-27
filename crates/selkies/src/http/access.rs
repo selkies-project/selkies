@@ -27,6 +27,7 @@ use tower::ServiceExt;
 
 use super::auth::{Principal, bearer_challenge};
 use super::computer_use;
+use crate::pelorus::credentials;
 
 /// What a route takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +48,8 @@ pub enum Access {
     Master,
     /// The Computer Use token alone.
     ComputerUse,
+    /// The credential of an agent from outside alone ([`credentials`]).
+    Agent,
 }
 
 /// The 403 a controller's route answers a viewer with.
@@ -80,6 +83,11 @@ impl Access {
                 .get::<computer_use::Granted>()
                 .is_none()
                 .then(computer_use::unauthorized),
+            Access::Agent => request
+                .extensions()
+                .get::<credentials::Granted>()
+                .is_none()
+                .then(credentials::unauthorized),
             Access::Viewer | Access::Controller(_) | Access::Master => {
                 match (self, Principal::of(request.extensions())) {
                     (_, Principal::Anonymous) => Some(bearer_challenge("Unauthorized")),

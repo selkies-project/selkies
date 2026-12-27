@@ -125,6 +125,8 @@ Selkies runs the queue itself, as the session user, from the CUPS scheduler a re
 | `session.disconnect` | `transport`, `role`, `slot`, `duration_s` | that connection ends, however it ends |
 | `recording.start` | `filename` | a recording starts through the operator API |
 | `recording.stop` | `filename`, `size_bytes`, `duration_s`, `frames`, `files` | it is stopped and its files are whole: `filename` is the first file and the figures the sums over `files`, one entry per file with its `filename`, `display`, `size_bytes`, `duration_s`, `frames`, `width`, and `height` |
+| `agent.create`, `agent.revoke` | `agent`, `name`, `acts` | an agent is let in over MCP, or its key is revoked: `agent` is the id it is listed under, `acts` whether it may do more than look |
+| `agent.call` | `agent`, `tool` | such an agent calls a tool, whose arguments are not recorded |
 | `screenshot` | `display`, `size_bytes`, `role` | a screenshot went out through `/api/screenshot`, `display` as the request named it (`primary` when it named none) and `role` the credential's, `viewer` or `controller`; a refused one is not recorded |
 | `capture.demand` | `subject`, `action`, `reader` | under a `demand` webcam or microphone policy, a page is asked for (`ask`) or released from (`release`) its `webcam` or `microphone`, with what the sink named as reading the device |
 | `audit.dropped` | `count` | events were lost because the collector was slow or down; it is sent once the queue is empty again |
@@ -225,6 +227,40 @@ selkies session --pelorus=true --pelorus-provider=openai --pelorus-model=<model>
 | `POST /api/pelorus/run` | Gives the server's model a task, `{"prompt": "..."}`, and answers when it is done, or as it goes with `"stream": true` |
 
 A caller can do whatever the session's user can, so every request takes a controller's credential, and a viewer is refused. The tool that runs commands is there only with `--command-enabled`.
+
+## Agents over MCP
+
+With `--pelorus` and `--pelorus-mcp` (`SELKIES_PELORUS`, `SELKIES_PELORUS_MCP`) on, an agent that brings its own model works the session through the [Model Context Protocol](https://modelcontextprotocol.io): the server answers its Streamable HTTP transport at `/api/pelorus/mcp`, with the tools Pelorus's own chat has. It reads the windows and their controls as text, clicks and types on them, starts applications, and waits for the screen to change. Commands are offered only where `--command-enabled` is on as well.
+
+Let each agent in by itself, under Settings, Agents on the Pelorus page, or with a controller's credential:
+
+```bash
+curl -s -X POST "https://${HOST}/api/pelorus/agents" \
+  -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' \
+  -d '{"name": "Helper", "acts": true}'
+```
+
+The answer holds the agent's key as `token`, once: the server keeps only its hash. Hand the agent the address and the key as a Bearer token, in whatever form its client is configured:
+
+```json
+{
+  "mcpServers": {
+    "desktop": {
+      "type": "http",
+      "url": "https://HOST/api/pelorus/mcp",
+      "headers": { "Authorization": "Bearer KEY" }
+    }
+  }
+}
+```
+
+- Without `acts` the agent only looks: it is offered no tool that does anything, and a window it reads stays where it is.
+- The key opens this address and nothing else on the server, and no other credential opens it. It is checked at every request.
+- `GET /api/pelorus/agents` lists the agents, and `DELETE /api/pelorus/agents/<id>` revokes one, which ends the call it is in. An agent also goes with what let it in: with the session token of the controller who made its key, with the master token once that changes, and with a server that is given a login or a master token it did not have.
+- Screenshots are left out unless the address ends in `?screenshots=1`, for a model that takes images.
+- Each tool says whether it only reads (`readOnlyHint`) and whether it may change what cannot be had back (`destructiveHint`), for a client that asks its user before such a call.
+
+While an agent is at work, Pelorus's own chat included, the pages of the session's controllers say so, with buttons that pause it, stop it, and let it go on. Pausing holds each call until it is lifted, and stopping ends the calls under way and refuses those that follow. An agent acts only while nobody uses the session's pointer or keyboard: it waits until they have been still for three seconds, and then looks again before it does anything. Calls run one at a time, whoever makes them.
 
 ## Microphone and Webcam
 

@@ -107,6 +107,7 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
+import { createAgents } from './lib/agents.ts';
 import { createMidi } from './lib/midi.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, videoPacketsReceived, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -950,6 +951,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	});
 
 	/** The session's media player, for the dashboards and the media keys (lib/media-player.ts). */
+	/** The agents at work on the desktop, for the dashboards (lib/agents.ts). */
+	const agents = createAgents((message: string): void => { webrtc?.sendDataChannelMessage(message); });
 	const mediaPlayer = createMediaPlayer({
 		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
 		readStored: (key: string): string | null => getStringParam(key, null),
@@ -2428,6 +2431,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		let message = event.data;
 		if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
 			|| mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)
+			|| agents.control(message)
 			|| midi.pick(message.type, message.value)) return;
 		switch(message.type) {
 			case "machineButton":
@@ -3734,6 +3738,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				stopWebcamCapture();
 				fileUploader.leave();
 				mediaPlayer.disconnected();
+				agents.disconnected();
 				void releaseWakeLock();
 				webrtc?.close();
 			}, { peak: peakPlayed, busy: (): boolean => isMicrophoneActive || fileUploader.busy() });
@@ -3833,6 +3838,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				incomingClipboard.reset();
 				void releaseWakeLock();
 				mediaPlayer.disconnected();
+				agents.disconnected();
 				midi.disconnected();
 				// No renewal will come; a rumble playing stops now rather than at its lease.
 				if (input) input.stopRumble();
@@ -4153,6 +4159,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			};
 			webrtc.onmediaplayer = (message: Record<string, unknown>): void => {
 				if (storageDisplayId === 'primary') mediaPlayer.receive(message);
+			};
+			webrtc.onagents = (message: Record<string, unknown>): void => {
+				if (storageDisplayId === 'primary') agents.receive(message);
 			};
 			webrtc.onsystemaction = (action: string): void => {
 				if (action.startsWith('rumble,')) {
@@ -4637,6 +4646,7 @@ perms = parsed;
 			statWatchEnabled = false;
 			streamStats.disconnected();
 			mediaPlayer.disconnected();
+			agents.disconnected();
 			midi.close();
 			statsBaseline = null;
 			statsTick = null;

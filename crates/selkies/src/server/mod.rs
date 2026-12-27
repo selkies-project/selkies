@@ -543,6 +543,15 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     if settings().pelorus().on {
         crate::pelorus::apps::install(apps);
         extra.push(crate::pelorus::routes());
+        if settings().pelorus_mcp().on {
+            extra.push(crate::pelorus::agent_routes().with_state(state.clone()));
+        }
+        let pages = files_state.clone();
+        tokio::spawn(crate::pelorus::presence::tell(move |kind, payload| {
+            if let Some(sessions) = pages.hooks().sessions {
+                sessions.announce(kind, payload);
+            }
+        }));
     }
     let router = http::build(state.clone(), extra);
 

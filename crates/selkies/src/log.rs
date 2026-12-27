@@ -201,6 +201,7 @@ const OWN_TARGETS: &[&str] = &[
     "qmp",
     "wayland",
     "clipboard",
+    "pelorus",
 ];
 
 /// Whether a record's target is Selkies' own rather than a third-party crate's.

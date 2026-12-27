@@ -63,6 +63,7 @@ import { unseal, useHeld } from "@/pelorus/keys";
 import { listingKey, useModelNames } from "@/pelorus/names";
 import { Choice, ModelPicker } from "@/pelorus/pickers";
 import { isSendKey, useDraft } from "@/pelorus/prompt";
+import { AgentAccessSettings } from "@/pelorus/agents";
 import { ModelSettings } from "@/pelorus/settings";
 
 /** What this browser keeps of the person's own choices. */
@@ -406,6 +407,12 @@ export function PelorusPage({ base }: { base: string }) {
               <ModelSettings base={base} list={list} onChanged={reload} />
             </div>
           )}
+          {list.mcp && (
+            <div className="flex flex-col gap-4 border-t border-border pt-6">
+              <h2 className="text-base font-semibold">{t("pelorus.agents")}</h2>
+              <AgentAccessSettings base={base} />
+            </div>
+          )}
           <div className="flex justify-center">{themeToggle}</div>
         </div>
       </div>
@@ -463,6 +470,7 @@ export function PelorusPage({ base }: { base: string }) {
           <Tabs defaultValue={list.locked ? "client" : "models"} className="gap-5">
             <TabsList>
               {!list.locked && <TabsTrigger value="models">{t("pelorus.models")}</TabsTrigger>}
+              {list.mcp && <TabsTrigger value="agents">{t("pelorus.agents")}</TabsTrigger>}
               <TabsTrigger value="client">{t("pelorus.client")}</TabsTrigger>
             </TabsList>
             {!list.locked && (
@@ -470,6 +478,7 @@ export function PelorusPage({ base }: { base: string }) {
                 <ModelSettings base={base} list={list} onChanged={reload} onClose={() => setSettingsOpen(false)} />
               </TabsContent>
             )}
+            {list.mcp && <TabsContent value="agents"><AgentAccessSettings base={base} /></TabsContent>}
             <TabsContent value="client">
               <div className="flex flex-col gap-5 text-sm">
                 <div className="flex flex-col gap-1.5">

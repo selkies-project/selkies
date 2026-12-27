@@ -19,7 +19,7 @@ use super::auth::{AUTH_REALM, MASTER_TOKEN_HEADER, Principal, SESSION_TOKEN_COOK
 use super::listen::ListenConfig;
 use super::static_files::WebClient;
 use super::supervisor::FixedSupervisor;
-use super::testing::{TestServer, basic};
+use super::testing::{Reply, TestServer, basic};
 use super::{AppState, HttpConfig, MetricsSource, TurnSource, TurnVerdict, build};
 
 const MASTER: &str = "unit-master-token";
@@ -3385,6 +3385,9 @@ fn cu() -> &'static str {
 }
 const CU_REFUSAL: &str = r#"{"error":"unauthorized"}"#;
 
+/// The body every refused request on an agents' route gets.
+const AGENT_REFUSAL: &str = r#"{"message":"an agent's credential is required","status":"error"}"#;
+
 /// A credential a request may present: what it is, its headers, and its query.
 type Credential = (&'static str, Vec<(&'static str, String)>, &'static str);
 
@@ -3595,6 +3598,150 @@ async fn computer_use_takes_its_token_and_no_other_credential() {
         }
         app.stop().await;
     }
+}
+
+/// One message of the Model Context Protocol from `agent`, as a client of the current revision
+/// sends it, and what the server answers.
+async fn mcp_call(app: &TestServer, agent: &str, query: &str, method: &str, name: &str) -> Reply {
+    let mut params = json!({"_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "tests", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }});
+    let authorization = bearer(agent);
+    let mut headers = vec![
+        ("authorization", authorization.as_str()),
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", method),
+    ];
+    if !name.is_empty() {
+        params["name"] = json!(name);
+        params["arguments"] = json!({});
+        headers.push(("mcp-name", name));
+    }
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let path = format!("/api/pelorus/mcp{query}");
+    app.call_body("POST", &path, &headers, body.to_string().as_bytes())
+        .await
+}
+
+fn parsed(reply: &Reply) -> serde_json::Value {
+    serde_json::from_str(&reply.body).unwrap_or_else(|e| panic!("{e}: {}", reply.body))
+}
+
+/// An agent comes in by the credential a controller made for it, does with it what it was let do,
+/// and is out with the next request once that is revoked or its maker is no controller any more.
+#[tokio::test]
+async fn an_agent_takes_its_own_credential_for_as_long_as_it_holds() {
+    crate::settings::install(crate::settings::Settings::parse(&[], &|_| None));
+    let state = AppState::new(secure_config(), FixedSupervisor::new(None, &[]));
+    let provision = |table: serde_json::Value| state.tokens.provision(table.as_object().unwrap());
+    provision(json!({CTRL: {"role": "controller"}, VIEW: {"role": "viewer"}}));
+    let routes = crate::pelorus::agent_routes().with_state(state.clone());
+    let app = TestServer::start(build(state.clone(), vec![routes])).await;
+    let controller = bearer(CTRL);
+    let let_in = async |name: &str, acts: bool, by: &str| {
+        let body = json!({"name": name, "acts": acts}).to_string();
+        let by = [("authorization", by)];
+        let made = app
+            .call_body("POST", "/api/pelorus/agents", &by, body.as_bytes())
+            .await;
+        assert_eq!(made.status, 200, "{}", made.body);
+        let made = parsed(&made);
+        let text = |field: &str| made[field].as_str().unwrap().to_string();
+        (text("id"), text("token"))
+    };
+    let (looker_id, looker) = let_in("Looker", false, &controller).await;
+    let (_, helper) = let_in("Helper", true, &controller).await;
+    let (_, operators) = let_in("Operator's", false, &bearer(MASTER)).await;
+
+    let listed = app
+        .call(
+            "GET",
+            "/api/pelorus/agents",
+            &[("authorization", &controller)],
+        )
+        .await;
+    assert!(listed.body.contains("Looker") && !listed.body.contains(&looker));
+    assert!(!listed.body.contains("hash"), "{}", listed.body);
+
+    let info = mcp_call(&app, &looker, "", "server/discover", "").await;
+    assert_eq!(info.status, 200, "{}", info.body);
+    assert!(parsed(&info)["result"]["instructions"].is_string());
+    let offers = async |agent: &str, query: &str| -> Vec<String> {
+        let reply = parsed(&mcp_call(&app, agent, query, "tools/list", "").await);
+        let tools = reply["result"]["tools"].as_array().unwrap().clone();
+        let name = |tool: serde_json::Value| tool["name"].as_str().unwrap().to_string();
+        tools.into_iter().map(name).collect()
+    };
+    let looks = offers(&looker, "").await;
+    assert!(looks.contains(&"wait".to_string()) && !looks.contains(&"click".to_string()));
+    assert!(!looks.contains(&"screenshot".to_string()), "{looks:?}");
+    let looks = offers(&looker, "?screenshots=1").await;
+    assert!(looks.contains(&"screenshot".to_string()), "{looks:?}");
+    assert!(offers(&helper, "").await.contains(&"click".to_string()));
+    let refused = parsed(&mcp_call(&app, &looker, "", "tools/call", "click").await);
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+
+    // A client of an earlier revision opens with a handshake, and is given no session.
+    let helper_bearer = bearer(&helper);
+    let earlier = [
+        ("authorization", helper_bearer.as_str()),
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+    ];
+    let opening = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "tests", "version": "1"},
+    }});
+    let opened = app
+        .call_body(
+            "POST",
+            "/api/pelorus/mcp",
+            &earlier,
+            opening.to_string().as_bytes(),
+        )
+        .await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    assert!(opened.header("mcp-session-id").is_none());
+    assert_eq!(parsed(&opened)["result"]["protocolVersion"], "2025-06-18");
+
+    let mut foreign = earlier.to_vec();
+    foreign.push(("origin", "https://elsewhere.example"));
+    let r = app
+        .call_body(
+            "POST",
+            "/api/pelorus/mcp",
+            &foreign,
+            opening.to_string().as_bytes(),
+        )
+        .await;
+    assert_eq!(r.status, 403, "another site's page");
+    let r = app.call("GET", "/api/pelorus/mcp", &earlier).await;
+    assert_eq!(r.status, 405, "{}", r.body);
+    let long = vec![b' '; 2 * 1024 * 1024];
+    let r = app
+        .call_body("POST", "/api/pelorus/mcp", &earlier, &long)
+        .await;
+    assert_eq!(r.status, 413, "{}", r.body);
+    for path in ["/api/pelorus/agents", "/api/sessions", "/api/files/"] {
+        let r = app.call("GET", path, &earlier).await;
+        assert_eq!(r.status, 401, "{path} takes no agent's credential");
+    }
+
+    let revoke = format!("/api/pelorus/agents/{looker_id}");
+    let by = [("authorization", controller.as_str())];
+    assert_eq!(app.call("DELETE", &revoke, &by).await.status, 200);
+    let r = mcp_call(&app, &looker, "", "tools/list", "").await;
+    assert_eq!((r.status, r.body.as_str()), (401, AGENT_REFUSAL));
+    provision(json!({VIEW: {"role": "viewer"}}));
+    let r = mcp_call(&app, &helper, "", "tools/list", "").await;
+    assert_eq!(r.status, 401, "whoever let it in is no controller now");
+    let r = mcp_call(&app, &operators, "", "tools/list", "").await;
+    assert_eq!(r.status, 200, "the operator still is one");
+    app.stop().await;
 }
 
 /// With no Computer Use token the four paths are 404 for every caller, in every mode, with
@@ -4091,6 +4238,7 @@ enum Expect {
     BasicChallenge,
     BearerChallenge,
     ComputerUseRefusal,
+    AgentRefusal,
     Forbidden,
 }
 
@@ -4135,6 +4283,7 @@ fn implied(
         Access::Socket if upgrade => page,
         Access::ComputerUse if presented == Presented::ComputerUseToken => Reached("anonymous"),
         Access::ComputerUse => ComputerUseRefusal,
+        Access::Agent => AgentRefusal,
         Access::Master if secure && presented == Presented::MasterToken => Reached("controller"),
         Access::Master if secure => BearerChallenge,
         _ if presented == Presented::ComputerUseToken && path == "/api/recording" => {
@@ -4156,6 +4305,7 @@ fn declared_routes(config: &HttpConfig) -> Vec<super::access::Declared> {
         super::routes::api_routes(config).declarations(),
         crate::files::routes().declarations(),
         crate::pelorus::routes().declarations(),
+        crate::pelorus::agent_routes().declarations(),
         crate::ws::routes().declarations(),
         crate::webrtc::routes().declarations(),
         crate::wt::routes().declarations(),
@@ -4293,6 +4443,7 @@ async fn every_declared_route_answers_every_credential_as_declared() {
                         (401, c) if c.starts_with("Basic realm=") => Expect::BasicChallenge,
                         (401, c) if c == bearer_challenge() => Expect::BearerChallenge,
                         (401, "Bearer") if body == CU_REFUSAL => Expect::ComputerUseRefusal,
+                        (401, "Bearer") if body == AGENT_REFUSAL => Expect::AgentRefusal,
                         (403, _) => Expect::Forbidden,
                         _ => Expect::Reached("?"),
                     };
@@ -4349,6 +4500,7 @@ const BELOW_CONTROLLER: &[(&str, &str)] = &[
     ),
     ("GET /api/webrtc/signaling Socket", "checks its own token"),
     ("GET /api/webrtc/signaling/ Socket", "checks its own token"),
+    ("* /api/pelorus/mcp Agent", "an agent's own credential"),
     ("* /api/computer-use ComputerUse", "its own token"),
     ("* /computer-use ComputerUse", "its own token"),
     ("* /record_start ComputerUse", "its own token"),

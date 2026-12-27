@@ -62,6 +62,7 @@ use super::listen::ConnInfo;
 use super::{AppState, computer_use};
 use crate::core::Role;
 use crate::files::RequestAuth;
+use crate::pelorus::credentials;
 
 /// Realm both 401 challenges name.
 pub const AUTH_REALM: &str = "Selkies Restricted";
@@ -101,7 +102,8 @@ impl Grant {
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Principal {
     /// No credential was checked: an open route, the web client in secure mode, a WebSocket
-    /// handshake, which checks its own token, a Computer Use route, or a request no gate saw.
+    /// handshake, which checks its own token, a Computer Use route, an agent's, or a request no gate
+    /// saw.
     #[default]
     Anonymous,
     /// The view-only password, a viewer-role token, or in secure mode a Basic login without a
@@ -535,6 +537,11 @@ pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Res
             request.extensions_mut().insert(granted);
             pass(state, request, next, Principal::Anonymous).await
         }
+        Verdict::Agent(granted) => {
+            let mut request = request;
+            request.extensions_mut().insert(granted);
+            pass(state, request, next, Principal::Anonymous).await
+        }
         Verdict::Pass(principal) => pass(state, request, next, principal).await,
         Verdict::Basic(role) => {
             let renewal = (!is_websocket_upgrade(request.headers())
@@ -605,6 +612,8 @@ enum Verdict {
     Basic(Role),
     /// On to a Computer Use route, tagged with the grant its handler requires.
     ComputerUse(computer_use::Granted),
+    /// On to an agent's route, tagged with the grant its handler requires.
+    Agent(credentials::Granted),
     Refused(Response),
 }
 
@@ -629,6 +638,16 @@ fn authorize(state: &AppState, request: &Request, access: Access) -> Verdict {
             Some(granted) => Verdict::ComputerUse(granted),
             None if token.is_empty() => Verdict::Refused(StatusCode::NOT_FOUND.into_response()),
             None => Verdict::Refused(computer_use::unauthorized()),
+        };
+    }
+    if access == Access::Agent {
+        if fetched_cross_site(headers, allowed_origins) {
+            log::warn!(target: "server", "Rejected {method} {path} from disallowed Origin: {:?}", origin_text(headers));
+            return Verdict::Refused(forbidden_origin());
+        }
+        return match credentials::grant(state, headers) {
+            Some(granted) => Verdict::Agent(granted),
+            None => Verdict::Refused(credentials::unauthorized()),
         };
     }
     if is_ws_upgrade && !is_origin_allowed(headers, allowed_origins) {

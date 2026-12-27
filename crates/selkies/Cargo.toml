@@ -28,6 +28,8 @@ pcmflux.workspace = true
 selkies-confine = { path = "../selkies-confine" }
 # The desktop described as text for `--pelorus`, over each system's accessibility API
 pelorus = { path = "../pelorus" }
+# Pelorus's tools over the Model Context Protocol, its Streamable HTTP server alone
+rmcp = { version = "3.17", default-features = false, features = ["transport-streamable-http-server"] }
 selkies-pads = { path = "../selkies-pads", features = ["client"], optional = true }
 selkies-rtc = { path = "../selkies-rtc" }
 selkies-wt = { path = "../selkies-wt" }

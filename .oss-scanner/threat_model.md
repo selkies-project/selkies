@@ -235,6 +235,20 @@
   alone and never written (`configs.rs`, `opened`). No listing returns a kept key. Sealing keeps the key from a
   reader of the file and its copies; it is no defense against whoever controls the server, which receives every key
   a run is sent and serves the page that opens them.
+- Under `--pelorus-mcp` as well (off by default; `pelorus/mcp.rs`, `credentials.rs`, `presence.rs`, on the `rmcp` crate's
+  Streamable HTTP server): `/api/pelorus/mcp`, for agents that bring their own model. Its principal stands apart from
+  the ladder, as the Computer Use token's holder does: a named credential a controller makes at `/api/pelorus/agents`
+  (random 256 bits, shown once, its SHA-256 kept in `~/.config/selkies/pelorus-agents.json`, mode 0600), which opens
+  that route and nothing else, while no principal of the ladder reaches the route. The gate holds each request to the
+  `Origin` rule and then to the credential, and to what the credential was made under: a session token that is still
+  a controller's, the same master token, or a server that still has no login. A credential that may look reads the
+  desktop as text, and as pictures where its address asks for them; one that may act holds what a run of the agent
+  above does, the `shell` tool under `--command-enabled` alone. An agent that acts can therefore reach what the
+  session user can, the file of credentials among it, which the server reads once as it starts. Requests are bounded
+  (1 MiB, 16 at once), no state is kept between them, and a call ends as its credential is revoked. A person's
+  pointer and keyboard come first, and a controller's page pauses or stops every agent (`agent,` in
+  `input/authority.rs`); both are for a person who shares the desktop with an agent that means well, not a boundary
+  against one that acts through a shell it was given.
 - Local input: other accounts on the same host, through sockets and directories under `/tmp` and
   `$XDG_RUNTIME_DIR` (interposers, CUPS, X11, Wayland, PulseAudio, D-Bus), and through a file-manager directory they
   can write (planted names, FIFOs, set-ID files). `selkies session` keeps the session bus and the system bus it

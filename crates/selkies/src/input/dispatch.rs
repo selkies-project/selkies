@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 
 use super::ConnId;
-use super::authority::{Admission, Sender, admit, message_kind};
+use super::authority::{Admission, Sender, admit, message_kind, page_put_to_use};
 use super::handler::{Dispatcher, KeyItem, MAX_PRESSED_KEYS, xdotool_type_args};
 use super::keysyms::{
     KEYSYM_ALT_L, KEYSYM_LEFT_ARROW, KEYSYM_RIGHT_ARROW, is_modifier, is_printable,
@@ -149,6 +149,9 @@ impl Dispatcher {
                 } else if self.pressed_attention(msg, &sender, conn) {
                     // Windows takes it from no keys a program sends.
                 } else {
+                    if page_put_to_use(msg) {
+                        crate::pelorus::presence::person_acted();
+                    }
                     self.dispatch(msg, display_id, conn).await;
                 }
             }
@@ -613,6 +616,11 @@ impl Dispatcher {
             "media" => {
                 let action = crate::media::Action::parse(&toks[1..]).ok_or("no media action")?;
                 crate::media::press(action);
+            }
+            "agent" => {
+                use crate::pelorus::presence::{Control, control};
+                let asked = toks.get(1).and_then(|word| Control::parse(word));
+                control(asked.ok_or("no such control of the agents")?);
             }
             "vm" => {
                 let button = toks

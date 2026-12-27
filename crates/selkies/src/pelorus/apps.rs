@@ -354,6 +354,12 @@ async fn status(app: &str, runner: &AppsRunner, launch: bool) -> Output {
     }
 }
 
+/// Whether a call reads the catalog or the jobs and starts none.
+pub(super) fn only_reads(args: &Json) -> bool {
+    let action = args.get("action").and_then(Json::as_str);
+    matches!(action, None | Some("search" | "status"))
+}
+
 /// The `apps` tool; `launch` says whether the session has that tool to start an application with.
 pub async fn call(args: &Json, launch: bool) -> Output {
     let Some(runner) = runner().await else {

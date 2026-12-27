@@ -68,6 +68,10 @@ const SAID: &[(&str, Arm)] = &[
         Needless("a browser's own reports, for whoever studies its WebRTC"),
     ),
     ("ab", Does),
+    (
+        "agent",
+        Missing("no notice of the agents at work yet, nor a way to pause and stop them"),
+    ),
     ("apps", Does),
     ("cb", Does),
     ("cbd", Makes("{kind}d,{id}")),
@@ -151,6 +155,10 @@ const HEARD: &[(&str, Arm)] = &[
     ("cursor", Does),
     ("system", Does),
     // Objects, by their type
+    (
+        "agents",
+        Missing("no notice of the agents at work yet, nor a way to pause and stop them"),
+    ),
     ("clipboard_files", Does),
     ("display_settings", Does),
     ("file_dialog", Does),

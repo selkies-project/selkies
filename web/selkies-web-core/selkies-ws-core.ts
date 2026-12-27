@@ -89,7 +89,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setMidi`, `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `agentControl` (lib/agents.ts), `setMidi`, `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -166,6 +166,7 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
+import { createAgents } from './lib/agents.ts';
 import { createMidi } from './lib/midi.ts';
 import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
 import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
@@ -393,7 +394,7 @@ interface SocketClose {
 /** A JSON message from the server on the session socket, by its `type`. */
 /** The JSON messages the server sends over the socket, by `type`. */
 const SERVER_MESSAGE_TYPES: readonly string[] = ['stream_info', 'stream_stats', 'display_settings', 'server_settings',
-  'server_apps', 'print_document', 'file_dialog', 'clipboard_files', 'media_player', 'pipeline_status', 'stream_resolution'];
+  'server_apps', 'print_document', 'file_dialog', 'clipboard_files', 'media_player', 'agents', 'pipeline_status', 'stream_resolution'];
 
 /**
  * Whether a parsed socket message is one the server sends: a known `type`
@@ -414,7 +415,8 @@ function isServerMessage(value: unknown): value is ServerMessage {
     case 'print_document': return typeof value.name === 'string' && typeof value.size_bytes === 'number';
     case 'file_dialog': return typeof value.id === 'string';
     case 'clipboard_files': return Array.isArray(value.files);
-    case 'media_player': return typeof value.state === 'string';
+    case 'media_player':
+    case 'agents': return typeof value.state === 'string';
     case 'stream_resolution': return dimension(value.width) && dimension(value.height);
     default: return false;
   }
@@ -442,7 +444,7 @@ type ServerMessage =
   | ({ type: 'print_document' } & PrintDocument)
   | { type: 'file_dialog'; id: string }
   | { type: 'clipboard_files'; files: unknown[] }
-  | { type: 'media_player'; state: string }
+  | { type: 'media_player' | 'agents'; state: string }
   | { type: 'pipeline_status'; video?: boolean; audio?: boolean }
   | { type: 'stream_resolution'; displayId?: string; width: number | string; height: number | string };
 
@@ -2327,6 +2329,9 @@ const mediaPlayer = createMediaPlayer({
   changed: mediaKeys.follow,
   keysOn: mediaKeys.on,
 });
+
+/** The agents at work on the desktop, for the dashboards (lib/agents.ts). */
+const agents = createAgents((message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); });
 
 /** The client's MIDI devices, handed to the session (lib/midi.ts). */
 const midi = createMidi({
@@ -6455,6 +6460,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
   }
   if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
     || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)
+    || agents.control(message)
     || midi.pick(message.type, message.value)) return;
   switch (message.type) {
     case 'machineButton':
@@ -10805,6 +10811,8 @@ class WorkerWebSocket {
             if (displayId === 'primary' && clipboard_out_enabled) offerCopiedFiles(obj);
           } else if (obj.type === 'media_player') {
             if (displayId === 'primary') mediaPlayer.receive(obj);
+          } else if (obj.type === 'agents') {
+            if (displayId === 'primary') agents.receive(obj);
           } else if (obj.type === 'pipeline_status') {
             let statusChanged = false;
             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {
@@ -11251,6 +11259,7 @@ class WorkerWebSocket {
     pagePings.closed();
     streamStats.disconnected();
     mediaPlayer.disconnected();
+    agents.disconnected();
     midi.disconnected();
     // No renewal will come; a rumble playing stops now rather than at its lease.
     if (window.webrtcInput && typeof window.webrtcInput.stopRumble === 'function') window.webrtcInput.stopRumble();
@@ -12578,6 +12587,7 @@ function cleanup(): void {
     videoDivertOn = false;
   }
   mediaPlayer.disconnected();
+  agents.disconnected();
   if (audioContext) {
     closeWorkletContext(audioContext, audioWorkletNode).catch((e: unknown): void => console.error('Cleanup error:', e));
     audioContext = null;

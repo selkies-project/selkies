@@ -3131,6 +3131,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "pelorus_mcp",
+        kind: Kind::Bool,
+        default: "False",
+        help: "With pelorus, serve its tools to agents that bring their own model, over the Model Context Protocol (Streamable HTTP) at /api/pelorus/mcp. Each agent takes a credential of its own, made and revoked in Pelorus's settings or at /api/pelorus/agents, which opens this route alone and lets it look, or look and act. Commands still take command_enabled.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "pelorus_provider",
         kind: Kind::Enum,
         default: "anthropic",
@@ -4185,6 +4199,10 @@ impl Settings {
 
     pub fn pelorus(&self) -> BoolSetting {
         self.bool_setting("pelorus")
+    }
+
+    pub fn pelorus_mcp(&self) -> BoolSetting {
+        self.bool_setting("pelorus_mcp")
     }
 
     pub fn pelorus_provider(&self) -> &str {

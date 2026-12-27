@@ -189,13 +189,13 @@ export type DataChannelMessage =
 	| { type: 'print_document'; data: PrintDocument }
 	| { type: 'file_dialog'; data: Record<string, unknown> }
 	| { type: 'clipboard_files'; data: Record<string, unknown> }
-	| { type: 'media_player'; data: Record<string, unknown> }
+	| { type: 'media_player' | 'agents'; data: Record<string, unknown> }
 	| { type: 'cc_rate'; data?: { kbps: number } | null };
 
 /** The messages the server sends whose `data` is an object. */
 const DATA_MESSAGES: readonly string[] = ['pipeline', 'stream_info', 'stream_stats', 'latency_measurement', 'server_settings',
 	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'clipboard_files',
-	'media_player', 'cursor'];
+	'media_player', 'agents', 'cursor'];
 /** The messages whose `data` is an object, null, or left out. */
 const OPTIONAL_DATA_MESSAGES: readonly string[] = ['connection', 'system', 'cc_rate', 'ping', 'display_owner', 'page_visibility'];
 /** The clipboard's messages. */
@@ -476,6 +476,7 @@ export class WebRTCClient {
     onfiledialog!: ((message: Record<string, unknown>) => void) | null;
     onclipboardfiles!: ((message: Record<string, unknown>) => void) | null;
     onmediaplayer!: ((message: Record<string, unknown>) => void) | null;
+    onagents!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
     onmicrophoneended!: (() => void) | null;
     onuplinkwithheld!: ((device: 'microphone' | 'webcam') => void) | null;
@@ -617,6 +618,7 @@ export class WebRTCClient {
 		this.onfiledialog = null;
 		this.onclipboardfiles = null;
 		this.onmediaplayer = null;
+		this.onagents = null;
 
 		
 		this.onccrate = null;
@@ -1168,7 +1170,7 @@ export class WebRTCClient {
 	/**
 	 * Whether a message rides the ordered queue: multipart clipboard sequences
 	 * must reassemble in sequence, and `server_settings`,
-	 * `display_settings`, and `media_player` snapshots are last-wins, so a
+	 * `display_settings`, `media_player`, and `agents` snapshots are last-wins, so a
 	 * slow-inflating one must not be overtaken by a newer plain one. Everything else (cursor, ping, stats, system actions) routes
 	 * on arrival so a long clipboard decode cannot delay it.
 	 * @param msg
@@ -1177,7 +1179,7 @@ export class WebRTCClient {
 	_requiresOrderedDelivery(msg: DataChannelMessage): boolean {
 		return typeof msg.type === 'string' &&
 			(msg.type.startsWith('clipboard-msg') || msg.type === 'server_settings' || msg.type === 'display_settings'
-				|| msg.type === 'media_player');
+				|| msg.type === 'media_player' || msg.type === 'agents');
 	}
 
 	/**
@@ -1298,6 +1300,10 @@ export class WebRTCClient {
 		} else if (msg.type === 'media_player') {
 			if (this.onmediaplayer !== null) {
 				this.onmediaplayer(msg.data);
+			}
+		} else if (msg.type === 'agents') {
+			if (this.onagents !== null) {
+				this.onagents(msg.data);
 			}
 		} else if (msg.type === 'cc_rate') {
 			if (this.onccrate !== null && msg.data) {

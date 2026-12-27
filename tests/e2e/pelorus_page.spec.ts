@@ -28,7 +28,7 @@ import { Host } from '../lib/host.ts';
 
 /** What `GET models` answers. */
 const MODELS = {
-    locked: false, efforts: ['low'], shell: false, windows: true, max_steps: 20, providers: [],
+    locked: false, efforts: ['low'], shell: false, windows: true, max_steps: 20, mcp: false, providers: [],
     models: [{ id: 'one', name: 'One', provider: 'stand-in', endpoint: '', model: 'model', effort: 'low', vision: false,
         has_key: true, sealed: '', default: true, editable: true, usable: true }],
 };

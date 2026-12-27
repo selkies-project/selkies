@@ -168,6 +168,7 @@ const SECTIONS: &[Section] = &[
                to these settings: nothing is configured from a browser.",
         names: &[
             "pelorus",
+            "pelorus_mcp",
             "pelorus_provider",
             "pelorus_endpoint",
             "pelorus_model",

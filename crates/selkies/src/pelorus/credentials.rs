@@ -1,0 +1,324 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The credentials agents from outside carry on [`super::mcp`]'s route, and on no other.
+//!
+//! A controller makes one for each agent while the server runs, with a name to know it by and
+//! what it may do: look alone, or look and act. The token is shown in that answer and never
+//! again, since only its SHA-256 is kept, in `pelorus-agents.json` beside the model
+//! configurations. It is a random 256-bit value, so its hash needs no salt and no slow function.
+//!
+//! The gate asks [`grant`] on every request, so a credential is gone with the request after it is
+//! revoked, and a call under way ends with it ([`revoked`]). It also goes with what it was made
+//! under ([`maker`]): a controller whose session token is taken away leaves no agent behind, and
+//! one made on a server without a login does not outlive the day that server is given one.
+
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use aws_lc_rs::digest::{SHA256, digest};
+use axum::Extension;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json, json};
+use tokio::sync::watch;
+
+use super::configs;
+use crate::core::Role;
+use crate::files::RequestAuth;
+use crate::http::AppState;
+use crate::http::auth::{Grant, ct_eq};
+use crate::http::routes::json_error;
+
+/// The name of the file the credentials are kept in.
+pub const FILE: &str = "pelorus-agents.json";
+
+/// The most credentials kept.
+const KEPT_MOST: usize = 32;
+
+/// The most characters a name keeps; a longer one is cut.
+const NAME_MOST: usize = 80;
+
+/// What a credential made on a server that asks nobody for one was made under.
+const OPEN: &str = "open";
+
+/// What a credential made under the Basic login was made under.
+const LOGIN: &str = "login";
+
+/// One agent's credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Credential {
+    id: String,
+    name: String,
+    /// Whether the agent may act, or only look.
+    acts: bool,
+    /// The SHA-256 of its token.
+    hash: String,
+    /// What it was made under ([`maker`]), and goes with.
+    made_under: String,
+    /// When it was made, in seconds since 1970.
+    made: i64,
+}
+
+impl Credential {
+    fn listed(&self) -> Json {
+        json!({"id": self.id, "name": self.name, "acts": self.acts, "made": self.made})
+    }
+}
+
+/// The credentials, read from the file once; what changes them wakes the calls that wait.
+static KEPT: LazyLock<Kept> = LazyLock::new(|| {
+    // The tests keep theirs in memory, beside whatever the one who runs them has.
+    Kept::new(if cfg!(test) {
+        None
+    } else {
+        configs::read_list(FILE)
+    })
+});
+
+fn write(list: &[Credential]) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    configs::write_list(FILE, list)
+}
+
+struct Kept {
+    list: Mutex<Vec<Credential>>,
+    changed: watch::Sender<()>,
+}
+
+impl Kept {
+    fn new(list: Option<Vec<Credential>>) -> Kept {
+        Kept {
+            list: Mutex::new(list.unwrap_or_default()),
+            changed: watch::Sender::new(()),
+        }
+    }
+
+    fn with<T>(&self, with: impl FnOnce(&mut Vec<Credential>) -> T) -> T {
+        with(&mut self.list.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The credential `token` is, where what it was made under still holds.
+    fn find(&self, token: &str, holds: impl Fn(&str) -> bool) -> Option<Granted> {
+        let given = hash(token);
+        let mut found = None;
+        self.with(|list| {
+            for credential in list.iter() {
+                if ct_eq(given.as_bytes(), credential.hash.as_bytes()) {
+                    found = Some(credential.clone());
+                }
+            }
+        });
+        let found = found.filter(|credential| holds(&credential.made_under))?;
+        Some(Granted {
+            id: found.id,
+            name: found.name,
+            acts: found.acts,
+        })
+    }
+
+    /// Resolves once the credential `id` is no more.
+    async fn revoked(&self, id: &str) {
+        let mut changed = self.changed.subscribe();
+        while self.with(|list| list.iter().any(|c| c.id == id)) {
+            if changed.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+/// Proof that a request carried an agent's credential; only [`grant`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Granted {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) acts: bool,
+}
+
+fn hash(secret: &str) -> String {
+    URL_SAFE_NO_PAD.encode(digest(&SHA256, secret.as_bytes()))
+}
+
+/// The grant of a request whose `Authorization` is `Bearer <token>` of a credential kept here.
+pub fn grant(state: &AppState, headers: &HeaderMap) -> Option<Granted> {
+    let given = std::str::from_utf8(headers.get(header::AUTHORIZATION)?.as_bytes())
+        .ok()?
+        .strip_prefix("Bearer ")?;
+    KEPT.find(given, |made_under| holds(state, made_under))
+}
+
+/// Resolves once a grant's credential is revoked.
+pub(super) async fn revoked(granted: &Granted) {
+    KEPT.revoked(&granted.id).await;
+}
+
+/// The refusal of a request without a credential.
+pub fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        axum::Json(json!({"status": "error", "message": "an agent's credential is required"})),
+    )
+        .into_response()
+}
+
+fn under_token(token: &str) -> String {
+    format!("token:{}", hash(token))
+}
+
+fn under_master(token: &str) -> String {
+    format!("master:{}", hash(token))
+}
+
+/// What a controller's request was let in by, as a credential made with it remembers.
+fn maker(state: &AppState, grant: Grant, tokens: &[String]) -> Option<String> {
+    let config = &state.config;
+    if !config.secure_mode() {
+        return Some(
+            if config.enable_basic_auth {
+                LOGIN
+            } else {
+                OPEN
+            }
+            .to_string(),
+        );
+    }
+    if grant.is_operator() {
+        return Some(under_master(&config.master_token));
+    }
+    let is_controller = |token: &&String| {
+        let entry = state.tokens.lookup(token);
+        entry.is_some_and(|entry| entry.role == Role::Controller)
+    };
+    tokens.iter().find(is_controller).map(|t| under_token(t))
+}
+
+/// Whether what a credential was made under is still what lets a controller in.
+fn holds(state: &AppState, made_under: &str) -> bool {
+    let config = &state.config;
+    if !config.secure_mode() {
+        return made_under
+            == if config.enable_basic_auth {
+                LOGIN
+            } else {
+                OPEN
+            };
+    }
+    made_under == under_master(&config.master_token)
+        || state.tokens.snapshot().iter().any(|(token, entry)| {
+            entry.role == Role::Controller && made_under == under_token(token)
+        })
+}
+
+/// Record what was done to a credential, never its token.
+fn audit(event: &str, credential: &Credential) {
+    let mut fields = Map::new();
+    fields.insert("agent".into(), json!(credential.id));
+    fields.insert("name".into(), json!(credential.name));
+    fields.insert("acts".into(), json!(credential.acts));
+    crate::http::audit::emit(event, fields);
+}
+
+/// `GET /api/pelorus/agents`: the credentials there are, without their tokens.
+pub async fn handle_list(_grant: Grant) -> Response {
+    let agents: Vec<Json> = KEPT.with(|list| list.iter().map(Credential::listed).collect());
+    axum::Json(json!({"agents": agents})).into_response()
+}
+
+/// `POST /api/pelorus/agents`: make a credential for the agent `name`, which looks alone unless
+/// `acts` is true. The answer is the only one that carries its `token`.
+pub async fn handle_create(
+    grant: Grant,
+    State(state): State<AppState>,
+    Extension(auth): Extension<RequestAuth>,
+    body: Bytes,
+) -> Response {
+    let Ok(request) = crate::http::routes::json_body(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "the body must be JSON");
+    };
+    let name = request.get("name").and_then(Json::as_str).unwrap_or("");
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(NAME_MOST)
+        .collect();
+    let name = name.trim();
+    if name.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "`name` is required");
+    }
+    let Some(made_under) = maker(&state, grant, &auth.session_tokens) else {
+        return json_error(StatusCode::FORBIDDEN, "a controller's token is required");
+    };
+    let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let credential = Credential {
+        id: format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff),
+        name: name.to_string(),
+        acts: request.get("acts") == Some(&Json::Bool(true)),
+        hash: hash(&token),
+        made_under,
+        made: jiff::Timestamp::now().as_second(),
+    };
+    let written = KEPT.with(|list| {
+        if list.len() >= KEPT_MOST {
+            // What was made under a credential that is gone holds no place.
+            list.retain(|c| holds(&state, &c.made_under));
+        }
+        if list.len() >= KEPT_MOST {
+            return None;
+        }
+        list.push(credential.clone());
+        Some(write(list))
+    });
+    match written {
+        None => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "No more agents can be let in; revoke one first.",
+            );
+        }
+        Some(Err(e)) => {
+            log::warn!(target: "pelorus", "the agent's credential holds until the server ends: {e}");
+        }
+        Some(Ok(())) => {}
+    }
+    log::info!(target: "pelorus", "a credential was made for the agent {name} ({})",
+               if credential.acts { "looks and acts" } else { "looks" });
+    audit("agent.create", &credential);
+    let mut answer = credential.listed();
+    answer["token"] = json!(token);
+    axum::Json(answer).into_response()
+}
+
+/// `DELETE /api/pelorus/agents/{id}`: revoke a credential, and end the calls made with it.
+pub async fn handle_revoke(_grant: Grant, Path(id): Path<String>) -> Response {
+    let revoked = KEPT.with(|list| {
+        let at = list.iter().position(|c| c.id == id)?;
+        let credential = list.remove(at);
+        Some((credential, write(list)))
+    });
+    let Some((credential, written)) = revoked else {
+        return json_error(StatusCode::NOT_FOUND, "no such agent");
+    };
+    KEPT.changed.send_replace(());
+    log::info!(target: "pelorus", "the credential of the agent {} was revoked", credential.name);
+    audit("agent.revoke", &credential);
+    if let Err(e) = written {
+        log::error!(target: "pelorus", "a revoked credential is back once the server starts again: {e}");
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The agent is out, but its credential could not be taken from the server's file and \
+             would hold again after a restart.",
+        );
+    }
+    axum::Json(json!({"status": "ok"})).into_response()
+}
