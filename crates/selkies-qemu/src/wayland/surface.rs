@@ -50,7 +50,9 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
-use crate::event::{Damage, DisplayEvent, InputEvent, MAX_DISPLAY_SIDE, Screen};
+use crate::event::{
+    Damage, DisplayEvent, InputEvent, MAX_DISPLAY_SIDE, Screen, scanout_left_bytes,
+};
 use crate::seldom::Seldom;
 use crate::wayland::buffer::{
     BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, blit_rows,
@@ -756,7 +758,7 @@ impl WaylandState {
         };
         // A frame that starts within a row is part of a wider framebuffer. The buffer then takes
         // whole rows, which is all a pool holds of them, and the viewport shows the part.
-        let left = offset % stride;
+        let left = scanout_left_bytes(offset, width, stride);
         let (offset, buffer_width, crop) = if left == 0 {
             (offset, width, None)
         } else {
