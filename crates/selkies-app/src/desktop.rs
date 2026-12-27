@@ -792,6 +792,7 @@ impl DesktopApp {
     /// Updates OS click-through hit-test regions on the primary and every secondary window from
     /// each display's active frame-attached [`ChopMask`] plus any interactive local HUD/chrome.
     fn sync_click_through(&mut self) {
+        let stroke = self.hands.pens.stroke();
         if let Some(p) = self.primary.as_mut() {
             let ui_modal_open = self.front.ui.state.dashboard_open
                 || self.front.ui.state.modal != ModalKind::None
@@ -861,8 +862,10 @@ impl DesktopApp {
                     p.window.request_redraw();
                 }
             }
-            p.click_through
-                .sync_pointer_passthrough(&p.window, p.mouse_buttons != 0);
+            p.click_through.sync_pointer_passthrough(
+                &p.window,
+                p.mouse_buttons != 0 || stroke == Some(p.window.id()),
+            );
         }
 
         for sec in self.secondaries.values_mut() {
@@ -907,8 +910,10 @@ impl DesktopApp {
                     sec.window.request_redraw();
                 }
             }
-            sec.click_through
-                .sync_pointer_passthrough(&sec.window, sec.mouse_buttons != 0);
+            sec.click_through.sync_pointer_passthrough(
+                &sec.window,
+                sec.mouse_buttons != 0 || stroke == Some(sec.window.id()),
+            );
         }
     }
 

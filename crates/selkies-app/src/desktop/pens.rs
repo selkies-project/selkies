@@ -217,6 +217,11 @@ impl Pens {
         true
     }
 
+    /// The window that a stroke of the session's is held in, wherever the pen is by now.
+    pub(super) fn stroke(&self) -> Option<WindowId> {
+        self.window.filter(|_| self.pen.drags())
+    }
+
     /// Let go of the system's connection, which ends with the event loop.
     pub(super) fn close(&mut self) {
         self.system = System::default();
