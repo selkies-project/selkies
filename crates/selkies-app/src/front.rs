@@ -45,7 +45,7 @@ use selkies_client_core::monitors::{
 };
 use selkies_client_core::picture::{Pictures, Told};
 use selkies_client_core::seamless::{Answer, answer, late_mask};
-use selkies_client_core::stills::{StillChange, Stills};
+use selkies_client_core::stills::{Ready as ReadyStills, Stills};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
     AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, InUse, TlsPinStore, TlsPolicy,
@@ -529,7 +529,7 @@ enum SessionUpdate {
     ServerSettings(Map<String, Value>),
     /// No decoder here shows the stream.
     Undecodable(StreamFormat),
-    Stills(Vec<StillChange>),
+    Stills(ReadyStills),
     Telemetry(TelemetrySnapshot),
     Clipboard(Shown),
     CursorUpdate(String),
@@ -3750,7 +3750,7 @@ impl FrontController {
             }
             SessionUpdate::Stills(changes) => {
                 let still = Arc::make_mut(&mut self.still_overlay);
-                for change in &changes {
+                for change in &*changes {
                     if let Err(err) = still.change(change) {
                         log::debug!(target: "front", "a still picture is not shown: {err}");
                     }
@@ -5091,7 +5091,7 @@ async fn run_background_session(
                 TransportEvent::JpegStripe(stripe) => pictures.stripe(stripe),
                 TransportEvent::StillUpdate(still) => {
                     if let Some(change) = stills.take(still) {
-                        let _ = rx_updates.send(SessionUpdate::Stills(vec![change])).await;
+                        let _ = rx_updates.send(SessionUpdate::Stills(change)).await;
                     }
                 }
                 // The player is the next session's as soon as this one is left.

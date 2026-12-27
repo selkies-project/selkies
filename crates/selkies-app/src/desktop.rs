@@ -2257,7 +2257,7 @@ impl DesktopApp {
                 match event {
                     DisplayEvent::Still(still) => {
                         let overlay = Arc::make_mut(&mut sec.still_overlay);
-                        for change in &still {
+                        for change in &*still {
                             dirty |= overlay.change(change).is_ok();
                         }
                     }

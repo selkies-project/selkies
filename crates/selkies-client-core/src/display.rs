@@ -19,7 +19,7 @@ use crate::decode::DecodedFrame;
 use crate::input::Backlog;
 use crate::picture::{Pictures, Told};
 use crate::seamless::late_mask;
-use crate::stills::{StillChange, Stills};
+use crate::stills::{Ready, Stills};
 use crate::transport::NativeTransport as _;
 use crate::types::{ClientConfig, TransportEvent};
 use selkies_ui::contract::ConnectionStatus;
@@ -31,7 +31,7 @@ const EVENTS: usize = 32;
 /// What comes of a display.
 #[derive(Debug)]
 pub enum DisplayEvent {
-    Still(Vec<StillChange>),
+    Still(Ready),
     /// The display is no more, and why; nothing comes after it.
     Ended(String),
 }
@@ -139,7 +139,7 @@ async fn serve(
             Some(TransportEvent::JpegStripe(stripe)) => pictures.stripe(stripe),
             Some(TransportEvent::StillUpdate(still)) => {
                 if let Some(change) = stills.take(still) {
-                    let _ = tells.send(DisplayEvent::Still(vec![change])).await;
+                    let _ = tells.send(DisplayEvent::Still(change)).await;
                     wake();
                 }
             }
