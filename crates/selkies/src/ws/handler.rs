@@ -892,7 +892,9 @@ impl Connection {
             let value = rest.split(',').next().unwrap_or("").trim().to_lowercase();
             let enabled = value == "1" || value == "true";
             info!(target: "ws", "Received SET_NATIVE_CURSOR_RENDERING: {}", if enabled { "True" } else { "False" });
-            self.service.set_native_cursor_rendering(enabled).await;
+            self.service
+                .set_native_cursor_rendering(self.client.id, enabled)
+                .await;
             return Flow::Continue(());
         }
         self.handle_input(message).await;
@@ -1698,6 +1700,9 @@ impl Connection {
             let stale = now() - 3600.0;
             st.tab_used_at.retain(|_, at| *at >= stale);
         }
+        // A page left under a pointer lock, or driven by a finger, sent no `p,0`, and the next one
+        // says nothing of a cursor it draws itself.
+        service.set_native_cursor_rendering(id, false).await;
         service.deps.webcam.page_left(&self.page);
         service.deps.webcam.demand_sync(service.clone()).await;
         let input = service.input();

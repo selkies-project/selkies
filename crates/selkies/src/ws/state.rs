@@ -711,6 +711,8 @@ pub struct ServerState {
     pub fanouts: HashMap<DisplayId, JoinHandle<()>>,
     pub backpressure_tasks: HashMap<DisplayId, JoinHandle<()>>,
     pub capture_cursor: bool,
+    /// The pages that ask for it, each until it takes that back or its socket ends.
+    pub cursor_pages: HashSet<ClientId>,
     pub binary_clipboard: bool,
     pub page_settings: HashMap<ClientId, ClientSettings>,
     pub page_hidden_at: HashMap<ClientId, Option<f64>>,
@@ -757,6 +759,7 @@ impl ServerState {
             fanouts: HashMap::new(),
             backpressure_tasks: HashMap::new(),
             capture_cursor: false,
+            cursor_pages: HashSet::new(),
             binary_clipboard: settings().enable_binary_clipboard().on,
             page_settings: HashMap::new(),
             page_hidden_at: HashMap::new(),
