@@ -33,6 +33,8 @@ It takes the installer of the newest release that has one, or else of the newest
 $env:SELKIES_VERSION = '<tag>'; irm https://docs.selkies.io/install.ps1 | iex
 ```
 
+On some computers with Windows 11 **Smart App Control** blocks the installer, whichever way you take it, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)), so Selkies does not run there while it is on.
+
 ### By hand
 
 Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
@@ -42,8 +44,6 @@ The installer is not signed yet, so you are asked more than once:
 1. The **browser** may hold the file back, as one that is not commonly downloaded. Choose to keep it: in Edge that is under the three dots beside the file, **Keep**, and then **Show more** and **Keep anyway**.
 2. **Windows protected your PC** has no button to go on until you press **More info**. Then it has **Run anyway**.
 3. Once you press **Install**, Windows asks whether an app from an unknown publisher may make changes. That takes an administrator of the computer; without one, [run the server by hand](#run-by-hand).
-
-On some computers with Windows 11 **Smart App Control** blocks the file, however it came there, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)), so Selkies does not run there while it is on.
 
 The files of a release are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml), those of a pre-release from its commit by the [CI workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/ci.yaml); see the [code signing policy](code-signing.md). Check that the file is the one the project built:
 
