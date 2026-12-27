@@ -2842,6 +2842,12 @@ async fn an_nvenc_planned_capture_that_settles_on_software_restores_one_referenc
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(capture.count("start"), starts);
 
+    *capture.info.lock() = Some(settled_encoder("", false));
+    rig.service
+        .reconcile_reference_frames(PRIMARY_DISPLAY)
+        .await;
+    assert_eq!(capture.count("start"), starts, "encoder still pending");
+
     // Mid-stream failure demotion reports the same actual software encoder as startup fallback.
     let actual = settled_encoder("x264", false);
     *capture.info.lock() = Some(actual.clone());

@@ -3748,6 +3748,11 @@ impl WsService {
         let Some(actual) = actual else {
             return;
         };
+        // A reopened capture can report its size before it names its encoder.
+        // Leave the routing alone until the stream watch sees a backend.
+        if actual.info.encoder.is_empty() {
+            return;
+        }
         let nvenc = actual.info.hardware && actual.info.encoder == "NVENC";
         let shared = self.pages_streaming(display_id) >= 2;
         let software = !actual.info.hardware;
