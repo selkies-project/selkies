@@ -845,6 +845,9 @@ fn wayland_encode_loop<B: WlPayload>(
             && let Some(t) = cfg.controls.tunables.lock().unwrap().take()
         {
             t.apply_to(&mut settings);
+            if let Some(enc) = video_encoder.as_mut() {
+                enc.deepen_references(&settings);
+            }
         }
         settings.video_link_kbps = cfg.controls.link_kbps.load(Ordering::Relaxed);
         if cfg.controls.rate_dirty.swap(false, Ordering::Acquire) {

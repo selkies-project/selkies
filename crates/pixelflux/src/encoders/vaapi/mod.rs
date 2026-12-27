@@ -1149,6 +1149,9 @@ pub struct VaapiEncoder {
     surface_width: u32,
     surface_height: u32,
     low_power: bool,
+    /// The most frames its settings let an H.264 or H.265 session keep for reference
+    /// (`reference_frames`), as it opened or was last asked to deepen (`deepen_references`).
+    reference_cap: u32,
     /// The reconstruction surfaces, one more than the frames the decoder holds.
     recon: Vec<VASurfaceID>,
     /// The converted picture the encoder reads.
@@ -1509,6 +1512,7 @@ impl VaapiEncoder {
             surface_width: 0,
             surface_height: 0,
             low_power: entrypoint == VAEntrypointEncSliceLP,
+            reference_cap: super::reference_frames(settings),
             recon: Vec::new(),
             converted: Vec::new(),
             host: None,
@@ -1912,6 +1916,31 @@ impl VaapiEncoder {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Keep as many reference frames as `settings` ask for (`video_reference_frames`) where that is
+    /// more than an H.264 or H.265 session opened with. A session has the buffer it opened with
+    /// for its life, so another opens on the same device and takes its place, starting on a key
+    /// frame. This one goes on where none opens, where the driver keeps track of one frame alone,
+    /// and at a shallower depth asked for.
+    pub fn deepen_references(&mut self, settings: &CaptureSettings) {
+        let asked = super::reference_frames(settings);
+        if asked <= self.reference_cap
+            || self.references.is_none()
+            || !matches!(self.arm, Arm::H264(_) | Arm::H265(_))
+        {
+            return;
+        }
+        match Self::on_device(self.device.clone(), settings, self.codec, self.input) {
+            Ok(session) => *self = session,
+            Err(e) => {
+                self.reference_cap = asked;
+                eprintln!(
+                    "[vaapi] The session keeps its {} reference frame(s); one of {asked} did not open: {e}",
+                    self.negotiated.dpb
+                );
+            }
         }
     }
 
@@ -3918,9 +3947,11 @@ mod tests {
     /// the frames predicted past a loss, those from an anchor among them, the key frames after
     /// the first, how far the second decoder's pictures come from the first's at most, the
     /// worst average distance of a picture from its source, and whether the device keeps
-    /// anchors (`keeps_anchors`).
+    /// anchors (`keeps_anchors`). With `deepened_at` the session opens with one reference frame
+    /// and takes its own depth at that frame (`deepen_references`).
     fn predict_past_losses(
         codec: Codec,
+        deepened_at: Option<usize>,
         from: usize,
         every: usize,
         depth: usize,
@@ -3937,7 +3968,11 @@ mod tests {
             omit_stripe_headers: true,
             ..Default::default()
         };
-        let mut enc = match VaapiEncoder::new(&settings, codec, Input::Host { rgba: false }) {
+        let opened = CaptureSettings {
+            video_reference_frames: u32::from(deepened_at.is_some()),
+            ..settings.clone()
+        };
+        let mut enc = match VaapiEncoder::new(&opened, codec, Input::Host { rgba: false }) {
             Ok(enc) => enc,
             Err(e) => {
                 println!("{codec:?}: {e}");
@@ -3952,6 +3987,9 @@ mod tests {
         let reported = |r: usize| r >= from && (r - from).is_multiple_of(every);
         let (mut past, mut anchored, mut keys, mut apart, mut worst) = (0, 0, 0, 0f64, 0f64);
         for t in 0..120usize {
+            if deepened_at == Some(t) {
+                enc.deepen_references(&settings);
+            }
             if reported(t) {
                 assert!(enc.invalidate_reference((t - depth) as u16), "{codec:?}");
             }
@@ -4090,13 +4128,22 @@ mod tests {
     /// On a VA-API device (`cargo test vaapi_ -- --ignored --nocapture`): a loss reported every
     /// thirteen frames, four frames deep, is predicted past from the frame before it: a decoder
     /// that never saw the lost frames shows every later picture as one that saw them all does.
+    /// So it does in a session that opened with one reference frame, once it has deepened, which
+    /// costs the one key frame it starts over on.
     #[test]
     #[ignore]
     fn vaapi_predicts_past_a_lost_frame() {
-        for codec in [Codec::H264, Codec::H265] {
-            if let Some((past, _, keys, apart, worst, _)) = predict_past_losses(codec, 13, 13, 4) {
+        for (codec, deepened_at) in [
+            (Codec::H264, None),
+            (Codec::H265, None),
+            (Codec::H264, Some(8)),
+            (Codec::H265, Some(8)),
+        ] {
+            if let Some((past, _, keys, apart, worst, _)) =
+                predict_past_losses(codec, deepened_at, 13, 13, 4)
+            {
                 assert!(past >= 5, "{codec:?}: {past} predicted past a loss");
-                assert_eq!(keys, 0, "{codec:?}");
+                assert_eq!(keys, usize::from(deepened_at.is_some()), "{codec:?}");
                 assert!(
                     apart < 2.0,
                     "{codec:?}: the decoder without the lost frames is {apart} off"
@@ -4124,7 +4171,7 @@ mod tests {
             (Codec::H265, 70, 40, 12, 2),
         ] {
             if let Some((past, anchored, keys, apart, worst, anchors)) =
-                predict_past_losses(codec, from, every, depth)
+                predict_past_losses(codec, None, from, every, depth)
             {
                 if anchors {
                     assert!(
