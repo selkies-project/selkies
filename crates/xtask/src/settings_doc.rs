@@ -336,6 +336,7 @@ const SECTIONS: &[Section] = &[
         names: &[
             "rtc_config_json",
             "turn_host",
+            "turn_host_command",
             "turn_port",
             "turn_protocol",
             "turn_tls",

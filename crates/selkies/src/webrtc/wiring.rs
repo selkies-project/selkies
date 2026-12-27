@@ -661,6 +661,36 @@ impl crate::http::supervisor::StreamingService for RtcStreaming {
     }
 }
 
+/// How long `turn_host_command` may take: a page that switched to WebRTC waits for it.
+const TURN_HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The TURN host `command` prints, or none, which is logged, where it names no host.
+async fn asked_turn_host(command: &str) -> Option<String> {
+    let ran = crate::server::platform::hook_command(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let why = match ran {
+        Err(e) => e.to_string(),
+        Ok(child) => match tokio::time::timeout(TURN_HOST_WAIT, child.wait_with_output()).await {
+            Err(_) => format!("no answer within {} s", TURN_HOST_WAIT.as_secs()),
+            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(output)) if !output.status.success() => output.status.to_string(),
+            Ok(Ok(output)) => {
+                let answer = String::from_utf8_lossy(&output.stdout);
+                let host = answer.trim();
+                if !host.is_empty() && !host.contains(char::is_whitespace) {
+                    return Some(host.to_owned());
+                }
+                "it printed no host".to_owned()
+            }
+        },
+    };
+    log::warn!(target: "webrtc", "turn_host_command failed, so the TURN host as set is used: {why}");
+    None
+}
+
 /// Resolve the RTC configuration from its prioritized sources, hand it to the service, and start
 /// the monitor its source asks for, so refreshed credentials reach signaling and the server's own
 /// agents.
@@ -672,7 +702,13 @@ pub async fn start_rtc_config(
         CLOUDFLARE_TTL, FILE_POLL, OnRtcConfig, ParsedRtcConfig, RtcConfigMonitor, RtcConfigSource,
         get_rtc_configuration, ice_servers_from_uris,
     };
-    let config = rtc_config_settings();
+    let mut config = rtc_config_settings();
+    let command = settings().turn_host_command().to_owned();
+    if !command.is_empty()
+        && let Some(host) = asked_turn_host(&command).await
+    {
+        config.turn_host = host;
+    }
     let (parsed, source) = get_rtc_configuration(&config, &*http).await;
     let apply = |service: &WebRtcService, parsed: &ParsedRtcConfig| {
         service.set_rtc_config(
@@ -847,6 +883,20 @@ impl crate::files::SessionDirectory for RtcSessions {
 #[cfg(test)]
 mod tests {
     use super::{ignored_interfaces, public_ips};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_names_the_turn_host_and_one_that_fails_names_none() {
+        use super::asked_turn_host;
+
+        assert_eq!(
+            asked_turn_host("echo '[2001:db8::5]'").await.as_deref(),
+            Some("[2001:db8::5]")
+        );
+        for without in ["true", "echo 192.0.2.1; exit 3", "echo not a host"] {
+            assert_eq!(asked_turn_host(without).await, None, "{without}");
+        }
+    }
 
     #[test]
     fn public_addresses_are_separated_by_commas_whitespace_or_both() {

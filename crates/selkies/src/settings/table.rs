@@ -2512,6 +2512,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "turn_host_command",
+        kind: Kind::Str,
+        default: "",
+        help: "Shell command that prints the TURN host, run each time the WebRTC transport starts ('' = off), for an address that is known only then; without an answer within 10 seconds, the TURN host as set is used. The container images set it to start their embedded TURN server.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "turn_port",
         kind: Kind::Int,
         default: "443",
@@ -3989,6 +4003,10 @@ impl Settings {
 
     pub fn turn_host(&self) -> &str {
         self.str_value("turn_host")
+    }
+
+    pub fn turn_host_command(&self) -> &str {
+        self.str_value("turn_host_command")
     }
 
     pub fn turn_port(&self) -> i64 {

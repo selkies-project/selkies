@@ -317,6 +317,7 @@ The opt-in WebRTC transport's ICE, STUN, and TURN configuration.
 | --- | --- | --- |
 | `--rtc-config-json`<br>`SELKIES_RTC_CONFIG_JSON` | `/tmp/rtc.json`<br>str | JSON file with WebRTC configuration to use, checked periodically, overriding all other STUN/TURN settings. On Windows the default is rtc.json in %LOCALAPPDATA%\Selkies. |
 | `--turn-host`<br>`SELKIES_TURN_HOST` | `staticauth.openrelay.metered.ca`<br>str | TURN host when generating RTC config from shared secret or using long-term credentials, IPv6 addresses must be enclosed with square brackets such as [::1] |
+| `--turn-host-command`<br>`SELKIES_TURN_HOST_COMMAND` | (empty)<br>str | Shell command that prints the TURN host, run each time the WebRTC transport starts ('' = off), for an address that is known only then; without an answer within 10 seconds, the TURN host as set is used. The container images set it to start their embedded TURN server. |
 | `--turn-port`<br>`SELKIES_TURN_PORT` | `443`<br>int, 1 to 65535 | TURN port when generating RTC config from shared secret or using long-term credentials |
 | `--turn-protocol`<br>`SELKIES_TURN_PROTOCOL` | `udp`<br>str | TURN protocol for the client to use ("udp" or "tcp"), set to "tcp" without the quotes if "udp" is blocked on the network, "udp" is otherwise strongly recommended |
 | `--turn-tls`<br>`SELKIES_TURN_TLS` | `false`<br>bool | Enable or disable TURN over TLS (for the TCP protocol) or TURN over DTLS (for the UDP protocol), valid TURN server certificate required |

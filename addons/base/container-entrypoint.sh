@@ -320,53 +320,27 @@ fi
 # Compute the shared session environment, including embedded coTURN defaults
 ENV_FILE="${XDG_RUNTIME_DIR}/container-env"
 : > "${ENV_FILE}"
-
-# The address a browser outside this container would reach it on, asked of a
-# public resolver as the only party that can see it; an IPv6 answer is bracketed
-# for a URL. Falls back to the container's own address, which serves a LAN.
-public_address() {
-  local answer
-  for family in -4 -6; do
-    answer="$(dig "${family}" TXT +short @ns1.google.com o-o.myaddr.l.google.com 2>/dev/null \
-              | tr -d '"' | grep -v '^;;' | head -n 1)"
-    [[ -z "${answer}" ]] && continue
-    [[ "${family}" = "-6" ]] && answer="[${answer}]"
-    echo "${answer}"
-    return
-  done
-  answer="$(hostname -I 2>/dev/null | awk '{print $1; exit}')"
-  echo "${answer:-127.0.0.1}"
-}
-
-# coTURN binds an address, not a name, so a hostname has to be resolved for it.
-resolved_address() {
-  local host answer
-  host="$(echo "$1" | tr -d '[]')"
-  answer="$(getent ahostsv4 "${host}" 2>/dev/null | awk '{print $1; exit}')"
-  if [[ -z "${answer}" ]]; then
-    answer="$(getent ahostsv6 "${host}" 2>/dev/null | awk '{print "[" $1 "]"; exit}')"
-  fi
-  echo "${answer}"
-}
+# The address of the run before, which a restarted container may not have kept
+rm -f "${XDG_RUNTIME_DIR}/turn-address"
 
 # Whether an external TURN server is configured well enough to be used at all: a
-# REST service, or a host and port with either credentials or a shared secret.
+# REST service, or a host (or the command that finds it) and port with either
+# credentials or a shared secret.
 # Anything short of that and the container runs its own.
 external_turn_configured() {
   [[ -n "${SELKIES_TURN_REST_URI}" ]] && return 0
-  [[ -n "${SELKIES_TURN_HOST}" ]] && [[ -n "${SELKIES_TURN_PORT}" ]] || return 1
+  [[ -n "${SELKIES_TURN_HOST}${SELKIES_TURN_HOST_COMMAND}" ]] && [[ -n "${SELKIES_TURN_PORT}" ]] || return 1
   [[ -n "${SELKIES_TURN_SHARED_SECRET}" ]] && return 0
   [[ -n "${SELKIES_TURN_USERNAME}" ]] && [[ -n "${SELKIES_TURN_PASSWORD}" ]]
 }
 
-export SELKIES_ENABLE_INTERNAL_TURN="false"
 if [[ "${SELKIES_MODE}" = "webrtc" ]] || is_true "${SELKIES_ENABLE_DUAL_MODE-true}"; then
   if ! external_turn_configured; then
-    export SELKIES_ENABLE_INTERNAL_TURN="true"
     TURN_RANDOM_PASSWORD="$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 24)"
     export TURN_RANDOM_PASSWORD
-    export SELKIES_TURN_HOST="${SELKIES_TURN_HOST:-$(public_address)}"
-    export TURN_EXTERNAL_IP="${TURN_EXTERNAL_IP:-$(resolved_address "${SELKIES_TURN_HOST}")}"
+    # Run by the server when WebRTC starts, at once or on a page's switch: it
+    # finds this container's address and starts coTURN, so nobody is asked before.
+    export SELKIES_TURN_HOST_COMMAND="turn-address"
     export SELKIES_TURN_PORT="${SELKIES_TURN_PORT:-3478}"
     export SELKIES_TURN_USERNAME="selkies"
     export SELKIES_TURN_PASSWORD="${TURN_RANDOM_PASSWORD}"
@@ -433,9 +407,8 @@ else
     echo "X11 backend: the Selkies window manager manages the windows${_desktop}"
   fi
 fi
-if ! is_true "${SELKIES_ENABLE_INTERNAL_TURN}"; then
-  drop_service coturn
-fi
+# Brought up by turn-address, where the container runs one at all
+drop_service coturn
 
 # Hand over to s6 service supervision. -t is a rescan interval in milliseconds,
 # so this is the five seconds daemontools used, not five of them.

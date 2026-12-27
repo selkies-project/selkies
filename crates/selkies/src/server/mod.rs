@@ -22,7 +22,7 @@ pub mod devices;
 #[path = "job_win.rs"]
 pub mod job;
 #[cfg_attr(windows, path = "platform_win.rs")]
-mod platform;
+pub(crate) mod platform;
 #[cfg(windows)]
 #[path = "session_end_win.rs"]
 mod session_end;

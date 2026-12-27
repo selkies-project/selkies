@@ -13,8 +13,9 @@
 //! that address: it has to be asked of a public resolver. Every way that can go wrong ends in a
 //! session that negotiates and then carries no media: a resolver diagnostic mistaken for an
 //! answer, an IPv6 literal left unbracketed for a URL, or no answer at all taken as an empty
-//! address rather than the container's own. The address helpers run against stubbed lookups,
-//! and so does the choice of whether the container starts its own TURN server.
+//! address rather than the container's own. The address helpers (addons/base/turn-address) run
+//! against stubbed lookups, and so does the choice of whether the container has a TURN server of
+//! its own, which asks nobody anything: that waits until the server starts WebRTC.
 //!
 //! Which backend the entrypoint starts is held by the server's own tests
 //! (`crates/selkies/src/session_screens/entrypoint_tests.rs`). These need only bash, so they run
@@ -79,18 +80,33 @@ fn bash(file: &Path, env: &[(&str, String)], cleared: &[&str]) -> (String, Strin
     }
 }
 
-/// The address helpers as the entrypoint defines them: from `public_address` up to the export
-/// after them, so the value's quoting is not part of what is pinned.
+/// The script the server runs for the TURN host.
+fn turn_address() -> PathBuf {
+    repo().join("addons/base/turn-address")
+}
+
+/// The part of `text` from `begin` up to `end`.
+fn between<'a>(text: &'a str, begin: &str, end: &str) -> &'a str {
+    let start = text.find(begin).expect(begin);
+    let stop = text.find(end).expect(end);
+    &text[start..stop]
+}
+
+/// The address helpers as `turn-address` defines them.
 fn address_helpers() -> String {
-    let body = entrypoint();
-    let (begin, end) = ("public_address() {", "export SELKIES_ENABLE_INTERNAL_TURN");
-    let start = body
-        .find(begin)
-        .expect("the entrypoint defines public_address");
-    let stop = body
-        .find(end)
-        .expect("the entrypoint exports SELKIES_ENABLE_INTERNAL_TURN");
-    body[start..stop].to_owned()
+    let body = std::fs::read_to_string(turn_address()).expect("turn-address");
+    between(&body, "asked_address() {", "ADDRESS_FILE=").to_owned()
+}
+
+/// What the entrypoint resolves for TURN, as it does.
+fn turn_choice() -> String {
+    let choice = entrypoint();
+    let choice = between(
+        &choice,
+        "external_turn_configured() {",
+        "# Persist the environment",
+    );
+    format!("is_true() {{ [[ \"$1\" = true ]]; }}\n{choice}")
 }
 
 /// One helper's output with the lookups it depends on stubbed; a stub that is not given answers
@@ -111,18 +127,26 @@ fn ask(lib: &str, call: &str, dig: &str, hostname: &str, getent: &str) -> String
 const NONE: &str = "exit 1";
 
 /// The TURN variables, each set explicitly so a stray one where the tests run decides nothing.
-const TURN_VARS: [&str; 6] = [
+const TURN_VARS: [&str; 7] = [
     "SELKIES_TURN_REST_URI",
     "SELKIES_TURN_USERNAME",
     "SELKIES_TURN_PASSWORD",
     "SELKIES_TURN_SHARED_SECRET",
     "SELKIES_TURN_HOST",
+    "SELKIES_TURN_HOST_COMMAND",
     "SELKIES_TURN_PORT",
 ];
 
-/// Whether the entrypoint would start its own TURN server with `set`.
+/// Whether the container has a TURN server of its own with `set`, found without a lookup.
 fn internal_turn(lib: &str, set: &[(&str, &str)]) -> bool {
     let dir = scratch("turn-choice");
+    let asked = dir.join("asked");
+    for name in ["dig", "getent", "hostname"] {
+        script(
+            &dir.join("bin").join(name),
+            &format!("#!/bin/sh\necho {name} >> '{}'\n", asked.display()),
+        );
+    }
     let setup: String = TURN_VARS
         .iter()
         .map(|k| {
@@ -133,9 +157,15 @@ fn internal_turn(lib: &str, set: &[(&str, &str)]) -> bool {
         })
         .collect();
     let file = dir.join("lib.sh");
-    std::fs::write(&file, format!("{setup}{lib}\nif ! external_turn_configured; then echo internal; else echo external; fi\n"))
-        .expect("the helper script");
-    bash(&file, &[], &[]).0.trim() == "internal"
+    std::fs::write(
+        &file,
+        format!("{setup}{lib}\necho \"$SELKIES_TURN_HOST_COMMAND\"\n"),
+    )
+    .expect("the helper script");
+    let env = [("PATH", path_with(&dir.join("bin")))];
+    let command = bash(&file, &env, &["SELKIES_MODE", "SELKIES_ENABLE_DUAL_MODE"]).0;
+    assert!(!asked.exists(), "the entrypoint asked for an address");
+    command.trim() == "turn-address"
 }
 
 #[test]
@@ -218,8 +248,9 @@ fn the_turn_server_hands_out_a_reachable_address() {
         "",
     );
 
-    // Whether the container starts its own TURN server. Getting this wrong is silent either way:
+    // Whether the container has a TURN server of its own. Getting this wrong is silent either way:
     // a needless coTURN, or a WebRTC session with no relay when the one configured cannot be used.
+    let lib = turn_choice();
     checks.check(
         "nothing configured runs the internal server",
         internal_turn(&lib, &[]),
@@ -252,6 +283,18 @@ fn the_turn_server_hands_out_a_reachable_address() {
             &lib,
             &[
                 ("SELKIES_TURN_HOST", "turn.example.com"),
+                ("SELKIES_TURN_PORT", "3478"),
+                ("SELKIES_TURN_SHARED_SECRET", "s"),
+            ],
+        ),
+        "",
+    );
+    checks.check(
+        "a command that finds the host stands for it",
+        !internal_turn(
+            &lib,
+            &[
+                ("SELKIES_TURN_HOST_COMMAND", "cat /etc/turn-host"),
                 ("SELKIES_TURN_PORT", "3478"),
                 ("SELKIES_TURN_SHARED_SECRET", "s"),
             ],
@@ -292,6 +335,75 @@ fn the_turn_server_hands_out_a_reachable_address() {
         ),
         "",
     );
+    checks.finish("");
+}
+
+/// The host is printed once coTURN has been told to start and answers, and the address it was
+/// started with stands for as long as the container runs.
+#[test]
+fn the_turn_server_is_started_with_the_address_that_is_handed_out() {
+    let mut checks = Checks::new("turn-start");
+    let work = scratch("turn-start");
+    let bin = work.join("bin");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a port")
+        .port()
+        .to_string();
+    let told = work.join("told");
+    script(
+        &bin.join("s6-svc"),
+        &format!("#!/bin/sh\necho \"$@\" >> '{}'\n", told.display()),
+    );
+    // coTURN's stand-in, which takes a while to listen once told.
+    let (when, at) = (told.clone(), format!("127.0.0.1:{port}"));
+    let coturn = std::thread::spawn(move || {
+        while !when.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        std::net::TcpListener::bind(at).expect("coTURN's port")
+    });
+    script(
+        &bin.join("dig"),
+        "#!/bin/sh\n[ \"$1\" = -4 ] && echo '\"203.0.113.7\"'\n",
+    );
+    script(
+        &bin.join("getent"),
+        "#!/bin/sh\n[ \"$1\" = ahostsv4 ] && echo \"$2 STREAM $2\"\n",
+    );
+    let env = [
+        ("PATH", path_with(&bin)),
+        ("XDG_RUNTIME_DIR", work.display().to_string()),
+        ("SELKIES_TURN_PORT", port),
+    ];
+    let unset = ["SELKIES_TURN_HOST", "TURN_EXTERNAL_IP"];
+    let (out, err, ok) = bash(&turn_address(), &env, &unset);
+    checks.check(
+        "the public address is printed, and nothing else",
+        ok && out == "203.0.113.7\n",
+        format!("{out:?} {err}"),
+    );
+    let _listening = coturn.join().expect("coTURN's stand-in");
+    let told = std::fs::read_to_string(&told).unwrap_or_default();
+    checks.check(
+        "coTURN is asked for until it listens",
+        told.lines().count() > 2 && told.lines().all(|line| line == "-u /etc/service/coturn"),
+        &told,
+    );
+    let written = std::fs::read_to_string(work.join("turn-address")).unwrap_or_default();
+    checks.check(
+        "coTURN is started with that address",
+        written.contains("TURN_EXTERNAL_IP=203.0.113.7"),
+        &written,
+    );
+    script(&bin.join("dig"), "#!/bin/sh\necho '\"198.51.100.1\"'\n");
+    checks.check(
+        "the address stands when WebRTC starts again",
+        bash(&turn_address(), &env, &unset).0 == "203.0.113.7\n",
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&work);
     checks.finish("");
 }
 

@@ -2050,6 +2050,7 @@ fn is_redacted_diagnostic_setting(def: &SettingDef) -> bool {
         || matches!(
             def.name,
             "turn_host"
+                | "turn_host_command"
                 | "turn_port"
                 | "turn_username"
                 | "turn_password"

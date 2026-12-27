@@ -165,6 +165,8 @@ COPY addons/base/fetch-verified /usr/local/bin/fetch-verified
 # The embedded coTURN's relay address where its external IP is a local one,
 # shared with the coTURN container
 COPY addons/coturn/relay_ip_args.sh /usr/local/bin/relay_ip_args
+# The address the embedded coTURN is reached on, found when WebRTC starts
+COPY addons/base/turn-address /usr/local/bin/turn-address
 
 ARG DEBIAN_FRONTEND="noninteractive"
 # Configure rootless user environment for constrained conditions without escalated root privileges inside containers

@@ -1,0 +1,67 @@
+#!/bin/bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Prints the host a browser reaches the embedded coTURN on, and has coTURN
+# listening by then. The server runs this as its `turn_host_command` when the
+# WebRTC transport starts, so a session that never uses WebRTC asks nobody for
+# its address and runs no TURN server. The address is kept for as long as the
+# container runs: coTURN advertises the one it was started with.
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
+
+# One family's public address, as Google's name server sees it. Bounded as a
+# whole, since looking up the server's own name can outlast dig's limits.
+asked_address() {
+  timeout 2 dig "$1" TXT +short +time=1 +tries=2 @ns1.google.com o-o.myaddr.l.google.com 2>/dev/null \
+    | tr -d '"' | grep -v '^;;' | head -n 1
+}
+
+# The address a browser outside this container would reach it on, asked of a
+# public resolver as the only party that can see it, over both families at once;
+# an IPv6 answer is bracketed for a URL. Falls back to the container's own
+# address, which serves a LAN.
+public_address() {
+  local answer v4 v6
+  exec {v4}< <(asked_address -4) {v6}< <(asked_address -6)
+  answer="$(cat <&"${v4}")"
+  if [[ -z "${answer}" ]]; then
+    answer="$(cat <&"${v6}")"
+    answer="${answer:+[${answer}]}"
+  fi
+  [[ -n "${answer}" ]] || answer="$(hostname -I 2>/dev/null | awk '{print $1; exit}')"
+  echo "${answer:-127.0.0.1}"
+}
+
+# coTURN binds an address, not a name, so a hostname has to be resolved for it.
+resolved_address() {
+  local host answer
+  host="$(echo "$1" | tr -d '[]')"
+  answer="$(getent ahostsv4 "${host}" 2>/dev/null | awk '{print $1; exit}')"
+  if [[ -z "${answer}" ]]; then
+    answer="$(getent ahostsv6 "${host}" 2>/dev/null | awk '{print "[" $1 "]"; exit}')"
+  fi
+  echo "${answer}"
+}
+
+ADDRESS_FILE="${XDG_RUNTIME_DIR}/turn-address"
+if [[ ! -s "${ADDRESS_FILE}" ]]; then
+  SELKIES_TURN_HOST="${SELKIES_TURN_HOST:-$(public_address)}"
+  TURN_EXTERNAL_IP="${TURN_EXTERNAL_IP:-$(resolved_address "${SELKIES_TURN_HOST}")}"
+  printf 'export SELKIES_TURN_HOST=%q TURN_EXTERNAL_IP=%q\n' \
+    "${SELKIES_TURN_HOST}" "${TURN_EXTERNAL_IP}" > "${ADDRESS_FILE}"
+fi
+# shellcheck disable=SC1090  # written above
+. "${ADDRESS_FILE}"
+
+# A browser that finds the port closed gives the TURN server up. Asked again on
+# each turn, as the supervisor may still be starting with the container itself.
+for _ in {1..60}; do
+  s6-svc -u /etc/service/coturn 2>/dev/null
+  if (: < "/dev/tcp/127.0.0.1/${SELKIES_TURN_PORT:-3478}") 2>/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+echo "${SELKIES_TURN_HOST}"
