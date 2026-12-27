@@ -152,9 +152,14 @@ pub async fn take_saved(http: &SelkiesHttpClient, id: &str, to: &Path) -> Result
         .fetch(&route(id, "file"))
         .await
         .map_err(|e| e.to_string())?;
-    std::fs::write(to, bytes).map_err(|e| e.to_string())?;
-    crate::keep::mark_as_foreign(to);
-    Ok(to.to_owned())
+    let to = to.to_owned();
+    let written = tokio::task::spawn_blocking(move || {
+        std::fs::write(&to, bytes)?;
+        crate::keep::mark_as_foreign(&to);
+        Ok(to)
+    });
+    let written: std::io::Result<PathBuf> = written.await.map_err(|e| e.to_string())?;
+    written.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

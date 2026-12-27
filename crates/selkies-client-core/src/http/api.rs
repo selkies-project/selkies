@@ -428,17 +428,27 @@ impl SelkiesHttpClient {
         let failed = |e: std::io::Error| ClientCoreError::Http(format!("{}: {e}", file.display()));
         let url = self.api_url(route)?;
         let to = percent_encode_upload_path(&validated_relative_segments(path)?.join("/"));
-        let mut source = std::fs::File::open(file).map_err(failed)?;
-        let total = source.metadata().map_err(failed)?.len();
+        let from = file.to_owned();
+        let opened = on_disk(move || {
+            let source = std::fs::File::open(from)?;
+            let total = source.metadata()?.len();
+            Ok((source, total))
+        });
+        let (mut source, total) = opened.await.map_err(failed)?;
         let mut name = [0_u8; 16];
         aws_lc_rs::rand::fill(&mut name)
             .map_err(|_| ClientCoreError::Http("no random numbers for an upload".to_owned()))?;
         let id = format!("{:032x}", u128::from_be_bytes(name));
         let mut offset = 0_u64;
         loop {
-            let mut slice = Vec::new();
-            let mut part = source.by_ref().take(UPLOAD_SLICE_BYTES);
-            part.read_to_end(&mut slice).map_err(failed)?;
+            let read = on_disk(move || {
+                let mut slice = Vec::new();
+                let mut part = source.by_ref().take(UPLOAD_SLICE_BYTES);
+                part.read_to_end(&mut slice)?;
+                Ok((source, slice))
+            });
+            let slice;
+            (source, slice) = read.await.map_err(failed)?;
             let next = offset + slice.len() as u64;
             // A file that shrank or grew meanwhile ends where it was said to.
             let last = next >= total || slice.is_empty();
@@ -863,6 +873,15 @@ pub(super) fn validated_relative_segments(path: &str) -> Result<Vec<&str>> {
     Ok(segments)
 }
 
+/// Runs `work` with a file on a thread that may wait for the disk.
+async fn on_disk<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Percent-encodes a root-relative path for Selkies' `X-Upload-Path` header, keeping RFC 3986
 /// unreserved characters and `/` separators readable.
 fn percent_encode_upload_path(rel: &str) -> String {
@@ -1037,6 +1056,48 @@ mod tests {
             .with_single_cert(cert_chain, key_der)
             .expect("server cert");
         (TlsAcceptor::from(Arc::new(server_cfg)), fp)
+    }
+
+    #[tokio::test]
+    async fn a_file_goes_up_in_slices_that_are_the_whole_of_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let addr = listener.local_addr().expect("its address");
+        let server = tokio::spawn(async move {
+            let mut came = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("a request");
+                came.push(read_http1_request(&mut stream).await.expect("whole"));
+                write_http1_response(&mut stream, "200 OK", "application/json", b"{}").await;
+            }
+            came
+        });
+        let sent: Vec<u8> = (0..UPLOAD_SLICE_BYTES + 10)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        let file = std::env::temp_dir().join(format!("selkies-slices-{}", std::process::id()));
+        std::fs::write(&file, &sent).expect("written");
+        let config = ClientConfig::new(format!("http://{addr}"));
+        let http = SelkiesHttpClient::new(&config).expect("a client");
+        let done = http.upload_from("/api/upload", "trip/a.bin", &file).await;
+        let _ = std::fs::remove_file(&file);
+        done.expect("sent");
+
+        let came = server.await.expect("served");
+        let said = |nth: usize, name: &str| came[nth].headers.get(name).cloned();
+        assert_eq!(said(0, "x-upload-offset").as_deref(), Some("0"));
+        assert_eq!(
+            said(1, "x-upload-offset"),
+            Some(UPLOAD_SLICE_BYTES.to_string())
+        );
+        assert_eq!(said(0, "x-upload-id"), said(1, "x-upload-id"));
+        assert_eq!(
+            (said(0, "x-upload-final"), said(1, "x-upload-final")),
+            (None, Some("1".to_owned()))
+        );
+        let joined = [&came[0].body[..], &came[1].body[..]].concat();
+        assert!(joined == sent, "the slices are the file");
+        let missing = http.upload_from("/api/upload", "b", &file).await;
+        assert!(missing.is_err(), "a file that is gone is said");
     }
 
     #[tokio::test]
