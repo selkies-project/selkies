@@ -209,9 +209,7 @@ impl FrontController {
             id: NOTICE.to_owned(),
             level: ToastLevel::Error,
             message,
-            action: String::new(),
-            always: String::new(),
-            closable: false,
+            ..PageNotice::default()
         });
     }
 }

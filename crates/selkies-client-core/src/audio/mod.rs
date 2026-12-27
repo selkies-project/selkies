@@ -11,6 +11,7 @@ pub mod ear;
 pub mod opus;
 pub mod player;
 pub mod resample;
+mod ring;
 pub mod speakers;
 
 pub use ear::Ear;

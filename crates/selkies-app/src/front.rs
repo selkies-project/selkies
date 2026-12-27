@@ -70,10 +70,11 @@ use selkies_ui::rules::seamless_key;
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt, HomeAsk, Homes,
-    HubTab, HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo,
-    ModalKind, Opening, RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind,
-    SealSkinWorkspace, StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
+    AGENTS_NOTICE, AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt,
+    HomeAsk, Homes, HubTab, HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk,
+    MediaPlayerInfo, ModalKind, Opening, RunningSessionCard, SavedHost, SealSkinAppCard,
+    SealSkinAuthKind, SealSkinWorkspace, StatsOverlayMode, TelemetrySample, ToastLevel,
+    TransportUse, UiState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -93,6 +94,7 @@ mod palette;
 mod playing;
 mod pointer;
 mod seen;
+mod sound;
 mod tells;
 
 use playing::{Asked, FORMAT_SETTINGS};
@@ -121,6 +123,7 @@ use crate::vault::{
 };
 use prints::Said;
 
+mod agents;
 mod capture;
 mod coming;
 mod cover;
@@ -782,6 +785,8 @@ pub struct FrontController {
     saves: BTreeMap<String, PickedFile>,
     downloads: Underway,
     uploads: Underway,
+    /// Whether the agents are paused or stopped.
+    agents_held: bool,
 }
 
 impl std::fmt::Debug for FrontController {
@@ -1091,6 +1096,7 @@ impl FrontController {
             saves: BTreeMap::new(),
             downloads: Underway::new(),
             uploads: Underway::new(),
+            agents_held: false,
         };
         if !front.vault.keeps() {
             let words = front.ui.state.translator().t("client.notKept").to_owned();
@@ -2015,6 +2021,7 @@ impl FrontController {
         self.ui.state.say_lost(false);
         self.drop_offers();
         self.end_downloads();
+        self.end_agents();
         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
         self.ui.state.dashboard_open = false;
         self.ui.state.recording.active = false;
@@ -2355,6 +2362,9 @@ impl FrontController {
                 }
             }
             UiCommand::PageTool(id) => self.use_tool(&id),
+            UiCommand::UsePageNotice(id) if id == AGENTS_NOTICE => self.control_agents(false),
+            UiCommand::OtherPageNotice(id) if id == AGENTS_NOTICE => self.control_agents(true),
+            UiCommand::OtherPageNotice(_) => {}
             UiCommand::UsePageNotice(id) => self.answer_print_notice(&id, "open"),
             UiCommand::AlwaysUsePageNotice(id) => self.answer_print_notice(&id, "always"),
             UiCommand::ClosePageNotice(id) => self.answer_print_notice(&id, "later"),
@@ -2794,6 +2804,7 @@ impl FrontController {
             }
             "stream_info" => self.hear_stream_info(message),
             "display_settings" => self.hear_display_settings(message),
+            "agents" => self.hear_agents(message),
             "clipboard_files" => self.offer_copied_files(copied::copied(message)),
             "media_player" => {
                 self.ui.state.media_player = player_of(message);
@@ -3186,6 +3197,14 @@ impl FrontController {
                 picks.insert(key.to_owned(), now);
             }
         }
+        // The size of the buffer is told as the packets it asks for.
+        picks.remove(sound::BUFFER);
+        let held = settings.server_setting(sound::PACKET);
+        if let Some(packet) = self.packet_of_buffer()
+            && held.is_some_and(|held| held.value != packet)
+        {
+            picks.insert(sound::PACKET.to_owned(), packet);
+        }
         if !picks.is_empty() {
             self.send_settings(picks);
         }
@@ -3331,6 +3350,12 @@ impl FrontController {
                     self.send_control(encoder::scaling_dpi(dpi));
                 }
                 self.forward_single_setting(key, value);
+            }
+            sound::BUFFER => {
+                self.hold_buffer();
+                if let Some(packet) = self.packet_of_buffer() {
+                    self.forward_single_setting(sound::PACKET, packet);
+                }
             }
             _ => {
                 self.forward_single_setting(key, value);
@@ -3854,6 +3879,7 @@ impl FrontController {
                 );
                 self.ui.state.snapshot.transport = carrier::kind(in_use.wire);
                 self.transport_in_use = Some(in_use);
+                self.hold_buffer();
                 // Re-request seamless chop mode and panel edge when the transport reconnects.
                 if self.seamless.wanted {
                     self.ask_for_masks();
@@ -3890,6 +3916,7 @@ impl FrontController {
                 self.ui.state.settings.apply_server_settings(parsed);
                 self.say_machine();
                 self.server_said_settings();
+                self.hold_buffer();
                 if first {
                     self.send_picks();
                 }
@@ -4260,6 +4287,10 @@ impl FrontController {
         }
         if action == "midi_unavailable" {
             self.midi_unavailable();
+            return true;
+        }
+        if action == "machine_no_agent" {
+            self.say_no_agent();
             return true;
         }
         if let Some(payload) = action.strip_prefix("windows,") {

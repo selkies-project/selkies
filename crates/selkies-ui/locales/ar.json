@@ -277,6 +277,7 @@
  "notifications.interfaceNotLoaded": "تعذر تحميل واجهة الخادم. هذه هي الواجهة المعتادة.",
  "notifications.keyboardLockBlockedByShields": "تحجب Shields في Brave قفل لوحة المفاتيح، لذا فإن ضغطة واحدة على Escape تخرج من وضع الألعاب. اسمح بواجهة API للوحة المفاتيح لهذا الموقع في إعدادات بصمة Shields لتتمكن من الضغط المطوّل على Escape بدلاً من ذلك.",
  "notifications.keyboardLockUnavailable": "لا يوفر هذا المتصفح قفل لوحة المفاتيح، لذا فإن ضغطة واحدة على Escape تخرج من وضع الألعاب بدلاً من الوصول إلى الجلسة.",
+ "notifications.machineNoAgent": "لا يعمل أي وكيل ضيف في هذا الجهاز الافتراضي، لذا لا يصل إليه ما يُنسخ ولا ما يُرفع. سجّل الدخول إليه، أو ثبّت فيه spice-vdagent (virtio-win-guest-tools على Windows).",
  "notifications.poorConnection": "اتصال ضعيف",
  "notifications.switchToWebsockets": "التبديل إلى WebSockets",
  "notifications.title": "الإشعارات",

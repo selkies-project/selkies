@@ -21,6 +21,9 @@ import { PageNotices } from "@/panels/notices";
 import { usePageNotices } from "./page-notices";
 import { mountRustUi, type MountedRustUi } from "./mount";
 
+/** Where the keyboard's button starts: the interface's handle has the corner, and could not be seen under it. */
+const BESIDE_THE_HANDLE = { right: 64, bottom: 16 };
+
 /**
  * Mounts the interface and hands it the state after every render.
  * @param props `onFail` is told where it does not start.
@@ -72,7 +75,7 @@ export default function RustInterface({ onFail }: { onFail: () => void }) {
         <div id={TOUCH_GAMEPAD_HOST_DIV_ID} />
       </div>
       {/* Kept while it is not seen, so that it is where it was dragged to once the interface shuts. */}
-      <div hidden={open}><VirtualKeyboardButton /></div>
+      <div hidden={open}><VirtualKeyboardButton start={BESIDE_THE_HANDLE} /></div>
       {/* Until the interface is there to draw them. */}
       {!mounted && <PageNotices />}
     </>

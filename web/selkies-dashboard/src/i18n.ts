@@ -44,6 +44,14 @@ const tables: Record<string, Dictionary>[] = [translations];
 const plurals = new Intl.PluralRules(translations[locale] ? locale.split("_")[0] : "en");
 if (typeof document !== "undefined") document.documentElement.lang = translations[locale] ? tag : "en";
 
+/**
+ * The English text of a key, by which a reason the server gives in words is
+ * found again in the language on screen.
+ */
+export function english(key: string): string | undefined {
+    return lookup(translations.en, key);
+}
+
 /** Resolves a dotted key against a dictionary, a string or nothing. */
 function lookup(table: Dictionary, key: string): string | undefined {
     let node: unknown = table;

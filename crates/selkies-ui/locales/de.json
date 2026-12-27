@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "Die Oberfläche des Servers konnte nicht geladen werden. Dies ist die übliche.",
  "notifications.keyboardLockBlockedByShields": "Braves Shields blockieren die Tastatursperre, daher verlässt ein einzelnes Escape den Spielmodus. Erlauben Sie die Tastatur-API für diese Seite in den Fingerprinting-Einstellungen der Shields, um Escape stattdessen halten zu können.",
  "notifications.keyboardLockUnavailable": "Dieser Browser bietet keine Tastatursperre, daher verlässt ein einzelnes Escape den Spielmodus, statt die Sitzung zu erreichen.",
+ "notifications.machineNoAgent": "In dieser virtuellen Maschine läuft kein Gastagent, daher kommen Kopiertes und Uploads dort nicht an. Melden Sie sich darin an oder installieren Sie dort spice-vdagent (unter Windows virtio-win-guest-tools).",
  "notifications.poorConnection": "Schlechte Verbindung",
  "notifications.switchToWebsockets": "Zu WebSockets wechseln",
  "notifications.title": "Benachrichtigungen",

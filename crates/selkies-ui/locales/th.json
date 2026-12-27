@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "โหลดอินเทอร์เฟซของเซิร์ฟเวอร์ไม่ได้ นี่คืออินเทอร์เฟซปกติ",
  "notifications.keyboardLockBlockedByShields": "Shields ของ Brave บล็อกการล็อกแป้นพิมพ์ การกด Escape ครั้งเดียวจึงออกจากโหมดเกม อนุญาต API แป้นพิมพ์สำหรับไซต์นี้ในการควบคุมลายนิ้วมือของ Shields เพื่อให้กด Escape ค้างไว้ได้แทน",
  "notifications.keyboardLockUnavailable": "เบราว์เซอร์นี้ไม่มีการล็อกแป้นพิมพ์ การกด Escape ครั้งเดียวจึงออกจากโหมดเกมแทนที่จะส่งไปยังเซสชัน",
+ "notifications.machineNoAgent": "ไม่มีเกสต์เอเจนต์ทำงานในเครื่องเสมือนนี้ สิ่งที่คัดลอกและไฟล์ที่อัปโหลดจึงไปไม่ถึง ลงชื่อเข้าใช้เครื่องนั้น หรือติดตั้ง spice-vdagent ในเครื่อง (virtio-win-guest-tools บน Windows)",
  "notifications.poorConnection": "การเชื่อมต่อไม่ดี",
  "notifications.switchToWebsockets": "สลับไปใช้ WebSockets",
  "notifications.title": "การแจ้งเตือน",

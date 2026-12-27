@@ -47,7 +47,8 @@
  * `mk_access,0|1`, `command_error,text`, the apps panel's `apps_job,{json}` and
  * `apps_state,{json}` (`lib/app-commands.ts`), `auth_success,{json}` /
  * `role_update,{json}`, `resolution,WxH`, `video_declined,mime`,
- * `capture_demand,<subject>,0|1`, `midi_unavailable` (`lib/midi.ts`), the `pointer,` echo trackpad mode asks
+ * `capture_demand,<subject>,0|1`, `midi_unavailable` (`lib/midi.ts`),
+ * `machine_no_agent` (`lib/machine-trouble.ts`), the `pointer,` echo trackpad mode asks
  * for with `_pointer_echo,0|1`, and the `caret,` a session reports to
  * place the IME's composition, lib/input.ts).
  *
@@ -142,7 +143,7 @@ import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createPathSilence, packetsHeard, PATH_LOOK_MS } from './lib/path-silence.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
-import { machineTroubleOf, showMachineTrouble } from './lib/machine-trouble.ts';
+import { machineTroubleOf, sayNoAgent, showMachineTrouble } from './lib/machine-trouble.ts';
 import { errorName, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
@@ -4184,6 +4185,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 				if (action === 'midi_unavailable') {
 					midi.unavailable();
+					return;
+				}
+				if (action === 'machine_no_agent') {
+					sayNoAgent();
 					return;
 				}
 				if (action.startsWith('video_declined,')) {

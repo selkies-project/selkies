@@ -1087,6 +1087,12 @@ impl InputDriver {
     }
 
     async fn handle(&mut self, event: InputEvent) -> Result<(), String> {
+        if let InputEvent::Key { pressed: true, .. }
+        | InputEvent::PointerButton { pressed: true, .. } = event
+            && let Some(agent) = self.agent.as_ref()
+        {
+            agent.used();
+        }
         match event {
             InputEvent::Key {
                 console,

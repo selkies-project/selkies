@@ -106,6 +106,10 @@ D-Bus connection it already has, so there is no socket to protect: whoever may
 connect to QEMU's display may speak to the agent, and nobody else. With libvirt
 it is the `<channel type='dbus'>` of [Mode 2](#mode-2-libvirt-or-a-dbus-daemon-message-bus---dbus-addr).
 
+Where no agent comes within two minutes of the first key or click in the guest,
+the page and the native client say so at the next copy, and an upload is refused
+with the same words. An agent also comes only once somebody has signed in.
+
 - **Clipboard:** a copy goes as text, else as one picture, of up to 64 MiB.
   `SELKIES_ENABLE_CLIPBOARD` and `SELKIES_ENABLE_BINARY_CLIPBOARD` decide what
   crosses between the page and the guest, and `--no-clipboard` turns it off.

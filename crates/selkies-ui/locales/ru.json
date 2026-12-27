@@ -275,6 +275,7 @@
  "notifications.interfaceNotLoaded": "Интерфейс сервера не загрузился. Это обычный интерфейс.",
  "notifications.keyboardLockBlockedByShields": "Shields в Brave блокируют блокировку клавиатуры, поэтому одно нажатие Escape выходит из игрового режима. Разрешите API клавиатуры для этого сайта в настройках защиты от отпечатков Shields, чтобы удерживать Escape.",
  "notifications.keyboardLockUnavailable": "Этот браузер не поддерживает блокировку клавиатуры, поэтому одно нажатие Escape выходит из игрового режима, а не доходит до сеанса.",
+ "notifications.machineNoAgent": "В этой виртуальной машине не работает гостевой агент, поэтому скопированное и отправленные файлы до неё не доходят. Войдите в неё или установите в ней spice-vdagent (в Windows — virtio-win-guest-tools).",
  "notifications.poorConnection": "Плохое соединение",
  "notifications.switchToWebsockets": "Переключиться на WebSockets",
  "notifications.title": "Уведомления",

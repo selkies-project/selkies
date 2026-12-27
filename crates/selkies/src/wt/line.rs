@@ -18,6 +18,7 @@
 //! network, and the path's silence alone does not either. A client without a line is waited for as
 //! QUIC waits.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,8 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use log::debug;
-use tokio::sync::watch;
+use parking_lot::Mutex;
+use tokio::sync::{Notify, watch};
 use tokio_websockets::Message;
 
 use super::WebTransport;
@@ -47,6 +49,9 @@ const BEAT: Duration = Duration::from_secs(30);
 /// asked meanwhile.
 const ANSWERS_IN: Duration = Duration::from_millis(500);
 const ASKED_EVERY: Duration = Duration::from_millis(100);
+/// The sockets one session may hold: its line, and the next of a client that moved to another
+/// network, whose last one ends only once somebody finds out.
+const LINES_MAX: usize = 2;
 
 /// The line of one session, as the session holds it.
 #[derive(Debug, Default)]
@@ -55,9 +60,29 @@ pub struct Line {
     ended: watch::Sender<Option<f64>>,
     /// The same, once the session was cut for it.
     cut: OnceLock<f64>,
+    /// What each socket that is the line now is told to go by, the oldest first.
+    held: Mutex<VecDeque<Arc<Notify>>>,
 }
 
 impl Line {
+    /// Take a socket in, the oldest going where there are too many: what it is told to go by.
+    fn take(&self) -> Arc<Notify> {
+        let goes = Arc::new(Notify::new());
+        let mut held = self.held.lock();
+        held.push_back(goes.clone());
+        if held.len() > LINES_MAX
+            && let Some(oldest) = held.pop_front()
+        {
+            oldest.notify_one();
+        }
+        goes
+    }
+
+    #[cfg(test)]
+    pub fn ended(&self) -> Option<f64> {
+        *self.ended.borrow()
+    }
+
     /// When the client left, once the session was cut for the line's end.
     pub fn cut_at(&self) -> Option<f64> {
         self.cut.get().copied()
@@ -91,11 +116,28 @@ pub async fn open(
         .on_upgrade(move |socket| hold(socket, line))
 }
 
-/// Keep `socket` until its session is over, and tell the session if it ends first.
+/// Keep `socket` until its session is over or holds newer ones enough, and tell the session if it
+/// ends first.
 async fn hold(mut socket: WebSocket, line: Weak<Line>) {
-    let Some(mut session) = line.upgrade().map(|line| line.ended.subscribe()) else {
+    let held = line
+        .upgrade()
+        .map(|line| (line.ended.subscribe(), line.take()));
+    let Some((mut session, goes)) = held else {
         return;
     };
+    kept(&mut socket, &line, &mut session, &goes).await;
+    if let Some(line) = line.upgrade() {
+        line.held.lock().retain(|held| !Arc::ptr_eq(held, &goes));
+    }
+}
+
+/// [`hold`]'s waiting.
+async fn kept(
+    socket: &mut WebSocket,
+    line: &Weak<Line>,
+    session: &mut watch::Receiver<Option<f64>>,
+    goes: &Notify,
+) {
     let mut beat = tokio::time::interval(BEAT);
     let mut answered = true;
     loop {
@@ -116,6 +158,10 @@ async fn hold(mut socket: WebSocket, line: Weak<Line>) {
                 let _ = tokio::time::timeout(ANSWERS_IN, socket.close()).await;
                 return;
             },
+            () = goes.notified() => {
+                let _ = tokio::time::timeout(ANSWERS_IN, socket.close()).await;
+                return;
+            }
             _ = beat.tick() => {
                 // A line cut without a word says nothing of the session.
                 if !std::mem::take(&mut answered) {

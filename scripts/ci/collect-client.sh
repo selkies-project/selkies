@@ -12,7 +12,8 @@
 # Usage: collect-client.sh <folder of artifacts> <release folder> <version>
 #   CLIENT_LINUX    how the jobs of client.yaml ended that lint, test, build, and
 #   CLIENT_WINDOWS  try the client on that system
-#   CLIENT_MACOS    how client-macos.yaml ended with `programs`
+#   CLIENT_MACOS    how client-macos.yaml ended with `programs`, and for a release
+#                   its tests too, which may wait long for a Mac
 #   CLIENT_ANDROID  how the signing ended. A package that is not there was not
 #                   signed for want of the key, which is said and is no failure
 #   Each is `success`, `skipped` where nothing of the client changed, or a failure.

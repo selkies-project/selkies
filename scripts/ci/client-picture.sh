@@ -91,12 +91,12 @@ if [ "${WHAT}" = fields ]; then
 fi
 
 if [ "${WHAT}" = button ]; then
-    rows 0 "$((height / 2))" 8 | awk '
+    rows 0 "$((height / 2))" 8 | awk -v least="$((width / 90))" '
         $3 > 170 && $4 < 100 && $5 > 60 && $5 < 160 { many[$1]++; sum[$1] += $2; if (many[$1] > most) most = many[$1] }
         { last = $1 }
         END {
             for (y = 0; y <= last; y += 8) {
-                if (most > 20 && many[y] * 2 >= most) { n++; down += y; across += sum[y] / many[y] } else if (n) break
+                if (most > least && many[y] * 2 >= most) { n++; down += y; across += sum[y] / many[y] } else if (n) break
             }
             if (n) print int(across / n), int(down / n)
         }'

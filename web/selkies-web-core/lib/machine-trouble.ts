@@ -10,6 +10,7 @@
  * `machine_trouble` of its settings: a viewer's page says it too, so the
  * machine, its address, and its certificate stand in the server's log. A test
  * beside the server's words (`crates/selkies/src/remote/mod.rs`) reads these.
+ * And what the page says of a virtual machine without a guest agent.
  * @module
  */
 
@@ -54,4 +55,17 @@ export function showMachineTrouble(status: HTMLElement, trouble: string, connect
     status.append(' ', button);
   }
   status.classList.remove('hidden');
+}
+
+let toldOfAgent = false;
+
+/**
+ * Says that a copy did not reach the virtual machine, as no guest agent runs in
+ * it (the server's `machine_no_agent`): once, however often its user copies.
+ */
+export function sayNoAgent(): void {
+  if (toldOfAgent) return;
+  toldOfAgent = true;
+  const payload = { status: 'warning', fileName: 'machine', code: 'machineNoAgent' };
+  window.postMessage({ type: 'fileUpload', payload }, window.location.origin);
 }

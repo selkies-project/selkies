@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "The server's interface did not load. This is the usual one.",
  "notifications.keyboardLockBlockedByShields": "Brave's Shields block the keyboard lock, so a single Escape leaves gaming mode. Allow the keyboard API for this site under the Shields fingerprinting controls to hold Escape instead.",
  "notifications.keyboardLockUnavailable": "This browser offers no keyboard lock, so a single Escape leaves gaming mode instead of reaching the session.",
+ "notifications.machineNoAgent": "No guest agent runs in this virtual machine, so copies and uploads do not reach it. Sign in to it, or install spice-vdagent there (virtio-win-guest-tools on Windows).",
  "notifications.poorConnection": "Poor connection",
  "notifications.switchToWebsockets": "Switch to WebSockets",
  "notifications.title": "Notifications",

@@ -516,9 +516,15 @@ impl Painter<'_> {
                 self.write(foot, body, Face::MonoBold, ink, TextAlign::Left, value);
             }
             What::Line { value, good } => {
-                let name = font::measure_text(Face::Regular, body, &node.name)
-                    .0
-                    .min(rect[2] * 0.6);
+                let folded = Flow::is_folded(look, node, rect[2]);
+                let whole = rect;
+                let half = [rect[0], rect[1], rect[2], rect[3] * 0.5];
+                let rect = if folded { half } else { rect };
+                let name = if folded {
+                    rect[2]
+                } else {
+                    font::measure_text(Face::Regular, body, &node.name).0
+                };
                 let left = self.cut(rect, 0.0, name);
                 self.write(
                     left,
@@ -529,6 +535,12 @@ impl Painter<'_> {
                     &node.name,
                 );
                 let mark = if good.is_some() { look.px(14.0) } else { 0.0 };
+                let (rect, name) = if folded {
+                    let below = [whole[0], whole[1] + half[3], whole[2], half[3]];
+                    (below, -look.gap())
+                } else {
+                    (rect, name)
+                };
                 let right = self.cut(rect, name + look.gap(), rect[2] - name - look.gap() - mark);
                 self.write(
                     right,
@@ -1306,12 +1318,23 @@ impl Painter<'_> {
         let to = |end: usize| {
             font::measure_text(Face::Regular, size, &covered(&text[..end.min(text.len())])).0
         };
-        let x = to(*caret) + font::measure_text(Face::Regular, size, composing).0;
-        // A text longer than its field is moved so that the caret shows.
-        let shift = (x - inner[2] + 2.0).max(0.0);
+        let all = font::measure_text(Face::Regular, size, &shown).0;
+        let from_right = font::reads_from_right(&shown);
+        // Where a place in the text is seen, by the width of what is read before it.
+        let along = |read: f32| if from_right { all - read } else { read };
+        let read = to(*caret) + font::measure_text(Face::Regular, size, composing).0;
+        let x = along(read);
+        // Where the interface is read from the right its text is too, as long as it fits. A text longer
+        // than its field is moved so that the caret shows.
+        let shift = if self.is_rtl() && all + 2.0 <= inner[2] {
+            all + 2.0 - inner[2]
+        } else {
+            (x - inner[2] + 2.0).max(0.0)
+        };
         self.canvas.push_clip(inner);
         if caret != anchor {
-            let (a, b) = (to(*caret.min(anchor)), to(*caret.max(anchor)));
+            let ends = [caret, anchor].map(|end| along(to(*end)));
+            let (a, b) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
             self.canvas.fill_rect(
                 [
                     inner[0] + a - shift,
@@ -1332,9 +1355,10 @@ impl Painter<'_> {
             &shown,
         );
         if !composing.is_empty() {
-            let from = to(*caret);
+            let from = along(to(*caret)).min(x);
+            let wide = read - to(*caret);
             self.canvas
-                .hairline_h(inner[0] + from - shift, y + high, x - from, p.accent);
+                .hairline_h(inner[0] + from - shift, y + high, wide, p.accent);
         }
         self.canvas
             .fill_rect([inner[0] + x - shift, y, 1.5, high], p.accent);
@@ -1375,8 +1399,11 @@ impl Painter<'_> {
         let right = if tile {
             look.px(12.0)
         } else {
-            look.px(12.0)
-                + (look.px(112.0) + look.gap()) * f32::from(u8::from(!is_plain(node, item)))
+            let buttons = match node.width {
+                Width::Own(taken) => taken,
+                _ => 0.0,
+            };
+            look.px(12.0) + buttons
         };
         let words = self.cut(rect, left, rect[2] - left - right);
         let middle = rect[1] + head * 0.5;
@@ -1468,11 +1495,6 @@ impl Painter<'_> {
             }
         }
     }
-}
-
-/// Whether nothing stands at the end of a row.
-fn is_plain(node: &Node, _item: &Placed) -> bool {
-    !matches!(node.what, What::Item { tile: false, .. }) || node.id.starts_with("app:")
 }
 
 /// The track of a slider that is `rect`: where a pointer's place is read against.

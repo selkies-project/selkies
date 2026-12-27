@@ -250,6 +250,15 @@ pub fn set_base_direction(from_right: bool) {
     BASE_FROM_RIGHT.store(from_right, Ordering::Relaxed);
 }
 
+/// Whether a text begins with a letter that is written from the right.
+pub fn reads_from_right(text: &str) -> bool {
+    use unicode_bidi::BidiClass::{AL, L, R};
+    let mut classes = text.chars().map(unicode_bidi::bidi_class);
+    classes
+        .find(|class| matches!(class, AL | L | R))
+        .is_some_and(|class| class != L)
+}
+
 /// The pieces of a line from left to right as they are seen.
 pub fn pieces(line: &str) -> Vec<Piece<'_>> {
     if line.chars().all(stands_alone) {

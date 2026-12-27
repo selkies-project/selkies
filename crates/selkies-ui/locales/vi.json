@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "Không tải được giao diện của máy chủ. Đây là giao diện thông thường.",
  "notifications.keyboardLockBlockedByShields": "Shields của Brave chặn khóa bàn phím, nên chỉ một lần nhấn Escape sẽ thoát chế độ chơi game. Hãy cho phép API bàn phím cho trang này trong phần kiểm soát dấu vân tay của Shields để có thể giữ Escape.",
  "notifications.keyboardLockUnavailable": "Trình duyệt này không có khóa bàn phím, nên chỉ một lần nhấn Escape sẽ thoát chế độ chơi game thay vì đến phiên làm việc.",
+ "notifications.machineNoAgent": "Không có tác nhân khách nào đang chạy trong máy ảo này, nên nội dung sao chép và tệp tải lên không đến được đó. Hãy đăng nhập vào máy ảo hoặc cài spice-vdagent trong đó (virtio-win-guest-tools trên Windows).",
  "notifications.poorConnection": "Kết nối kém",
  "notifications.switchToWebsockets": "Chuyển sang WebSockets",
  "notifications.title": "Thông báo",

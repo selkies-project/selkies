@@ -5,13 +5,13 @@
  */
 
 //! Takes the sound off the connection: decodes each packet as it arrives, on the connection's
-//! thread, and keeps it for the device ([`Player`]). Neither the windows nor the device's own
-//! thread wait for a decoder.
+//! thread, and hands it to the device's ([`Player`]) in a ring. The device's thread waits for
+//! nothing: neither for a decoder nor for a lock that another thread has.
 //!
 //! Where a packet names its time and some before it never came, the decoder makes up for them.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 
 use super::opus::{OPUS_MAX_FRAME_SAMPLES, OPUS_SAMPLE_RATE, OpusAudioDecoder};
 use super::player::{Player, PlayerStats, SoundPath};
+use super::ring::{Ring, Word};
 use crate::types::{AudioPacket, PathPacingHint, Result};
 
 /// How long a word of the server on the path holds.
@@ -31,22 +32,89 @@ const UNTOLD: u32 = 50;
 /// A picked reserve up to a packet's length is the packet's.
 const LEAST_PICK_MS: f64 = 10.0;
 
+/// A longer reserve than the packet's is the player's own to keep, 0 where it is the packet's.
+fn reserve_of(ms: f64) -> usize {
+    if ms > LEAST_PICK_MS {
+        ms.min(1000.0) as usize
+    } else {
+        0
+    }
+}
+
 /// What takes the sound of a session. A copy is the same one.
 #[derive(Clone, Default)]
 pub struct Ear(Arc<Shared>);
 
 impl std::fmt::Debug for Ear {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Ear").field("stats", &self.stats()).finish()
+        f.debug_struct("Ear")
+            .field("channels", &self.channels())
+            .field("packet", &self.packet())
+            .finish_non_exhaustive()
     }
 }
 
 #[derive(Default)]
 struct Shared {
+    /// Whoever has this is the one that writes the ring.
     hearing: Mutex<Hearing>,
-    player: Mutex<Option<Player>>,
+    ring: Ring,
+    /// The device's, which only tries for it. Another takes it where the ring is full, since no
+    /// device plays then.
+    device: Mutex<Device>,
+    /// The channels of the sound there is, or 0, and the samples per channel of a packet.
+    channels: AtomicUsize,
+    packet: AtomicUsize,
     /// Whether sound came, until somebody was told.
     came: AtomicBool,
+}
+
+/// The player, and what it is told, at its device's side of the ring.
+#[derive(Default)]
+struct Device {
+    player: Option<Player>,
+    samples: Vec<f32>,
+}
+
+impl Device {
+    fn hear(&mut self, ring: &Ring) {
+        while let Some(word) = ring.take(&mut self.samples) {
+            if let Word::Begin(channels) = word {
+                self.player = (channels > 0).then(|| Player::new(channels));
+            }
+            let Some(player) = &mut self.player else {
+                continue;
+            };
+            match word {
+                Word::Begin(_) => {}
+                Word::Pick(ms) => player.pick(ms),
+                Word::Fill => player.fill(&self.samples),
+                Word::Packet(path, ends) => {
+                    player.follow(path);
+                    player.push(&self.samples, ends);
+                }
+                Word::Empty(path, ends) => {
+                    player.follow(path);
+                    if ends {
+                        player.quiet();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Shared {
+    /// Tells the player, in the order of what it was told before.
+    fn tell(&self, word: Word, samples: &[f32]) {
+        if self.ring.write(word, samples) {
+            return;
+        }
+        self.device.lock().hear(&self.ring);
+        if !self.ring.write(word, samples) {
+            log::debug!(target: "audio", "{} samples are too many for a packet", samples.len());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -62,7 +130,9 @@ struct Hearing {
     due: Option<u32>,
     starved: Option<Instant>,
     narrowed: Option<Instant>,
+    /// The reserve the server has clients hold, and the one the user picked instead.
     pick: usize,
+    own: Option<usize>,
 }
 
 impl Ear {
@@ -80,14 +150,23 @@ impl Ear {
         }
         if let Some(reserve) = number("audio_target_buffer_ms") {
             // A longer reserve than the packet's is this player's own to keep.
-            hearing.pick = if reserve > LEAST_PICK_MS {
-                reserve.min(1000.0) as usize
-            } else {
-                0
-            };
-            if let Some(player) = self.0.player.lock().as_mut() {
-                player.pick(hearing.pick);
-            }
+            hearing.pick = reserve_of(reserve);
+            self.hold(&hearing);
+        }
+    }
+
+    /// Takes the reserve the user picked, in milliseconds, which goes before the server's until the
+    /// session ends; without one it is the server's again.
+    pub fn choose(&self, reserve: Option<f64>) {
+        let mut hearing = self.0.hearing.lock();
+        hearing.own = reserve.map(reserve_of);
+        self.hold(&hearing);
+    }
+
+    fn hold(&self, hearing: &Hearing) {
+        if self.channels().is_some() {
+            let least = hearing.own.unwrap_or(hearing.pick);
+            self.0.tell(Word::Pick(least), &[]);
         }
     }
 
@@ -104,9 +183,11 @@ impl Ear {
                 None
             }
         };
-        let mut player = Player::new(channels.into());
-        player.pick(hearing.pick);
-        *self.0.player.lock() = Some(player);
+        let count = usize::from(channels);
+        self.0.tell(Word::Begin(count), &[]);
+        self.0.channels.store(count, Ordering::Relaxed);
+        self.0.packet.store(0, Ordering::Relaxed);
+        self.hold(hearing);
         log::debug!(target: "audio", "the sound has {channels} channels");
     }
 
@@ -123,12 +204,7 @@ impl Ear {
         }
         let path = hearing.path(Instant::now());
         if packet.data.is_empty() {
-            if let Some(player) = self.0.player.lock().as_mut() {
-                player.follow(path);
-                if packet.quiet {
-                    player.quiet();
-                }
-            }
+            self.0.tell(Word::Empty(path, packet.quiet), &[]);
             // What comes next begins anew, however long after.
             hearing.due = None;
             return;
@@ -143,10 +219,8 @@ impl Ear {
         } else {
             0
         };
-        if made_up > 0
-            && let Some(player) = self.0.player.lock().as_mut()
-        {
-            player.fill(&hearing.pcm[..made_up]);
+        if made_up > 0 {
+            self.0.tell(Word::Fill, &hearing.pcm[..made_up]);
         }
         let decoded = if packet.pcm {
             hearing.is_stale = true;
@@ -172,9 +246,10 @@ impl Ear {
         if packet.quiet {
             hearing.due = None;
         }
-        if let Some(player) = self.0.player.lock().as_mut() {
-            player.follow(path);
-            player.push(&hearing.pcm[..count], packet.quiet);
+        self.0
+            .tell(Word::Packet(path, packet.quiet), &hearing.pcm[..count]);
+        if samples > 0 {
+            self.0.packet.store(count / channels, Ordering::Relaxed);
         }
         self.0.came.store(true, Ordering::Relaxed);
     }
@@ -193,8 +268,11 @@ impl Ear {
 
     /// The session is over, or another begins.
     pub fn reset(&self) {
-        *self.0.hearing.lock() = Hearing::default();
-        *self.0.player.lock() = None;
+        let mut hearing = self.0.hearing.lock();
+        *hearing = Hearing::default();
+        self.0.channels.store(0, Ordering::Relaxed);
+        self.0.packet.store(0, Ordering::Relaxed);
+        self.0.tell(Word::Begin(0), &[]);
         self.0.came.store(false, Ordering::Relaxed);
     }
 
@@ -204,20 +282,32 @@ impl Ear {
         self.0.came.swap(false, Ordering::Relaxed)
     }
 
-    /// The figures of what is held.
+    /// The channels of the sound, once there is one.
+    #[must_use]
+    pub fn channels(&self) -> Option<usize> {
+        Some(self.0.channels.load(Ordering::Relaxed)).filter(|channels| *channels > 0)
+    }
+
+    /// The samples per channel of a packet, 0 before the first.
+    #[must_use]
+    pub fn packet(&self) -> usize {
+        self.0.packet.load(Ordering::Relaxed)
+    }
+
+    /// The figures of what is held, for who stands in for the device ([`Self::play`]).
     #[must_use]
     pub fn stats(&self) -> PlayerStats {
-        self.0
-            .player
-            .lock()
-            .as_ref()
-            .map(Player::stats)
-            .unwrap_or_default()
+        self.play(|player| player.map(|player| player.stats()).unwrap_or_default())
     }
 
     /// The device takes sound: `play` is given the player, or nothing where there is no sound yet.
+    /// It is for the device's thread alone, which waits for nobody here.
     pub fn play<R>(&self, play: impl FnOnce(Option<&mut Player>) -> R) -> R {
-        play(self.0.player.lock().as_mut())
+        let Some(mut device) = self.0.device.try_lock() else {
+            return play(None);
+        };
+        device.hear(&self.0.ring);
+        play(device.player.as_mut())
     }
 }
 
@@ -365,6 +455,36 @@ mod tests {
         assert_eq!(ear.play(|p| p.map(|p| p.channels())), Some(2));
         ear.told(&settings(6));
         assert_eq!(ear.play(|p| p.map(|p| p.channels())), Some(6));
+        assert_eq!(ear.channels(), Some(6));
+    }
+
+    #[test]
+    fn a_sound_no_device_takes_is_bounded_and_begins_at_its_end() {
+        let ear = Ear::default();
+        ear.told(&settings(2));
+        for n in 0..3000 {
+            let sample = (n as f32 / 3000.0).to_le_bytes();
+            ear.hear(&packet(sample.repeat(960), None, true));
+        }
+        assert_eq!((ear.channels(), ear.packet()), (Some(2), 480));
+        assert!(ear.stats().held <= 110, "{:?}", ear.stats());
+        assert!(pull(&ear, 480)[900] > 0.99, "the newest of 30 s");
+        ear.reset();
+        assert_eq!((ear.channels(), ear.packet()), (None, 0));
+        assert_eq!(ear.stats(), PlayerStats::default());
+    }
+
+    #[test]
+    fn a_device_waits_for_nobody() {
+        let ear = Ear::default();
+        ear.told(&settings(2));
+        ear.hear(&packet(0.5f32.to_le_bytes().repeat(1920), None, true));
+        let hearing = ear.0.hearing.lock();
+        assert!(ear.play(|player| player.is_some()), "a packet is decoded");
+        drop(hearing);
+        let device = ear.0.device.lock();
+        assert!(!ear.play(|player| player.is_some()));
+        drop(device);
     }
 
     #[test]
@@ -377,5 +497,21 @@ mod tests {
         held.insert("audio_target_buffer_ms".to_owned(), json!({"value": "2.5"}));
         ear.told(&held);
         assert_eq!(ear.stats().reserve, 10);
+    }
+
+    #[test]
+    fn what_the_user_picked_goes_before_the_servers() {
+        let ear = Ear::default();
+        ear.choose(Some(80.0));
+        let mut held = settings(2);
+        held.insert("audio_target_buffer_ms".to_owned(), json!({"value": "40"}));
+        ear.told(&held);
+        assert_eq!(ear.stats().reserve, 80, "picked before the sound began");
+        ear.told(&held);
+        assert_eq!(ear.stats().reserve, 80, "the server repeats its own");
+        ear.choose(Some(5.0));
+        assert_eq!(ear.stats().reserve, 10, "the packet's");
+        ear.choose(None);
+        assert_eq!(ear.stats().reserve, 40);
     }
 }

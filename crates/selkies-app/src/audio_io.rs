@@ -40,12 +40,23 @@ use crate::sound_session::SoundSession;
 /// What Linux's devices are asked to take at a time: left to themselves some take 100 ms.
 #[cfg(not(target_family = "wasm"))]
 const LINUX_PERIOD: u32 = OPUS_SAMPLE_RATE / 100;
+/// The least they are asked for, where the packets are as short.
+#[cfg(not(target_family = "wasm"))]
+const LINUX_PERIOD_MIN: u32 = OPUS_SAMPLE_RATE / 400;
 /// The most they are asked for once they ran dry with less.
 #[cfg(not(target_family = "wasm"))]
 const LINUX_PERIOD_MAX: u32 = 4 * LINUX_PERIOD;
 /// How much of the full level the sound gets louder or quieter by with each frame: a step is heard
 /// as a click, and 2 ms are not.
 const GLIDE: f32 = 500.0 / OPUS_SAMPLE_RATE as f32;
+
+/// What Linux's device is asked to take at a time for packets of so many samples: no more than one,
+/// since a longer turn holds as much sound as the short packets were picked to save.
+#[cfg(not(target_family = "wasm"))]
+fn period_for(packet: usize) -> u32 {
+    let packet = u32::try_from(packet).unwrap_or(LINUX_PERIOD);
+    packet.clamp(LINUX_PERIOD_MIN, LINUX_PERIOD)
+}
 
 /// How loud the session is wanted, as the bits of an `f32`.
 struct Level(AtomicU32);
@@ -147,6 +158,9 @@ pub struct AudioEngine {
     /// What Linux's device is asked to take at a time in this session.
     #[cfg(not(target_family = "wasm"))]
     period: u32,
+    /// What its packets ask for ([`period_for`]); one that ran dry with that takes more.
+    #[cfg(not(target_family = "wasm"))]
+    period_asked: u32,
     #[cfg(not(target_family = "wasm"))]
     input: InUse<Stream>,
     /// Why no output is open, until somebody was told ([`Self::take_silence`]).
@@ -204,6 +218,8 @@ impl AudioEngine {
             channels: 2,
             #[cfg(not(target_family = "wasm"))]
             period: LINUX_PERIOD,
+            #[cfg(not(target_family = "wasm"))]
+            period_asked: LINUX_PERIOD,
             #[cfg(not(target_family = "wasm"))]
             input: InUse::default(),
             silence: None,
@@ -301,14 +317,23 @@ impl AudioEngine {
         if !in_session {
             self.output.close();
             self.input.close();
-            self.period = LINUX_PERIOD;
+            (self.period, self.period_asked) = (LINUX_PERIOD, LINUX_PERIOD);
             return changed;
         }
         #[cfg(target_os = "ios")]
         self.session.fit(self.mic_tx.is_some());
-        let channels = self.ear.play(|player| player.map(|p| p.channels()));
-        let channels = channels.unwrap_or(self.channels);
+        let channels = self.ear.channels().unwrap_or(self.channels);
+        let packet = self.ear.packet();
         if std::mem::replace(&mut self.channels, channels) != channels {
+            self.output.close();
+        }
+        let asked = if cfg!(target_os = "linux") && packet > 0 {
+            period_for(packet)
+        } else {
+            self.period_asked
+        };
+        if std::mem::replace(&mut self.period_asked, asked) != asked {
+            self.period = asked;
             self.output.close();
         }
         let period = if self.output.is_dry() {
@@ -741,6 +766,12 @@ mod tests {
         let mut out = vec![9.0; 16];
         Render::new(ear, Arc::clone(&engine.level), 44_100, 2).play(&mut out);
         assert_eq!(out, [0.0; 16], "without a session");
+    }
+
+    #[test]
+    fn a_device_takes_no_more_at_a_time_than_short_packets_bring() {
+        assert_eq!([120, 240, 480, 960].map(period_for), [120, 240, 480, 480]);
+        assert_eq!(period_for(60), 120);
     }
 
     #[test]

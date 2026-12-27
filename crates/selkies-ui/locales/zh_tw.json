@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "伺服器的介面無法載入，這是一般介面。",
  "notifications.keyboardLockBlockedByShields": "Brave 瀏覽器的防護（Shields）功能封鎖了鍵盤鎖定，導致按一下 Escape 鍵就會退出遊戲模式。需要在 Brave 防護（Shields）的「指紋追蹤保護」設定中允許該網站使用鍵盤 API，以便改為「長按 Escape 鍵」。",
  "notifications.keyboardLockUnavailable": "此瀏覽器不支援鍵盤鎖定，按 Esc 鍵會退出遊戲模式，而不是回到工作階段。",
+ "notifications.machineNoAgent": "此虛擬機器中沒有執行客體代理程式，因此複製的內容和上傳的檔案無法送達。請登入該虛擬機器，或在其中安裝 spice-vdagent（Windows 上為 virtio-win-guest-tools）。",
  "notifications.poorConnection": "網路連線不佳",
  "notifications.switchToWebsockets": "切換至 WebSockets",
  "notifications.title": "通知",

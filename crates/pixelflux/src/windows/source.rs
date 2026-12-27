@@ -24,7 +24,7 @@ use super::gdi::Gdi;
 use super::monitors::{self, Monitor};
 use super::secure::{Order, secure};
 use super::stage::{Reads, Stage};
-use super::wgc::Wgc;
+use super::wgc::{self, Wgc};
 use crate::CaptureSettings;
 use crate::capturer::adapters::{Wanted, choose};
 use crate::capturer::fit::{Geometry, Size, fit};
@@ -199,7 +199,7 @@ impl Source {
         let named = std::env::var("PIXELFLUX_WINDOWS_CAPTURE").unwrap_or_default();
         for way in ways(&named, skipped) {
             let name = match way {
-                Way::Wgc => "Windows.Graphics.Capture",
+                Way::Wgc => wgc::PATH,
                 Way::Dda => "Desktop Duplication",
                 Way::Gdi => "GDI",
             };
@@ -398,6 +398,11 @@ impl Source {
             self.factory = Some(adapters::factory().map_err(Lost::source)?);
             if self.white.is_some() != hdr_white(&adapters::list(), &self.monitor).is_some() {
                 return Err(Lost::source("the monitor's HDR was switched"));
+            }
+            // The displays were arranged anew. The monitor may have been elsewhere since the last look
+            // and be back, and this capture can go on showing the place in between.
+            if self.capturer.facts().path == wgc::PATH {
+                return Err(Lost::source("the displays were arranged anew"));
             }
         }
         if let Some(white) = self.white

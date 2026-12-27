@@ -561,6 +561,7 @@ export class CoreBridge {
         this.copy(`${shareablePageURL()}#${word('slot')}`);
         break;
       case 'use_page_notice': this.session?.notices.use(stringOr(data) ?? ''); break;
+      case 'other_page_notice': this.session?.notices.other(stringOr(data) ?? ''); break;
       case 'close_page_notice': this.session?.notices.close(stringOr(data) ?? ''); break;
       case 'page_tool':
         if (!session) break;

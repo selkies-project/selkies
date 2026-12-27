@@ -26,6 +26,7 @@ const LEVELS: Readonly<Record<string, WasmPageNotice['level']>> = { success: 'su
 export interface PageNotices {
   list: WasmPageNotice[];
   use: (id: string) => void;
+  other: (id: string) => void;
   close: (id: string) => void;
 }
 
@@ -50,24 +51,41 @@ function linkOf(node: React.ReactNode): { name: string; href: string } | null {
 
 const shown = (node: ToastT['title']): React.ReactNode => (typeof node === 'function' ? node() : node);
 
-/** One toast in words, with what its button does. */
-function read(one: ToastT): WasmPageNotice & { run: () => void } {
+/** A button of a toast, where it is one of words. */
+type Labelled = { label: React.ReactNode; onClick?: unknown };
+const buttonOf = (node: ToastT['action']): Labelled | null => (node && typeof node === 'object' && 'label' in node ? node : null);
+
+/**
+ * Presses a button of a toast as the toaster does.
+ * @returns Whether the toast is to stay, as its button may say.
+ */
+function pressed(button: Labelled | null): boolean {
+  if (typeof button?.onClick !== 'function') return false;
+  const event = new MouseEvent('click', { cancelable: true });
+  Reflect.apply(button.onClick, undefined, [event]);
+  return event.defaultPrevented;
+}
+
+/** One toast in words, with what its buttons do, each of which says whether the toast stays. */
+function read(one: ToastT): WasmPageNotice & { run: () => boolean; runOther: () => boolean } {
   const title = shown(one.title);
   const link = linkOf(title);
   const words = link ? textOf(title).replace(link.name, '').trim() : textOf(title);
-  const action = one.action && typeof one.action === 'object' && 'label' in one.action ? one.action : null;
-  const press: unknown = action?.onClick;
+  const [action, other] = [buttonOf(one.action), buttonOf(one.cancel)];
   return {
     id: String(one.id),
     level: LEVELS[one.type ?? ''] ?? 'info',
     message: [words, textOf(shown(one.description))].filter(Boolean).join(': '),
     action: link?.name ?? (action ? textOf(action.label) : ''),
+    other: other ? textOf(other.label) : '',
     closable: one.dismissible !== false && one.type !== 'loading',
     run: () => {
-      if (link) window.open(link.href, '_blank', 'noopener');
-      // It was not pressed with an event of React's to hand on, and none of the page's reads one.
-      else if (typeof press === 'function') Reflect.apply(press, undefined, []);
+      if (!link) return pressed(action);
+      window.open(link.href, '_blank', 'noopener');
+      return false;
     },
+    // One that stands is taken away by what raised it alone.
+    runOther: () => pressed(other) || one.duration === Infinity,
   };
 }
 
@@ -101,10 +119,12 @@ export function usePageNotices(drawn: boolean): PageNotices {
 
   const words = React.useMemo(() => toasts.map(read).reverse(), [toasts]);
   return {
-    list: words.map(({ id, level, message, action, closable }) => ({ id, level, message, action, closable })),
+    list: words.map(({ id, level, message, action, other, closable }) => ({ id, level, message, action, other, closable })),
     use: (id) => {
-      words.find((one) => one.id === id)?.run();
-      dismiss(toasts, id);
+      if (!words.find((one) => one.id === id)?.run()) dismiss(toasts, id);
+    },
+    other: (id) => {
+      if (!words.find((one) => one.id === id)?.runOther()) dismiss(toasts, id);
     },
     close: (id) => { dismiss(toasts, id); },
   };

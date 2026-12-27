@@ -106,7 +106,8 @@ impl Player {
     pub fn new(channels: usize) -> Self {
         let mut player = Self {
             channels: channels.max(1),
-            queue: VecDeque::new(),
+            // Room for what is held as a rule, since it grows on the device's thread.
+            queue: VecDeque::with_capacity(ms(250) * channels.max(1)),
             packet: 0,
             burst: 0,
             burst_seen: 0,

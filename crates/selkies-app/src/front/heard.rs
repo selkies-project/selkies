@@ -19,7 +19,8 @@
 
 use selkies_client_core::decode::DecoderBackend;
 use selkies_ui::contract::{ConnectionStatus, SessionRole, StreamKind, UiCommand};
-use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample};
+use selkies_ui::i18n::{Locale, Translator};
+use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample, ToastLevel};
 use serde_json::{Value, json};
 
 use super::{FrontController, PRIMARY_DISPLAY_ID};
@@ -27,6 +28,10 @@ use crate::consent;
 
 /// The setting the answer to the question for a microphone comes as.
 pub(super) const DEMAND: &str = "microphone_demand";
+
+/// Why a virtual machine takes neither a copy nor an upload, and how long that is shown.
+const NO_AGENT: &str = "notifications.machineNoAgent";
+const NO_AGENT_MS: u32 = 12_000;
 
 /// The button that asks for a machine's screen again.
 pub(super) const MACHINE_AGAIN: &str = "machine_again";
@@ -38,6 +43,7 @@ pub struct Heard {
     pub(super) figures: TelemetrySample,
     asked_figures: bool,
     demand: Demand,
+    told_of_agent: bool,
 }
 
 /// Who has the say over the microphone.
@@ -226,6 +232,29 @@ impl FrontController {
         self.ui.mark_dirty();
     }
 
+    /// Says that a copy did not reach the virtual machine, as no guest agent runs in it: once,
+    /// however often its user copies.
+    pub(super) fn say_no_agent(&mut self) {
+        if std::mem::replace(&mut self.heard.told_of_agent, true) {
+            return;
+        }
+        let words = self.ui.state.translator().t(NO_AGENT).to_owned();
+        self.ui
+            .state
+            .push_toast(ToastLevel::Warn, words, NO_AGENT_MS);
+        self.ui.mark_dirty();
+    }
+
+    /// Why an upload was refused, and how long that is shown: a virtual machine without a guest
+    /// agent is told of in the server's English, and said in the user's language.
+    pub(super) fn in_words<'a>(&self, refusal: &'a str) -> (&'a str, u32) {
+        if refusal.contains(Translator::new(Locale::En).t(NO_AGENT)) {
+            (self.ui.state.translator().t(NO_AGENT), NO_AGENT_MS)
+        } else {
+            (refusal, 8_000)
+        }
+    }
+
     /// What decodes the picture here, which stands beside what encodes it.
     pub(super) fn note_decoder(&mut self, decoder: DecoderBackend) {
         let shown = &mut self.ui.state.stream_info;
@@ -247,4 +276,4 @@ impl FrontController {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

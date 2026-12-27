@@ -430,7 +430,7 @@ fn files(make: &Make<'_>) -> Dialog {
     };
 
     let mut path = vec![
-        named("files:up", "files.goBack", icon::ARROW_LEFT)
+        named("files:up", "files.goBack", back(make))
             .disabled_if(held.cwd.trim_matches('/').is_empty())
             .sharing(44.0),
         Node::button(
@@ -508,7 +508,7 @@ fn files(make: &Make<'_>) -> Dialog {
     let get = r.file_download.then(|| make.words("files.download"));
     let mut body: Vec<Node> = entries
         .iter()
-        .map(|file| file_row(file, get.as_deref()))
+        .map(|file| file_row(file, get.as_deref(), s.device.touch))
         .collect();
     if let Some(error) = &held.error {
         body.insert(0, Node::text("files:error", clean(error), Prose::Alarm));
@@ -560,8 +560,18 @@ fn to_the_minute(time: &str) -> String {
     }
 }
 
-/// One file or folder, with a button called `download` where it may be fetched.
-fn file_row(file: &FileEntry, download: Option<&str>) -> Node {
+/// The mark of the way back, which only points there where one reads from the left.
+fn back(make: &Make<'_>) -> &'static str {
+    if make.s.locale.is_rtl() {
+        ""
+    } else {
+        icon::ARROW_LEFT
+    }
+}
+
+/// One file or folder, with a button called `download` where it may be fetched. For a `finger` it is
+/// a mark: beside a button of words there is little left of a file's name.
+fn file_row(file: &FileEntry, download: Option<&str>, finger: bool) -> Node {
     let mut about: Vec<String> = file
         .size
         .filter(|_| !file.is_dir)
@@ -594,8 +604,12 @@ fn file_row(file: &FileEntry, download: Option<&str>) -> Node {
     }
     if let Some(name) = download {
         let id = format!("{get}:{}", file.path);
-        node.children
-            .push(Node::button(id.clone(), name, Act::Named(id)));
+        let button = Node::button(id.clone(), name, Act::Named(id));
+        node.children.push(if finger {
+            button.with_icon(icon::DOWNLOAD).wide(Width::Own(48.0))
+        } else {
+            button
+        });
     }
     node
 }
@@ -864,7 +878,7 @@ fn one_app(make: &Make<'_>, app: &AppEntry) -> Dialog {
                     make.words("files.goBack"),
                     Act::named("apps:back"),
                 )
-                .with_icon(icon::ARROW_LEFT)
+                .with_icon(back(make))
                 .sharing(120.0),
             ],
         )],

@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "서버의 인터페이스를 불러오지 못했습니다. 이것은 기본 인터페이스입니다.",
  "notifications.keyboardLockBlockedByShields": "Brave의 Shields가 키보드 잠금을 차단하여 Escape를 한 번 누르면 게임 모드가 종료됩니다. Escape를 길게 누를 수 있도록 Shields의 핑거프린팅 설정에서 이 사이트의 키보드 API를 허용하세요.",
  "notifications.keyboardLockUnavailable": "이 브라우저는 키보드 잠금을 제공하지 않아 Escape를 한 번 누르면 세션에 전달되지 않고 게임 모드가 종료됩니다.",
+ "notifications.machineNoAgent": "이 가상 머신에서 게스트 에이전트가 실행되고 있지 않아 복사한 내용과 업로드한 파일이 전달되지 않습니다. 가상 머신에 로그인하거나 그 안에 spice-vdagent를 설치하세요(Windows에서는 virtio-win-guest-tools).",
  "notifications.poorConnection": "연결 상태 나쁨",
  "notifications.switchToWebsockets": "WebSockets로 전환",
  "notifications.title": "알림",
