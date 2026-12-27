@@ -31,9 +31,13 @@ import type { Plugin } from 'vite';
  * `reloadOnLostFile` (`page-reload.ts`) counts the scripts held back among the
  * files yet to come, so it watches the new ones as it does the others.
  *
- * The pages carry this function's source, so it uses nothing outside itself.
+ * The pages carry this function's source, so it uses nothing outside itself. The
+ * core calls it as well: a proxy's Content-Security-Policy may refuse the scripts
+ * written into the page, and the core is a file of its own. Whoever asks second
+ * finds nothing held back.
+ * @param coreCame Whether the core calls it, so has come.
  */
-function loadAfterPicture(): void {
+export function loadAfterPicture(coreCame = false): void {
     const ask = (): void => {
         for (const held of document.querySelectorAll<HTMLLinkElement>('link[rel=after-core]')) held.rel = 'modulepreload';
         for (const held of document.querySelectorAll<HTMLScriptElement>('script[type=after-core]')) {
@@ -50,6 +54,7 @@ function loadAfterPicture(): void {
         else setTimeout(ask, 5000);
     };
     for (const type of ['load', 'error']) document.addEventListener(type, settled, true);
+    if (coreCame) setTimeout(ask, 5000);
     window.addEventListener('selkiesStreamShown', ask, { once: true });
 }
 

@@ -33,9 +33,13 @@ import { storeItem } from "./lib/page-storage.ts";
 import { getStorageAppName } from "./lib/util.ts";
 import { storedStreamMode, storeStreamMode } from "./lib/mode-switch.ts";
 import { titleFromManifest } from "./lib/page-title.ts";
+import { loadAfterPicture } from "./lib/core-first.ts";
 import { fields, stringOr } from "./lib/narrow.ts";
 import webrtc from "./selkies-wr-core.ts";
 import websockets from "./selkies-ws-core.ts";
+
+// The page asks for its dashboard itself, unless a policy refuses the scripts written into it.
+loadAfterPicture(true);
 
 /** The core a started transport exposes; only the WebRTC core needs `initialize`. */
 interface StreamingCore {

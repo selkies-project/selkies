@@ -15,6 +15,8 @@
 // server refuses the page or says nothing, the page stays as it is and asks
 // again, and it loads again at the first answer. A file that is not there at all
 // ends in a notice naming it after three reloads, and the page rests there.
+// Behind a proxy whose policy refuses the scripts written into the page, the
+// dashboard, which one of them asks for, comes as well.
 import { readdirSync } from 'node:fs';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -25,6 +27,7 @@ import { Checks } from '../lib/checks.ts';
 import { CORE_DIST, DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { waitWsVideo, within } from '../lib/stream.ts';
+import { workerPolicyProxy } from '../lib/worker-policy.ts';
 
 /** An opened page. */
 interface Opened {
@@ -183,6 +186,20 @@ async function missingFile(res: Checks, browser: Browser, url: string): Promise<
     await page.context().close();
 }
 
+/** A proxy's policy lets the page run its files and none of the scripts written into it. */
+async function strictPolicy(res: Checks, browser: Browser, url: string): Promise<void> {
+    const proxy = await workerPolicyProxy(url, "script-src 'self' blob: 'wasm-unsafe-eval'");
+    try {
+        const { page } = await open(browser, `${proxy.url}/`, async () => {});
+        const mounted = page.locator('#dashboard-root > *').first().waitFor({ state: 'attached', timeout: 15_000 }).then(() => true, () => false);
+        res.check('strict policy: the page streams', await isUp(page, true), '');
+        res.check('strict policy: and has its dashboard', await mounted, '');
+        await page.context().close();
+    } finally {
+        await proxy.close();
+    }
+}
+
 test('page_reload', async () => {
     const res = new Checks('page-reload');
     const host = new Host(suiteOf(import.meta.filename));
@@ -196,6 +213,7 @@ test('page_reload', async () => {
         await lostBehindStream(res, browser, `${url}/`);
         for (const silent of [false, true]) await serverAway(res, browser, `${url}/`, silent);
         await missingFile(res, browser, `${url}/`);
+        await strictPolicy(res, browser, url);
     } finally {
         await browser.close();
         await host.stop();

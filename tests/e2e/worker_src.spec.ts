@@ -354,7 +354,7 @@ for (const modeName of MODES) {
                     // Audio starts on under the restricting policy, whose page has no decoder for it.
                     env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_USE_CPU: 'true', SELKIES_AUDIO_ON_START: restrict ? 'true' : 'false' },
                 });
-                proxy = await workerPolicyProxy(upstream.url, restrict);
+                proxy = await workerPolicyProxy(upstream.url, restrict ? RESTRICTION : null);
                 const { url, responses } = proxy;
                 const picture = new Picture(host, false);
                 const [closeBrowser, page] = await openEngine(engine, url, modeName === 'faulted');

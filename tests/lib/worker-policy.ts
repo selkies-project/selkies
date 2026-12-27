@@ -11,8 +11,7 @@
  * opened from such a page fail with `ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`;
  * a proxy the browser reaches by TCP has no such page. HTTP responses pass
  * through with their status, raw header list (duplicates and order kept) and
- * undecoded body, plus one more `worker-src 'none'` policy when restricted,
- * which the browser intersects with the server's own. An Upgrade becomes an
+ * undecoded body, plus one more policy where the suite names one, which the browser intersects with the server's own. An Upgrade becomes an
  * opaque TCP tunnel, so the WebSocket handshake and frames are the server's
  * own. `Host`, and an `Origin` naming the proxy, are rewritten to the
  * upstream's, as the server's origin check compares them.
@@ -45,8 +44,6 @@ export interface WorkerPolicyProxy {
     close(): Promise<void>;
 }
 
-const EXTRA_POLICY = "worker-src 'none'";
-
 /**
  * The values of every header called `name` in a raw `[name, value, ...]` list.
  * @param raw The raw header list.
@@ -65,11 +62,11 @@ function valuesOf(raw: readonly string[], name: string): string[] {
 /**
  * Start a proxy in front of `upstreamUrl`.
  * @param upstreamUrl The server's origin, `http://host:port`.
- * @param restricted Whether to add a `worker-src 'none'` policy to every response.
+ * @param policy The policy added to every response, or null for none.
  * @returns The proxy, listening on an ephemeral loopback port.
  * @throws When the listener cannot be bound.
  */
-export async function workerPolicyProxy(upstreamUrl: string, restricted: boolean): Promise<WorkerPolicyProxy> {
+export async function workerPolicyProxy(upstreamUrl: string, policy: string | null): Promise<WorkerPolicyProxy> {
     const upstream = new URL(upstreamUrl);
     const upstreamPort = Number(upstream.port || 80);
     const sockets = new Set<Socket>();
@@ -119,8 +116,8 @@ export async function workerPolicyProxy(upstreamUrl: string, restricted: boolean
         up.once('response', (upRes) => {
             const sent = valuesOf(upRes.rawHeaders, 'content-security-policy');
             const raw = [...upRes.rawHeaders];
-            if (restricted) raw.push('content-security-policy', EXTRA_POLICY);
-            const delivered = restricted ? [...sent, EXTRA_POLICY] : sent;
+            if (policy !== null) raw.push('content-security-policy', policy);
+            const delivered = policy !== null ? [...sent, policy] : sent;
             responses.push({ path, status: upRes.statusCode ?? 0, sent, delivered });
             res.writeHead(upRes.statusCode ?? 502, upRes.statusMessage, raw);
             pipeline(upRes, res, (err) => {
