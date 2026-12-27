@@ -193,10 +193,15 @@
         # The installer's last page would set the password of the administrator Windows asks for, who
         # may be somebody else; it is asked for below
         if (-not $client) { $how = "$how PASSWORDLATER=1" }
-        # With a removal the program is gone, which alone knows all that it keeps of a user
+        # With a removal the program is gone, which alone knows all that it keeps of a user. Where this
+        # window has an administrator's rights already, the installer runs as the same user and clears it
         $program = "$env:ProgramW6432\Selkies\selkies.exe"
         $copy = Join-Path $folder 'selkies.exe'
-        if (-not $client -and (Test-Path $program)) { Copy-Item $program $copy }
+        $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        $elevated = $user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $client -and -not $elevated -and (Test-Path $program)) {
+            try { Copy-Item $program $copy } catch { Remove-Item $copy -Force -ErrorAction SilentlyContinue }
+        }
         if ($silent) { $how = "$how /qn /norestart" }
         $how = $how.Trim()
         if ($client) {
