@@ -73,6 +73,38 @@ impl BarReserve {
     }
 }
 
+/// Left, top, right and bottom, in physical pixels of the desktop.
+#[cfg(any(windows, test))]
+type Room = (i32, i32, i32, i32);
+
+/// The strip of `thickness` at an edge of `within`.
+#[cfg(any(windows, test))]
+fn bar_room((left, top, right, bottom): Room, edge: BarEdge, thickness: u32) -> Room {
+    let thickness = i32::try_from(thickness).unwrap_or(i32::MAX);
+    match edge {
+        BarEdge::Top => (left, top, right, top.saturating_add(thickness).min(bottom)),
+        BarEdge::Bottom => (
+            left,
+            bottom.saturating_sub(thickness).max(top),
+            right,
+            bottom,
+        ),
+    }
+}
+
+/// What a monitor has free, `work`, with the room the bar was given of it: that part is the
+/// client's own.
+#[cfg(any(windows, test))]
+fn whole_room(work: Room, bar: Option<Room>) -> Room {
+    let Some(bar) = bar else { return work };
+    let beside = bar.0 < work.2 && work.0 < bar.2 && bar.1 <= work.3 && work.1 <= bar.3;
+    if !beside {
+        // It is on another monitor by now, or the shell has not made room yet.
+        return work;
+    }
+    (work.0, work.1.min(bar.1), work.2, work.3.max(bar.3))
+}
+
 /// Pointer input received on a Wayland layer-shell bar surface, in logical bar coordinates.
 #[derive(Clone, Debug)]
 pub enum BarPointerEvent {
@@ -97,6 +129,7 @@ pub enum BarPointerEvent {
 pub struct BarStrut {
     applied: BarReserve,
     applied_monitor: Option<String>,
+    #[cfg(not(target_os = "windows"))]
     applied_scale: i32,
     #[cfg(target_os = "linux")]
     backend: LinuxBackend,
@@ -128,6 +161,7 @@ impl BarStrut {
         Self {
             applied: BarReserve::default(),
             applied_monitor: None,
+            #[cfg(not(target_os = "windows"))]
             applied_scale: 1,
             #[cfg(target_os = "linux")]
             backend: LinuxBackend::Uninitialized,
@@ -191,6 +225,26 @@ impl BarStrut {
     }
 
     /// Updates the host OS workarea reservation to match `reserve` on `window`'s current monitor.
+    #[cfg(target_os = "windows")]
+    pub fn sync(&mut self, window: &Window, reserve: BarReserve) {
+        self.backend.sync(window, reserve);
+        self.applied = reserve;
+    }
+
+    /// Lays `window` over all the room its monitor has, the bar's too, and keeps it there.
+    #[cfg(target_os = "windows")]
+    pub fn cover(&mut self, window: &Window) {
+        self.backend.cover(window);
+    }
+
+    /// Puts `window` back where it was before [`Self::cover`].
+    #[cfg(target_os = "windows")]
+    pub fn uncover(&mut self, window: &Window) {
+        self.backend.uncover(window);
+    }
+
+    /// Updates the host OS workarea reservation to match `reserve` on `window`'s current monitor.
+    #[cfg(not(target_os = "windows"))]
     pub fn sync(&mut self, window: &Window, reserve: BarReserve) {
         let scale_f = window.scale_factor().max(0.5);
         let scale = scale_f.round().max(1.0) as i32;
@@ -206,10 +260,7 @@ impl BarStrut {
         #[cfg(target_os = "linux")]
         self.sync_linux(window, reserve, monitor_name.as_deref(), scale_f, scale);
 
-        #[cfg(target_os = "windows")]
-        self.backend.sync(window, reserve);
-
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(target_os = "linux"))]
         let _ = (window, scale_f);
 
         self.applied = reserve;
@@ -1578,127 +1629,307 @@ mod x11 {
 
 #[cfg(target_os = "windows")]
 mod win {
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    //! The bar's room on Windows, and the window over all of the room there is.
+    //!
+    //! The room is an app bar's: a hidden window that the shell keeps an edge of the monitor free
+    //! for. It takes that from the work area, which a maximized window fills. So the window is not
+    //! maximized in the mode but laid over the work area and the bar's room together, and follows
+    //! both. The shell tells the app bar when the taskbar moves, and every window when it starts
+    //! anew, after which it knows of no app bar.
+
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
-        SHAppBarMessage,
+        ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED,
+        APPBARDATA, SHAppBarMessage,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
+        RegisterClassExW, RegisterWindowMessageW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+        SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPlacement, SetWindowPos,
+        WINDOWPLACEMENT, WM_APP, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use winit::window::Window;
 
-    use super::{BarEdge, BarReserve};
+    use super::{BarEdge, BarReserve, Room, bar_room, whole_room};
+
+    /// What the shell tells an app bar with.
+    const FROM_THE_SHELL: u32 = WM_APP + 1;
+    /// How often the taskbar or another app bar has moved.
+    static MOVES: AtomicU32 = AtomicU32::new(0);
+    /// How often the shell has started.
+    static STARTS: AtomicU32 = AtomicU32::new(0);
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// The message a shell that starts sends to every window.
+    fn shell_starts() -> u32 {
+        static MESSAGE: OnceLock<u32> = OnceLock::new();
+        // SAFETY: the name ends in a zero.
+        *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+    }
+
+    unsafe extern "system" fn hear(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if message == FROM_THE_SHELL && u32::try_from(w) == Ok(ABN_POSCHANGED) {
+            MOVES.fetch_add(1, Ordering::Relaxed);
+        } else if message != 0 && message == shell_starts() {
+            STARTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: the arguments are those the system called with.
+        unsafe { DefWindowProcW(hwnd, message, w, l) }
+    }
+
+    /// A hidden window which hears the shell, zero where there is none to be had.
+    fn listener() -> isize {
+        let class = wide("SelkiesBarRoom");
+        // SAFETY: the class and the window are described in full, with a name that ends in a zero
+        // and a procedure that lives as long as the program. A class that is there already is ours.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let described = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(hear),
+                hInstance: module,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassExW(&raw const described);
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                module,
+                std::ptr::null(),
+            ) as isize
+        }
+    }
+
+    const fn rect((left, top, right, bottom): Room) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    const fn room(rect: &RECT) -> Room {
+        (rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    fn handle(window: &Window) -> Option<HWND> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    /// The monitor a window is on, whole and without what the shell keeps free.
+    fn monitor_of(hwnd: HWND) -> Option<(Room, Room)> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            rcMonitor: rect((0, 0, 0, 0)),
+            rcWork: rect((0, 0, 0, 0)),
+            dwFlags: 0,
+        };
+        // SAFETY: `info` says its own size, and the window is there.
+        let known = unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &raw mut info)
+        };
+        (known != 0).then(|| (room(&info.rcMonitor), room(&info.rcWork)))
+    }
+
+    fn place_of(hwnd: HWND) -> Option<Room> {
+        let mut at = rect((0, 0, 0, 0));
+        // SAFETY: the window is there, and `at` is written.
+        (unsafe { GetWindowRect(hwnd, &raw mut at) } != 0).then(|| room(&at))
+    }
 
     #[derive(Default)]
     pub(super) struct WinAppBar {
         hwnd: isize,
         registered: bool,
+        /// The edge, the thickness and the monitor room was last asked for.
+        asked: Option<(BarEdge, u32, Room)>,
+        /// The moves and the starts of the shell by then.
+        heard: (u32, u32),
+        /// The room the shell gave.
+        given: Option<Room>,
+        covers: bool,
+        /// How the window stood before it covered everything.
+        before: Option<WINDOWPLACEMENT>,
+        /// Where the window was to be laid, and where it then was.
+        laid: Option<(Room, Room)>,
     }
 
     impl WinAppBar {
+        /// Has the window cover all the room there is from here on.
+        pub(super) fn cover(&mut self, window: &Window) {
+            self.covers = true;
+            self.follow(window);
+        }
+
+        /// Puts the window back as it stood.
+        pub(super) fn uncover(&mut self, window: &Window) {
+            self.covers = false;
+            self.laid = None;
+            let (Some(mut before), Some(hwnd)) = (self.before.take(), handle(window)) else {
+                return;
+            };
+            if window.is_minimized() == Some(true) {
+                if before.showCmd == SW_SHOWMAXIMIZED as u32 {
+                    before.flags |= WPF_RESTORETOMAXIMIZED;
+                }
+                before.showCmd = SW_SHOWMINNOACTIVE as u32;
+            }
+            // SAFETY: what is given back is what the system said of this window.
+            unsafe { SetWindowPlacement(hwnd, &raw const before) };
+        }
+
         pub(super) fn sync(&mut self, window: &Window, reserve: BarReserve) {
-            if !reserve.is_active() {
-                self.remove();
+            // A window that is away needs no room: Win+D would leave an empty strip.
+            let away = window.is_minimized() == Some(true);
+            match reserve.edge.filter(|_| reserve.is_active() && !away) {
+                Some(edge) => {
+                    if let Some((monitor, _)) = handle(window).and_then(monitor_of) {
+                        self.reserve(edge, reserve.thickness_px, monitor);
+                    }
+                }
+                None => self.remove(),
+            }
+            self.follow(window);
+        }
+
+        /// Keeps `thickness` at the monitor's edge free, beside the taskbar where that is there too.
+        fn reserve(&mut self, edge: BarEdge, thickness: u32, monitor: Room) {
+            let heard = (
+                MOVES.load(Ordering::Relaxed),
+                STARTS.load(Ordering::Relaxed),
+            );
+            let asked = Some((edge, thickness, monitor));
+            if self.asked == asked && self.heard == heard {
                 return;
             }
-            let Some(edge) = reserve.edge else {
+            if self.heard.1 != heard.1 {
                 self.remove();
-                return;
-            };
-            let Some(monitor) = window.current_monitor() else {
-                return;
-            };
-            let pos = monitor.position();
-            let size = monitor.size();
-
+            }
+            (self.asked, self.heard) = (asked, heard);
             if self.hwnd == 0 {
-                let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-                // SAFETY: creating a hidden tool window to own the AppBar registration.
-                let hwnd = unsafe {
-                    CreateWindowExW(
-                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                        class.as_ptr(),
-                        std::ptr::null(),
-                        WS_POPUP,
-                        pos.x,
-                        pos.y,
-                        1,
-                        1,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                    )
-                };
-                if hwnd.is_null() {
+                self.hwnd = listener();
+            }
+            if self.hwnd == 0 {
+                return;
+            }
+            let mut bar = self.described(edge, bar_room(monitor, edge, thickness));
+            // SAFETY: `bar` says its own size and names a window of ours.
+            unsafe {
+                if !self.registered {
+                    self.registered = SHAppBarMessage(ABM_NEW, &raw mut bar) != 0;
+                }
+                if !self.registered {
+                    // No shell runs; the next one says so.
                     return;
                 }
-                self.hwnd = hwnd as isize;
+                SHAppBarMessage(ABM_QUERYPOS, &raw mut bar);
+                // The shell moves the edge that is in the way alone.
+                bar.rc = rect(bar_room(room(&bar.rc), edge, thickness));
+                if self.given != Some(room(&bar.rc)) {
+                    SHAppBarMessage(ABM_SETPOS, &raw mut bar);
+                    self.given = Some(room(&bar.rc));
+                }
             }
+        }
 
-            let hwnd = self.hwnd as HWND;
-            let mut appbar = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: hwnd,
-                uCallbackMessage: 0,
+        fn described(&self, edge: BarEdge, at: Room) -> APPBARDATA {
+            APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: self.hwnd as HWND,
+                uCallbackMessage: FROM_THE_SHELL,
                 uEdge: match edge {
                     BarEdge::Top => ABE_TOP,
                     BarEdge::Bottom => ABE_BOTTOM,
                 },
-                rc: RECT {
-                    left: pos.x,
-                    top: match edge {
-                        BarEdge::Top => pos.y,
-                        BarEdge::Bottom => {
-                            pos.y + (size.height as i32) - (reserve.thickness_px as i32)
-                        }
-                    },
-                    right: pos.x + (size.width as i32),
-                    bottom: match edge {
-                        BarEdge::Top => pos.y + (reserve.thickness_px as i32),
-                        BarEdge::Bottom => pos.y + (size.height as i32),
-                    },
-                },
+                rc: rect(at),
                 lParam: 0,
-            };
-
-            if !self.registered {
-                // SAFETY: `appbar` is properly initialized with `cbSize` and a valid `HWND`.
-                unsafe { SHAppBarMessage(ABM_NEW, &mut appbar) };
-                self.registered = true;
-            }
-            // SAFETY: querying and applying the monitor-edge workarea reservation.
-            unsafe {
-                SHAppBarMessage(ABM_QUERYPOS, &mut appbar);
-                SHAppBarMessage(ABM_SETPOS, &mut appbar);
             }
         }
 
         fn remove(&mut self) {
-            if self.registered && self.hwnd != 0 {
-                let mut appbar = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: self.hwnd as HWND,
-                    uCallbackMessage: 0,
-                    uEdge: 0,
-                    rc: RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    },
-                    lParam: 0,
-                };
-                // SAFETY: removing our previously registered AppBar.
-                unsafe { SHAppBarMessage(ABM_REMOVE, &mut appbar) };
+            (self.asked, self.given) = (None, None);
+            if self.registered {
+                let mut bar = self.described(BarEdge::Top, (0, 0, 0, 0));
+                // SAFETY: `bar` says its own size and names a window of ours.
+                unsafe { SHAppBarMessage(ABM_REMOVE, &raw mut bar) };
                 self.registered = false;
             }
             if self.hwnd != 0 {
-                // SAFETY: destroying our hidden AppBar window.
+                // SAFETY: the window was made on this thread, which every call here comes from.
                 unsafe { DestroyWindow(self.hwnd as HWND) };
                 self.hwnd = 0;
             }
+        }
+
+        /// Lays a window that covers everything over the room there is by now.
+        fn follow(&mut self, window: &Window) {
+            if !self.covers || window.is_minimized() == Some(true) || window.fullscreen().is_some()
+            {
+                return;
+            }
+            let Some(hwnd) = handle(window) else { return };
+            if self.before.is_none() {
+                let mut before = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    // SAFETY: zero is a value of each of its fields.
+                    ..unsafe { std::mem::zeroed() }
+                };
+                // SAFETY: `before` says its own size, and the window is there.
+                if unsafe { GetWindowPlacement(hwnd, &raw mut before) } != 0 {
+                    self.before = Some(before);
+                }
+            }
+            if window.is_maximized() {
+                window.set_maximized(false);
+            }
+            let Some((_, work)) = monitor_of(hwnd) else {
+                return;
+            };
+            let whole = whole_room(work, self.given);
+            // Where the system made something else of it, that stands until one of the two changes.
+            if place_of(hwnd).is_some_and(|at| self.laid == Some((whole, at))) {
+                return;
+            }
+            let (left, top, right, bottom) = whole;
+            // SAFETY: the window is there.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    left,
+                    top,
+                    right - left,
+                    bottom - top,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                );
+            }
+            self.laid = place_of(hwnd).map(|at| (whole, at));
         }
     }
 
@@ -1706,5 +1937,187 @@ mod win {
         fn drop(&mut self) {
             self.remove();
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        use winit::application::ApplicationHandler;
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+        use winit::event::WindowEvent;
+        use winit::event_loop::{ActiveEventLoop, EventLoop};
+        use winit::platform::windows::EventLoopBuilderExtWindows as _;
+        use winit::window::WindowId;
+
+        use super::*;
+
+        struct Walk;
+
+        impl ApplicationHandler for Walk {
+            fn resumed(&mut self, events: &ActiveEventLoop) {
+                let attributes = Window::default_attributes()
+                    .with_decorations(false)
+                    .with_position(PhysicalPosition::new(100, 120))
+                    .with_inner_size(PhysicalSize::new(640, 400));
+                let window = events.create_window(attributes).expect("a window");
+                walk(&window);
+                window.set_maximized(true);
+                walk(&window);
+                events.exit();
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+
+        /// Seamless mode from its beginning to its end, on a window as it stands.
+        fn walk(window: &Window) {
+            let hwnd = handle(window).expect("a handle");
+            let at = || place_of(hwnd).expect("a place");
+            let (before, maximized) = (at(), window.is_maximized());
+            let (monitor, work) = monitor_of(hwnd).expect("a monitor");
+            let top = BarReserve {
+                edge: Some(BarEdge::Top),
+                thickness_px: 40,
+            };
+            let mut bar = WinAppBar::default();
+            bar.cover(window);
+            assert_eq!(at(), work);
+            assert!(!window.is_maximized());
+
+            bar.sync(window, top);
+            let given = bar.given.expect("room");
+            assert_eq!(given.3 - given.1, 40);
+            assert_eq!(at(), work, "the room is the client's own");
+            window.set_outer_position(PhysicalPosition::new(300, 300));
+            bar.sync(window, top);
+            assert_eq!(at(), work, "it is laid back");
+
+            // SAFETY: the window is this thread's own.
+            unsafe { SendMessageW(bar.hwnd as HWND, shell_starts(), 0, 0) };
+            bar.sync(window, top);
+            assert!(bar.registered && bar.given == Some(given), "a new shell");
+
+            window.set_minimized(true);
+            bar.sync(window, top);
+            assert!(!bar.registered && bar.given.is_none(), "it is away");
+            window.set_minimized(false);
+            bar.sync(window, top);
+            assert!(bar.registered);
+            assert_eq!(at(), work);
+
+            bar.sync(window, BarReserve::default());
+            assert!(!bar.registered);
+            bar.uncover(window);
+            assert_eq!((at(), window.is_maximized()), (before, maximized));
+            region_lies_on_the_picture(window);
+            println!("monitor {monitor:?}, work {work:?}, room {given:?}, before {before:?}");
+        }
+
+        /// The click region counts from the picture's corner, which is not a maximized window's.
+        fn region_lies_on_the_picture(window: &Window) {
+            use windows_sys::Win32::Foundation::POINT;
+            use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetWindowRgnBox};
+            let hwnd = handle(window).expect("a handle");
+            let mut region = crate::clickthrough::ClickThrough::new();
+            assert!(region.apply(window, Some(&[(10, 20, 30, 40)])));
+            let (mut cut, mut origin) = (rect((0, 0, 0, 0)), POINT { x: 10, y: 20 });
+            // SAFETY: the window is there, and both are written.
+            unsafe {
+                assert_ne!(GetWindowRgnBox(hwnd, &raw mut cut), 0);
+                assert_ne!(ClientToScreen(hwnd, &raw mut origin), 0);
+            }
+            let at = place_of(hwnd).expect("a place");
+            assert_eq!((at.0 + cut.left, at.1 + cut.top), (origin.x, origin.y));
+            assert_eq!((cut.right - cut.left, cut.bottom - cut.top), (30, 40));
+            region.clear(window);
+        }
+
+        #[test]
+        #[ignore = "opens a window and moves the desktop's work area"]
+        fn a_window_covers_the_room_there_is_and_goes_back() {
+            let events = EventLoop::builder().with_any_thread(true).build();
+            events
+                .expect("an event loop")
+                .run_app(&mut Walk)
+                .expect("a run");
+        }
+
+        #[test]
+        fn the_shell_is_heard() {
+            let mut bar = WinAppBar {
+                hwnd: listener(),
+                ..WinAppBar::default()
+            };
+            assert_ne!(bar.hwnd, 0);
+            let heard = || {
+                (
+                    MOVES.load(Ordering::Relaxed),
+                    STARTS.load(Ordering::Relaxed),
+                )
+            };
+            let before = heard();
+            let tell = |message: u32, w: u32| {
+                // SAFETY: the window is this thread's own.
+                unsafe { SendMessageW(bar.hwnd as HWND, message, w as WPARAM, 0) };
+            };
+            tell(FROM_THE_SHELL, ABN_POSCHANGED);
+            assert_eq!(heard(), (before.0 + 1, before.1));
+            tell(shell_starts(), 0);
+            assert_eq!(heard(), (before.0 + 1, before.1 + 1));
+            tell(FROM_THE_SHELL, ABN_POSCHANGED + 1);
+            assert_eq!(heard(), (before.0 + 1, before.1 + 1));
+            bar.remove();
+            assert_eq!(bar.hwnd, 0);
+            // The class is there by now
+            assert_ne!(
+                WinAppBar {
+                    hwnd: listener(),
+                    ..WinAppBar::default()
+                }
+                .hwnd,
+                0
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_covers_the_bars_room_and_leaves_the_taskbar() {
+        let monitor = (0, 0, 1920, 1080);
+        let top = bar_room(monitor, BarEdge::Top, 40);
+        assert_eq!(top, (0, 0, 1920, 40));
+        // The taskbar at the bottom, the bar on the top
+        assert_eq!(whole_room((0, 0, 1920, 1032), None), (0, 0, 1920, 1032));
+        assert_eq!(
+            whole_room((0, 40, 1920, 1032), Some(top)),
+            (0, 0, 1920, 1032)
+        );
+        // The work area does not know of the bar yet
+        assert_eq!(
+            whole_room((0, 0, 1920, 1032), Some(top)),
+            (0, 0, 1920, 1032)
+        );
+        // Both at the bottom: the shell lifts the bar over the taskbar
+        let over = bar_room((0, 1000, 1920, 1032), BarEdge::Bottom, 40);
+        assert_eq!(over, (0, 1000, 1920, 1032), "no more than is left");
+        let over = bar_room((0, 0, 1920, 1032), BarEdge::Bottom, 40);
+        assert_eq!(over, (0, 992, 1920, 1032));
+        assert_eq!(
+            whole_room((0, 0, 1920, 992), Some(over)),
+            (0, 0, 1920, 1032)
+        );
+        // The taskbar at the left
+        let beside = bar_room((62, 0, 1920, 1080), BarEdge::Top, 40);
+        assert_eq!(
+            whole_room((62, 40, 1920, 1080), Some(beside)),
+            (62, 0, 1920, 1080)
+        );
+        // The window was taken to a monitor on the left, the bar is not there yet
+        let left = (-1280, 0, 0, 1024);
+        assert_eq!(whole_room(left, Some(top)), left);
     }
 }

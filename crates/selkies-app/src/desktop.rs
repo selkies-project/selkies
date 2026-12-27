@@ -643,7 +643,9 @@ impl DesktopApp {
                 p.last_bar_strip = None;
                 #[cfg(target_os = "macos")]
                 crate::clickthrough::fit_macos_visible_frame(&p.window);
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                p.bar_strut.cover(&p.window);
+                #[cfg(not(any(target_os = "macos", windows)))]
                 if !self.pre_seamless_maximized {
                     p.window.set_maximized(true);
                 }
@@ -656,7 +658,9 @@ impl DesktopApp {
                 sec.last_bar_strip = None;
                 #[cfg(target_os = "macos")]
                 crate::clickthrough::fit_macos_visible_frame(&sec.window);
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                sec.bar_strut.cover(&sec.window);
+                #[cfg(not(any(target_os = "macos", windows)))]
                 if !sec.window.is_maximized() {
                     sec.window.set_maximized(true);
                 }
@@ -671,6 +675,8 @@ impl DesktopApp {
             if let Some(p) = self.primary.as_mut() {
                 p.click_through.clear(&p.window);
                 p.bar_strut.clear(&p.window);
+                #[cfg(windows)]
+                p.bar_strut.uncover(&p.window);
                 surface::see_through(&p.window, false);
                 p.last_active_split = None;
                 p.last_bar_strip = None;
@@ -687,6 +693,8 @@ impl DesktopApp {
                 }
                 sec.click_through.clear(&sec.window);
                 sec.bar_strut.clear(&sec.window);
+                #[cfg(windows)]
+                sec.bar_strut.uncover(&sec.window);
                 surface::see_through(&sec.window, false);
                 sec.last_active_split = None;
                 sec.last_bar_strip = None;
@@ -1368,11 +1376,18 @@ impl DesktopApp {
         let (taker, slot) = (Arc::clone(&painter), Arc::clone(&newest));
         let show = move |picture| taker.take(&slot, picture);
         let display = RemoteDisplay::open(&runtime, config, show, self.waker());
+        #[cfg_attr(
+            not(windows),
+            expect(unused_mut, reason = "Windows lays the window with it")
+        )]
+        let mut bar_strut = BarStrut::new();
         if self.seamless_overlay {
             surface::see_through(&window, true);
             #[cfg(target_os = "macos")]
             crate::clickthrough::fit_macos_visible_frame(&window);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            bar_strut.cover(&window);
+            #[cfg(not(any(target_os = "macos", windows)))]
             if crosses.is_none() && !window.is_maximized() {
                 window.set_maximized(true);
             }
@@ -1412,7 +1427,7 @@ impl DesktopApp {
                 cursor_grabbed: false,
                 applied_cursor: None,
                 click_through: ClickThrough::new(),
-                bar_strut: BarStrut::new(),
+                bar_strut,
                 last_active_split: None,
                 last_bar_strip: None,
             },
