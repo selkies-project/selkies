@@ -1916,6 +1916,14 @@ impl FrontController {
         }
     }
 
+    /// Lets go of a session its server ended, with all that was open for it, the microphone above
+    /// all; what it was opened with is returned.
+    fn lose_session(&mut self) -> Option<ClientConfig> {
+        let config = self.session.as_ref().map(|session| session.config.clone());
+        self.disconnect();
+        config
+    }
+
     /// Gracefully disconnects any active session and returns to [`FrontMode::Hub`].
     pub fn disconnect(&mut self) {
         *self.backlog.lock() = Backlog::default();
@@ -3616,17 +3624,10 @@ impl FrontController {
                 true
             }
             SessionUpdate::ConnectionFailed(failure) => {
-                self.end_seamless();
-                self.end_prints();
-                self.drop_offers();
-                self.ui.state.say_lost(false);
-                let tried = self.session.take().map(|session| session.config);
+                let tried = self.lose_session();
                 let words = failure.words(self.ui.state.translator());
                 self.mode = FrontMode::Error(words.clone());
                 self.ui.state.snapshot.status = ConnectionStatus::Failed;
-                self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
-                self.pending_actions
-                    .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                 self.drop_failure();
                 let state = &mut self.ui.state;
                 self.failure = Some(state.push_toast(ToastLevel::Error, words, FAILURE_STAYS_MS));
@@ -3638,31 +3639,22 @@ impl FrontController {
             }
             SessionUpdate::Blocked { leave, ended } => {
                 if ended {
-                    self.end_seamless();
-                    self.blocked = self.session.take().map(|session| Box::new(session.config));
+                    self.blocked = self.lose_session().map(Box::new);
                     self.mode = FrontMode::Error(ClientCoreError::Blocked { leave }.to_string());
                     self.ui.state.snapshot.status = ConnectionStatus::Failed;
-                    self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
-                    self.pending_actions
-                        .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                 }
                 self.ui.state.say_blocked(leave);
                 self.ui.mark_dirty();
                 true
             }
             SessionUpdate::UntrustedCertificate(certificate) => {
-                self.end_seamless();
-                self.ui.state.say_lost(false);
-                if let Some(session) = self.session.take() {
+                if let Some(config) = self.lose_session() {
                     self.ask_about(CertificateQuestion {
                         certificate,
-                        waits: Waiting::Session(Box::new(session.config)),
+                        waits: Waiting::Session(Box::new(config)),
                     });
                 }
                 self.ui.state.snapshot.status = ConnectionStatus::Failed;
-                self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
-                self.pending_actions
-                    .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
                 true
             }
             SessionUpdate::ConnectionChanged(status) => {
@@ -3680,21 +3672,14 @@ impl FrontController {
                         self.seamless.lost = None;
                         self.mode = FrontMode::Streaming;
                     }
-                    ConnectionStatus::Disconnected => {
-                        self.end_seamless();
-                        self.end_prints();
-                        self.mode = FrontMode::Hub;
-                        self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
-                        self.pending_actions
-                            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
-                    }
+                    ConnectionStatus::Disconnected => self.disconnect(),
+                    // Where the session is gone already, it was said why.
                     ConnectionStatus::Failed => {
-                        self.end_seamless();
-                        self.end_prints();
-                        self.mode = FrontMode::Error("session closed unexpectedly".to_owned());
-                        self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
-                        self.pending_actions
-                            .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
+                        if self.session.is_some() {
+                            self.disconnect();
+                            self.mode = FrontMode::Error("session closed unexpectedly".to_owned());
+                        }
+                        self.ui.state.snapshot.status = status;
                     }
                     ConnectionStatus::Reconnecting => {
                         self.seamless.lost.get_or_insert_with(Instant::now);
@@ -5765,6 +5750,53 @@ mod tests {
             toast.offer.is_none(),
             "one that may not switch is not asked"
         );
+    }
+
+    #[test]
+    fn a_session_its_server_ends_leaves_nothing_open() {
+        let dir = TempDirGuard::new("ended");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let metrics = ViewportPreset::Desktop720p.metrics();
+        let native = ClientCapabilities::desktop_native();
+        let mut front = FrontController::new(vault, metrics, native).expect("a front");
+        let endings = [
+            SessionUpdate::ConnectionChanged(ConnectionStatus::Failed),
+            SessionUpdate::ConnectionChanged(ConnectionStatus::Disconnected),
+            SessionUpdate::Blocked {
+                leave: false,
+                ended: true,
+            },
+            SessionUpdate::UntrustedCertificate(UntrustedCertificate {
+                host: "127.0.0.1".to_owned(),
+                port: 9,
+                fingerprint: format!("sha256:{}", "a".repeat(64)),
+                changed: true,
+            }),
+        ];
+        for ending in endings {
+            let said = format!("{ending:?}");
+            front.connect_direct(ClientConfig::new("https://127.0.0.1:9"));
+            front.apply_session_update(SessionUpdate::ConnectionChanged(
+                ConnectionStatus::Connected,
+            ));
+            front.turn_microphone(true);
+            let microphone = |front: &mut FrontController| {
+                let actions = front.drain_window_actions().into_iter();
+                let turned = actions.filter_map(|action| match action {
+                    WindowAction::SetMicCapture { enabled, .. } => Some(enabled),
+                    _ => None,
+                });
+                turned.last()
+            };
+            assert_eq!(microphone(&mut front), Some(true));
+            front.apply_session_update(ending);
+            assert_eq!(microphone(&mut front), Some(false), "{said}");
+            assert!(!front.has_active_session(), "{said}");
+            // The connection's own end is told after why it ended.
+            let mode = front.mode.clone();
+            front.apply_session_update(SessionUpdate::ConnectionChanged(ConnectionStatus::Failed));
+            assert_eq!(front.mode, mode, "{said}");
+        }
     }
 
     #[test]
