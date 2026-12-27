@@ -52,6 +52,11 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(380);
 /// how far apart two clicks are at most that are one double click.
 const DRAG_AFTER: f32 = 4.0;
 
+/// The color behind the picture, and where none is.
+const BEHIND: u32 = 0x000B_0F19;
+/// How many pixels of the interface are looked at together for whether any is to be seen.
+const CLEAR: usize = 64;
+
 /// Borrowed straight-alpha RGBA8 image slice passed to [`composite_frame`].
 #[derive(Clone, Copy, Debug)]
 pub struct RgbaImageRef<'a> {
@@ -823,9 +828,6 @@ pub fn composite_frame(
     }
     let dst = &mut dst_xrgb_u32[..total];
 
-    // Deep slate background (`#0B0F19`) behind letterbox pillars and empty sessions.
-    dst.fill(0x000B_0F19);
-
     // 1. Letterboxed remote video + optional lossless PNG still-screen overlay.
     if let Some(vid) = video_rgba
         && vid.width > 0
@@ -846,6 +848,8 @@ pub fn composite_frame(
 
         let vp = ViewportRect::fit_aspect(dst_w as f32, dst_h as f32, vid.width, vid.height);
         blit_video_letterboxed(active_pixels, vid.width, vid.height, vp, dst_w, dst_h, dst);
+    } else {
+        dst.fill(BEHIND);
     }
 
     // 2. Alpha-blended `selkies-ui` overlay (scaled to destination if logical != physical).
@@ -911,6 +915,7 @@ fn blit_video_letterboxed(
     let out_w = x1.saturating_sub(x0);
     let out_h = y1.saturating_sub(y0);
     if out_w == 0 || out_h == 0 {
+        dst.fill(BEHIND);
         return;
     }
 
@@ -918,13 +923,23 @@ fn blit_video_letterboxed(
     let sh = src_h as usize;
     let dw = dst_w as usize;
 
+    // Only what the picture leaves free: most often that is nothing.
+    dst[..y0 * dw].fill(BEHIND);
+    dst[y1 * dw..].fill(BEHIND);
+    if out_w < dw {
+        for row in dst[y0 * dw..y1 * dw].chunks_exact_mut(dw) {
+            row[..x0].fill(BEHIND);
+            row[x1..].fill(BEHIND);
+        }
+    }
+
     // Fast 1:1 path when video matches destination viewport exactly.
     if out_w == sw && out_h == sh {
         for row in 0..out_h {
             let src_row = &src_rgba[row * sw * 4..(row + 1) * sw * 4];
             let dst_row = &mut dst[(y0 + row) * dw + x0..(y0 + row) * dw + x1];
             for (px, dst_px) in src_row.as_chunks::<4>().0.iter().zip(dst_row.iter_mut()) {
-                *dst_px = pack_xrgb(px[0], px[1], px[2]);
+                *dst_px = xrgb_of(*px);
             }
         }
         return;
@@ -963,15 +978,21 @@ fn blend_rgba_stretched(
     let dh = dst_h as usize;
 
     if sw == dw && sh == dh {
-        for (px, dst_px) in src_rgba.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
-            let a = px[3];
-            if a == 0 {
+        // Nearly all of it is clear in a session, which is seen many pixels at a time.
+        let (pixels, _) = src_rgba.as_chunks::<4>();
+        for (pixels, under) in pixels.chunks(CLEAR).zip(dst.chunks_mut(CLEAR)) {
+            let any = pixels
+                .iter()
+                .fold(0, |any, px| any | u32::from_le_bytes(*px));
+            if any >> 24 == 0 {
                 continue;
             }
-            if a == 255 {
-                *dst_px = pack_xrgb(px[0], px[1], px[2]);
-            } else {
-                *dst_px = blend_pixel_over_xrgb(px[0], px[1], px[2], a, *dst_px);
+            for (px, dst_px) in pixels.iter().zip(under) {
+                match px[3] {
+                    0 => {}
+                    255 => *dst_px = pack_xrgb(px[0], px[1], px[2]),
+                    a => *dst_px = blend_pixel_over_xrgb(px[0], px[1], px[2], a, *dst_px),
+                }
             }
         }
         return;
@@ -1037,6 +1058,13 @@ fn blend_rgba_top_left(
 #[inline]
 const fn pack_xrgb(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+/// [`pack_xrgb`] of a whole pixel, in steps that a processor takes for many at a time.
+#[inline]
+const fn xrgb_of(rgba: [u8; 4]) -> u32 {
+    let pixel = u32::from_le_bytes(rgba);
+    ((pixel & 0xFF) << 16) | (pixel & 0xFF00) | ((pixel >> 16) & 0xFF)
 }
 
 #[inline]
@@ -1455,6 +1483,42 @@ mod tests {
         assert_eq!(dst[2 * 8 + 6], pack_xrgb(20, 40, 220));
         // Row 7 col 7 is opaque white UI pixel.
         assert_eq!(dst[7 * 8 + 7], 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn what_a_picture_leaves_free_has_the_color_behind_it() {
+        let picture = vec![0xFF; 4 * 4 * 4];
+        let image = RgbaImageRef {
+            pixels: &picture,
+            width: 4,
+            height: 4,
+        };
+        let shown = |video, width: u32, height: u32| {
+            // Whatever was there before.
+            let mut dst = vec![0x00AB_CDEF; (width * height) as usize];
+            let (none, mut scratch) = (None, Vec::new());
+            composite_frame(
+                video,
+                None,
+                none,
+                none,
+                width,
+                height,
+                &mut dst,
+                &mut scratch,
+            );
+            dst
+        };
+        let is_free = |at: usize| at % 8 < 2 || at % 8 >= 6;
+        for (at, pixel) in shown(Some(image), 8, 4).into_iter().enumerate() {
+            let expected = if is_free(at) { BEHIND } else { 0x00FF_FFFF };
+            assert_eq!(pixel, expected, "at {at}, beside it");
+        }
+        for (at, pixel) in shown(Some(image), 4, 8).into_iter().enumerate() {
+            let expected = if is_free(at / 4) { BEHIND } else { 0x00FF_FFFF };
+            assert_eq!(pixel, expected, "at {at}, over and under it");
+        }
+        assert!(shown(None, 8, 4).iter().all(|pixel| *pixel == BEHIND));
     }
 
     #[test]
