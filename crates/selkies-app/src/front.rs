@@ -862,14 +862,21 @@ const MAX_LOGO_WIDTH: u32 = 256;
 /// How many questions for files wait for their answers; an application asks one at a time.
 const MOST_PROMPTS: usize = 16;
 
+/// The picks of the devices the sound is taken from and played on.
+const SOUND_INPUT: &str = "sound_input";
+const SOUND_OUTPUT: &str = "sound_output";
+
 /// Gives the interface a setting the user picked in an earlier session.
 fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
     let part = |at: usize| value.get(at).and_then(Value::as_f64).unwrap_or(0.0);
+    let id = || value.as_str().unwrap_or_default().to_owned();
     match key {
         "translucency" => {
             let percent = value.as_u64().and_then(|v| u8::try_from(v).ok());
             state.translucency = percent.unwrap_or(state.translucency);
         }
+        SOUND_INPUT => state.audio_devices.selected_input = id(),
+        SOUND_OUTPUT => state.audio_devices.selected_output = id(),
         "activator_auto_hide" => state.activator.auto_hide = value == &Value::Bool(true),
         "stats_overlay" => {
             state.stats_overlay.mode = StatsOverlayMode::from_u8(part(0) as u8);
@@ -2332,12 +2339,14 @@ impl FrontController {
             }
             UiCommand::SelectAudioDevice { kind, device_id } => {
                 // The host opens the ones that are picked there.
-                let held = &mut self.ui.state.audio_devices;
-                if kind == "input" {
-                    held.selected_input = device_id;
+                let key = if kind == "input" {
+                    SOUND_INPUT
                 } else {
-                    held.selected_output = device_id;
-                }
+                    SOUND_OUTPUT
+                };
+                let picked = json!(device_id);
+                restore_pick(&mut self.ui.state, key, &picked);
+                self.keep_pick(key, picked);
             }
             UiCommand::CopyClipboardSecret => {
                 if self.clipboard.copy_secret_to_local() {
@@ -5840,6 +5849,28 @@ mod tests {
         let cursors = front.drain_window_actions().into_iter();
         let cursors = cursors.filter(|a| matches!(a, WindowAction::SetRemoteCursor(_)));
         assert!(cursors.count() >= 200, "and all is heard, in {turns} turns");
+    }
+
+    #[test]
+    fn the_sound_devices_that_were_picked_are_picked_after_a_restart() {
+        let dir = TempDirGuard::new("devices");
+        let start = || {
+            let vault = ClientVault::open(&dir.0).expect("open vault");
+            let metrics = ViewportPreset::Desktop720p.metrics();
+            let native = ClientCapabilities::desktop_native();
+            FrontController::new(vault, metrics, native).expect("a front")
+        };
+        let mut front = start();
+        for (kind, id) in [("input", "usb:mic"), ("output", "hdmi:0")] {
+            front.execute_ui_command(UiCommand::SelectAudioDevice {
+                kind: kind.to_owned(),
+                device_id: id.to_owned(),
+            });
+        }
+        drop(front);
+        let held = start().ui.state.audio_devices;
+        assert_eq!(held.selected_input, "usb:mic");
+        assert_eq!(held.selected_output, "hdmi:0");
     }
 
     #[test]
