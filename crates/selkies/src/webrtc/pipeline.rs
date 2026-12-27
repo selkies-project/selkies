@@ -38,6 +38,7 @@ use tokio::task::JoinHandle;
 
 use crate::audio::{AudioEngine, AudioPacket};
 use crate::display::capture::{DisplayCapture as CaptureParams, populate_capture_settings};
+use crate::display::wayland_output_id;
 use crate::settings::{encoder_for_codec, settings};
 use crate::stats::StreamWatch;
 use crate::webrtc::media::{SizeNotice, VideoClock, encoded_frame};
@@ -460,23 +461,30 @@ impl PixelPipeline {
     }
 
     /// Read back, once frames flow, the codec the capture streams, and report a demotion, so the
-    /// senders and the clients follow.
+    /// senders and the clients follow. A capture that says what it waits for is asked on.
     fn schedule_active_codec_settle(self: &Arc<Self>, attempt: u32) {
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let Some(this) = this.upgrade() else { return };
-            if !this.live.lock().capturing {
-                return;
-            }
+            let output = {
+                let l = this.live.lock();
+                if !l.capturing {
+                    return;
+                }
+                wayland_output_id(Some(&l.config.display_id))
+            };
             let capture = this.capture.clone();
-            let active = tokio::task::spawn_blocking(move || capture.active_codec())
-                .await
-                .ok()
-                .flatten();
+            let (active, waits) = tokio::task::spawn_blocking(move || {
+                let active = capture.active_codec();
+                let waits = active.is_none() && capture.capture_state(output).1.is_some();
+                (active, waits)
+            })
+            .await
+            .unwrap_or_default();
             let Some(active) = active else {
-                if attempt < 5 {
-                    this.schedule_active_codec_settle(attempt + 1);
+                if attempt < 5 || waits {
+                    this.schedule_active_codec_settle(attempt.saturating_add(1));
                 }
                 return;
             };

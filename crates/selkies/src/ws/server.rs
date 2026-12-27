@@ -3612,7 +3612,7 @@ impl WsService {
 
     /// Read back, once frames flow, the codec a fresh capture streams: the selection ladder
     /// demotes a codec no encoder could serve, and the clients must hear the encoder they
-    /// really receive.
+    /// really receive. A capture that says what it waits for is asked on.
     fn schedule_active_codec_settle(&self, display_id: &str, attempt: u32) {
         let service = self.arc();
         let did = display_id.to_string();
@@ -3629,13 +3629,17 @@ impl WsService {
         let Some(capture) = self.capture_of(display_id) else {
             return;
         };
-        let active = tokio::task::spawn_blocking(move || capture.active_codec())
-            .await
-            .ok()
-            .flatten();
+        let output = wayland_output_id(Some(display_id));
+        let (active, waits) = tokio::task::spawn_blocking(move || {
+            let active = capture.active_codec();
+            let waits = active.is_none() && capture.capture_state(output).1.is_some();
+            (active, waits)
+        })
+        .await
+        .unwrap_or_default();
         let Some(active) = active else {
-            if attempt < 5 {
-                self.schedule_active_codec_settle(display_id, attempt + 1);
+            if attempt < 5 || waits {
+                self.schedule_active_codec_settle(display_id, attempt.saturating_add(1));
             }
             return;
         };
