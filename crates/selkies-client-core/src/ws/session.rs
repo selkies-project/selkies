@@ -42,7 +42,7 @@ use crate::stills::Joiner;
 use crate::tls::build_rustls_client_config;
 use crate::transport::{BoxFuture, NativeTransport, TransportCapabilities};
 use crate::types::{
-    AuthConfig, ClientConfig, ClientCoreError, Result, TransportEvent, Unreached,
+    AuthConfig, ClientConfig, ClientCoreError, Counted, Result, TransportEvent, Unreached,
     UntrustedCertificate,
 };
 use crate::ws::protocol::{
@@ -59,6 +59,11 @@ const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// The bytes of pictures and sound that may be here at a time, in that queue or behind it: seconds of
 /// the fastest stream, where one message may be a quarter of it.
 const MOST_HELD: usize = 64 * 1024 * 1024;
+/// The bytes of what the server says that may wait to be heard, a clipboard's aside, which has a
+/// room of its own. The server waits while they are taken.
+const MOST_SAID: usize = 32 * 1024 * 1024;
+/// How much more a JSON text takes once it is read, at most.
+const READ_JSON: usize = 16;
 
 /// Bounded capacity of the outbound WebSocket frame queue.
 const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
@@ -445,6 +450,8 @@ struct SessionShared {
     still_parts: Mutex<Joiner>,
     /// The room for the bytes of messages somebody here still has.
     room: Arc<Semaphore>,
+    /// The room for the bytes of what the server said and nobody has heard.
+    said: Arc<Semaphore>,
     /// Whether the link says when a frame arrived whole, which is then what is acknowledged.
     tells_arrivals: bool,
     ending: Mutex<Ending>,
@@ -566,6 +573,7 @@ impl WsTransport {
             frame_ack: Mutex::new(FrameAckState::default()),
             still_parts: Mutex::default(),
             room: Arc::new(Semaphore::new(MOST_HELD)),
+            said: Arc::new(Semaphore::new(MOST_SAID)),
             tells_arrivals,
             ending: Mutex::default(),
             drained: Notify::new(),
@@ -992,7 +1000,7 @@ async fn send_camera(
 fn tell_bitrate(bitrate: Option<u32>, event_tx: &mpsc::Sender<TransportEvent>) {
     if let Some(bitrate) = bitrate {
         debug!("room for {bitrate} bits a second of the camera");
-        let told = TransportEvent::ControlText(format!("WEBCAM_BITRATE {bitrate}"));
+        let told = TransportEvent::ControlText(format!("WEBCAM_BITRATE {bitrate}").into());
         // One that finds no place is followed by the next.
         let _ = event_tx.try_send(told);
     }
@@ -1422,6 +1430,12 @@ async fn handle_control_text(
         warn!("ws-client drops a message of {} bytes", text.len());
         return true;
     }
+    // Never refused, as nothing closes it
+    let room = async |bytes: usize| {
+        let bytes = u32::try_from(bytes.min(MOST_SAID)).unwrap_or(u32::MAX);
+        let room = Arc::clone(&shared.said).acquire_many_owned(bytes);
+        room.await.ok()
+    };
     match parse_server_control(text) {
         ServerControlAction::EnableGzipTx => {
             shared.gz_tx_enabled.store(true, Ordering::Release);
@@ -1455,10 +1469,13 @@ async fn handle_control_text(
             }
             true
         }
-        ServerControlAction::ServerSettings(map) => event_tx
-            .send(TransportEvent::ServerSettings(map))
-            .await
-            .is_ok(),
+        ServerControlAction::ServerSettings(map) => {
+            let map = Counted::new(map, room(READ_JSON * text.len()).await);
+            event_tx
+                .send(TransportEvent::ServerSettings(map))
+                .await
+                .is_ok()
+        }
         ServerControlAction::RoleChanged { role, pad_grant } => {
             if event_tx
                 .send(TransportEvent::RoleChanged(role))
@@ -1499,10 +1516,13 @@ async fn handle_control_text(
                 .await
                 .is_ok()
         }
-        ServerControlAction::CursorUpdate(payload) => event_tx
-            .send(TransportEvent::CursorUpdate(payload))
-            .await
-            .is_ok(),
+        ServerControlAction::CursorUpdate(payload) => {
+            let payload = Counted::new(payload, room(text.len()).await);
+            event_tx
+                .send(TransportEvent::CursorUpdate(payload))
+                .await
+                .is_ok()
+        }
         ServerControlAction::Clipboard => match clipboard.feed_verb(text) {
             Ok(Some(copy)) => event_tx.send(TransportEvent::Clipboard(copy)).await.is_ok(),
             Ok(None) => true,
@@ -1529,6 +1549,7 @@ async fn handle_control_text(
             width, height, raw, ..
         } => {
             shared.telemetry.lock().set_resolution(width, height);
+            let raw = Counted::new(raw, room(text.len()).await);
             event_tx
                 .send(TransportEvent::ControlText(raw))
                 .await
@@ -1550,6 +1571,7 @@ async fn handle_control_text(
             {
                 shared.telemetry.lock().record_rtt_ms(rtt as f32);
             }
+            let raw = Counted::new(raw, room(text.len()).await);
             event_tx
                 .send(TransportEvent::ControlText(raw))
                 .await
@@ -1710,6 +1732,38 @@ mod tests {
             "clipboard,{}",
             "A".repeat(LONGEST_CONTROL_TEXT)
         )));
+        let _ = client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_says_more_than_is_heard_waits_and_nothing_is_lost() {
+        const LONG: usize = 100;
+        let (began, mut begun) = tokio::sync::oneshot::channel();
+        let (client, _socket) = session_with(async |mut socket| {
+            // Not waited for: it goes on once this end hears
+            Some(tokio::spawn(async move {
+                let pad = " ".repeat(LONGEST_CONTROL_TEXT - 32);
+                for n in 0..LONG {
+                    let text = Message::text(format!("media,{{\"n\":{n}}}{pad}"));
+                    socket.send(text).await.expect("sent");
+                }
+                let _ = began.send(());
+                let _ = socket.next().await;
+            }))
+        })
+        .await;
+        let waits = tokio::time::timeout(Duration::from_secs(1), &mut begun).await;
+        assert!(waits.is_err(), "all of it was taken in unheard");
+        for n in 0..LONG {
+            let text = loop {
+                if let TransportEvent::ControlText(text) = client.recv_event().await.expect("open")
+                    && text.starts_with("media,")
+                {
+                    break text;
+                }
+            };
+            assert!(text.starts_with(&format!("media,{{\"n\":{n}}}")));
+        }
         let _ = client.close().await;
     }
 
@@ -2835,7 +2889,7 @@ mod tests {
                 .expect("timeout")
                 .expect("event")
             {
-                TransportEvent::ControlText(txt) if txt == "MODE websockets" => got_mode = true,
+                TransportEvent::ControlText(txt) if *txt == "MODE websockets" => got_mode = true,
                 TransportEvent::VideoFrame(vf) if vf.frame_id == 1 => got_video = true,
                 _ => {}
             }

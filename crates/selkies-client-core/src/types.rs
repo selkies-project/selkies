@@ -11,7 +11,10 @@
 //! these types so decoders, audio engines, input routers, and `selkies-ui` stay completely
 //! decoupled from wire transport details.
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -641,6 +644,45 @@ pub struct PathPacingHint {
     pub path_narrowed: bool,
 }
 
+/// What a server said, which takes its room among all that waits to be heard for as long as somebody
+/// has it.
+#[derive(Clone)]
+pub struct Counted<T> {
+    said: T,
+    _room: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl<T> Counted<T> {
+    /// `said`, with the `room` it takes.
+    pub fn new(said: T, room: impl Any + Send + Sync) -> Self {
+        Self {
+            said,
+            _room: Some(Arc::new(room)),
+        }
+    }
+}
+
+/// Of this program's own making, and so not counted.
+impl<T> From<T> for Counted<T> {
+    fn from(said: T) -> Self {
+        Self { said, _room: None }
+    }
+}
+
+impl<T> Deref for Counted<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.said
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Counted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.said.fmt(f)
+    }
+}
+
 /// Inbound event emitted by any [`crate::transport::NativeTransport`] implementation.
 #[derive(Clone, Debug)]
 pub enum TransportEvent {
@@ -661,7 +703,7 @@ pub enum TransportEvent {
     /// Server updated this viewer's interactive input/gamepad grants.
     ViewerGrantsChanged(ViewerGrants),
     /// Server sent its `SETTINGS` policy and initial values JSON object.
-    ServerSettings(serde_json::Map<String, serde_json::Value>),
+    ServerSettings(Counted<serde_json::Map<String, serde_json::Value>>),
     /// Live video frame (`0x04`) ready for decoding.
     VideoFrame(EncodedVideoFrame),
     /// Live JPEG stripe (`0x03`) ready for decoding.
@@ -675,7 +717,7 @@ pub enum TransportEvent {
     /// Updated telemetry snapshot ready for `selkies-ui`.
     Telemetry(TelemetrySnapshot),
     /// Server-side cursor image or visibility update (raw control text payload).
-    CursorUpdate(String),
+    CursorUpdate(Counted<String>),
     /// What was copied in the session, whole.
     Clipboard(ClipboardPayload),
     /// Server requested gamepad rumble haptics (`0.0..=1.0`).
@@ -691,7 +733,7 @@ pub enum TransportEvent {
     },
     /// Raw server control-plane text message not consumed directly by the transport layer
     /// (for example `apps`, `media`, `stream_info`, or future extensions).
-    ControlText(String),
+    ControlText(Counted<String>),
     /// The session cannot be opened again: its server presents a certificate its user has not trusted.
     UntrustedCertificate(UntrustedCertificate),
     /// Non-fatal diagnostic notice or server warning.

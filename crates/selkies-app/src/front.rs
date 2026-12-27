@@ -48,8 +48,8 @@ use selkies_client_core::seamless::{Answer, answer, late_mask};
 use selkies_client_core::stills::{Ready as ReadyStills, Stills};
 use selkies_client_core::transport::NativeTransport;
 use selkies_client_core::{
-    AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, InUse, TlsPinStore, TlsPolicy,
-    TransportChoice, TransportEvent, UntrustedCertificate, Wire,
+    AuthConfig, ClientConfig, ClientCoreError, Counted, DisplayPosition, InUse, TlsPinStore,
+    TlsPolicy, TransportChoice, TransportEvent, UntrustedCertificate, Wire,
 };
 use selkies_sealskin::{
     Application, ApplicationKey, LaunchFileRequest, LaunchRequest, LaunchSimpleRequest,
@@ -531,15 +531,15 @@ enum SessionUpdate {
     InUse(InUse),
     RoleChanged(SessionRole),
     ViewerGrantsChanged(ViewerGrants),
-    ServerSettings(Map<String, Value>),
+    ServerSettings(Counted<Map<String, Value>>),
     /// No decoder here shows the stream.
     Undecodable(StreamFormat),
     Stills(ReadyStills),
     Telemetry(TelemetrySnapshot),
     Clipboard(Shown),
-    CursorUpdate(String),
+    CursorUpdate(Counted<String>),
     GamepadRumble(RumbleCommand),
-    ControlText(String),
+    ControlText(Counted<String>),
     Notice(String),
     FilesBrowsed {
         path: String,
@@ -5882,7 +5882,7 @@ mod tests {
         let cursor = json!({"curdata": BASE64_STANDARD.encode(png)}).to_string();
         let (tx, update_rx) = mpsc::channel(200);
         for _ in 0..200 {
-            let update = SessionUpdate::CursorUpdate(cursor.clone());
+            let update = SessionUpdate::CursorUpdate(cursor.clone().into());
             tx.try_send(update).expect("there is room");
         }
         front.session.as_mut().expect("a session").update_rx = update_rx;
@@ -6108,9 +6108,9 @@ mod tests {
         );
 
         let most = Map::from_iter([("max_displays".to_owned(), json!({ "value": 4 }))]);
-        front.apply_session_update(SessionUpdate::ServerSettings(most));
+        front.apply_session_update(SessionUpdate::ServerSettings(most.into()));
         let listed = r#"DISPLAY_CONFIG_UPDATE,{"displays":["primary","display2","display3"]}"#;
-        front.apply_session_update(SessionUpdate::ControlText(listed.to_owned()));
+        front.apply_session_update(SessionUpdate::ControlText(listed.to_owned().into()));
         let fourth = Some(("display4".to_owned(), DisplayPosition::Up));
         assert_eq!(add(&mut front, "up"), fourth, "display3 is somebody else's");
         assert_eq!(add(&mut front, "up"), None);
@@ -6336,7 +6336,7 @@ mod tests {
             "enable_recording".to_owned(),
             json!({"value": true, "locked": false}),
         );
-        assert!(front.apply_session_update(SessionUpdate::ServerSettings(map)));
+        assert!(front.apply_session_update(SessionUpdate::ServerSettings(map.into())));
         assert!(
             front
                 .ui
@@ -6355,7 +6355,7 @@ mod tests {
         let copied = |name: &str| {
             let files = json!([{"path": format!("trip/{name}"), "size_bytes": 1}]);
             let told = json!({"type": "clipboard_files", "files": files});
-            SessionUpdate::ControlText(told.to_string())
+            SessionUpdate::ControlText(told.to_string().into())
         };
         let offered = |front: &FrontController| {
             let offer = front.ui.state.toasts.last().expect("a notice");
@@ -6431,7 +6431,7 @@ mod tests {
         });
         let print = |front: &mut FrontController, name: &str| {
             let told = json!({"type": "print_document", "name": name, "size_bytes": 1_500});
-            front.apply_session_update(SessionUpdate::ControlText(told.to_string()))
+            front.apply_session_update(SessionUpdate::ControlText(told.to_string().into()))
         };
         // What the question's notice says, and its number.
         let asked = |front: &FrontController| {
@@ -6518,7 +6518,7 @@ mod tests {
         assert_eq!(words, "Printing: d.pdf (1.5 KB)");
         for size in [10_u64 << 30, 11 << 30] {
             let told = json!({"type": "print_document", "name": "all.pdf", "size_bytes": size});
-            front.apply_session_update(SessionUpdate::ControlText(told.to_string()));
+            front.apply_session_update(SessionUpdate::ControlText(told.to_string().into()));
         }
         assert_eq!(toasts(&front, "all.pdf").len(), 1);
         let file = PathBuf::from("/home/me/a.pdf");
@@ -7448,7 +7448,7 @@ include:
                 )
             })
         );
-        assert!(front.apply_session_update(SessionUpdate::ControlText(state_msg)));
+        assert!(front.apply_session_update(SessionUpdate::ControlText(state_msg.into())));
         assert_eq!(front.ui.state.apps.entries.len(), 2);
         assert!(front.ui.state.apps.entries[0].installed);
         assert_eq!(
@@ -7474,7 +7474,7 @@ include:
                 )
             })
         );
-        assert!(front.apply_session_update(SessionUpdate::ControlText(job_update)));
+        assert!(front.apply_session_update(SessionUpdate::ControlText(job_update.into())));
         assert_eq!(front.ui.state.apps.jobs[0].state, "done");
         assert_eq!(front.ui.state.apps.jobs[0].code, Some(0));
         assert_eq!(

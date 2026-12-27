@@ -40,9 +40,10 @@ pub mod wt;
 pub use selkies_ui::contract::TransportKind;
 pub use transport::{NativeTransport, TransportCapabilities, connect_transport};
 pub use types::{
-    AudioPacket, AuthConfig, ClientConfig, ClientCoreError, DisplayPosition, EncodedJpegStripe,
-    EncodedVideoFrame, InUse, MemoryPinStore, PathPacingHint, Result, StillTileUpdate, TlsPinStore,
-    TlsPolicy, TransportChoice, TransportEvent, UntrustedCertificate, VideoCodec, Wire,
+    AudioPacket, AuthConfig, ClientConfig, ClientCoreError, Counted, DisplayPosition,
+    EncodedJpegStripe, EncodedVideoFrame, InUse, MemoryPinStore, PathPacingHint, Result,
+    StillTileUpdate, TlsPinStore, TlsPolicy, TransportChoice, TransportEvent, UntrustedCertificate,
+    VideoCodec, Wire,
 };
 
 /// Validates a client-supplied display identifier against the Selkies display-ID rule

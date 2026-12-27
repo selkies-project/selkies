@@ -180,7 +180,7 @@ impl Stage {
     fn says(&mut self, text: &str) {
         let _ = self
             .front
-            .apply_session_update(SessionUpdate::ControlText(text.to_owned()));
+            .apply_session_update(SessionUpdate::ControlText(text.to_owned().into()));
         self.front.poll_session_events();
     }
 
@@ -193,7 +193,7 @@ impl Stage {
         let Value::Object(settings) = settings else {
             panic!("settings: {settings}");
         };
-        self.hears(SessionUpdate::ServerSettings(settings));
+        self.hears(SessionUpdate::ServerSettings(settings.into()));
     }
 
     /// Whether the question for the camera is shown.
@@ -261,7 +261,7 @@ fn the_camera_is_off_until_asked_for_and_closed_when_turned_off() {
     let settings = settings.as_object().expect("a map").clone();
     let _ = stage
         .front
-        .apply_session_update(SessionUpdate::ServerSettings(settings));
+        .apply_session_update(SessionUpdate::ServerSettings(settings.into()));
     stage.never_opened();
     assert!(!stage.shown());
     assert_eq!(stage.front.capture.bitrate, 900_000);

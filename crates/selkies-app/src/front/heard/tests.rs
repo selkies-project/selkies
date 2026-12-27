@@ -234,7 +234,7 @@ fn a_machine_whose_screen_is_away_is_said_until_it_is_back() {
             said.insert("machine_trouble".to_owned(), json!({"value": trouble}));
         }
         desk.front
-            .apply_session_update(SessionUpdate::ServerSettings(said));
+            .apply_session_update(SessionUpdate::ServerSettings(said.into()));
         let toasts = &desk.front.ui.state.toasts;
         toasts
             .iter()

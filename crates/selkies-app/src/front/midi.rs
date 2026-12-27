@@ -308,7 +308,7 @@ mod tests {
             };
             let _ = self
                 .front
-                .apply_session_update(SessionUpdate::ServerSettings(settings));
+                .apply_session_update(SessionUpdate::ServerSettings(settings.into()));
             self.front.tend_midi();
         }
 
@@ -398,7 +398,7 @@ mod tests {
         let word = r#"system,{"action":"midi_unavailable"}"#.to_owned();
         let _ = stage
             .front
-            .apply_session_update(SessionUpdate::ControlText(word));
+            .apply_session_update(SessionUpdate::ControlText(word.into()));
         stage.shows(&[("midi", false)]);
         let toasts = &stage.front.ui.state.toasts;
         assert!(toasts.iter().any(|toast| toast.message.contains("MIDI")));

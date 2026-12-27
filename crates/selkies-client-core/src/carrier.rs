@@ -970,7 +970,7 @@ impl Supervisor {
         // What it has room for is not known yet, whatever the last one had. Told here and by nothing
         // else, as only a connection that is another one finds it out anew.
         let begins = format!("WEBCAM_BITRATE {}", room::START);
-        self.say(TransportEvent::ControlText(begins)).await;
+        self.say(TransportEvent::ControlText(begins.into())).await;
         self.read();
     }
 

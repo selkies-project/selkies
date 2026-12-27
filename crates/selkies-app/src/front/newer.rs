@@ -235,7 +235,8 @@ mod tests {
             json!({SWITCH: {"value": true, "locked": true}})
                 .as_object()
                 .expect("settings")
-                .clone(),
+                .clone()
+                .into(),
         ));
         tend(&mut front, NOW);
         assert_eq!(asked.load(Ordering::SeqCst), 0, "a server wants it");
