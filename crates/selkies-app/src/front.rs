@@ -71,9 +71,9 @@ use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt, HomeAsk, Homes,
-    HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo, ModalKind,
-    Opening, RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
-    StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
+    HubTab, HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo,
+    ModalKind, Opening, RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind,
+    SealSkinWorkspace, StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1309,7 +1309,7 @@ impl FrontController {
             opening: None,
         });
         (self.home_question, self.in_hand) = (None, None);
-        self.ui.state.hub.active_tab = selkies_ui::state::HubTab::SealSkinApps;
+        self.ui.state.hub.active_tab = HubTab::SealSkinApps;
 
         match SealSkinClient::new(profile) {
             Ok(client) => {
@@ -2996,7 +2996,7 @@ impl FrontController {
         ] {
             state.set_text(field, text);
         }
-        state.hub.active_tab = selkies_ui::state::HubTab::PairConnect;
+        state.hub.active_tab = HubTab::PairConnect;
         self.ui.write_in(if user.is_empty() {
             "host:user"
         } else {
@@ -3724,6 +3724,10 @@ impl FrontController {
                         .clone_from(&self.vault.prefs.saved_hosts);
                 }
                 act::forget_host(&mut self.ui.state);
+                if self.ui.state.hub.active_tab == HubTab::PairConnect {
+                    // The hub comes back with the host that was added, and no empty form.
+                    self.ui.state.hub.active_tab = HubTab::DirectHosts;
+                }
                 self.offer_to_keep_login(&endpoint);
                 true
             }
@@ -6736,6 +6740,7 @@ mod tests {
             let failure = Unopened::new(&err, address, &AuthConfig::None);
             front.apply_session_update(SessionUpdate::ConnectionFailed(failure));
         };
+        front.ui.state.hub.active_tab = HubTab::PairConnect;
         for (field, text) in [
             ("host:url", "10.0.0.7:8080"),
             ("host:name", "Workshop"),
@@ -6785,6 +6790,7 @@ mod tests {
         let endpoint = "http://10.0.0.7:8080".to_owned();
         front.apply_session_update(SessionUpdate::Connected { endpoint });
         assert_eq!(front.vault.prefs.saved_hosts[0].name, "Workshop");
+        assert_eq!(front.ui.state.hub.active_tab, HubTab::DirectHosts);
         for field in ["host:url", "host:name", "host:user", "host:password"] {
             assert_eq!(front.ui.state.text(field), "", "{field}");
         }
