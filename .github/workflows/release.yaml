@@ -5,9 +5,10 @@ name: Release
 # run creates a new tag on it, cut from main, once the checks pass, and a tag
 # that already exists has to be on it, so an earlier commit's tag is released
 # by a run started from that tag. The latest input decides the "Latest" badge:
-# auto gives it to a release and not to a pre-release, never holds it back for
-# a fix to an older series, and always gives it to a pre-release too, which is
-# then released as a release since GitHub gives the badge to no pre-release.
+# auto gives it to the newest release, not to a pre-release or to a fix to an
+# older series, never holds it back, and always gives it to any version, a
+# pre-release too, which is then released as a release since GitHub gives the
+# badge to no pre-release.
 #
 # The run builds the wheel ONCE at the release version, then builds multi-arch
 # images, native packages, and AppImages around it, Windows' program and
@@ -21,8 +22,8 @@ name: Release
 #
 # The `latest` input decides whether the release is designated as the latest
 # everywhere at once: the floating `latest` image tags and the "Latest" badge of
-# the published release. A release is by default, a pre-release is not, and a
-# run can force either way. GitHub gives the badge to no release marked as a
+# the published release. The newest release is by default, an older one and a
+# pre-release are not, and a run can force either way. GitHub gives the badge to no release marked as a
 # pre-release, so a designated pre-release is marked as a release. The run's
 # decision is written into the release's notes as a marker, and
 # release-published.yaml, which the run starts once the release is published,
@@ -49,7 +50,7 @@ on:
         type: string
         required: true
       latest:
-        description: Designate this release as the latest (floating `latest` image tags and the release badge); auto does so for a release and not for a pre-release
+        description: Designate this release as the latest (floating `latest` image tags and the release badge); auto does so for a release that no published one is newer than, and not for a pre-release
         type: choice
         options: [auto, always, never]
         default: auto
@@ -89,6 +90,14 @@ jobs:
       latest: ${{ steps.ver.outputs.latest }}
       pypi: ${{ steps.ver.outputs.pypi }}
     steps:
+      - id: published
+        name: List the published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags="$(gh release list --repo "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
+            --limit 1000 --json tagName --jq 'map(.tagName) | join(" ")')"
+          echo "tags=${tags}" | tee -a "${GITHUB_OUTPUT}"
       - id: ver
         name: Check the tag is a version
         # The tag becomes the wheel version, the image tags, and the version of
@@ -99,20 +108,33 @@ jobs:
           TAG: ${{ env.RELEASE_TAG }}
           LATEST: ${{ inputs.latest }}
           PYPI: ${{ inputs.pypi }}
+          PUBLISHED: ${{ steps.published.outputs.tags }}
         run: |
           set -e
           ver="${TAG}"
           echo "${ver}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+|\.post[0-9]+|\.dev[0-9]+)?$' \
             || { echo "::error::${ver} is not a version (1.2.3, 2.0.0rc0)"; exit 1; }
           is_prerelease() { echo "$1" | grep -qE '((a|b|rc)|\.dev)[0-9]+$'; }
-          # A release is designated as the latest and a pre-release is not,
-          # unless the run says otherwise; the floating `latest` image tags
-          # follow that, and so does the "Latest" badge, which GitHub gives no
-          # pre-release, so a designated pre-release is marked as a release
+          # The newest of the published releases, a designated pre-release aside
+          newest="$(echo "${PUBLISHED}" | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$' | sort -V | tail -n 1)"
+          is_older() { [ "$1" != "${newest}" ] && [ "$(printf '%s\n' "$1" "${newest}" | sort -V | tail -n 1)" = "${newest}" ]; }
+          # The newest release is designated as the latest, and an older one and
+          # a pre-release are not, unless the run says otherwise; the floating
+          # `latest` image tags follow that, and so does the "Latest" badge,
+          # which GitHub gives no pre-release, so a designated pre-release is
+          # marked as a release
           case "${LATEST:-auto}" in
             always) latest=true ;;
             never) latest=false ;;
-            *) if is_prerelease "${ver}"; then latest=false; else latest=true; fi ;;
+            *)
+              latest=true
+              if is_prerelease "${ver}"; then
+                latest=false
+              elif is_older "${ver}"; then
+                latest=false
+                echo "::notice::${ver} is older than ${newest}, so \`latest\` stays where it is"
+              fi
+              ;;
           esac
           prerelease=false
           if [ "${latest}" = false ] && is_prerelease "${ver}"; then prerelease=true; fi

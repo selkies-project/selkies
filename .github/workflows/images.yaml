@@ -15,14 +15,12 @@ name: Images
 
 # The tags of `base` and `desktop`, each flavor's and, without a suffix, the
 # default flavor's (DEFAULT_FLAVOR below); `coturn` and `turn-rest` have the
-# names without a suffix alone. What the Release workflow's `latest` input says
-# decides, and `auto` takes every release for the latest, an older version made
-# again too, which therefore has to be run with `never`.
+# names without a suffix alone. The Release workflow's `latest` input decides
+# on `latest`: this is its `auto`; `always` and `never` force either.
 #
-#   push to main                    main-<flavor>, main
-#   release (auto, always)          <version>-<flavor>, <version>, latest-<flavor>, latest
-#   release or older one (never)    <version>-<flavor>, <version>
-#   pre-release, as 2.4.0rc1 (auto) <version>-<flavor>, <version>
+#   push to main                 main-<flavor>, main
+#   newest release               <version>-<flavor>, <version>, latest-<flavor>, latest
+#   older release, pre-release   <version>-<flavor>, <version>
 
 on:
   workflow_dispatch:

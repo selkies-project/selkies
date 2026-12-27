@@ -69,11 +69,13 @@ fn scratch(tag: &str) -> PathBuf {
 /// The validate step run on `tag`: whether it took the tag, and the outputs it wrote.
 ///
 /// `latest` is the workflow's input as the step sees it (`auto`, `always`, `never`, or empty for a
-/// run that left the default); `git_ref` is the one the run was started from.
+/// run that left the default), `published` the tags of the releases there are, and `git_ref` the
+/// one the run was started from.
 fn validate(
     step: &str,
     tag: &str,
     latest: &str,
+    published: &str,
     git_ref: &str,
 ) -> (bool, BTreeMap<String, String>) {
     let dir = scratch("ver");
@@ -83,6 +85,7 @@ fn validate(
         .args(["-c", step])
         .env("TAG", tag)
         .env("LATEST", latest)
+        .env("PUBLISHED", published)
         .env("GITHUB_OUTPUT", &out)
         .env("GITHUB_REF", git_ref)
         .env(
@@ -170,7 +173,7 @@ fn a_release_version_is_one_every_packager_orders() {
         ("", false, false),
     ];
     for &(tag, want_ok, want_pre) in tags {
-        let (ok, out) = validate(&step, tag, "", "refs/heads/main");
+        let (ok, out) = validate(&step, tag, "", "", "refs/heads/main");
         let shown = if tag.is_empty() { "<empty>" } else { tag };
         checks.check(
             &format!(
@@ -206,13 +209,22 @@ fn a_release_version_is_one_every_packager_orders() {
         }
     }
 
-    // A release takes the floating `latest` image tags and the "Latest" badge and a pre-release
-    // takes neither, unless the run forces it; GitHub gives no pre-release the badge, so a
-    // designated one is marked as a release
+    // The newest release takes the floating `latest` image tags and the "Latest" badge, and an
+    // older one and a pre-release take neither, unless the run forces it; GitHub gives no
+    // pre-release the badge, so a designated one is marked as a release, and is none that a
+    // release is measured by
+    let published = "1.2.3 1.10.0 v9.9.9 2.0.0rc1 1.9.0";
     let latest: &[(&str, &str, bool, bool)] = &[
-        ("1.2.3", "", true, false),
-        ("1.2.3", "auto", true, false),
+        ("1.10.0", "", true, false),
+        ("1.10.0", "auto", true, false),
+        ("1.10.0.post1", "auto", true, false),
+        ("2.0.0", "auto", true, false),
         ("2.0.0.post1", "auto", true, false),
+        ("1.2.3", "", false, false),
+        ("1.9.1", "auto", false, false),
+        ("1.9.0.post1", "auto", false, false),
+        ("1.9.1rc0", "auto", false, true),
+        ("1.9.1", "always", true, false),
         ("2.0.0rc0", "", false, true),
         ("2.0.0rc0", "auto", false, true),
         ("2.0.0rc1", "auto", false, true),
@@ -223,7 +235,7 @@ fn a_release_version_is_one_every_packager_orders() {
         ("2.0.0rc0", "never", false, true),
     ];
     for &(tag, input, want_latest, want_pre) in latest {
-        let (_, out) = validate(&step, tag, input, "refs/heads/main");
+        let (_, out) = validate(&step, tag, input, published, "refs/heads/main");
         let label = format!(
             "latest={}",
             if input.is_empty() { "default" } else { input }
@@ -247,6 +259,13 @@ fn a_release_version_is_one_every_packager_orders() {
             unset(&out, "prerelease"),
         );
     }
+
+    let (_, out) = validate(&step, "0.1.0", "auto", "", "refs/heads/main");
+    checks.check(
+        "the first release of all is the latest",
+        out.get("latest").map(String::as_str) == Some("true"),
+        unset(&out, "latest"),
+    );
 
     // version, what dpkg and rpm are handed, and what apk is handed
     let packages: &[(&str, &str, &str)] = &[
