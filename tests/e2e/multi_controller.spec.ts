@@ -25,6 +25,9 @@
 // WebSockets: its audio starts and stops for itself alone, and its hidden tab
 // pauses its own feed, while the owner's audio and video go on. Once the owner
 // is gone for good, that page owns the display with full control.
+// heard-beside: a page whose browser is slow to say what it decodes asks for its
+// audio before it sends its settings: it hears the session beside the owner, and
+// an owner who switched the session's audio off stays without.
 // visible / visible-wr: the display goes to the page the user looks at.
 // inuse / inuse-wr: the display goes to the page its user acts through, once
 // the owner has sat unused a moment. Nobody is disconnected.
@@ -60,6 +63,8 @@ type Size = [number, number];
 declare global {
     interface Window {
         stream_info?: { codec?: string };
+        /** What a page opened as `slow` has sent of START_AUDIO and SETTINGS, in order. */
+        __order?: string[];
     }
 }
 
@@ -167,18 +172,30 @@ const FROZEN_PAGE_JS = `(() => {
   RTCDataChannel.prototype.send = function (d) { if (d === 'STOP_VIDEO') return; return send.call(this, d); };
 })();`;
 
+// A browser slow to say what it decodes, which the page's settings wait for and
+// its START_AUDIO does not.
+const SLOW_SUPPORT_JS = `(() => {
+  const asked = VideoDecoder.isConfigSupported.bind(VideoDecoder);
+  VideoDecoder.isConfigSupported = async (c) => { await new Promise((r) => setTimeout(r, 700)); return asked(c); };
+  const send = WebSocket.prototype.send;
+  window.__order = [];
+  WebSocket.prototype.send = function (d) { if (typeof d === 'string' && /^(START_AUDIO|SETTINGS)/.test(d)) window.__order.push(d.split(',')[0]); return send.call(this, d); };
+})();`;
+
 /** What `openPage` takes beyond the seed. */
 interface PageOptions {
     storage?: Awaited<ReturnType<import('@playwright/test').BrowserContext['storageState']>>;
     mode?: string;
     older?: boolean;
     frozen?: boolean;
+    slow?: boolean;
 }
 
 /**
  * A controller page of its own browser context, with `seed` stored before its
  * first load; from before the visibility hand-off where `older`, one that
- * never sends its STOP_VIDEO where `frozen`.
+ * never sends its STOP_VIDEO where `frozen`, one whose browser is slow to say
+ * what it decodes where `slow`.
  */
 async function openPage(url: string, seed: Record<string, string>, o: PageOptions = {}): Promise<[Browser, Page, string[]]> {
     const browser = await launchBrowser('chromium');
@@ -188,11 +205,12 @@ async function openPage(url: string, seed: Record<string, string>, o: PageOption
     await ctx.addInitScript({ content: PAGE_TAP_JS + PC_TAP_JS });
     if (Object.keys(seed).length) await ctx.addInitScript({ content: seedJs(seed) });
     if (o.older) await ctx.addInitScript({ content: OLDER_PAGE_JS });
+    if (o.slow) await ctx.addInitScript({ content: SLOW_SUPPORT_JS });
     if (o.frozen) await ctx.addInitScript({ content: FROZEN_PAGE_JS });
     const page = await ctx.newPage();
     const lines: string[] = [];
     page.on('console', (m) => { lines.push(m.text()); });
-    await page.goto(`${url}${o.older ? '/?socket_worker=false' : '/'}`, { waitUntil: 'load' });
+    await page.goto(`${url}${o.older || o.slow ? '/?socket_worker=false' : '/'}`, { waitUntil: 'load' });
     return [browser, page, lines];
 }
 
@@ -832,6 +850,40 @@ async function runShownBeside(res: Checks, host: Host): Promise<void> {
     await host.stop();
 }
 
+async function runHeardBeside(res: Checks, host: Host): Promise<void> {
+    const { url } = await host.start({ label: 'heard-beside', mode: 'websockets', env: TURBO });
+    const tone = pulseSine();
+    try {
+        const [ownerBrowser, owner] = await openPage(url, {});
+        res.check('heard-beside: the owner streams', await video(owner, 'websockets'));
+        await owner.mouse.click(640, 360);
+        res.check('heard-beside: and hears the session', await hears(owner));
+        const beside = async (label: string): Promise<[Browser, Page]> => {
+            const [browser, page] = await openPage(url, {}, { slow: true });
+            res.check(`heard-beside: ${label} streams`, await video(page, 'websockets'));
+            await owner.mouse.move(600, 300);
+            await page.mouse.click(640, 360);
+            const order = await within(page.evaluate(() => (window.__order ?? []).slice(0, 2)));
+            res.check(`heard-beside: ${label} asked for its audio before it sent its settings`, order.join() === 'START_AUDIO,SETTINGS', order);
+            res.check(`heard-beside: ${label} hears the session`, await hears(page));
+            return [browser, page];
+        };
+        const [firstBrowser] = await beside('a page of another tab');
+        await firstBrowser.close();
+        await control(owner, 'audio', false);
+        res.check('heard-beside: the owner turns the audio off', await silent(owner));
+        const told = (await states(owner)).length;
+        const [secondBrowser] = await beside('a page that joins then');
+        const since = (await states(owner)).slice(told);
+        res.check("heard-beside: while the owner's audio stays off", await silent(owner, 0) && !since.includes('AUDIO_STARTED'), since);
+        await secondBrowser.close();
+        await ownerBrowser.close();
+    } finally {
+        pulseUnload(tone);
+        await host.stop();
+    }
+}
+
 const BLOCKS: Record<string, (res: Checks, host: Host) => Promise<void>> = {
     websockets: (r, h) => run(r, h, 'websockets'),
     webrtc: (r, h) => run(r, h, 'webrtc'),
@@ -843,6 +895,7 @@ const BLOCKS: Record<string, (res: Checks, host: Host) => Promise<void>> = {
     'held-alone-wr': (r, h) => runHeldAlone(r, h, 'webrtc'),
     'shown-beside': runShownBeside,
     nodisrupt: runNodisrupt,
+    'heard-beside': runHeardBeside,
     visible: (r, h) => runVisible(r, h, 'websockets'),
     'visible-wr': (r, h) => runVisible(r, h, 'webrtc'),
     inuse: (r, h) => runInuse(r, h, 'websockets'),

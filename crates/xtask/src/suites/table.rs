@@ -908,6 +908,7 @@ pub static SUITES: &[Suite] = &[
             "held-alone-wr",
             "shown-beside",
             "nodisrupt",
+            "heard-beside",
             "visible",
             "visible-wr",
             "inuse",
