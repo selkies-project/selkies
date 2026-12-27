@@ -383,6 +383,8 @@ pub struct GlPresenter {
     renderer_name: String,
     version_string: String,
     surface_size: (u32, u32),
+    /// The size changed since the last frame, which is to be drawn once more.
+    was_resized: bool,
     quad_program: glow::Program,
     quad_uniforms: QuadUniforms,
     quad_vao: glow::VertexArray,
@@ -641,6 +643,7 @@ impl GlPresenter {
             renderer_name,
             version_string,
             surface_size: (init_w.get(), init_h.get()),
+            was_resized: false,
             quad_program,
             quad_uniforms,
             quad_vao,
@@ -764,6 +767,7 @@ impl GlPresenter {
         if self.ensure_current().is_ok() {
             self.surface.resize(&self.context, nw, nh);
             self.surface_size = target;
+            self.was_resized = true;
         }
     }
 
@@ -780,6 +784,7 @@ impl GlPresenter {
         if self.surface_size != (nw.get(), nh.get()) {
             self.surface.resize(&self.context, nw, nh);
             self.surface_size = (nw.get(), nh.get());
+            self.was_resized = true;
         }
 
         let fb_w = i32::try_from(frame.fb_width).unwrap_or(i32::MAX);
@@ -884,6 +889,11 @@ impl GlPresenter {
             .swap_buffers(&self.context)
             .map_err(|err| format!("OpenGL swap_buffers failed: {err}"))?;
         self.reset.check()?;
+        if std::mem::take(&mut self.was_resized) {
+            // A driver may hear of a window's size as it swaps, and have drawn this frame into the
+            // old one. Where nothing moves no other frame would follow.
+            self.window.request_redraw();
+        }
         #[cfg(target_os = "linux")]
         if let Some(screen) = self.screen.as_mut().filter(|_| self.whole) {
             screen.drawn();
