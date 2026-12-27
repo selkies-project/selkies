@@ -1477,6 +1477,7 @@ impl DesktopApp {
         let show = move |picture| taker.take(&slot, picture);
         let display = RemoteDisplay::open(&runtime, config, show, self.waker());
         if self.seamless_overlay {
+            surface::see_through(&window, true);
             #[cfg(target_os = "macos")]
             crate::clickthrough::fit_macos_visible_frame(&window);
             #[cfg(not(target_os = "macos"))]
