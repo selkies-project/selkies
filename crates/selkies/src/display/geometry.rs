@@ -385,29 +385,33 @@ pub fn output_layout_stage(
 #[cfg(any(windows, test))]
 pub(crate) type Placed = (String, (i32, i32));
 
-/// The monitors a host has of its own, looked at from time to time: while Windows arranges the
-/// displays anew a monitor may be missing for a moment, so what a look finds counts once the next
-/// one finds the same.
+/// The monitors a host has of its own, looked at from time to time, and whether one that was made
+/// for a page is gone: while Windows arranges the displays anew a monitor may be missing for a
+/// moment, so what a look finds counts once the next one finds the same.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 pub(crate) struct MonitorWatch {
     known: Option<Vec<Placed>>,
     last: Vec<Placed>,
+    /// Looks in a row that missed a page's monitor.
+    missed: u32,
 }
 
 #[cfg(any(windows, test))]
 impl MonitorWatch {
-    /// Take in the monitors a look found, in the order that says which display each is; whether
-    /// one came, went, or has another turn or place since the first look, or since the last time
-    /// this was so. None at all is a desktop that is not shown, and says nothing.
-    pub(crate) fn changed(&mut self, monitors: Vec<Placed>) -> bool {
+    /// Take in the monitors a look found, in the order that says which display each is, and whether
+    /// it `misses` a page's. Whether one of them came, went, or has another turn or place since the
+    /// first look, or since the last time this was so, or a page's went. None at all is a desktop
+    /// that is not shown, and says nothing.
+    pub(crate) fn changed(&mut self, monitors: Vec<Placed>, misses: bool) -> bool {
+        self.missed = if misses { self.missed + 1 } else { 0 };
         let settled = !monitors.is_empty() && monitors == self.last;
         self.last = monitors;
-        if !settled {
-            return false;
-        }
-        let before = self.known.replace(self.last.clone());
-        before.is_some_and(|before| before != self.last)
+        let moved = settled && {
+            let before = self.known.replace(self.last.clone());
+            before.is_some_and(|before| before != self.last)
+        };
+        moved || self.missed == 2
     }
 }
 
@@ -428,7 +432,18 @@ mod tests {
 
     fn look(watch: &mut MonitorWatch, monitors: Monitors) -> bool {
         let placed = |(name, at): &(&str, (i32, i32))| (name.to_string(), *at);
-        watch.changed(monitors.iter().map(placed).collect())
+        watch.changed(monitors.iter().map(placed).collect(), false)
+    }
+
+    #[test]
+    fn a_pages_monitor_that_is_gone_is_told_once_and_a_gap_is_not() {
+        let mut watch = MonitorWatch::default();
+        // With no monitor of the host's own the other looks find none.
+        let mut misses = |misses| watch.changed(Vec::new(), misses);
+        assert!(!misses(false) && !misses(true) && !misses(false), "a gap");
+        assert!(!misses(true) && misses(true) && !misses(true), "it is gone");
+        assert!(!misses(false), "it was made again");
+        assert!(!misses(true) && misses(true), "and is gone again");
     }
 
     #[test]
