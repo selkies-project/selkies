@@ -137,15 +137,18 @@ impl Kept {
         })
     }
 
-    /// Note that the credential `id` was used at `now`, and give the list where its file is due.
-    fn used(&self, id: &str, now: i64) -> Option<Vec<Credential>> {
+    /// Note that the credential `id` was used at `now`, and `keep` the list where its file is due:
+    /// before anything else changes it, or one revoked meanwhile would be written back.
+    fn used(&self, id: &str, now: i64, keep: impl FnOnce(&[Credential])) {
         self.with(|list| {
-            let credential = list.iter_mut().find(|c| c.id == id)?;
+            let Some(credential) = list.iter_mut().find(|c| c.id == id) else {
+                return;
+            };
             let before = credential.last.replace(now);
-            before
-                .is_none_or(|before| before / LAST_KEPT_EVERY != now / LAST_KEPT_EVERY)
-                .then(|| list.clone())
-        })
+            if before.is_none_or(|before| before / LAST_KEPT_EVERY != now / LAST_KEPT_EVERY) {
+                keep(list);
+            }
+        });
     }
 
     /// Resolves once the credential `id` is no more.
@@ -201,12 +204,12 @@ pub(super) async fn revoked(granted: &Granted) {
 
 /// Note that a grant's agent is at work.
 pub(super) fn used(granted: &Granted) {
-    let due = KEPT.used(&granted.id, jiff::Timestamp::now().as_second());
-    if let Some(list) = due
-        && let Err(e) = write(&list)
-    {
-        log::debug!(target: "pelorus", "when an agent was last at work is not kept: {e}");
-    }
+    let now = jiff::Timestamp::now().as_second();
+    KEPT.used(&granted.id, now, |list| {
+        if let Err(e) = write(list) {
+            log::debug!(target: "pelorus", "when an agent was last at work is not kept: {e}");
+        }
+    });
 }
 
 /// The refusal of a request without a credential.
@@ -393,13 +396,20 @@ mod tests {
             made: 0,
             last: None,
         }]));
+        let written = |id: &str, now: i64| {
+            let mut last = None;
+            kept.used(id, now, |list| {
+                last = Some(list[0].last);
+                assert!(kept.list.try_lock().is_err(), "none is revoked meanwhile");
+            });
+            last
+        };
         let hour = 7200;
-        assert!(kept.used("a", hour).is_some(), "its first time");
-        assert!(kept.used("a", hour + 5).is_none());
-        assert!(kept.used("a", hour + 3599).is_none());
-        let due = kept.used("a", hour + 3600).unwrap();
-        assert_eq!(due[0].last, Some(hour + 3600));
-        assert!(kept.used("gone", hour).is_none());
+        assert_eq!(written("a", hour), Some(Some(hour)), "its first time");
+        assert_eq!(written("a", hour + 5), None);
+        assert_eq!(written("a", hour + 3599), None);
+        assert_eq!(written("a", hour + 3600), Some(Some(hour + 3600)));
+        assert_eq!(written("gone", hour), None);
         assert_eq!(kept.find("t", |under| under == OPEN).unwrap().id, "a");
         assert_eq!(kept.find("t", |_| false), None, "its maker is gone");
         assert_eq!(kept.find("T", |_| true), None);
