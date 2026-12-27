@@ -2929,6 +2929,16 @@ async fn server_watches_the_tokens_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A loopback address that nothing else here listens on or connects from, so that a port found free
+/// on it stays free until the server under test takes it.
+const OWN_ADDRESS: &str = "127.83.75.1";
+
+/// A port that is free at `address`, for a setting that has to name one.
+fn free_port_at(address: &str) -> u16 {
+    let listener = std::net::TcpListener::bind((address, 0)).unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 /// An `https_port` opens a listener beside `port` that answers the same routes over TLS on
 /// the configured certificate, minted there when the path holds none, while `port` stays plain
 /// HTTP with `enable_https` off; the one contract endpoint names both.
@@ -2937,14 +2947,10 @@ async fn an_https_port_serves_tls_beside_a_plain_http_port() {
     use rustls::pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = super::testing::tempfile_dir("selkies-http-dual-");
-    let https_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let https_port = free_port_at(OWN_ADDRESS);
     let config = HttpConfig {
         listen: ListenConfig {
-            addr: "127.0.0.1".into(),
+            addr: OWN_ADDRESS.into(),
             port: 0,
             ..ListenConfig::default()
         },
@@ -2996,7 +3002,8 @@ async fn an_https_port_serves_tls_beside_a_plain_http_port() {
     let stream = tokio::net::TcpStream::connect(secure).await.unwrap();
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
         .connect(
-            rustls::pki_types::ServerName::IpAddress(secure.ip().into()),
+            // What the certificate is minted for.
+            "127.0.0.1".try_into().unwrap(),
             stream,
         )
         .await
@@ -3030,21 +3037,14 @@ async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_cli
         .find(|name| *name != NamedGroup::X25519MLKEM768)
         .expect("a classical group");
     let dir = super::testing::tempfile_dir("selkies-http-groups-");
-    let https_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let config = HttpConfig {
         listen: ListenConfig {
             addr: "127.0.0.1".into(),
             port: 0,
             ..ListenConfig::default()
         },
-        port_given: true,
-        https_port,
         tls: super::tls::TlsConfig {
-            enable_https: false,
+            enable_https: true,
             cert: dir.join("cert.pem").to_string_lossy().into_owned(),
             key: dir.join("cert.key").to_string_lossy().into_owned(),
             reload_interval: 0,
@@ -3055,8 +3055,8 @@ async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_cli
     let server = super::Server::start(&state, build(state.clone(), Vec::new()))
         .await
         .expect("server");
-    let [_, secure] = server.local_addrs() else {
-        panic!("two listeners: {}", server.endpoint());
+    let [secure] = server.local_addrs() else {
+        panic!("one listener: {}", server.endpoint());
     };
     let secure = *secure;
     let minted = rustls::pki_types::CertificateDer::from_pem_file(dir.join("cert.pem"))
@@ -3153,21 +3153,14 @@ async fn an_upload_over_the_servers_own_tls_lands_whole() {
         sessions: Some(sessions.clone()),
         ..crate::files::Hooks::default()
     });
-    let https_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let config = HttpConfig {
         listen: ListenConfig {
             addr: "127.0.0.1".into(),
             port: 0,
             ..ListenConfig::default()
         },
-        port_given: true,
-        https_port,
         tls: super::tls::TlsConfig {
-            enable_https: false,
+            enable_https: true,
             cert: dir.join("cert.pem").to_string_lossy().into_owned(),
             key: dir.join("cert.key").to_string_lossy().into_owned(),
             reload_interval: 0,
@@ -3179,8 +3172,8 @@ async fn an_upload_over_the_servers_own_tls_lands_whole() {
     let server = super::Server::start(&state, build(state.clone(), vec![extra]))
         .await
         .expect("server");
-    let [_, secure] = server.local_addrs() else {
-        panic!("two listeners: {}", server.endpoint());
+    let [secure] = server.local_addrs() else {
+        panic!("one listener: {}", server.endpoint());
     };
     let secure = *secure;
     let minted = rustls::pki_types::CertificateDer::from_pem_file(dir.join("cert.pem"))
@@ -3263,17 +3256,11 @@ async fn the_listen_settings_choose_the_listeners() {
         return;
     }
     let dir = super::testing::tempfile_dir("selkies-http-sides-");
-    let free_port = || {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    let free_port = || free_port_at(OWN_ADDRESS);
     let socket = dir.join("srv.sock").to_string_lossy().into_owned();
     let config = |unix_socket: &str, port_given, https_port| HttpConfig {
         listen: ListenConfig {
-            addr: "127.0.0.1".into(),
+            addr: OWN_ADDRESS.into(),
             port: 0,
             unix_socket: unix_socket.into(),
             ..ListenConfig::default()
@@ -3291,7 +3278,7 @@ async fn the_listen_settings_choose_the_listeners() {
 
     let https_port = free_port();
     let (endpoint, addrs) = listeners_of(config("", false, https_port)).await;
-    assert_eq!(endpoint, format!("https://127.0.0.1:{https_port}"));
+    assert_eq!(endpoint, format!("https://{OWN_ADDRESS}:{https_port}"));
     assert_eq!(addrs.len(), 1, "no plain port beside it");
 
     let (endpoint, addrs) = listeners_of(config(&socket, false, 0)).await;
@@ -3306,7 +3293,7 @@ async fn the_listen_settings_choose_the_listeners() {
     let (endpoint, addrs) = listeners_of(config(&socket, false, https_port)).await;
     assert_eq!(
         endpoint,
-        format!("unix://{socket}, https://127.0.0.1:{https_port}")
+        format!("unix://{socket}, https://{OWN_ADDRESS}:{https_port}")
     );
     assert_eq!(addrs.len(), 1);
 
@@ -3315,7 +3302,7 @@ async fn the_listen_settings_choose_the_listeners() {
     assert_eq!(
         endpoint,
         format!(
-            "unix://{socket}, http://{}, https://127.0.0.1:{https_port}",
+            "unix://{socket}, http://{}, https://{OWN_ADDRESS}:{https_port}",
             addrs[0]
         )
     );
