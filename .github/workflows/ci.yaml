@@ -797,7 +797,7 @@ jobs:
           VERSION: 0.0.0.dev0
           CLIENT_LINUX: ${{ needs.client.result == 'skipped' && 'skipped' || needs.client.outputs.linux }}
           CLIENT_WINDOWS: ${{ needs.client.result == 'skipped' && 'skipped' || needs.client.outputs.windows }}
-          CLIENT_MACOS: ${{ needs.client-macos-programs.result }}
+          CLIENT_MACOS: ${{ needs.client-macos-programs.outputs.macos || needs.client-macos-programs.result }}
           CLIENT_ANDROID: ${{ needs.client.outputs.android == 'failure' && 'failure' || needs.client-android.result }}
         run: source/scripts/ci/collect-client.sh client-artifacts pre-release "${VERSION}"
       - name: List the checksums

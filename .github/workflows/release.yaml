@@ -269,6 +269,8 @@ jobs:
   client-macos-tests:
     name: Native client on macOS, tests
     needs: client-macos-programs
+    # Also where the iPhone's bundle failed, which holds back nothing of macOS
+    if: ${{ !cancelled() && needs.client-macos-programs.outputs.macos == 'success' }}
     permissions:
       contents: read
     uses: ./.github/workflows/client-macos.yaml
@@ -467,7 +469,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
           CLIENT_LINUX: ${{ needs.client.outputs.linux }}
           CLIENT_WINDOWS: ${{ needs.client.outputs.windows }}
-          CLIENT_MACOS: ${{ needs.client-macos-programs.result == 'success' && needs.client-macos-tests.result || needs.client-macos-programs.result }}
+          CLIENT_MACOS: ${{ needs.client-macos-programs.outputs.macos == 'success' && needs.client-macos-tests.result || needs.client-macos-programs.outputs.macos || needs.client-macos-programs.result }}
           CLIENT_ANDROID: ${{ needs.client.outputs.android == 'failure' && 'failure' || needs.client-android.result }}
         run: source/scripts/ci/collect-client.sh client-artifacts release "${VERSION}"
       - name: List the checksums
