@@ -170,6 +170,10 @@ jobs:
           cache-scope: base-${{ matrix.flavor.name }}-${{ matrix.arch.name }}
           retry-delay: ${{ env.PUSH_RETRY_DELAY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Restart the base image's sound services
+        env:
+          DIGEST: ${{ steps.base.outputs.digest }}
+        run: scripts/ci/verify-image-sound.sh "${BASE_IMAGE_NAME}@${DIGEST}"
       - name: Build and push the desktop image by digest
         id: build
         uses: ./.github/actions/build-push

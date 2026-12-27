@@ -3,6 +3,17 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
+# A signal to the service ends dbus-run-session alone, and the program and its
+# bus would live on: the next one finds the sockets taken, or runs beside the
+# last. So the rest of the process group (s6 names it in $4) ends here, within
+# the five seconds s6 gives this script.
+if [ -n "${4:-}" ] && kill -TERM -- "-$4" 2>/dev/null; then
+    for _ in {1..20}; do
+        kill -0 -- "-$4" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL -- "-$4" 2>/dev/null
+fi
 # Restart backoff. A service that cannot run on this base would otherwise be
 # respawned as fast as it exits, and each cycle leaks the resources its startup
 # claimed (a session bus, sockets, file descriptors) until the container runs

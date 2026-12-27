@@ -17,6 +17,9 @@
 //! against stubbed lookups, and so does the choice of whether the container has a TURN server of
 //! its own, which asks nobody anything: that waits until the server starts WebRTC.
 //!
+//! The sound services' finish scripts run on a process group whose leader a signal ended alone, as
+//! it does dbus-run-session: what the service had started must not outlive it.
+//!
 //! Which backend the entrypoint starts is held by the server's own tests
 //! (`crates/selkies/src/session_screens/entrypoint_tests.rs`). These need only bash, so they run
 //! with `cargo test --workspace`.
@@ -450,4 +453,90 @@ fn a_service_reads_back_every_value_the_container_was_given() {
     }
     let _ = std::fs::remove_dir_all(&work);
     checks.finish("");
+}
+
+/// Processes of the group `pgid` that still run.
+fn alive(pgid: u32) -> Vec<String> {
+    let ran = Command::new("ps")
+        .args(["-eo", "pgid=,stat=,args="])
+        .output();
+    let listed = String::from_utf8(ran.expect("ps").stdout).expect("text");
+    let of_group = |line: &&str| {
+        let mut words = line.split_whitespace();
+        words.next() == Some(&pgid.to_string()) && !words.next().unwrap_or("Z").starts_with('Z')
+    };
+    listed.lines().filter(of_group).map(str::to_owned).collect()
+}
+
+#[test]
+fn a_sound_service_that_ends_leaves_nothing_behind() {
+    use std::os::unix::process::CommandExt;
+
+    let mut res = Checks::new("sound-service-finish");
+    for service in ["pipewire", "wireplumber", "pipewire-pulse"] {
+        let dir = scratch(service);
+        let told = dir.join("told");
+        script(
+            &dir.join("bin/s6-svc"),
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", told.display()),
+        );
+        let finish = |pgid: &str| {
+            let mut command = Command::new("bash");
+            command
+                .arg(repo().join(format!("addons/base/services/{service}/finish")))
+                .args(["256", "15", service, pgid])
+                .env("PATH", path_with(&dir.join("bin")));
+            let begun = std::time::Instant::now();
+            let ran = run_within(&mut command, Duration::from_secs(20));
+            (ran.is_ok_and(|ran| ran.status.success()), begun.elapsed())
+        };
+        // A bus that ends when told to and a program that does not, as a stuck one.
+        let mut leader = Command::new("bash")
+            .args([
+                "-c",
+                "sleep 600 & bash -c 'trap \"\" TERM; echo up; while :; do sleep 1; done' & wait",
+            ])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("a service");
+        let pgid = leader.id();
+        let mut up = [0; 3];
+        let out = leader.stdout.as_mut().expect("its output");
+        std::io::Read::read_exact(out, &mut up).expect("the program is up");
+        leader.kill().expect("the leader ends");
+        leader.wait().expect("it is over");
+        let left = alive(pgid);
+        res.check(
+            &format!("{service}: its bus and its program outlive the leader"),
+            left.len() >= 2,
+            format!("{left:?}"),
+        );
+        let (well, took) = finish(&pgid.to_string());
+        let left = alive(pgid);
+        res.check(
+            &format!("{service}: and end with the finish script"),
+            well && left.is_empty(),
+            format!("{left:?}"),
+        );
+        res.check(
+            &format!("{service}: within the five seconds s6 gives it"),
+            took < Duration::from_secs(5),
+            format!("{took:?}"),
+        );
+        let told = std::fs::read_to_string(&told).unwrap_or_default();
+        let due = if service == "pipewire" {
+            "-t ../pipewire-pulse"
+        } else {
+            ""
+        };
+        res.check(
+            &format!("{service}: only PipeWire takes its PulseAudio side with it"),
+            told.trim() == due,
+            &told,
+        );
+        let (well, _) = finish("");
+        res.check(&format!("{service}: an s6 that names no group"), well, "");
+    }
+    res.finish("the sound services end what they started");
 }
