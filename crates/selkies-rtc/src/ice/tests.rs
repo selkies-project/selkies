@@ -1430,22 +1430,48 @@ async fn srflx_through_the_mux_over_ipv6() {
     mux.close().await;
 }
 
+/// The two families' sockets at one port, for a STUN server that has both addresses.
+fn both_families() -> (Arc<UdpSocket>, Arc<UdpSocket>, u16) {
+    let bound = |_| {
+        let socket_v6 = std::net::UdpSocket::bind((LOOPBACK_V6, 0)).ok()?;
+        let port = socket_v6.local_addr().ok()?.port();
+        let socket_v4 = std::net::UdpSocket::bind((LOOPBACK, port)).ok()?;
+        socket_v4.set_nonblocking(true).ok()?;
+        socket_v6.set_nonblocking(true).ok()?;
+        Some((
+            Arc::new(UdpSocket::from_std(socket_v4).ok()?),
+            Arc::new(UdpSocket::from_std(socket_v6).ok()?),
+            port,
+        ))
+    };
+    (0..32).find_map(bound).unwrap()
+}
+
+/// An address that nothing answers over IPv6, as one without a way out, holds no offer up.
+#[tokio::test]
+async fn an_offer_with_an_ipv4_answer_waits_for_none_over_ipv6() {
+    let (responder_v4, _silent, stun_port) = both_families();
+    answer_stun_requests(responder_v4);
+    let mut quickest = Duration::MAX;
+    for _ in 0..5 {
+        let config = IceConfig {
+            servers: vec![IceServer::new(&format!("stun:localhost:{stun_port}"))],
+            addresses: Some(vec![LOOPBACK, LOOPBACK_V6]),
+            ..loopback_config(true, false)
+        };
+        let began = std::time::Instant::now();
+        let server = Harness::new(config).await;
+        quickest = quickest.min(began.elapsed());
+        let candidates = server.conn.local_candidates();
+        assert!(candidates.iter().any(|c| c.kind == CandidateType::Srflx));
+        assert!(server.conn.gathering(), "the other may still come");
+    }
+    assert!(quickest < Duration::from_millis(200), "{quickest:?}");
+}
+
 #[tokio::test]
 async fn srflx_gathering_uses_both_address_families() {
-    let (responder_v4, responder_v6, stun_port) = (0..32)
-        .find_map(|_| {
-            let socket_v6 = std::net::UdpSocket::bind((LOOPBACK_V6, 0)).ok()?;
-            let port = socket_v6.local_addr().ok()?.port();
-            let socket_v4 = std::net::UdpSocket::bind((LOOPBACK, port)).ok()?;
-            socket_v4.set_nonblocking(true).ok()?;
-            socket_v6.set_nonblocking(true).ok()?;
-            Some((
-                Arc::new(UdpSocket::from_std(socket_v4).ok()?),
-                Arc::new(UdpSocket::from_std(socket_v6).ok()?),
-                port,
-            ))
-        })
-        .unwrap();
+    let (responder_v4, responder_v6, stun_port) = both_families();
     let requests_v4 = answer_stun_requests(responder_v4);
     let requests_v6 = answer_stun_requests(responder_v6);
     let config = IceConfig {
@@ -1453,7 +1479,12 @@ async fn srflx_gathering_uses_both_address_families() {
         addresses: Some(vec![LOOPBACK, LOOPBACK_V6]),
         ..loopback_config(true, false)
     };
-    let server = Harness::new(config).await;
+    let mut server = Harness::new(config).await;
+    // The answer over IPv6 may follow the offer.
+    let until = tokio::time::Instant::now() + Duration::from_secs(4);
+    while server.conn.gathering() && tokio::time::Instant::now() < until {
+        server.step(until).await;
+    }
     let srflx: Vec<_> = server
         .conn
         .local_candidates()

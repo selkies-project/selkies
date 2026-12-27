@@ -564,7 +564,7 @@ impl IceConnection {
             }));
         }
         let offer_at = started + SRFLX_OFFER_WAIT;
-        while self.pending_lookup.is_some() || !self.srflx_queries.is_empty() {
+        while self.pending_lookup.is_some() || self.offer_awaits_srflx() {
             tokio::select! {
                 message = inbound.recv() => match message {
                     Some(Inbound::Packet(packet)) => {
@@ -590,6 +590,16 @@ impl IceConnection {
         if self.gathering() {
             debug!(target: "ice", "{} STUN or TURN server still out; its candidates follow the offer", self.name);
         }
+    }
+
+    /// Whether the offer is to wait for the STUN server: for every answer over IPv4, and over IPv6
+    /// only while there is none at all. Many a host has an IPv6 address and no way out from it, and
+    /// each of its offers would wait for as long as one may; what comes after all follows the offer.
+    fn offer_awaits_srflx(&self) -> bool {
+        let mut out = self.srflx_queries.iter();
+        let answered = |c: &Candidate| c.kind == CandidateType::Srflx;
+        out.any(|q| q.server.is_ipv4())
+            || !self.srflx_queries.is_empty() && !self.local_candidates.iter().any(answered)
     }
 
     /// Whether a STUN or TURN server is still to answer, or a candidate it gave still to be
