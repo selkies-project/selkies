@@ -34,7 +34,7 @@
 //! | `screen` | The picture as published to the encoder, update by update |
 //! | `session` | Connecting, reading, and connecting again |
 //! | `writer` | The queue to the server, and the watch for updates that stopped |
-//! | `clipboard` | Text both ways, in Latin-1 or by the extension in UTF-8 |
+//! | `clipboard` | Text both ways, in Latin-1, or in UTF-8 by the extension or by TightVNC's own messages |
 //! | `encode` | The published picture through the frame pipeline |
 //! | `cursor` | The server's pointer as cursor images |
 //!

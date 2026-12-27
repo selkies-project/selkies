@@ -22,7 +22,8 @@
 //! password from a patient listener nor anything sent after it: it is what servers have, and a
 //! connection that leaves the machine belongs in a tunnel. Each time the password is answered so
 //! the operator is told ([`Stream::exposes`]). Tight's security type is a list of these two under
-//! other numbers, taken from a server that has them nowhere else.
+//! other numbers. It is taken before them, since a server names the messages it has within that type
+//! alone, and TightVNC's clipboard in UTF-8 is among them.
 //!
 //! What a server offers is said in the clear, so whoever sits between can leave VeNCrypt out of it.
 //! Where the settings or an earlier session show that the server encrypts, only an encrypted
@@ -65,6 +66,13 @@ const MS_LOGON: u8 = 113;
 const NO_TUNNEL: Capability = *b"\0\0\0\0TGHTNOTUNNEL";
 const TIGHT_NONE: Capability = *b"\0\0\0\x01STDVNOAUTH__";
 const TIGHT_VNC: Capability = *b"\0\0\0\x02STDVVNCAUTH_";
+/// TightVNC's messages for a clipboard in UTF-8 (`clipboard`): the text it sends, the text it takes, and
+/// the word that has it send its own so.
+const UTF8_CLIPBOARD: [Capability; 3] = [
+    *b"\xfc\0\x02\0TGHTUTF8CUTS",
+    *b"\xfc\0\x02\0TGHTUTF8CUTC",
+    *b"\xfc\0\x02\x01TGHTUTF8CUTE",
+];
 /// The most capabilities of a kind a server may list in the handshake.
 const MAX_CAPABILITIES: u32 = 64;
 
@@ -216,6 +224,8 @@ pub struct Init {
     pub height: u16,
     /// The desktop's name, as one printable line.
     pub name: String,
+    /// The server has TightVNC's messages for a clipboard in UTF-8.
+    pub utf8_clipboard: bool,
 }
 
 /// The protocol versions with a handshake of their own.
@@ -265,18 +275,23 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
     let _format: [u8; 16] = wire::array(stream)?;
     let length = wire::u32(stream)?;
     let name = wire::line(stream, length, MAX_LINE, MAX_LINE_READ)?;
+    let mut unnamed = UTF8_CLIPBOARD.to_vec();
     if picked == TIGHT {
         // The messages and encodings the server has, all of them optional.
         let [a, b, c, _] = wire::array::<8>(stream).map(|counts| {
             let counts = counts.as_chunks().0;
-            [0, 1, 2, 3].map(|i| u64::from(u16::from_be_bytes(counts[i])))
+            [0, 1, 2, 3].map(|i| u32::from(u16::from_be_bytes(counts[i])))
         })?;
-        wire::skip(stream, (a + b + c) * size_of::<Capability>() as u64)?;
+        for _ in 0..a + b + c {
+            let named: Capability = wire::array(stream)?;
+            unnamed.retain(|one| *one != named);
+        }
     }
     Ok(Init {
         width,
         height,
         name,
+        utf8_clipboard: unnamed.is_empty(),
     })
 }
 
@@ -341,6 +356,8 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
             Some(kind) => kind,
             None => return Err(demand.unmet(false)),
         }
+    } else if offered.contains(&TIGHT) {
+        TIGHT
     } else if offered.contains(&NONE) {
         NONE
     } else if let Some(kind) = login
@@ -350,8 +367,6 @@ fn security(stream: &mut impl Stream, version: Version, with: &Credentials) -> R
         kind
     } else if offered.contains(&VNC_AUTHENTICATION) && !with.password.is_empty() {
         VNC_AUTHENTICATION
-    } else if offered.contains(&TIGHT) {
-        TIGHT
     } else if offered.contains(&VNC_AUTHENTICATION) {
         return Err(no_password());
     } else if login.is_some() {
@@ -1036,9 +1051,25 @@ mod tests {
             Err(no_password()),
             "none is made up"
         );
-        // A server that has the challenge under its own number is asked for that.
-        let parts: [&[u8]; 4] = [&[2, TIGHT, 2], &CHALLENGE, OK, &init];
-        assert_eq!(shake_as(&parts, &with("", "pw")).1[0], VNC_AUTHENTICATION);
+        // So is a server that has the challenge under its own number as well.
+        let parts: [&[u8]; 5] = [&[2, 2, TIGHT], &lists, &CHALLENGE, OK, &init];
+        assert_eq!(shake_as(&parts, &with("", "pw")).1, heard);
+    }
+
+    #[test]
+    fn a_clipboard_in_utf_8_is_known_by_its_three_messages() {
+        let [sends, takes, told] = UTF8_CLIPBOARD;
+        let bell = *b"\0\0\0\x02STDVBELL____";
+        for (named, has) in [
+            (&[bell, sends, takes, told][..], true),
+            (&[bell, sends, takes], false),
+            (&[], false),
+        ] {
+            let counts = [0, named.len() as u8, 0, 0, 0, 0, 0, 0];
+            let init = [&init()[..], &counts, named.as_flattened()].concat();
+            let opened = shake_as(&[&[1, TIGHT], &[0; 8], OK, &init], &with("", "")).0;
+            assert_eq!(opened.unwrap().utf8_clipboard, has);
+        }
     }
 
     #[test]

@@ -287,9 +287,14 @@ impl Reader {
                 Ok(After::Other)
             }
             2 => Ok(After::Other),
-            3 => {
-                let [_, _, _] = wire::array(from)?;
-                if let Some(told) = clipboard::read(from, self.extended_clipboard)? {
+            kind @ (3 | 0xfc) => {
+                let rest: [u8; 3] = wire::array(from)?;
+                if kind == 0xfc && rest != clipboard::UTF8_TEXT[1..] {
+                    return Err(format!(
+                        "the server sent a message of the unknown type {kind}, {rest:?}"
+                    ));
+                }
+                if let Some(told) = clipboard::read(from, kind == 3 && self.extended_clipboard)? {
                     self.extended_clipboard |= matches!(told, clipboard::Told::Word(_));
                     tell(Event::Clipboard(told));
                 }
