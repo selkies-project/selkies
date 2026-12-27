@@ -491,10 +491,13 @@ typedef struct {
     uint8_t absbits[UDYN_BYTES(ABS_MAX)];
     uint8_t mscbits[UDYN_BYTES(MSC_MAX)];
     uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)];
+    uint8_t unused; /* what absinfo is aligned by */
     struct input_absinfo absinfo[ABS_CNT];
     uint32_t event_size;
     char uniq[32];
 } udyn_desc_t;
+_Static_assert(offsetof(udyn_desc_t, absinfo) == offsetof(udyn_desc_t, unused) + 1,
+               "descriptors are compared as bytes, so none of theirs may be padding");
 
 typedef struct dyn_device {
     virtual_gamepad_definition_t def;

@@ -1780,6 +1780,7 @@ typedef struct {
     uint8_t absbits[UDYN_BYTES(ABS_MAX)];
     uint8_t mscbits[UDYN_BYTES(MSC_MAX)];
     uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)];
+    uint8_t unused; /* what absinfo is aligned by */
     struct input_absinfo absinfo[ABS_CNT];
     uint32_t event_size;
     char uniq[UDYN_UNIQ_LEN];
