@@ -33,7 +33,7 @@ Start it and connect to <https://localhost:8080>. The default WebSocket transpor
 
 ```bash
 docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
-    ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04
+    ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
 `--shm-size` matters because the browsers inside the desktop crash on Docker's 64 MB default. The image tag chooses the distribution in the image — `ubuntu26.04` or `debiantrixie`, a free choice unrelated to your host — and `main` is the newest commit, `latest` the newest release. `-e SELKIES_BASIC_AUTH_USER=` and `-e SELKIES_BASIC_AUTH_PASSWORD=` replace the default login, TLS is on by default with a per-install self-signed certificate the browser warns once about (`--https-cert`/`--https-key` point at a real one, `-e SELKIES_ENABLE_HTTPS=false` serves plain HTTP behind your own TLS terminator), and `-e SELKIES_WAYLAND=true` runs the same desktop on the headless Wayland backend.
@@ -47,7 +47,7 @@ docker run --name selkies -it -d --rm --shm-size=2g \
     -e TURN_MIN_PORT=65532 -e TURN_MAX_PORT=65535 \
     -p 8080:8080 -p 3478:3478 -p 3478:3478/udp \
     -p 65532-65535:65532-65535 -p 65532-65535:65532-65535/udp \
-    ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04
+    ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
 Add `--gpus 1 --runtime nvidia` to `docker run` when using NVIDIA GPUs, with the NVIDIA Container Toolkit v1.20.1 or higher on the host, or `--device /dev/dri` for Intel and AMD; the Wayland backend needs the render node, which both pass in, as below.
