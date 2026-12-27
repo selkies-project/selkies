@@ -197,10 +197,18 @@ impl ViewportRect {
 
     /// Computes an aspect-ratio-preserving letterboxed viewport for a stream of size
     /// `(stream_w, stream_h)` inside a local window of `(window_w, window_h)`.
+    ///
+    /// A window less than two pixels larger than the stream shows it pixel for pixel: a stream has
+    /// even sides ([`DisplayGeometry::aligned_stream_size`]) where a window may have odd ones, and
+    /// one pixel spread over the whole of it would blur all its text.
     #[must_use]
     pub fn fit_aspect(window_w: f32, window_h: f32, stream_w: u32, stream_h: u32) -> Self {
         if window_w <= 0.0 || window_h <= 0.0 || stream_w == 0 || stream_h == 0 {
             return Self::full(window_w.max(0.0), window_h.max(0.0));
+        }
+        let spare = (window_w - stream_w as f32, window_h - stream_h as f32);
+        if [spare.0, spare.1].iter().all(|px| (0.0..2.0).contains(px)) {
+            return Self::full(stream_w as f32, stream_h as f32);
         }
         let stream_aspect = f64::from(stream_w) / f64::from(stream_h);
         let window_aspect = f64::from(window_w) / f64::from(window_h);
@@ -555,6 +563,27 @@ mod tests {
         assert!(!topology.set_display_dpi("display2", 96));
         assert!(topology.set_display_dpi(PRIMARY_DISPLAY_ID, 5000));
         assert_eq!(topology.primary().scaling_dpi, MAX_DPI);
+    }
+
+    #[test]
+    fn a_window_with_an_odd_side_shows_its_stream_pixel_for_pixel() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for side in 1000..1010 {
+                let window = DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, side, side, scale);
+                let (w, h) = window.aligned_stream_size();
+                let shown = ViewportRect::fit_aspect(side as f32, side as f32, w, h);
+                assert_eq!(
+                    shown,
+                    ViewportRect::full(w as f32, h as f32),
+                    "{side} at {scale}"
+                );
+            }
+        }
+        // One that is smaller than the stream, or larger by more, scales it still.
+        let shown = ViewportRect::fit_aspect(1279.0, 800.0, 1280, 800);
+        assert!((shown.width - 1279.0).abs() < 0.01 && shown.height < 800.0);
+        let shown = ViewportRect::fit_aspect(1602.0, 1002.0, 1600, 1000);
+        assert!(shown.width > 1601.0);
     }
 
     #[test]
