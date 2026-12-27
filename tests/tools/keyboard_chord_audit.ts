@@ -745,8 +745,9 @@ for (const [text, name, steps] of [
 // Dead keys on ChromeOS, as Chrome 158 delivered ChromeOS's US International layout
 // to a plain field: Linux Blink's events, a keydown `Dead` with no keypress, then the
 // next key's keydown naming its own character and a keypress with what the two make.
-// A BackSpace, an Enter, or an arrow after a dead key is a keydown `Process` the field
-// wrote nothing for and moved nothing at, and Enter's keyup never came. A shortcut after
+// A BackSpace, an Enter, an arrow, or a key the dead key does not combine with after
+// one is a keydown `Process` the field wrote nothing for and moved nothing at, and
+// Enter's keyup never came. A shortcut after
 // a dead key is the shortcut, and the plain US layout has no dead key to wait on.
 /** The keysyms a wire leaves down. */
 const leftDown = (sent: string[]): string[] => {
@@ -791,6 +792,12 @@ for (const [name, steps] of [
     ["' then Enter, whose keyup never comes", [...quoteDead, ['keydown', { key: 'Process', code: 'Enter', keyCode: 229 }]]],
     ["' then the left arrow", [...quoteDead, ['keydown', { key: 'Process', code: 'ArrowLeft', keyCode: 229 }],
                                ['keyup', { key: 'ArrowLeft', code: 'ArrowLeft' }]]],
+    ["' then Q, which it does not combine with", [...quoteDead, ['keydown', { key: 'Process', code: 'KeyQ', keyCode: 229 }],
+        ['keyup', { key: 'q', code: 'KeyQ' }]]],
+    ["' then T, which it does not combine with", [...quoteDead, ['keydown', { key: 'Process', code: 'KeyT', keyCode: 229 }],
+        ['keyup', { key: 't', code: 'KeyT' }]]],
+    ["' then 1, which it does not combine with", [...quoteDead, ['keydown', { key: 'Process', code: 'Digit1', keyCode: 229 }],
+        ['keyup', { key: '1', code: 'Digit1' }]]],
 ] satisfies [string, ComposeStep[]][]) {
     const sent = await compose('blink-cros', steps);
     check(`blink-cros: ${name} sends nothing`, sent.length === 0, sent.join(' '));
