@@ -252,7 +252,9 @@ pub fn open(stream: &mut impl Stream, with: &Credentials) -> Result<Init, Failur
             send(stream, &[&lengths.concat()[..], name, password].concat())?;
         }
     }
-    if proof != Proof::None || picked == VENCRYPT || version == Version::V3_8 {
+    // Before 3.8 no authentication has no result, unless it is one of VeNCrypt's encrypted types.
+    let within_tls = picked == VENCRYPT && stream.encrypted();
+    if proof != Proof::None || within_tls || version == Version::V3_8 {
         result(stream, version, proof)?;
     }
     send(stream, &[1])?;
@@ -719,6 +721,15 @@ mod tests {
         let (opened, heard, _) = shake_encrypted(&[257, 1], &[OK, &init], &password);
         assert!(opened.is_ok(), "{opened:?}");
         assert_eq!(heard, [picked(1), vec![1]].concat());
+
+        // One that speaks 3.7 has no result for it.
+        let says = [b"RFB 003.007\n\x01\x13\0\x02\0\x01\0\0\0\x01", &init[..]].concat();
+        let mut script = Script {
+            says: &says,
+            tls: true,
+            ..Script::default()
+        };
+        assert_eq!(open(&mut script, &password).unwrap().name, "ab");
 
         // Not where the connection has to be encrypted, and not without a password for it.
         let demanding = Credentials {
