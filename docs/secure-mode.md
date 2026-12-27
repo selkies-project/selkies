@@ -51,6 +51,9 @@ The static web client (`/`, its scripts and assets) is served without credential
 | `GET /api/recording` | session or master token, or the Computer Use token |
 | `/api/turn` (WebRTC ICE/TURN configuration) | session or master token |
 | `/api/metrics` (when `--enable-metrics-http`) | session or master token |
+| `/api/diagnostics` (the bundle for a bug report) | session or master token; viewer tokens are refused (403). Only the master token gets the end of the server's log with it |
+| `/api/apps/...` (the catalog of the apps panel, where the server serves it) and `/api/ui/presets` | session or master token |
+| `/api/displays` and `POST /api/displays/vdd` (on Windows, the monitors of the host and the virtual ones among them) | session or master token; viewer tokens are refused (403) |
 | `/api/pelorus/...` (when `--pelorus`) | session or master token; viewer tokens are refused (403). Every request but a `GET` from another site's page is refused (403) on any server, with a master token or without |
 | `/api/computer-use`, and the paths kept from pixelflux's own server, `/computer-use`, `/record_start`, `/record_stop`, and `/record_status` (when `--computer-use-token` is set and no `--computer-use-bind` moves them to a listener of their own; `404` otherwise) | the Computer Use token only, as `Authorization: Bearer`; the master token, session tokens, and the Basic login are refused (401), with or without a master token |
 
