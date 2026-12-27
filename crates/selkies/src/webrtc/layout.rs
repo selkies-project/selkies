@@ -217,6 +217,7 @@ impl WebRtcService {
         }
         // A monitor is captured whole, whatever size it took, and so is another machine's screen,
         // whose capture follows it.
+        let agent_screen_on = self.agent_screen_dims().is_some();
         let (stream_w, stream_h) = if self.deps.display.host_monitors() {
             let (width, height, _) = pipeline.geometry();
             pipeline.set_geometry(realized_w, realized_h, None);
@@ -225,6 +226,16 @@ impl WebRtcService {
                 pipeline.restart_screen().await;
             }
             (realized_w, realized_h)
+        } else if agent_screen_on {
+            // Never follow the full X11 root when `--agent-screen` is active, or primary would
+            // stream `screen_2` and the diagonal dead zone as well.
+            let (crop_w, crop_h) = if realized_w >= target_w && realized_h >= target_h {
+                (target_w, target_h)
+            } else {
+                (realized_w.min(target_w), realized_h.min(target_h))
+            };
+            pipeline.update_capture_region(0, 0, crop_w, crop_h).await;
+            (crop_w, crop_h)
         } else if !self.deps.display.remote()
             && (realized_w, realized_h) != (target_w, target_h)
             && realized_w >= target_w
@@ -445,7 +456,18 @@ impl WebRtcService {
                         return true;
                     }
                     match self.deps.display.root_size().await {
-                        Some(root) => (w, h) = root,
+                        Some(root) => {
+                            let agent = self.agent_screen_dims();
+                            (w, h) = if agent.is_some() {
+                                crate::display::primary_crtc_size()
+                                    .await
+                                    .unwrap_or_else(|| {
+                                        crate::display::crop_root_for_agent_screen(root, agent)
+                                    })
+                            } else {
+                                root
+                            };
+                        }
                         None => {
                             error!(target: "webrtc", "Cannot determine primary display size; aborting layout.");
                             return true;
@@ -642,10 +664,15 @@ impl WebRtcService {
             None => {
                 error!(target: "webrtc", "resize_display('{p_w}x{p_h}') reported failure");
                 self.st.lock().last_resize_success = false;
-                pipeline.follow_root().await;
-                pipeline.set_geometry(p_w, p_h, None);
-                if pipeline.is_running() {
-                    pipeline.restart_screen().await;
+                if self.agent_screen_dims().is_some() {
+                    pipeline.update_capture_region(0, 0, p_w, p_h).await;
+                    pipeline.set_geometry(p_w, p_h, Some((0, 0)));
+                } else {
+                    pipeline.follow_root().await;
+                    pipeline.set_geometry(p_w, p_h, None);
+                    if pipeline.is_running() {
+                        pipeline.restart_screen().await;
+                    }
                 }
                 (p_w, p_h)
             }
@@ -817,5 +844,301 @@ impl WebRtcService {
             entry.client_stream_box_at = now;
         }
         self.broadcast_display_config();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::settings_mut;
+    use crate::stats::StreamWatch;
+    use crate::webrtc::host::{DisplayPlane, PipelineFactory, WebRtcDeps};
+    use crate::webrtc::pipeline::{PipelineAudio, PipelineConfig};
+    use crate::ws::host::LayoutOutcome;
+    use crate::ws::testkit::{
+        FakeClipboard, FakeStats, FakeSupervisor, FakeTokens, FakeWebcam, settings_installed,
+    };
+    use parking_lot::Mutex;
+    use selkies_rtc::ice::IceTopology;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type PipelineGeom = (i32, i32, Option<(i32, i32)>);
+
+    struct CroppingPipeline {
+        calls: Arc<Mutex<Vec<String>>>,
+        geom: Mutex<PipelineGeom>,
+        running: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaPipeline for CroppingPipeline {
+        async fn start(&self, _video: bool, _audio: bool) -> Result<(), String> {
+            self.running.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        async fn stop(&self) {
+            self.running.store(false, Ordering::Relaxed);
+        }
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::Relaxed)
+        }
+        fn is_screen_capturing(&self) -> bool {
+            self.running.load(Ordering::Relaxed)
+        }
+        async fn pause_screen(&self) -> bool {
+            false
+        }
+        async fn resume_screen(&self) -> bool {
+            false
+        }
+        async fn pause_audio(&self) -> bool {
+            false
+        }
+        async fn resume_audio(&self) -> bool {
+            false
+        }
+        async fn revive_screen(&self) -> bool {
+            false
+        }
+        async fn restart_screen(&self) {}
+        async fn update_capture_region(&self, x: i32, y: i32, w: i32, h: i32) {
+            self.calls.lock().push(format!("region {x} {y} {w} {h}"));
+            *self.geom.lock() = (w, h, Some((x, y)));
+        }
+        async fn follow_root(&self) {
+            self.calls.lock().push("follow_root".into());
+            let mut g = self.geom.lock();
+            g.2 = None;
+        }
+        fn geometry(&self) -> (i32, i32, Option<(i32, i32)>) {
+            *self.geom.lock()
+        }
+        fn set_geometry(&self, w: i32, h: i32, region: Option<(i32, i32)>) {
+            *self.geom.lock() = (w, h, region);
+        }
+        fn framerate(&self) -> f64 {
+            60.0
+        }
+        fn shed_framerate(&self, _fps: Option<f64>) {}
+        fn video_bitrate(&self) -> f64 {
+            8000.0
+        }
+        fn rc_mode(&self) -> String {
+            "cbr".into()
+        }
+        async fn apply_setting(&self, _key: &str, _value: &serde_json::Value) {}
+        async fn set_video_bitrate(&self, _kbps: f64) {}
+        fn set_audio_bitrate(&self, _bps: i32) {}
+        async fn set_pointer_visible(&self, _visible: bool) {}
+        async fn set_stereo_companion(&self, _wanted: bool) {}
+        fn request_idr(&self) {}
+        fn request_still(&self) {}
+        fn idr_pending(&self) -> bool {
+            false
+        }
+        fn invalidate_reference(&self, _frame_id: u16, _withheld: bool) {}
+        fn acknowledge_reference(&self, _frame_id: u16, _held: bool) {}
+        fn set_link_rate(&self, _kbps: i64) {}
+        fn set_scale(&self, _scale: f64) {}
+        fn scale(&self) -> f64 {
+            1.0
+        }
+        fn refresh_tunables(&self) {}
+        fn stream_watch(&self) -> Option<Arc<StreamWatch>> {
+            None
+        }
+        async fn realized_geometry(&self, _output: u32) -> Option<(i32, i32, f64)> {
+            let (w, h, _) = *self.geom.lock();
+            Some((w, h, 1.0))
+        }
+        async fn capture_state(&self, _output: u32) -> (String, Option<String>) {
+            ("capturing".into(), None)
+        }
+    }
+
+    struct CroppingFactory {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PipelineFactory for CroppingFactory {
+        fn pipeline(
+            &self,
+            config: PipelineConfig,
+            _audio: Option<Arc<dyn PipelineAudio>>,
+            _host: Weak<dyn PipelineHost>,
+        ) -> Arc<dyn MediaPipeline> {
+            Arc::new(CroppingPipeline {
+                calls: self.calls.clone(),
+                geom: Mutex::new((config.width, config.height, config.capture_region)),
+                running: AtomicBool::new(true),
+            })
+        }
+    }
+
+    struct AgentRootPlane {
+        fail_resize: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DisplayPlane for AgentRootPlane {
+        async fn ensure_window_manager(&self, _display_count: usize) {}
+        async fn retire_displays(&self) {}
+        async fn root_size(&self) -> Option<(i32, i32)> {
+            Some((6928, 2492))
+        }
+        async fn grow_framebuffer(&self, _w: i32, _h: i32) -> bool {
+            true
+        }
+        async fn resize_display(&self, res: &str, _fps: f64) -> Option<(i32, i32)> {
+            if self.fail_resize.load(Ordering::Relaxed) {
+                return None;
+            }
+            parse_resize_dims(res)
+        }
+        async fn apply_extended_layout(
+            &self,
+            _layouts: &mut Layouts,
+            _w: i32,
+            _h: i32,
+            _fps: f64,
+        ) -> bool {
+            true
+        }
+        async fn refresh_output_mode(&self, _fps: f64) {}
+        async fn set_dpi(&self, _dpi: i32) -> bool {
+            true
+        }
+        async fn set_cursor_size(&self, _size: i32) -> bool {
+            true
+        }
+        fn applied_dpi(&self) -> Option<i32> {
+            Some(96)
+        }
+        async fn wayland_layout_before_start(
+            &self,
+            _l: &mut Layouts,
+            _k: &HashSet<String>,
+            _s: f64,
+        ) -> LayoutOutcome {
+            LayoutOutcome::default()
+        }
+        async fn wayland_layout_after_primary(
+            &self,
+            _l: &mut Layouts,
+            _d: &HashMap<String, String>,
+        ) -> LayoutOutcome {
+            LayoutOutcome::default()
+        }
+        async fn wayland_size_screen(&self, _w: i32, _h: i32, _s: f64, _grow_only: bool) {}
+        async fn wayland_destroy_output(&self, _d: &str) {}
+        async fn retire_session_screens(&self, _s: &[String]) {}
+        async fn wayland_set_cursor_size(&self, _size: i32) -> bool {
+            true
+        }
+        async fn realize_wayland_dpi(
+            &self,
+            _dpi: &str,
+            _d: &str,
+            _size: Option<(i32, i32)>,
+        ) -> f64 {
+            1.0
+        }
+        async fn host_output_capacity(&self) -> Option<i64> {
+            None
+        }
+        fn session_screen_capability(&self) -> (bool, String) {
+            (true, String::new())
+        }
+        async fn probe_session_screen_capability(&self) -> (bool, String) {
+            (true, String::new())
+        }
+        fn schedule_session_screen_layout(&self, _layouts: &Layouts) {}
+    }
+
+    #[tokio::test]
+    async fn agent_screen_crops_primary_capture_instead_of_following_root() {
+        if crate::http::testing::rerun_alone(
+            "webrtc::layout::tests::agent_screen_crops_primary_capture_instead_of_following_root",
+        ) {
+            return;
+        }
+        settings_installed();
+        settings_mut().set_str("agent_screen", "1920x1080".into());
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let plane = Arc::new(AgentRootPlane {
+            fail_resize: AtomicBool::new(false),
+        });
+        let service = WebRtcService::new(
+            WebRtcDeps {
+                tokens: Arc::new(FakeTokens::default()),
+                clipboard: Arc::new(FakeClipboard),
+                display: plane.clone(),
+                pipelines: Arc::new(CroppingFactory {
+                    calls: calls.clone(),
+                }),
+                audio: None,
+                webcam: Arc::new(FakeWebcam),
+                stats: Arc::new(FakeStats),
+                supervisor: Arc::new(FakeSupervisor::default()),
+                metrics: None,
+                rtc_metrics: None,
+            },
+            IceTopology::default(),
+        )
+        .expect("webrtc service");
+
+        // Exact primary resize with `--agent-screen` active crops to (0, 0, 1600, 900) and never
+        // calls `follow_root`.
+        service.on_resize_handler("1600x900", "primary").await;
+        let p = service.pipeline("primary").expect("primary pipeline");
+        assert_eq!(p.geometry(), (1600, 900, Some((0, 0))));
+        assert!(
+            calls.lock().contains(&"region 0 0 1600 900".to_string())
+                && !calls.lock().iter().any(|c| c == "follow_root"),
+            "calls: {:?}",
+            *calls.lock()
+        );
+
+        // `reconfigure_alone` after tearing down an extended layout (both success and failure
+        // branches) also crops to primary's rectangle and never calls `follow_root`.
+        calls.lock().clear();
+        service
+            .st
+            .lock()
+            .layouts
+            .insert("primary".into(), Layout::new(0, 0, 1600, 900));
+        service.st.lock().primary_dims = Some((1280, 720));
+        service.reconfigure_displays().await;
+        assert_eq!(p.geometry(), (1280, 720, Some((0, 0))));
+        assert!(
+            calls.lock().contains(&"region 0 0 1280 720".to_string())
+                && !calls.lock().iter().any(|c| c == "follow_root"),
+            "calls: {:?}",
+            *calls.lock()
+        );
+
+        calls.lock().clear();
+        plane.fail_resize.store(true, Ordering::Relaxed);
+        service
+            .st
+            .lock()
+            .layouts
+            .insert("primary".into(), Layout::new(0, 0, 1280, 720));
+        service.st.lock().primary_dims = Some((1440, 900));
+        service.reconfigure_displays().await;
+        assert_eq!(p.geometry(), (1440, 900, Some((0, 0))));
+        assert!(
+            !calls.lock().iter().any(|c| c == "follow_root"),
+            "failure fallback must not follow_root either: {:?}",
+            *calls.lock()
+        );
+
+        // `take_manual_size` also pins capture_region to `Some((0, 0))` when `--agent-screen`
+        // is active so auto-adjust never expands to the union root.
+        plane.fail_resize.store(false, Ordering::Relaxed);
+        service.st.lock().manual_dims = Some((1600, 900));
+        service.take_manual_size(&p).await;
+        assert_eq!(p.geometry(), (1600, 900, Some((0, 0))));
     }
 }

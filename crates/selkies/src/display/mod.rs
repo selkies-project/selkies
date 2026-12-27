@@ -112,10 +112,12 @@ pub use capture::{
 };
 pub use dpi::{applied_dpi, desktop_dpi, restore_dpi, set_cursor_size, set_dpi};
 pub use geometry::{
-    DPI_FOLLOWS_PRIMARY, RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
-    cursor_size_for_dpi, dpi_fixed, extended_layout, fit_res, is_duplicate_layout, layout_extent,
-    layouts_literal, output_layout_stage, parse_resize_dims, reconcile_realized_layout,
-    window_moves,
+    AGENT_DISPLAY_ID, AGENT_SCREEN_DEAD_ZONE, AGENT_SCREEN_MAX_ROOT, DPI_FOLLOWS_PRIMARY,
+    RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
+    compute_agent_screen_placement, crop_root_for_agent_screen, cursor_size_for_dpi, dpi_fixed,
+    extended_layout, fit_res, is_duplicate_layout, layout_extent, layouts_literal,
+    output_layout_stage, parse_agent_screen_dims, parse_resize_dims, reconcile_realized_layout,
+    select_agent_output, validate_agent_screen_prop, window_moves,
 };
 pub use monitors::{
     MultiMonitorWindowManager, announce_monitor_change, apply_monitor_layout,
@@ -125,8 +127,8 @@ pub use monitors::{
 pub use monitors::{WindowSnapshot, follow_display_moves, window_snapshot};
 pub use resize::{
     ResolutionInfo, apply_extended_layout, apply_output_layout, get_new_res, grow_framebuffer,
-    has_pluggable_outputs, read_realized_root, refresh_output_mode, resize_display,
-    retire_displays,
+    has_pluggable_outputs, primary_crtc_size, read_realized_root, refresh_output_mode,
+    resize_display, retire_displays, setup_agent_screen,
 };
 pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
 
@@ -247,6 +249,22 @@ pub fn realized_line(wayland: bool, display_id: &str, (w, h, scale): (i32, i32, 
 
 /// A display's rectangle, `(x, y, w, h)` in root coordinates.
 pub type Rect = (i32, i32, i32, i32);
+
+static AGENT_SCREEN_RECT: std::sync::Mutex<Option<pixelflux::wm::Rect>> =
+    std::sync::Mutex::new(None);
+
+/// Active dedicated agent screen rectangle in root/layout pixel coordinates, if realized
+/// in this process.
+pub fn agent_screen_rect() -> Option<pixelflux::wm::Rect> {
+    *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Update the in-process active agent screen rectangle.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn set_agent_screen_rect(rect: Option<Rect>) {
+    *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner()) =
+        rect.map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
+}
 
 /// One display's rectangle in an extended layout, as the transports keep it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

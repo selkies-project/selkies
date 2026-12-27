@@ -246,6 +246,44 @@ pub async fn retire_displays() {
     super::monitors::clear_selkies_monitors().await;
 }
 
+/// Realize (or tear down, when empty/off) the reserved headless `--agent-screen` RandR output
+/// on X11 startup so the output and `_SELKIES_AGENT_SCREEN` exist before any browser resize.
+pub async fn setup_agent_screen() {
+    x11::mark_server_agent_screen_authoritative();
+    let dims = crate::settings::try_settings().as_deref().and_then(|s| {
+        let raw = s.agent_screen().trim();
+        let parsed = super::geometry::parse_agent_screen_dims(raw);
+        if !raw.is_empty() && parsed.is_none() {
+            warn!(
+                target: "display",
+                "Ignoring invalid --agent-screen={raw:?}; expected WxH (e.g. \"1920x1080\")."
+            );
+        }
+        parsed
+    });
+    match on_x11(move |x| x.configure_agent_screen(dims)).await {
+        Ok(Some((ax, ay, aw, ah))) => {
+            info!(
+                target: "display",
+                "Realized headless agent screen at {aw}x{ah}+{ax}+{ay}."
+            );
+        }
+        Ok(None) => {}
+        Err(e) => warn!(target: "display", "Could not configure agent screen ({e})."),
+    }
+}
+
+/// The primary connected output's active CRTC size `(w, h)` on X11 when running in an initialized
+/// X11 server session, or `None` otherwise (including stand-in unit tests).
+pub async fn primary_crtc_size() -> Option<(i32, i32)> {
+    if !x11::is_server_agent_screen_authoritative()
+        || std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty())
+    {
+        return None;
+    }
+    on_x11(|x| x.primary_crtc_size()).await.ok().flatten()
+}
+
 /// Drop the retained X connection, for a caller that changed `DISPLAY`.
 pub fn drop_connection() {
     x11::drop_connection();

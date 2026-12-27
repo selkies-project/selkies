@@ -291,5 +291,13 @@ pub async fn retire_displays() {
     let _ = tokio::task::spawn_blocking(super::win32_display::leave_clone_topology).await;
 }
 
+/// No dedicated agent screen output on Windows.
+pub async fn setup_agent_screen() {}
+
+/// No X11 primary CRTC on Windows.
+pub async fn primary_crtc_size() -> Option<(i32, i32)> {
+    None
+}
+
 /// No retained connection on Windows.
 pub fn drop_connection() {}

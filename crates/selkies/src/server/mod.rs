@@ -239,6 +239,12 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
             ))
             .await;
         }
+        crate::display::setup_agent_screen().await;
+    } else if !settings().agent_screen().trim().is_empty() {
+        warn!(
+            target: "main",
+            "agent_screen has no effect here: currently supported only on local X11 sessions."
+        );
     }
 
     crate::settings::encoder_probe::start();
