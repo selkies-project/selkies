@@ -242,6 +242,14 @@ jobs:
           mv out/*.msi later/
           cp out/selkies-client.exe "media/selkies-client-${SELKIES_VERSION}-x86_64.exe"
           ls -la media/
+          mkdir client-installer
+          cp media/*.msi client-installer/
+      - name: Keep the installer for the server's session
+        # windows.yaml takes the newest one there is, also in a run that builds no client
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: client-installer
+          key: windows-client-installer-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-windows-x86_64

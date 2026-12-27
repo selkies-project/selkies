@@ -7,6 +7,12 @@ name: Windows
 # with none of the build's tools runs the program, and installs, upgrades, and
 # removes it (scripts/ci/verify-msi.ps1).
 #
+# With `session` that host then holds sessions too (scripts/ci/verify-windows-session.ps1):
+# an ordinary user double-clicks the program, and connects to the installer's
+# service with the native client, the newest one client.yaml has left in the
+# cache. Its pictures and logs are the artifact `windows-session`. Where the
+# sessions alone fail, the output `installer` says that the media are sound.
+#
 # With `tests` it makes the unit tests of the server, pixelflux, pelorus, and the camera in
 # place of all that, a program each, and a Windows host runs them
 # (scripts/ci/windows-tests.ps1). ci.yaml calls it once for each, so that a test
@@ -35,6 +41,14 @@ on:
         description: Run the unit tests of the server, pixelflux, pelorus, and the camera, in place of building the release media
         type: boolean
         default: false
+      session:
+        description: Hold sessions with the installed server too, one of them with the native client
+        type: boolean
+        default: false
+    outputs:
+      installer:
+        description: How the check of the program and the installer ended, `success` where it passed
+        value: ${{ jobs.check.outputs.installer }}
 permissions:
   contents: read
 jobs:
@@ -84,6 +98,18 @@ jobs:
           mv out/selkies-255.0.0-x86_64.msi later/
           cp out/selkies.exe "media/selkies-${VERSION}-x86_64.exe"
           ls -la media/
+      - name: Look for the native client's installer
+        if: inputs.session
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: client-installer
+          key: windows-client-installer-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-client-installer-
+      - name: Build what looks and types in the session
+        if: inputs.session
+        run: |
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -municode tests/tools/windows_desk.c -lgdi32 -o later/windows_desk.exe
+          [ ! -d client-installer ] || mv client-installer later/client
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !inputs.tests }}
         with:
@@ -119,6 +145,8 @@ jobs:
     if: ${{ !inputs.tests }}
     runs-on: windows-latest
     timeout-minutes: 20
+    outputs:
+      installer: ${{ steps.installer.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,8 +163,22 @@ jobs:
           name: later-windows-installer
           path: later
       - name: Run the program, then install, upgrade, and remove it
+        id: installer
         shell: pwsh
         run: scripts/ci/verify-msi.ps1 media later
+      - name: Hold sessions with it
+        id: session
+        if: inputs.session
+        timeout-minutes: 12
+        shell: pwsh
+        run: scripts/ci/verify-windows-session.ps1 media later session
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.session.outcome != 'skipped' }}
+        with:
+          name: windows-session
+          path: session/*
+          if-no-files-found: ignore
+          retention-days: 14
 
   tests:
     name: Unit tests

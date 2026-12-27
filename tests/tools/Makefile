@@ -19,6 +19,9 @@
 #                     client's session on a phone; needs libX11, so it is built
 #                     by its name
 #
+# windows_desk.c is x11_fields for Windows, with the pointer, keys, and eyes of
+# whoever sits at a client there; windows.yaml builds it with mingw-w64.
+#
 # The gamepad/ tools inspect the interposer backend by hand and need SDL2 and
 # libudev, so `make gamepad` builds them on request rather than `make all`.
 CC = gcc

@@ -541,6 +541,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/windows.yaml
+    with:
+      session: true
 
   windows-tests:
     name: Windows unit tests
@@ -705,7 +707,7 @@ jobs:
     # Every commit to main that passes its suites is published as a pre-release
     # tagged with its short SHA, as pixelflux's and pcmflux's are, carrying the
     # media a release carries: the bundles, the wheels, the native packages,
-    # the AppImages, Windows' program and installer where their job passed, and the
+    # the AppImages, Windows' program and installer where these passed, and the
     # native client where it was built. A pre-release is never the latest release,
     # so the badge, the `latest` images, and PyPI stay with tagged releases.
     needs: [native-tests, tests, wheel, wheel-smoke, windows-media, client, client-macos-programs, client-android]
@@ -739,7 +741,7 @@ jobs:
           merge-multiple: true
       # The artifact is there where the installer was built and failed its check too
       - name: Download Windows' files
-        if: needs.windows-media.result == 'success'
+        if: needs.windows-media.result == 'success' || needs.windows-media.outputs.installer == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x86_64
@@ -758,7 +760,7 @@ jobs:
           path: source
       - name: Collect the pre-release files
         env:
-          WINDOWS: ${{ needs.windows-media.result }}
+          WINDOWS: ${{ needs.windows-media.outputs.installer == 'success' && 'success' || needs.windows-media.result }}
         run: |
           set -e
           mkdir -p pre-release

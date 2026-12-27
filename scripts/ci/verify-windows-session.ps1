@@ -1,0 +1,396 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Prove the server on a desktop of Windows, with two people at one machine: the
+# one signed in at its screen, whose desktop is streamed, and an ordinary user in
+# a session of their own over Remote Desktop, so that each has a pointer, a
+# keyboard, and a clipboard. Remote Desktop itself carries no copies here.
+#
+#   - The ordinary user starts the downloaded program from Explorer, types a
+#     password, and has the page until they close the window.
+#   - The installer's service serves the desktop over HTTPS, and the program
+#     started from Explorer beside it says so and starts nothing.
+#   - The ordinary user installs the native client from its installer and
+#     connects: four fields of color stand in its picture, a click and keys
+#     arrive, also where one or both have a German keyboard, and a copy comes and
+#     goes.
+#
+# Each part runs whatever became of the one before, where it can, and one that
+# fails fails the script at its end. Where Windows gives the second user no
+# session, or no installer of the client is there, that is a warning, and what
+# needs it is left out.
+#
+# Usage: verify-windows-session.ps1 <folder of the program and the installer>
+#            <folder of windows_desk.exe, with the client's installer in its folder `client`>
+#            <new folder for pictures and logs>
+param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Tools, [Parameter(Mandatory)][string]$Out)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+$friend = 'friend'
+$secret = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$word = 'word ' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+# Where the two sessions meet
+$room = Join-Path $env:PUBLIC 'selkies-check'
+$desk = "$room\windows_desk.exe"
+$program = (Get-Item "$Media/*.exe").FullName
+$installer = (Get-Item "$Media/*.msi").FullName
+$client = Get-Item "$Tools/client/*.msi" -ErrorAction Ignore
+$failed = @()
+$asked = 0
+New-Item -ItemType Directory -Force $room, $Out | Out-Null
+$Out = (Get-Item $Out).FullName
+
+# What both sessions use, in the words of the PowerShell that every Windows has
+Set-Content "$room\both.ps1" -Encoding utf8BOM @'
+function Assert([bool]$holds, [string]$what) {
+    if (-not $holds) { throw "not so: $what" }
+    "ok: $what"
+}
+function Wait-For([string]$what, [int]$seconds, [scriptblock]$found) {
+    $until = (Get-Date).AddSeconds($seconds)
+    while ($true) {
+        $got = & $found
+        if ($got) { return $got }
+        if ((Get-Date) -gt $until) { throw "not within $seconds s: $what" }
+        Start-Sleep -Milliseconds 250
+    }
+}
+function Invoke-Desk {
+    $said = & $desk @args
+    if ($LASTEXITCODE -ne 0) { throw "windows_desk $args ended with $LASTEXITCODE" }
+    $said
+}
+# Start a program as a double click does, and give back its process
+function Open-FromExplorer([string]$program) {
+    $session = (Get-Process -Id $PID).SessionId
+    & "$env:windir\explorer.exe" $program
+    $name = [IO.Path]::GetFileNameWithoutExtension($program)
+    $process = Wait-For "Explorer starts $program" 30 {
+        Get-Process $name -ErrorAction Ignore | Where-Object SessionId -eq $session | Select-Object -First 1
+    }
+    # Taken while it runs, or its end is not to be had afterwards
+    $null = $process.Handle
+    $process
+}
+# What the console of a process reads, once $text is in it. Where a line breaks is the window's
+function Wait-Console([Diagnostics.Process]$process, [string]$text, [int]$seconds) {
+    $script:screen = ''
+    try {
+        Wait-For "'$text'" $seconds {
+            if ($process.HasExited) { throw "the program ended with $($process.ExitCode) before '$text'" }
+            $script:screen = & $desk read $process.Id | Out-String
+            if (($screen -replace '\s').Contains(($text -replace '\s'))) { $screen }
+        }
+    } catch { throw "$_; its window reads:`n$screen" }
+}
+'@
+. "$room\both.ps1"
+
+# What the second session runs: one script after another out of the room, each answered there
+Set-Content "$room\seat.ps1" -Encoding utf8BOM @'
+param([string]$room)
+$ErrorActionPreference = 'Stop'
+$utf8 = New-Object Text.UTF8Encoding $false
+[Console]::OutputEncoding = $utf8
+$desk = "$room\windows_desk.exe"
+. "$room\both.ps1"
+$session = (Get-Process -Id $PID).SessionId
+Wait-For 'a desktop' 120 { & $desk shell; $LASTEXITCODE -eq 0 } | Out-Null
+Set-Content "$room\ready" "$env:USERNAME in session $session"
+while ($true) {
+    $ask = Get-ChildItem $room | Where-Object Name -Match '^\d{3}\.ps1$' | Sort-Object Name | Select-Object -First 1
+    if (-not $ask) { Start-Sleep -Milliseconds 100; continue }
+    $name = "$room\$($ask.BaseName)"
+    try { $said = & $ask.FullName | Out-String; $end = 'ok' } catch { $said = "$_"; $end = 'failed' }
+    [IO.File]::WriteAllText("$name.said", $said, $utf8)
+    Remove-Item $ask.FullName
+    [IO.File]::WriteAllText("$name.part", $end, $utf8)
+    Move-Item "$name.part" "$name.done"
+}
+'@
+
+function Invoke-Seat([string]$script, [int]$seconds = 60) {
+    $script:asked++
+    $name = "$room\{0:d3}" -f $asked
+    Set-Content "$name.part" -Encoding utf8BOM $script
+    Move-Item "$name.part" "$name.ps1"
+    Wait-For "an answer of the second session to: $script" $seconds { Test-Path "$name.done" } | Out-Null
+    $said = "$(Get-Content -Raw "$name.said")".TrimEnd()
+    if ((Get-Content "$name.done") -ne 'ok') { throw "in the second session: $said" }
+    if ($said) { $said }
+}
+
+function Save-Picture([string]$bitmap, [string]$name) {
+    Add-Type -AssemblyName System.Drawing
+    $picture = [Drawing.Image]::FromFile($bitmap)
+    $picture.Save("$Out\$name.png", [Drawing.Imaging.ImageFormat]::Png)
+    $picture.Dispose()
+}
+function Save-Screen([string]$name) {
+    Invoke-Desk look "$Out\screen.bmp" | Out-Null
+    Save-Picture "$Out\screen.bmp" $name
+    Remove-Item "$Out\screen.bmp"
+}
+# The second session's screen: where the fields are in it, each by its name
+function Get-Seen([string]$name) {
+    $lines = Invoke-Seat 'Invoke-Desk look "$room\screen.bmp"'
+    Save-Picture "$room\screen.bmp" $name
+    $fields = @{}
+    foreach ($line in $lines -split '\r?\n' | Where-Object { $_ }) {
+        $field, $left, $top, $right, $bottom = $line -split ' '
+        $fields[$field] = [pscustomobject]@{ Left = [int]$left; Top = [int]$top; Right = [int]$right; Bottom = [int]$bottom; Line = $line }
+    }
+    $fields
+}
+
+function Invoke-Part([string]$name, [scriptblock]$part) {
+    Write-Host "--- $name"
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    try { & $part | Out-Host }
+    catch {
+        $script:failed += $name
+        Write-Host "::error::${name}: $("$_" -replace '\r?\n', '%0A')"
+        Write-Host $_.ScriptStackTrace
+        try { Save-Screen "failed-$($failed.Count)" } catch { Write-Host "no picture of the screen: $_" }
+        if ($seat) { try { Get-Seen "failed-$($failed.Count)-second" | Out-Null } catch { Write-Host "none of the second: $_" } }
+    }
+    Write-Host ('({0:n0} s)' -f $watch.Elapsed.TotalSeconds)
+}
+
+# --- the second session ---
+
+function Open-Seat {
+    function Set-Number([string]$key, [string]$name, [int]$value) {
+        if (-not (Test-Path $key)) { New-Item -Force $key | Out-Null }
+        Set-ItemProperty $key $name $value -Type DWord
+    }
+    & net.exe user $friend $secret /add | Out-Null
+    & net.exe localgroup 'Remote Desktop Users' $friend /add | Out-Null
+    & icacls.exe $room /grant "${friend}:(OI)(CI)M" | Out-Null
+    # A sign-in without questions, and no way for a copy but the one that is tried
+    Set-Number 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' DisablePrivacyExperience 1
+    Set-Number 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' EnableFirstLogonAnimation 0
+    Set-Number 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' fDisableClip 1
+    Set-Number 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0
+    # A Windows for servers lets nobody but administrators install anything; Windows 11 does
+    Set-Number 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' DisableMSI 0
+    Set-Number 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
+
+    $user = "$env:COMPUTERNAME\$friend"
+    $run = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$room\seat.ps1`" `"$room`""
+    $task = @{
+        TaskName  = 'selkies-check'
+        Action    = New-ScheduledTaskAction -Execute powershell.exe -Argument $run
+        Trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user
+        Principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive
+    }
+    Register-ScheduledTask @task | Out-Null
+    & cmdkey.exe '/generic:TERMSRV/127.0.0.2' "/user:$user" "/pass:$secret" | Out-Null
+    Wait-For 'Remote Desktop answers' 30 { Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction Ignore } | Out-Null
+    Start-Process mstsc.exe '/v:127.0.0.2 /w:1024 /h:768'
+    Wait-For 'the second user has a desktop' 150 { Test-Path "$room\ready" } | Out-Null
+    Get-Content "$room\ready"
+}
+
+Copy-Item "$Tools/windows_desk.exe", $program $room
+if ($client) { Copy-Item $client "$room\client.msi" }
+$seat = $false
+$watch = [Diagnostics.Stopwatch]::StartNew()
+try {
+    Write-Host '--- A second user signs in'
+    Open-Seat | Out-Host
+    $seat = $true
+} catch {
+    Write-Host "::warning::no second session, so neither the double click of an ordinary user nor the native client was tried: $_"
+    Save-Screen 'no-second-session'
+}
+& query.exe session | Out-Host
+Write-Host ('({0:n0} s)' -f $watch.Elapsed.TotalSeconds)
+
+# --- an ordinary user, and the program alone ---
+
+if ($seat) {
+    Invoke-Part 'An ordinary user double-clicks the program' {
+        Invoke-Seat ("`$word = '$word'" + @'
+
+$program = (Copy-Item "$room\selkies-*.exe" "$HOME\Downloads" -PassThru).FullName
+$rights = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+Assert (-not $rights.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) "$env:USERNAME is no administrator"
+$server = Open-FromExplorer $program
+Wait-Console $server "A password for this user's Selkies server:" 60 | Out-Null
+Invoke-Desk type $server.Id $word
+Wait-Console $server 'Again:' 10 | Out-Null
+Invoke-Desk type $server.Id $word
+$text = Wait-Console $server "Open http://localhost:8080 in a browser on this computer and sign in as $env:USERNAME." 20
+Assert (-not $text.Contains($word)) 'a password is asked for, and does not show as it is typed'
+Invoke-Desk look "$room\screen.bmp" | Out-Null
+function Get-Page([string]$password) {
+    $pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${env:USERNAME}:$password"))
+    try {
+        # A page asked for at localhost is sent on to this address, and the header is left behind
+        $page = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/ -Headers @{ Authorization = "Basic $pair" }
+        "$([int]$page.StatusCode) $($page.Content -match '<title>Selkies</title>')"
+    } catch { if ($_.Exception.Response) { "$([int]$_.Exception.Response.StatusCode)" } }
+}
+$got = Wait-For 'the page answers' 30 { Get-Page $word }
+Assert ($got -eq '200 True') "the page opens with the password: $got"
+$got = Get-Page 'another'
+Assert ($got -eq '401') "and with no other: $got"
+Invoke-Desk close $server.Id
+Wait-For 'closing the window ends the server' 20 { $server.HasExited } | Out-Null
+Assert (Test-Path "$env:LOCALAPPDATA\Selkies\password.txt") 'closing the window ends the server, and the password is kept'
+'@) 180
+        Save-Picture "$room\screen.bmp" 'double-click'
+    }
+}
+
+# --- the service ---
+
+$state = "$env:LOCALAPPDATA\Selkies"
+$user = $env:USERNAME
+$pin = $null
+$pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:$word"))
+
+Invoke-Part 'The service serves the desktop over HTTPS' {
+    $run = Start-Process msiexec.exe "/i `"$installer`" ADDLOCAL=ALL /qn /l*v `"$Out\install.log`"" -Wait -PassThru
+    Assert ($run.ExitCode -eq 0) "the installer ends with $($run.ExitCode)"
+    $said = $word | & "$env:ProgramFiles\Selkies\selkies.exe" service password | Out-String
+    Assert ($LASTEXITCODE -eq 0) "a password is set: $said"
+    $page = Wait-For 'the page of the service answers' 90 {
+        try { Invoke-WebRequest https://127.0.0.1:8080/ -SkipCertificateCheck -Headers @{ Authorization = "Basic $pair" } } catch { $null }
+    }
+    Assert ($page.Content -match '<title>Selkies</title>') 'its page opens with the password'
+    $server = Get-Process selkies | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId
+    Assert ($null -ne $server) 'its server runs in the session of the user at the screen'
+    $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPem((Get-Content -Raw "$state\selkies.pem"))
+    $script:pin = 'sha256:' + $certificate.GetCertHashString('SHA256').ToLower()
+}
+
+Invoke-Part 'The program is double-clicked beside the service' {
+    $second = Open-FromExplorer $program
+    $text = Wait-Console $second 'nothing was started: the service on this computer streams this desktop already. Open its page at https://localhost:8080' 60
+    Assert (($text -replace '\s').Contains("signinas$user.")) "it says whose the page is:`n$text"
+    Save-Screen 'double-click-beside-the-service'
+    Assert (-not $second.HasExited) 'and stays to be read'
+    Invoke-Desk type $second.Id ''
+    Wait-For 'Enter closes it' 20 { $second.HasExited } | Out-Null
+    Assert ($second.ExitCode -eq 0) 'until Enter is pressed'
+}
+
+# --- the native client ---
+
+# The fields fill the screen under the layout named; the number of the log is that of the window
+$fields = $null
+$shown = 0
+function Show-Fields([string[]]$layout = @()) {
+    if ($fields) { $fields.Kill(); $fields.WaitForExit() }
+    $script:shown++
+    $script:record = "$room\fields-$shown.log"
+    $script:fields = Start-Process $desk (@('show', "`"$record`"") + $layout) -NoNewWindow -PassThru
+    Wait-For 'the fields are up' 10 { (Test-Path $record) -and (@(Get-Content $record) -match '^size ') } | Out-Null
+}
+function Get-Text { -join (Get-Content $record -Encoding utf8 | Where-Object { $_ -match '^text ' } | ForEach-Object { $_.Substring(5) }) }
+# Click the middle of a field in the client's picture, and hold what arrives to that place
+function Assert-Click($seen, [string]$field) {
+    $at = $seen[$field]
+    $x, $y = [int](($at.Left + $at.Right) / 2), [int](($at.Top + $at.Bottom) / 2)
+    $before = @(@(Get-Content $record) -match '^press ').Count
+    Invoke-Seat "Invoke-Desk click $x $y"
+    $size = @(@(Get-Content $record) -match '^size ')[-1] -split ' '
+    Wait-For "a click at $x $y, in the middle of $field, arrives" 10 { @(@(Get-Content $record) -match '^press ').Count -gt $before } | Out-Null
+    # And no second one behind it
+    Start-Sleep 1
+    $press = @(@(Get-Content $record) -match '^press ') | Select-Object -Skip $before
+    $wanted = @(($size[1] / 4), ($size[2] / 4))
+    if ($field -in 'green', 'yellow') { $wanted[0] *= 3 }
+    if ($field -in 'blue', 'yellow') { $wanted[1] *= 3 }
+    $got = @($press)[0] -split ' '
+    $near = [Math]::Abs($got[2] - $wanted[0]) -lt $size[1] / 40 -and [Math]::Abs($got[3] - $wanted[1]) -lt $size[2] / 40
+    Assert (@($press).Count -eq 1 -and $got[1] -eq '1' -and $near) "a click at $x $y, in the middle of $field, is one click there: $press"
+}
+function Assert-Typed([string]$keys, [string]$wanted, [string]$what) {
+    $before = Get-Text
+    Invoke-Seat "Invoke-Desk keys $keys"
+    try { Wait-For 'the text' 10 { (Get-Text) -ceq "$before$wanted" } | Out-Null } catch { }
+    $got = (Get-Text).Substring($before.Length)
+    Assert ($got -ceq $wanted) "${what}: '$wanted' came as '$got'"
+}
+
+if ($seat -and -not $client) {
+    Write-Host "::warning::no installer of the native client is there, so no session of it was tried"
+}
+if ($seat -and $client -and $pin) {
+    $streams = $false
+    Invoke-Part 'An ordinary user installs the native client, and sees the desktop' {
+        Set-Clipboard 'stays here'
+        Start-Sleep 2
+        $held = Invoke-Seat 'Get-Clipboard'
+        Assert ($held -cne 'stays here') 'the two sessions have a clipboard each'
+        Invoke-Seat @'
+$run = Start-Process msiexec.exe "/i `"$room\client.msi`" /qn /l*v `"$room\client-install.log`"" -Wait -PassThru
+Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) for $env:USERNAME, who is no administrator"
+'@ 90
+        Show-Fields
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $words = "--connect https://localhost:8080 --username $user --password `"$word`" --fingerprint $pin --data-dir `"$room\client`" --fullscreen"
+        Invoke-Seat "Start-Process `"`$env:LOCALAPPDATA\Programs\Selkies Client\selkies-client.exe`" '$words'"
+        # The desktop may take the size of the client's window a moment after its first picture, so
+        # the fields are looked at until they stand still
+        $script:last = ''
+        $script:seen = Wait-For "the desktop is in the client's picture" 60 {
+            $now = Get-Seen 'client'
+            $lines = ($now.Values.Line | Sort-Object) -join '; '
+            if ($lines -and -not $script:last) { Write-Host ('its first fields after {0:n1} s: {1}' -f $watch.Elapsed.TotalSeconds, $lines) }
+            $still = $lines -eq $script:last
+            $script:last = $lines
+            if ($still -and $now.Count -eq 4 -and
+                $now.red.Right -le $now.green.Left + 16 -and $now.blue.Right -le $now.yellow.Left + 16 -and
+                $now.red.Bottom -le $now.blue.Top + 16 -and $now.green.Bottom -le $now.yellow.Top + 16) { $now }
+        }
+        "ok: the desktop is in the client's picture: $(($seen.Values.Line | Sort-Object) -join '; ')"
+        $script:streams = $true
+    }
+    if ($streams) {
+        Invoke-Part 'A click and keys arrive' {
+            Assert-Click $seen green
+            Assert-Click $seen blue
+            Assert-Typed '48 45 4c 4c 4f 34 32' 'hello42' 'keys'
+        }
+        Invoke-Part 'The desktop has a German keyboard, the client an American one' {
+            Show-Fields 00000407
+            Assert-Click $seen yellow
+            Assert-Typed '5a 59 10+32' 'zy@' 'z, y, and Shift+2'
+        }
+        Invoke-Part 'Both have a German keyboard' {
+            Invoke-Seat 'Invoke-Desk layout 00000407'
+            Assert-Typed 'a5+51 a5+45 c0 5a' "@$([char]0x20ac)$([char]0xf6)z" 'AltGr+Q, AltGr+E, and two letters'
+            Get-Seen 'client-after' | Out-Null
+        }
+        Invoke-Part 'A copy comes and goes' {
+            $came = "came $([char]0xfc)ber"
+            Set-Clipboard $came
+            Invoke-Seat "Wait-For 'the desktop''s copy' 15 { (Get-Clipboard) -ceq '$came' } | Out-Null"
+            "ok: the desktop's copy comes: $came"
+            $went = "went $([char]0xfc)ber"
+            Invoke-Seat "Set-Clipboard '$went'"
+            Wait-For "the client's copy" 15 { (Get-Clipboard) -ceq $went } | Out-Null
+            "ok: the client's copy goes: $went"
+        }
+    }
+    $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore)
+    if ($sound) { Write-Host "::warning::this machine has $($sound.FriendlyName -join ', '), and sound was not tried" }
+    else { Write-Host 'This machine has no sound device, so there was no sound to try' }
+}
+
+Copy-Item "$state\server.log", "$room\client\client.log", "$room\fields-*.log" $Out -ErrorAction Ignore
+if ($failed) {
+    foreach ($log in "$Out\server.log", "$Out\client.log") {
+        Write-Host "${log}:"
+        Get-Content $log -Tail 80 -ErrorAction Continue | Write-Host
+    }
+    Get-WinEvent -LogName Application -MaxEvents 100 | Where-Object ProviderName -eq 'Selkies' | Select-Object -First 10 | ForEach-Object Message | Write-Host
+    throw "$($failed.Count) parts failed: $($failed -join '; ')"
+}
+exit 0
