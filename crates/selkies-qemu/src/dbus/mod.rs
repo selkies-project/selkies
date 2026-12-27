@@ -517,7 +517,9 @@ impl QemuClient {
     /// shutdown, channel closure, or control-peer disconnect.
     ///
     /// Held keys and buttons are released on every exit path. Pointer bursts are coalesced without
-    /// reordering discrete events, and no lock is held across a D-Bus call.
+    /// reordering discrete events, and no lock is held across a D-Bus call. The properties are
+    /// watched while a call waits for its answer: the connection waits for who takes its signals,
+    /// and a guest that switches its keyboard's lights fast enough would hold the answer back.
     pub async fn run_input(
         &self,
         mut input: mpsc::Receiver<InputEvent>,
@@ -532,35 +534,44 @@ impl QemuClient {
             self.consoles.len() > 1,
         );
         let mut signals = MessageStream::from(&self.control);
-        let outcome = 'input: loop {
-            tokio::select! {
-                event = input.recv() => {
-                    let Some(first) = event else { break Ok(()); };
-                    let batch = coalesce_input_batch(first, &mut input, 64);
-                    for event in batch {
-                        if let Err(error) = driver.handle(event).await {
-                            break 'input Err(error);
+        let watched = async {
+            while let Some(signal) = signals.next().await {
+                if let Ok(message) = signal {
+                    handle_properties_signal(&message, &self.state);
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        let handled = async {
+            let outcome = 'input: loop {
+                tokio::select! {
+                    event = input.recv() => {
+                        let Some(first) = event else { break Ok(()); };
+                        let batch = coalesce_input_batch(first, &mut input, 64);
+                        for event in batch {
+                            if let Err(error) = driver.handle(event).await {
+                                break 'input Err(error);
+                            }
+                        }
+                    }
+                    _ = self.control.closed() => break Err("QEMU D-Bus control connection closed".to_owned()),
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break Ok(());
                         }
                     }
                 }
-                signal = signals.next() => {
-                    if let Some(Ok(message)) = signal {
-                        handle_properties_signal(&message, &self.state);
-                    }
-                }
-                _ = self.control.closed() => break Err("QEMU D-Bus control connection closed".to_owned()),
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break Ok(());
-                    }
-                }
+            };
+            driver.release_all().await;
+            if let Some(bridge) = self.clipboard.as_ref() {
+                bridge.unregister().await;
             }
+            outcome
         };
-        driver.release_all().await;
-        if let Some(bridge) = self.clipboard.as_ref() {
-            bridge.unregister().await;
+        tokio::select! {
+            outcome = handled => outcome,
+            () = watched => unreachable!("the properties are watched without end"),
         }
-        outcome
     }
 
     /// Waits for QEMU to go: for the control connection, or for the first console's listener,

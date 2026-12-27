@@ -107,12 +107,24 @@ pub async fn follow(
     let mut changes = MessageStream::for_match_rule(rule, connection, None)
         .await
         .map_err(|error| format!("follow {path}: {error}"))?;
-    // The property is asked for after each signal, which may be about another one.
+    // The property is asked for after each signal, which may be about another one. Signals are taken
+    // while the answer is out: the connection waits for who takes them, and the answer behind them.
+    let mut asked = Some(Box::pin(ask()));
+    let mut again = false;
     loop {
-        let now = ask().await?;
-        open.send_if_modified(|open| std::mem::replace(open, now) != now);
-        if changes.next().await.is_none() {
-            return Err("QEMU's connection ended".to_owned());
+        tokio::select! {
+            change = changes.next() => {
+                if change.is_none() {
+                    return Err("QEMU's connection ended".to_owned());
+                }
+                again = asked.is_some();
+                asked.get_or_insert_with(|| Box::pin(ask()));
+            }
+            now = async { asked.as_mut().expect("an answer is out").await }, if asked.is_some() => {
+                let now = now?;
+                open.send_if_modified(|open| std::mem::replace(open, now) != now);
+                asked = std::mem::take(&mut again).then(|| Box::pin(ask()));
+            }
         }
     }
 }

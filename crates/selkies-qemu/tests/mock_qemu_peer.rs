@@ -2139,3 +2139,106 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
     .await
     .expect("pointer button cap loss and resize test timed out");
 }
+
+/// A client attached to a machine with one console.
+async fn attach(peer: &MockPeer, to_wayland: mpsc::Sender<ClipboardEvent>) -> Arc<QemuClient> {
+    let (display_sender, _) = display_channel();
+    let (_stop, stopped) = watch::channel(false);
+    let config = config(peer, 1, AudioMode::Off, false);
+    let client = QemuClient::connect(
+        &config,
+        display_sender,
+        AudioOut::new(),
+        Microphone::new(MICROPHONE_CAPACITY),
+        Some(to_wayland),
+        stopped,
+    );
+    Arc::new(client.await.unwrap())
+}
+
+/// Signals of the object at `path` without end, as a guest has QEMU send by switching its keyboard's
+/// lights, or by opening and closing its agent's port.
+fn restless(peer: &MockPeer, path: String) -> JoinHandle<()> {
+    let control = peer.state.control.get().unwrap().clone();
+    tokio::spawn(async move {
+        for lights in 0_u32.. {
+            let changed = HashMap::from([("Modifiers", zbus::Variant::from(lights & 7))]);
+            let body = (KEYBOARD_INTERFACE, changed, Vec::<String>::new());
+            let (path, properties) = (path.as_str(), "org.freedesktop.DBus.Properties");
+            let sent =
+                control.emit_signal(None::<()>, path, properties, "PropertiesChanged", &body);
+            if sent.await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_that_floods_the_connection_does_not_hold_up_the_input() {
+    let peer = MockPeer::start(&[0]);
+    let (to_wayland, _copied) = mpsc::channel(8);
+    let client = attach(&peer, to_wayland).await;
+    let restless = restless(&peer, console_path(0));
+    let (input, events) = mpsc::channel(8);
+    let (_shutdown, shut) = watch::channel(false);
+    let running = tokio::spawn(async move { client.run_input(events, shut).await });
+    // Each copy waits for QEMU's answer, which is behind the signals.
+    tokio::spawn(async move {
+        for at in 0..20 {
+            let copy = ClipboardEvent::SetText {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                text: format!("copy {at}"),
+            };
+            let key = InputEvent::Key {
+                console: 0,
+                evdev_code: 47,
+                pressed: at % 2 == 0,
+            };
+            for event in [InputEvent::Clipboard(copy), key] {
+                input.send(event).await.unwrap();
+            }
+        }
+        std::future::pending::<()>().await;
+    });
+    // One answer that never comes takes ten seconds.
+    tokio::time::timeout(Duration::from_secs(9), async {
+        let mut keys = 0;
+        while keys < 20 {
+            keys += usize::from(matches!(peer.next_input().await, Observed::Key { .. }));
+        }
+    })
+    .await
+    .expect("every key arrives");
+    assert!(!running.is_finished());
+    restless.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_that_floods_its_agents_port_has_its_agent_served() {
+    const PORT: &str = "/org/qemu/Display1/Chardev_agent";
+    let (streams, mut opened) = mpsc::channel(1);
+    let peer = MockPeer::start_with(PeerOptions {
+        consoles: vec![(0, "Graphic", true)],
+        with_audio: false,
+        with_clipboard: true,
+        leds: 0,
+        with_webcam: false,
+        agent: Some(streams),
+        with_ui_info: false,
+    });
+    let (to_wayland, _copied) = mpsc::channel(8);
+    let client = attach(&peer, to_wayland).await;
+    let restless = restless(&peer, PORT.to_owned());
+    tokio::spawn(async move {
+        let (_files, mut receiver) = files();
+        client.run_agent(&mut receiver).await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let control = peer.state.control.get().unwrap();
+    let port = control.object_server().interface::<_, MockAgentPort>(PORT);
+    port.await.unwrap().get_mut().await.open = true;
+    let stream = tokio::time::timeout(Duration::from_secs(9), opened.recv()).await;
+    assert!(stream.expect("the port is served").is_some());
+    restless.abort();
+}
