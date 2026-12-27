@@ -127,7 +127,7 @@ Opus is the default on every transport, since every browser plays it by specific
 | Interface | Device Selector | Operating Systems | Notes |
 |---|---|---|---|
 | PulseAudio or PipeWire-Pulse (via `pcmflux`) | `PULSE_SERVER` or `PULSE_RUNTIME_PATH` environment, `--audio-device-name` | Linux | Default capture device is `output.monitor` |
-| WASAPI (via `pcmflux`) | `--audio-device-name` with the ID of an endpoint | Windows | Every playback device by default; before Windows 11 the default one |
+| WASAPI (via `pcmflux`) | `--audio-device-name` with the ID of an endpoint | Windows | Every playback device by default, or the default one where Windows [cannot leave out what the server plays](../windows-drivers.md#sound) |
 
 ### Client Uplinks
 
