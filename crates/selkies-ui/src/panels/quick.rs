@@ -9,7 +9,7 @@
 use super::{Make, session, stream};
 use crate::contract::{ConnectionStatus, DisplayMode, SessionRole, TransportKind, UiCommand};
 use crate::icons::ui as icon;
-use crate::state::{DOWNLOADS, ToastLevel, UiState};
+use crate::state::{DOWNLOADS, ToastLevel, UPLOADS, UiState};
 use crate::tree::{Act, Node, Tone, What, Width, clean};
 
 /// The streams' switches as buttons.
@@ -308,7 +308,7 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
             clean(&toast.message),
             What::Status {
                 good,
-                goes_on: toast.about == DOWNLOADS,
+                goes_on: [DOWNLOADS, UPLOADS].contains(&toast.about.as_str()),
             },
         );
         if let Some((name, command)) = &toast.offer {

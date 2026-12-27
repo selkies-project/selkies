@@ -11,12 +11,14 @@
 //! is cancelled, so that the application does not wait for an answer that never comes.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use selkies_client_core::http::SelkiesHttpClient;
 use selkies_ui::state::FilePrompt;
 use serde_json::{Value, json};
 
 use crate::picked::PickedFile;
+use crate::taken::blocking;
 
 /// How many files of a folder go up, and how deep in it they are looked for.
 const MOST_FILES: usize = 10_000;
@@ -79,24 +81,50 @@ async fn send_one(
     route: &str,
     to: &str,
     file: &PickedFile,
+    way: &Way,
 ) -> Result<(), String> {
     let name = match file.path() {
         Some(path) => path.display().to_string(),
         None => file.name(),
     };
     let file = file.clone();
-    http.upload_open(route, to, &name, move || file.open())
+    http.upload_open(route, to, &name, move || file.open(), &way.sent)
         .await
         .map_err(|e| e.to_string())
 }
 
 /// The names of what was picked, without those that cannot be sent.
-fn names(picked: &[PickedFile]) -> Vec<String> {
+pub fn names(picked: &[PickedFile]) -> Vec<String> {
     let known = picked.iter().filter(|file| {
         let path = file.path();
         path.is_none_or(|path| path.file_name().and_then(|name| name.to_str()).is_some())
     });
     known.map(PickedFile::name).collect()
+}
+
+/// How much of what was picked the session has, and how much there is.
+#[derive(Debug, Default)]
+pub struct Way {
+    pub sent: AtomicU64,
+    pub size: AtomicU64,
+}
+
+impl Way {
+    /// Takes in how large the files are together, off the threads the session runs on.
+    async fn measure(&self, files: &[Sent]) {
+        let files: Vec<PickedFile> = files.iter().map(|(file, _)| file.clone()).collect();
+        let sizes = blocking(move || {
+            let size = |file: &PickedFile| match file.path() {
+                Some(path) => path.metadata(),
+                None => file.open()?.metadata(),
+            };
+            Ok(files
+                .iter()
+                .filter_map(|file| Some(size(file).ok()?.len()))
+                .sum())
+        });
+        self.size.store(sizes.await.unwrap_or(0), Ordering::Relaxed);
+    }
 }
 
 /// Sends files and folders into a folder of the session, and returns their names. Where some cannot
@@ -105,8 +133,10 @@ pub async fn send(
     http: &SelkiesHttpClient,
     folder: &str,
     picked: &[PickedFile],
+    way: &Way,
 ) -> Result<String, String> {
     let (files, left_out) = listed(picked);
+    way.measure(&files).await;
     let folder = folder.trim_matches('/');
     for (file, name) in &files {
         let to = if folder.is_empty() {
@@ -114,7 +144,7 @@ pub async fn send(
         } else {
             format!("{folder}/{name}")
         };
-        send_one(http, UPLOADS, &to, file).await?;
+        send_one(http, UPLOADS, &to, file, way).await?;
     }
     if let Some(why) = left_out {
         return Err(why);
@@ -151,14 +181,16 @@ pub async fn answer_open(
     http: &SelkiesHttpClient,
     id: &str,
     picked: &[PickedFile],
+    way: &Way,
 ) -> Result<(), String> {
     let sent = async {
         let (files, left_out) = listed(picked);
+        way.measure(&files).await;
         if let Some(why) = left_out {
             log::warn!(target: "front", "the application is handed less than was picked: {why}");
         }
         for (file, name) in &files {
-            send_one(http, &route(id, "upload"), name, file).await?;
+            send_one(http, &route(id, "upload"), name, file, way).await?;
         }
         let tops = names(picked);
         if files.is_empty() {

@@ -11,6 +11,7 @@
 //! (TOFU) or exact SHA-256 certificate pinning without insecure certificate skipping.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -434,17 +435,20 @@ impl SelkiesHttpClient {
     pub async fn upload_from(&self, route: &str, path: &str, file: &std::path::Path) -> Result<()> {
         let from = file.to_owned();
         let open = move || std::fs::File::open(from);
-        self.upload_open(route, path, &file.display().to_string(), open)
+        let sent = AtomicU64::new(0);
+        self.upload_open(route, path, &file.display().to_string(), open, &sent)
             .await
     }
 
-    /// The same for the file `open` gives, which is `named` where it fails.
+    /// The same for the file `open` gives, which is `named` where it fails, with what the server has
+    /// taken added to `sent` slice by slice.
     pub async fn upload_open(
         &self,
         route: &str,
         path: &str,
         named: &str,
         open: impl FnOnce() -> std::io::Result<std::fs::File> + Send + 'static,
+        sent: &AtomicU64,
     ) -> Result<()> {
         use std::io::Read as _;
 
@@ -496,6 +500,7 @@ impl SelkiesHttpClient {
                     MAX_JSON_RESPONSE_BYTES,
                 )
                 .await?;
+            sent.fetch_add(next - offset, Ordering::Relaxed);
             if last {
                 return Ok(());
             }

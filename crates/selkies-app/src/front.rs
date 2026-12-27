@@ -128,7 +128,7 @@ mod paste;
 mod prints;
 
 use capture::{Capture, Carried};
-use coming::{Coming, Downloads};
+use coming::{Coming, Underway};
 
 /// How long the interface shows why no session was opened, in milliseconds: it says what to do.
 const FAILURE_STAYS_MS: u32 = 15_000;
@@ -557,6 +557,11 @@ enum SessionUpdate {
         name: String,
         coming: Coming,
     },
+    /// How far the upload of what the user sent is, or that it is over.
+    FilesGoing {
+        name: String,
+        coming: Option<Coming>,
+    },
     FileDownloaded {
         name: String,
         result: std::result::Result<PathBuf, String>,
@@ -579,6 +584,7 @@ enum SessionUpdate {
     /// Files went up into a folder, or did not.
     FilesSent {
         folder: String,
+        name: String,
         result: std::result::Result<String, String>,
     },
     /// An application's file dialog was answered, or could not be.
@@ -774,7 +780,8 @@ pub struct FrontController {
     settling: Option<Asked>,
     /// Where the files of accepted save dialogs go, by the dialogs' names.
     saves: BTreeMap<String, PickedFile>,
-    downloads: Downloads,
+    downloads: Underway,
+    uploads: Underway,
 }
 
 impl std::fmt::Debug for FrontController {
@@ -1082,7 +1089,8 @@ impl FrontController {
             ear: Ear::default(),
             settling: None,
             saves: BTreeMap::new(),
-            downloads: Downloads::new(),
+            downloads: Underway::new(),
+            uploads: Underway::new(),
         };
         if !front.vault.keeps() {
             let words = front.ui.state.translator().t("client.notKept").to_owned();
@@ -2700,19 +2708,33 @@ impl FrontController {
         if picked.is_empty() || !self.ui.state.renderable().file_upload {
             return;
         }
+        let Some(tx) = self.session.as_ref().map(|one| one.update_tx.clone()) else {
+            return;
+        };
         self.with_http(|http| async move {
-            let result = sent::send(&http, &folder, &picked).await;
-            Some(SessionUpdate::FilesSent { folder, result })
+            let way = sent::Way::default();
+            let work = sent::send(&http, &folder, &picked, &way);
+            let result = coming::upload(&picked, &way, tx, work).await;
+            let name = coming::called(&picked);
+            Some(SessionUpdate::FilesSent {
+                folder,
+                name,
+                result,
+            })
         });
     }
 
     /// Hands an application's open dialog the files picked for it, or cancels it with none.
     pub fn answer_dialog(&self, id: &str, picked: Vec<PickedFile>) {
         let id = id.to_owned();
+        let Some(tx) = self.session.as_ref().map(|one| one.update_tx.clone()) else {
+            return;
+        };
         self.with_http(|http| async move {
-            Some(SessionUpdate::DialogAnswered(
-                sent::answer_open(&http, &id, &picked).await,
-            ))
+            let way = sent::Way::default();
+            let work = sent::answer_open(&http, &id, &picked, &way);
+            let result = coming::upload(&picked, &way, tx, work).await;
+            Some(SessionUpdate::DialogAnswered(result))
         });
     }
 
@@ -3987,14 +4009,21 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
-            SessionUpdate::FilesSent { folder, result } => {
+            SessionUpdate::FilesGoing { name, coming } => {
+                self.hear_going(name, coming);
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::FilesSent {
+                folder,
+                name,
+                result,
+            } => {
                 match result {
                     Ok(names) => {
                         self.notice(ToastLevel::Success, "uploads.uploadSuccessFile", &names);
                     }
-                    Err(err) => {
-                        self.ui.state.push_toast(ToastLevel::Error, err, 5_000);
-                    }
+                    Err(err) => self.say_unsent(&name, &err),
                 }
                 if self.ui.state.modal == ModalKind::Files && self.ui.state.files.cwd == folder {
                     self.execute_ui_command(UiCommand::BrowseFiles { path: folder });

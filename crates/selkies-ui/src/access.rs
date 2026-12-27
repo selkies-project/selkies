@@ -229,11 +229,18 @@ mod tests {
     #[test]
     fn how_far_a_download_is_is_not_said_aloud_each_time_it_changes() {
         let mut state = crate::state::UiState::new();
-        state.say_downloads(Some("Downloading a.iso: 35%".to_owned()));
+        state.say_moving(
+            crate::state::DOWNLOADS,
+            Some("Downloading a.iso: 35%".to_owned()),
+        );
+        state.say_moving(
+            crate::state::UPLOADS,
+            Some("Uploading c.iso: 5%".to_owned()),
+        );
         state.push_toast(crate::state::ToastLevel::Success, "Saved: b.iso", 5_000);
         let notices = crate::panels::quick::notices(&state);
         let roles: Vec<Role> = notices.iter().map(|(_, node)| read(node).0).collect();
-        assert_eq!(roles, [Role::Text, Role::Alert]);
+        assert_eq!(roles, [Role::Text, Role::Text, Role::Alert]);
     }
 
     #[test]

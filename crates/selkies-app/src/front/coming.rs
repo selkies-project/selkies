@@ -4,10 +4,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! What the user downloads from the file manager, and how far it is.
+//! What the user downloads from the file manager and sends to the session, and how far it is.
 //!
 //! One that takes longer than a moment is told of in a notice that stays until it is there. Several
-//! share it, so that they do not cover the picture.
+//! downloads share one, and several uploads, so that they do not cover the picture.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,11 +18,13 @@ use std::time::Duration;
 use selkies_client_core::http::{SelkiesHttpClient, Source};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use selkies_ui::contract::UiCommand;
-use selkies_ui::state::{FileEntry, ToastLevel};
+use selkies_ui::state::{DOWNLOADS, FileEntry, ToastLevel, UPLOADS};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use super::tells::Tells;
 use super::{FrontController, SessionUpdate, prints};
+use crate::picked::PickedFile;
+use crate::sent::{self, Way};
 use crate::taken;
 
 /// How often it is told how far a download is, and how long one may take without a word.
@@ -32,17 +34,17 @@ const TOLD: Duration = Duration::from_secs(1);
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(super) const OPEN: &str = "kept:";
 
-/// A download on its way.
+/// A download or an upload on its way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Coming {
     /// The bytes that came.
     pub came: u64,
-    /// The bytes there are, where the file manager said.
+    /// The bytes there are, where that is known.
     pub size: Option<u64>,
 }
 
-/// The downloads on their way, each by its name.
-pub(super) type Downloads = BTreeMap<String, Coming>;
+/// The downloads on their way, or the uploads, each by its name.
+pub(super) type Underway = BTreeMap<String, Coming>;
 
 /// Downloads what `source` names, and tells `tx` how far it is and what came of it.
 pub(super) async fn download(
@@ -53,23 +55,62 @@ pub(super) async fn download(
 ) {
     let name = taken::name_of(source);
     let came = AtomicU64::new(0);
-    let mut work = pin!(taken::download(&http, source, &came));
-    let mut turns = interval_at(Instant::now() + TOLD, TOLD);
-    turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let result = loop {
-        tokio::select! {
-            result = &mut work => break result,
-            _ = turns.tick() => {
-                let came = came.load(Ordering::Relaxed);
-                let (name, coming) = (name.clone(), Coming { came, size });
-                // One that finds no room is made good by the next.
-                let _ = tx.try_send(SessionUpdate::FileComing { name, coming });
-            }
-        }
-    };
+    let work = taken::download(&http, source, &came);
+    let result = telling(work, || {
+        let came = came.load(Ordering::Relaxed);
+        let (name, coming) = (name.clone(), Coming { came, size });
+        // One that finds no room is made good by the next.
+        let _ = tx.try_send(SessionUpdate::FileComing { name, coming });
+    })
+    .await;
     let _ = tx
         .send(SessionUpdate::FileDownloaded { name, result })
         .await;
+}
+
+/// What files that go to the session are called together.
+pub(super) fn called(picked: &[PickedFile]) -> String {
+    let names = sent::names(picked);
+    taken::some_names(names.iter().map(String::as_str))
+}
+
+/// Does the `work` that sends what was `picked`, and tells `tx` how far it is by its [`Way`].
+pub(super) async fn upload<T>(
+    picked: &[PickedFile],
+    way: &Way,
+    tx: Tells<SessionUpdate>,
+    work: impl Future<Output = T>,
+) -> T {
+    let name = called(picked);
+    let mut is_told = false;
+    let done = telling(work, || {
+        let came = way.sent.load(Ordering::Relaxed);
+        let size = Some(way.size.load(Ordering::Relaxed));
+        let coming = Some(Coming { came, size });
+        let name = name.clone();
+        is_told |= tx
+            .try_send(SessionUpdate::FilesGoing { name, coming })
+            .is_ok();
+    })
+    .await;
+    if is_told {
+        let coming = None;
+        let _ = tx.send(SessionUpdate::FilesGoing { name, coming }).await;
+    }
+    done
+}
+
+/// Does the `work`, and has `tell` say how far it is every now and then.
+async fn telling<T>(work: impl Future<Output = T>, mut tell: impl FnMut()) -> T {
+    let mut work = pin!(work);
+    let mut turns = interval_at(Instant::now() + TOLD, TOLD);
+    turns.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            done = &mut work => return done,
+            _ = turns.tick() => tell(),
+        }
+    }
 }
 
 /// The size of the file at `path`, where it is among those `listed`.
@@ -77,19 +118,27 @@ pub(super) fn size_of(listed: &[FileEntry], path: &str) -> Option<u64> {
     listed.iter().find(|file| file.path == path)?.size
 }
 
-/// How much of all came: in percent where every size is known, else in bytes.
-fn amount(downloads: &Downloads) -> String {
+/// The bytes of all that came, and how many there are where every size is known.
+fn all_of(downloads: &Underway) -> Coming {
     let came = downloads.values().map(|coming| coming.came);
     let came = came.fold(0, u64::saturating_add);
     let mut sizes = downloads.values().map(|coming| coming.size);
     let size = sizes.try_fold(0, |all: u64, size| Some(all.saturating_add(size?)));
-    match size {
-        // A file may have grown since it was listed.
-        Some(size) if size > 0 => {
-            let percent = u128::from(came) * 100 / u128::from(size);
-            format!("{}%", percent.min(99))
-        }
-        _ => taken::size_label(came),
+    Coming { came, size }
+}
+
+impl Coming {
+    /// How much came in percent, where the size is known. All of it is there only once that is said,
+    /// as a file may have grown since it was looked at.
+    fn percent(self) -> Option<u128> {
+        let size = self.size.filter(|size| *size > 0)?;
+        Some((u128::from(self.came) * 100 / u128::from(size)).min(99))
+    }
+
+    /// The same in words, or in bytes where the size is not known.
+    fn amount(self) -> String {
+        let percent = self.percent().map(|percent| format!("{percent}%"));
+        percent.unwrap_or_else(|| taken::size_label(self.came))
     }
 }
 
@@ -118,10 +167,29 @@ impl FrontController {
         }
     }
 
-    /// Forgets the downloads of a session that is over.
+    /// Shows how far an upload is, until it is over.
+    pub(super) fn hear_going(&mut self, name: String, going: Option<Coming>) {
+        match going {
+            Some(going) => drop(self.uploads.insert(name, going)),
+            None => drop(self.uploads.remove(&name)),
+        }
+        self.show_uploads();
+    }
+
+    /// Says that the files called `name` did not all go to the session, and why.
+    pub(super) fn say_unsent(&mut self, name: &str, why: &str) {
+        let vars = [("fileName", name), ("errorMessage", why)];
+        let translator = self.ui.state.translator();
+        let words = translator.t_fmt("uploads.uploadFailedFile", &vars);
+        self.ui.state.push_toast(ToastLevel::Error, words, 8_000);
+    }
+
+    /// Forgets the downloads and the uploads of a session that is over.
     pub(super) fn end_downloads(&mut self) {
         self.downloads.clear();
+        self.uploads.clear();
         self.show_downloads();
+        self.show_uploads();
     }
 
     /// Says where a file was put.
@@ -154,11 +222,22 @@ impl FrontController {
     fn show_downloads(&mut self) {
         let words = (!self.downloads.is_empty()).then(|| {
             let names = taken::some_names(self.downloads.keys().map(String::as_str));
-            let amount = amount(&self.downloads);
+            let amount = all_of(&self.downloads).amount();
             let vars = [("file", names.as_str()), ("amount", amount.as_str())];
             self.ui.state.translator().t_fmt("client.fileComing", &vars)
         });
-        self.ui.state.say_downloads(words);
+        self.ui.state.say_moving(DOWNLOADS, words);
+    }
+
+    fn show_uploads(&mut self) {
+        let words = (!self.uploads.is_empty()).then(|| {
+            let names = taken::some_names(self.uploads.keys().map(String::as_str));
+            let percent = all_of(&self.uploads).percent().unwrap_or(0).to_string();
+            let vars = [("fileName", names.as_str()), ("progress", percent.as_str())];
+            let translator = self.ui.state.translator();
+            translator.t_fmt("uploads.uploadingFileProgress", &vars)
+        });
+        self.ui.state.say_moving(UPLOADS, words);
     }
 }
 
@@ -219,10 +298,57 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_says_how_far_it_is_until_it_is_over_and_what_did_not_go() {
+        let dir = TempDirGuard::new("going");
+        let vault = ClientVault::open(&dir.0).expect("a vault");
+        let (metrics, able) = (
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        );
+        let mut front = FrontController::new(vault, metrics, able).expect("a front");
+        let goes = |front: &mut FrontController, name: &str, came: Option<u64>| {
+            let size = Some(200);
+            let coming = came.map(|came| Coming { came, size });
+            let name = name.to_owned();
+            front.apply_session_update(SessionUpdate::FilesGoing { name, coming });
+        };
+        goes(&mut front, "trip", Some(0));
+        goes(&mut front, "trip", Some(50));
+        assert_eq!(notices(&front), ["Uploading trip: 25%"]);
+        goes(&mut front, "a.iso", Some(150));
+        assert_eq!(notices(&front), ["Uploading a.iso, trip: 50%"]);
+        goes(&mut front, "trip", None);
+        assert_eq!(notices(&front), ["Uploading a.iso: 75%"]);
+        goes(&mut front, "a.iso", None);
+        front.apply_session_update(SessionUpdate::FilesSent {
+            folder: String::new(),
+            name: "a.iso".to_owned(),
+            result: Err("no answer".to_owned()),
+        });
+        assert_eq!(notices(&front), ["Failed to upload a.iso: no answer"]);
+    }
+
+    #[test]
+    fn what_takes_a_while_is_told_of_until_it_is_done() {
+        let runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = { runtime }.enable_time().start_paused(true).build();
+        let mut told = 0;
+        let done = runtime.expect("a runtime").block_on(async {
+            let quick = telling(async { 1 }, || panic!("it took no time")).await;
+            let work = async {
+                tokio::time::sleep(TOLD * 5 / 2).await;
+                2
+            };
+            quick + telling(work, || told += 1).await
+        });
+        assert_eq!((done, told), (3, 2));
+    }
+
+    #[test]
     fn a_download_that_grew_is_not_said_to_be_there_before_it_is() {
         let of = |came, size| {
             let coming = Coming { came, size };
-            amount(&Downloads::from([(String::new(), coming)]))
+            all_of(&Underway::from([(String::new(), coming)])).amount()
         };
         assert_eq!(of(120, Some(100)), "99%");
         assert_eq!(of(0, Some(0)), "0 B");

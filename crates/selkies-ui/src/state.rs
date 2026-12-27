@@ -947,8 +947,9 @@ const STAYS: u32 = u32::MAX;
 
 /// How many notices show at once.
 const MOST_TOASTS: usize = 4;
-/// What the notice of the downloads is about.
+/// What the notices of the downloads and of the uploads are about.
 pub const DOWNLOADS: &str = "downloads";
+pub const UPLOADS: &str = "uploads";
 
 /// Transient toast notification queued for display by the active UI shell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2948,16 +2949,16 @@ impl UiState {
         }
     }
 
-    /// Says how far the downloads are, in the place where that was said before, until `words` are
-    /// none.
-    pub fn say_downloads(&mut self, words: Option<String>) {
+    /// Says how far what is under way is, the [`DOWNLOADS`] or the [`UPLOADS`], in the place where that
+    /// was said before, until `words` are none.
+    pub fn say_moving(&mut self, about: &str, words: Option<String>) {
         let Some(words) = words else {
-            self.toasts.retain(|toast| toast.about != DOWNLOADS);
+            self.toasts.retain(|toast| toast.about != about);
             return;
         };
-        match (self.toasts.iter_mut()).find(|toast| toast.about == DOWNLOADS) {
+        match (self.toasts.iter_mut()).find(|toast| toast.about == about) {
             Some(toast) => toast.message = words,
-            None => self.stand(DOWNLOADS, ToastLevel::Info, words, None),
+            None => self.stand(about, ToastLevel::Info, words, None),
         }
     }
 
@@ -3045,9 +3046,10 @@ mod tests {
     #[test]
     fn how_far_a_download_is_stands_in_one_place_until_it_is_there() {
         let mut state = UiState::new();
-        state.say_downloads(Some("10%".to_owned()));
+        state.say_moving(DOWNLOADS, Some("10%".to_owned()));
         state.push_toast(ToastLevel::Info, "other", 3_000);
-        state.say_downloads(Some("20%".to_owned()));
+        state.say_moving(DOWNLOADS, Some("20%".to_owned()));
+        state.say_moving(UPLOADS, None);
         state.tick_toasts(2_000, u64::MAX);
         let words = |state: &UiState| {
             let toasts = state.toasts.iter();
@@ -3058,7 +3060,7 @@ mod tests {
         assert_eq!(words(&state), ["20%", "other"]);
         state.tick_toasts(3_600_000, u64::MAX);
         assert_eq!(words(&state), ["20%"]);
-        state.say_downloads(None);
+        state.say_moving(DOWNLOADS, None);
         assert!(state.toasts.is_empty());
     }
 
