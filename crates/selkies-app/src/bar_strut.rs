@@ -2166,12 +2166,14 @@ mod win {
             assert!(ClickThrough::new().apply_parts(window, (width, height), parts));
 
             let at = |x: i32, y: i32| (left + w * x / 8, top + h * y / 8);
+            // They are clicked from the last one on, those on the mask first: a click on the window
+            // below may bring it in front of this one, as both stay on top.
             let points = [
-                (at(2, 2), true),
                 (at(6, 2), false),
-                (at(5, 5), true),
                 (at(7, 7), false),
                 (at(2, 6), false),
+                (at(5, 5), true),
+                (at(2, 2), true),
             ];
             for ((x, y), wanted) in points {
                 // SAFETY: takes a point and gives back a window that is only compared.
