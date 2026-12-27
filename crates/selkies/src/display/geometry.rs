@@ -381,7 +381,7 @@ pub fn output_layout_stage(
     )
 }
 
-/// A monitor by the name of its display, and where the desktop has its upper left corner.
+/// A monitor by the name of its display, and where on the desktop its upper left corner is.
 #[cfg(any(windows, test))]
 pub(crate) type Placed = (String, (i32, i32));
 
@@ -423,16 +423,20 @@ mod tests {
         entries.iter().map(|(d, l)| (d.to_string(), *l)).collect()
     }
 
-    fn look(watch: &mut MonitorWatch, monitors: &[(&str, i32)]) -> bool {
-        let placed = |(name, x): &(&str, i32)| (name.to_string(), (*x, 0));
+    /// The monitors of a look, each by its name and place.
+    type Monitors<'a> = &'a [(&'a str, (i32, i32))];
+
+    fn look(watch: &mut MonitorWatch, monitors: Monitors) -> bool {
+        let placed = |(name, at): &(&str, (i32, i32))| (name.to_string(), *at);
         watch.changed(monitors.iter().map(placed).collect())
     }
 
     #[test]
     fn a_monitor_that_came_or_went_is_told_once_and_a_gap_is_not() {
         let mut watch = MonitorWatch::default();
-        let mut looks = |monitors: &[(&str, i32)]| look(&mut watch, monitors);
-        let [one, two] = [&[("A", 0)][..], &[("A", 0), ("B", 1920)][..]];
+        let mut looks = |monitors: Monitors| look(&mut watch, monitors);
+        let two: Monitors = &[("A", (0, 0)), ("B", (1920, 0))];
+        let one = &two[..1];
         assert!(!looks(two) && !looks(two), "what was there at first");
         assert!(!looks(one) && !looks(two) && !looks(two), "a gap");
         assert!(!looks(&[]) && !looks(&[]) && !looks(two) && !looks(two));
@@ -443,16 +447,22 @@ mod tests {
     #[test]
     fn another_primary_display_or_another_place_is_told_once() {
         let mut watch = MonitorWatch::default();
-        let mut looks = |monitors: &[(&str, i32)]| look(&mut watch, monitors);
-        let first = &[("A", 0), ("B", 1920)][..];
+        let mut looks = |monitors: Monitors| look(&mut watch, monitors);
+        let first: Monitors = &[("A", (0, 0)), ("B", (1920, 0))];
         assert!(!looks(first) && !looks(first));
-        let swapped = &[("B", 0), ("A", -1920)][..];
+        let swapped: Monitors = &[("B", (0, 0)), ("A", (-1920, 0))];
         assert!(!looks(swapped) && looks(swapped), "B is the primary");
         assert!(!looks(swapped) && !looks(swapped));
-        let left = &[("B", 0), ("A", 1024)][..];
-        assert!(!looks(left) && looks(left), "A is on the other side");
-        assert!(!looks(left) && !looks(left));
-        assert!(!looks(swapped) && !looks(left) && !looks(left), "a moment");
+        let right: Monitors = &[("B", (0, 0)), ("A", (1024, 0))];
+        assert!(!looks(right) && looks(right), "A is on the other side");
+        assert!(!looks(right) && !looks(right));
+        assert!(
+            !looks(swapped) && !looks(right) && !looks(right),
+            "a moment"
+        );
+        let above: Monitors = &[("B", (0, 0)), ("A", (1024, -768))];
+        assert!(!looks(above) && looks(above), "A is over B");
+        assert!(!looks(above) && !looks(above));
     }
 
     #[test]
