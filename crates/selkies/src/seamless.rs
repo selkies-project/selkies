@@ -730,7 +730,13 @@ pub(crate) fn late_mask(after: u16, mask: &[u8]) -> String {
 /// Computes a fallback Y-X banded chop mask for `display_id` from [`crate::wm::desktop_view`]
 /// when the capture backend (such as X11) does not attach one atomically inside `pixelflux`.
 pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
-    let view = crate::wm::desktop_view()?;
+    let mask = view_chop(&crate::wm::desktop_view()?, display_id)?;
+    mask.encode().map(bytes::Bytes::from)
+}
+
+/// The mask of what `view` has on `display_id`: each window with its frame, one that cut itself
+/// to a shape as that, and the popups and menus.
+fn view_chop(view: &DesktopView, display_id: &str) -> Option<pixelflux::chop::ChopMask> {
     let output_index = display_id
         .strip_prefix("display")
         .and_then(|s| s.parse::<usize>().ok())
@@ -773,7 +779,13 @@ pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
             && !win.states.minimized
             && !matches!(win.info.window_type, WindowType::Desktop)
         {
-            push(win.rect.grown(win.frame));
+            match &win.shape {
+                None => push(win.rect.grown(win.frame)),
+                Some(parts) => {
+                    parts.iter().copied().for_each(&mut push);
+                    sides(win.rect, win.frame).into_iter().for_each(&mut push);
+                }
+            }
         }
     }
     for popup in &view.popups {
@@ -784,9 +796,18 @@ pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
     for menu in &view.menus {
         push(menu.rect);
     }
-    pixelflux::chop::ChopMask::from_rects(w, h, &rects)
-        .encode()
-        .map(bytes::Bytes::from)
+    Some(pixelflux::chop::ChopMask::from_rects(w, h, &rects))
+}
+
+/// The four sides of a frame around `client`, of which one without a width is empty.
+fn sides(client: Rect, frame: Extents) -> [Rect; 4] {
+    let around = client.grown(frame);
+    [
+        Rect::new(around.x, around.y, around.w, frame.top),
+        Rect::new(around.x, client.y + client.h, around.w, frame.bottom),
+        Rect::new(around.x, client.y, frame.left, client.h),
+        Rect::new(client.x + client.w, client.y, frame.right, client.h),
+    ]
 }
 
 /// Moves the `selkies-desktop` panel to `"top"` or `"bottom"` when requested by a seamless client
@@ -938,6 +959,32 @@ mod tests {
             focus: windows.last().map(|w| w.info.id),
             windows,
             ..DesktopView::default()
+        }
+    }
+
+    /// The panel's window covers the screen, and is cut to its bar and an open menu.
+    #[test]
+    fn a_window_cut_to_a_shape_masks_no_more_than_that() {
+        let mut panel = window(1, Rect::new(0, 0, 1280, 720));
+        panel.info.window_type = WindowType::Dock;
+        panel.frame = Extents::default();
+        panel.shape = Some(vec![Rect::new(0, 0, 1280, 44), Rect::new(0, 44, 200, 300)]);
+        let mut dialog = window(2, Rect::new(500, 300, 100, 80));
+        dialog.shape = Some(vec![Rect::new(510, 300, 80, 80)]);
+        let mask = view_chop(&desktop(vec![panel, dialog]), PRIMARY_DISPLAY).expect("a mask");
+        let is_in = |x: u16, y: u16| {
+            let mut all = mask.iter_rects();
+            all.any(|r| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y))
+        };
+        for (x, y, shows, what) in [
+            (1000, 20, true, "the bar"),
+            (100, 200, true, "its menu"),
+            (900, 600, false, "the rest of the panel's window"),
+            (550, 340, true, "the dialog"),
+            (505, 340, false, "what the dialog cut off"),
+            (505, 280, true, "the dialog's title bar"),
+        ] {
+            assert_eq!(is_in(x, y), shows, "{what}");
         }
     }
 

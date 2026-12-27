@@ -5349,6 +5349,7 @@ impl WindowPolicy for Engine {
                 rect: win.rect,
                 frame: self.extents_of(*id),
                 origin: (win.rect.x, win.rect.y),
+                shape: None,
                 states: win.states(self.focus == Some(*id)),
                 shaded: win.shaded,
                 mapped: win.mapped,

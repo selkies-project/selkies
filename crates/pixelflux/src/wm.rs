@@ -651,6 +651,10 @@ pub struct WindowView {
     /// window's corner, which is `rect`'s. The policy answers `rect`'s corner and the backend
     /// that knows the surface corrects it.
     pub origin: (i32, i32),
+    /// The parts of the client area that show, in logical layout coordinates, where an X11 client
+    /// cut its window to them, as a panel does whose window covers the room its popups open in;
+    /// `None` for the whole. The policy answers `None` and the X11 backend knows better.
+    pub shape: Option<Vec<Rect>>,
     pub states: States,
     pub shaded: bool,
     /// Whether the client has drawn the window.

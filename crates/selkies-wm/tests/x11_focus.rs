@@ -20,11 +20,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pixelflux::wm::Rect;
 use selkies_wm::config::Policy;
 use selkies_wm::session::{SessionControl, SessionEnv, SessionPolicy};
 use x11rb::connection::Connection;
 use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::Event;
+use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, InputFocus, PropMode,
@@ -778,6 +780,56 @@ fn the_frame_accepts_pointer_input_in_the_grown_client_area() {
             .child
             == frame),
         "clicks in the grown area pass through the frame"
+    );
+    manager.stop();
+}
+
+/// A client cuts its window to its top, as a panel does whose window covers the screen: the view
+/// says so in logical coordinates, and no more once it is whole again.
+#[test]
+fn the_view_says_what_a_window_is_cut_to() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let window = client.map("panel", 400, 300);
+    client.holds_focus(window, "the panel");
+    let seen = || {
+        let view = manager.remote().view().expect("the manager answers");
+        let mut panels = view.windows.into_iter().filter(|w| w.info.title == "panel");
+        panels.next().map(|w| (w.rect, w.shape))
+    };
+    let (rect, shape) = seen().expect("the panel is in the view");
+    assert_eq!(shape, None);
+    let bar = xproto::Rectangle {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 30,
+    };
+    let (set, bounding) = (shape::SO::SET, shape::SK::BOUNDING);
+    let order = xproto::ClipOrdering::UNSORTED;
+    client
+        .conn
+        .shape_rectangles(set, bounding, order, window, 0, 0, &[bar])
+        .unwrap()
+        .check()
+        .unwrap();
+    let cut = Some((rect, Some(vec![Rect::new(rect.x, rect.y, 400, 30)])));
+    assert!(
+        client.until(Duration::from_secs(3), |_| seen() == cut),
+        "{:?}",
+        seen()
+    );
+    client
+        .conn
+        .shape_mask(set, bounding, window, 0, 0, x11rb::NONE)
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(
+        client.until(Duration::from_secs(3), |_| seen() == Some((rect, None))),
+        "{:?}",
+        seen()
     );
     manager.stop();
 }

@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use pixelflux::chop::MAX_SHAPE_RECTS;
 use pixelflux::wm::{
     Command, DesktopView, Event, Extents, Frame, KeyEvent, Modifiers, OutputInfo, POPUP_IDS, PointerEvent,
     PointerKind, PopupView, Rect, Request, ResizeEdge, Size, SizeHints, States, Transform, Under, Verdict,
@@ -996,6 +997,9 @@ impl Manager {
                 Ask::View(reply) => {
                     let mut view = self.engine.view();
                     view.popups = self.popup_views();
+                    for window in &mut view.windows {
+                        window.shape = self.shape_of(window.info.id);
+                    }
                     let _ = reply.send(view);
                 }
                 Ask::Request(id, request, reply) => {
@@ -1414,6 +1418,22 @@ impl Manager {
                 parent: popup.parent,
             })
             .collect()
+    }
+
+    /// What the client of `id` cut its window to, on the layout. One in more pieces than a mask
+    /// takes of a program counts as whole.
+    fn shape_of(&self, id: WindowId) -> Option<Vec<Rect>> {
+        let frame = &self.clients.get(self.by_id.get(&id)?)?.frame;
+        let shape = frame.client_shape()?;
+        let part = |r: &xproto::Rectangle| {
+            self.to_logical(Rect::new(
+                frame.client.x + i32::from(r.x),
+                frame.client.y + i32::from(r.y),
+                i32::from(r.width),
+                i32::from(r.height),
+            ))
+        };
+        (shape.len() <= MAX_SHAPE_RECTS).then(|| shape.iter().map(part).collect())
     }
 
     fn id_of(&self, window: Window) -> Option<WindowId> {

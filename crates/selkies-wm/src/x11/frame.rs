@@ -164,6 +164,11 @@ impl FrameWindow {
         }
     }
 
+    /// What the client cut its window to, in its own coordinates, where it did.
+    pub fn client_shape(&self) -> Option<&[xproto::Rectangle]> {
+        self.client_bounding.as_deref()
+    }
+
     /// Set the frame's bounding and input shapes: the decoration's opaque parts, plus the
     /// client's shape of each kind moved by the extents, or the whole client area where it has
     /// none; an input shape is dropped where neither has one, so the bounding one serves.
