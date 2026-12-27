@@ -7,7 +7,7 @@
 //! go easy on them, shows what plays in the session among its media controls and passes on its
 //! media keys, and carries a screen reader ([`crate::voice`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -166,18 +166,32 @@ impl MediaKeys {
         }
     }
 
-    /// Shows a player, or takes the last one away. The keys are the client's only as long as it
+    /// Shows a player with the picture of its track, or takes the last one away. The keys are the client's only as long as it
     /// shows one, so without a player they are whose they were before.
     pub fn show(&mut self, player: Option<&MediaPlayerInfo>, window: Option<&Window>) {
         if self.shown.as_ref() == player {
             return;
         }
+        let before = self.shown.take();
         self.shown = player.cloned();
-        self.since = Instant::now();
         let Some(player) = player else {
             self.controls = None;
             return;
         };
+        let had = before.as_ref().map(|one| one.artwork.clone());
+        let had = had.unwrap_or_default();
+        // Where only the picture is new, the track has run on since the player was told of.
+        let same = before.is_some_and(|mut one| {
+            player.artwork.clone_into(&mut one.artwork);
+            one == *player
+        });
+        if !same {
+            self.since = Instant::now();
+        }
+        // Windows keeps the last picture for a track that has none.
+        if cfg!(windows) && !had.is_empty() && player.artwork.is_empty() {
+            self.controls = None;
+        }
         if self.controls.is_none() {
             self.controls = self.join(window);
         }
@@ -190,8 +204,14 @@ impl MediaKeys {
             words(&player.artist),
             words(&player.album),
         );
+        let artwork = address(&player.artwork);
         let length = seconds(player.length_secs).filter(|length| !length.is_zero());
-        let progress = seconds(player.position_secs).map(MediaPosition);
+        let ran = if player.state == "playing" {
+            self.since.elapsed().as_secs_f32()
+        } else {
+            0.0
+        };
+        let progress = seconds(player.position_secs + ran).map(MediaPosition);
         let playback = match player.state.as_str() {
             "playing" => MediaPlayback::Playing { progress },
             "paused" => MediaPlayback::Paused { progress },
@@ -202,7 +222,7 @@ impl MediaKeys {
                 title: title.as_deref(),
                 artist: artist.as_deref(),
                 album: album.as_deref(),
-                cover_url: None,
+                cover_url: artwork.as_deref(),
                 duration: length,
             })
             .and_then(|()| controls.set_playback(playback));
@@ -241,6 +261,17 @@ impl MediaKeys {
         }
         let asked = self.rx.try_iter();
         asked.filter_map(|event| command(&event, &player)).collect()
+    }
+}
+
+/// The address of a file as the media controls take it: on Windows it is the path as it is.
+fn address(file: &str) -> Option<String> {
+    if file.is_empty() {
+        None
+    } else if cfg!(windows) {
+        Some(format!("file://{file}"))
+    } else {
+        Some(url::Url::from_file_path(Path::new(file)).ok()?.into())
     }
 }
 

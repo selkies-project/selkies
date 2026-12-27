@@ -381,7 +381,6 @@ impl UiState {
                 | "ime_preedit"
                 | "raw_pointer_motion"
                 | "use_browser_cursors"
-                | "media_artwork"
                 | "clipboard_seamless"
                 | "enable_binary_clipboard"
                 | "anti_aliasing"

@@ -19,8 +19,8 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, HubTab, LinkAsk, ModalKind, Opening,
-    PageNotice, PageTool, ToastLevel, Unfinished,
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, HubTab, LinkAsk, MediaPlayerInfo,
+    ModalKind, Opening, PageNotice, PageTool, ToastLevel, Unfinished,
 };
 use selkies_ui::tree::What;
 use serde_json::{Value, json};
@@ -1038,4 +1038,42 @@ fn a_notice_stands_for_its_time_however_long_the_host_sleeps() {
     assert_eq!(standing(&ui), 1);
     let _ = ui.tick(3_000, true);
     assert_eq!(standing(&ui), 0);
+}
+
+#[test]
+fn the_tracks_picture_stands_beside_its_name() {
+    for look in LOOKS {
+        for preset in [ViewportPreset::Desktop1080p, ViewportPreset::Desktop720p] {
+            let mut seen = [0; 2];
+            for view in 0..View::ALL.len() {
+                let mut ui = open_at(look, preset.metrics(), view);
+                ui.state.media_player = Some(MediaPlayerInfo {
+                    state: "playing".to_owned(),
+                    title: "A song".to_owned(),
+                    artist: "Somebody".to_owned(),
+                    ..MediaPlayerInfo::default()
+                });
+                for (nth, shown) in ["media:title", "media:track"].into_iter().enumerate() {
+                    if nth == 1 {
+                        ui.state.set_cover(2, 2, vec![200; 16]);
+                    }
+                    ui.rebuild();
+                    let has = |id: &str| ui.scene().items().any(|item| item.node.id == id);
+                    if !ui.media_panel_open() {
+                        continue;
+                    }
+                    assert!(has(shown), "{look} {view}: {shown}");
+                    assert_eq!(
+                        has("media:title"),
+                        nth == 0,
+                        "{look}: its name is there once"
+                    );
+                    seen[nth] += 1;
+                    let lints = ui.inspect().lints();
+                    assert!(lints.is_empty(), "{look} {view} {shown}: {lints:?}");
+                }
+            }
+            assert!(seen[0] > 0 && seen[0] == seen[1], "{look}: {seen:?}");
+        }
+    }
 }

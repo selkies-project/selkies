@@ -96,7 +96,7 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 - **A pen**, as in a browser: it draws in the session with its pressure, its tilt, its eraser, and its buttons where the server has a tablet for it, as the images do, and is a mouse or a finger elsewhere.
 - **More displays**, each in a window, as many as the server allows, on the desktop systems. A new one opens on a monitor of its own where there is one, and what you drag goes from one window into the next. Where the server runs on Windows, *Displays* lists its monitors: a press opens one in a window, or brings its window to the front.
 - **The session's windows** as windows of your own desktop, where the server runs Selkies' window manager.
-- **What plays** in the session, with its controls. *Control media with this device's media keys* puts it among your system's media controls, on the desktop systems.
+- **What plays** in the session, with its controls and the track's picture. *Control media with this device's media keys* puts it among your system's media controls, on the desktop systems, and the picture with it. *Fetch artwork* turns the picture off.
 - **Your language, and what your system is set to**: the interface is in the system's language, one of 19, reads out to a screen reader, and follows less motion, more contrast, and less transparency, and on Linux and Windows the system's size of text. Its translations beyond the web dashboard's were not read by native speakers yet; [corrections](https://github.com/selkies-project/selkies/issues) are welcome.
 
 ## What is missing

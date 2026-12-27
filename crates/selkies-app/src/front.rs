@@ -116,6 +116,7 @@ use crate::vault::{
 use prints::Said;
 
 mod capture;
+mod cover;
 mod paste;
 mod prints;
 
@@ -550,6 +551,8 @@ enum SessionUpdate {
     },
     /// A printed document is here, with how many bytes, was somebody else's by then, or did not come.
     PrintTaken(std::result::Result<Option<(PathBuf, u64)>, NotTaken>),
+    /// The picture of a track, by its id, or that there is none to show.
+    Cover(String, Option<cover::Fetched>),
     /// No program opened a document that is here.
     NotOpened(PathBuf),
     /// The server the user lets print unasked has shown that it is that one, or has not.
@@ -718,6 +721,7 @@ pub struct FrontController {
     midi: midi::Devices,
     /// How large the system shows text, once it was asked.
     text_size: Option<TextSize>,
+    cover: cover::Cover,
     /// When the chord of the palette that is held is let go of, and by what.
     chord_end: Option<(Instant, Vec<String>)>,
     /// Whether a window of the session has the focus.
@@ -787,6 +791,7 @@ fn player_of(message: &Value) -> Option<MediaPlayerInfo> {
         title: word("title"),
         artist: word("artist"),
         album: word("album"),
+        artwork: String::new(),
         can_next: on("can_next"),
         can_previous: on("can_previous"),
         can_seek: on("can_seek") && amount("length") > Some(0.0),
@@ -1011,6 +1016,7 @@ impl FrontController {
             soft_held: Vec::new(),
             text_size: None,
             midi: midi::Devices::default(),
+            cover: cover::Cover::default(),
             assistant: None,
             failure: None,
             focused: false,
@@ -1945,6 +1951,7 @@ impl FrontController {
         });
         self.end_capture();
         self.end_midi();
+        self.end_cover();
         self.pending_actions
             .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
     }
@@ -2667,6 +2674,7 @@ impl FrontController {
             "clipboard_files" => self.offer_copied_files(copied::copied(message)),
             "media_player" => {
                 self.ui.state.media_player = player_of(message);
+                self.hear_cover(message);
                 let choices = message
                     .get("players")
                     .and_then(Value::as_array)
@@ -3269,6 +3277,7 @@ impl FrontController {
         needs_redraw |= self.tend_capture();
         self.tend_midi();
         self.tend_text_size();
+        self.tend_cover();
         let awaits = self.settling.is_some() || self.seen.has_stopped();
         self.painter.await_picture(awaits);
         // After all that was heard, as the loop may sleep from here on.
@@ -3908,6 +3917,7 @@ impl FrontController {
                 self.let_print(result);
                 true
             }
+            SessionUpdate::Cover(id, fetched) => self.take_cover(&id, fetched),
             SessionUpdate::PrintTaken(result) => {
                 self.take_in_print(result);
                 true

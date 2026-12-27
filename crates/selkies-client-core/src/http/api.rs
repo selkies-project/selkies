@@ -598,6 +598,19 @@ impl SelkiesHttpClient {
         }
     }
 
+    /// Fetches the picture of what the session's player plays, by the id the server gave it.
+    pub async fn fetch_media_artwork(&self, id: &str) -> Result<Bytes> {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return Err(ClientCoreError::InvalidUrl(format!(
+                "no picture's id: {id:?}"
+            )));
+        }
+        let url = self.api_url(&format!("/api/media/artwork/{id}"))?;
+        let most = MAX_JSON_RESPONSE_BYTES;
+        self.send_bytes(Method::GET, &url, None, Bytes::new(), &[], most)
+            .await
+    }
+
     /// Performs an unauthenticated `GET` against a third-party `http(s)://` URL using system root
     /// certificates so session tokens and cookies are never sent to external catalog hosts.
     async fn send_public_get(url: &Url, max_response_bytes: usize) -> Result<Bytes> {

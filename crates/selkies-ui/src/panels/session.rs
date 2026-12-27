@@ -14,7 +14,7 @@ use crate::field::CLIPBOARD_BOX;
 use crate::icons::ui as icon;
 use crate::state::{GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, StatsOverlayMode, Told};
 use crate::theme::Translucency;
-use crate::tree::{Act, Node, Prose, Tone, What, clean};
+use crate::tree::{Act, Node, Picture, Prose, Tone, What, clean};
 
 /// The chords the client keeps to itself, with the key of what each does.
 const CHORDS: [(&str, &str); 5] = [
@@ -348,10 +348,24 @@ fn playing(make: &Make<'_>, player: &MediaPlayerInfo) -> Vec<Node> {
         .filter(|s| !s.is_empty())
         .map(|s| clean(s))
         .collect();
-    let mut out = vec![Node::text("media:title", title, Prose::Heading)];
-    if !by.is_empty() {
-        out.push(Node::text("media:by", by.join(" \u{b7} "), Prose::Body));
-    }
+    let by = by.join(" \u{b7} ");
+    let mut out = match make.s.cover {
+        Some((texture, size)) => vec![Node::new(
+            "media:track",
+            title,
+            What::Item {
+                sub: by,
+                badges: Vec::new(),
+                picture: Picture::Texture(texture, size),
+                tile: false,
+            },
+        )],
+        None => {
+            let by = (!by.is_empty()).then(|| Node::text("media:by", by, Prose::Body));
+            let title = Node::text("media:title", title, Prose::Heading);
+            std::iter::once(title).chain(by).collect()
+        }
+    };
     if player.length_secs > 0.0 {
         let at = player.position_secs / player.length_secs;
         let words = format!(

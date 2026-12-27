@@ -1510,6 +1510,10 @@ pub struct MediaPlayerInfo {
     pub artist: String,
     /// Current track album name.
     pub album: String,
+    /// Where the picture of its track is for the system's media controls, empty where there is none:
+    /// a native program's own file.
+    #[serde(default)]
+    pub artwork: String,
     /// Whether skipping to the next track is supported.
     pub can_next: bool,
     /// Whether skipping to the previous track is supported.
@@ -2125,6 +2129,8 @@ pub struct UiState {
     /// Active remote MPRIS media player state, or `None` when idle.
     #[serde(default)]
     pub media_player: Option<MediaPlayerInfo>,
+    /// The picture of its track: the texture, and its size.
+    pub cover: Option<(u32, [u32; 2])>,
     /// Live connected gamepad button and analog axis snapshots.
     #[serde(default)]
     pub live_gamepads: Vec<GamepadSnapshot>,
@@ -2248,6 +2254,7 @@ impl UiState {
             stats_overlay: StatsOverlayState::default(),
             stream_info: StreamPipelineInfo::default(),
             media_player: None,
+            cover: None,
             live_gamepads: Vec::new(),
             gamepad_rumble: true,
             touch_gamepad_open: false,
@@ -2310,6 +2317,13 @@ impl UiState {
             }
         }
         tex_id
+    }
+
+    /// Shows a picture of straight RGBA `pixels` for the track that plays.
+    pub fn set_cover(&mut self, width: u32, height: u32, pixels: Vec<u8>) {
+        // No application has a name like this.
+        let texture = self.register_app_icon("\0cover", width, height, pixels);
+        self.cover = Some((texture, [width, height]));
     }
 
     /// Re-links [`AppEntry::icon_tex_id`] from [`Self::icon_textures`] after a catalog refresh.
