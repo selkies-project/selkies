@@ -3880,6 +3880,12 @@ async function floatingStats(host: Host, label: string, stored: Record<string, s
             await waitWsVideo(page);
             const panel = page.locator('.stats-overlay');
             await panel.waitFor({ timeout: 5000 });
+            // The dashboard comes after the picture, and the panel grows with its first figures.
+            for (let last = '', still = 0; still < 5; await page.waitForTimeout(200)) {
+                const now = JSON.stringify(await panel.boundingBox());
+                still = now === last ? still + 1 : 0;
+                last = now;
+            }
             await run(page, panel);
         } finally {
             await browser.close();

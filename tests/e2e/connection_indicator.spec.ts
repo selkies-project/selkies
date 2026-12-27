@@ -127,6 +127,8 @@ async function wsBlock(host: Host, dashboard: string, engine: Engine = 'chromium
             res.check('a page streams over the metered link', await waitWsVideo(page, 90) !== null);
             let took = await waitFor(page, 'poor', 90);
             res.check('a page behind a link slower than its stream is told its connection is poor', took !== null, after(took));
+            // The stream has the link before the dashboard asks for its scripts, which take it longer to bring.
+            await page.locator(MARK, { hasText: 'Poor connection' }).first().waitFor({ state: 'attached', timeout: 15_000 }).catch(() => undefined);
             res.check('and the dashboard shows the mark', took !== null && await markShown(page));
             scene.kill('SIGKILL');
             scene = painter(display, '0');
