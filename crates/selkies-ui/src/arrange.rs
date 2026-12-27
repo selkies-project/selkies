@@ -470,15 +470,17 @@ impl Stage<'_> {
         parts
     }
 
-    /// Pulse: what is in reach at the left, the panels at the right, and the buttons that move
-    /// through them along the foot.
+    /// Pulse: what is in reach at the left, the panels at the right, and while a gamepad moves
+    /// through them its buttons along the foot.
     fn wings(&self, full: Rect) -> Vec<Part> {
         let state = self.state;
         let gap = self.look.gap();
         let top = self.bar("top", full, Keep::Top, self.header(Vec::new()));
-        let foot = self.bar("prompts", full, Keep::Bottom, self.prompts());
+        let foot = (self.state.moved_by_pad)
+            .then(|| self.bar("prompts", full, Keep::Bottom, self.prompts()));
         let y = top.rect[1] + top.rect[3] + gap;
-        let height = foot.rect[1] - gap - y;
+        let end = foot.as_ref().map(|foot| foot.rect[1] - gap);
+        let height = end.unwrap_or(full[1] + full[3]) - y;
         let quick = self
             .streams()
             .into_iter()
@@ -503,7 +505,7 @@ impl Stage<'_> {
             body: shown,
             foot: Vec::new(),
         };
-        vec![
+        let mut parts = vec![
             top,
             self.panel(
                 "left",
@@ -517,11 +519,12 @@ impl Stage<'_> {
                 },
             ),
             self.panel("right", "body", Ground::Panel, right, Keep::Top, views),
-            foot,
-        ]
+        ];
+        parts.extend(foot);
+        parts
     }
 
-    /// The buttons and keys that move through the interface.
+    /// The buttons of a gamepad that move through the interface, while one does.
     fn prompts(&self) -> Node {
         let t = self.state.translator();
         let says = [
@@ -568,10 +571,10 @@ impl Stage<'_> {
                 Node::group("hub_tabs", hub::tabs(state)),
             ],
             body: hub::body(state),
-            foot: if self.look.touch {
-                Vec::new()
-            } else {
+            foot: if self.state.moved_by_pad {
                 vec![self.prompts()]
+            } else {
+                Vec::new()
             },
         };
         self.panel("hub", "body", Ground::Page, self.safe, Keep::Top, rows)

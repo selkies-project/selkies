@@ -39,7 +39,7 @@ use crate::state::{
     ActivatorEdge, ActivatorState, HubTab, ModalKind, StatsOverlayMode, UiState, Unfinished,
 };
 use crate::theme::Color;
-use crate::tree::{Act, What};
+use crate::tree::{Act, Node, What};
 use crate::ui_kit;
 
 /// How far a pointer moves before a press on the handle is a drag, in logical pixels.
@@ -674,6 +674,10 @@ impl SelkiesUi {
         {
             self.last_input_source = source;
             self.dirty = true;
+            let by_pad = source == InputSource::Gamepad;
+            if std::mem::replace(&mut self.state.moved_by_pad, by_pad) != by_pad {
+                self.rebuild();
+            }
         }
         let (view, shell, tuned, hub) = (
             self.state.active_tab,
@@ -1075,7 +1079,21 @@ impl SelkiesUi {
             self.state.place_caret_end();
             return Vec::new();
         }
-        act::press(&node, rect, &mut self.state)
+        self.press(&node, rect)
+    }
+
+    /// Presses a control by pointer, key, or button.
+    fn press(&mut self, node: &Node, rect: Rect) -> Vec<UiCommand> {
+        let before = self.state.hub.active_tab;
+        let asked = act::press(node, rect, &mut self.state);
+        let form = HubTab::PairConnect;
+        let opened = self.state.is_in_hub() && self.state.hub.active_tab == form && before != form;
+        // Whoever opens the form writes the address next. On a screen that is touched a keyboard
+        // would jump up for it.
+        if opened && !self.metrics.touch && self.last_input_source != InputSource::Gamepad {
+            self.write_in("host:url");
+        }
+        asked
     }
 
     /// Uses the control with this id, or moves the slider with it, as a screen reader asks.
@@ -1437,7 +1455,7 @@ impl SelkiesUi {
         match (&node.what, &node.act) {
             (What::Handle { .. }, _) => self.toggle(),
             (_, Act::None) => Vec::new(),
-            _ => act::press(&node, rect, &mut self.state),
+            _ => self.press(&node, rect),
         }
     }
 

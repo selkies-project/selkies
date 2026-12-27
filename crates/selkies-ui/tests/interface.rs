@@ -9,10 +9,12 @@
 use std::collections::BTreeSet;
 
 use selkies_ui::contract::{
-    ClientCapabilities, ConnectionStatus, SessionRole, UiCommand, UiShellId,
+    ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, UiCommand, UiShellId,
 };
 use selkies_ui::i18n::Locale;
-use selkies_ui::input::{DisplayMetrics, KeyCode, Modifiers, MouseButton, UiInput, ViewportPreset};
+use selkies_ui::input::{
+    DisplayMetrics, KeyCode, Modifiers, MouseButton, PadButton, UiInput, ViewportPreset,
+};
 use selkies_ui::inspect::LayoutLintKind;
 use selkies_ui::layout::{Ground, Placed};
 use selkies_ui::panels::View;
@@ -1111,6 +1113,86 @@ fn the_tracks_picture_stands_beside_its_name() {
                 }
             }
             assert!(seen[0] > 0 && seen[0] == seen[1], "{look}: {seen:?}");
+        }
+    }
+}
+
+/// The hub on a computer, as it is before there is any session.
+fn hub_of(look: UiShellId, metrics: DisplayMetrics) -> SelkiesUi {
+    let mut ui = SelkiesUi::demo_desktop();
+    ui.state.active_shell = look;
+    ui.state.dashboard_open = false;
+    ui.state.snapshot.input_ownership = InputOwnership::Hub;
+    ui.state.snapshot.capabilities = ClientCapabilities::desktop_native();
+    ui.state.snapshot.status = ConnectionStatus::Disconnected;
+    let _ = ui.handle_input(&UiInput::Resize(metrics));
+    ui.state.hub.active_tab = HubTab::DirectHosts;
+    ui.rebuild();
+    ui
+}
+
+/// Presses the middle of the control with this id by the pointer.
+fn click(ui: &mut SelkiesUi, id: &str) {
+    let item = ui.scene().find(id).unwrap_or_else(|| panic!("{id}"));
+    let [x, y, w, h] = item.rect;
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    let button = LEFT;
+    let _ = ui.handle_input(&UiInput::PointerDown { x, y, button });
+    let _ = ui.handle_input(&UiInput::PointerUp { x, y, button });
+}
+
+#[test]
+fn whoever_adds_a_host_writes_its_address_at_once() {
+    let metrics = ViewportPreset::Desktop720p.metrics();
+    for look in LOOKS {
+        let mut ui = hub_of(look, metrics);
+        click(&mut ui, "hub:tab:3");
+        assert_eq!(ui.state.hub.active_tab, HubTab::PairConnect);
+        let _ = ui.handle_input(&UiInput::TextInput("desk.example".to_owned()));
+        assert_eq!(ui.state.text("host:url"), "desk.example", "{look}");
+        // Another press on the same tab leaves another field alone.
+        click(&mut ui, "host:name");
+        click(&mut ui, "hub:tab:3");
+        assert_ne!(
+            ui.field().map(|field| field.id),
+            Some("host:url".to_owned())
+        );
+
+        let touch = DisplayMetrics {
+            touch: true,
+            ..metrics
+        };
+        let mut ui = hub_of(look, touch);
+        click(&mut ui, "hub:tab:3");
+        assert_eq!(ui.state.hub.active_tab, HubTab::PairConnect);
+        assert!(ui.field().is_none(), "no keyboard jumps up");
+    }
+}
+
+#[test]
+fn the_buttons_of_a_gamepad_are_named_while_one_moves_the_interface() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let named = |ui: &SelkiesUi| {
+        let mut items = ui.scene().items();
+        items.any(|item| matches!(item.node.what, What::Prompt(_)))
+    };
+    for look in LOOKS {
+        for mut ui in [hub_of(look, metrics), open(look, metrics)] {
+            assert!(!named(&ui), "{look}: no gamepad was touched");
+            let _ = ui.handle_input(&UiInput::PadPress(PadButton::Down));
+            let hub = ui.state.is_in_hub();
+            assert_eq!(
+                named(&ui),
+                hub || look == UiShellId::Pulse,
+                "{look} hub={hub}"
+            );
+            assert!(ui.inspect().lints().is_empty());
+            let _ = ui.handle_input(&UiInput::KeyPress {
+                key: KeyCode::Tab,
+                mods: Modifiers::default(),
+            });
+            assert!(!named(&ui), "{look}: a key moves it now");
+            assert!(ui.inspect().lints().is_empty());
         }
     }
 }

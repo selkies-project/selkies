@@ -2134,6 +2134,8 @@ pub struct UiState {
     /// Live connected gamepad button and analog axis snapshots.
     #[serde(default)]
     pub live_gamepads: Vec<GamepadSnapshot>,
+    /// Whether a gamepad is what moves through the interface now.
+    pub moved_by_pad: bool,
     /// Whether gamepad haptic rumble forwarding is enabled.
     #[serde(default = "default_true")]
     pub gamepad_rumble: bool,
@@ -2256,6 +2258,7 @@ impl UiState {
             media_player: None,
             cover: None,
             live_gamepads: Vec::new(),
+            moved_by_pad: false,
             gamepad_rumble: true,
             touch_gamepad_open: false,
             files: FilesState::default(),
