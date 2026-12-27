@@ -19,21 +19,54 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 
 ## Download and install
 
-Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. It needs an administrator of the computer; without one, [run the server by hand](#run-by-hand). It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for three things, each off unless you tick it:
+Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
 
-- **Start it when somebody signs in** installs [the service](#as-a-service), with the server on port 8080.
-- **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. The service installed with it answers them (`--public`), over HTTPS alone (`--enable-https`), without which a browser plays no stream of another computer. Windows takes a new network as public until you say otherwise, and nobody reaches the server through one: open the network's properties in the settings of Windows, under **Network & internet**, and choose **Private network** where you trust who else is in it. Without the rule only a browser on the same computer reaches the server, until Windows asks about a server you start by hand with `--public`.
-- **Bring a camera for applications** adds what Windows 11 needs to show a client's webcam to the applications of this computer ([Webcam](#webcam)).
+The installer is not signed yet, so you are asked more than once:
 
-The last page offers to set your password. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again, and says where the page is. Within a minute that is `http://localhost:8080`. Sign in with the name of your Windows account, which that prompt shows and `echo %USERNAME%` prints: it can differ from the name Windows greets you with.
+1. The **browser** may hold the file back, as one that is not commonly downloaded. Choose to keep it: in Edge that is under the three dots beside the file, **Keep**, and then **Show more** and **Keep anyway**.
+2. **Windows protected your PC** has no button to go on until you press **More info**. Then it has **Run anyway**.
+3. Once you press **Install**, Windows asks whether an app from an unknown publisher may make changes. That takes an administrator of the computer; without one, [run the server by hand](#run-by-hand).
 
-Where you let private networks reach it, the page is at `https://localhost:8080` instead, and for other computers at `https://<name or address of this one>:8080`. Type the `https://`, since plain HTTP gets no answer there. The browser warns that the connection is not private, or that something does not look right, because the server made the certificate itself: choose **Advanced**. On another computer, open the certificate with the link you find there, and compare its SHA-256 fingerprint with the one you see the same way at `https://localhost:8080` on the computer itself. If they differ, something else answers: do not go on. If they are the same, choose **Continue to** or **Proceed to** the address, and sign in.
+On some computers with Windows 11 **Smart App Control** blocks the file, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)), so Selkies does not run there while it is on.
 
-The files of a release are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml), those of a pre-release from its commit by the [CI workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/ci.yaml). The installer is not signed yet, so Windows warns that its publisher is unknown. See the [code signing policy](code-signing.md). Check that the file is the one the project built:
+The files of a release are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml), those of a pre-release from its commit by the [CI workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/ci.yaml); see the [code signing policy](code-signing.md). Check that the file is the one the project built:
 
 ```
 gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkies
 ```
+
+### What it asks
+
+It installs Selkies for every user of the computer, in `C:\Program Files\Selkies`, with the [display agent](windows-drivers.md#virtual-monitors) and the licenses beside it, and asks for three things, each off unless you tick it. **To reach this computer from another one, tick the first two.**
+
+- **Start it when somebody signs in** installs [the service](#as-a-service), with the server on port 8080. Without it you start the server yourself, with **Selkies server** in the Start menu, and it runs until you close its window.
+- **Let private networks reach it** adds a rule to Windows' firewall that lets others connect to this program alone, over TCP and UDP, in networks Windows has as private. The service installed with it answers them (`--public`), over HTTPS alone (`--enable-https`), without which a browser plays no stream of another computer. Windows takes a new network as public until you say otherwise, and nobody reaches the server through one: open the network's properties in the settings of Windows, under **Network & internet**, and choose **Private network** where you trust who else is in it. Without the rule only a browser on the same computer reaches the server, until Windows asks about a server you start by hand with `--public`.
+- **Bring a camera for applications** adds what Windows 11 needs to show a client's webcam to the applications of this computer ([Webcam](#webcam)).
+
+The last page offers to set your password, in a window that shows nothing of what you type and asks twice. The server does not start without one, and each user who streams has their own: **Selkies password** in the Start menu asks for it again. The window then says where the page is and which name to sign in with. It is the name of your Windows account, which `echo %USERNAME%` prints too, and can differ from the name Windows greets you with.
+
+With the service alone, the page is at `http://localhost:8080` within a minute, for this computer.
+
+### From another computer
+
+With the first two choices ticked:
+
+1. Open `https://<name or address of this computer>:8080` there. The installer shows the name, and `ipconfig` prints the address. Type the `https://`, since plain HTTP gets no answer. On this computer the page is at `https://localhost:8080` now.
+2. The browser warns that the connection is not private, or that something does not look right, because the server made its certificate itself. Choose **Advanced**, open the certificate with the link you find there, and compare its SHA-256 fingerprint with the server's. The [native client](client.md) shows it by itself. If the two differ, something else answers: do not go on. The server's is in its log, which this command searches in a prompt on this computer:
+
+   ```
+   findstr fingerprint "%LOCALAPPDATA%\Selkies\server.log"
+   ```
+
+3. If they are the same, choose **Continue to** or **Proceed to** the address, and sign in.
+
+No answer at all? Look whether Windows has the network as private, as above, and whether somebody is signed in.
+
+### Before you leave the computer
+
+- **Stay signed in.** Nobody signed in, no server: after a restart the page answers only once somebody has signed in at the computer itself, or over Remote Desktop.
+- **Do not lock it.** The page does not show the lock screen, so it cannot unlock the computer either, and stands still until somebody does. The service can be told [to show it](#the-lock-screen-and-prompts-for-administrator-rights), at a price that is told there.
+- **Keep it awake.** The display stays on while a page streams. Between visits the computer sleeps as the settings of Windows say, under **System**, **Power**, and no page wakes it.
 
 ### Change, upgrade, and remove
 
@@ -57,7 +90,7 @@ The installer adds only this:
 
 | What | When | Gone |
 | --- | --- | --- |
-| `C:\Program Files\Selkies`, **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
+| `C:\Program Files\Selkies`, **Selkies server** and **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
 | The key `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies`, which tells the Event Viewer where the text of the service's entries is | Always | With its removal, or `service uninstall` |
 | The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
 | Two inbound firewall rules for this program, in private networks | Only if you tick it, or name `Firewall` | With its removal |
@@ -94,14 +127,14 @@ The folder is fixed, because the service runs what is in it as SYSTEM. For the s
 
 A release also has the server as one file, `selkies-<version>-x86_64.exe`, which needs no installation. The commands below call it `selkies.exe`; an installed one is `"C:\Program Files\Selkies\selkies.exe"`.
 
-Open it, and it asks for a password the first time, says where the page is, and streams until you close its window. Where [the service](#as-a-service) serves the page already, it says so and starts nothing. In a prompt:
+Open it, and it asks for a password the first time, says where the page is, and streams until you close its window. An installed one is **Selkies server** in the Start menu. Where [the service](#as-a-service) serves the page already, it says so and starts nothing. In a prompt:
 
 ```
 selkies.exe service password
 selkies.exe --port 8080
 ```
 
-The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it: in `%LOCALAPPDATA%\Selkies\password.txt`, which the server reads unless you name another file (`--basic-auth-password-file`) or a password. The second answers browsers on the same computer; `--public --enable-https` opens it to others. A server that runs goes on with the password it started with.
+The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it: in `%LOCALAPPDATA%\Selkies\password.txt`, which the server reads unless you name another file (`--basic-auth-password-file`) or a password. The second answers browsers on the same computer; `--public --enable-https` opens it to others. Windows then asks once whether its firewall is to let the program through: allow it for private networks alone, which takes an administrator. If you cancel, others get no answer and Windows does not ask again, until you allow Selkies in its settings under **Allow an app through firewall**. A server that runs goes on with the password it started with.
 
 Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
 

@@ -11,23 +11,23 @@ It opens a Selkies desktop in a window of its own, with nothing of a browser aro
 
 ## Get it
 
-Releases from 2.4.0 on carry its programs beside the server's, and so do the [pre-releases](#builds-of-main). Its files have names that begin with `selkies-client-`; those that begin with `selkies-` and a version, the `.deb` and the `.rpm` among them, are the server, which is also what [the installer](native.md) installs. There is no `.deb` or `.rpm` of the client, and no app store has it.
+Releases from 2.4.0 on carry its programs beside the server's, and so do the [pre-releases](#builds-of-main). Its files have names that begin with `selkies-client-`; those that begin with `selkies-` and a version, the `.deb`, the `.rpm`, and another `.msi` and `.exe` among them, are the server, which is also what [the installer](native.md) installs. There is no `.deb` or `.rpm` of the client, and no app store has it.
 
 | System | File in the newest release | To start it | To update it |
 | --- | --- | --- | --- |
 | Linux, x86_64 and aarch64 | [`selkies-client-<version>-<arch>.AppImage`](https://github.com/selkies-project/selkies/releases/latest) | Make it executable and run it, [as below](#on-linux) | Take the newer file in place of the old one, and start it once |
 | Linux, to unpack | [`selkies-client-<version>-<arch>-linux-gnu.tar.gz`](https://github.com/selkies-project/selkies/releases/latest) | Unpack it, [into `~/.local`](#on-linux) for the command and a menu entry | Unpack the newer one in the same place |
-| Windows 10 and 11, x86_64 | [`selkies-client-<version>-x86_64.msi`](https://github.com/selkies-project/selkies/releases/latest) | Run the installer. It is for you alone and asks for no administrator | Run the newer installer, which replaces the old version |
+| Windows 10 and 11, x86_64 | [`selkies-client-<version>-x86_64.msi`](https://github.com/selkies-project/selkies/releases/latest) | Run [the installer](#on-windows). It is for you alone and asks for no administrator. **Selkies Client** is then in the Start menu | Run the newer installer, which replaces the old version |
 | Windows, without installing | [`selkies-client-<version>-x86_64.exe`](https://github.com/selkies-project/selkies/releases/latest) | Run it | Take the newer file |
 | macOS 11 and later, Apple silicon and Intel | [`selkies-client-<version>-macos.dmg`](https://github.com/selkies-project/selkies/releases/latest) | Open it and drag the application to your applications | Do the same with the newer one |
 | Android 9 and later | In no release yet | See below | |
 | iPhone and iPad | There is none for a device yet | | |
 
-What you saved, your desktops and settings, stays in your profile when you update. A release says in its notes for which systems it has the client.
+A release says in its notes for which systems it has the client.
 
 Nothing is signed by a developer your system knows yet, so it asks before it runs the program the first time:
 
-- **Windows** shows *Windows protected your PC*. Choose **More info**, then **Run anyway**.
+- **Windows** shows *Windows protected your PC*. Choose **More info**, then **Run anyway**. [More of what it may say](#on-windows).
 - **macOS** refuses to open it. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway** there.
 
 To see that a file is the one the project's workflow built, compare it with the release's `SHA256SUMS`, or ask GitHub:
@@ -46,6 +46,31 @@ The [pre-releases](https://github.com/selkies-project/selkies/releases) carry th
 
 - `client-android`, the package for arm64 and x86_64 devices. Android asks to allow installing from the program you opened it with. Each run signs with a key of its own, and Android takes no update from another key: remove the package you have first, which removes its saved desktops too.
 - `client-ios-simulator`, a build for the simulator of Xcode.
+
+### What it keeps, and where
+
+Your desktops, your settings, and the log, `client.log`, are in one folder of your profile. They stay when you update the client, and when you remove it; delete the folder to be rid of them.
+
+| System | Folder |
+| --- | --- |
+| Windows | `%APPDATA%\selkies-client` |
+| Linux | `~/.config/selkies-client` |
+| macOS | `~/Library/Application Support/selkies-client` |
+
+The passwords and keys in it are encrypted with a key that lies beside them, so keep the folder to yourself. `--data-dir` names another one.
+
+### On Windows
+
+The installer and the single `.exe` are the same program. Take the installer, unless you may not install anything or want nothing left behind but [its folder](#what-it-keeps-and-where).
+
+1. The **browser** may hold the file back, as one that is not commonly downloaded. Choose to keep it: in Edge that is under the three dots beside the file, **Keep**, and then **Show more** and **Keep anyway**.
+2. **Windows protected your PC** has no button to go on until you press **More info**. Then it has **Run anyway**.
+3. The installer shows the folder it installs to, and asks whether the client is to open `selkies://` links, by which a web page can offer you a desktop. Leave that off if you do not know such a page.
+4. **Finish** opens the client. Later it is **Selkies Client** in the Start menu.
+
+On some computers with Windows 11 **Smart App Control** blocks both files, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)). Use the browser there, which opens the same desktops.
+
+To remove the client, find **Selkies Client** in Windows' settings under **Apps**.
 
 ### On Linux
 
@@ -91,7 +116,7 @@ The server says it in its log at each start, `The certificate's SHA-256 fingerpr
 docker logs selkies 2>&1 | grep fingerprint
 ```
 
-Servers before 2.4.0 do not say it, and `openssl` does. In a container of 2.3.2:
+On Windows [one command finds it](windows.md#from-another-computer) in the log of the service. Servers before 2.4.0 do not say it, and `openssl` does. In a container of 2.3.2:
 
 ```bash
 docker exec selkies openssl x509 -noout -fingerprint -sha256 -in /etc/ssl/certs/ssl-cert-snakeoil.pem
@@ -107,7 +132,13 @@ It opens a server at once, here with the AppImage; unpacked, the command is `sel
 ./selkies-client-*.AppImage --connect https://192.168.0.10:8080 --username ubuntu
 ```
 
-It asks for a password you leave out. `--password` gives it one, which your shell keeps in its history and other accounts of the computer may see. `--fingerprint` trusts a certificate, and `--help` lists the rest. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one. The passwords and keys it saves are encrypted with a key that lies beside them, in your profile or in the folder `--data-dir` names, so keep that folder to yourself. It holds the log too, `client.log`.
+On Windows, with the client installed:
+
+```
+"%LOCALAPPDATA%\Programs\Selkies Client\selkies-client.exe" --connect https://192.168.0.10:8080 --username ubuntu
+```
+
+It asks for a password you leave out. `--password` gives it one, which your shell keeps in its history and other accounts of the computer may see. `--fingerprint` trusts a certificate, and `--help` lists the rest. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one.
 
 ### Its window
 
