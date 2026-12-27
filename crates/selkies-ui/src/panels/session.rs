@@ -8,7 +8,7 @@
 
 use serde_json::json;
 
-use super::{Make, known_as, leave, stream};
+use super::{Make, known_as, stream};
 use crate::contract::{SessionRole, UiCommand, UiShellId};
 use crate::field::CLIPBOARD_BOX;
 use crate::icons::ui as icon;
@@ -250,9 +250,7 @@ pub(super) fn session(make: &Make<'_>) -> Vec<Node> {
     out.extend(make.tools("printing", "sections.printing.title"));
     out.extend(make.tools("pelorus", "pelorus.title"));
     out.extend(make.card("appearance", "client.appearance", appearance(make)));
-    if !viewer {
-        out.extend(make.card("leave", "client.session", leave(make)));
-    }
+    out.extend(make.card("leave", "client.session", super::leaving(s)));
     out.extend(make.tools("about", ""));
     out
 }

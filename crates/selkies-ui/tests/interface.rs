@@ -378,12 +378,43 @@ fn a_viewer_is_offered_nothing_it_may_not_do() {
         for view in 0..View::ALL.len() {
             let mut ui = open_at(look, ViewportPreset::Desktop1080p.metrics(), view);
             ui.state.snapshot.role = SessionRole::Viewer;
+            ui.state.snapshot.capabilities.is_native = false;
             ui.rebuild();
             for item in ui.scene().items().filter(|item| item.node.is_control()) {
                 let id = item.node.id.as_str();
                 let its = own.iter().any(|name| id.starts_with(name));
                 assert!(its, "{look}: a viewer is offered {id}");
             }
+        }
+    }
+}
+
+#[test]
+fn a_viewer_leaves_a_program_of_its_own_and_turns_its_sound() {
+    for look in LOOKS {
+        let mut ui = open(look, ViewportPreset::Desktop1080p.metrics());
+        ui.state.snapshot.role = SessionRole::Viewer;
+        ui.state.snapshot.capabilities.is_native = true;
+        ui.state.snapshot.capabilities.supports_sealskin_hub = true;
+        let mut found = BTreeSet::new();
+        for (view, tuned) in (0..View::ALL.len()).flat_map(|view| [(view, false), (view, true)]) {
+            // Aura has the pages behind a button of its overview.
+            ui.state.active_tab = view;
+            ui.state.drawer_open = tuned;
+            ui.rebuild();
+            found.extend(ui.scene().items().map(|item| item.node.id.clone()));
+        }
+        for id in ["disconnect", "session:return_hub", "set:audio_volume"] {
+            assert!(found.contains(id), "{look}: {id}");
+        }
+        for id in [
+            "files:open",
+            "set:video_bitrate",
+            "set:framerate",
+            "set:audio_bitrate",
+            "list:audio_input",
+        ] {
+            assert!(!found.contains(id), "{look}: {id}");
         }
     }
 }

@@ -8,7 +8,7 @@
 use serde_json::json;
 
 use super::{Make, known_as};
-use crate::contract::UiCommand;
+use crate::contract::{SessionRole, UiCommand};
 use crate::icons::ui as icon;
 use crate::presets::QualityPreset;
 use crate::rules::RESOLUTIONS;
@@ -330,15 +330,19 @@ fn typed_size(make: &Make<'_>) -> [Node; 3] {
     ]
 }
 
-/// The sound's quality and the devices it comes from and goes to.
+/// The sound's quality and the devices it comes from and goes to. A viewer has what is of this device
+/// alone: the volume, and where the sound goes.
 pub(super) fn audio(make: &Make<'_>) -> Vec<Node> {
     let r = make.s.renderable();
+    let controls = make.s.snapshot.role != SessionRole::Viewer;
     let mut quality = Vec::new();
     if r.audio_toggle {
         quality.extend(make.slider("audio_volume", "audio.volume"));
         quality.extend(make.switch("audio_muted", "audio.mute", ""));
     }
-    quality.extend(make.slider("audio_bitrate", "sections.audio.bitrateLabel"));
+    if controls {
+        quality.extend(make.slider("audio_bitrate", "sections.audio.bitrateLabel"));
+    }
     let mut out: Vec<Node> = make
         .card("quality", "settingsSections.quality", quality)
         .into_iter()
@@ -376,7 +380,7 @@ pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
         )
     };
     let mut out = Vec::new();
-    if make.s.shown("audio_input") {
+    if make.s.shown("audio_input") && make.s.snapshot.role != SessionRole::Viewer {
         out.push(
             picker(
                 "input",

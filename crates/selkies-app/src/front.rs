@@ -1751,6 +1751,14 @@ impl FrontController {
         self.mode = FrontMode::Connecting;
         self.ui.state.snapshot.status = ConnectionStatus::Connecting;
         self.ui.state.snapshot.transport = config.transport;
+        // The last session's role is not this one's. A server tells the role that goes with a token,
+        // and nothing to who asked to watch.
+        self.ui.state.snapshot.role = if config.watches() {
+            SessionRole::Viewer
+        } else {
+            SessionRole::Controller
+        };
+        self.ui.state.snapshot.viewer_grants = ViewerGrants::default();
         self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
         self.ui.state.dashboard_open = false;
         self.ui.mark_dirty();
@@ -5767,6 +5775,26 @@ mod tests {
             };
             let text = String::from_utf8_lossy(&text);
             assert!(!text.contains("hidden"), "{:?}", file.path());
+        }
+    }
+
+    #[test]
+    fn who_opens_a_viewers_address_is_a_viewer_and_no_longer_at_the_next_one() {
+        let dir = TempDirGuard::new("role-of-an-address");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        for (address, role) in [
+            ("http://127.0.0.1:9/#shared", SessionRole::Viewer),
+            ("http://127.0.0.1:9/", SessionRole::Controller),
+            ("http://127.0.0.1:9/#player2", SessionRole::Viewer),
+            ("http://127.0.0.1:9/#display2", SessionRole::Controller),
+        ] {
+            front.connect_direct(ClientConfig::new(address));
+            assert_eq!(front.ui.state.snapshot.role, role, "{address}");
         }
     }
 

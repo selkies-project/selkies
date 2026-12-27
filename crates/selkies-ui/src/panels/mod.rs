@@ -74,7 +74,8 @@ impl View {
         match self {
             View::Video => controls && r.video_settings,
             View::Display => controls && r.screen_settings,
-            View::Audio => controls && r.audio_settings,
+            // The volume of a program of its own is that of its sound here, a viewer's as well.
+            View::Audio => (controls || state.snapshot.capabilities.is_native) && r.audio_settings,
             View::Input => controls,
             View::Session => true,
             View::Stats => r.stats,
@@ -403,9 +404,10 @@ pub fn known_as(word: &str) -> String {
     .to_owned()
 }
 
-/// The buttons that leave the session.
+/// The buttons that leave the session. A viewer's page has none, which its user leaves as any page;
+/// in a program of its own they lead back to the hub.
 pub fn leaving(state: &UiState) -> Vec<Node> {
-    if state.snapshot.role == SessionRole::Viewer {
+    if state.snapshot.role == SessionRole::Viewer && !state.snapshot.capabilities.is_native {
         Vec::new()
     } else {
         leave(&Make::new(state))
