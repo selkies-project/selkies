@@ -102,6 +102,8 @@ pub const LINK_UNANSWERED_MIN_S: f64 = 1.0;
 /// A page silent for this many of those bounds while its acks are missing sits on a socket
 /// half-open; one behind a queue of seconds can fall silent for a bound when nothing reaches it.
 pub const LINK_SILENT_BOUNDS: f64 = 2.0;
+/// Acks less than this apart were read at one instant, whatever the path did between them.
+pub const LINK_INSTANT_S: f64 = 0.001;
 /// Bytes a frame carries for its crossing time to tell what the path carries.
 pub const LINK_MEASURE_BYTES: u64 = 4096;
 /// The longest train of padding a socket is written: eight segments, within the window TCP opens
@@ -1046,16 +1048,23 @@ impl DisplayLink {
             delivered_bps = 0.0;
             queue_s = LINK_QUEUE_MS / 1000.0;
         } else {
-            let first = window[0];
+            // Acks that waited behind a hole on their way back are read at one instant, and
+            // the time between them is none: what they cover began at the ack before them.
+            let first = window
+                .windows(2)
+                .find(|pair| pair[1].0 - pair[0].0 >= LINK_INSTANT_S)
+                .map_or(window[window.len() - 1], |pair| pair[0]);
             let last = window[window.len() - 1];
             let span = last.0 - first.0;
+            completed_bps = completed_delivery_bps(&self.link_acks, last_tick);
             let mut delivered = if span > 0.0 {
                 last.2.saturating_sub(first.2) as f64 * 8.0 / span
+            } else if window.len() > 1 {
+                completed_bps.unwrap_or(0.0)
             } else {
                 0.0
             };
             measured_bps = (span > 0.0).then_some(delivered);
-            completed_bps = completed_delivery_bps(&self.link_acks, last_tick);
             let sent_span = span - (last.1 - first.1) / 1000.0;
             if sent_span > 0.0 && span > 0.0 {
                 acked_offered_bps = Some(last.2.saturating_sub(first.2) as f64 * 8.0 / sent_span);
@@ -3356,6 +3365,29 @@ mod tests {
         assert!(cut < 3000.0, "{:?}", s.rates());
         s.flat(20.0, t, 0.5, Some(3000.0));
         assert_eq!(s.current(), cut, "{:?}", s.rates());
+    }
+
+    #[test]
+    fn acks_read_at_one_instant_read_the_rate_they_would_have_read_as_they_came() {
+        // Half a second of a stream of 2550 kbit/s in ten acks: as they come, and where the
+        // first five, or all, wait behind a hole on their way back and are read microseconds
+        // apart.
+        let rates = [1, 5, 10].map(|held| {
+            let mut s = Steer::new();
+            s.target = 8000.0;
+            let t = s.run(&|_| 50.0, 0.0, 10.0, plan(2550.0, 2550.0, 1));
+            s.state.link_kbps = Some(3000.0);
+            for n in 1..=10 {
+                s.state.sent_bytes += 15_937;
+                s.acked_bytes += 15_937.0;
+                let at = t + 0.05 * f64::from(n.max(held)) - 1e-6 * f64::from(10 - n);
+                s.state.note_round_trip(50.0, s.acked_bytes as u64, at);
+            }
+            s.steer(t + 0.5);
+            s.current()
+        });
+        assert!(rates[0] < 8000.0, "{rates:?}");
+        assert_eq!(rates, [rates[0]; 3]);
     }
 
     #[test]
