@@ -6646,7 +6646,9 @@ export class Input {
      * Greek Mu. A Ctrl, Alt, or Meta chord names a shortcut, not text, so
      * its key is left as reported; AltGr, which Blink on Linux reports as
      * `AltGraph` without Alt, still types the capital. ChromeOS is left
-     * out: its keyboard has not been measured.
+     * out: there the keydown already reports the capital under Caps Lock
+     * (`É` for the French e-acute key and for AltGr+E on US International,
+     * Chrome 158), so there is nothing to correct.
      */
     _capsLockCapital(event: KeyboardEvent): number | null {
         if (!this._isLinuxBlink() || /CrOS/.test(navigator.userAgent) || event.shiftKey ||

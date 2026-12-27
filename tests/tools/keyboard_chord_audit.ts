@@ -83,6 +83,8 @@ interface KeyArg {
     composing?: boolean;
     /** An autorepeat of the key down before it. */
     repeat?: boolean;
+    /** Shift held on the event, as `shiftKey` and `getModifierState('Shift')` report it. */
+    shift?: boolean;
     /** The event's time stamp, where it repeats another's; its place in the steps where absent. */
     at?: number;
 }
@@ -542,8 +544,8 @@ caps = wire('blink-pc', [['down', 'AltRight', undefined, CAPS], ['down', 'KeyM',
 check('AltGr+M types µ, not the Greek capital Mu', caps.includes('kd,181 ku,181'), caps);
 caps = tap('blink-mac', 'Digit2', 'é', CAPS);
 check('Chrome on macOS types the key as reported', caps === 'kd,233 ku,233', caps);
-caps = tap('blink-cros', 'Digit2', 'é', CAPS);
-check('so does ChromeOS, which was not measured', caps === 'kd,233 ku,233', caps);
+caps = tap('blink-cros', 'Digit2', 'É', CAPS);
+check('so does ChromeOS, whose keydown reports the capital itself', caps === 'kd,201 ku,201', caps);
 const ctrlE: Step[] = [['down', 'ControlLeft'], ['down', 'Digit2', 'é'], ['up', 'Digit2', 'é'], ['up', 'ControlLeft']];
 const ctrlEOff = wire('blink-pc', ctrlE);
 const ctrlEOn = wire('blink-pc', ctrlE.map(([a, c, k, f]): Step => [a, c, k, { ...f, ...CAPS }]));
@@ -608,8 +610,8 @@ async function compose(engineName: string, steps: ComposeStep[]): Promise<string
             const event = standIn<KeyboardEvent>({ ...base, key: arg.key, code: arg.code, location: LOCATION[arg.code] || 0,
                             keyCode: arg.keyCode || 0, isComposing: !!arg.composing, repeat: !!arg.repeat,
                             timeStamp: arg.at ?? i,
-                            altKey: !!arg.alt, ctrlKey: !!arg.ctrl, metaKey: !!arg.meta, shiftKey: false,
-                            getModifierState: (name: string) => (name === 'Alt' && !!arg.alt) || (name === 'Control' && !!arg.ctrl) || (name === 'Meta' && !!arg.meta) });
+                            altKey: !!arg.alt, ctrlKey: !!arg.ctrl, metaKey: !!arg.meta, shiftKey: !!arg.shift,
+                            getModifierState: (name: string) => (name === 'Alt' && !!arg.alt) || (name === 'Control' && !!arg.ctrl) || (name === 'Meta' && !!arg.meta) || (name === 'Shift' && !!arg.shift) });
             if (type === 'keydown') input._handleKeyDown(event);
             else if (type === 'keypress') input._handleKeyPress(event);
             else input._handleKeyUp(event);
@@ -756,7 +758,9 @@ const leftDown = (sent: string[]): string[] => {
     return [...down];
 };
 const quoteDead: ComposeStep[] = [['keydown', { key: 'Dead', code: 'Quote' }], ['keyup', { key: 'Dead', code: 'Quote' }]];
-const shiftDown: ComposeStep = ['keydown', { key: 'Shift', code: 'ShiftRight' }];
+const quoteDeadShifted: ComposeStep[] = [['keydown', { key: 'Dead', code: 'Quote', shift: true }],
+                                         ['keyup', { key: 'Dead', code: 'Quote', shift: true }]];
+const shiftDown: ComposeStep = ['keydown', { key: 'Shift', code: 'ShiftRight', shift: true }];
 const shiftUp: ComposeStep = ['keyup', { key: 'Shift', code: 'ShiftRight' }];
 for (const [name, text, steps] of [
     ["' then E", 'é', [...quoteDead, ['keydown', { key: 'e', code: 'KeyE' }], ['keypress', { key: 'é', code: '' }],
@@ -765,13 +769,14 @@ for (const [name, text, steps] of [
                                    ['keyup', { key: ' ', code: 'Space' }]]],
     ["' twice", '´', [...quoteDead, ['keydown', { key: 'Dead', code: 'Quote' }], ['keypress', { key: '´', code: '' }],
                       ['keyup', { key: 'Dead', code: 'Quote' }]]],
-    ["Shift+' then A", 'ä', [shiftDown, ...quoteDead, shiftUp, ['keydown', { key: 'a', code: 'KeyA' }],
+    ["Shift+' then A", 'ä', [shiftDown, ...quoteDeadShifted, shiftUp, ['keydown', { key: 'a', code: 'KeyA' }],
                              ['keypress', { key: 'ä', code: '' }], ['keyup', { key: 'a', code: 'KeyA' }]]],
-    ["Shift+' twice", '¨', [shiftDown, ...quoteDead, shiftUp, shiftDown,
-                            ['keydown', { key: 'Shift', code: 'ShiftRight', repeat: true }],
-                            ['keydown', { key: 'Shift', code: 'ShiftRight', repeat: true }],
-                            ['keydown', { key: 'Dead', code: 'Quote' }], ['keypress', { key: '¨', code: '' }],
-                            ['keyup', { key: 'Dead', code: 'Quote' }], shiftUp]],
+    ["Shift+' twice", '¨', [shiftDown, ...quoteDeadShifted, shiftUp, shiftDown,
+                            ['keydown', { key: 'Shift', code: 'ShiftRight', repeat: true, shift: true }],
+                            ['keydown', { key: 'Shift', code: 'ShiftRight', repeat: true, shift: true }],
+                            ['keydown', { key: 'Dead', code: 'Quote', shift: true }],
+                            ['keypress', { key: '¨', code: '', shift: true }],
+                            ['keyup', { key: 'Dead', code: 'Quote', shift: true }], shiftUp]],
     ["' then E, held", 'ée', [...quoteDead, ['keydown', { key: 'e', code: 'KeyE' }], ['keypress', { key: 'é', code: '' }],
                               ['keydown', { key: 'e', code: 'KeyE', repeat: true }],
                               ['keypress', { key: 'e', code: 'KeyE', repeat: true }], ['keyup', { key: 'e', code: 'KeyE' }]]],
@@ -796,9 +801,9 @@ for (const [name, steps] of [
         ['keyup', { key: 'Control', code: 'ControlLeft' }]]);
     check("blink-cros: ' then Ctrl+C is Ctrl+C alone", sent.join(' ') === `kd,${XK.Control_L} kd,99 ku,99 ku,${XK.Control_L}`,
           sent.join(' '));
-    const plainKey = (key: string, code: string): ComposeStep[] =>
-        [['keydown', { key, code }], ['keypress', { key, code }], ['keyup', { key, code }]];
-    const plainUs: ComposeStep[] = [...plainKey("'", 'Quote'), ...plainKey('e', 'KeyE'), shiftDown, ...plainKey('"', 'Quote'), shiftUp,
+    const plainKey = (key: string, code: string, shift = false): ComposeStep[] =>
+        [['keydown', { key, code, shift }], ['keypress', { key, code, shift }], ['keyup', { key, code, shift }]];
+    const plainUs: ComposeStep[] = [...plainKey("'", 'Quote'), ...plainKey('e', 'KeyE'), shiftDown, ...plainKey('"', 'Quote', true), shiftUp,
         ...plainKey('a', 'KeyA'), ...plainKey("'", 'Quote'), ['keydown', { key: 'Control', code: 'ControlLeft', ctrl: true }],
         ['keydown', { key: 'c', code: 'KeyC', ctrl: true }], ['keyup', { key: 'c', code: 'KeyC', ctrl: true }],
         ['keyup', { key: 'Control', code: 'ControlLeft' }]];
