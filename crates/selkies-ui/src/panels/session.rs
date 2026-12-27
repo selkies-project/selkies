@@ -807,7 +807,7 @@ pub(super) fn stats(make: &Make<'_>) -> Vec<Node> {
             "graph:latency",
             "sections.stats.latencyLabel",
             history.latency_series(),
-            format!("{:.0} ms", latest.rtt_ms),
+            super::quick::round_trip(latest.rtt_ms),
         ),
         graph(
             "graph:bandwidth",

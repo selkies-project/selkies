@@ -134,13 +134,24 @@ pub fn transport(state: &UiState) -> String {
     })
 }
 
+/// A round trip in words, and a dash for one nobody has measured yet.
+pub(super) fn round_trip(ms: f32) -> String {
+    if ms > 0.0 {
+        format!("{:.0} ms", ms.max(1.0))
+    } else {
+        "\u{2013}".to_owned()
+    }
+}
+
 /// What the stream is now, in one line.
 pub fn summary(state: &UiState) -> String {
     let latest = state.telemetry.latest().copied().unwrap_or_default();
     let mut parts = vec![super::known_as(&state.encoder())];
     if !state.telemetry.is_empty() {
         parts.push(format!("{:.0} fps", latest.fps));
-        parts.push(format!("{:.0} ms", latest.rtt_ms));
+        if latest.rtt_ms > 0.0 {
+            parts.push(round_trip(latest.rtt_ms));
+        }
         parts.push(format!(
             "{:.1} Mbps",
             latest.video_bitrate_kbps as f32 / 1_000.0
@@ -258,7 +269,7 @@ pub fn strip(state: &UiState) -> Vec<Node> {
         figure(
             "latency",
             "sections.stats.latencyLabel",
-            format!("{:.0} ms", latest.rtt_ms),
+            round_trip(latest.rtt_ms),
             latest.rtt_ms > 150.0,
         ),
         figure(

@@ -701,10 +701,7 @@ impl NativeTransport for WsTransport {
             } else {
                 0.0
             };
-            self.shared
-                .telemetry
-                .lock()
-                .note_frame_acked(frame_id, held_ms);
+            self.shared.telemetry.lock().note_frame_acked(held_ms);
             if self.shared.frame_ack.lock().take_receipt_acked(frame_id) {
                 if self.outbound_tx.is_closed() {
                     return Err(ClientCoreError::Transport(
@@ -1543,12 +1540,7 @@ async fn handle_control_text(
                 *shared.frame_ack.lock() = FrameAckState::default();
             }
             if raw.starts_with('{')
-                && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
-                && map.get("type").and_then(Value::as_str) == Some("stream_stats")
-                && let Some(rtt) = map
-                    .get("stats")
-                    .and_then(|s| s.get("rtt_ms"))
-                    .and_then(Value::as_f64)
+                && let Some(rtt) = round_trip_of(&raw)
             {
                 shared.telemetry.lock().record_rtt_ms(rtt as f32);
             }
@@ -1557,6 +1549,20 @@ async fn handle_control_text(
                 .await
                 .is_ok()
         }
+    }
+}
+
+/// The round trip a message tells of, in milliseconds: the server's figures have it over WebSockets
+/// and WebTransport, and over WebRTC its `latency_measurement` does, which is the time one way.
+fn round_trip_of(message: &str) -> Option<f64> {
+    if !message.contains("stream_stats") && !message.contains("latency_measurement") {
+        return None;
+    }
+    let message = serde_json::from_str::<Value>(message).ok()?;
+    match message.get("type")?.as_str()? {
+        "stream_stats" => message.pointer("/stats/rtt_ms")?.as_f64(),
+        "latency_measurement" => Some(message.get("latency_ms")?.as_f64()? * 2.0),
+        _ => None,
     }
 }
 
@@ -1585,6 +1591,27 @@ mod tests {
         encode_jpeg_stripe, encode_padding_frame, encode_pieces, encode_still_update,
         encode_video_frame, parse_gzip_control_frame, parse_mic_opus_frame, parse_webcam_frame,
     };
+
+    #[test]
+    fn the_round_trip_is_read_from_what_each_transport_tells() {
+        let told = [
+            (
+                r#"{"type":"stream_stats","stats":{"rtt_ms":24.5}}"#,
+                Some(24.5),
+            ),
+            (
+                r#"{"latency_ms":10.25,"type":"latency_measurement"}"#,
+                Some(20.5),
+            ),
+            (r#"{"type":"stream_stats","stats":{"fps":60}}"#, None),
+            (r#"{"type":"notice","text":"stream_stats"}"#, None),
+            (r#"{"type":"latency_measurement"}"#, None),
+            ("latency_measurement", None),
+        ];
+        for (message, trip) in told {
+            assert_eq!(round_trip_of(message), trip, "{message}");
+        }
+    }
 
     /// A session whose server is `says`, once the client's first messages are read.
     async fn session_with<F>(

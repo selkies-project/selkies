@@ -19,7 +19,6 @@
 
 use selkies_client_core::decode::DecoderBackend;
 use selkies_ui::contract::{ConnectionStatus, SessionRole, StreamKind, UiCommand};
-use selkies_ui::panels::View;
 use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample};
 use serde_json::{Value, json};
 
@@ -128,13 +127,14 @@ impl FrontController {
         self.heard.demand = demand;
     }
 
-    /// Asks the server for its figures while they are on the screen, and no longer.
+    /// Asks the server for its figures while they are on the screen, and no longer. The head of the
+    /// open interface has the round trip, which is one of them.
     pub(super) fn ask_figures(&mut self) {
         let state = &self.ui.state;
         let shown = state.snapshot.status == ConnectionStatus::Connected
             && (state.stats_overlay.mode != StatsOverlayMode::Off
                 || state.modal == ModalKind::Diagnostics
-                || (state.dashboard_open && View::current(state) == View::Stats));
+                || state.dashboard_open);
         if shown == self.heard.asked_figures {
             return;
         }

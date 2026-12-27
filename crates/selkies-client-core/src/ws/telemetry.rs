@@ -7,8 +7,8 @@
 //! Sliding-window live stream telemetry tracker for the WebSockets transport.
 //!
 //! [`TelemetryTracker`] aggregates incoming video frame IDs (deduplicated so multi-stripe JPEG
-//! frames count once per frame), video and audio byte rates, RTT and jitter from ping/pong or
-//! ack timing, exponential moving average decode duration, and realized stream resolution into
+//! frames count once per frame), video and audio byte rates, RTT and jitter from pings and
+//! the server's figures, exponential moving average decode duration, and realized stream resolution into
 //! [`selkies_ui::contract::TelemetrySnapshot`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -34,9 +34,6 @@ const DECODE_EMA_ALPHA: f32 = 0.20;
 /// Maximum number of in-flight ping probes tracked simultaneously.
 const MAX_PENDING_PINGS: usize = 64;
 
-/// Maximum number of recent frame arrival timestamps remembered for fallback ack latency.
-const MAX_TRACKED_FRAMES: usize = 128;
-
 /// Sliding-window telemetry tracker emitting [`TelemetrySnapshot`] readings.
 #[derive(Clone, Debug)]
 pub struct TelemetryTracker {
@@ -45,8 +42,6 @@ pub struct TelemetryTracker {
     video_samples: VecDeque<(Instant, u16, usize)>,
     audio_samples: VecDeque<(Instant, usize)>,
     pending_pings: HashMap<u64, Instant>,
-    frame_arrivals: HashMap<u16, Instant>,
-    frame_arrival_order: VecDeque<u16>,
     rtt_ms: Option<f32>,
     last_rtt_sample_ms: Option<f32>,
     jitter_ms: f32,
@@ -90,8 +85,6 @@ impl TelemetryTracker {
             video_samples: VecDeque::new(),
             audio_samples: VecDeque::new(),
             pending_pings: HashMap::new(),
-            frame_arrivals: HashMap::new(),
-            frame_arrival_order: VecDeque::new(),
             rtt_ms: None,
             last_rtt_sample_ms: None,
             jitter_ms: 0.0,
@@ -130,15 +123,6 @@ impl TelemetryTracker {
         {
             self.width = w;
             self.height = h;
-        }
-        if !self.frame_arrivals.contains_key(&frame_id) {
-            if self.frame_arrival_order.len() >= MAX_TRACKED_FRAMES
-                && let Some(evicted) = self.frame_arrival_order.pop_front()
-            {
-                self.frame_arrivals.remove(&evicted);
-            }
-            self.frame_arrival_order.push_back(frame_id);
-            self.frame_arrivals.insert(frame_id, now);
         }
     }
 
@@ -214,30 +198,14 @@ impl TelemetryTracker {
         });
     }
 
-    /// Records a frame acknowledgment and updates the client decode time EMA.
-    ///
-    /// When no ping/pong RTT has been observed yet and the frame's receive timestamp was
-    /// tracked, also seeds a conservative local turnaround estimate without overriding real
-    /// ping RTT samples once available.
-    pub fn note_frame_acked(&mut self, frame_id: u16, decode_ms: f32) {
-        self.note_frame_acked_at(frame_id, decode_ms, Instant::now());
-    }
-
-    /// Records a frame acknowledgment at explicit timestamp `now`.
-    pub fn note_frame_acked_at(&mut self, frame_id: u16, decode_ms: f32, now: Instant) {
+    /// Takes how long a frame that was acknowledged took to decode. It says nothing of the line: that
+    /// is left unknown until a round trip is measured.
+    pub fn note_frame_acked(&mut self, decode_ms: f32) {
         if decode_ms.is_finite() && decode_ms >= 0.0 {
             self.decode_ms = Some(match self.decode_ms {
                 Some(current) => current + DECODE_EMA_ALPHA * (decode_ms - current),
                 None => decode_ms,
             });
-        }
-        if let Some(arrived_at) = self.frame_arrivals.remove(&frame_id)
-            && self.rtt_ms.is_none()
-        {
-            let turnaround_ms = now.saturating_duration_since(arrived_at).as_secs_f32() * 1000.0;
-            if turnaround_ms.is_finite() && turnaround_ms >= 0.0 {
-                self.record_rtt_ms(turnaround_ms);
-            }
         }
     }
 
@@ -389,8 +357,8 @@ mod tests {
             .expect("pong 2 matched");
         assert!((rtt2 - 32.0).abs() < 0.1);
 
-        tracker.note_frame_acked_at(10, 4.0, t0 + Duration::from_millis(150));
-        tracker.note_frame_acked_at(11, 9.0, t0 + Duration::from_millis(166));
+        tracker.note_frame_acked(4.0);
+        tracker.note_frame_acked(9.0);
 
         let snap = tracker.snapshot_at(t0 + Duration::from_millis(200));
         // RTT EMA: 20 + 0.25 * (32 - 20) = 23.0 ms.
@@ -410,13 +378,13 @@ mod tests {
     }
 
     #[test]
-    fn ack_turnaround_seeds_rtt_when_no_ping_observed() {
+    fn a_picture_that_took_long_to_decode_says_nothing_of_the_line() {
         let t0 = Instant::now();
         let mut tracker = TelemetryTracker::with_window_at(Duration::from_secs(1), t0);
         tracker.note_video_frame_at(7, 1024, Some(1280), Some(720), t0);
-        tracker.note_frame_acked_at(7, 3.5, t0 + Duration::from_millis(15));
+        tracker.note_frame_acked(3.5);
         let snap = tracker.snapshot_at(t0 + Duration::from_millis(100));
-        assert!((snap.rtt_ms - 15.0).abs() < 0.1);
+        assert!(snap.rtt_ms.abs() < f32::EPSILON, "got rtt {}", snap.rtt_ms);
         assert!((snap.decode_ms - 3.5).abs() < 0.01);
     }
 }

@@ -168,6 +168,10 @@ fn the_figures_are_asked_for_while_they_show() {
     desk.front.ui.state.stats_overlay.mode = StatsOverlayMode::Off;
     desk.front.ask_figures();
     assert_eq!(desk.told(), ["_stats,0"]);
+    // The open interface says how long the line is, on whichever page it opens.
+    desk.front.ui.state.dashboard_open = true;
+    desk.front.ask_figures();
+    assert_eq!(desk.told(), ["_stats,1"]);
 }
 
 #[test]
