@@ -3,7 +3,7 @@ title: Base Container
 description: The session with no desktop in it, how it starts, how it is laid out, how to run a checkout inside it, and how to build a desktop of your own on it.
 ---
 
-The [Base Container](https://github.com/selkies-project/selkies/tree/main/addons/base), `ghcr.io/selkies-project/selkies/base:main-${DISTRIB_FLAVOR}`, is the whole session apart from what it looks like: the display servers, the audio stack, the GPU wiring, the gamepad and webcam plumbing, service supervision, an embedded TURN server, and Selkies itself. The [Desktop Container](desktop-image.md) adds [selkies-desktop](https://github.com/selkies-project/selkies-desktop) to it, and the [KDE Plasma desktops](kde-images.md) add Plasma; a desktop of your own is built the same way, and everything on this page applies to all of them unchanged.
+The [Base Container](https://github.com/selkies-project/selkies/tree/main/addons/base), `ghcr.io/selkies-project/selkies/base:main-${DISTRIB_FLAVOR}`, is the whole session apart from what it looks like: the display servers, the audio stack, the GPU wiring, the gamepad and webcam plumbing, service supervision, an embedded TURN server, and Selkies itself. The [Desktop Container](desktop-image.md) turns on the desktop shell it carries, [selkies-desktop](https://github.com/selkies-project/selkies-desktop), and adds the applications, and the [KDE Plasma desktops](kde-images.md) add Plasma; a desktop of your own is built the same way, and everything on this page applies to all of them unchanged.
 
 ## What is in the image
 
@@ -78,7 +78,7 @@ The repository's [`docker-compose.yml`](https://github.com/selkies-project/selki
 
 ## Building a desktop on it
 
-Use the base as the `FROM` image and add only the desktop: its packages, its session defaults, and the s6 service its session needs, one `run` script under `/etc/service/<name>/`. [`addons/desktop/Dockerfile`](https://github.com/selkies-project/selkies/tree/main/addons/desktop/Dockerfile) is the reference, adding selkies-desktop with Openbox for X11, the browsers, and the proot-apps runner in that way, and the [KDE Plasma desktops](kde-images.md) are the same pattern in their own repositories. Keep the base's entrypoint and services as they are; a desktop that needs the entrypoint changed replaces the script alone, so it keeps up with the base's updates:
+Use the base as the `FROM` image and add only the desktop: its packages, its session defaults, and the s6 service its session needs, one `run` script under `/etc/service/<name>/`. [`addons/desktop/Dockerfile`](https://github.com/selkies-project/selkies/tree/main/addons/desktop/Dockerfile) is the reference, adding the desktop's applications, the browsers, and the proot-apps runner in that way, and the [KDE Plasma desktops](kde-images.md) are the same pattern in their own repositories. Keep the base's entrypoint and services as they are; a desktop that needs the entrypoint changed replaces the script alone, so it keeps up with the base's updates:
 
 ```dockerfile
 ARG DISTRIB_FLAVOR=ubuntu26.04

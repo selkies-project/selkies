@@ -13,8 +13,8 @@ At runtime Selkies is a **single executable**, `selkies`, whichever package, ima
 | --- | --- | --- |
 | Server (`selkies`) | Serves the web client and every endpoint on one port, drives the display's input, clipboard, files, and printing, and streams over WebSockets, WebTransport, or WebRTC | [Usage](../usage.md), [Settings Reference](../settings.md), the [Developer Reference](../development.md#developer-reference) |
 | Web client and dashboards | The bundled `selkies-web-core` client and the reference dashboards built on it | [Web Client and Dashboards](web-client.md) |
-| `pixelflux` | Screen capture on X11 and Wayland and video encoding, on the GPU where it carries the codec and in software where it does not | [pixelflux](pixelflux.md), the [Rust reference](/rustdoc/pixelflux/index.html) |
-| `pcmflux` | Audio capture from PulseAudio or PipeWire-Pulse, Opus encoding, and the microphone and recording paths | [pcmflux](pcmflux.md), the [Rust reference](/rustdoc/pcmflux/index.html) |
+| `pixelflux` | Screen capture on X11, Wayland, and Windows and video encoding, on the GPU where it carries the codec and in software where it does not | [pixelflux](pixelflux.md), the [Rust reference](/rustdoc/pixelflux/index.html) |
+| `pcmflux` | Audio capture from PulseAudio or PipeWire-Pulse, or WASAPI on Windows, Opus encoding, and the microphone and recording paths | [pcmflux](pcmflux.md), the [Rust reference](/rustdoc/pcmflux/index.html) |
 
 ## The pixelflux and pcmflux Repositories
 
@@ -100,12 +100,12 @@ Full color (4:4:4 chroma, `--video-fullcolor`) is carried by H.264 and H.265 on 
 
 ### Audio Encoder
 
-Opus is currently the only adequate full-band audio codec supported in web browsers by specification.
+Opus is the default on every transport, since every browser plays it by specification.
 
 | Encoder | Codec | Operating Systems | Browsers | Notes |
 |---|---|---|---|---|
-| `pcmflux` | Opus | Linux | All major | Bitrate via `--audio-bitrate`; Opus RED (RFC 2198) redundancy via `--audio-redundancy` |
-| `pcmflux` | PCM | Linux | All major, WebSockets only (not supported over WebRTC) | Uncompressed 32-bit float at 48 kHz, about 3 Mbit/s for stereo, via `--audio-codec=pcm` |
+| `pcmflux` | Opus | Linux, Windows | All major | Bitrate via `--audio-bitrate`; Opus RED (RFC 2198) redundancy via `--audio-redundancy` |
+| `pcmflux` | PCM | Linux, Windows | All major, over WebSockets alone | Uncompressed 32-bit float at 48 kHz, about 3 Mbit/s for stereo, via `--audio-codec=pcm` |
 
 ### Audio Capture
 
@@ -120,8 +120,8 @@ All are off by default and need a secure context in the browser; see [Usage](../
 
 | Uplink | Selected with | Codec | Delivered to the session as |
 |---|---|---|---|
-| Microphone | `--microphone-enabled` | Opus (WebRTC) or Opus over the WebSocket | a PulseAudio source, through the same sound server the capture reads |
-| Webcam | `--webcam-enabled` | H.264, VP8, VP9, AV1, H.265, or MJPEG, chosen by `--webcam-encoder` (`auto` measures the client) | a V4L2 device: the [V4L2 Interposer](v4l2-interposer.md) socket, a v4l2loopback device, or a PipeWire `Video/Source` node |
+| Microphone | `--microphone-enabled` | Opus (WebRTC) or Opus over the WebSocket | a PulseAudio source, through the same sound server the capture reads; on Windows, sound played into a [virtual cable](../windows-drivers.md#sound) |
+| Webcam | `--webcam-enabled` | H.264, VP8, VP9, AV1, H.265, or MJPEG, chosen by `--webcam-encoder` (`auto` measures the client) | a V4L2 device: the [V4L2 Interposer](v4l2-interposer.md) socket, a v4l2loopback device, or a PipeWire `Video/Source` node; on Windows 11, [a camera of the computer](../windows.md#webcam) |
 | [MIDI devices](../usage.md#midi-devices) | `--midi-enabled` | MIDI 1.0 messages, stamped by the browser | a PipeWire `Midi/Source` node each, and an ALSA sequencer port where `/dev/snd/seq` opens |
 
 ### Transport Protocols

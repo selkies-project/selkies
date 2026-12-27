@@ -6,7 +6,7 @@
 
 pcmflux is a high-performance audio capture and encoding library for Rust and Python.
 
-It is designed to capture system audio using PulseAudio, encode it into the Opus format, and stream it with low latency. A key optimization is its ability to detect and discard silent audio chunks, significantly reducing network traffic and CPU usage during periods of no sound. This directory's Rust crate is the library; its `python` feature adds the `pcmflux` extension module, thin wrappers over the same API, which the wheels build.
+It is designed to capture system audio using PulseAudio, or WASAPI on Windows, encode it into the Opus format, and stream it with low latency. A key optimization is its ability to detect and discard silent audio chunks, significantly reducing network traffic and CPU usage during periods of no sound. This directory's Rust crate is the library; its `python` feature adds the `pcmflux` extension module, thin wrappers over the same API, which the wheels build.
 
 ## Installation
 

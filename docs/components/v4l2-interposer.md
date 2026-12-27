@@ -19,7 +19,7 @@ Applications reach the camera through whichever sink the deployment can offer, a
 
 The device advertises one fixed format, as a fixed-function webcam does: `--webcam-width` and `--webcam-height` size it and are what the page asks the browser's camera for (frames of another size are scaled and letterboxed to fit), and `--webcam-pixel-format` pins the format or, left at `auto`, follows the first uplink — a browser sending JPEG gets an MJPEG device its frames pass through untouched, any other uplink an I420 one; under `--webcam-on-start=demand` the device exists before any uplink, so `auto` resolves to I420 and an MJPEG uplink is decoded for it unless the format is pinned. `--webcam-encoder` chooses what clients encode with.
 
-The [Desktop Container](desktop-image.md) and the desktop containers build and wire the library automatically, every native Selkies package ships it under `/usr/$LIB` (the `.deb` and `.rpm` carry the 32-bit variant too), and the AppImage carries it at `usr/lib/selkies_v4l2_interposer.so`, whose path its `AppRun` exports as `SELKIES_WEBCAM_INTERPOSER`. Elsewhere, build it from the source in this repository and preload it in the environment each application runs in:
+The [Desktop Container](desktop-image.md) and the desktop containers build and wire the library automatically, every native Selkies package ships it under `/usr/$LIB` (the `.deb` and `.rpm` carry the 32-bit variant too), and the AppImage carries it at `lib/selkies/preload/selkies_v4l2_interposer.so`, whose path its `AppRun` exports as `SELKIES_WEBCAM_INTERPOSER`. Elsewhere, build it from the source in this repository and preload it in the environment each application runs in:
 
 ```bash
 git clone https://github.com/selkies-project/selkies.git && cd selkies
