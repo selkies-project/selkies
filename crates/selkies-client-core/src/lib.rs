@@ -27,6 +27,7 @@ pub mod input;
 pub mod link;
 pub mod monitors;
 pub mod picture;
+pub mod reach;
 mod room;
 pub mod rtc;
 pub mod seamless;

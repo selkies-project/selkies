@@ -23,6 +23,7 @@ use web_transport_proto::{ConnectRequest, ConnectResponse, Settings, StreamUni, 
 
 use super::*;
 use crate::link::Incoming;
+use crate::reach::Reach;
 use crate::tls::{aws_lc_provider, sha256_fingerprint};
 
 const S: Duration = Duration::from_secs(5);
@@ -281,7 +282,7 @@ async fn each_kind_of_message_comes_and_goes_its_own_way() {
 /// Both ends of a session, what the client opened it with checked.
 async fn joined(server: &StandIn) -> (Taken, Link) {
     let (mut taken, link) = tokio::join!(server.take(), async {
-        let session = Session::open(&server.base, &server.offer).await;
+        let session = Session::open(&server.base, Reach::Anywhere, &server.offer).await;
         session.expect("a session").begin().await.expect("a link")
     });
     let origin = server.base.origin().ascii_serialization();
@@ -301,7 +302,7 @@ async fn only_the_certificate_of_the_offer_is_taken() {
     tokio::spawn(async move { endpoint.accept().await.expect("one").await.map(drop) });
     let mut offer = server.offer.clone();
     offer.hashes = vec!["0".repeat(64), "no hash".to_owned()];
-    let refused = Session::open(&server.base, &offer).await;
+    let refused = Session::open(&server.base, Reach::Anywhere, &offer).await;
     let refused = refused.err().expect("another certificate").to_string();
     assert!(refused.contains("none its offer named"), "{refused}");
 }
@@ -310,7 +311,7 @@ async fn only_the_certificate_of_the_offer_is_taken() {
 async fn a_path_is_tried_before_it_is_taken() {
     let server = stand_in();
     let (taken, session) = tokio::join!(server.take(), async {
-        let session = Session::open(&server.base, &server.offer)
+        let session = Session::open(&server.base, Reach::Anywhere, &server.offer)
             .await
             .expect("a session");
         assert!(session.holds().await, "every ping was answered");

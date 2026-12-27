@@ -69,7 +69,7 @@ impl FrontController {
     /// The switch, and one more for each device while it is on.
     pub(super) fn midi_tools(&self) -> Vec<PageTool> {
         let state = &self.ui.state;
-        if !self.takes_midi() || !state.renderable().core_buttons {
+        if !self.takes_midi() || !(state.renderable().core_buttons || self.midi.on) {
             return Vec::new();
         }
         let tool = |card: &str, id: String, name: String, on| PageTool {

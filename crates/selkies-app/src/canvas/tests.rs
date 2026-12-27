@@ -103,7 +103,7 @@ unsafe impl Draws for Fake {
         self.0.finished.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn await_turn(&mut self, at_once: bool) {
+    fn await_turn(&mut self, Due { at_once, .. }: Due) {
         self.0.at_once.lock().push(at_once);
         self.0.awaiting.store(true, Ordering::SeqCst);
         while self.0.turn_held.load(Ordering::SeqCst) {

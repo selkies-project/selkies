@@ -84,6 +84,8 @@ fn stand_ins(root: &Path) {
         r#"case "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac"#,
     );
     program(&bin.join("sudo"), r#"exec "$@""#);
+    // Bare images of openSUSE Tumbleweed have none
+    program(&bin.join("awk"), "exit 127");
     program(&bin.join("apt-get"), r#"echo "$*" >> "$CALLS""#);
     // `-w` asks for the page the newest release redirects to; else `-o FILE URL`
     program(

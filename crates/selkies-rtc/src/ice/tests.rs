@@ -3,7 +3,7 @@
 //! sockets and a hand-rolled peer where the browser's side has to be scripted.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ use super::stun::{self, Class, Role};
 use super::{IceState, Inbound, Packet, Protocol};
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
 /// Held around spawning coturn, and shared by the tests that rebind a port they just closed:
 /// a forked child holds a copy of every socket until it execs, keeping a closed port bound.
@@ -1313,38 +1314,42 @@ async fn a_check_from_another_session_s_address_reaches_the_one_it_names() {
     mux.close().await;
 }
 
+/// Answer every STUN Binding request on `responder`, counting the requests received.
+fn answer_stun_requests(responder: Arc<UdpSocket>) -> Arc<AtomicUsize> {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = responder.recv_from(&mut buf).await {
+            let Ok(message) = stun::parse(&buf[..n]) else {
+                continue;
+            };
+            if stun::class(&message) != Class::Request {
+                continue;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut answer = rtc_stun::message::Message::new();
+            answer
+                .build(&[
+                    Box::new(message.transaction_id),
+                    Box::new(rtc_stun::message::BINDING_SUCCESS),
+                    Box::new(rtc_stun::xoraddr::XorMappedAddress {
+                        ip: from.ip(),
+                        port: from.port(),
+                    }),
+                ])
+                .unwrap();
+            let _ = responder.send_to(&answer.raw, from).await;
+        }
+    });
+    requests
+}
+
 #[tokio::test]
 async fn srflx_through_the_mux() {
     let responder = Arc::new(UdpSocket::bind((LOOPBACK, 0)).await.unwrap());
     let stun_port = responder.local_addr().unwrap().port();
-    let requests = Arc::new(AtomicUsize::new(0));
-    {
-        let (responder, requests) = (responder.clone(), requests.clone());
-        tokio::spawn(async move {
-            let mut buf = [0u8; 1500];
-            while let Ok((n, from)) = responder.recv_from(&mut buf).await {
-                let Ok(message) = stun::parse(&buf[..n]) else {
-                    continue;
-                };
-                if stun::class(&message) != Class::Request {
-                    continue;
-                }
-                requests.fetch_add(1, Ordering::SeqCst);
-                let mut answer = rtc_stun::message::Message::new();
-                answer
-                    .build(&[
-                        Box::new(message.transaction_id),
-                        Box::new(rtc_stun::message::BINDING_SUCCESS),
-                        Box::new(rtc_stun::xoraddr::XorMappedAddress {
-                            ip: from.ip(),
-                            port: from.port(),
-                        }),
-                    ])
-                    .unwrap();
-                let _ = responder.send_to(&answer.raw, from).await;
-            }
-        });
-    }
+    let requests = answer_stun_requests(responder);
     let port = free_udp_port();
     let mux = Arc::new(UdpMux::new(port));
     mux.open(&[LOOPBACK]).await.unwrap();
@@ -1380,6 +1385,126 @@ async fn srflx_through_the_mux() {
     );
     drop(server);
     mux.close().await;
+}
+
+#[tokio::test]
+async fn srflx_through_the_mux_over_ipv6() {
+    let responder = Arc::new(UdpSocket::bind((LOOPBACK_V6, 0)).await.unwrap());
+    let stun_port = responder.local_addr().unwrap().port();
+    let requests = answer_stun_requests(responder);
+    let port = std::net::UdpSocket::bind((LOOPBACK_V6, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mux = Arc::new(UdpMux::new(port));
+    mux.open(&[LOOPBACK_V6]).await.unwrap();
+    let config = IceConfig {
+        servers: vec![IceServer::new(&format!("stun:[::1]:{stun_port}"))],
+        addresses: Some(vec![LOOPBACK_V6]),
+        ..mux_config(&mux, false)
+    };
+    let server = Harness::new(config).await;
+    let srflx: Vec<_> = server
+        .conn
+        .local_candidates()
+        .iter()
+        .filter(|c| c.kind == CandidateType::Srflx)
+        .collect();
+    assert!(
+        requests.load(Ordering::SeqCst) == 1
+            && srflx.len() == 1
+            && srflx[0].host == "::1"
+            && srflx[0].port == port
+            && srflx[0].related_address.as_deref() == Some("::1")
+            && srflx[0].related_port == Some(port),
+        "the IPv6 server-reflexive query rides the mux socket: {:?}",
+        server.conn.local_candidates()
+    );
+    assert!(
+        !mux.learned_peers(LOOPBACK_V6)
+            .contains(&SocketAddr::new(LOOPBACK_V6, stun_port)),
+        "the STUN server is not learned as a peer"
+    );
+    drop(server);
+    mux.close().await;
+}
+
+/// The two families' sockets at one port, for a STUN server that has both addresses.
+fn both_families() -> (Arc<UdpSocket>, Arc<UdpSocket>, u16) {
+    let bound = |_| {
+        let socket_v6 = std::net::UdpSocket::bind((LOOPBACK_V6, 0)).ok()?;
+        let port = socket_v6.local_addr().ok()?.port();
+        let socket_v4 = std::net::UdpSocket::bind((LOOPBACK, port)).ok()?;
+        socket_v4.set_nonblocking(true).ok()?;
+        socket_v6.set_nonblocking(true).ok()?;
+        Some((
+            Arc::new(UdpSocket::from_std(socket_v4).ok()?),
+            Arc::new(UdpSocket::from_std(socket_v6).ok()?),
+            port,
+        ))
+    };
+    (0..32).find_map(bound).unwrap()
+}
+
+/// An address that nothing answers over IPv6, as one without a way out, holds no offer up.
+#[tokio::test]
+async fn an_offer_with_an_ipv4_answer_waits_for_none_over_ipv6() {
+    let (responder_v4, _silent, stun_port) = both_families();
+    answer_stun_requests(responder_v4);
+    let mut quickest = Duration::MAX;
+    for _ in 0..5 {
+        let config = IceConfig {
+            servers: vec![IceServer::new(&format!("stun:localhost:{stun_port}"))],
+            addresses: Some(vec![LOOPBACK, LOOPBACK_V6]),
+            ..loopback_config(true, false)
+        };
+        let began = std::time::Instant::now();
+        let server = Harness::new(config).await;
+        quickest = quickest.min(began.elapsed());
+        let candidates = server.conn.local_candidates();
+        assert!(candidates.iter().any(|c| c.kind == CandidateType::Srflx));
+        assert!(server.conn.gathering(), "the other may still come");
+    }
+    assert!(quickest < Duration::from_millis(200), "{quickest:?}");
+}
+
+#[tokio::test]
+async fn srflx_gathering_uses_both_address_families() {
+    let (responder_v4, responder_v6, stun_port) = both_families();
+    let requests_v4 = answer_stun_requests(responder_v4);
+    let requests_v6 = answer_stun_requests(responder_v6);
+    let config = IceConfig {
+        servers: vec![IceServer::new(&format!("stun:localhost:{stun_port}"))],
+        addresses: Some(vec![LOOPBACK, LOOPBACK_V6]),
+        ..loopback_config(true, false)
+    };
+    let mut server = Harness::new(config).await;
+    // The answer over IPv6 may follow the offer.
+    let until = tokio::time::Instant::now() + Duration::from_secs(4);
+    while server.conn.gathering() && tokio::time::Instant::now() < until {
+        server.step(until).await;
+    }
+    let srflx: Vec<_> = server
+        .conn
+        .local_candidates()
+        .iter()
+        .filter(|c| c.kind == CandidateType::Srflx)
+        .collect();
+    let gathered = |address: &str| {
+        srflx
+            .iter()
+            .any(|c| c.host == address && c.related_address.as_deref() == Some(address))
+    };
+    assert!(
+        requests_v4.load(Ordering::SeqCst) == 1
+            && requests_v6.load(Ordering::SeqCst) == 1
+            && srflx.len() == 2
+            && gathered("127.0.0.1")
+            && gathered("::1"),
+        "the A and AAAA answers each serve their local family: {:?}",
+        server.conn.local_candidates()
+    );
 }
 
 #[tokio::test]

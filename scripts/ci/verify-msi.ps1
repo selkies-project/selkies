@@ -10,14 +10,18 @@
 # left behind but the user's own files. The programs state one product, version,
 # and publisher. Last, the one line of the docs (scripts/install.ps1) installs it.
 #
-# Usage: verify-msi.ps1 <folder of the program and the installer> <folder of a later installer>
+# Usage: verify-msi.ps1 <folder of the program and the installer> <folder of the later installers>
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
 $ErrorActionPreference = 'Stop'
 
 $folder = Join-Path $env:ProgramFiles 'Selkies'
 $first = (Get-Item "$Media/*.msi").FullName
-$second = (Get-Item "$Later/*.msi").FullName
+# A pre-release and its release (later-installers.sh), whose programs have the same version
+$candidate = (Get-Item "$Later/selkies-255.0.0rc1-*.msi").FullName
+$second = (Get-Item "$Later/selkies-255.0.0-*.msi").FullName
 $camera = 'HKLM:\Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}'
+# Where the line for PowerShell keeps the installer
+$setup = Join-Path $env:ProgramFiles 'Selkies Setup'
 $source = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies'
 $shortcuts = 'Selkies server', 'Selkies password' | ForEach-Object { Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\$_.lnk" }
 $log = Join-Path ([IO.Path]::GetTempPath()) 'selkies-msi.log'
@@ -53,6 +57,7 @@ function Get-Installed { Get-CimInstance Win32_Service -Filter "Name='Selkies'" 
 
 function Assert-Gone {
     Assert (-not (Test-Path $folder)) 'the folder is gone'
+    Assert (-not (Test-Path $setup)) 'nor is the one of the installer left'
     Assert ($null -eq (Get-Installed)) 'no service is left'
     Assert ((Get-Rules).Count -eq 0) 'no firewall rule is left'
     Assert (-not (Test-Path 'HKLM:\Software\Selkies')) 'no key is left'
@@ -171,12 +176,15 @@ Get-Rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'TCP' }
 $kept = Join-Path $env:LOCALAPPDATA 'Selkies'
 'the password' | & "$folder\selkies.exe" service password
 Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
-Invoke-Installer "/i `"$second`""
-Assert (Test-Path "$kept\password.txt") 'an upgrade leaves the password'
-$service = Get-Installed
-Assert-Fields "$folder\selkies-display-agent.exe"
-Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
-Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
+foreach ($next in $candidate, $second) {
+    Invoke-Installer "/i `"$next`""
+    Write-Host "upgraded to $next"
+    Assert (Test-Path "$kept\password.txt") 'an upgrade leaves the password'
+    $service = Get-Installed
+    foreach ($program in 'selkies.exe', 'selkies-display-agent.exe', 'selkies-camera.dll') { Assert-Fields "$folder\$program" }
+    Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
+    Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
+}
 Assert ((Get-Rules).Count -eq 4) 'the rules are there once after the upgrade'
 Assert (Test-Path $camera) 'and the camera'
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
@@ -213,30 +221,104 @@ Assert (Test-Path "$kept\rtc.json") "the user's own file stays"
 
 # The one line, in the PowerShell that every Windows has and in the newer one
 $env:SELKIES_SILENT = '1'
-function Invoke-Line([string]$shell, [int]$expected, [string]$features, [string[]]$more = @()) {
+function Invoke-Line([string]$shell, [int]$expected, [string]$features, [string[]]$more = @(), [string]$from = $first) {
     $env:SELKIES_FEATURES = $features
-    $said = & $shell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install-from-folder.ps1" $first @more 2>&1 | Out-String
+    $said = & $shell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install-from-folder.ps1" $from @more 2>&1 | Out-String
     Assert ($LASTEXITCODE -eq $expected) "$shell runs the line, which ends with ${LASTEXITCODE}:`n$said"
     # A long message is broken by the width of the window, in the middle of a word too
     $script:said = $said -replace '\s'
 }
+# The path Windows Installer copies from for a repair or another choice, as SYSTEM
+function Get-Source {
+    $product = Get-ChildItem HKLM:\SOFTWARE\Classes\Installer\Products | Where-Object { $_.GetValue('ProductName') -eq 'Selkies' }
+    $list = Get-ItemProperty "$($product.PSPath)\SourceList"
+    Join-Path ($list.LastUsedSource -replace '^n;\d+;') $list.PackageName
+}
+# What an account without rights can do to the installer at $msi: the names of all it was let do
+function Get-Done([string]$msi) {
+    $try = "$env:PUBLIC\selkies-try.ps1"
+    Set-Content $try @"
+`$msi, `$setup = '$msi', '$setup'
+`$own = [IO.Path]::GetDirectoryName(`$msi)
+`$tries = [ordered]@{
+    read = { [IO.File]::OpenRead(`$msi).Dispose() }
+    write = { [IO.File]::OpenWrite(`$msi).Dispose() }
+    delete = { [IO.File]::Delete(`$msi) }
+    add = { [IO.File]::WriteAllText("`$own\other.msi", 'x') }
+    'add beside it' = { [void][IO.Directory]::CreateDirectory("`$setup\other") }
+    'move the folder' = { [IO.Directory]::Move(`$setup, "`$setup 2") }
+    'make another' = { [void][IO.Directory]::CreateDirectory("`$setup 3") }
+    'take rights' = { icacls.exe `$msi /grant 'Users:F' | Out-Null; if (`$LASTEXITCODE) { throw 'no' } }
+}
+`$done = foreach (`$name in `$tries.Keys) { try { & `$tries[`$name]; `$name } catch { } }
+[IO.File]::WriteAllText('$env:PUBLIC\selkies-done.txt', (`$done -join ', '))
+"@
+    $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    net.exe user selkies-plain $password /add | Out-Null
+    try {
+        $who = [pscredential]::new("$env:COMPUTERNAME\selkies-plain", (ConvertTo-SecureString $password -AsPlainText -Force))
+        $words = "-NoProfile -ExecutionPolicy Bypass -File `"$try`""
+        Start-Process powershell.exe $words -Credential $who -WorkingDirectory $env:windir -Wait
+        Get-Content -Raw "$env:PUBLIC\selkies-done.txt"
+    } finally {
+        net.exe user selkies-plain /delete | Out-Null
+        Remove-Item $try, "$env:PUBLIC\selkies-done.txt" -ErrorAction Ignore
+    }
+}
 Invoke-Part {
     try {
         Invoke-Line powershell.exe 1 '' -Exchange
-        Assert ($said.Contains('isnotthefilethereleaselists')) 'a file exchanged after it was checked is refused'
+        Assert ($said.Contains('afilechangedafteritwaschecked')) 'a file exchanged after it was checked is refused'
+        $env:SELKIES_VERSION = '../../../../someone/else/releases/download/v1'
+        Invoke-Line powershell.exe 1 ''
+        Remove-Item Env:SELKIES_VERSION
+        Assert ($said.Contains('isnotthetagofarelease')) 'and a version that is the path of another repository'
         Assert-Gone
+
         Invoke-Line powershell.exe 0 'Service, Firewall'
         Assert ((Get-Installed).State -eq 'Running' -and (Get-Rules).Count -eq 4) 'the service and the rules are there'
         Assert (-not (Test-Path $camera)) 'and the camera nobody asked for is not'
         $left = @(Get-ChildItem "$env:windir\Temp\selkies-*", "$([IO.Path]::GetTempPath())selkies-*" -Directory | Where-Object Name -Match '^selkies-[0-9a-f]{8}-')
         Assert ($left.Count -eq 0) "nothing of the download is left: $left"
-        Invoke-Line pwsh.exe 0 ''
-        Assert ((Get-Installed).State -eq 'Running') 'the line in the newer PowerShell leaves the service that is there'
+
+        $from = Get-Source
+        Assert ($from.StartsWith("$setup\") -and (Test-Path $from)) "Windows has the installer at $from"
+        Assert ((Get-FileHash $from).Hash -eq (Get-FileHash $first).Hash) 'which is the one that was checked'
+        $owner = (Get-Acl $setup).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        Assert ($owner -eq 'S-1-5-32-544') "its folder is the administrators': $owner"
+        $done = Get-Done $from
+        Assert ($done -eq 'read') "an account without rights reads it, and that is all: $done"
+
         $code = (Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Selkies').PSChildName
-        $run = Start-Process msiexec.exe "/i $code ADDLOCAL=Camera /qn /l*v `"$log`"" -Wait -PassThru
-        if ($run.ExitCode -eq 0 -and (Test-Path $camera)) { Write-Host "ok: Windows' settings add a choice, though the file it came from is gone" }
-        else { Write-Host "::warning::Windows' settings add no choice once the file is gone: msiexec ends with $($run.ExitCode)" }
-    } finally { Start-Process msiexec.exe "/x `"$first`" /qn" -Wait }
+        Remove-Item (Join-Path $folder 'LICENSE.txt')
+        Invoke-Installer "/fomus $code"
+        Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a repair brings a file back, with the download gone'
+        Invoke-Installer "/i $code ADDLOCAL=Camera"
+        Assert (Test-Path $camera) "and Windows' settings add a choice"
+
+        $env:SELKIES_OPTIONAL_DRIVERS = 'vdd'
+        Invoke-Line pwsh.exe 0 ''
+        Remove-Item Env:SELKIES_OPTIONAL_DRIVERS
+        Assert ($said.Contains('withSELKIES_SILENTnobodyanswers')) 'a driver Windows asks about is left out where nobody answers'
+        Assert ((Get-Installed).State -eq 'Running') 'the line in the newer PowerShell leaves the service that is there'
+        Assert ((Get-Source) -eq $from) 'and the installer where it was'
+        Invoke-Line pwsh.exe 0 '' @() $second
+        $new = Get-Source
+        Assert ($new -ne $from -and (Test-Path $new) -and @(Get-ChildItem $setup).Count -eq 1) "an upgrade keeps its own installer, and that one alone: $new"
+        Invoke-Installer "/x `"$second`""
+        Assert-Gone
+
+        # One that was installed from elsewhere, as the line did it before it kept the installer
+        Copy-Item $first "$env:windir\Temp\selkies-before.msi"
+        Invoke-Installer "/i `"$env:windir\Temp\selkies-before.msi`""
+        Remove-Item "$env:windir\Temp\selkies-before.msi"
+        Invoke-Line powershell.exe 0 ''
+        $from = Get-Source
+        if ($from.StartsWith("$setup\")) { Write-Host "ok: the line takes the source of the same version over: $from" }
+        else { Write-Host "::warning::the same version once more leaves the source where it was: $from" }
+    } finally {
+        foreach ($msi in $first, $second) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait }
+    }
     Assert-Gone
 }
 if ($failed) { throw "$($failed.Count) parts failed: $($failed -join '; ')" }

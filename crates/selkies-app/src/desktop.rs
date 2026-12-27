@@ -304,6 +304,8 @@ struct SecondaryWindow {
     writing_at: Option<[f64; 4]>,
     /// The picture of what it has not finished, and its place in the window's pixels.
     unfinished: Option<(Arc<CursorImage>, [f32; 4])>,
+    /// The text in that picture.
+    composing: String,
     mouse_buttons: u32,
     modifiers: ModifiersState,
     cursor_grabbed: bool,
@@ -503,7 +505,7 @@ impl DesktopApp {
                 Wanted::Dialog(asked) if asked.save && !picked.is_empty() => {
                     self.front.accept_save(asked.id, picked.swap_remove(0));
                 }
-                Wanted::Dialog(asked) => self.front.answer_dialog(&asked.id, picked),
+                Wanted::Dialog(asked) => self.front.answer_dialog(asked.id, picked),
             }
         }
     }
@@ -1534,6 +1536,7 @@ impl DesktopApp {
                 pressed_at: (0.0, 0.0),
                 writing_at: None,
                 unfinished: None,
+                composing: String::new(),
                 mouse_buttons: 0,
                 modifiers: ModifiersState::empty(),
                 cursor_grabbed: false,
@@ -2710,6 +2713,19 @@ impl ApplicationHandler for DesktopApp {
             voice.window_event(&p.window, &event);
         }
         let event = self.as_clicked(window_id, event);
+        let pressed = matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } | WindowEvent::Touch(Touch {
+                phase: TouchPhase::Started,
+                ..
+            })
+        );
+        if pressed {
+            self.finish_writing(window_id);
+        }
         if self.take_by_game(window_id, &event) || self.take_by_hand(event_loop, window_id, &event)
         {
             // It was the session's.

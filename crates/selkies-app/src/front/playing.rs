@@ -67,6 +67,14 @@ impl FrontController {
             here.begin_session();
         }
         self.settling = None;
+        // What the last server was asked for is not what this one's user picked.
+        for key in FORMAT_SETTINGS {
+            let settings = &mut self.ui.state.settings;
+            settings.clear_client_override(key);
+            if let Some(pick) = self.vault.prefs.picks.get(key) {
+                settings.set_client_override(key, pick.clone(), true);
+            }
+        }
         self.say_undecodable(None);
     }
 
@@ -216,7 +224,38 @@ impl FrontController {
 
 #[cfg(test)]
 mod tests {
+    use selkies_client_core::ClientConfig;
+    use serde_json::json;
+
     use super::*;
+    use crate::front::SessionUpdate;
+    use crate::front::heard::tests::Desk;
+
+    #[test]
+    fn what_one_server_was_asked_for_is_no_pick_for_the_next() {
+        let mut desk = Desk::new("format-picks");
+        let front = &mut desk.front;
+        front.keep_pick("encoder", json!("h265enc"));
+        front.begin_playing();
+        front.ui.state.device.playable = Some(Playable {
+            formats: vec![Format {
+                codec: "h264".to_owned(),
+                full_color: false,
+                ten_bit: false,
+            }],
+            ..Playable::default()
+        });
+        let said = json!({"encoder": {"value": "h265enc", "allowed": ["h265enc", "h264enc"]}});
+        let said = said.as_object().expect("settings").clone();
+        front.apply_session_update(SessionUpdate::ServerSettings(said.into()));
+        let picked = |front: &FrontController| {
+            let settings = &front.ui.state.settings;
+            settings.client_override("encoder").cloned()
+        };
+        assert_eq!(picked(front), Some(json!("h264enc")));
+        front.connect_direct(ClientConfig::new("https://127.0.0.1:9"));
+        assert_eq!(picked(front), Some(json!("h265enc")));
+    }
 
     #[test]
     fn every_format_has_its_name_and_its_words() {

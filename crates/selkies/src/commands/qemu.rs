@@ -29,10 +29,10 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use log::{error, info, warn};
 use selkies_qemu::agent::{self, FileSender};
-use selkies_qemu::config::{Action, Config, Transport, USAGE};
+use selkies_qemu::config::{Action, AudioMode, Config, Transport, USAGE};
 use selkies_qemu::profile::{
-    DetectedCapabilities, ProfileRequest, render_selkies_env, resolve_capabilities,
-    selkies_env_pairs,
+    DetectedCapabilities, ProfileRequest, missing_for_sound, render_selkies_env,
+    resolve_capabilities, selkies_env_pairs,
 };
 use selkies_qemu::qmp;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -45,6 +45,7 @@ use crate::server::{self, RunHooks};
 use crate::settings::{self, Settings};
 
 use super::bundle::{self, Bundle};
+use super::session::Session;
 
 /// QEMU flags that take a single value (`--flag VALUE` or `--flag=VALUE`).
 const QEMU_VALUE_FLAGS: &[&str] = &[
@@ -357,6 +358,7 @@ pub fn main(argv: &[String], prog: &str) -> i32 {
         }
     };
 
+    offer_bundled_tools();
     match action {
         Action::Help => {
             print!("{USAGE}");
@@ -388,6 +390,61 @@ pub fn main(argv: &[String], prog: &str) -> i32 {
     }
 }
 
+const UNHEARD: &str = "the guest's sound is not played";
+
+/// Whether the command line and the environment leave it open where the guest's sound goes.
+fn names_no_sound(config: &Config) -> bool {
+    config.audio_mode == AudioMode::Pulse
+        && config.pulse_server.is_none()
+        && config.audio_sink.is_none()
+        && config.audio_source.is_none()
+}
+
+/// A sound server for this process alone, as a session has one ([`Session::sound_server`]): the
+/// server makes the sink it records there, and the guest plays into it. It ends with this, and
+/// nothing else does: QEMU itself may be a child of this process, from the script that ran both.
+struct OwnSound(Session);
+
+impl OwnSound {
+    fn start() -> Option<Self> {
+        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let mut own = match Session::new_in(base.as_deref(), std::env::vars().collect()) {
+            Ok(session) => Self(session),
+            Err(error) => {
+                warn!(target: "audio", "no directory for a sound server: {error}");
+                return None;
+            }
+        };
+        own.0.tied = true;
+        own.0.sound_server()?;
+        Some(own)
+    }
+
+    fn server(&self) -> Option<&str> {
+        self.0.env.get("PULSE_SERVER").map(String::as_str)
+    }
+}
+
+impl Drop for OwnSound {
+    fn drop(&mut self) {
+        self.0.stop_started();
+    }
+}
+
+/// Lets the bridge find `pacat` and `pactl` in the bundle, where the host has none.
+fn offer_bundled_tools() {
+    let Some(bundle) = Bundle::locate() else {
+        return;
+    };
+    let mut path = std::env::var_os("PATH").unwrap_or_default();
+    if !path.is_empty() {
+        path.push(":");
+    }
+    path.push(bundle.libexec());
+    // SAFETY: called single-threaded, before any runtime is made.
+    unsafe { std::env::set_var("PATH", path) };
+}
+
 /// The server's own debug setting, for the modes that start no server.
 fn debug_wanted(selkies_args: &[String]) -> bool {
     Settings::parse(selkies_args, &|name| std::env::var(name).ok())
@@ -415,6 +472,9 @@ fn run_print_env(request: &ProfileRequest, prog: &str) -> i32 {
     });
     match result {
         Ok(caps) => {
+            if let Some(mute) = caps.mute {
+                warn!(target: "audio", "{UNHEARD}: {mute}");
+            }
             print!("{}", render_selkies_env(&caps, request.format));
             0
         }
@@ -508,6 +568,7 @@ fn run_integrated(
             graphic_consoles: config.consoles,
             audio_out: config.audio_mode.plays_output(),
             audio_in: config.audio_mode.captures_input() && config.microphone,
+            mute: None,
             clipboard: config.clipboard,
             webcam: false,
             agent: false,
@@ -551,10 +612,25 @@ fn run_integrated(
         }
     };
     let profile_req = config.profile_request();
+    let wants_sound = preflight.audio_enabled().on && names_no_sound(&config);
+    let mut sound = None;
     let probe_outcome = probe_runtime.block_on(async {
         let (probe_shutdown_tx, probe_shutdown_rx) = watch::channel(false);
+        let resolved = async {
+            let mut caps = resolve_capabilities(&profile_req, probe_shutdown_rx).await?;
+            if caps.mute.is_some() && wants_sound {
+                sound = OwnSound::start();
+                // Where the tools are missing, they still are.
+                if let Some(own) = &sound {
+                    caps.mute = missing_for_sound(own.server()).await;
+                    caps.audio_out = caps.mute.is_none();
+                    caps.audio_in = caps.audio_out && profile_req.microphone;
+                }
+            }
+            Ok::<_, String>(caps)
+        };
         tokio::select! {
-            res = resolve_capabilities(&profile_req, probe_shutdown_rx) => Ok(res),
+            res = resolved => Ok(res),
             name = server::shutdown_signal() => {
                 let _ = probe_shutdown_tx.send(true);
                 info!(target: "main", "Received {name}, shutting down");
@@ -573,6 +649,15 @@ fn run_integrated(
             return 1;
         }
     };
+    if let Some(mute) = caps.mute {
+        warn!(target: "audio", "{UNHEARD}: {mute}");
+        sound = None;
+    }
+    if let Some(server) = sound.as_ref().and_then(OwnSound::server) {
+        config.pulse_server = Some(server.to_owned());
+        // SAFETY: called single-threaded, between the probe's runtime and the server's.
+        unsafe { std::env::set_var("PULSE_SERVER", server) };
+    }
 
     let uploads = caps.agent.then(|| {
         UploadsFolder::new(&selkies_draw::dirs::state_home().join("selkies")).inspect_err(|error| {
@@ -982,6 +1067,7 @@ mod tests {
             graphic_consoles: 1,
             audio_out: true,
             audio_in: false,
+            mute: None,
             clipboard: true,
             webcam: false,
             agent: false,
@@ -1081,5 +1167,60 @@ mod tests {
             }
         }
         assert!(root.join("dir").is_dir());
+    }
+
+    #[test]
+    fn a_sound_server_of_its_own_is_for_who_named_none() {
+        let open = |args: &[&str], env: &[(&str, &str)]| {
+            let env = env_map(env);
+            let args = [&["--qmp", "/tmp/qmp"], args].concat();
+            match Config::parse(argv(&args), env) {
+                Ok(Action::Run(config)) => names_no_sound(&config),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(open(&[], &[]));
+        assert!(open(&["--microphone"], &[]));
+        assert!(!open(&["--audio-sink", "output"], &[]));
+        assert!(!open(&["--audio-source", "mic"], &[]));
+        assert!(!open(&["--pulse-server", "unix:/run/pulse"], &[]));
+        assert!(!open(&[], &[("PULSE_SERVER", "unix:/run/pulse")]));
+        assert!(!open(&["--audio-mode", "null"], &[]));
+    }
+
+    #[test]
+    fn a_sound_server_of_its_own_that_never_came_up_takes_nothing_with_it() {
+        let mut machine = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let session = Session::new_in(None, super::super::session::Env::new()).unwrap();
+        drop(OwnSound(session));
+        assert!(machine.try_wait().unwrap().is_none(), "it runs on");
+        machine.kill().unwrap();
+        machine.wait().unwrap();
+    }
+
+    #[test]
+    fn a_sound_server_of_its_own_ends_with_what_holds_it() {
+        use crate::commands::session::answers;
+        if crate::core::which("pulseaudio").is_none() {
+            return;
+        }
+        let mut machine = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let own = OwnSound::start().expect("it comes up");
+        let server = own.server().unwrap().to_owned();
+        let dir = own.0.runtime_dir.clone();
+        assert_eq!(server, format!("unix:{}/pulse/native", dir.display()));
+        let socket = dir.join("pulse/native");
+        assert!(answers(&socket));
+        drop(own);
+        assert!(!dir.exists() && !answers(&socket));
+        assert!(machine.try_wait().unwrap().is_none(), "it runs on");
+        machine.kill().unwrap();
+        machine.wait().unwrap();
     }
 }

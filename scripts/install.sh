@@ -151,13 +151,17 @@ main() {
     chmod 755 "${dir}"
     get "${REPO}/releases/download/${version}/SHA256SUMS" "${dir}/SHA256SUMS" || die "could not download SHA256SUMS of ${version}"
     # The list names the file: a pre-release's tag is a commit, its files' version is not
-    line="$(awk -v end="-${end}" '{ sub(/^\*/, "", $2) }
-        $2 ~ /^selkies-[0-9][^-]*-/ && substr($2, index(substr($2, 9), "-") + 8) == end { print $1, $2; exit }' "${dir}/SHA256SUMS")"
+    line=""
+    while [ -z "${line}" ] && read -r sum file; do
+        file="${file#\*}"
+        case "${file}" in
+            selkies-[0-9]*-*) [ "${file#selkies-*-}" != "${end}" ] || line="${sum}  ${file}" ;;
+        esac
+    done < "${dir}/SHA256SUMS"
     [ -n "${line}" ] || die "release ${version} has no selkies-*-${end}"
-    file="${line#* }"
     say "Selkies ${version}: ${file}"
     get "${REPO}/releases/download/${version}/${file}" "${dir}/${file}" || die "could not download ${file}"
-    echo "${line%% *}  ${dir}/${file}" | sha256sum -c - > /dev/null || die "${file} is not the file the release lists"
+    echo "${sum}  ${dir}/${file}" | sha256sum -c - > /dev/null || die "${file} is not the file the release lists"
     install_package "${format}" "${dir}/${file}"
 
     selkies=selkies
@@ -166,6 +170,10 @@ main() {
             *":${HOME}/.local/bin:"*) ;;
             *) selkies="~/.local/bin/selkies" ;;
         esac
+        # Without FUSE, as in most containers, an AppImage cannot be mounted
+        if ! [ -e /dev/fuse ] || ! { has fusermount || has fusermount3; }; then
+            selkies="APPIMAGE_EXTRACT_AND_RUN=1 ${selkies}"
+        fi
     fi
     say ""
     say "Selkies ${version} is installed. Its own desktop, in your browser:"

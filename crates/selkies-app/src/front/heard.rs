@@ -20,6 +20,7 @@
 use selkies_client_core::decode::DecoderBackend;
 use selkies_ui::contract::{ConnectionStatus, SessionRole, StreamKind, UiCommand};
 use selkies_ui::i18n::{Locale, Translator};
+use selkies_ui::settings::{SettingsStore, is_per_display_setting};
 use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample, ToastLevel};
 use serde_json::{Value, json};
 
@@ -133,6 +134,24 @@ impl FrontController {
         self.heard.demand = demand;
     }
 
+    /// Closes the microphone where the server takes none any more, and has the interface show its switch
+    /// as it is: one the server locks or hides would leave it open out of its user's sight.
+    pub(super) fn tend_microphone(&mut self) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        let is_on = |settings: &SettingsStore| {
+            let own = settings.client_override(consent::MICROPHONE.switch());
+            own == Some(&Value::Bool(true))
+        };
+        let settings = &self.ui.state.settings;
+        if is_on(settings) && !consent::MICROPHONE.allowed(settings) {
+            self.turn_microphone(false);
+        }
+        let on = is_on(&self.ui.state.settings);
+        self.show_switch(consent::MICROPHONE, on)
+    }
+
     /// Asks the server for its figures while they are on the screen, and no longer. The head of the
     /// open interface has the round trip, which is one of them.
     pub(super) fn ask_figures(&mut self) {
@@ -201,7 +220,12 @@ impl FrontController {
         let Some(said) = message.get("settings").and_then(Value::as_object) else {
             return false;
         };
-        for (key, value) in said.iter().filter(|(_, value)| !value.is_null()) {
+        // Of anything else, this device's own above all, the switch would show what is not so.
+        let of_stream = |key: &str| is_per_display_setting(key);
+        let said = said
+            .iter()
+            .filter(|(key, value)| of_stream(key) && !value.is_null());
+        for (key, value) in said {
             self.ui.state.settings.hold(key, value.clone());
         }
         true

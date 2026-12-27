@@ -2351,6 +2351,36 @@ impl UiState {
         self.cover = Some((texture, [width, height]));
     }
 
+    /// Forgets what the server of a session that is over said and asked, which the next one's user
+    /// would take for its own.
+    pub fn forget_session(&mut self) {
+        self.file_prompts.clear();
+        self.files = FilesState {
+            show_hidden: self.files.show_hidden,
+            ..FilesState::default()
+        };
+        self.apps = AppsState {
+            installed_only: self.apps.installed_only,
+            ..AppsState::default()
+        };
+        self.clipboard = ClipboardState::default();
+        self.stream_info = StreamPipelineInfo::default();
+        self.media_player = None;
+        self.media_players.clear();
+        self.cover = None;
+        self.recording = RecordingState {
+            available: self.recording.available,
+            ..RecordingState::default()
+        };
+        self.poor_connection = false;
+        self.settings.release_all();
+        let icons = &mut self.icon_textures;
+        icons.by_app.clear();
+        icons.pending_uploads.clear();
+        let gone = std::mem::take(&mut icons.textures).into_keys();
+        self.hub_images.pending_releases.extend(gone);
+    }
+
     /// Re-links [`AppEntry::icon_tex_id`] from [`Self::icon_textures`] after a catalog refresh.
     pub fn relink_app_icons(&mut self) {
         for entry in &mut self.apps.entries {

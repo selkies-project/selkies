@@ -12,7 +12,7 @@
 //! relay where one is configured for a full agent; every point delivers to the one inbound
 //! channel the task reads. `gather` builds the candidates: host candidates advertising the public
 //! address of their family behind 1:1 NAT (`IceConfig::public_ips`), with unique local preferences
-//! per address, then server-reflexive candidates by a STUN query over the IPv4 host points, and
+//! per address, then server-reflexive candidates by a STUN query over the host points, and
 //! beside the queries a TURN allocation. What a server answers within `SRFLX_OFFER_WAIT` is among
 //! the gathered candidates. One that takes longer does not hold the offer back, since a server no
 //! packet reaches never answers at all: its candidate is added when it lands (`late_candidate`)
@@ -234,7 +234,7 @@ pub struct IceConnection {
     /// What gathering left running (`late_candidate`): a TURN allocation, the lookup of the STUN
     /// server's name, and the queries it has not answered.
     pending_relay: Pending<Result<TurnRelay, IceError>>,
-    pending_lookup: Pending<io::Result<Option<SocketAddr>>>,
+    pending_lookup: Pending<io::Result<Vec<SocketAddr>>>,
     srflx_queries: Vec<SrflxQuery>,
     /// When the STUN server's answers are given up.
     srflx_until: tokio::time::Instant,
@@ -549,13 +549,13 @@ impl IceConnection {
         if let Some((host, port)) = servers.stun {
             let sockets: Vec<_> = self.points.iter().filter_map(|p| p.udp_socket()).collect();
             let lookup = async move {
-                let mut found = tokio::net::lookup_host((host, port)).await?;
+                let found = tokio::net::lookup_host((host, port)).await?;
                 // A socket just bound takes nothing before the runtime has seen it writable: the
                 // query would be dropped, and its answer half a second late.
                 for socket in sockets {
                     socket.writable().await?;
                 }
-                Ok(found.find(|a| a.is_ipv4()))
+                Ok(found.collect())
             };
             // A resolver without an answer takes longer than the gathering may.
             let until = self.srflx_until;
@@ -564,7 +564,7 @@ impl IceConnection {
             }));
         }
         let offer_at = started + SRFLX_OFFER_WAIT;
-        while self.pending_lookup.is_some() || !self.srflx_queries.is_empty() {
+        while self.pending_lookup.is_some() || self.offer_awaits_srflx() {
             tokio::select! {
                 message = inbound.recv() => match message {
                     Some(Inbound::Packet(packet)) => {
@@ -592,6 +592,16 @@ impl IceConnection {
         }
     }
 
+    /// Whether the offer is to wait for the STUN server: for every answer over IPv4, and over IPv6
+    /// only while there is none at all. Many a host has an IPv6 address and no way out from it, and
+    /// each of its offers would wait for as long as one may; what comes after all follows the offer.
+    fn offer_awaits_srflx(&self) -> bool {
+        let mut out = self.srflx_queries.iter();
+        let answered = |c: &Candidate| c.kind == CandidateType::Srflx;
+        out.any(|q| q.server.is_ipv4())
+            || !self.srflx_queries.is_empty() && !self.local_candidates.iter().any(answered)
+    }
+
     /// Whether a STUN or TURN server is still to answer, or a candidate it gave still to be
     /// taken from `late_candidate`: candidates yet to follow the offer.
     pub fn gathering(&self) -> bool {
@@ -617,9 +627,8 @@ impl IceConnection {
                         info!(target: "ice", "{} TURN relay candidate not gathered: {e}", self.name);
                     }
                 },
-                server = landed(&mut self.pending_lookup) => match server {
-                    Ok(Some(server)) => self.query_reflexive(server),
-                    Ok(None) => {}
+                servers = landed(&mut self.pending_lookup) => match servers {
+                    Ok(servers) => self.query_reflexive(&servers),
                     Err(e) => {
                         info!(target: "ice", "{} The STUN server's name does not resolve: {e}", self.name);
                     }
@@ -634,14 +643,21 @@ impl IceConnection {
         }
     }
 
-    /// Ask `server` for the reflexive address of each IPv4 host point.
-    fn query_reflexive(&mut self, server: SocketAddr) {
+    /// Ask the first STUN server address of each host point's family for its reflexive address.
+    fn query_reflexive(&mut self, servers: &[SocketAddr]) {
         for point in &self.points {
             let host =
                 point.protocol == Protocol::Udp && point.candidate.kind == CandidateType::Host;
-            if !host || !point.bound.is_ipv4() {
+            if !host {
                 continue;
             }
+            let Some(server) = servers
+                .iter()
+                .copied()
+                .find(|server| server.is_ipv4() == point.bound.is_ipv4())
+            else {
+                continue;
+            };
             let Ok(request) = stun::plain_binding_request() else {
                 continue;
             };

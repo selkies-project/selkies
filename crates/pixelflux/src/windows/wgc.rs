@@ -13,6 +13,7 @@
 //! free to be drawn into and no frame waits behind an older one; the newest is held until the
 //! next replaces it, and the areas the ones between changed are kept with it.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,16 +29,18 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, REGDB_E_CLASSNOTREG};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows::core::{HRESULT, HSTRING, IUnknown, Interface, RuntimeName, factory};
+use windows::core::{HRESULT, HSTRING, IUnknown, Interface, RuntimeName, Type, factory};
 
 use super::adapters::Gpu;
 use super::monitors::Monitor;
+use super::thrown::thrown_or;
 use super::wait::{Alarm, Event};
 use crate::capturer::{Area, Capturer, Facts, Lost, Payload, Picture};
 
@@ -126,6 +129,24 @@ fn borderless() -> bool {
     })
 }
 
+/// The capture item of `monitor`. Where the system has none, as for a monitor that has just gone,
+/// Windows 10 throws out of the call.
+fn item_of(monitor: HMONITOR) -> windows::core::Result<GraphicsCaptureItem> {
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let mut item: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the method takes these four arguments, and writes an item where it succeeds.
+    unsafe {
+        thrown_or(
+            interop.as_raw(),
+            monitor.0,
+            std::ptr::from_ref(&GraphicsCaptureItem::IID).cast(),
+            (&raw mut item).cast(),
+            interop.vtable().CreateForMonitor as *const c_void,
+        )
+        .and_then(|| Type::from_abi(item))
+    }
+}
+
 impl Wgc {
     /// Start capturing `monitor` on `gpu`, in linear floats where `white` tells an HDR desktop's
     /// SDR white, with the pointer drawn in where `cursor`.
@@ -148,11 +169,7 @@ impl Wgc {
             .and_then(|dxgi| unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) })
             .and_then(|device| device.cast())
             .map_err(said("the device"))?;
-        let item: GraphicsCaptureItem =
-            factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                // SAFETY: a handle no monitor has any more is refused.
-                .and_then(|interop| unsafe { interop.CreateForMonitor(monitor.handle) })
-                .map_err(said("the monitor's capture item"))?;
+        let item = item_of(monitor.handle).map_err(said("the monitor's capture item"))?;
         let before = KEPT.lock().unwrap().replace(item.clone());
         if before.is_none() {
             // SAFETY: COM stays up for the life of the process, as the item kept needs it.
@@ -348,5 +365,11 @@ mod tests {
     fn a_class_the_system_does_not_have_is_unknown() {
         assert!(!known::<Planted>());
         assert!(known::<Stock>());
+    }
+
+    #[test]
+    fn a_monitor_that_is_not_there_has_no_item() {
+        let nowhere = HMONITOR(std::ptr::without_provenance_mut(0x12345));
+        assert!(item_of(nowhere).is_err());
     }
 }

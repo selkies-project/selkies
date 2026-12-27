@@ -9,7 +9,7 @@
 # this user, without taking selkies:// links unless they are asked for, is upgraded with that choice
 # kept, refuses to go back, and is removed with nothing left behind.
 #
-# Usage: verify-client.ps1 <folder of the program and the installer> <folder of a later installer>
+# Usage: verify-client.ps1 <folder of the program and the installer> <folder of the later installers>
 #                          [<picture of the screen>]
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later, [string]$Picture)
 $ErrorActionPreference = 'Stop'
@@ -91,7 +91,9 @@ $folder = Join-Path $env:LOCALAPPDATA 'Programs\Selkies Client'
 $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Selkies Client.lnk'
 $links = 'HKCU:\Software\Classes\selkies'
 $first = (Get-Item "$Media/*.msi").FullName
-$second = (Get-Item "$Later/*.msi").FullName
+# A pre-release and its release (later-installers.sh), whose programs have the same version
+$candidate = (Get-Item "$Later/selkies-client-255.0.0rc1-*.msi").FullName
+$second = (Get-Item "$Later/selkies-client-255.0.0-*.msi").FullName
 $log = "$data-msi.log"
 
 # Run Windows Installer without a dialog, and show its log where it ends with another code
@@ -115,8 +117,11 @@ Invoke-Installer "/i `"$first`" ADDLOCAL=ALL"
 $command = "`"$folder\selkies-client.exe`" --open-url `"%1`""
 Assert ((Get-ItemPropertyValue "$links\shell\open\command" '(default)') -eq $command) "links open with $command"
 Assert ((Get-ItemPropertyValue $links 'URL Protocol') -eq '') 'and are marked as links'
-Invoke-Installer "/i `"$second`""
-Assert ((Get-ItemPropertyValue "$links\shell\open\command" '(default)') -eq $command) 'and still do after an upgrade'
+foreach ($next in $candidate, $second) {
+    Invoke-Installer "/i `"$next`""
+    Assert (Test-Path "$folder\selkies-client.exe") "the program is there after the upgrade to $next"
+    Assert ((Get-ItemPropertyValue "$links\shell\open\command" '(default)') -eq $command) 'and links still open with it'
+}
 Invoke-Installer "/i `"$first`"" 1603
 Assert (Test-Path "$folder\selkies-client.exe") 'an older version is refused and changes nothing'
 Invoke-Installer "/x `"$second`""

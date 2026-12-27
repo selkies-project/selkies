@@ -20,6 +20,7 @@
 //! | `awake` | The machine kept up while it streams |
 //! | `cursor` | The pointer's image as it changes |
 //! | `recording` | The recorder's commands (`recorder`) |
+//! | `thrown` | A call of the system's that can throw a C++ exception |
 //! | `urgency` | What the process asks of the system's schedulers while it captures |
 //! | `wait` | Waits finer than the system's tick |
 
@@ -41,6 +42,7 @@ mod run;
 pub mod secure;
 mod source;
 mod stage;
+mod thrown;
 mod urgency;
 mod wait;
 mod wgc;

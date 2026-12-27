@@ -90,6 +90,7 @@ mod heard;
 mod menu;
 mod midi;
 mod newer;
+mod offers;
 mod palette;
 mod playing;
 mod pointer;
@@ -109,7 +110,7 @@ use crate::clipboard_io::{
 use crate::consent;
 use crate::copied::{self, Asks, CopiedFile, Copies, Taken};
 use crate::failure::{Unopened, shown};
-use crate::keep::{clear_downloads, downloads, keep};
+use crate::keep::{clear_downloads, cut, downloads, keep};
 use crate::painter::{LatestPicture, Painter};
 use crate::picked::PickedFile;
 use crate::place::WindowPlace;
@@ -711,6 +712,7 @@ pub struct FrontController {
     pub seen: Seen,
     /// What the server said of itself.
     heard: heard::Heard,
+    offers: offers::Offers,
     newer: newer::Newer,
     menu: menu::Menu,
     /// The session's pointer, where this program draws it.
@@ -785,6 +787,8 @@ pub struct FrontController {
     settling: Option<Asked>,
     /// Where the files of accepted save dialogs go, by the dialogs' names.
     saves: BTreeMap<String, PickedFile>,
+    /// The dialogs of this session that its user picks for just now.
+    picking: BTreeSet<String>,
     downloads: Underway,
     uploads: Underway,
     /// Whether the agents are paused or stopped.
@@ -888,6 +892,8 @@ const MOST_APPS: usize = 4_096;
 const MOST_PLAYERS: usize = 64;
 /// How many of its jobs are, the newest where there are more.
 const MOST_JOBS: usize = 256;
+/// How many bytes of each line and word of a job are kept.
+const LONGEST_LINE: usize = 1_000;
 /// How many pictures of a SealSkin server are fetched at once, and how many of a list at most.
 const PICTURES_AT_ONCE: usize = 4;
 const MOST_PICTURES: usize = 1_024;
@@ -1058,6 +1064,7 @@ impl FrontController {
             pictures: 0,
             seen: Seen::default(),
             heard: heard::Heard::default(),
+            offers: offers::Offers::default(),
             newer: newer::Newer::default(),
             menu: menu::Menu::default(),
             pointer: pointer::Pointer::default(),
@@ -1103,6 +1110,7 @@ impl FrontController {
             ear: Ear::default(),
             settling: None,
             saves: BTreeMap::new(),
+            picking: BTreeSet::new(),
             downloads: Underway::new(),
             uploads: Underway::new(),
             agents_held: false,
@@ -2071,6 +2079,9 @@ impl FrontController {
         self.end_capture();
         self.end_midi();
         self.end_cover();
+        self.ui.state.forget_session();
+        self.picking.clear();
+        self.saves.clear();
         self.pending_actions
             .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
     }
@@ -2158,6 +2169,12 @@ impl FrontController {
     /// Routes a normalized [`UiInput`] through [`SelkiesUi`] and executes every emitted
     /// [`UiCommand`].
     pub fn handle_ui_input(&mut self, input: &UiInput) {
+        if self
+            .offers
+            .is_too_soon(input, self.ui.scene(), Instant::now())
+        {
+            return;
+        }
         let commands = self.ui.handle_input(input);
         for cmd in commands {
             self.execute_ui_command(cmd);
@@ -2413,9 +2430,10 @@ impl FrontController {
                 self.ui.mark_dirty();
                 match asked {
                     Some(asked) if answer == "device" => {
+                        self.picking.insert(id);
                         self.pending_actions.push(WindowAction::PickFor(asked));
                     }
-                    _ => self.answer_dialog(&id, Vec::new()),
+                    _ => self.hand_over(id, Vec::new()),
                 }
             }
             UiCommand::AnswerFromSession { id, at, name } => {
@@ -2776,9 +2794,15 @@ impl FrontController {
         });
     }
 
-    /// Hands an application's open dialog the files picked for it, or cancels it with none.
-    pub fn answer_dialog(&self, id: &str, picked: Vec<PickedFile>) {
-        let id = id.to_owned();
+    /// Hands an application's open dialog the files picked for it, or cancels it with none. Files
+    /// picked for a session that is over by now go to no other.
+    pub fn answer_dialog(&mut self, id: String, picked: Vec<PickedFile>) {
+        if self.picking.remove(&id) {
+            self.hand_over(id, picked);
+        }
+    }
+
+    fn hand_over(&self, id: String, picked: Vec<PickedFile>) {
         let Some(tx) = self.session.as_ref().map(|one| one.update_tx.clone()) else {
             return;
         };
@@ -2791,7 +2815,10 @@ impl FrontController {
     }
 
     /// Lets an application save, for its file to be put at `to` once it is written.
-    pub fn accept_save(&self, id: String, to: PickedFile) {
+    pub fn accept_save(&mut self, id: String, to: PickedFile) {
+        if !self.picking.remove(&id) {
+            return;
+        }
         self.with_http(|http| async move {
             Some(match sent::answer(&http, &id, "save").await {
                 Ok(()) => SessionUpdate::SaveChosen { id, to },
@@ -3488,6 +3515,7 @@ impl FrontController {
         self.ask_figures();
         self.tend_pointer(Instant::now());
         needs_redraw |= self.tend_capture();
+        needs_redraw |= self.tend_microphone();
         self.tend_midi();
         self.tend_text_size();
         self.tend_cover();
@@ -3495,6 +3523,7 @@ impl FrontController {
         self.painter.await_picture(awaits);
         // After all that was heard, as the loop may sleep from here on.
         needs_redraw |= self.tell_interface();
+        self.offers.look(self.ui.scene(), Instant::now());
         needs_redraw
     }
 
@@ -4017,7 +4046,14 @@ impl FrontController {
             }
             SessionUpdate::CursorUpdate(cursor) => {
                 match parse_remote_cursor_update(&cursor) {
-                    Ok(update) => {
+                    Ok(mut update) => {
+                        // Its picture is kept by the number its server gives it, and shown again for
+                        // that number: in another session it is another's.
+                        if let RemoteCursorUpdate::Custom { handle, .. } = &mut update
+                            && *handle != 0
+                        {
+                            *handle = (self.next_session_id << 32) | (*handle & 0xffff_ffff);
+                        }
                         self.keep_cursor(&update);
                         self.pending_actions
                             .push(WindowAction::SetRemoteCursor(update));
@@ -4038,7 +4074,11 @@ impl FrontController {
                 false
             }
             SessionUpdate::Notice(msg) => {
-                self.ui.state.push_toast(ToastLevel::Info, msg, 3000);
+                // The words may be the server's, which are not to pass for this program's.
+                let from = self.session.as_ref();
+                let from = from.map(|session| shown(&session.config.endpoint));
+                let words = from.map_or(msg.clone(), |from| format!("{from}: {msg}"));
+                self.ui.state.push_toast(ToastLevel::Info, words, 3000);
                 self.ui.mark_dirty();
                 true
             }
@@ -4566,10 +4606,11 @@ impl FrontController {
         } else if let Some(idx) = existing_idx {
             let job = &mut self.ui.state.apps.jobs[idx];
             if let Some(state) = obj.get("state").and_then(Value::as_str) {
-                state.clone_into(&mut job.state);
+                cut(state, LONGEST_LINE).clone_into(&mut job.state);
             }
             if obj.contains_key("phase") {
-                job.phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+                let phase = obj.get("phase").and_then(Value::as_str);
+                job.phase = phase.map(|phase| cut(phase, LONGEST_LINE).to_owned());
             }
             if obj.contains_key("progress") {
                 job.progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
@@ -4589,7 +4630,7 @@ impl FrontController {
             }
             if let Some(append) = obj.get("append").and_then(Value::as_array) {
                 for line in append.iter().filter_map(Value::as_str) {
-                    job.lines.push(line.to_owned());
+                    job.lines.push(cut(line, LONGEST_LINE).to_owned());
                 }
                 if job.lines.len() > MAX_CONSOLE_LINES {
                     let drop_n = job.lines.len() - MAX_CONSOLE_LINES;
@@ -4597,7 +4638,7 @@ impl FrontController {
                 }
             }
             if let Some(current) = obj.get("current").and_then(Value::as_str) {
-                current.clone_into(&mut job.current);
+                cut(current, LONGEST_LINE).clone_into(&mut job.current);
             }
         }
         self.sync_running_job_badges();
@@ -4682,18 +4723,11 @@ impl FrontController {
 fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
     let obj = val.as_object()?;
     let id = u32::try_from(obj.get("id")?.as_u64()?).ok()?;
-    let app = obj.get("app")?.as_str()?.to_owned();
-    let op = obj
-        .get("op")
-        .and_then(Value::as_str)
-        .unwrap_or("install")
-        .to_owned();
-    let state = obj
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("queued")
-        .to_owned();
-    let phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+    let kept = |word: &str| cut(word, LONGEST_LINE).to_owned();
+    let app = kept(obj.get("app")?.as_str()?);
+    let op = obj.get("op").and_then(Value::as_str).unwrap_or("install");
+    let state = obj.get("state").and_then(Value::as_str).unwrap_or("queued");
+    let phase = obj.get("phase").and_then(Value::as_str).map(kept);
     let progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
         let f = p as f32;
         if f > 1.0 {
@@ -4709,12 +4743,7 @@ fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
     let mut lines: Vec<String> = obj
         .get("lines")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(kept).collect())
         .unwrap_or_default();
     if lines.len() > 200 {
         let drop_n = lines.len() - 200;
@@ -4723,18 +4752,17 @@ fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
     let current = obj
         .get("current")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
     Some(AppJobInfo {
         id,
         app,
-        op,
-        state,
+        op: kept(op),
+        state: kept(state),
         phase,
         progress,
         code,
         lines,
-        current,
+        current: kept(current),
     })
 }
 
@@ -4928,16 +4956,7 @@ pub fn parse_remote_cursor_update(payload: &str) -> Result<RemoteCursorUpdate, S
     }
 
     let png_bytes = decode_base64_image_str(curdata)?;
-    let (dec_w, dec_h, rgba) = decode_image_to_rgba8(&png_bytes)?;
-    if dec_w == 0
-        || dec_h == 0
-        || dec_w > MAX_REMOTE_CURSOR_DIMENSION
-        || dec_h > MAX_REMOTE_CURSOR_DIMENSION
-    {
-        return Err(format!(
-            "cursor dimensions {dec_w}x{dec_h} out of allowed 1..={MAX_REMOTE_CURSOR_DIMENSION} range"
-        ));
-    }
+    let (dec_w, dec_h, rgba) = decode_image_within(&png_bytes, MAX_REMOTE_CURSOR_DIMENSION)?;
     let width = u16::try_from(dec_w).map_err(|_| "cursor width exceeds u16".to_owned())?;
     let height = u16::try_from(dec_h).map_err(|_| "cursor height exceeds u16".to_owned())?;
 
@@ -5086,24 +5105,29 @@ fn extract_wrapped_image_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> 
 /// `{"data": ...}`) before decoding. Rejects empty, unrecognized, zero-dimension, and oversized
 /// (`> 2048px`) images before allocating buffers.
 pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_image_within(bytes, MAX_PREVIEW_IMAGE_DIMENSION)
+}
+
+/// The same for a picture of at most `most` pixels a side, which is looked at before it is decoded.
+fn decode_image_within(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.is_empty() {
         return Err("empty image payload".to_owned());
     }
 
     if bytes.starts_with(PNG_MAGIC) {
-        return decode_png_preview_rgba8(bytes);
+        return decode_png_preview_rgba8(bytes, most);
     }
 
     if bytes.starts_with(JPEG_MAGIC) {
-        return decode_jpeg_preview_rgba8(bytes);
+        return decode_jpeg_preview_rgba8(bytes, most);
     }
 
     if let Some(unwrapped) = extract_wrapped_image_bytes(bytes)? {
         if unwrapped.starts_with(PNG_MAGIC) {
-            return decode_png_preview_rgba8(&unwrapped);
+            return decode_png_preview_rgba8(&unwrapped, most);
         }
         if unwrapped.starts_with(JPEG_MAGIC) {
-            return decode_jpeg_preview_rgba8(&unwrapped);
+            return decode_jpeg_preview_rgba8(&unwrapped, most);
         }
         return Err("unsupported wrapped image format (expected PNG or JPEG)".to_owned());
     }
@@ -5111,13 +5135,13 @@ pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String
     Err("unsupported image format (expected PNG or JPEG)".to_owned())
 }
 
-fn validate_preview_dimensions(width: u32, height: u32) -> Result<usize, String> {
+fn validate_preview_dimensions(width: u32, height: u32, most: u32) -> Result<usize, String> {
     if width == 0 || height == 0 {
         return Err(format!("invalid zero image dimensions {width}x{height}"));
     }
-    if width > MAX_PREVIEW_IMAGE_DIMENSION || height > MAX_PREVIEW_IMAGE_DIMENSION {
+    if width > most || height > most {
         return Err(format!(
-            "image dimensions {width}x{height} exceed maximum {MAX_PREVIEW_IMAGE_DIMENSION}px"
+            "image dimensions {width}x{height} exceed maximum {most}px"
         ));
     }
     let pixel_count = usize::try_from(width)
@@ -5135,7 +5159,7 @@ fn validate_preview_dimensions(width: u32, height: u32) -> Result<usize, String>
     Ok(pixel_count)
 }
 
-fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_png_preview_rgba8(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let limits = PngLimits {
         bytes: MAX_PREVIEW_DECODE_MEMORY_BYTES,
     };
@@ -5146,7 +5170,7 @@ fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
         .read_info()
         .map_err(|err| format!("PNG header decode error: {err}"))?;
     let info = reader.info();
-    let _ = validate_preview_dimensions(info.width, info.height)?;
+    let _ = validate_preview_dimensions(info.width, info.height, most)?;
 
     let out_size = reader
         .output_buffer_size()
@@ -5161,7 +5185,7 @@ fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     let frame = reader
         .next_frame(&mut raw)
         .map_err(|err| format!("PNG frame decode error: {err}"))?;
-    let pixel_count = validate_preview_dimensions(frame.width, frame.height)?;
+    let pixel_count = validate_preview_dimensions(frame.width, frame.height, most)?;
     let data = &raw[..frame.buffer_size()];
     let rgba_len = pixel_count * 4;
 
@@ -5210,7 +5234,7 @@ fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     Ok((frame.width, frame.height, rgba))
 }
 
-fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_jpeg_preview_rgba8(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let max_dim = usize::try_from(MAX_PREVIEW_IMAGE_DIMENSION)
         .map_err(|_| "preview dimension limit exceeds usize".to_owned())?;
     let options = DecoderOptions::default()
@@ -5224,7 +5248,7 @@ fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String
     if let Some((w, h)) = decoder.dimensions() {
         let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
         let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
-        let _ = validate_preview_dimensions(width, height)?;
+        let _ = validate_preview_dimensions(width, height, most)?;
     }
 
     let rgba = decoder
@@ -5235,7 +5259,7 @@ fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String
         .ok_or_else(|| "JPEG decoder returned no dimensions".to_owned())?;
     let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
     let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
-    let pixel_count = validate_preview_dimensions(width, height)?;
+    let pixel_count = validate_preview_dimensions(width, height, most)?;
     if rgba.len() != pixel_count * 4 {
         return Err(format!(
             "JPEG RGBA length mismatch: got {}, expected {}",
@@ -5984,6 +6008,90 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_a_server_numbers_is_no_other_servers() {
+        let mut desk = heard::tests::Desk::new("cursors");
+        let front = &mut desk.front;
+        let png = encode_test_png(1, 1, PngColorType::Rgba, &[0; 4]);
+        let cursor = json!({"curdata": BASE64_STANDARD.encode(&png), "handle": 7}).to_string();
+        let mut numbers = Vec::new();
+        for address in ["https://127.0.0.1:9", "https://127.0.0.1:10"] {
+            front.connect_direct(ClientConfig::new(address));
+            for _ in 0..2 {
+                front.drain_window_actions();
+                front.apply_session_update(SessionUpdate::CursorUpdate(cursor.clone().into()));
+                let shown = front.drain_window_actions().pop();
+                let Some(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Custom {
+                    handle, ..
+                })) = shown
+                else {
+                    panic!("no cursor");
+                };
+                numbers.push(handle);
+            }
+        }
+        assert!(numbers[0] == numbers[1] && numbers[2] == numbers[3]);
+        assert_ne!(numbers[0], numbers[2], "the first one's picture would show");
+    }
+
+    #[test]
+    fn what_a_server_said_and_asked_ends_with_its_session() {
+        let mut desk = heard::tests::Desk::new("left-over");
+        let front = &mut desk.front;
+        let id = |n: usize| format!("{n:032x}");
+        let ask =
+            |n: usize| json!({"type": "file_dialog", "event": "ask", "mode": "open", "id": id(n)});
+        for n in 0..3 {
+            front.hear(&ask(n));
+        }
+        front.execute_ui_command(UiCommand::AnswerFilePrompt {
+            id: id(0),
+            answer: "device".to_owned(),
+        });
+        front.saves.insert(id(9), PathBuf::from("a.txt").into());
+        front.hear(
+            &json!({"type": "media_player", "title": "A", "state": "playing",
+            "players": [{"id": "p", "name": "P"}]}),
+        );
+        front.hear(&json!({"type": "stream_info", "info": {"encoder": "A"}}));
+        front.apply_apps_state_json(r#"{"installed": ["a"], "jobs": [{"id": 1, "app": "a"}]}"#);
+        front
+            .ui
+            .state
+            .register_app_icon("firefox", 1, 1, vec![0; 4]);
+        "a secret of A".clone_into(&mut front.ui.state.clipboard.text);
+        "folder/of/A".clone_into(&mut front.ui.state.files.cwd);
+        front.ui.state.poor_connection = true;
+
+        assert!(front.ui.state.media_player.is_some() && front.ui.state.file_prompts.len() == 2);
+
+        let (address, asked) = asked_server();
+        front.connect_direct(ClientConfig::new(address));
+        let state = &front.ui.state;
+        assert!(state.file_prompts.is_empty() && front.saves.is_empty());
+        assert!(state.media_player.is_none() && state.media_players.is_empty());
+        assert_eq!(state.stream_info.encoder_name, "");
+        assert!(state.apps.entries.is_empty() && state.apps.jobs.is_empty());
+        assert!(state.icon_textures.by_app.is_empty());
+        assert_eq!(state.clipboard.text, "");
+        assert_eq!(state.files.cwd, "");
+        assert!(!state.poor_connection);
+
+        // The files that were being picked for the last server's dialog go to no other.
+        let own = std::env::temp_dir().join(format!("selkies-picked-{}", std::process::id()));
+        std::fs::write(&own, "mine").expect("a file");
+        front.answer_dialog(id(0), vec![own.clone().into()]);
+        front.hear(&ask(1));
+        front.execute_ui_command(UiCommand::AnswerFilePrompt {
+            id: id(1),
+            answer: "device".to_owned(),
+        });
+        front.answer_dialog(id(1), vec![own.clone().into()]);
+        let request = asked_for(&asked, "/api/file-dialog/");
+        assert!(request.contains(&id(1)), "{request}");
+        let _ = std::fs::remove_file(own);
+    }
+
+    #[test]
     fn a_links_page_is_told_and_opens_in_one_application() {
         let dir = TempDirGuard::new("link-page");
         let mut front = FrontController::new(
@@ -6351,6 +6459,19 @@ mod tests {
             .collect();
         front.hear(&json!({"type": "media_player", "players": players}));
         assert_eq!(front.ui.state.media_players.len(), MOST_PLAYERS);
+
+        let long = "é".repeat(100_000);
+        for appends in [false, true] {
+            let mut job =
+                json!({"id": 7, "app": "a", "state": long, "phase": long, "current": long});
+            job[if appends { "append" } else { "lines" }] = json!([long, long]);
+            assert!(front.apply_apps_job_json(&job.to_string()));
+            let job = &front.ui.state.apps.jobs[0];
+            assert_eq!(job.lines.len(), if appends { 4 } else { 2 });
+            let words = [&job.state, &job.current].into_iter().chain(&job.phase);
+            let longest = words.chain(&job.lines).map(String::len).max();
+            assert_eq!(longest, Some(LONGEST_LINE));
+        }
 
         for round in 0..3 {
             let names: Vec<String> = (0..50_000).map(|n| format!("app{round}-{n}")).collect();
@@ -7707,6 +7828,13 @@ mod tests {
         let cursor_png =
             encode_test_png(4, 3, PngColorType::Rgba, &[255, 0, 128, 255].repeat(4 * 3));
         let b64 = BASE64_STANDARD.encode(&cursor_png);
+
+        // One that is larger than a cursor is refused by what its header says, and not decoded.
+        let mut large = encode_test_png(600, 600, PngColorType::Rgba, &[0; 600 * 600 * 4]);
+        large.truncate(60);
+        let large = json!({"curdata": BASE64_STANDARD.encode(&large)}).to_string();
+        let refused = parse_remote_cursor_update(&large).expect_err("too large");
+        assert!(refused.contains("600x600"), "{refused}");
 
         // Valid JSON with out-of-bounds positive hotspot gets clamped to (width - 1, height - 1).
         let payload = json!({

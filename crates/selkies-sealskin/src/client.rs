@@ -18,6 +18,7 @@
 //!   [`Envelope`] payloads with AES-256-GCM, and performs a bounded one-shot re-handshake if the
 //!   server signals session expiry.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,10 @@ use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::HttpInfo;
 use hyper_util::rt::TokioExecutor;
 use selkies_client_core::http::patience;
+use selkies_client_core::reach::{Reach, Ways};
 use selkies_client_core::tls::build_rustls_client_config;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -415,7 +417,9 @@ const CHUNK: u64 = 1024 * 1024;
 /// Authenticated async HTTP/HTTPS client for the SealSkin end-user API.
 #[derive(Clone)]
 pub struct SealSkinClient {
-    http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    http: Client<HttpsConnector<Ways>, Full<Bytes>>,
+    /// The address the server answered from last.
+    answered_from: Arc<parking_lot::Mutex<Option<IpAddr>>>,
     base_url: Url,
     base_prefix: String,
     host_key: String,
@@ -434,17 +438,19 @@ impl std::fmt::Debug for SealSkinClient {
     }
 }
 
-/// An HTTP client that takes the certificates `profile` trusts for `host_key`.
+/// An HTTP client that takes the certificates `profile` trusts for `host_key`, and goes as far as
+/// `reach`.
 fn https_client(
     profile: &ServerProfile,
     host_key: &str,
-) -> Result<Client<HttpsConnector<HttpConnector>, Full<Bytes>>> {
+    reach: Reach,
+) -> Result<Client<HttpsConnector<Ways>, Full<Bytes>>> {
     let tls_config = build_rustls_client_config(&profile.effective_tls_policy(), host_key)?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config((*tls_config).clone())
         .https_or_http()
         .enable_http1()
-        .build();
+        .wrap_connector(reach.connector());
     Ok(Client::builder(TokioExecutor::new()).build(connector))
 }
 
@@ -462,10 +468,11 @@ impl SealSkinClient {
         pin_store: Arc<dyn E2eeV2PinStore>,
     ) -> Result<Self> {
         let (base_url, base_prefix, host_key) = parse_base_url(&profile.url, profile.api_port)?;
-        let http = https_client(&profile, &host_key)?;
+        let http = https_client(&profile, &host_key, Reach::Anywhere)?;
 
         Ok(Self {
             http,
+            answered_from: Arc::default(),
             base_url,
             base_prefix,
             host_key,
@@ -569,6 +576,7 @@ impl SealSkinClient {
         handoff: &SessionHandoff,
     ) -> Result<selkies_client_core::ClientConfig> {
         let mut cfg = handoff.to_client_config()?;
+        cfg.reach = Reach::of(*self.answered_from.lock());
         let Ok(mut parsed) = Url::parse(&cfg.endpoint) else {
             return Ok(cfg);
         };
@@ -592,7 +600,7 @@ impl SealSkinClient {
         // Its certificate is one of its own address, which is seldom the API's.
         let host = parsed.host_str().unwrap_or_default();
         let port = parsed.port_or_known_default().unwrap_or(443);
-        let http = https_client(&self.profile, &format!("{host}:{port}"))?;
+        let http = https_client(&self.profile, &format!("{host}:{port}"), cfg.reach)?;
         let response = http.request(req).await.map_err(|e| {
             if let Some(untrusted) = SealSkinError::of_certificate(&e) {
                 return untrusted;
@@ -1266,6 +1274,9 @@ impl SealSkinClient {
             }
         })?;
 
+        if let Some(connection) = response.extensions().get::<HttpInfo>() {
+            *self.answered_from.lock() = Some(connection.remote_addr().ip());
+        }
         let status = response.status();
         let resp_ct = response
             .headers()
@@ -1542,6 +1553,50 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_at_home_is_handed_over_by_a_server_at_home_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("its address");
+        let (tell, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let length = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..length]).into_owned();
+                let _ = tell.send(request.lines().next().unwrap_or_default().to_owned());
+                let answer = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                    content-length: 2\r\nconnection: close\r\n\r\n[]";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let profile = ServerProfile::new("home", format!("http://{address}"));
+        let client = SealSkinClient::new(profile).expect("a client");
+        let mut handoff = SessionHandoff::new("s", "desk.example", 443);
+        handoff.session_url = Some(format!("http://{address}/reboot?access_token=x"));
+
+        for far in [None, Some(IpAddr::from([1, 1, 1, 1]))] {
+            *client.answered_from.lock() = far;
+            let why = client.prepare_session_config(&handoff).await;
+            assert!(why.is_err(), "{far:?}");
+            assert!(asked.try_recv().is_err(), "nothing was asked of it");
+        }
+        handoff.session_url = Some(format!("http://{address}/s/"));
+        let named = client.prepare_session_config(&handoff).await.expect("one");
+        assert_eq!(
+            named.reach,
+            Reach::Abroad,
+            "nor does its session open there"
+        );
+
+        // Once it has answered from there it is at home itself.
+        client.list_sessions().await.expect("an answer");
+        assert!(asked.recv().await.expect("one").contains("/api/sessions"));
+        handoff.session_url = Some(format!("http://{address}/s/?access_token=x"));
+        let named = client.prepare_session_config(&handoff).await.expect("one");
+        assert_eq!(named.reach, Reach::Anywhere);
+        assert!(asked.recv().await.expect("one").contains("/s/?access"));
+    }
 
     #[test]
     fn an_answer_that_is_not_sealed_is_refused_where_the_session_is() {

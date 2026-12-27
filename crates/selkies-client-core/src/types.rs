@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::input::clipboard::ClipboardPayload;
+use crate::reach::Reach;
 
 /// Unified error type returned by transport, TLS, codec, audio, and HTTP API operations.
 #[derive(Debug, Error)]
@@ -384,6 +385,9 @@ pub struct ClientConfig {
     /// Runtime TLS verification policy (skipped during JSON serialization).
     #[serde(skip)]
     pub tls_policy: TlsPolicy,
+    /// Where the endpoint may lead: one that a server named is not its user's word.
+    #[serde(skip)]
+    pub reach: Reach,
 }
 
 fn default_display_id() -> String {
@@ -442,6 +446,7 @@ impl ClientConfig {
             video_bitrate_kbps: None,
             tls_fingerprint: None,
             tls_policy: TlsPolicy::SystemRoots,
+            reach: Reach::Anywhere,
         }
     }
 

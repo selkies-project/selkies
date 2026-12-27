@@ -9,7 +9,8 @@
 #
 #   - The ordinary user starts the downloaded program from Explorer, types a
 #     password, and has the page until they close the window.
-#   - The one line of the docs, in Windows PowerShell, opens the installer.
+#   - The one line of the docs, in Windows PowerShell, opens the installer, and asks
+#     for the password in its own window once that is closed.
 #   - The installer's service serves the desktop over HTTPS, and the program
 #     started from Explorer beside it says so and starts nothing.
 #   - The ordinary user installs the native client from its installer and
@@ -20,6 +21,8 @@
 #     as a camera of this computer, with the picture that was sent.
 #   - The server says in its log when Windows' firewall keeps other computers out,
 #     and when it does no longer.
+#   - The one line brings a virtual monitor and a sound device, which this machine
+#     has not. Windows asks about the monitor's publisher, and is told no first.
 #
 # Each part runs whatever became of the one before, where it can, and one that
 # fails fails the script at its end. Where Windows gives the second user no
@@ -150,6 +153,19 @@ function Get-Seen([string]$name) {
     $fields
 }
 
+# Press a button of a window at the screen, each by what it says
+function Press-Button([string]$window, [string]$button, [int]$seconds) {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $buttons = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+    $found = Wait-For "a button '$button' in a window '$window'" $seconds {
+        [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -match $window } | ForEach-Object { $_.FindAll('Descendants', $buttons) } |
+            Where-Object { $_.Current.Name -match $button -and $_.Current.IsEnabled } | Select-Object -First 1
+    }
+    $found.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
 function Invoke-Part([string]$name, [scriptblock]$part) {
     Write-Host "--- $name"
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -252,18 +268,33 @@ Assert (Test-Path "$env:LOCALAPPDATA\Selkies\password.txt") 'closing the window 
 
 # --- the one line of the docs ---
 
-Invoke-Part 'The line for PowerShell opens the installer' {
+Invoke-Part 'The line for PowerShell opens the installer, and asks for the password' {
+    $kept = "$env:LOCALAPPDATA\Selkies\password.txt"
+    Assert (-not (Test-Path $kept)) 'this user has no password yet'
     $line = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install-from-folder.ps1`" `"$installer`""
     $shell = Start-Process powershell.exe $line -PassThru
-    $dialog = Wait-For 'the installer shows its window' 60 {
-        Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle -eq 'Selkies Setup' | Select-Object -First 1
+    $null = $shell.Handle
+    try {
+        Wait-For 'the installer shows its window' 60 { Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle -eq 'Selkies Setup' } | Out-Null
+        # The window is there before what is in it
+        Start-Sleep 3
+        Save-Screen 'one-line'
+        Press-Button '^Selkies Setup$' '^Next$' 20
+        Press-Button '^Selkies Setup$' '^Install$' 20
+        Press-Button '^Selkies Setup$' '^Finish$' 120
+        Wait-Console $shell "A password for this user's Selkies server:" 60 | Out-Null
+        Save-Screen 'one-line-password'
+        Assert (-not (Test-Path $kept)) 'the installer itself set none'
+        Invoke-Desk type $shell.Id $word
+        Wait-Console $shell 'Again:' 10 | Out-Null
+        Invoke-Desk type $shell.Id $word
+        Wait-For 'the line ends' 30 { $shell.HasExited } | Out-Null
+        Assert ($shell.ExitCode -eq 0 -and (Test-Path $kept)) "the password is this user's, and the line ends with $($shell.ExitCode)"
+    } finally {
+        if (-not $shell.HasExited) { $shell | Stop-Process -Force }
+        Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle | Stop-Process -Force
+        Start-Process msiexec.exe "/x `"$installer`" /qn" -Wait
     }
-    # The window is there before what is in it
-    Start-Sleep 3
-    Save-Screen 'one-line'
-    "ok: the installer shows its window"
-    $dialog | Stop-Process -Force
-    Wait-For 'the line ends with it' 30 { $shell.HasExited } | Out-Null
 }
 
 # --- the service ---
@@ -490,6 +521,60 @@ Invoke-Part 'The server says when no other computer reaches it' {
     } finally {
         $guards | ForEach-Object { Set-NetFirewallProfile -Name $_.Name -Enabled $_.Enabled }
     }
+}
+
+# --- a monitor and a sound device ---
+
+Invoke-Part 'The line brings drivers, and the server finds them' {
+    # A Windows for servers has its sound off
+    Start-Service AudioEndpointBuilder, Audiosrv
+    $env:SELKIES_OPTIONAL_DRIVERS = 'vdd,audio'
+    $line = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install-from-folder.ps1`" `"$installer`""
+    foreach ($answer in 'no', 'yes') {
+        $shell = Start-Process powershell.exe $line -PassThru -RedirectStandardOutput "$Out\line.log" -RedirectStandardError "$Out\line-errors.log"
+        $null = $shell.Handle
+        try {
+            # Selkies is there, so its installer is closed, and the drivers come all the same
+            Press-Button '^Selkies Setup$' '^Cancel$' 90
+            Press-Button '^Selkies Setup$|^Selkies$' '^Yes$' 20
+            Wait-For 'Windows asks about the publisher, or the line ends' 120 {
+                $shell.HasExited -or (Get-Process | Where-Object MainWindowTitle -eq 'Windows Security')
+            } | Out-Null
+            if (-not $shell.HasExited) {
+                Start-Sleep 1
+                Save-Screen "driver-question-$answer"
+                Press-Button '^Windows Security$' $(if ($answer -eq 'yes') { '^Install$' } else { "^(Do not|Don.t) install$" }) 30
+            } else { Write-Host '::warning::Windows did not ask about the publisher of the monitor' }
+            Wait-For 'the line ends' 180 { $shell.HasExited } | Out-Null
+        } finally {
+            "Windows is told $answer, and the line ends with $($shell.ExitCode):"
+            Get-Content "$Out\line.log", "$Out\line-errors.log"
+            if (-not $shell.HasExited) { $shell | Stop-Process -Force }
+        }
+        Assert ($shell.ExitCode -eq $(if ($answer -eq 'yes') { 0 } else { 1 })) 'as it has to'
+    }
+    Remove-Item Env:SELKIES_OPTIONAL_DRIVERS
+    $status = & "$env:ProgramFiles\Selkies\selkies-display-agent.exe" status | Out-String
+    Assert ($status -match 'MttVDD') "the display agent sees the monitor:`n$status"
+    $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore).FriendlyName -join ', '
+    Assert ($sound -match 'CABLE Input') "Windows has a sound device: $sound"
+
+    Restart-Service Selkies
+    Wait-For 'the page answers' 60 {
+        try { Invoke-WebRequest https://127.0.0.1:8080/ -SkipCertificateCheck -Headers @{ Authorization = "Basic $pair" } } catch { $null }
+    } | Out-Null
+    $page = "https://${user}:$([uri]::EscapeDataString($word))@localhost:8080/"
+    $words = "--headless=new --no-first-run --ignore-certificate-errors --user-data-dir=`"$room\page`" $page"
+    $browser = Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" $words -PassThru
+    try {
+        Wait-For 'a page streams' 40 { Select-String -SimpleMatch '[pcmflux] Recording' "$state\server.log" -ErrorAction Ignore } | Out-Null
+        Start-Sleep 5
+        Save-Screen 'with-drivers'
+        $said = Get-Content "$state\server.log" | Select-String 'display|monitor|audio|pcmflux|\[Windows\]' | ForEach-Object Line
+        'the server says:', $said
+        Assert (-not ($said -match 'no default audio endpoint')) 'the server has a sound device to record'
+        Assert ([bool]($said -match 'irtual')) 'the server speaks of the virtual monitor'
+    } finally { $browser | Stop-Process -Force -ErrorAction Ignore }
 }
 
 Copy-Item "$state\server.log", "$room\client\client.log", "$room\fields-*.log" $Out -ErrorAction Ignore

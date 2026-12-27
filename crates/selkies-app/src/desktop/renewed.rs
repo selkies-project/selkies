@@ -185,6 +185,7 @@ impl DesktopApp {
             seen: Seen::default(),
             writing_at: None,
             unfinished: None,
+            composing: String::new(),
             click_through: ClickThrough::new(),
             bar_strut,
             last_active_split: None,

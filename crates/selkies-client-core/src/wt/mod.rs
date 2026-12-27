@@ -132,7 +132,11 @@ pub async fn open(
     };
     let patience = PATIENCE + (asked.elapsed() * 6).min(PATIENCE);
     let line = line::Line::keep(config, &offer.ticket);
-    let session = match tokio::time::timeout(patience, Session::open(http.base_url(), &offer)).await
+    let session = match tokio::time::timeout(
+        patience,
+        Session::open(http.base_url(), http.reach(), &offer),
+    )
+    .await
     {
         Ok(Ok(session)) => session.with(line),
         Ok(Err(e)) => {

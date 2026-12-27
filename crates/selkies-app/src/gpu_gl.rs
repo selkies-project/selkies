@@ -1723,13 +1723,13 @@ unsafe impl Draws for GlPresenter {
     }
 
     #[cfg(target_os = "linux")]
-    fn await_turn(&mut self, at_once: bool) {
+    fn await_turn(&mut self, due: crate::canvas::Due) {
         let Some(screen) = &mut self.screen else {
             return;
         };
-        let whole = !at_once && screen.is_bare();
+        let whole = !due.at_once && screen.is_bare();
         if whole {
-            screen.sleep_before();
+            screen.sleep_before(due);
         }
         if whole != self.whole && self.ensure_current().is_ok() {
             self.whole = whole;
