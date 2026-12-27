@@ -710,6 +710,8 @@ pub struct FrontController {
     interface_open: bool,
     /// The page of the server's assistant, where it has one a browser can open.
     assistant: Option<String>,
+    /// The notice of why no session was opened.
+    failure: Option<u64>,
     /// The places of the modifiers the palette holds.
     pub(crate) soft_held: Vec<&'static str>,
     midi: midi::Devices,
@@ -1006,6 +1008,7 @@ impl FrontController {
             soft_held: Vec::new(),
             midi: midi::Devices::default(),
             assistant: None,
+            failure: None,
             focused: false,
             held_keys: Mutex::default(),
             copied_files,
@@ -2908,6 +2911,13 @@ impl FrontController {
         });
     }
 
+    /// Takes back why no session was opened: another try has said more.
+    fn drop_failure(&mut self) {
+        if let Some(id) = self.failure.take() {
+            self.ui.state.toasts.retain(|toast| toast.id != id);
+        }
+    }
+
     /// Asks whether to keep the login the session was opened with, where the host is kept without it.
     fn offer_to_keep_login(&mut self, endpoint: &str) {
         let auth = self.session.as_ref().map(|session| &session.config.auth);
@@ -3532,6 +3542,7 @@ impl FrontController {
             }
             SessionUpdate::Connected { endpoint } => {
                 self.assistant = None;
+                self.drop_failure();
                 self.mode = FrontMode::Streaming;
                 self.ui.state.snapshot.status = ConnectionStatus::Connected;
                 self.ui.state.snapshot.input_ownership = InputOwnership::Streaming;
@@ -3588,9 +3599,9 @@ impl FrontController {
                 self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
                 self.pending_actions
                     .push(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Default));
-                self.ui
-                    .state
-                    .push_toast(ToastLevel::Error, words, FAILURE_STAYS_MS);
+                self.drop_failure();
+                let state = &mut self.ui.state;
+                self.failure = Some(state.push_toast(ToastLevel::Error, words, FAILURE_STAYS_MS));
                 if let Some(tried) = tried.filter(|_| failure.wants_login) {
                     self.ask_login(&tried);
                 }
@@ -6449,6 +6460,23 @@ mod tests {
         let failure = Unopened::new(&err, PLACE, &login("new"));
         front.apply_session_update(SessionUpdate::ConnectionFailed(failure));
         assert!(!offered(&front), "a refused login is not one to keep");
+
+        // Why the last try failed is said once, and no more when one gets through
+        let reasons = |front: &FrontController| {
+            let toasts = front.ui.state.toasts.iter();
+            toasts.filter(|t| t.level == ToastLevel::Error).count()
+        };
+        assert_eq!(reasons(&front), 1);
+        let failure = Unopened::new(&err, PLACE, &login("other"));
+        front.apply_session_update(SessionUpdate::ConnectionFailed(failure));
+        assert_eq!(
+            reasons(&front),
+            1,
+            "the new reason takes the old one's place"
+        );
+        let endpoint = PLACE.to_owned();
+        front.apply_session_update(SessionUpdate::Connected { endpoint });
+        assert_eq!(reasons(&front), 0);
     }
 
     #[test]
