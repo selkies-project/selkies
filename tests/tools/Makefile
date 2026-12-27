@@ -14,6 +14,10 @@
 #                     the app-created uinput path with no kernel node
 #   hide_libs.so      makes dlopen fail for the libraries HIDE_LIBS names, so
 #                     a host that has them runs the paths of one that does not
+#   x11_fields        paints the screen in four fields of known colors and prints
+#                     where it is pressed and what is typed, for the native
+#                     client's session on a phone; needs libX11, so it is built
+#                     by its name
 #
 # The gamepad/ tools inspect the interposer backend by hand and need SDL2 and
 # libudev, so `make gamepad` builds them on request rather than `make all`.
@@ -37,6 +41,9 @@ uinput_abi_truth: uinput_abi_truth.c
 v4l2probe: v4l2probe.c
 	$(CC) $(CFLAGS) -o $@ $<
 
+x11_fields: x11_fields.c
+	$(CC) $(CFLAGS) -o $@ $< -lX11
+
 gamepad: gamepad/jsread gamepad/sdlenum gamepad/sdlread gamepad/sdlhotplug gamepad/udevscan
 
 gamepad/jsread: gamepad/jsread.c
@@ -55,6 +62,6 @@ gamepad/udevscan: gamepad/udevscan.c
 	$(CC) $(CFLAGS) -o $@ $< -ludev
 
 clean:
-	rm -f uinput_shim.so hide_libs.so uinput_abi_truth uinput_create_consume v4l2probe gamepad/jsread gamepad/sdlenum gamepad/sdlread gamepad/sdlhotplug gamepad/udevscan
+	rm -f uinput_shim.so hide_libs.so uinput_abi_truth uinput_create_consume v4l2probe x11_fields gamepad/jsread gamepad/sdlenum gamepad/sdlread gamepad/sdlhotplug gamepad/udevscan
 
 .PHONY: all gamepad clean

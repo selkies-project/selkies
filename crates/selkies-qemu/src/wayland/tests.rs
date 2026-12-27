@@ -381,6 +381,48 @@ async fn a_guest_flipping_faster_than_imports_finish_is_still_shown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compositor_that_reads_nothing_for_a_while_is_waited_for() {
+    let rig = Rig::start(1);
+    rig.until("the primary is shown", |s| s.fullscreen.len() == 1)
+        .await;
+    let framebuffer = tempfile::tempfile().unwrap();
+    framebuffer.set_len(64 * 4 * 64).unwrap();
+    let whole = crate::dbus::display::shared_scanout(
+        0,
+        framebuffer.into(),
+        0,
+        64,
+        64,
+        64 * 4,
+        crate::event::PIXMAN_X8R8G8B8,
+    );
+    rig.display.push(whole.unwrap());
+    rig.until("the first picture", |s| s.frames == 1).await;
+
+    let (go_on, stalled) = channel::channel::<()>();
+    let stall: Order = Box::new(move |_, _| {
+        let _ = stalled.recv();
+    });
+    rig.orders.send(stall).unwrap();
+    // Each a message of its own to the socket, which holds some hundreds.
+    let update = |x| DisplayEvent::UpdateMap {
+        console: 0,
+        damage: (x, 0, 1, 1),
+    };
+    for _ in 0..600 {
+        rig.display.push(update(0));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!rig._session.is_finished(), "the session ended");
+    rig.display.push(update(63));
+    go_on.send(()).unwrap();
+    rig.until("the last change", |s| {
+        s.damage.is_some_and(|(x, _, width, _)| x + width == 64)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_right_half_of_a_shared_framebuffer_is_shown_from_whole_rows() {
     let rig = Rig::start(1);
     rig.until("the primary is shown", |s| s.fullscreen.len() == 1)
@@ -485,6 +527,30 @@ async fn a_buffer_stored_bottom_up_is_redrawn_whole() {
     rig.until("the change", |s| s.frames == 2).await;
     let damage = rig.on_host(|s, _| s.damage).await;
     assert_eq!(damage, Some((0, 0, 64, 64)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_of_a_buffer_stored_bottom_up_is_redrawn_where_it_lies() {
+    let rig = Rig::start(1);
+    let mut top = page(0);
+    if let DisplayEvent::ScanoutDmabuf {
+        y0_top,
+        backing_height,
+        ..
+    } = &mut top
+    {
+        (*y0_top, *backing_height) = (true, 128);
+    }
+    rig.display.push(top);
+    rig.until("the first picture", |s| s.frames == 1).await;
+    rig.display.push(DisplayEvent::UpdateDmabuf {
+        console: 0,
+        damage: (0, 0, 64, 8),
+    });
+    rig.until("the change", |s| s.frames == 2).await;
+    // The first row of the picture is the last one in memory.
+    let damage = rig.on_host(|s, _| s.damage).await;
+    assert_eq!(damage, Some((0, 64, 64, 64)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

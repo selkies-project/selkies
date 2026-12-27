@@ -20,6 +20,8 @@ use pixelflux::Error;
 #[cfg(target_os = "linux")]
 use pixelflux::ScreenCapture;
 use pixelflux::sink::TextCaretSink;
+#[cfg(target_os = "linux")]
+use pixelflux::wayland::keymap::SeatKeymap;
 
 /// The bit of [`WaylandSeat::get_keyboard_state`]'s modifier mask that says Caps Lock is locked.
 pub const CAPS_LOCKED: u32 = 0x10;
@@ -35,6 +37,14 @@ pub trait WaylandSeat: Send + Sync {
     fn set_keymap_overlay(&self, binds: Vec<(u32, u32)>) -> Result<(), Error>;
     /// The seat's base keymap as XKB text.
     fn get_xkb_keymap_string(&self) -> Result<String, Error>;
+    /// The keymap keys are placed in before they reach the seat: on a host capture whose keys
+    /// pass to the host over EIS, the host's own and its active layout, else the seat's.
+    #[cfg(target_os = "linux")]
+    fn get_seat_keymap(&self) -> Result<SeatKeymap, Error>;
+    /// A count that moves when [`Self::get_seat_keymap`] has a new answer; read without
+    /// waiting on the compositor. pixelflux keeps one count for the process, which any host
+    /// capture's keymap moves: a move another made costs only a rebuild to the same answer.
+    fn keymap_generation(&self) -> u64;
     /// Set the seat's base layout from RMLVO names; false when the layout failed to compile.
     fn set_xkb_layout(
         &self,
@@ -95,6 +105,14 @@ impl WaylandSeat for ScreenCapture {
 
     fn get_xkb_keymap_string(&self) -> Result<String, Error> {
         ScreenCapture::get_xkb_keymap_string(self)
+    }
+
+    fn get_seat_keymap(&self) -> Result<SeatKeymap, Error> {
+        ScreenCapture::get_seat_keymap(self)
+    }
+
+    fn keymap_generation(&self) -> u64 {
+        pixelflux::wayland::keymap::host_keymap_generation()
     }
 
     fn set_xkb_layout(

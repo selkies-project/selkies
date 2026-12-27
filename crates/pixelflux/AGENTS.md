@@ -435,8 +435,9 @@ protocols where the host offers them, else kernel uinput devices where `/dev/uin
 the portal's own `Notify*` methods by keysym last. That order is measured rather than assumed: a
 socket write to the compositor runs about 4 us, a uinput write reaching its evdev node about 12 us,
 and a `Notify*` D-Bus call about 2 ms. A successful `ConnectToEIS` makes the session refuse `Notify*`, so
-libei is committed to only once its handshake binds a device, and the compositor's own keymap
-(delivered over EIS, read-only) resolves each key's base keysym with a raw-keycode fallback. A portal
+libei is committed to only once its handshake binds a device, and the compositor's own keymap and
+active layout (delivered over EIS) are where the caller places each key, which goes over as it is
+(`HostSession::key_keymap`). A portal
 that refuses those devices is asked again for capture alone. The Plasma 6.6 session the sandbox can run (`kwin_wayland --virtual` with
 `xdg-desktop-portal-kde` on a private bus, as selkies' `test_wayland_host_portal` brings it up) is the real
 non-wlroots target for the portal rung: KWin runs there with `KWIN_WAYLAND_NO_PERMISSION_CHECKS`, as the

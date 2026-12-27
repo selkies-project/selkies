@@ -46,7 +46,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_websockets::Message;
 
 use crate::settings::WS_MAX_MESSAGE_BYTES;
-use crate::ws::client::{NOTSENT_LOWAT_BYTES, SocketLink, close_message};
+use crate::ws::client::{NOTSENT_LOWAT_BYTES, PathKnown, SocketLink, close_message};
 use crate::ws::flight::FLIGHT_LATE_S;
 use crate::ws::protocol::{
     OPCODE_AUDIO, OPCODE_JPEG, OPCODE_MIC, OPCODE_PADDING, OPCODE_VIDEO, OPCODE_WEBCAM,
@@ -143,11 +143,33 @@ struct Lane {
     taken: AtomicU32,
     /// The bytes QUIC took of all the writer gave but audio.
     moved: AtomicU64,
+    /// The bytes of the last few messages sent in shards, and those of their shards, parity too.
+    messages: AtomicU64,
+    shards: AtomicU64,
+}
+
+impl Lane {
+    /// Count a message of `len` bytes, `sent` in shards.
+    fn count(&self, len: usize, sent: usize) {
+        let add = |sum: &AtomicU64, bytes: usize| {
+            let sum_now = sum.load(Ordering::Relaxed);
+            sum.store(sum_now - sum_now / 16 + bytes as u64, Ordering::Relaxed);
+        };
+        add(&self.messages, len);
+        add(&self.shards, sent);
+    }
+
+    /// The share of what the shards take of the path that is the messages'.
+    fn useful(&self) -> f64 {
+        let shards = self.shards.load(Ordering::Relaxed).max(1);
+        self.messages.load(Ordering::Relaxed) as f64 / shards as f64
+    }
 }
 
 /// The path as the data plane asks about it.
 pub struct PathLink {
     lane: Arc<Lane>,
+    path: Arc<Path>,
 }
 
 impl SocketLink for PathLink {
@@ -167,6 +189,13 @@ impl SocketLink for PathLink {
 
     fn sends_apart(&self) -> bool {
         true
+    }
+
+    fn path_known(&self) -> PathKnown {
+        PathKnown {
+            holds_to_bps: (self.path.carries()).map(|pace| pace as f64 * 8.0 * self.lane.useful()),
+            others_ms: self.path.others().as_secs_f64() * 1000.0,
+        }
     }
 
     fn takes_bulk(&self) -> bool {
@@ -256,6 +285,17 @@ async fn write(
     }
 }
 
+/// When a shard of `len` bytes goes at `pace` bytes a second, `next` the time the one after may. A
+/// timer is a tick late at times, so what was left unused of two is made up for, or one shard's
+/// time where that is longer.
+fn after(next: &mut Instant, now: Instant, len: usize, pace: u64) -> Instant {
+    let takes = Duration::from_secs_f64(len as f64 / pace as f64);
+    let earliest = now.checked_sub(takes.max(2 * SHARD_TICK)).unwrap_or(now);
+    let at = (*next).max(earliest);
+    *next = at + takes;
+    at
+}
+
 /// The bulk lane's end: writes one message after the other until the connection ends.
 struct LaneWriter {
     conn: Connection,
@@ -266,6 +306,8 @@ struct LaneWriter {
     sent_bytes: usize,
     requests: mpsc::Receiver<Request>,
     spare: Spare,
+    /// When the next shard may go on a path that wants them evenly.
+    even_at: Instant,
     control: Control,
 }
 
@@ -344,8 +386,10 @@ impl LaneWriter {
             self.path.loss(),
             self.spare.shards(Instant::now()),
         );
+        let sent = shards.iter().map(Bytes::len).sum::<usize>();
+        self.lane.count(bulk.data.len(), sent);
         // Kept before it goes: a page on a narrow path misses a shard while the rest still follow.
-        let size = bulk.data.len() + shards.iter().map(Bytes::len).sum::<usize>();
+        let size = bulk.data.len() + sent;
         self.sent_bytes += size;
         self.sent.push_back(Sent {
             bulk,
@@ -379,10 +423,24 @@ impl LaneWriter {
         }
     }
 
+    /// Wait until a shard of `len` bytes may go on a path that wants them evenly ([`Path::pace`]).
+    /// QUIC's own pacing lets ten packets go at once, which such a path drops most of.
+    async fn evenly(&mut self, len: usize) {
+        let Some(pace) = self.path.pace() else { return };
+        let now = Instant::now();
+        let at = after(&mut self.even_at, now, len, pace);
+        if at > now {
+            self.path.hold(true);
+            tokio::time::sleep_until(at.into()).await;
+            self.path.hold(false);
+        }
+    }
+
     /// Queue one shard, once few enough wait in QUIC for the audio behind them to go soon, and
     /// once what the control stream was given has gone: QUIC sends datagrams ahead of any stream,
     /// so on a full path the shards would keep it back, and the frames after it wait for it.
-    async fn shard(&self, shard: Bytes) -> Result<(), LinkError> {
+    async fn shard(&mut self, shard: Bytes) -> Result<(), LinkError> {
+        self.evenly(shard.len()).await;
         let mut looks = 0;
         loop {
             let room = self.path.room.notified();
@@ -866,6 +924,7 @@ pub async fn open(
         sent_bytes: 0,
         requests: asked,
         spare: Spare::new(Instant::now()),
+        even_at: Instant::now(),
         control: control.clone(),
     };
     let lane_conn = conn.clone();
@@ -901,12 +960,25 @@ pub async fn open(
         tx,
         room: Arc::new(Semaphore::new(READ_AHEAD_BYTES)),
     };
-    let reader = run_reader(session, recv, inbox, lane.clone(), requests, closing, path);
+    let reader = run_reader(
+        session,
+        recv,
+        inbox,
+        lane.clone(),
+        requests,
+        closing,
+        path.clone(),
+    );
     tokio::spawn(reader);
     let messages = futures::stream::poll_fn(move |cx| {
         rx.poll_recv(cx).map(|got| got.map(|(message, _)| message))
     });
-    Ok((Box::pin(out), Box::pin(messages), PathLink { lane }, tried))
+    Ok((
+        Box::pin(out),
+        Box::pin(messages),
+        PathLink { lane, path },
+        tried,
+    ))
 }
 
 /// End the connection, unless it ended already: what ended it first says whether the page left.
@@ -983,10 +1055,43 @@ mod tests {
 
     /// Frames are taken while few wait, so the time one waits counts from when it was ready, and
     /// left with their sender past that.
+    /// However many shards come at once, no more than two leave together, and the rate is kept by
+    /// timers that run late.
+    #[test]
+    fn shards_leave_evenly_at_the_pace_of_their_path() {
+        let (start, pace, len) = (Instant::now(), 750_000, 1200);
+        for late in [0, 1] {
+            let (mut now, mut next) = (start, start);
+            let mut left: Vec<Instant> = Vec::new();
+            for _ in 0..1000 {
+                let at = after(&mut next, now, len, pace);
+                if at > now {
+                    now = at + Duration::from_millis(late);
+                }
+                left.push(now);
+            }
+            for few in left.windows(4) {
+                let between = few[3].duration_since(few[0]);
+                assert!(
+                    between > Duration::from_millis(1),
+                    "four within {between:?}"
+                );
+            }
+            let rate = 1000.0 * len as f64 / now.duration_since(start).as_secs_f64();
+            assert!(
+                (0.97..1.03).contains(&(rate / pace as f64)),
+                "{rate:.0} B/s"
+            );
+        }
+    }
+
     #[test]
     fn a_short_queue_waits_in_the_link_and_the_rest_with_its_sender() {
         let lane = Arc::new(Lane::default());
-        let link = PathLink { lane: lane.clone() };
+        let link = PathLink {
+            lane: lane.clone(),
+            path: Arc::default(),
+        };
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
         for (pending, front, takes) in [
             (0, None, true),

@@ -43,7 +43,7 @@ export interface CreditUpload {
  */
 export type CreditReport =
     | { type: 'progress'; arrived: number }
-    | { type: 'delivering' }
+    | { type: 'delivering'; waits: boolean }
     | { type: 'done' }
     | { type: 'error'; message: string }
     | { type: 'refused' };
@@ -235,7 +235,7 @@ export function createCreditSender(report: (report: CreditReport) => void): (upl
                 return;
             }
             if ('delivering' in message) {
-                if (current) report({ type: 'delivering' });
+                if (current) report({ type: 'delivering', waits: 'waits' in message && message.waits === true });
                 return;
             }
             if ('done' in message) {

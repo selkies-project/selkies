@@ -20,7 +20,8 @@
  * reported to the dashboards as `{type: 'fileUpload'}` window messages with
  * the statuses `start`, `progress`, `delivering`, `end`, `error`, and `warning`.
  * `delivering` says that the server has all of the file and hands it on, to the
- * guest of a virtual machine (`lib/upload-answer.ts`); it can come repeatedly.
+ * guest of a virtual machine (`lib/upload-answer.ts`), or with `waits` that
+ * others go before it; it can come repeatedly.
  *
  * Posted files at or under `UPLOAD_CHUNK_BYTES` go up as one plain POST (the whole
  * Blob, no extra headers, the shape every server accepts). Larger files are
@@ -184,11 +185,11 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
      * @param pathToSend Destination path.
      * @param file The file.
      * @param onProgress Receives the bytes the server has.
-     * @param onDelivering Told that the server hands the file on.
+     * @param onDelivering Told that the server hands the file on, and whether it waits for others.
      * @returns Whether it was sent; `false` where no socket opened, with nothing sent.
      * @throws The upload failure.
      */
-    function uploadOnCredit(pathToSend: string, file: File, onProgress: (arrived: number) => void, onDelivering: () => void): Promise<boolean> {
+    function uploadOnCredit(pathToSend: string, file: File, onProgress: (arrived: number) => void, onDelivering: (waits: boolean) => void): Promise<boolean> {
         clearTimeout(idle);
         const running = worker ??= new UploadWorker();
         /** Lets go of the worker, and with it the socket: now, or once no upload follows. */
@@ -205,7 +206,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                     return;
                 }
                 if (data.type === 'delivering') {
-                    onDelivering();
+                    onDelivering(data.waits);
                     return;
                 }
                 release(WORKER_IDLE_MS);
@@ -238,7 +239,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             post({ status, fileName: pathToSend, fileSize: file.size, ...extra });
         const percentOf = (sentBytes: number): number => (file.size > 0)
             ? Math.min(100, Math.round((sentBytes / file.size) * 100)) : 0;
-        const delivering = (): void => report('delivering');
+        const delivering = (waits: boolean): void => report('delivering', { waits });
         sending++;
         try {
             const url = new URL(endpoint, window.location.href).href;

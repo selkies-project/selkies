@@ -15,7 +15,8 @@
  * choice and never for a server with no GPU, which is an ordinary deployment:
  * software encoding somebody selected, or on a host exposed no GPU, is neutral,
  * and software encoding on a session that asked for hardware where there is a
- * GPU is a warning and carries pixelflux's reason. A readback in front of a
+ * GPU is a warning and carries pixelflux's reason. So is hardware encoding on
+ * another GPU than the one the operator named. A readback in front of a
  * hardware encoder is read the same way: it warns where the display server
  * offered the encoder a zero-copy path (`zero_copy_available`) and the capture
  * took a copy anyway, and is neutral on a server that offers none, such as an
@@ -59,6 +60,9 @@ export interface StreamWords {
 
 const CODEC_NAMES: Record<string, string> = { h264: 'H.264', h265: 'H.265', hevc: 'H.265', av1: 'AV1', vp8: 'VP8', vp9: 'VP9', jpeg: 'JPEG' };
 
+/** What a capture takes its pictures from, as the server names it. */
+const CAPTURE_NAMES: Record<string, string> = { wayland: 'Wayland', x11: 'X11', windows: 'Windows', vnc: 'VNC' };
+
 /** @param codec @returns */
 const codecName = (codec: string): string => CODEC_NAMES[String(codec || '').toLowerCase()] || String(codec || '').toUpperCase();
 /** @param path @returns */
@@ -75,10 +79,10 @@ const sentence = (text: string | undefined): string => (text ? text[0].toUpperCa
 function encoderRow(info: StreamInfo | null): StreamRow {
   if (!info) return { key: 'encoder', status: 'neutral', value: '', detail: '', reason: '' };
   const video = info.codec !== 'jpeg';
-  const fell = !info.hardware && info.hardware_expected;
+  const fell = info.hardware ? !!info.encoder_reason : info.hardware_expected;
   return {
     key: 'encoder',
-    status: info.hardware ? 'good' : fell ? 'warn' : 'neutral',
+    status: fell ? 'warn' : info.hardware ? 'good' : 'neutral',
     value: joined([info.encoder, `${codecName(info.codec)}${video ? (info.fullcolor ? ' 4:4:4' : ' 4:2:0') : ''}${video && info.bit_depth === 10 ? ' 10-bit' : ''}`,
       info.striped ? 'Striped' : undefined]),
     detail: info.hardware ? joined([info.gpu, nodeName(info.encode_node), info.driver])
@@ -101,7 +105,7 @@ function captureRow(info: StreamInfo | null): StreamRow {
   return {
     key: 'capture',
     status: info.zero_copy ? 'good' : (readbackToGpu || renderedInSoftware) ? 'warn' : 'neutral',
-    value: joined([wayland ? 'Wayland' : 'X11', path]),
+    value: joined([CAPTURE_NAMES[info.backend] || info.backend, path]),
     detail: !wayland ? '' : software ? 'Pixman (software rendering)'
       : joined([`GL on ${nodeName(info.render_node || '')}`, info.render_gpu]),
     reason: sentence(renderedInSoftware ? info.renderer_reason : readbackToGpu ? info.capture_reason : ''),

@@ -113,7 +113,7 @@ export function hashBytes(h: number, bytes: Uint8Array): number {
  * @param text The text to encode.
  * @returns Base64 of the UTF-8 encoding of `text`.
  */
-function stringToBase64(text: string): string {
+export function stringToBase64(text: string): string {
     const bytes = new TextEncoder().encode(text);
     let binString = "";
     for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {

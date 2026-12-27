@@ -65,6 +65,8 @@ pub(super) struct Controls {
     pub tunables: Mutex<Option<LiveTunables>>,
     /// Whether the pointer is to be drawn into the pictures, where the consumer changed its mind.
     pub cursor_rendering: Mutex<Option<bool>>,
+    /// The size the consumer shows the monitor at now, where it changed while the capture ran.
+    pub size: Mutex<Option<(i32, i32)>>,
     /// Every tile of a still screen is wanted again.
     pub still_wanted: AtomicBool,
     /// The codec the pipeline streams, as `Codec::id`; `u32::MAX` until one stands.
@@ -87,6 +89,7 @@ impl Controls {
             link_kbps: AtomicI32::new(s.video_link_kbps),
             tunables: Mutex::default(),
             cursor_rendering: Mutex::default(),
+            size: Mutex::default(),
             still_wanted: AtomicBool::new(false),
             codec: AtomicU32::new(u32::MAX),
             report: crate::report::StreamReport::new("windows"),
@@ -159,9 +162,21 @@ struct Run {
 }
 
 impl Run {
+    /// Take the size the consumer last asked for; whether what is streamed changes with it, as it
+    /// does not where the capture follows its monitor whatever the size.
+    fn resized(&mut self) -> bool {
+        let Some(size) = self.controls.size.lock().unwrap().take() else {
+            return false;
+        };
+        let had = (self.settings.width, self.settings.height);
+        (self.settings.width, self.settings.height) = size;
+        had != size && !self.settings.auto_adjust_screen_capture_size
+    }
+
     /// Open the source on the display `device`, and have the encoder follow it.
     fn open(&mut self, device: &str) -> Result<(), String> {
         self.controls.read_rate(&mut self.settings);
+        self.resized();
         let secure = secure().is_some();
         if std::mem::replace(&mut self.secure, secure) != secure {
             self.controls.force_idr.store(true, Ordering::Release);
@@ -291,6 +306,7 @@ impl Run {
         }
         if self.settings.capture_cursor != drawn {
             source.capturer.show_cursor(self.settings.capture_cursor);
+            source.renew();
         }
     }
 
@@ -502,6 +518,11 @@ pub(super) fn run(
             recovery = Recovery::default();
             recovery.lost(now);
         }
+        if run.source.is_some() && run.resized() {
+            run.close(&Lost::source("its page has another size"));
+            recovery = Recovery::default();
+            recovery.lost(now);
+        }
         let outcome = if run.source.is_none() {
             controls.gone.store(recovery.gone(now), Ordering::Release);
             let left = recovery
@@ -511,10 +532,12 @@ pub(super) fn run(
                 thread::sleep(left.min(LONGEST_WAIT));
                 continue;
             }
-            // Another monitor may be the primary in place of one that was taken away.
+            // The primary may be another monitor by now, and the one it was still be there: Windows
+            // arranges them anew as one comes or goes, the host's own for a moment where the page's
+            // is exchanged for one of another size.
             if id == 0
-                && monitors::on(&device).is_none()
                 && let Some(primary) = monitors::at(id)
+                && primary.device != device
             {
                 device = primary.device;
                 _claim = monitors::Claim::new(&device);

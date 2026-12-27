@@ -214,6 +214,7 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .and_then(|v| v.extract::<f64>().ok())
             .unwrap_or(0.0),
         video_link_kbps: 0,
+        cleanup_room: crate::CleanupRoom::default(),
         // The Python callback takes encoded frames alone.
         still_lossless: false,
         still_max_mib: crate::still::DEFAULT_MAX_MIB,

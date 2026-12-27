@@ -57,7 +57,8 @@
  * `vp,<originX>,<originY>,<scaleX>,<scaleY>` (this page's stream box on the
  * user's desktop, relayed to the other displays), and the input verbs of
  * lib/input.ts, its trackpad mode's `_pointer_echo,<0|1>` among them, which
- * the server answers with `pointer,` system actions; a session's
+ * the server answers with `pointer,` system actions, and the `midi,` verbs of
+ * lib/midi.ts; a session's
  * `caret,` system actions place the IME's composition (`onCaret`, lib/input.ts).
  * The server sends
  * `MODE websockets`, `AUTH_SUCCESS,{json}`,
@@ -87,7 +88,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setMidi`, `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -164,6 +165,7 @@ import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
+import { createMidi } from './lib/midi.ts';
 import { endInTab, keepForReload, storeItem } from './lib/page-storage.ts';
 import { flipStreamMode, streamModeSettled, storeStreamMode } from './lib/mode-switch.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, isHeldSetting, releaseHeldSettings, restoreHeldPicks, storedChoice, withoutHeldDerived, holdSetting, type HoldKeys } from './lib/held-settings.ts';
@@ -878,8 +880,9 @@ const VISIBLE_FRAME_PROBE_MS = 2500;
  * without notification (the controller's tab-hide stops the broadcast
  * encoder) after the one-shot START_VIDEO watchdog is already cleared. While
  * visible, ready, and unpaused, a gap in video chunks resends START_VIDEO (the
- * server both resyncs a live capture and restarts a dead one), with
- * exponential backoff so a static stream is not spammed.
+ * server restarts a dead capture and gives a page that lacks a frame its key
+ * frame; one that lacks none, on a still screen, gets no answer and costs none),
+ * at growing intervals up to the shortest the server takes.
  */
 let sharedStallWatchdogId: number | null = null;
 let sharedDecoderUnavailableNoticed = false;
@@ -887,7 +890,7 @@ let lastSharedVideoChunkTime = 0;
 let sharedStallRecoveryAttempts = 0;
 let sharedStallNextRecoveryTime = 0;
 const SHARED_STALL_TIMEOUT_MS = 3000;
-const SHARED_STALL_MAX_BACKOFF_MS = 30000;
+const SHARED_STALL_MAX_BACKOFF_MS = 6000;
 const METRICS_INTERVAL_MS = 500;
 /**
  * Worklet depth past which the page's own audio relay drops packets: the
@@ -2277,6 +2280,15 @@ const mediaPlayer = createMediaPlayer({
   store: setBoolParam,
   changed: mediaKeys.follow,
   keysOn: mediaKeys.on,
+});
+
+/** The client's MIDI devices, handed to the session (lib/midi.ts). */
+const midi = createMidi({
+  plays: (): boolean => displayId === 'primary' && !isSharedMode && clientRole !== 'viewer' && !sessionOver,
+  send: (message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); },
+  readStored: (key: string): string | null => getStringParam(key, null),
+  store: setBoolParam,
+  changed: (): void => { window.postMessage({ type: 'pipelineStatusUpdate', midi: midi.held() }, window.location.origin); },
 });
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {
@@ -5686,14 +5698,16 @@ function dropWakeLock(): void {
 
 /**
  * Ends what a page whose session is over for good would leave on until it is
- * closed: the reconnects, the microphone, the webcam, and the screen's wake
- * lock, which nothing takes again. The page stays, with why it ended.
+ * closed: the reconnects, the microphone, the webcam, the MIDI devices, and the
+ * screen's wake lock, which nothing takes again. The page stays, with why it
+ * ended.
  */
 function endForGood(): void {
   sessionOver = true;
   stopReconnecting();
   stopMicrophoneCapture();
   stopWebcamCapture();
+  midi.close();
   void releaseWakeLock();
 }
 
@@ -5814,15 +5828,19 @@ function endReconnectInPlace(): void {
 /**
  * The user's pipeline choices a reconnect in place carried over, restored on
  * the new socket once its start policy ran: the uplinks that were on start
- * again, and video the user stopped is stopped on this socket too.
- * @returns
+ * again, and video is switched where the server began this socket otherwise,
+ * by `video_on_start` for the primary display's page and with it on for any
+ * other. A hidden tab's video starts once the tab is shown.
+ * @param serverSettings The socket's first settings payload.
  */
-function resumeCarriedPipelines(): void {
+function resumeCarriedPipelines(serverSettings: Record<string, ServerSettingEntry>): void {
   const carried = carriedPipelines;
   carriedPipelines = null;
   if (!carried || isSharedMode) return;
-  if (carried.toggled.has('video') && !carried.video && websocket && websocket.readyState === WebSocket.OPEN) {
-    websocket.send('STOP_VIDEO');
+  const begun = displayId !== 'primary' || serverSettings.video_on_start?.value !== false;
+  if (carried.toggled.has('video') && carried.video !== begun && !(carried.video && document.hidden)
+      && websocket && websocket.readyState === WebSocket.OPEN) {
+    websocket.send(carried.video ? 'START_VIDEO' : 'STOP_VIDEO');
   }
   if (carried.microphone) void startMicrophoneCapture();
   if (carried.webcam) startWebcamCapture();
@@ -6318,7 +6336,8 @@ function postSidebarButtonUpdate(): void {
     audio: isAudioPipelineActive,
     microphone: isMicrophoneActive,
     webcam: isWebcamActive,
-    gamepad: isGamepadEnabled
+    gamepad: isGamepadEnabled,
+    midi: midi.held()
   };
   console.log('Posting sidebarButtonStatusUpdate:', updatePayload);
   window.postMessage(updatePayload, window.location.origin);
@@ -6353,7 +6372,8 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     return;
   }
   if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
-    || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
+    || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)
+    || midi.pick(message.type, message.value)) return;
   switch (message.type) {
     case 'machineButton':
       if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`vm,${String(message.value)}`);
@@ -7174,6 +7194,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   inputToggles.push(settings);
   mediaKeys.push(settings);
   mediaPlayer.push(settings);
+  midi.push(settings);
   if (settings.debug !== undefined) {
     debug = settings.debug === true;
     // Persisted even when server-authored: the reload settles on the stored flag.
@@ -7328,7 +7349,7 @@ function initWebsockets(): void {
   const clipboardGestures = createClipboardGestures({
     isChromium,
     clipboardSync,
-    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined): Promise<void> => sendClipboardData(data, mime),
+    sendClipboardData: (data: string | ArrayBuffer, mime: string | undefined, onSkip: ClipboardSkip | null | undefined): Promise<void> => sendClipboardData(data, mime, onSkip),
     canSync: (): boolean => !isSharedMode && !!window.clipboard_enabled && clipboard_seamless,
     canRead: (): boolean => !!clipboard_in_enabled,
     canWrite: (): boolean => !!clipboard_out_enabled,
@@ -7538,7 +7559,8 @@ function initWebsockets(): void {
     const names = Object.keys(JPEG_ROUTES).filter((n: string): boolean =>
       (n !== 'imagedecoder' || typeof ImageDecoder !== 'undefined')
       && (n !== 'bitmap' || typeof createImageBitmap === 'function')
-      && (n !== 'img' || typeof Image !== 'undefined'));
+      // An element cannot go to the worker that composites the stripes.
+      && (n !== 'img' || (typeof Image !== 'undefined' && !ensureStripeWorker())));
     if (names.length <= 1) return names[0] || null;
     const LANES = 8, ROUNDS = 2, SW = 1920, SH = 136;
     let samples, sink;
@@ -9253,7 +9275,7 @@ class WorkerWebSocket {
    * Goes over to a socket that opened beside the one in use, whose picture and
    * sound run on until the new stream begins (`endLeaving`); its messages are
    * the new socket's from here on. The microphone and the webcam stop and start
-   * again there, as over a reconnect.
+   * again there, and the MIDI inputs are named to it, as over a reconnect.
    */
   const goOver = (next: WorkerWebSocket): void => {
     const last = websocket!;
@@ -9278,6 +9300,7 @@ class WorkerWebSocket {
     pageVisibilityWanted = false;
     pagePings.closed();
     streamStats.disconnected();
+    midi.disconnected();
     incomingClipboard.reset();
     if (!inputHeldSince) inputHeldSince = performance.now();
     carryPipelines();
@@ -10166,7 +10189,8 @@ class WorkerWebSocket {
         publishViewerGrants({ input: hasAccess });
         inputTaken = hasAccess;
         if (machineTrouble) updateStatusDisplay();
-        
+        if (hasAccess) midi.permitted();
+
         if (window.webrtcInput) {
             if (hasAccess) {
                 if (!window.webrtcInput.isInputAttached()) {
@@ -10427,7 +10451,7 @@ class WorkerWebSocket {
               if (!serverSettingsReceived) {
                 serverSettingsReceived = true;
                 applyStartPolicy(obj.settings);
-                resumeCarriedPipelines();
+                resumeCarriedPipelines(obj.settings);
                 // A socket that opened while the tab is hidden pauses as a hide would have,
                 // after the start policy has said whether video runs at all.
                 if (document.hidden && !isSharedMode) {
@@ -10466,6 +10490,7 @@ class WorkerWebSocket {
               inputToggles.resolve(obj.settings);
               mediaKeys.resolve(obj.settings);
               mediaPlayer.resolve(obj.settings);
+              midi.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
@@ -10719,6 +10744,7 @@ class WorkerWebSocket {
           try {
             const systemMsg = fields(JSON.parse(event.data.substring(7)));
             if (systemMsg.action === 'reload') window.location.reload();
+            else if (systemMsg.action === 'midi_unavailable') midi.unavailable();
             else if (typeof systemMsg.action === 'string' &&
                 systemMsg.action.startsWith('command_error,') && !isSharedMode) {
               // Surfaced in the warning channel, or the optimistic UI reads as success.
@@ -10984,6 +11010,7 @@ class WorkerWebSocket {
     pagePings.closed();
     streamStats.disconnected();
     mediaPlayer.disconnected();
+    midi.disconnected();
     // No renewal will come; a rumble playing stops now rather than at its lease.
     if (window.webrtcInput && typeof window.webrtcInput.stopRumble === 'function') window.webrtcInput.stopRumble();
     incomingClipboard.reset();

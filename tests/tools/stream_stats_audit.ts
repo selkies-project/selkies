@@ -165,12 +165,17 @@ check('a server with no GPU warns on nothing and says so', rowOf(rows, 'encoder'
   && rows.every((row) => row.key === 'decoder' || row.reason === ''));
 check('and its report carries no reason for it', !streamReport(noGpu, client, null).includes('libcuda'));
 
-const hardware = { ...info, encoder: 'NVENC', hardware: true, gpu: 'NVIDIA GeForce RTX 3060', driver: 'nvidia',
-  encode_node: '/dev/dri/renderD128', zero_copy_available: true };
+const hardware = { ...info, encoder: 'NVENC', hardware: true, encoder_reason: '', gpu: 'NVIDIA GeForce RTX 3060',
+  driver: 'nvidia', encode_node: '/dev/dri/renderD128', zero_copy_available: true };
 rows = streamRows(hardware, client, null, words);
 check('a hardware encoder behind a readback where the server offered zero-copy warns on the capture, with why',
   rowOf(rows, 'encoder').status === 'good' && rowOf(rows, 'capture').status === 'warn'
   && rowOf(rows, 'capture').reason === info.capture_reason);
+const elsewhere = { ...hardware, encode_node: '/dev/dri/renderD135',
+  encoder_reason: '/dev/dri/renderD135 does not exist, so the session took the GPU it found' };
+rows = streamRows(elsewhere, client, null, words);
+check('a hardware encoder on another GPU than the one named warns with the reason',
+  rowOf(rows, 'encoder').status === 'warn' && rowOf(rows, 'encoder').reason === elsewhere.encoder_reason);
 rows = streamRows({ ...hardware, zero_copy_available: false,
   capture_reason: 'NvFBC: the X server offers no NV-GLX; DRI3: the server has no DRI3' }, client, null, words);
 check('a readback on a server offering no zero-copy path is how the host is built, and marks nothing',
@@ -180,6 +185,11 @@ check('the encoder row names the GPU and its node', rowOf(rows, 'encoder').detai
 
 rows = streamRows({ ...hardware, zero_copy: true, capture: 'DRI3', capture_reason: '' }, client, null, words);
 check('zero-copy is good', rowOf(rows, 'capture').status === 'good' && rowOf(rows, 'capture').value.includes('Zero-copy'));
+
+for (const [backend, name] of [['x11', 'X11'], ['wayland', 'Wayland'], ['windows', 'Windows'], ['vnc', 'VNC']]) {
+  rows = streamRows({ ...hardware, backend }, client, null, words);
+  check(`a ${backend} capture is called ${name}`, rowOf(rows, 'capture').value.startsWith(`${name} \u00b7 `), rowOf(rows, 'capture').value);
+}
 
 rows = streamRows({ ...info, backend: 'wayland', capture: 'readback', renderer: 'pixman', renderer_reason: 'no render node' },
   client, null, words);

@@ -931,6 +931,150 @@ async fn a_viewers_start_video_is_throttled_and_a_resume_deferred() {
     assert!(!viewer.has("PIPELINE_RESETTING primary").await);
 }
 
+/// A viewer that has its first key frame and the delta after it, beside an owner; its capture.
+async fn a_viewer_watching(rig: &Rig) -> (RigPage, RigPage, Arc<FakeCapture>) {
+    let owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say("START_VIDEO").await;
+    let capture = rig.primary_capture();
+    capture.deliver(1, 1, true);
+    settle().await;
+    capture.deliver(2, 1, false);
+    settle().await;
+    viewer.clear().await;
+    (owner, viewer, capture)
+}
+
+/// Says `START_VIDEO` past the throttle, and returns whether the page was told to start its
+/// decoders over and how many key frames and lost frames the encoder was told of.
+async fn asks_again(page: &mut RigPage, capture: &FakeCapture) -> (bool, usize, usize) {
+    let told = || (capture.count("idr"), capture.count("invalidate"));
+    let before = told();
+    page.clear().await;
+    advance(6.0);
+    page.say("START_VIDEO").await;
+    settle().await;
+    let after = told();
+    (
+        page.has("PIPELINE_RESETTING primary").await,
+        after.0 - before.0,
+        after.1 - before.1,
+    )
+}
+
+/// A page hears nothing from a still screen. Asking for its stream then, it holds every frame
+/// there is, and a key frame would throw away the picture every page had refined.
+#[tokio::test]
+async fn a_viewer_of_a_still_screen_that_asks_again_costs_no_key_frame() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    for _ in 0..3 {
+        assert_eq!(asks_again(&mut viewer, &capture).await, (false, 0, 0));
+    }
+    reset_clock();
+}
+
+/// A page that joins late has no picture, whatever the pages before it hold.
+#[tokio::test]
+async fn a_viewer_joining_a_still_screen_is_given_its_key_frame() {
+    let rig = Rig::new();
+    let (_owner, _viewer, capture) = a_viewer_watching(&rig).await;
+    let mut late = rig.viewer().await;
+    assert_eq!(asks_again(&mut late, &capture).await, (true, 1, 0));
+    assert_eq!(
+        asks_again(&mut late, &capture).await,
+        (true, 1, 0),
+        "and again while none came"
+    );
+    capture.deliver(3, 3, true);
+    settle().await;
+    assert_eq!(asks_again(&mut late, &capture).await, (false, 0, 0));
+    let mut early = rig.viewer().await;
+    capture.deliver(4, 4, true);
+    settle().await;
+    assert_eq!(
+        asks_again(&mut early, &capture).await,
+        (true, 1, 0),
+        "one whose first frames came before it asked was not ready for them"
+    );
+    reset_clock();
+}
+
+/// A page that lost the last frame before the screen stood still is given a key frame as it asks
+/// again, unless one that decodes without the lost frame came since.
+#[tokio::test]
+async fn a_viewer_that_lost_the_last_frame_is_given_a_key_frame() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    viewer.say("LOST_FRAME 2").await;
+    settle().await;
+    assert_eq!(asks_again(&mut viewer, &capture).await, (true, 1, 0));
+    capture.deliver(3, 3, true);
+    capture.deliver(4, 3, false);
+    settle().await;
+    viewer.say("LOST_FRAME 4").await;
+    capture.deliver(5, 4, false);
+    settle().await;
+    assert!(asks_again(&mut viewer, &capture).await.0, "5 needs 4");
+    capture.deliver(6, 6, true);
+    capture.deliver(7, 6, false);
+    settle().await;
+    viewer.say("LOST_FRAME 7").await;
+    capture.deliver(8, 6, false);
+    settle().await;
+    assert_eq!(
+        asks_again(&mut viewer, &capture).await,
+        (false, 0, 0),
+        "8 goes past 7"
+    );
+    reset_clock();
+}
+
+/// Nor does it wait to ask: nothing follows the last frame that would show the page what it lacks,
+/// so it is given the key frame a second on, one for all it lost, and none where a frame that goes
+/// past the lost one came by then.
+#[tokio::test(start_paused = true)]
+async fn a_viewers_lost_last_frame_is_made_good_unasked() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    let idrs = capture.count("idr");
+    viewer.say("LOST_FRAME 2").await;
+    viewer.say("LOST_FRAME 2").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(capture.count("idr"), idrs, "a frame may yet go past it");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(capture.count("idr"), idrs + 1);
+    capture.deliver(3, 3, true);
+    capture.deliver(4, 3, false);
+    settle().await;
+    advance(6.0);
+    viewer.say("LOST_FRAME 4").await;
+    capture.deliver(5, 3, false);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(capture.count("idr"), idrs + 1);
+    reset_clock();
+}
+
+/// A page back from the background starts its decoders over: a key frame at once, and another as it
+/// asks again while none came, though its relay sent it frames before it went.
+#[tokio::test]
+async fn a_viewer_back_from_the_background_is_given_its_key_frame() {
+    let rig = Rig::new();
+    let (_owner, mut viewer, capture) = a_viewer_watching(&rig).await;
+    viewer.say("STOP_VIDEO").await;
+    assert_eq!(asks_again(&mut viewer, &capture).await, (true, 1, 0));
+    assert_eq!(asks_again(&mut viewer, &capture).await, (true, 1, 0));
+    capture.deliver(3, 3, true);
+    settle().await;
+    assert_eq!(asks_again(&mut viewer, &capture).await, (false, 0, 0));
+    viewer.say("REQUEST_KEYFRAME").await;
+    assert!(
+        asks_again(&mut viewer, &capture).await.0,
+        "nor does one whose decoder waits for a key frame go without"
+    );
+    reset_clock();
+}
+
 #[tokio::test]
 async fn lost_frames_and_key_frames_are_floored() {
     let rig = Rig::new();
@@ -1421,6 +1565,31 @@ async fn the_decode_pace_holds_the_capture_and_never_outlives_its_page() {
         rig.service.st.lock().displays[PRIMARY_DISPLAY].capture_fps(),
         30.0
     );
+}
+
+#[tokio::test]
+async fn a_page_that_speaks_late_takes_nothing_from_the_newer_one_of_its_tab() {
+    let rig = Rig::new();
+    let first = r#"SETTINGS,{"tabId":"a","initialClientWidth":1280,"initialClientHeight":720}"#;
+    let mut late = rig.controller().await;
+    let mut other = rig.controller().await;
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    late.say(first).await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(owner.id(), PRIMARY_DISPLAY));
+    assert!(!owner.client().closed());
+    assert!(!owner.has("KILL").await);
+    assert!(late.client().closed(), "nobody is at that end any more");
+
+    // An older page of another tab is somebody else, whoever opened first.
+    other.say(&first.replace(r#""a""#, r#""b""#)).await;
+    settle().await;
+    assert!(!other.client().closed());
+    // The owner goes on as it was.
+    owner.say(r#"SETTINGS,{"framerate":30}"#).await;
+    settle().await;
+    assert!(!owner.client().closed());
 }
 
 #[tokio::test]
@@ -1993,6 +2162,23 @@ async fn secure_input_needs_authority() {
 }
 
 #[tokio::test]
+async fn input_handed_on_lets_go_of_its_holder_s_midi() {
+    let rig = Rig::new();
+    *rig.tokens.table.lock() = Some(vec![
+        ("a".into(), entry("controller", Json::Null)),
+        ("b".into(), entry("controller", Json::Null)),
+    ]);
+    *rig.tokens.mk.lock() = Some("a".into());
+    rig.service.st.lock().last_connections.clear();
+    let holder = rig.connect("a", "", None).await.unwrap();
+    rig.service.st.lock().last_connections.clear();
+    let _next = rig.connect("b", "", None).await.unwrap();
+    *rig.tokens.mk.lock() = Some("b".into());
+    rig.service.reconcile_clients().await;
+    assert_eq!(*rig.input.lost_midi.lock(), [holder.id()]);
+}
+
+#[tokio::test]
 async fn stats_go_only_to_a_page_that_asked() {
     let rig = Rig::new();
     let mut owner = rig.owner("a").await;
@@ -2470,62 +2656,75 @@ async fn native_cursor_rendering_switches_live() {
 }
 
 /// A second page on a display whose encoder keeps one reference has the encoder take its own
-/// depth in place, as a live tunable with no capture restart. The depth stays once the display
-/// is down to one page, through a reconcile, until the capture next starts.
+/// depth in place, as a live tunable with no capture restart, on the CPU and on a GPU. The depth
+/// stays once the display is down to one page, through a reconcile, until the capture next starts.
 #[tokio::test]
 async fn a_second_page_takes_the_encoders_own_reference_depth() {
-    let rig = Rig::new();
-    let _owner = rig.owner("a").await;
-    settle().await;
-    let capture = rig.primary_capture();
-    let frames = |rig: &Rig| {
-        rig.service.st.lock().instances[PRIMARY_DISPLAY]
-            .settings
-            .video_reference_frames
-    };
-    rig.service
-        .st
-        .lock()
-        .instances
-        .get_mut(PRIMARY_DISPLAY)
-        .unwrap()
-        .settings
-        .encode_node_index = -1;
-    assert_eq!(frames(&rig), 1, "one page, one reference");
-    let (starts, tunables) = (capture.count("start"), capture.count("tunables"));
+    for (encoder, hardware) in [("x264", false), ("VAAPI", true)] {
+        let rig = Rig::new();
+        let _owner = rig.owner("a").await;
+        settle().await;
+        let capture = rig.primary_capture();
+        let frames = |rig: &Rig| {
+            rig.service.st.lock().instances[PRIMARY_DISPLAY]
+                .settings
+                .video_reference_frames
+        };
+        if !hardware {
+            rig.service
+                .st
+                .lock()
+                .instances
+                .get_mut(PRIMARY_DISPLAY)
+                .unwrap()
+                .settings
+                .encode_node_index = -1;
+        }
+        assert_eq!(frames(&rig), 1, "{encoder}: one page, one reference");
+        let (starts, tunables) = (capture.count("start"), capture.count("tunables"));
 
-    let mut viewer = rig.viewer().await;
-    viewer.say("SETTINGS,{}").await;
-    settle().await;
-    assert_eq!(frames(&rig), 0, "two pages, the encoder's own depth");
-    assert!(capture.count("tunables") > tunables, "taken live");
-    assert_eq!(capture.count("start"), starts, "with no restart");
+        let mut viewer = rig.viewer().await;
+        viewer.say("SETTINGS,{}").await;
+        settle().await;
+        assert_eq!(frames(&rig), 0, "{encoder}: two pages, its own depth");
+        assert!(
+            capture.count("tunables") > tunables,
+            "{encoder}: taken live"
+        );
+        let actual = settled_encoder(encoder, hardware);
+        *capture.info.lock() = Some(actual.clone());
+        for pages in [2, 1] {
+            if pages == 1 {
+                viewer.say("STOP_VIDEO").await;
+                settle().await;
+            }
+            rig.service
+                .publish_stream_info(PRIMARY_DISPLAY, crate::stats::stream_info_message(&actual))
+                .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                frames(&rig),
+                0,
+                "{encoder}: {pages} page(s), the depth stays"
+            );
+            assert_eq!(
+                capture.count("start"),
+                starts,
+                "{encoder}: {pages} page(s), nothing restarts for it"
+            );
+        }
 
-    viewer.say("STOP_VIDEO").await;
-    settle().await;
-    let actual = settled_encoder("x264", false);
-    *capture.info.lock() = Some(actual.clone());
-    rig.service
-        .publish_stream_info(PRIMARY_DISPLAY, crate::stats::stream_info_message(&actual))
-        .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(frames(&rig), 0, "one page again, the depth stays");
-    assert_eq!(
-        capture.count("start"),
-        starts,
-        "and nothing restarts for it"
-    );
-
-    let layout = rig.layout(PRIMARY_DISPLAY).unwrap();
-    rig.service.stop_capture_for_display(PRIMARY_DISPLAY).await;
-    rig.service
-        .start_capture_for_display(PRIMARY_DISPLAY, layout)
-        .await;
-    assert_eq!(
-        capture.starts.lock().last().unwrap().video_reference_frames,
-        1,
-        "its next start takes one reference again"
-    );
+        let layout = rig.layout(PRIMARY_DISPLAY).unwrap();
+        rig.service.stop_capture_for_display(PRIMARY_DISPLAY).await;
+        rig.service
+            .start_capture_for_display(PRIMARY_DISPLAY, layout)
+            .await;
+        assert_eq!(
+            capture.starts.lock().last().unwrap().video_reference_frames,
+            1,
+            "{encoder}: its next start takes one reference again"
+        );
+    }
 }
 
 /// Have the primary's capture describe its encoder as `name`, as its stream watch reads it.
@@ -3586,6 +3785,25 @@ async fn a_duplicate_mirrors_the_primary() {
     assert_eq!(monitor, Some(0));
 }
 
+/// A capture is kept as its monitor takes the size the page asked for, and streams at that size
+/// from then on rather than at the one it was started with.
+#[tokio::test]
+async fn a_kept_capture_of_a_monitor_is_told_its_new_size() {
+    let rig = monitors(1);
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    rig.service
+        .handle_resize("1920x1080", PRIMARY_DISPLAY)
+        .await;
+    assert!(rig.primary_capture().is_capturing_now());
+    assert!(
+        capture.has("region 0 0 1920 1080"),
+        "{:?}",
+        capture.calls.lock()
+    );
+}
+
 /// Three monitors stream at once, each beside the one before, and the pages are told how many
 /// there are to choose from.
 #[tokio::test]
@@ -3624,6 +3842,32 @@ async fn three_monitors_stream_at_once() {
     );
     assert_eq!(rig.layout("display3"), None);
     assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+}
+
+/// Where no limit is set, a page of a display past the host's monitors is let in to have one made or
+/// wait for the layout, and so are a few, not any number, under names of monitors alone. One page
+/// that goes from name to name on its socket counts with all it left.
+#[tokio::test]
+async fn displays_without_a_monitor_are_few() {
+    let rig = monitors(1);
+    let mut page = rig.owner("a").await;
+    settle().await;
+    for display in ["display2", "display3", "display4"] {
+        page.say(&secondary_settings(display, "duplicate")).await;
+        settle().await;
+        assert!(page.has(&format!("DISPLAY_SWITCHED {display}")).await);
+    }
+    for display in ["display5", "desk"] {
+        let mut other = rig.controller().await;
+        other.say(&secondary_settings(display, "duplicate")).await;
+        settle().await;
+        let refusal = format!("KILL {}", crate::display::NO_MONITOR);
+        assert!(other.has(&refusal).await, "{display}");
+    }
+    page.say(&secondary_settings("display5", "duplicate")).await;
+    settle().await;
+    assert!(!page.has("DISPLAY_SWITCHED display5").await);
+    assert_eq!(rig.service.st.lock().displays.len(), 4);
 }
 
 /// A page goes on to another monitor and back on the same socket. The one it left stays laid out,

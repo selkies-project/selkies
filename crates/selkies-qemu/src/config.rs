@@ -40,15 +40,18 @@ Bridge options:
   --wayland-display NAME    Wayland socket name or absolute path (implies --attach) [wayland-0]
   --runtime-dir PATH        Directory for the Wayland socket [XDG_RUNTIME_DIR]
   --consoles N              Number of QEMU graphic consoles to attach, 1 or 2 [1]
-  --audio-mode MODE         pulse, stdout, null, or off [pulse]
-  --audio-sink NAME         PulseAudio playback sink [server default]
-  --audio-source NAME       PulseAudio capture source [server default]
+                            (QEMU_CONSOLES)
+  --audio-mode MODE         pulse, stdout, null, or off [pulse] (QEMU_AUDIO_MODE)
+  --audio-sink NAME         PulseAudio playback sink [server default] (QEMU_AUDIO_SINK)
+  --audio-source NAME       PulseAudio capture source [server default] (QEMU_AUDIO_SOURCE)
   --pulse-server SERVER     PulseAudio server [PULSE_SERVER]
-  --microphone              Enable QEMU AudioInListener in PulseAudio mode
-  --no-clipboard            Keep the guest's clipboard and the page's apart
+  --microphone              Enable QEMU AudioInListener in PulseAudio mode (QEMU_MICROPHONE)
+  --no-clipboard            Keep the guest's clipboard and the page's apart (QEMU_NO_CLIPBOARD)
   --webcam-socket PATH      Selkies webcam socket [XDG_RUNTIME_DIR/selkies_webcam0.sock]
-  --no-dmabuf               Disable zero-copy DMA-BUF scanouts
-  --no-shm                  Disable zero-copy shared-memory scanouts
+                            (QEMU_WEBCAM_SOCKET)
+  --no-dmabuf               Do not offer QEMU the calls for DMA-BUFs of several planes; frames
+                            without any need its display with gl=off (QEMU_DBUS_NO_DMABUF)
+  --no-shm                  Disable zero-copy shared-memory scanouts (QEMU_DBUS_NO_SHARED_MAP)
   --fixed-resolution WxH    Lock Selkies manual resolution in integrated mode or --print-selkies-env
   --print-selkies-env       Print SELKIES_* env vars tailored to this VM and exit
   --env-format FORMAT       shell or dotenv for --print-selkies-env [shell]

@@ -52,6 +52,13 @@
 //! the steer as what waits does (`left_out_frames`), and keeps the writer pacing (`Waiting`)
 //! until the stream fits.
 //!
+//! A frame that refines a still screen is not left out but not coded: the encoder asks before each
+//! (`VideoRelay::cleanup_room`), and codes it where a page has room (`cleanup_goes`). Left out at
+//! 60 a second on a path that lost 3 % of its segments, such frames ran past the encoder's
+//! references within a round trip or two, and the key frame that answered them, coarse at the cut
+//! rate, crossed no sooner than the next run was as long: a still page of text fell from 47 dB to
+//! 20 and stayed there.
+//!
 //! Where the encoder names the frame each one predicts from (a whole-frame session; the wire
 //! header's last field), a page that does not own its display is served as a selective
 //! forwarding unit serves a receiver on a narrow link: one stream for every page, each sent
@@ -332,6 +339,53 @@ pub trait RelayHost: Send + Sync {
     ) -> Option<Arc<Mutex<DisplayLink>>>;
 }
 
+/// What a page that asks for its stream again (`START_VIDEO`) holds of it
+/// (`VideoRelay::page_holds`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageHolds {
+    /// Every frame sent since its last key frame, and none was left out: a page that hears nothing
+    /// looks at a still screen, or at a queue on its path, and a key frame would add nothing.
+    All,
+    /// All but a run left out from this frame on, which nothing told the encoder of: the frame that
+    /// would have is one the still screen never sent.
+    AllBut(u16),
+    /// Nothing it can go on from, or something it said it lost: it needs a key frame.
+    Nothing,
+}
+
+/// What a relay answers the encoder before a frame of a still screen's cleanup
+/// (`VideoRelay::cleanup_room`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupWord {
+    /// The frame goes out at once.
+    Room,
+    /// The path has no room: the frame would be left out, as part of a run the encoder still
+    /// predicts past.
+    Full,
+    /// The path has no room and its run is at the encoder's reach: one more frame left out and
+    /// the run is answered with a key frame, for every page of the display.
+    Reached,
+}
+
+/// Whether a cleanup frame is coded, by the word of each page's relay: where any page has room
+/// for it, so none waits for a slower one, unless a slower one's run is at the encoder's reach,
+/// which its room ends, or its recovery window. A display no page streams codes as ever.
+pub fn cleanup_goes(words: impl IntoIterator<Item = CleanupWord>) -> bool {
+    let mut words = words.into_iter().peekable();
+    if words.peek().is_none() {
+        return true;
+    }
+    let mut room = false;
+    for word in words {
+        match word {
+            CleanupWord::Room => room = true,
+            CleanupWord::Full => {}
+            CleanupWord::Reached => return false,
+        }
+    }
+    room
+}
+
 struct Inner {
     backlog: VecDeque<RelayItem>,
     backlog_bytes: usize,
@@ -360,6 +414,11 @@ struct Inner {
     cascade: bool,
     /// When a frame was last forced past a run in a cascade (`forward`).
     cascade_forced: Option<f64>,
+    /// When the encoder was last told the path has room for a cleanup frame
+    /// (`VideoRelay::cleanup_room`): the next frame is that one, and goes though the path turned
+    /// late as it was coded, one before it is still on its way out of this host, or it came out
+    /// larger than the one asked about.
+    granted: Option<f64>,
     /// The open run, in a cascade and past the encoder's references, waits to be told until
     /// nothing is in flight (`repair`).
     alone_wait: bool,
@@ -383,6 +442,12 @@ struct Inner {
     tracked: bool,
     gated: bool,
     lost_gated: bool,
+    /// The page was told to start its decoders over, or asked for a key frame, since the last key
+    /// frame it was sent.
+    wants_key: bool,
+    /// The oldest frame the page said it lost (`LOST_FRAME`) since the last frame it was sent that
+    /// decodes without it.
+    page_lost: Option<u16>,
     /// The padding the display's steer asks of this relay, until `pad_until`; when the next
     /// chunk is due, and when one last had a ping behind it.
     pad_bps: f64,
@@ -543,6 +608,7 @@ impl VideoRelay {
                 forced: None,
                 cascade: false,
                 cascade_forced: None,
+                granted: None,
                 alone_wait: false,
                 lost_paced: false,
                 since_key: 0,
@@ -559,6 +625,8 @@ impl VideoRelay {
                 tracked: false,
                 gated: false,
                 lost_gated: false,
+                wants_key: false,
+                page_lost: None,
                 pad_bps: 0.0,
                 pad_until: 0.0,
                 pad_next: 0.0,
@@ -877,7 +945,11 @@ impl VideoRelay {
         // path that takes them one at a time.
         let owner = self.host.owns_display(self.client.id, &self.display_id);
         let paced = owner && pacing.paced;
-        let room = paced.then(|| pacing.room && self.frames_ahead(inner) == 0);
+        let granted = inner
+            .granted
+            .take()
+            .is_some_and(|granted| at - granted <= VIDEO_RELAY_PACED_SECONDS);
+        let room = paced.then(|| granted || (pacing.room && self.frames_ahead(inner) == 0));
         // The frame a `frame_num` wrap falls on goes whatever the room, as to any page.
         let full = room == Some(false) && !kept;
         // So does the frame predicting past a run told with no room, one at a time: the
@@ -951,6 +1023,93 @@ impl VideoRelay {
     fn end_run(&self, inner: &mut Inner, event: RunEvent) {
         if inner.end_lost() {
             self.count(event);
+        }
+    }
+
+    /// The page starts its decoders over, or asked for a key frame: until one is sent it has
+    /// nothing to go on from (`page_holds`).
+    pub fn note_wants_key(&self) {
+        self.inner.lock().wants_key = true;
+    }
+
+    /// The page let `frame_id` go undecoded, whether or not the encoder is told; whether it lacked
+    /// nothing until then.
+    pub fn note_page_lost(&self, frame_id: u16) -> bool {
+        let mut inner = self.inner.lock();
+        let first = inner.page_lost.is_none();
+        if inner
+            .page_lost
+            .is_none_or(|lost| frame_id.wrapping_sub(lost) >= 0x8000)
+        {
+            inner.page_lost = Some(frame_id);
+        }
+        first
+    }
+
+    /// Whether the page lost a frame nothing it was sent since goes past.
+    pub fn page_lacks(&self) -> bool {
+        self.inner.lock().page_lost.is_some()
+    }
+
+    /// What the page holds of its stream, as it asks for it again. A run named here
+    /// (`PageHolds::AllBut`) counts as told: a page that asks again with nothing having come of it
+    /// needs a key frame.
+    pub fn page_holds(&self) -> PageHolds {
+        let mut inner = self.inner.lock();
+        if inner.stopped
+            || inner.gated
+            || inner.wants_key
+            || inner.page_lost.is_some()
+            || inner.live_rows.is_empty()
+        {
+            return PageHolds::Nothing;
+        }
+        let Some(first) = inner.lost_first else {
+            return PageHolds::All;
+        };
+        if inner.lost_told {
+            return if now() - inner.lost_since > VIDEO_RELAY_LOST_RECOVERY_SECONDS {
+                PageHolds::Nothing
+            } else {
+                PageHolds::All
+            };
+        }
+        inner.lost_told = true;
+        inner.lost_since = now();
+        self.count(RunEvent::Reported);
+        PageHolds::AllBut(first)
+    }
+
+    /// Whether this client's path takes a frame of `len` bytes of a still screen's cleanup now,
+    /// asked before the encoder codes it (`CaptureSettings::cleanup_room`). A `gated` owner is
+    /// sent nothing, so it has none. The frame coded on this word goes whatever it came to
+    /// (`Inner::granted`).
+    pub fn cleanup_room(&self, len: usize, gated: bool) -> CleanupWord {
+        // Read before this relay's lock is taken, as in `run`.
+        let pacing = self.client.bulk_pacing(VIDEO_RELAY_PACED_SECONDS, len);
+        let owner = self.host.owns_display(self.client.id, &self.display_id);
+        let mut inner = self.inner.lock();
+        let room = if gated {
+            false
+        } else if owner {
+            let ahead = self.frames_ahead(&mut inner);
+            if pacing.paced {
+                pacing.room && ahead == 0
+            } else {
+                ahead < VIDEO_RELAY_ROOM_FRAMES
+            }
+        } else {
+            !inner.tracked || self.room(&mut inner)
+        };
+        if room {
+            inner.granted = Some(now());
+            CleanupWord::Room
+        } else if inner.lost_run >= VIDEO_RELAY_REACH_FRAMES
+            && now() - inner.lost_since <= VIDEO_RELAY_LOST_RECOVERY_SECONDS
+        {
+            CleanupWord::Reached
+        } else {
+            CleanupWord::Full
         }
     }
 
@@ -1098,6 +1257,8 @@ impl VideoRelay {
                 inner.tracked = h.reference != h.frame_id;
             }
             if h.key {
+                inner.wants_key = false;
+                inner.page_lost = None;
                 inner.since_key = 0;
                 inner.numbered = h.codec == WIRE_H264;
                 inner.anchored = false;
@@ -1116,6 +1277,12 @@ impl VideoRelay {
                 inner.anchored = inner.anchored || h.anchor;
                 let forward = self.forward(&mut inner, h.frame_id, h.reference, h.anchor, pacing);
                 deliver = forward == Some(true);
+                if deliver
+                    && let Some(lost) = inner.page_lost
+                    && h.reference.wrapping_sub(lost) >= 0x8000
+                {
+                    inner.page_lost = None;
+                }
                 if forward.is_none() {
                     inner.live_rows.clear();
                     self.end_run(&mut inner, RunEvent::TimedOut);
@@ -2062,6 +2229,96 @@ mod tests {
         key_out: false,
         empty: false,
     };
+
+    /// The frame the encoder coded on the relay's word goes though the path turned late since; the
+    /// one after it is left out as any other.
+    #[tokio::test]
+    async fn a_cleanup_frame_coded_on_the_relays_word_goes() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Full, "gated");
+        for n in 2..2 + ROOM as u16 {
+            assert_eq!(r.relay.cleanup_room(400, false), CleanupWord::Room);
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        assert_eq!(
+            (r.ids(), r.relay.lost_first()),
+            (vec![2, 3, 4], None),
+            "behind one on its way out too"
+        );
+        assert_eq!(
+            r.relay.cleanup_room(400, false),
+            CleanupWord::Full,
+            "but none is coded to stand in the queue of a path on time"
+        );
+        r.hand(ROOM);
+        r.drained();
+        r.relay.offer_paced(delta(5, 4), HELD);
+        assert_eq!((r.ids(), r.relay.lost_first()), (vec![], Some(5)));
+        assert_eq!(r.relay.cleanup_room(400, false), CleanupWord::Room);
+        advance(VIDEO_RELAY_PACED_SECONDS * 2.0);
+        r.relay.offer_paced(delta(6, 4), HELD);
+        assert!(
+            r.ids().is_empty(),
+            "a word is good for the frame after it alone"
+        );
+    }
+
+    /// A run at the encoder's reach stops the cleanup of every page until its page has room, or
+    /// its recovery window passed.
+    #[tokio::test]
+    async fn a_run_at_the_encoders_reach_holds_the_cleanup_for_its_window() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        for n in 2..2 + REACH as u16 {
+            assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Full);
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Reached);
+        advance(VIDEO_RELAY_LOST_RECOVERY_SECONDS + 0.1);
+        assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Full);
+    }
+
+    /// A page whose last frames were left out, with none after them to say so, names them as it asks
+    /// for its stream; asking again once nothing came of that, it needs a key frame.
+    #[tokio::test]
+    async fn a_page_left_out_of_the_last_frames_names_them_once() {
+        reset_clock();
+        let r = rig(false, true, 100_000, None);
+        assert_eq!(r.relay.page_holds(), PageHolds::Nothing);
+        r.relay.offer(key(1));
+        assert_eq!(r.relay.page_holds(), PageHolds::All);
+        for n in 2..2 + ROOM as u16 + 1 {
+            r.relay.offer(delta(n, n - 1));
+        }
+        let first = r.relay.lost_first().expect("a run without room");
+        assert!(r.server.reports().is_empty());
+        assert_eq!(r.relay.page_holds(), PageHolds::AllBut(first));
+        assert_eq!(r.relay.page_holds(), PageHolds::All, "its frame is coming");
+        advance(VIDEO_RELAY_LOST_RECOVERY_SECONDS + 0.1);
+        assert_eq!(r.relay.page_holds(), PageHolds::Nothing);
+    }
+
+    #[test]
+    fn a_cleanup_frame_goes_where_any_page_has_room_and_none_is_at_its_reach() {
+        use CleanupWord::{Full, Reached, Room};
+        for (words, goes) in [
+            (&[][..], true),
+            (&[Room], true),
+            (&[Full], false),
+            (&[Full, Room], true),
+            (&[Full, Full], false),
+            (&[Room, Reached], false),
+        ] {
+            assert_eq!(cleanup_goes(words.iter().copied()), goes, "{words:?}");
+        }
+    }
 
     #[tokio::test]
     async fn the_owner_behind_a_paced_path_is_sent_a_frame_only_as_there_is_room() {

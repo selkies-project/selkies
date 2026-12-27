@@ -63,6 +63,18 @@ ARG BUNDLE="bundle-from-source"
 # web client is built through scripts/ci/build-web.sh as every channel builds
 # it, its controller database's GitHub lookups using the build secret
 # github_token where one is given (`--secret id=github_token,env=GITHUB_TOKEN`).
+# The Rust interface's WebAssembly module is a stage of its own, so that a change
+# to a crate that leaves the module as it was builds no web client.
+FROM node:26-alpine AS wasm
+WORKDIR /build
+RUN apk add --no-cache curl gcc musl-dev
+COPY infra/packaging/rust.sh ./infra/packaging/
+RUN sh infra/packaging/rust.sh
+COPY scripts/ci/build-wasm.sh ./scripts/ci/
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN CARGO_HOME=/opt/rust/cargo RUSTUP_HOME=/opt/rust/rustup sh scripts/ci/build-wasm.sh /out/selkies_ui_wasm.wasm
+
 FROM node:26-alpine AS web
 WORKDIR /build
 COPY Cargo.toml ./
@@ -71,7 +83,9 @@ COPY web/selkies-web-core ./web/selkies-web-core
 COPY web/selkies-dashboard ./web/selkies-dashboard
 COPY web/universal-touch-gamepad ./web/universal-touch-gamepad
 COPY docs/assets/logo ./docs/assets/logo
-RUN --mount=type=secret,id=github_token sh scripts/ci/build-web.sh
+COPY --from=wasm /out/selkies_ui_wasm.wasm /opt/
+RUN --mount=type=secret,id=github_token \
+    SELKIES_UI_WASM=/opt/selkies_ui_wasm.wasm sh scripts/ci/build-web.sh
 
 FROM ${TOOLCHAIN_REPOSITORY}:glibc-x86_64 AS toolchain-amd64
 FROM ${TOOLCHAIN_REPOSITORY}:glibc-aarch64 AS toolchain-arm64

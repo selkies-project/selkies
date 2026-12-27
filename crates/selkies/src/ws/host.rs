@@ -81,6 +81,10 @@ pub trait Input: Send + Sync {
     /// Release the one-based gamepad slots a token lost in a table update.
     async fn release_gamepad_slots_for_conn(&self, conn_id: ClientId, lost: &[u32]);
 
+    /// Let go of what the MIDI inputs of a connection hold, as a table update takes the input from
+    /// it.
+    fn release_midi_for_conn(&self, conn_id: ClientId);
+
     /// Take a page's xkb layout hint (`de`, `ch(fr)`).
     async fn apply_client_keyboard_layout(&self, layout: &str);
 
@@ -226,8 +230,11 @@ pub trait Display: Send + Sync {
         None
     }
 
-    /// Let the next capture connect to that machine though it refused the last one.
-    fn connect_again(&self) {}
+    /// Let the next capture connect to that machine though it refused the last one. Whether it
+    /// may now: soon after a refusal it is remembered (`remote::Machine::connect_again`).
+    fn connect_again(&self) -> bool {
+        true
+    }
 
     /// The host's monitors, how many there are, where the displays are those.
     async fn host_monitor_count(&self) -> Option<usize> {

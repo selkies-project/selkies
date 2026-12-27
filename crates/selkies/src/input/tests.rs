@@ -41,6 +41,7 @@ const ALTGR: u32 = 0xFE03;
 #[derive(Default)]
 struct Rec {
     sent: Mutex<Vec<(Option<ConnId>, String)>>,
+    answers: Mutex<Vec<(ConnId, String)>>,
     echoes: Mutex<Vec<(ConnId, String)>>,
     calls: Mutex<Vec<String>>,
     layouts: Mutex<Layouts>,
@@ -76,6 +77,12 @@ impl InputHost for Rec {
     }
     fn send_system_action(&self, conn: Option<ConnId>, action: &str) {
         self.sent.lock().unwrap().push((conn, action.to_string()));
+    }
+    fn answer(&self, conn: ConnId, action: &str) {
+        self.answers
+            .lock()
+            .unwrap()
+            .push((conn, action.to_string()));
     }
     fn send_cursor(&self, _cursor: &CursorMessage) {}
     fn display_layouts(&self) -> Layouts {
@@ -1435,6 +1442,12 @@ impl WaylandSeat for Compositor {
     }
     fn get_xkb_keymap_string(&self) -> Result<String, Error> {
         Ok(String::new())
+    }
+    fn get_seat_keymap(&self) -> Result<pixelflux::wayland::keymap::SeatKeymap, Error> {
+        Ok(Default::default())
+    }
+    fn keymap_generation(&self) -> u64 {
+        0
     }
     fn set_xkb_layout(
         &self,
@@ -2888,6 +2901,188 @@ async fn text_a_host_types_through_its_keymap_goes_there_before_the_other_ways()
     h.disconnect().await;
 }
 
+/// The keys pressed on the seat, by keycode, since the last look.
+fn seat_presses(seat: &FakeSeat) -> Vec<u32> {
+    let keys = seat
+        .injected()
+        .into_iter()
+        .filter(|(_, state)| *state == 1)
+        .map(|(kc, _)| kc)
+        .collect();
+    seat.clear();
+    keys
+}
+
+/// On a host that keys pass to, what its layout has a key for goes on that key, what it has
+/// none for goes as text, and a chord on such a character is left out rather than typed
+/// without its modifier.
+#[tokio::test]
+async fn on_a_host_a_character_its_layout_lacks_goes_as_text_and_a_chord_on_one_is_left_out() {
+    let seat = Arc::new(FakeSeat::host("de"));
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    send(&h, &["kd,64", "ku,64"], A).await;
+    assert_eq!(
+        seat_presses(&seat),
+        [108, 24],
+        "@ is AltGr on the right Alt key and Q on a German host"
+    );
+    send(&h, &["kd,16803301", "ku,16803301"], A).await;
+    send(&h, &["kd,97", "ku,97"], A).await;
+    until(|| {
+        seat.host_text
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
+    assert_eq!(
+        *seat.host_text.lock().unwrap(),
+        Some(vec!["日".to_string()])
+    );
+    assert_eq!(seat_presses(&seat), [38], "the a after it, on its key");
+    send(
+        &h,
+        &[
+            &format!("kd,{CONTROL_L}"),
+            "kd,16803301",
+            "ku,16803301",
+            &format!("ku,{CONTROL_L}"),
+        ],
+        A,
+    )
+    .await;
+    assert_eq!(seat_presses(&seat), [37], "Ctrl alone");
+    assert_eq!(
+        *seat.host_text.lock().unwrap(),
+        Some(vec!["日".to_string()])
+    );
+    h.disconnect().await;
+}
+
+/// A chord on a letter the host's active layout lacks goes on the key another of its layouts
+/// has it on: Ctrl+C on a Russian layout beside a US one is Ctrl and the US C key, whether the
+/// client sends c or the Cyrillic letter on that key. A chord is never spelled with a dead key.
+#[tokio::test]
+async fn on_a_host_a_chord_takes_a_key_of_any_of_its_layouts_and_never_a_dead_key() {
+    let seat = Arc::new(FakeSeat::host("us,ru"));
+    seat.switch_host(&keymap_text("us,ru"), 1);
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    let ctrl = |key: &str| {
+        [
+            format!("kd,{CONTROL_L}"),
+            format!("kd,{key}"),
+            format!("ku,{key}"),
+            format!("ku,{CONTROL_L}"),
+        ]
+    };
+    let chord = ctrl("99");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the US C key");
+    let chord = ctrl("1747");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(
+        seat_presses(&seat),
+        [37, 54],
+        "Ctrl and the key of the Cyrillic es"
+    );
+    seat.switch_host(&keymap_text("de"), 0);
+    let chord = ctrl("94");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37], "Ctrl alone, no dead circumflex");
+    h.disconnect().await;
+}
+
+/// On a host none of whose layouts has Latin letters, a chord on a letter goes on the key a US
+/// keyboard has it on, where the user of a Russian keyboard presses it: Ctrl+C is Ctrl and the
+/// C key, whether the client sends c or the Cyrillic letter on that key.
+#[tokio::test]
+async fn on_a_host_with_no_latin_layout_a_chord_on_a_letter_takes_its_us_key() {
+    let seat = Arc::new(FakeSeat::host("ru"));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    let ctrl = |key: &str| {
+        [
+            format!("kd,{CONTROL_L}"),
+            format!("kd,{key}"),
+            format!("ku,{key}"),
+            format!("ku,{CONTROL_L}"),
+        ]
+    };
+    let chord = ctrl("99");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the C key");
+    let chord = ctrl("1747");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the key of the es");
+    h.disconnect().await;
+}
+
+/// A key held while the host switches layouts goes up on the key it went down on, and the
+/// next one is placed on the layout switched to.
+#[tokio::test]
+async fn a_key_held_across_a_host_layout_switch_is_released_where_it_was_pressed() {
+    let seat = Arc::new(FakeSeat::host("fr"));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    send(&h, &["kd,33"], A).await;
+    assert_eq!(seat_presses(&seat), [61]);
+    seat.switch_host(&keymap_text("us"), 0);
+    send(&h, &["ku,33"], A).await;
+    assert_eq!(seat.injected(), [(61, 0)]);
+    seat.clear();
+    send(&h, &["kd,33", "ku,33"], A).await;
+    assert_eq!(seat_presses(&seat), [50, 10]);
+    h.disconnect().await;
+}
+
+/// With physical keys on, keys passing to a host are placed in the host's own keymap, with
+/// nothing bound there: `!` is the French key left of the right Shift, never Shift and the key
+/// that has it on the seat's US keymap.
+#[tokio::test]
+async fn with_physical_keys_a_hosts_keys_are_placed_in_the_hosts_keymap() {
+    let seat = Arc::new(FakeSeat::host("fr"));
+    seat.set_text(&keymap_text("us"));
+    let cfg = InputConfig {
+        is_wayland: true,
+        physical_keys: true,
+        ..Default::default()
+    };
+    let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+    set_topology(&h, false);
+    h.start_tasks();
+    send(&h, &["kd,33", "ku,33"], A).await;
+    assert_eq!(seat_presses(&seat), [61]);
+    h.disconnect().await;
+}
+
+/// With physical keys on, a character the host's layout has no key for is typed on the keys
+/// that make it on a keyboard, never as text: a Hangul syllable on the keys it is composed of,
+/// a Cyrillic letter on the key it shares with a Latin one.
+#[tokio::test]
+async fn with_physical_keys_a_character_a_hosts_layout_lacks_goes_on_the_keys_that_make_it() {
+    let seat = Arc::new(FakeSeat::host("fr"));
+    seat.set_text(&keymap_text("us"));
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let cfg = InputConfig {
+        is_wayland: true,
+        physical_keys: true,
+        ..Default::default()
+    };
+    let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+    set_topology(&h, false);
+    h.start_tasks();
+    send(&h, &["kd,16831836", "ku,16831836"], A).await;
+    assert_eq!(seat_presses(&seat), [42, 45, 39], "한 is G, K and S");
+    send(&h, &["kd,1734", "ku,1734"], A).await;
+    assert_eq!(seat_presses(&seat), [24], "ф is the French A key");
+    assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
+    h.disconnect().await;
+}
+
 /// With physical keys on, the host's keymap is left as the user set it: text goes the other
 /// ways, never to the host's keymap.
 #[tokio::test]
@@ -3746,6 +3941,53 @@ async fn a_message_without_a_transport_gate_is_held_to_the_table() {
     assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
 }
 
+/// The MIDI verbs reach the session's inputs from a controller alone, a page is told where an
+/// input can be published nowhere, and a connection's end lets go of what its own inputs hold.
+#[tokio::test]
+async fn midi_inputs_follow_their_connection() {
+    // "Keys" and, as the recording table names the input it refuses, "Nowhere".
+    const KEYS: &str = "midi,c,0,S2V5cw==";
+    const NOWHERE: &str = "midi,c,1,Tm93aGVyZQ==";
+    let (h, rec) = dispatcher(InputConfig::default(), None);
+    let (midi, calls) = crate::midi::testing::table();
+    h.set_midi(Some(midi));
+
+    let controller = std::mem::replace(
+        &mut *rec.sender.lock().unwrap(),
+        Sender {
+            role: Some(Role::Viewer),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        h.on_message(KEYS, "primary", B).await,
+        Admission::Allowed,
+        "a viewer plays nothing"
+    );
+    assert!(calls.take().is_empty());
+    *rec.sender.lock().unwrap() = controller;
+
+    send(&h, &[KEYS, "midi,m,0,1000,903c64"], A).await;
+    assert_eq!(calls.take(), ["open Keys", "[90, 3c, 64] Keys"]);
+    assert!(rec.answers.lock().unwrap().is_empty());
+    send(&h, &[NOWHERE], A).await;
+    calls.fail();
+    assert_eq!(
+        *rec.answers.lock().unwrap(),
+        [(1, "midi_unavailable".to_string())]
+    );
+    assert!(
+        rec.sent.lock().unwrap().is_empty(),
+        "no page but its own hears of it"
+    );
+    assert_eq!(calls.take(), ["open Nowhere", "gone Nowhere"]);
+
+    h.release_conn(B.unwrap());
+    assert!(calls.take().is_empty(), "another connection's end");
+    h.release_conn(A.unwrap());
+    assert_eq!(calls.take(), ["release Keys"]);
+}
+
 /// The virtual machine's buttons are the primary display's controller page's, and only where the
 /// setting offers them.
 #[tokio::test]
@@ -3790,4 +4032,142 @@ async fn the_machines_buttons_are_the_primary_pages_alone() {
     page(true).on_message("vm,reset", "primary", A).await;
     assert_eq!(presses.try_recv(), Ok(Button::Power));
     assert_eq!(presses.try_recv(), Ok(Button::Reset));
+}
+
+/// A desktop of one window, which a test moves or takes away.
+struct OneWindow {
+    x: Mutex<Option<i32>>,
+    asked: Mutex<Vec<(u32, pixelflux::wm::Request)>>,
+    apart: Mutex<Vec<bool>>,
+}
+
+impl crate::seamless::Desktop for OneWindow {
+    fn view(&self) -> Option<pixelflux::wm::DesktopView> {
+        use pixelflux::wm::{DesktopView, OutputInfo, Rect, WindowInfo, WindowView};
+        let x = (*self.x.lock().unwrap())?;
+        Some(DesktopView {
+            outputs: vec![OutputInfo {
+                rect: Rect::new(0, 0, 1280, 720),
+                scale: 1.0,
+                ..OutputInfo::default()
+            }],
+            windows: vec![WindowView {
+                info: WindowInfo {
+                    id: 5,
+                    ..WindowInfo::default()
+                },
+                rect: Rect::new(x, 0, 100, 100),
+                mapped: true,
+                ..WindowView::default()
+            }],
+            ..DesktopView::default()
+        })
+    }
+
+    fn request(&self, id: u32, request: pixelflux::wm::Request) -> bool {
+        self.asked.lock().unwrap().push((id, request));
+        true
+    }
+
+    fn apart(&self, on: bool) {
+        self.apart.lock().unwrap().push(on);
+    }
+}
+
+/// The session's windows go to the controller that asks, whole and then in changes, until it
+/// asks no more; a viewer is refused, and a session without the window manager says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sessions_windows_go_to_the_controller_that_asks() {
+    const SEAMLESS: &str = r#"{"action":"set_mode","data":"seamless"}"#;
+    let ask = format!("wm,{SEAMLESS}");
+    let (h, rec) = dispatcher(InputConfig::default(), None);
+    let told = || -> Vec<serde_json::Value> {
+        std::mem::take(&mut *rec.sent.lock().unwrap())
+            .into_iter()
+            .map(|(conn, action)| {
+                assert_eq!(conn, A, "the others are told nothing");
+                serde_json::from_str(action.strip_prefix("windows,").unwrap()).unwrap()
+            })
+            .collect()
+    };
+    let wait = || tokio::time::sleep(Duration::from_millis(150));
+
+    h.on_message(&ask, "primary", A).await;
+    let answer = told();
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0]["reason"], "no_window_manager");
+
+    rec.sender.lock().unwrap().role = Some(Role::Viewer);
+    let refused = h.on_message(&ask, "primary", A).await;
+    assert_eq!(refused, Admission::UnauthorizedViewer);
+    rec.sender.lock().unwrap().role = Some(Role::Controller);
+
+    let desktop = Arc::new(OneWindow {
+        x: Mutex::new(Some(0)),
+        asked: Mutex::default(),
+        apart: Mutex::default(),
+    });
+    let feed = crate::seamless::Feed::new(desktop.clone());
+    let host: Arc<dyn InputHost> = rec.clone();
+    let handle = |json: &'static str, display: &'static str| feed.handle(json, display, A, &host);
+    handle(SEAMLESS, "display2").await.unwrap();
+    assert_eq!(told()[0]["reason"], "secondary_display");
+
+    handle(SEAMLESS, "primary").await.unwrap();
+    wait().await;
+    let first = told();
+    assert_eq!(
+        first.len(),
+        1,
+        "an unchanged desktop is told once: {first:?}"
+    );
+    assert_eq!(
+        (&first[0]["kind"], &first[0]["windows"][0]["id"]),
+        (&"full".into(), &5.into())
+    );
+    *desktop.x.lock().unwrap() = Some(40);
+    wait().await;
+    let moved = told();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        (&moved[0]["kind"], &moved[0]["frame_seq"]),
+        (&"delta".into(), &2.into())
+    );
+    assert_eq!(moved[0]["upsert"][0]["rect"]["x"], 40);
+
+    handle(r#"{"action":"close","data":5}"#, "primary")
+        .await
+        .unwrap();
+    assert_eq!(
+        *desktop.asked.lock().unwrap(),
+        [(5, pixelflux::wm::Request::Close)]
+    );
+    assert!(
+        handle(r#"{"action":"explode","data":5}"#, "primary")
+            .await
+            .is_err()
+    );
+
+    handle(SEAMLESS, "primary").await.unwrap();
+    wait().await;
+    assert_eq!(told()[0]["kind"], "full", "asking again starts over");
+    assert_eq!(desktop.apart.lock().unwrap().last(), Some(&true));
+
+    *desktop.x.lock().unwrap() = None;
+    wait().await;
+    assert_eq!(desktop.apart.lock().unwrap().last(), Some(&false));
+    assert_eq!(told()[0]["reason"], "no_window_manager");
+
+    *desktop.x.lock().unwrap() = Some(0);
+    handle(SEAMLESS, "primary").await.unwrap();
+    wait().await;
+    assert_eq!(told().len(), 1);
+    rec.sender.lock().unwrap().role = None;
+    wait().await;
+    *desktop.x.lock().unwrap() = Some(80);
+    wait().await;
+    assert!(
+        told().is_empty(),
+        "a connection that is gone is told nothing"
+    );
 }

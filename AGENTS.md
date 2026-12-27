@@ -15,11 +15,27 @@ integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-res
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
 server as a black box and the harness they share, and `crates/xtask` the repository's own tooling (`cargo xtask`: the
 generated pages, fragments, and images, and the license gate); neither of the last two depends on a crate of the
-workspace. The server links both native libraries directly as Rust crates, without Python. Their optional PyO3
+workspace. The unified pure-Rust UI and native multi-platform client stack lives beside them in six crates:
+`crates/selkies-ui` (the shared pure-Rust interface: its tree of panels, looks, presets, localization, and headless
+`--agent` audit surface), `crates/selkies-ui-wasm` (the WebAssembly frontend mounting `selkies-ui` over
+`web/selkies-web-core` behind an opt-in server setting), `crates/selkies-client-core` (transport-agnostic native
+client core for WebSockets, native `selkies-rtc` WebRTC, media decode, audio, input, clipboard, gamepad, multi-monitor
+state, QR parsing, and TOFU TLS pinning), `crates/selkies-sealskin` (SealSkin end-user API client with Application
+Keys, Key-File E2EE v2, catalog, session launch, and open-URL handoff), `crates/selkies-app` (the native application
+runtime combining `selkies-ui`, `selkies-client-core`, and `selkies-sealskin` with the Session Hub, native windowing,
+and desktop Seamless mode), and `crates/selkies-client` (the thin native executable entry point across Linux, Windows,
+macOS, Android, and iOS).
+
+Server binary isolation is a hard rule: GUI, windowing, mobile, audio-playback, gamepad, and native-client crates
+(`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `midir`, and the six client/UI crates above) must never enter `crates/selkies`'s
+dependency graph. `crates/selkies` may embed compiled static web assets (including the opt-in WASM bundle from
+`crates/selkies-ui-wasm`) without linking any client GUI or platform-windowing runtime into the server binary.
+
+The server links both native libraries directly as Rust crates, without Python. Their optional PyO3
 features are only for standalone wheels: the Python bindings serve outside users, so nothing in this repository drives
 pixelflux or pcmflux through them but their own tests (the `soak` tier's API suites, `tests/soak`) and examples, and
 tools and tests reach the libraries through the Rust API, the server, or its commands. The web client is under `web/`: `selkies-web-core` (the streaming core),
-`selkies-dashboard` (the dashboard built on it), and `universal-touch-gamepad`; `addons/` holds what runs beside
+`selkies-dashboard` (the default dashboard built on it), and `universal-touch-gamepad`; `addons/` holds what runs beside
 Selkies rather than in it: the interposers, `fake-udev`, the images, and the integrations.
 
 Dependencies follow one rule in every language and form the project takes them in (a crate, an npm or PyPI package, a
@@ -106,7 +122,7 @@ so keep anything shaped like `<name>` or containing braces inside backticks.
   hints on signatures, and ruff's rules (`ruff.toml`).
 
 Vendored code keeps upstream documentation style and is excluded from the reference: the crates under
-`crates/selkies-rtc/vendor` and `crates/pixelflux/vendor`, and the shadcn/ui primitives under
+`crates/selkies-rtc/vendor`, `crates/selkies-app/vendor`, and `crates/pixelflux/vendor`, and the shadcn/ui primitives under
 `web/selkies-dashboard/src/components/ui`; only Selkies-added comments there follow these rules. The vendored crates
 are vendored so that they can be changed here rather than worked around, so editing them is the expected way to fix
 what they do -- a change belongs upstream as well where upstream would take it. The translation tables and the build helpers (`copy-*.ts`, `gendb.ts`, the vite
@@ -193,8 +209,8 @@ package's lockfile) into `Dockerfile`.
 `crates/pixelflux`, and `crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
 minutes, every target for an hour a day) and OSS-Fuzz. `build.sh` builds every target each `cargo fuzz list` names
 and zips its seeds from `fuzz/seeds/<target>/`. The targets are `rtp`, `sctp`, `sdp`, and `stun` for the WebRTC
-stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps`, `keyframe`, and `vnc` for pixelflux (the sequence parameter set reads and rewrites, the frame-kind reads
-the webcam uplink runs on a client's bitstream before any decoder, and what a VNC server sends its capture source),
+stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps`, `keyframe`, `midi`, and `vnc` for pixelflux (the sequence parameter set reads and rewrites, the frame-kind reads
+the webcam uplink runs on a client's bitstream before any decoder, the messages of a client's MIDI devices, and what a VNC server sends its capture source),
 `webtransport_frame`, `secure_desktop`, `gamepad_driver`, and `vm_agent` for selkies (the streams a page opens over
 WebTransport; on Windows, what the server sends the helper that runs as SYSTEM, and what a client or a game sends the
 gamepad driver; and what a virtual machine's guest writes to its agent's peer in `selkies-qemu`), and `red` for pcmflux. DTLS and SRTP have none:
@@ -357,8 +373,13 @@ boundary. Everywhere else, they hold.
   `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-winsec`: who may reach a file or a pipe
   on Windows. `selkies-pads`: the virtual gamepads of Windows, their driver and its messages. `selkies-qemu`: QEMU D-Bus scanouts, input,
   clipboard, and audio, presented through
-  the session compositor and integrated into the `selkies` executable under `selkies qemu`. A library crate knows no
-  HTTP, authentication, or setting names: the server reads its settings and passes values in.
+  the session compositor and integrated into the `selkies` executable under `selkies qemu`.
+  `selkies-ui`: the state, panels, looks, presets, and texts of the Rust interface, and its headless
+  `--agent` audits. `selkies-ui-wasm`: its bridge to `web/selkies-web-core`. `selkies-client-core`: the native client's
+  transports, decoding, input, sound, clipboard, gamepads, and pinned certificates. `selkies-sealskin`: the client of
+  Sealskin's API. `selkies-app`: the native program, its hub, windows, and drawing. `selkies-client`: its executable.
+  A library crate knows no HTTP, authentication, or setting names, but for a client's of its own remote API: the server
+  reads its settings and passes values in, and never links a client crate.
 - Dependencies point one way: the server depends on the libraries, never the reverse, and no crate reaches into
   another's internals. What a crate exports is what another crate calls; everything else stays private.
 - One interface per axis of variation, with the difference behind it: X11 and Wayland (and host capture), the
@@ -369,6 +390,64 @@ boundary. Everywhere else, they hold.
   defined once and read from there, in Rust and in the web client alike.
 - No abstraction ahead of need: an interface is introduced when a second implementation or a test seam exists,
   and a helper when a second caller does.
+
+## Unified Pure-Rust UI and Native Clients
+
+The pure-Rust UI engine (`crates/selkies-ui`) powers both an opt-in WebAssembly web frontend (`crates/selkies-ui-wasm`)
+and the native multi-platform application (`crates/selkies-client` / `crates/selkies-app`). Changes across the web and
+native client surfaces obey these rules:
+
+- **Web coexistence (no hard cut)**: `web/selkies-dashboard` stays in the repository as the default web UI and the
+  automated end-to-end testing baseline. `crates/selkies-ui-wasm` sits opt-in behind a server setting over untouched
+  `web/selkies-web-core` (WebCodecs, WebRTC, and WebSockets). There is no runtime hot-swapping between legacy
+  `selkies-dashboard` and Rust `selkies-ui`: the server chooses which web frontend is served from its configuration.
+  Within Rust `selkies-ui`, server settings control the default shell (`tactile`, `aura`, `vector01`, `pulse`) and the
+  allowed shells array; when the allowed shells array contains a single shell, shell switching is disabled in the UI.
+- **Native clients and Session Hub**: `selkies-ui` is the sole UI of the native client (`selkies-client`). Beyond
+  streaming sessions, the native app provides a Session Hub supporting direct Selkies hosts (WebSockets and native
+  `selkies-rtc` WebRTC, QR code pairing, explicit user-confirmed TOFU TLS certificate pinning, and multi-monitor native
+  OS windows) and SealSkin end-user API integration (Application Keys, Key-File E2EE v2 using RSA-OAEP and ML-KEM-768
+  with downgrade pinning, application catalog, session launch, and open-URL handoff). SealSkin administrative UI stays
+  in the SealSkin web application and is not duplicated in `selkies-sealskin` or the native client.
+- **Server binary isolation**: Keep the server dependency graph free of GUI, windowing, mobile, audio-playback,
+  gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `midir`, `selkies-ui`, `selkies-ui-wasm`,
+  `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). `cargo xtask licenses` fails where a
+  program of the server links one.
+- **One tree, no control twice**: a control is described once, in `crates/selkies-ui/src/panels`, with its id, name,
+  value, and action, and every look draws that node; a look (`look.rs`, `arrange.rs`) holds colors, shapes, and places
+  only. Using a control changes the state in `act.rs` alone. In the browser the interface reads and changes the
+  dashboard's own state (`web/selkies-dashboard/src/rust-ui/session.ts`), so a new setting of the dashboard is added
+  there and in a panel, and its strings, in `translations.ts` or for the interface alone `translations-client.ts`,
+  reach the Rust side with `npm run locales`.
+- **File-driven presets and terse UI copy**: UI quality and experience presets (`PresetCatalog`) load from a
+  configurable file setting (falling back to bounded placeholder defaults when unconfigured) rather than hard-coding
+  operator profiles into widgets. Keep UI copy concise across all 19 locales so controls, status badges, and preset
+  descriptions fit cleanly without clipping or awkward wrapping across shells and viewport sizes.
+- **Virtual-carved Seamless mode (desktops only)**: On Linux, Windows, and macOS desktops, Seamless mode carves remote
+  `selkies-wm` windows (including popups, override-redirect windows, and undecorated notification windows) out of the
+  single full-frame desktop stream into chromeless local OS windows with no native OS title bars or window borders.
+  Mobile targets (Android and iOS) run a focused single-surface client subset that omits Seamless mode and desktop
+  multi-window carving.
+- **UI and rendering invariants**:
+  - **Zero-poll idle**: When no animation, transition, or pending work is active, `next_wake()` returns `None` so the
+    event loop sleeps completely with zero background timers or busy polling.
+  - **O(1) per-frame rendering**: Frame layout and draw cost stay constant per frame regardless of history length or
+    catalog size; never scan unbounded lists or rebuild full trees on every frame.
+  - **Zero disk I/O in `draw()`**: Rendering performs no filesystem reads, writes, asset loads, or blocking calls;
+    fonts, icons, presets, and cached textures load asynchronously or ahead of draw.
+  - **GPU/CPU parity**: GPU-accelerated rendering and CPU rasterization produce visually equivalent output and honor
+    the same clipping, DPI scaling, and damage behavior.
+- **Deterministic headless and cross-platform verification**:
+  - `selkies-ui` exposes a deterministic headless `--agent` NDJSON verification interface supporting `audit_matrix`
+    (viewport, shell, and locale sweeps), `audit_nav` (keyboard focus and action traversal), and annotated `render_png`
+    captures for automated visual and layout checks without requiring a live display.
+  - Linux GPU rendering and windowing tests run against an isolated hidden GPU screen
+    (`weston --backend=headless --renderer=gl`), never against an active desktop session.
+  - Native Windows builds and tests run on the local Windows 11 KVM build/test VM (`win11-build`).
+  - Native macOS ARM64/universal builds, Metal/MoltenVK checks, and bundle verification run on the LAN Apple Silicon
+    host (`alpha@192.168.0.16`).
+  - Mobile targets (Android and iOS) validate builds and the focused single-surface client subset on their respective
+    SDK toolchains and target environments.
 
 ## Cross-cutting invariants
 
@@ -453,8 +532,8 @@ Each is documented in full where named; read that before changing the subsystem.
   predicted past. A WebSockets stream that one page streams keeps one reference frame (`video_reference_frames`, the
   WebSockets server's `capture_settings`) on every encoder but NVENC: every client decodes against the whole buffer on
   every frame, and TCP loses nothing, so there x264 and VA-API's H.264 and H.265 answer a drop with the key frame.
-  Once two pages or more stream the display, the encoder takes its own depth (`deepen_references`: x264 reopens in
-  place on the key frame the joining page starts from, a hardware session restarts its capture) and keeps it until its
+  Once two pages or more stream the display, the encoder takes its own depth (`deepen_references`: x264 and VA-API
+  reopen in place on the key frame the joining page starts from) and keeps it until its
   capture next starts, or x264's next resize, so a page beside the owner that its link leaves frames is predicted
   past, as NVENC and the encoders that keep a buffer of their own (libvpx, SVT-AV1 at a constant rate from 4.2,
   VA-API's VP8 and VP9, and its AV1 where the driver takes the session's picture headers) predict past it. x264 also
@@ -485,6 +564,10 @@ Each is documented in full where named; read that before changing the subsystem.
 - The webcam uplink mirrors the microphone: nothing about a frame is decoded or copied in the server
   (`web/selkies-web-core/lib/webcam-capture.ts` header, `crates/selkies/src/webcam` module docblock,
   `addons/v4l2-interposer/v4l2_interposer.c` header for the interposer's locking rules).
+- A client's MIDI message is heard by the browser's time stamp, never on arrival, so that a phrase keeps its spacing
+  over an uneven path: the wait that takes follows the path up to a limit that is not felt in the playing, and
+  PipeWire is handed a message early enough to place it on its own frame (`crates/selkies/src/midi` and
+  `crates/pixelflux/src/midi/pipewire.rs` module docblocks).
 - What a session starts with is one rule both transports read (`Settings::pipeline_starts_on`, the
   `*_on_start` settings): the server captures only what a page receives and the page requests only what
   the policy or the user turned on, so nothing is started only to be stopped and a capture nobody receives

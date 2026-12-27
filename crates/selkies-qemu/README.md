@@ -216,10 +216,10 @@ socket is not in `XDG_RUNTIME_DIR`.
 ## Pruning container-only Selkies UI (automatic & `--print-selkies-env`)
 
 Selkies' dashboard is designed for container desktops and includes features
-that cannot reach inside a VM (host `/dev/uinput` gamepads, host filesystem
-transfer, `proot-apps`, container CUPS printing, CSS scaling, and window-manager
-color schemes), or that show the desktop of the user running the server rather
-than the guest (its media players).
+that cannot reach inside a VM (host `/dev/uinput` gamepads, MIDI devices, host
+filesystem transfer, `proot-apps`, container CUPS printing, CSS scaling, and
+window-manager color schemes), or that show the desktop of the user running the
+server rather than the guest (its media players).
 
 In default integrated mode, `selkies qemu` automatically probes QEMU and applies
 this pruned profile as server defaults (any explicit CLI flag or `SELKIES_*`
@@ -238,8 +238,8 @@ starting the server via `selkies qemu --print-selkies-env`:
     `--microphone` is requested.
   - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
     device of the guest's [camera](#webcam).
-  - Hides clipboard automatically when `--no-clipboard` is passed, or when QEMU
-    has neither device of the [guest's agent](#guest-agent). Pictures
+  - Hides clipboard automatically when `--no-clipboard` is passed, or, with
+    `--qmp`, when QEMU has neither device of the [guest's agent](#guest-agent). Pictures
     (`SELKIES_ENABLE_BINARY_CLIPBOARD`) are locked off without the `dbus` one.
   - Turns uploads on (`SELKIES_FILE_TRANSFERS=upload`) in integrated mode with
     the `dbus` device of the guest's agent.
@@ -313,7 +313,9 @@ selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --au
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
 for a direct P2P listener address, or `--dbus-fd N` when a launcher (such as
-`virDomainOpenGraphicsFD`) passes an already-connected socket descriptor.
+`virDomainOpenGraphicsFD`) passes an already-connected socket descriptor. Such a
+descriptor serves one connection, so QEMU is not probed over it, and uploads,
+pictures in the clipboard, and the webcam stay off.
 
 ### Mode 3: Attach to an external Wayland compositor (`--attach`)
 
@@ -323,9 +325,17 @@ another Wayland compositor for debugging), use `--print-selkies-env` and
 
 ```sh
 eval "$(selkies qemu --print-selkies-env --qmp /run/user/$UID/qemu-qmp.sock --wait)"
-selkies --wayland &
-selkies qemu --attach --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
+rm -f "$XDG_RUNTIME_DIR/wayland-7"
+selkies --wayland --wayland-socket-index 7 --basic-auth-password=mypasswd &
+until [ -S "$XDG_RUNTIME_DIR/wayland-7" ]; do sleep 0.2; done
+selkies qemu --wayland-display wayland-7 --qmp /run/user/$UID/qemu-qmp.sock --wait \
+  --audio-sink output
 ```
+
+The socket is named on both sides, since the server takes the first free one
+from `wayland-1` on and `--attach` alone looks for `wayland-0`, which on a
+desktop is the desktop's own. A server that ended leaves its socket's file
+behind, which would end the wait for the next one too early.
 
 Run `selkies qemu --help` for every option and environment variable.
 

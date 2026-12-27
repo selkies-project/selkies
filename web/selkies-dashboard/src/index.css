@@ -67,6 +67,10 @@
    runs. Text colors are picked against the surface they land on — a filled button's
    pink is lighter than the accent, because near-black text sits on it. */
 :root {
+  --sat: env(safe-area-inset-top, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
   --radius: 0.625rem;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);

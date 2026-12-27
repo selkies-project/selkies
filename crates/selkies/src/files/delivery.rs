@@ -14,11 +14,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::upload::{record_failure, uploaded};
 use super::{FilesState, Recipient};
@@ -32,24 +33,52 @@ const KEPT: Duration = Duration::from_secs(600);
 /// How it ended: the recipient has the upload, or why not.
 type Ended = Result<(), String>;
 
+/// Where an upload is on its way.
+#[derive(Clone)]
+enum State {
+    /// Behind others that are for the same recipient.
+    Waiting,
+    /// The recipient takes it.
+    Begun,
+    Ended(Ended),
+}
+
 /// One upload on its way.
 #[derive(Clone)]
 pub(super) struct Delivery {
     /// What a page asks for it by, which nobody guesses.
     pub id: String,
     pub bytes: u64,
-    ended: watch::Receiver<Option<Ended>>,
+    state: watch::Receiver<State>,
+    /// Whether the page, told that it waits, has yet to hear that it does no longer.
+    untold: Arc<AtomicBool>,
 }
 
 impl Delivery {
-    /// How it ended, where it does within `wait`.
+    /// How it ended, where it does within `wait`. A page to be told that it no longer waits is not
+    /// kept for that long.
     pub async fn within(&mut self, wait: Duration) -> Option<Ended> {
-        let ended = tokio::time::timeout(wait, self.ended.wait_for(Option::is_some)).await;
-        match ended {
-            Ok(Ok(ended)) => ended.clone(),
+        let untold = &self.untold;
+        let news = self.state.wait_for(|state| match state {
+            State::Waiting => false,
+            State::Begun => untold.load(Ordering::Relaxed),
+            State::Ended(_) => true,
+        });
+        match tokio::time::timeout(wait, news).await {
+            Ok(Ok(state)) => match &*state {
+                State::Ended(ended) => Some(ended.clone()),
+                _ => None,
+            },
             Ok(Err(_)) => Some(Err("the delivery was given up".to_string())),
             Err(_) => None,
         }
+    }
+
+    /// Whether it waits for others, as the page is told now.
+    pub fn waits(&self) -> bool {
+        let waits = matches!(*self.state.borrow(), State::Waiting);
+        self.untold.store(waits, Ordering::Relaxed);
+        waits
     }
 }
 
@@ -73,7 +102,8 @@ pub(super) fn keep(state: &Arc<FilesState>, mut delivery: Delivery) {
         .lock()
         .insert(id.clone(), delivery.clone());
     tokio::spawn(async move {
-        let _ = delivery.ended.wait_for(Option::is_some).await;
+        let ended = |state: &State| matches!(state, State::Ended(_));
+        let _ = delivery.state.wait_for(ended).await;
         tokio::time::sleep(KEPT).await;
         state.deliveries.0.lock().remove(&id);
     });
@@ -87,25 +117,40 @@ pub(super) fn start(
     name: &str,
     bytes: u64,
 ) -> Delivery {
-    let (told, ended) = watch::channel(None);
+    let (told, on) = watch::channel(State::Waiting);
     let delivery = Delivery {
         id: format!("{:032x}", rand::random::<u128>()),
         bytes,
-        ended,
+        state: on,
+        untold: Arc::default(),
     };
     let (state, name) = (state.clone(), name.to_string());
     tokio::spawn(async move {
-        let ended = recipient.deliver(&name).await;
+        let (begun, turn) = oneshot::channel();
+        let mut delivered = recipient.deliver(&name, begun);
+        let ended = tokio::select! {
+            biased;
+            ended = &mut delivered => ended,
+            Ok(()) = turn => {
+                told.send_replace(State::Begun);
+                delivered.await
+            }
+        };
         match &ended {
             Ok(()) => uploaded(&state, &name, bytes),
             Err(refusal) => record_failure(&state, &name, refusal),
         }
-        told.send_replace(Some(ended));
+        told.send_replace(State::Ended(ended));
     });
     delivery
 }
 
 /// What a page is told of a delivery that goes on.
 pub(super) fn goes_on(delivery: &Delivery) -> serde_json::Value {
-    json!({"status": "delivering", "delivery": delivery.id, "bytes": delivery.bytes})
+    json!({
+        "status": "delivering",
+        "delivery": delivery.id,
+        "bytes": delivery.bytes,
+        "waits": delivery.waits(),
+    })
 }

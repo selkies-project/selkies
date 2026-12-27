@@ -22,7 +22,7 @@ use pixelflux::{CaptureSettings, ScreenCapture};
 
 use super::display::RemoteDisplay;
 use super::link::RemoteLink;
-use super::{FIRST_UPDATE, Machine, ONE_DISPLAY, word};
+use super::{FIRST_UPDATE, LEFT_ALONE, LEFT_LONGEST, LOOK, Machine, ONE_DISPLAY, word};
 use crate::clipboard::{Clipboard, CompositorClipboard, Payload, Policy};
 use crate::core::PRIMARY_DISPLAY;
 use crate::display::capture::{DisplayCapture as CaptureParams, populate_capture_settings};
@@ -30,7 +30,7 @@ use crate::http::testing::{parse_settings, rerun_alone};
 use crate::input::x11_keyboard::XTestKeyboard;
 use crate::input::x11_link::XLink;
 use crate::input::{Dispatcher, InputConfig, InputHost, NullSink};
-use crate::session_screens::{AppsRunner, SessionScreens};
+use crate::session_screens::{AppsRunner, ScreenTransport, SessionScreens};
 use crate::ws::server::Timings;
 use crate::ws::testkit::Rig;
 use crate::ws::wiring::{Captures, DispatcherInput, WsInputHost};
@@ -570,13 +570,8 @@ fn a_machine_that_refused_is_asked_again_with_growing_pauses() {
     );
 }
 
-/// A login the machine refused is told to the pages by its kind, and goes out again when one of them
-/// asks, not with a page that opens or comes back to its tab.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refused_login_is_told_and_not_sent_again_unasked() {
-    if rerun_alone("remote::tests::a_refused_login_is_told_and_not_sent_again_unasked") {
-        return;
-    }
+/// The settings of a process that shows a machine which refuses every login, and the count of them.
+pub(crate) fn refusing() -> Arc<Mutex<u32>> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port");
     let port = listener.local_addr().unwrap().port();
     let logins = Arc::new(Mutex::new(0));
@@ -593,8 +588,30 @@ async fn a_refused_login_is_told_and_not_sent_again_unasked() {
         }
     });
     settings_at(&format!("tcp://127.0.0.1:{port}"));
-    let machine = machine();
-    let rig = Rig::with(
+    logins
+}
+
+/// Have `time` more have gone by since the machine was last asked again.
+pub(crate) fn pass(machine: &Machine, time: Duration) {
+    let mut asked = machine.asked.lock();
+    let (at, _) = asked.as_mut().expect("asked before");
+    *at = at.checked_sub(time).expect("the clock reaches back");
+}
+
+/// Wait until the machine refused `count` logins and `told` says so.
+pub(crate) async fn refused(logins: &Mutex<u32>, count: u32, told: impl Fn() -> String) {
+    for _ in 0..500 {
+        if *logins.lock() == count && told() == r#"{"value":"login"}"# {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} logins, told {}", logins.lock(), told());
+}
+
+/// A session over WebSockets that shows `machine`.
+fn showing(machine: &Arc<Machine>) -> Rig {
+    Rig::with(
         Timings::default(),
         |deps| {
             deps.display = Arc::new(RemoteDisplay::new(machine.clone()));
@@ -603,7 +620,19 @@ async fn a_refused_login_is_told_and_not_sent_again_unasked() {
             });
         },
         |_, fake| fake,
-    );
+    )
+}
+
+/// A login the machine refused is told to the pages by its kind, and goes out again when one of them
+/// asks, not with a page that opens or comes back to its tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_is_told_and_not_sent_again_unasked() {
+    if rerun_alone("remote::tests::a_refused_login_is_told_and_not_sent_again_unasked") {
+        return;
+    }
+    let logins = refusing();
+    let machine = machine();
+    let rig = showing(&machine);
     let told = || {
         let settings = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
         serde_json::to_string(&settings["machine_trouble"]).unwrap()
@@ -627,6 +656,70 @@ async fn a_refused_login_is_told_and_not_sent_again_unasked() {
         (told().as_str(), *logins.lock()),
         (r#"{"value":"login"}"#, 2)
     );
+}
+
+/// What a page asks for within the wait is not lost: it is told that the machine is tried again,
+/// and one login goes out at the wait's end, however often it asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_asked_for_too_early_goes_out_once_the_wait_is_over() {
+    if rerun_alone("remote::tests::a_login_asked_for_too_early_goes_out_once_the_wait_is_over") {
+        return;
+    }
+    let logins = refusing();
+    let machine = machine();
+    let rig = showing(&machine);
+    let told = || {
+        let settings = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+        serde_json::to_string(&settings["machine_trouble"]).unwrap()
+    };
+    let page = rig.owner("tab").await;
+    let transport: Arc<dyn ScreenTransport> = rig.service.clone();
+    let watch = tokio::spawn(machine.clone().watch([transport]));
+    refused(&logins, 1, told).await;
+    rig.service.connect_machine_again().await;
+    for (count, wait) in [(2, LEFT_ALONE), (3, 2 * LEFT_ALONE)] {
+        refused(&logins, count, told).await;
+        page.clear().await;
+        for _ in 0..20 {
+            rig.service.connect_machine_again().await;
+        }
+        let texts = page.texts().await;
+        let again = |text: &String| text.contains(r#""machine_trouble":{"value":"away"}"#);
+        assert!(texts.iter().any(again), "the page is told");
+        pass(&machine, wait - Duration::from_secs(2));
+        tokio::time::sleep(LOOK * 3).await;
+        assert_eq!(
+            (told().as_str(), *logins.lock()),
+            (r#"{"value":"away"}"#, count)
+        );
+        pass(&machine, Duration::from_secs(2));
+    }
+    refused(&logins, 4, told).await;
+    pass(&machine, LEFT_LONGEST);
+    tokio::time::sleep(LOOK * 3).await;
+    assert_eq!(*logins.lock(), 4, "nobody asked for more");
+    watch.abort();
+}
+
+/// A machine that let somebody in is asked again without a pause when it refuses later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_ends_the_pauses() {
+    if rerun_alone("remote::tests::a_picture_ends_the_pauses") {
+        return;
+    }
+    let peer = Peer::serve((1024, 768), false);
+    settings_for(&peer);
+    let machine = machine();
+    let rig = showing(&machine);
+    assert!(machine.may_ask(Instant::now()));
+    assert!(!machine.may_ask(Instant::now()));
+    let transport: Arc<dyn ScreenTransport> = rig.service.clone();
+    let watch = tokio::spawn(machine.clone().watch([transport]));
+    let _page = rig.owner("tab").await;
+    shown(&machine, (1024, 768)).await;
+    tokio::time::sleep(LOOK * 3).await;
+    assert!(machine.may_ask(Instant::now()));
+    watch.abort();
 }
 
 /// A word the page has no sentence for would be shown as no trouble at all.

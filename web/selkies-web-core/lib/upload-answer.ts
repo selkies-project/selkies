@@ -53,11 +53,11 @@ export function refusalOf(answer: UploadAnswer): string {
  * Sees an upload through from the answer to its last bytes.
  * @param answer That answer.
  * @param ask Asks the route about a delivery by its id.
- * @param waiting Told each time that the delivery goes on.
+ * @param onDelivering Told each time that the delivery goes on, and whether it waits for others before it.
  * @param pause How long to wait before a question that got no answer is asked again, in ms.
  * @throws The refusal, or that the server no longer answers.
  */
-export async function seeThrough(answer: UploadAnswer, ask: (delivery: string) => Promise<UploadAnswer>, waiting: () => void, pause: number = ASKED_AGAIN_MS): Promise<void> {
+export async function seeThrough(answer: UploadAnswer, ask: (delivery: string) => Promise<UploadAnswer>, onDelivering: (waits: boolean) => void, pause: number = ASKED_AGAIN_MS): Promise<void> {
     let last = answer;
     let unanswered = 0;
     let delivery = '';
@@ -67,7 +67,7 @@ export async function seeThrough(answer: UploadAnswer, ask: (delivery: string) =
         if (next) {
             delivery = next;
             unanswered = 0;
-            waiting();
+            onDelivering(message.waits === true);
         } else if (delivery && (last.status === 0 || (last.status >= 500 && !stringOr(message.message)))) {
             // The network or a proxy: the delivery goes on without the page.
             if (++unanswered > ASKED_AGAIN) throw new Error('the server no longer says how the upload goes');

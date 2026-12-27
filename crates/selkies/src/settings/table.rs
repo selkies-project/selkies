@@ -143,6 +143,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "midi_enabled",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Play the MIDI devices of the client's machine in the session. Each becomes a PipeWire MIDI source, \"Selkies MIDI <device>\", which applications reach through PipeWire's JACK interface and patchbays, and an ALSA sequencer port of the same name where the session can open /dev/snd/seq. The browser asks its user first; Safari has no Web MIDI and is not offered the switch, and a Windows host has nowhere to publish them yet, so there it turns itself off again. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "video_on_start",
         kind: Kind::Bool,
         default: "True",
@@ -1040,6 +1054,48 @@ pub static DEFINITIONS: &[SettingDef] = &[
         default_value: None,
         sensitive: false,
         client_excluded: false,
+    },
+    SettingDef {
+        name: "ui_rust",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Serve the opt-in pure-Rust WebAssembly UI shell over selkies-web-core instead of the legacy React dashboard. Off by default; switching engines requires changing this setting and reloading rather than hot-swapping at runtime.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "ui_rust_shell",
+        kind: Kind::Enum,
+        default: "aura",
+        help: "Which pure-Rust UI shell to start with when ui_rust is enabled, and which shells the user may switch between (comma-separated subset of tactile, aura, vector01, pulse). The first listed shell is the default; a single value locks the shell and hides live switching.",
+        env_vars: &[],
+        allowed: &["tactile", "aura", "vector01", "pulse"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "ui_presets_file",
+        kind: Kind::Str,
+        default: "",
+        help: "Path to a JSON quality preset catalog file served by /api/ui/presets for the pure-Rust UI (max 256 KiB). Empty or unreadable falls back to built-in placeholder presets.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
     },
     SettingDef {
         name: "ui_show_connection_indicator",
@@ -2151,7 +2207,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "vnc_url",
         kind: Kind::Str,
         default: "",
-        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket, wss:// for one over TLS. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, audio, and files stay this host's. Only wss:// and a server with VeNCrypt and a certificate encrypt the connection, so any other past a network someone else reads belongs behind a tunnel. Empty streams this host's desktop.",
+        help: "VNC server whose screen the primary display streams in place of this host's desktop, as a virtual machine's console before its system runs: tcp://host[:port] or vnc://host[:port], port 5900 where none is given, or ws://host[:port]/path for one behind a WebSocket, wss:// for one over TLS. The keyboard, the pointer, the clipboard's text, and the display's size then go to it and never to this host's desktop, on WebSockets and WebRTC alike; there is one display, and gamepads, MIDI devices, audio, and files stay this host's. Only wss:// and a server with VeNCrypt and a certificate encrypt the connection, so any other past a network someone else reads belongs behind a tunnel. Empty streams this host's desktop.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3228,6 +3284,10 @@ impl Settings {
         self.bool_setting("webcam_enabled")
     }
 
+    pub fn midi_enabled(&self) -> BoolSetting {
+        self.bool_setting("midi_enabled")
+    }
+
     pub fn video_on_start(&self) -> BoolSetting {
         self.bool_setting("video_on_start")
     }
@@ -3478,6 +3538,18 @@ impl Settings {
 
     pub fn ui_layout(&self) -> &str {
         self.str_value("ui_layout")
+    }
+
+    pub fn ui_rust(&self) -> BoolSetting {
+        self.bool_setting("ui_rust")
+    }
+
+    pub fn ui_rust_shell(&self) -> &str {
+        self.str_value("ui_rust_shell")
+    }
+
+    pub fn ui_presets_file(&self) -> &str {
+        self.str_value("ui_presets_file")
     }
 
     pub fn ui_show_connection_indicator(&self) -> BoolSetting {

@@ -14,9 +14,9 @@
 //! the local desktop's has, so the rules above them are the same ones.
 //!
 //! Nothing a page sends reaches the desktop of this host while `vnc_url` is set, not even while no
-//! capture runs: its keys are then dropped, since the page shows another machine. The gamepads are
-//! the exception, which a VNC server has no notion of, and stay this host's. So does Computer Use
-//! (`http::computer_use`), whose caller is no page.
+//! capture runs: its keys are then dropped, since the page shows another machine. The gamepads and
+//! the MIDI devices are the exception, which a VNC server has no notion of, and stay this host's.
+//! So does Computer Use (`http::computer_use`), whose caller is no page.
 
 pub mod display;
 mod layout;
@@ -25,6 +25,7 @@ pub mod link;
 pub(crate) mod tests;
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -68,10 +69,14 @@ pub struct Machine {
     copies: Mutex<Option<Arc<dyn ClipboardSink>>>,
     /// When somebody last had it connect again after a refusal, and how long that holds for.
     asked: Mutex<Option<(Instant, Duration)>>,
+    /// Whether somebody asked for another connection within that time, which [`Machine::watch`]
+    /// makes at its end.
+    waits: AtomicBool,
 }
 
 /// How long a machine that refused is left alone once it was asked again: this at first, twice as
-/// long each time up to [`LEFT_LONGEST`], and from the start once nobody asked for twice that.
+/// long each time up to [`LEFT_LONGEST`], and from the start once it showed a picture or nobody
+/// asked for twice that.
 const LEFT_ALONE: Duration = Duration::from_secs(3);
 const LEFT_LONGEST: Duration = Duration::from_secs(300);
 
@@ -91,6 +96,7 @@ impl Machine {
     pub fn attach(&self, capture: &Arc<ScreenCapture>, size: Option<(i32, i32)>) {
         *self.capture.lock() = Arc::downgrade(capture);
         *self.last.lock() = capture.remote();
+        self.waits.store(false, Ordering::Relaxed);
         let copies = self.copies.lock().clone();
         if let Some(copies) = copies {
             let _ = capture.set_clipboard_sink(copies);
@@ -109,7 +115,15 @@ impl Machine {
             .remote()
     }
 
-    /// What keeps the machine's picture from the pages.
+    /// The word for what keeps the machine's picture from the pages. A machine that refused and is
+    /// connected to again in a while has that of one tried again, which offers no button.
+    pub fn told(&self) -> Option<&'static str> {
+        let waits = self.waits.load(Ordering::Relaxed);
+        let trouble = self.trouble()?;
+        Some(word(if waits { Trouble::Away } else { trouble }))
+    }
+
+    /// What keeps the machine's picture away.
     pub fn trouble(&self) -> Option<Trouble> {
         self.last.lock().as_ref()?.trouble()
     }
@@ -123,10 +137,17 @@ impl Machine {
 
     /// Let the next capture connect to a machine that refused, unless it was asked a moment ago:
     /// each time is a login, and a page that asks without a pause would have the account locked.
-    pub fn connect_again(&self) {
-        if self.refused() && self.may_ask(Instant::now()) {
+    /// Then [`Self::watch`] connects once the time is up. Whether the next capture may connect.
+    pub fn connect_again(&self) -> bool {
+        if !self.refused() {
+            return true;
+        }
+        let may = self.may_ask(Instant::now());
+        self.waits.store(!may, Ordering::Relaxed);
+        if may {
             *self.last.lock() = None;
         }
+        may
     }
 
     fn may_ask(&self, now: Instant) -> bool {
@@ -141,12 +162,20 @@ impl Machine {
     }
 
     /// Tell the pages of `transports`, of which one runs, each time what keeps the machine's
-    /// picture from them changes.
-    pub async fn watch(self: Arc<Self>, transports: [Arc<dyn ScreenTransport>; 2]) {
+    /// picture from them changes, and connect again where that was asked for too early.
+    pub async fn watch<const N: usize>(self: Arc<Self>, transports: [Arc<dyn ScreenTransport>; N]) {
         let mut told = None;
         loop {
             tokio::time::sleep(LOOK).await;
-            let now = self.trouble();
+            if self.size().is_some() {
+                *self.asked.lock() = None;
+            }
+            if self.waits.load(Ordering::Relaxed) && self.connect_again() {
+                for transport in &transports {
+                    transport.connect_machine().await;
+                }
+            }
+            let now = self.told();
             if now != told {
                 told = now;
                 for transport in &transports {

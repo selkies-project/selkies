@@ -414,6 +414,9 @@ impl AppPipeline {
     /// Apply live per-frame quality/streaming tunables.
     pub fn update_tunables(&mut self, tunables: &LiveTunables) {
         tunables.apply_to(&mut self.settings);
+        if let Some(enc) = self.hw.as_mut() {
+            enc.deepen_references(&self.settings);
+        }
     }
 
     /// Reconfigure the pipeline with new settings (for example codec, CPU/GPU switch, or quality).

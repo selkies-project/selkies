@@ -1164,6 +1164,9 @@ impl Settings {
         let node = self.str_value("encode_dri");
         if !node.is_empty() {
             let index = parse_dri_node_to_index(node);
+            if index >= 0 && self.absent_encode_dri().is_some() {
+                warn!(target: "display", "DRI node '{node}' does not exist. VA-API will be disabled, and NVENC takes the first NVIDIA GPU, if there is one.");
+            }
             return (index >= 0).then_some(index);
         }
         match parse_gpu_id(self.str_value("gpu_id")) {
@@ -1171,6 +1174,14 @@ impl Settings {
             Some(gid) if gid < 0 => None,
             Some(gid) => Some(gid),
         }
+    }
+
+    /// The path `encode_dri` names, where this host has nothing by it. Its index stands for a GPU
+    /// with no driver to route by, which `pixelflux` takes for an NVIDIA card without its node.
+    /// On Windows the path is a number alone.
+    pub fn absent_encode_dri(&self) -> Option<&str> {
+        let node = self.str_value("encode_dri");
+        (cfg!(target_os = "linux") && !node.is_empty() && !Path::new(node).exists()).then_some(node)
     }
 
     /// The backends that serve each video codec on this host, by codec name, or `None`
@@ -2372,7 +2383,7 @@ mod tests {
     /// A new setting that names a file joins [`SECRET_FILES`], or the ones here that hold none.
     #[test]
     fn a_setting_that_names_a_file_says_whether_a_secret_is_in_it() {
-        let open = ["app_ready_file", "https_cert"];
+        let open = ["app_ready_file", "https_cert", "ui_presets_file"];
         for def in DEFINITIONS {
             let file = ["_file", "_json", "_key", "_cert"]
                 .iter()

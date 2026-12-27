@@ -630,9 +630,11 @@ export function useStreamSettings() {
      * Lists the devices again without a prompt: one came or went, or the user
      * allowed the microphone since a request was refused. Where the browser
      * has devices and names none, the page has no grant, and the lists, or the
-     * error in their place, stay as they are.
+     * error in their place, stay as they are. Whether the output can be picked
+     * at all is known without them.
      */
     const relistAudioDevices = useCallback(() => {
+        setIsOutputSelectionSupported(sinkSelectable(isWebrtc));
         if (!('mediaDevices' in navigator)) return;
         void navigator.mediaDevices.enumerateDevices().then((devices) => {
             const audio = devices.filter((device) => device.kind.startsWith('audio'));

@@ -7,18 +7,19 @@
 # (infra/appimage/build.sh). Run with no arguments it is the server's own
 # standalone desktop (crates/selkies/src/commands/standalone.rs), at
 # https://localhost:8080. `session` brings up the bundle's own display, buses,
-# sound server, and a desktop, and `resize` and `gpu-probe` act on a display
-# already up, so those run the server's command as they are. Any other
-# arguments are the server's, streaming the display and sound server it is
-# pointed at, starting the bundle's Xvfb when that display is not up and its
-# PulseAudio when none is listening, as a native install attached to them would.
+# sound server, and a desktop, `qemu` streams a virtual machine, and the rest
+# act on a display already up or print a setting, so every command runs as it
+# is. Any other arguments are the server's, streaming the display and sound
+# server it is pointed at, starting the bundle's Xvfb when that display is not
+# up and its PulseAudio when none is listening, as a native install attached to
+# them would.
 HERE="$(dirname "$(readlink -f "${0}")")"
 SELKIES="${HERE}/bin/selkies"
 LIBEXEC="${HERE}/libexec/selkies"
 
 [ "$#" -gt 0 ] || exec "${SELKIES}"
 case "$1" in
-    session|resize|gpu-probe) exec "${SELKIES}" "$@" ;;
+    session|qemu|resize|manual-size|start-framerate|gpu-probe) exec "${SELKIES}" "$@" ;;
 esac
 # A help or version query prints and exits, so it starts no display or sound server
 for arg in "$@"; do

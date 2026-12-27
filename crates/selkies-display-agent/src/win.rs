@@ -528,7 +528,7 @@ pub fn serve(state_path: &Path, user: Option<&str>) -> Result<(), String> {
         }
         None => acl::current_user().map_err(|err| format!("no account of this process: {err}"))?,
     };
-    let listener = Listener::bind(PIPE_NAME, &user)
+    let listener = Listener::bind_as_administrator(PIPE_NAME, &user)
         .map_err(|err| format!("the agent pipe could not be created: {err}"))?;
     loop {
         let quit = listener

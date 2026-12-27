@@ -215,8 +215,8 @@ pub struct Handshake {
     pub token: String,
     pub role: String,
     pub slot: Option<String>,
-    /// Whether the page tried the session's path before it took it, which one that reloads in a
-    /// loop never does.
+    /// Whether the page tried the session's path before it took it, as one that comes back to
+    /// WebTransport does. It is the page's own word.
     pub tried: bool,
 }
 
@@ -575,18 +575,20 @@ impl Connection {
         // A peer with no address (a Unix socket) is every local page: the debounce says nothing.
         let debounced = !self.client.remote.ip().is_unspecified()
             && {
+                let pages = service.reg.lock().connected_from(ip);
                 let mut st = service.st.lock();
-                // Asked first, as it counts the return off. Pages of one address that lost UDP
-                // together try it again at about the same time, and one that goes over to its
-                // session has let go of the WebSocket by now.
-                let awaited = st.comes_back(ip, at) || tried;
+                // Asked first, as it counts the return off.
+                let awaited = st.comes_back(ip, at);
                 let last = st
                     .last_connections
                     .iter()
                     .find(|(a, _)| *a == from && !awaited)
                     .map(|(_, t)| *t);
                 match last {
-                    Some(last) if (at - last) * 1000.0 < RECONNECT_DEBOUNCE_MS => {
+                    Some(last)
+                        if (at - last) * 1000.0 < RECONNECT_DEBOUNCE_MS
+                            && !(tried && st.takes_return(ip, at, pages)) =>
+                    {
                         warn!(target: "ws", "Client {ip} reconnecting too quickly ({:.1}ms). Rejecting connection.", (at - last) * 1000.0);
                         true
                     }
@@ -792,6 +794,15 @@ impl Connection {
                 self.client.reply(Frame::text(format!("_sent,{n}")));
             }
             return Flow::Continue(());
+        }
+        if let Some(id) = message
+            .strip_prefix("LOST_FRAME ")
+            .and_then(|id| id.trim().parse::<i64>().ok())
+        {
+            // A viewer's report moves no encoder, which it has no say over, but its own relay knows
+            // by it that the page lacks the frame (`WsService::page_goes_on`).
+            self.service
+                .note_page_lost(&self.client, &self.shown_display(), id);
         }
         let admission = self.service.admit_input(message, &self.client);
         if admission != Admission::Allowed {
@@ -1003,6 +1014,12 @@ impl Connection {
             return Flow::Continue(());
         }
         let display_id = parsed.display_id.clone();
+        let tab = parsed.tab_id.as_deref();
+        if self.display_id.is_none() && service.has_newer_page(id, &display_id, tab) {
+            info!(target: "ws", "Client {} speaks for '{display_id}' after a newer page of its tab. Closing it.", self.client.remote);
+            supersede(&self.client, "a newer page of this tab is connected").await;
+            return Flow::Break(());
+        }
         // Held until the page is seated, which is by the end of this call.
         let mut _place = None;
         if display_id != PRIMARY_DISPLAY {
@@ -1363,6 +1380,9 @@ impl Connection {
             let reg = service.reg.lock();
             (reg.video_paused.contains(&id), reg.is_beside(id))
         };
+        // The first on a socket is a page joining, and one after a STOP_VIDEO a page coming back:
+        // either starts its decoders on a key frame.
+        let mut again = false;
         if beside || self.client.is_viewer() {
             let at = now();
             let last = service
@@ -1386,6 +1406,7 @@ impl Connection {
                 return;
             }
             service.st.lock().last_start_video.insert(id, at);
+            again = !was_paused && last.is_finite();
         }
         if was_paused {
             service.reg.lock().video_paused.remove(&id);
@@ -1396,7 +1417,7 @@ impl Connection {
             .clone()
             .filter(|d| !beside && service.st.lock().displays.contains_key(d));
         let Some(display_id) = entry else {
-            self.start_shared_video().await;
+            self.start_shared_video(again).await;
             return;
         };
         if !service.reg.lock().owns(id, &display_id) {
@@ -1445,9 +1466,16 @@ impl Connection {
         }
     }
 
-    async fn start_shared_video(&mut self) {
+    /// A shared client's `START_VIDEO`. A page sends it `again` where it has heard no frame for
+    /// seconds, which a still screen sends none of (`WsService::page_goes_on`).
+    async fn start_shared_video(&mut self, again: bool) {
         let service = self.service.clone();
         let display_id = service.reg.lock().shown_to(self.client.id).to_string();
+        let running = service.reg.lock().running.contains(&display_id);
+        if again && running && service.page_goes_on(self.client.id, &display_id) {
+            debug!(target: "ws", "START_VIDEO from shared client ({}), which holds the stream as it is; no key frame.", self.client.remote);
+            return;
+        }
         if service.reg.lock().running.contains(&display_id) {
             debug!(target: "ws", "START_VIDEO from shared client ({}): sending reset + IDR.", self.client.remote);
         } else {

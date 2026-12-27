@@ -20,11 +20,15 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
 use super::GAMEPAD_SLOTS;
 use super::dualshock::DualShock;
+use super::ff::{FfMixer, FfRecord, FfSource, Rumble};
 use super::mapper;
 use super::motion::MotionSample;
 #[cfg(feature = "gamepad-driver")]
@@ -42,16 +46,16 @@ pub type RumbleSink = Arc<dyn Fn(f64, f64, u32) + Send + Sync>;
 /// What a pad tells the client of its light bar: the color's red, green, and blue.
 pub type LightSink = Arc<dyn Fn([u8; 3]) + Send + Sync>;
 
-/// How long one vibration report plays for. A game sets motor levels with no
-/// duration, so each report is relayed as a one-second effect: the next report renews it,
-/// a zero report cuts it short, and the client clamps it to its own maximum either way.
-const RUMBLE_DURATION_MS: u32 = 1000;
-
 /// What a game plays on the pad and where it is sent, apart from the pad's state, so that
 /// the driver's thread reads it without the lock a state update may hold.
 #[derive(Default)]
 pub(super) struct Outputs {
     rumble: Mutex<Option<RumbleSink>>,
+    /// The levels a game set last. They have no end: a game sets them once and again to stop, so
+    /// they are played as one effect, which [`Self::renew`] keeps up.
+    played: Mutex<FfMixer>,
+    /// `played` changed, and with it when it is due.
+    wake: Notify,
     light: Mutex<Light>,
 }
 
@@ -65,13 +69,40 @@ struct Light {
 impl Outputs {
     /// Relay both motors' levels.
     pub(super) fn rumble(&self, large_motor: u8, small_motor: u8) {
+        let level = |motor: u8| u16::from(motor) * 257;
+        let play = FfRecord::play(0, level(large_motor), level(small_motor), 0, 0, 1);
+        self.mix(|played| played.record(FfSource::Uinput, play, Instant::now()));
+    }
+
+    /// Apply `change` to what is played and relay what comes of it, one after the other: a renewal
+    /// never comes behind the stop.
+    fn mix(&self, change: impl FnOnce(&mut FfMixer) -> Option<Rumble>) {
+        let Ok(mut played) = self.played.lock() else {
+            return;
+        };
+        let out = change(&mut played);
         let sink = self.rumble.lock().ok().and_then(|held| held.clone());
-        if let Some(sink) = sink {
-            sink(
-                f64::from(large_motor) / 255.0,
-                f64::from(small_motor) / 255.0,
-                RUMBLE_DURATION_MS,
-            );
+        if let (Some(out), Some(sink)) = (out, sink) {
+            sink(out.strong, out.weak, out.hold_ms);
+        }
+        drop(played);
+        self.wake.notify_one();
+    }
+
+    /// Relay the levels again before the client's effect runs out, for as long as they stand.
+    async fn renew(self: Arc<Self>) {
+        loop {
+            let due = self.played.lock().ok().and_then(|held| held.next_wake());
+            let Some(due) = due else {
+                self.wake.notified().await;
+                continue;
+            };
+            tokio::select! {
+                () = self.wake.notified() => {}
+                () = tokio::time::sleep_until(due.into()) => {
+                    self.mix(|played| played.update(Instant::now()));
+                }
+            }
         }
     }
 
@@ -206,6 +237,19 @@ fn windows_has(file: &str) -> bool {
 struct Slot {
     inner: Mutex<Inner>,
     outputs: Arc<Outputs>,
+    /// [`Outputs::renew`], once the slot can have a controller.
+    renewal: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Slot {
+    /// Have `task` in the place of the one that renews the rumble.
+    fn renew(&self, task: Option<JoinHandle<()>>) {
+        if let Ok(mut held) = self.renewal.lock()
+            && let Some(before) = std::mem::replace(&mut *held, task)
+        {
+            before.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -298,6 +342,7 @@ impl places::Maker for Arc<Slots> {
         let slot = &self.slots[slot];
         let taken = slot.inner.lock().ok().and_then(|mut i| i.controller.take());
         drop(taken);
+        slot.outputs.rumble(0, 0);
         slot.outputs.light(None);
     }
 
@@ -459,8 +504,11 @@ impl Pad {
         };
         if let Err(error) = &ready {
             log::warn!(target: "gamepad", "slot {}: virtual gamepad unavailable: {error}", self.index);
+            return false;
         }
-        ready.is_ok()
+        let slot = self.slot();
+        slot.renew(Some(tokio::spawn(slot.outputs.clone().renew())));
+        true
     }
 
     /// Apply one browser Gamepad control change to the virtual controller.
@@ -490,14 +538,16 @@ impl Pad {
     /// No kernel device to bring up; the controller is created by `start`.
     pub fn ensure_uinput(&self) {}
 
-    /// Tell the client the light bar's color. Each vibration report is relayed as it
-    /// arrives; there is no effect to replay.
+    /// Tell a client that has just taken the slot what is played on it, and the light bar's color.
     pub fn ff_replay(&self) {
-        self.slot().outputs.replay_light();
+        let outputs = &self.slot().outputs;
+        outputs.mix(|played| played.replay(Instant::now()));
+        outputs.replay_light();
     }
 
     /// Remove the virtual controller, and those of every slot: only the end of the server does it.
     pub async fn close(&self) {
+        self.slot().renew(None);
         let desk = self.desk.clone();
         let _ = tokio::task::spawn_blocking(move || desk.end()).await;
     }
@@ -530,6 +580,37 @@ mod tests {
             let found = GetProcAddress(library, s!("XInputSetState")).unwrap();
             std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(found)
         }
+    }
+
+    /// A game sets the motors once and again to stop them: what stands is played on past the time one
+    /// effect has, and the stop is the last word.
+    #[tokio::test]
+    async fn levels_set_once_are_played_until_they_are_set_again() {
+        let outputs = Arc::new(Outputs::default());
+        let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        *outputs.rumble.lock().unwrap() = Some(Arc::new(move |strong, weak, ms| {
+            let _ = told.send((strong, weak, ms));
+        }));
+        let renewal = tokio::spawn(outputs.clone().renew());
+        outputs.rumble(255, 0);
+        let mut until = tokio::time::Instant::now();
+        for _ in 0..3 {
+            let next =
+                tokio::time::timeout_at(until + std::time::Duration::from_secs(5), heard.recv());
+            let (strong, weak, ms) = next.await.expect("it is renewed").unwrap();
+            assert_eq!((strong, weak), (1.0, 0.0));
+            let now = tokio::time::Instant::now();
+            assert!(
+                until.elapsed() < std::time::Duration::from_millis(ms.into()),
+                "a gap"
+            );
+            until = now;
+        }
+        outputs.rumble(0, 0);
+        assert_eq!(heard.recv().await, Some((0.0, 0.0, 0)));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(heard.try_recv().is_err(), "nothing after the stop");
+        renewal.abort();
     }
 
     /// Wait until the desk's thread has come so far.
@@ -616,7 +697,7 @@ mod tests {
                 .expect("the loud report is relayed")
         };
         assert!(weak > 0.3, "both motors relayed: {strong}, {weak}");
-        assert_eq!(ms, RUMBLE_DURATION_MS);
+        assert_eq!(ms, crate::gamepad::ff::FF_LEASE_MS);
         pad.close().await;
         assert!(!pad.running(), "the controller was removed");
     }

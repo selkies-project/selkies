@@ -170,6 +170,19 @@ fn surrounding_layout(
     (layouts, (total_w + 7) & !7, total_h)
 }
 
+/// Move the displays of `layouts` together so that the primary lies at the origin, where Windows has
+/// it whatever stands left of it or above it: those have negative places there.
+#[cfg(any(windows, test))]
+pub fn count_from_primary(layouts: &mut Layouts) {
+    let Some(primary) = layouts.get(PRIMARY_DISPLAY).copied() else {
+        return;
+    };
+    for layout in layouts.values_mut() {
+        layout.x -= primary.x;
+        layout.y -= primary.y;
+    }
+}
+
 /// Layouts as the log states them, a literal the suites read back: `{'primary': {'x': 0, 'y': 0,
 /// 'w': 1280, 'h': 720}}`.
 pub fn layouts_literal(layouts: &Layouts) -> String {
@@ -193,6 +206,15 @@ pub fn layout_extent(layouts: &Layouts) -> (i32, i32) {
         .fold((0, 0), |(w, h), l| (w.max(l.x + l.w), h.max(l.y + l.h)))
 }
 
+/// The width and the height the laid-out displays span together. A host's monitor left of the
+/// primary or above it has a negative place, which the furthest edges alone leave out.
+fn layout_span(layouts: &Layouts) -> (i32, i32) {
+    let left = layouts.values().map(|l| l.x).min().unwrap_or(0);
+    let top = layouts.values().map(|l| l.y).min().unwrap_or(0);
+    let (right, bottom) = layout_extent(layouts);
+    (right - left.min(0), bottom - top.min(0))
+}
+
 /// Guard the extended-desktop layout against auto-resize feedback.
 ///
 /// After the extend, a maximized primary client reports the full extended screen;
@@ -209,7 +231,7 @@ pub fn clamp_primary_feedback<'a>(
         return primary_wh;
     };
     let (p_w, p_h) = primary_wh;
-    let (cur_w, cur_h) = layout_extent(layouts.unwrap_or(&Layouts::new()));
+    let (cur_w, cur_h) = layout_span(layouts.unwrap_or(&Layouts::new()));
     let (mut sideways, mut stacked) = (false, false);
     for side in sides {
         sideways |= matches!(side, "right" | "left");
@@ -359,6 +381,32 @@ pub fn output_layout_stage(
     )
 }
 
+/// The monitors a host has of its own, looked at from time to time: while Windows arranges the
+/// displays anew a monitor may be missing for a moment, so what a look finds counts once the next
+/// one finds the same.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct MonitorWatch {
+    known: Option<Vec<String>>,
+    last: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+impl MonitorWatch {
+    /// Take in the names a look found; whether monitors came or went since the first look, or since
+    /// the last time this was so. None at all is a desktop that is not shown, and says nothing.
+    pub(crate) fn changed(&mut self, mut names: Vec<String>) -> bool {
+        names.sort();
+        let settled = !names.is_empty() && names == self.last;
+        self.last = names;
+        if !settled {
+            return false;
+        }
+        let before = self.known.replace(self.last.clone());
+        before.is_some_and(|before| before != self.last)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +417,21 @@ mod tests {
 
     fn layouts(entries: &[(&str, Layout)]) -> Layouts {
         entries.iter().map(|(d, l)| (d.to_string(), *l)).collect()
+    }
+
+    #[test]
+    fn a_monitor_that_came_or_went_is_told_once_and_a_gap_is_not() {
+        let mut watch = MonitorWatch::default();
+        let mut looks = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+            watch.changed(names)
+        };
+        let [one, two] = [&["A"][..], &["A", "B"][..]];
+        assert!(!looks(two) && !looks(two), "what was there at first");
+        assert!(!looks(one) && !looks(&["B", "A"]) && !looks(two), "a gap");
+        assert!(!looks(&[]) && !looks(&[]) && !looks(two) && !looks(two));
+        assert!(!looks(one) && looks(one) && !looks(one), "one went");
+        assert!(!looks(two) && looks(two) && !looks(two), "and came back");
     }
 
     #[test]
@@ -467,6 +530,40 @@ mod tests {
         assert_eq!((total_w, total_h), (1904, 700));
         let (_, stacked_w, stacked_h) = beside("down");
         assert_eq!((stacked_w, stacked_h), (1000, 1300));
+    }
+
+    #[test]
+    fn the_primary_is_where_windows_has_it() {
+        for (side, primary, other) in [
+            ("right", rect(0, 0, 1280, 720), rect(1280, 0, 800, 600)),
+            ("left", rect(0, 0, 1280, 720), rect(-800, 0, 800, 600)),
+            ("up", rect(0, 0, 1280, 720), rect(0, -600, 800, 600)),
+            ("down", rect(0, 0, 1280, 720), rect(0, 720, 800, 600)),
+        ] {
+            let beside = ("display2".to_string(), (800, 600), side.to_string());
+            let (mut l, _, _) = extended_layout((1280, 720), &[beside]);
+            count_from_primary(&mut l);
+            assert_eq!((l["primary"], l["display2"]), (primary, other), "{side}");
+        }
+        for (side, wider, whole) in [
+            ("left", (1600, 720), (2080, 720)),
+            ("up", (1280, 900), (1280, 1320)),
+        ] {
+            let beside = ("display2".to_string(), (800, 600), side.to_string());
+            let (mut l, _, _) = extended_layout((1280, 720), &[beside]);
+            count_from_primary(&mut l);
+            assert_eq!(clamp_primary_feedback(wider, Some(&l), [side]), wider);
+            let kept = clamp_primary_feedback(whole, Some(&l), [side]);
+            assert_eq!(
+                kept,
+                (1280, 720),
+                "the whole desktop is no size of a page's"
+            );
+        }
+        let alone = layouts(&[("display2", rect(5, 6, 800, 600))]);
+        let mut l = alone.clone();
+        count_from_primary(&mut l);
+        assert_eq!(l, alone, "no primary to count from");
     }
 
     #[test]

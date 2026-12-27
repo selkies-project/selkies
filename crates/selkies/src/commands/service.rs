@@ -258,6 +258,20 @@ fn check_files(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The variable an argument names as `%NAME%`, if any. Windows fills those in as it starts a service,
+/// with SYSTEM's values, whoever the server then runs as.
+fn variable(argument: &str) -> Option<&str> {
+    let mut parts = argument.split('%').skip(1).peekable();
+    while let Some(name) = parts.next() {
+        // Without a second sign behind it, it is no name.
+        parts.peek()?;
+        if std::env::var_os(name).is_some_and(|_| !name.is_empty()) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// Whether the service's arguments ask for a helper beside the server. The other settings are left
 /// alone: resolving them all opens the password file, and the service, as SYSTEM, would follow
 /// whatever link the user left at that name.
@@ -309,6 +323,12 @@ fn install(args: &[String]) -> Result<String, String> {
         )
     })?;
     check_files(args)?;
+    if let Some(name) = args.iter().find_map(|argument| variable(argument)) {
+        return Err(format!(
+            "Windows fills in %{name}% as it starts the service, with the value SYSTEM has and not the user who \
+             streams: set the setting that has it in the environment variables of that user, or write it out"
+        ));
+    }
     let program = program()?;
     let manager = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
         .map_err(|error| explain("installing the service", error))?;
@@ -467,10 +487,18 @@ struct Backoff {
 
 impl Backoff {
     const SETTLED: Duration = Duration::from_secs(60);
+    /// The failures in a row that bring the pause to its longest.
+    const DOUBLINGS: u32 = 7;
 
     /// A server started at `now`.
     fn started(&mut self, now: Instant) {
         self.started = Some(now);
+    }
+
+    /// Whether what becomes of the server is worth an entry: not once it keeps failing at the longest
+    /// pause, which would be two a minute for as long as somebody is signed in.
+    fn told(&self) -> bool {
+        self.failures <= Self::DOUBLINGS
     }
 
     /// It ended, or never started, at `now`; how long to wait.
@@ -480,7 +508,7 @@ impl Backoff {
             self.failures = 0;
         }
         self.failures += 1;
-        Duration::from_secs(1 << (self.failures - 1).min(6)).min(Self::SETTLED)
+        Duration::from_secs(1 << (self.failures - 1).min(Self::DOUBLINGS - 1)).min(Self::SETTLED)
     }
 }
 
@@ -527,19 +555,23 @@ fn supervise<H: Host>(host: &mut H, events: &Receiver<Event>) {
             number += 1;
             match host.start(session, number) {
                 Ok(server) => {
-                    host.note(false, &format!("A server runs in session {session}."));
+                    if backoff.told() {
+                        host.note(false, &format!("A server runs in session {session}."));
+                    }
                     backoff.started(now);
                     running = Some((session, number, server));
                 }
                 Err(error) => {
                     let pause = backoff.failed(now);
-                    host.note(
-                        true,
-                        &format!(
-                            "No server could be started in session {session}, again in {} s: {error}",
-                            pause.as_secs()
-                        ),
-                    );
+                    if backoff.told() {
+                        host.note(
+                            true,
+                            &format!(
+                                "No server could be started in session {session}, again in {} s: {error}",
+                                pause.as_secs()
+                            ),
+                        );
+                    }
                     not_before = now + pause;
                 }
             }
@@ -569,16 +601,29 @@ fn supervise<H: Host>(host: &mut H, events: &Receiver<Event>) {
                 if running.take_if(|(_, number, _)| *number == which).is_some() {
                     let now = Instant::now();
                     let pause = backoff.failed(now);
-                    host.note(
-                        true,
-                        &format!("The server ended, again in {} s.", pause.as_secs()),
-                    );
+                    if backoff.told() {
+                        host.note(true, &ended(pause));
+                    }
                     not_before = now + pause;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// What is noted of a server that ended and is started again after `pause`.
+fn ended(pause: Duration) -> String {
+    let more = if pause < Backoff::SETTLED {
+        ""
+    } else {
+        " It is started again each minute from now on, which is noted no more until one runs for a minute."
+    };
+    format!(
+        "The server ended, again in {} s. Why, its log says: AppData\\Local\\Selkies\\server.log in the profile of \
+         the user who is signed in.{more}",
+        pause.as_secs()
+    )
 }
 
 /// The session a server belongs in: the console's where a user is in it, else the first of `active`,
@@ -1067,6 +1112,7 @@ fn note(kind: REPORT_EVENT_TYPE, text: &str) {
 /// the supervisor hears, and the handle its state is told by.
 static ARGS: OnceLock<Vec<String>> = OnceLock::new();
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
+static STATUS: OnceLock<usize> = OnceLock::new();
 
 /// Be the service, until the service control manager stops it.
 fn run(args: &[String]) -> Result<String, String> {
@@ -1116,6 +1162,7 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
     let Ok(status) = (unsafe { RegisterServiceCtrlHandlerExW(NAME, Some(handler), None) }) else {
         return;
     };
+    let _ = STATUS.set(status.0.addr());
     let program = match program() {
         Ok(program) => program,
         Err(error) => {
@@ -1157,6 +1204,14 @@ unsafe extern "system" fn handler(
         SERVICE_CONTROL_INTERROGATE => return NO_ERROR.0,
         _ => return windows::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED.0,
     };
+    // Said before the server is asked to end, which takes a while: a service that seems to run on after
+    // a stop is given up by who asked for one, and a restart then never starts it again.
+    if event == Event::Stop
+        && let Some(status) = STATUS.get()
+    {
+        let status = SERVICE_STATUS_HANDLE(std::ptr::without_provenance_mut(*status));
+        tell(status, SERVICE_STOP_PENDING, NO_ERROR);
+    }
     if let Some(events) = EVENTS.get() {
         let _ = events.send(event);
     }
@@ -1191,6 +1246,22 @@ mod tests {
             let error = install(&texts(&["--port=1", secret])).unwrap_err();
             assert!(error.contains("every account can read"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_variable_windows_would_fill_in_as_system_is_no_argument_of_a_service() {
+        for (argument, name) in [
+            (r"--run-after-connect=echo on > %PATH%\on.txt", Some("PATH")),
+            ("--run-after-connect=100% of %PATH%", Some("PATH")),
+            ("--run-after-connect=%PATH", None),
+            ("--run-after-connect=100%% sure", None),
+            ("--apps-catalog=https://h/a%20b%2Fc", None),
+            ("--port=8080", None),
+        ] {
+            assert_eq!(variable(argument), name, "{argument}");
+        }
+        let error = install(&texts(&["--run-after-connect=echo %PATH%"])).unwrap_err();
+        assert!(error.contains("%PATH%"), "{error}");
     }
 
     #[test]
@@ -1271,8 +1342,13 @@ mod tests {
         assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60]);
         backoff.started(start);
         assert_eq!(backoff.failed(start + Duration::from_secs(5)).as_secs(), 60);
+        assert!(!backoff.told());
         backoff.started(start);
         assert_eq!(backoff.failed(start + Duration::from_secs(61)).as_secs(), 1);
+        assert!(backoff.told());
+        let said = |pause| ended(Duration::from_secs(pause));
+        assert!(said(32).ends_with("of the user who is signed in."));
+        assert!(said(60).contains("noted no more"));
     }
 
     /// A machine whose user is in the sessions of `sessions` one after the other, a look each.

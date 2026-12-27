@@ -1,0 +1,515 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+// The Rust interface over a real session: it opens and closes by pointer and
+// by keys and leaves the session its own while it is shut, a pick made in it
+// is stored and sent as the dashboard stores and sends it and is there again
+// after a reload, what the server locks is not offered, files are listed,
+// found by typing, and put in new folders, and a viewer is offered nothing of
+// the session's. Opening it asks for no microphone, a chord it does not have
+// while it is shut reaches the session alone, and where its module does not
+// load the usual dashboard comes up. The interface is one canvas, so a control is found through
+// the interface's own agent (`window.__selkiesUiAgent`) and pressed where it
+// is, with the browser's own pointer.
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+import type { Page } from '@playwright/test';
+import { test } from '@playwright/test';
+
+import { ENGINES, launchBrowser, type Engine } from '../lib/browsers.ts';
+import { Checks } from '../lib/checks.ts';
+import { REPO, sleep, suiteOf } from '../lib/env.ts';
+import { Host } from '../lib/host.ts';
+import { WIRE_TAP_JS } from '../lib/page.ts';
+import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
+
+/** The assembled web bundle, the only one with the interface's module in it (`scripts/ci/build-web.sh`). */
+const WEB = join(REPO, 'dist/web');
+
+/** One control as the interface reports it. */
+interface Control { id: string; label: string; rect: [number, number, number, number]; focused: boolean; interactive: boolean }
+
+const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
+
+/** Everything the interface has on the screen. */
+async function controls(page: Page): Promise<Control[]> {
+    const told = await ev<{ tree?: { elements: Control[] } }>(page, `JSON.parse(window.__selkiesUiAgent('{"cmd":"layout"}'))`);
+    return told.tree?.elements ?? [];
+}
+
+const find = async (page: Page, id: string): Promise<Control | undefined> => (await controls(page)).find((c) => c.id === id);
+
+/** Waits for a control to show, or with `gone` to go. */
+async function shows(page: Page, id: string, gone = false): Promise<boolean> {
+    for (const end = Date.now() + 5000; Date.now() < end; await sleep(100)) {
+        if (((await find(page, id)) !== undefined) !== gone) return true;
+    }
+    return false;
+}
+
+/** Whether `ask` comes true within some seconds. */
+async function until(ask: () => Promise<boolean>): Promise<boolean> {
+    for (const end = Date.now() + 15_000; Date.now() < end; await sleep(150)) if (await ask()) return true;
+    return false;
+}
+
+/** Whether a control can be used, or `null` where it is not there. */
+const enabled = async (page: Page, id: string): Promise<boolean | null> => (await find(page, id))?.interactive ?? null;
+
+/** Presses a control, `at` a share of its width, scrolling it into sight first. */
+async function press(page: Page, id: string, at = 0.5): Promise<boolean> {
+    if (!(await shows(page, id))) return false;
+    const height = page.viewportSize()?.height ?? 0;
+    let held = await find(page, id);
+    for (let tries = 0; held && held.rect[1] + held.rect[3] > height * 0.8 && tries < 8; tries += 1) {
+        const before = held.rect[1];
+        await page.mouse.move(held.rect[0] + 8, height * 0.6);
+        await page.mouse.wheel(0, 240);
+        await sleep(400);
+        held = await find(page, id);
+        if (held?.rect[1] === before) break;
+    }
+    if (!held) return false;
+    const [x, y, w, h] = held.rect;
+    await page.mouse.click(x + w * at, y + h * 0.6);
+    await sleep(200);
+    return true;
+}
+
+/** Whether the page sent a text with all of `parts` in it since the taps were last cleared. */
+async function sent(page: Page, ...parts: string[]): Promise<boolean> {
+    for (const end = Date.now() + 5000; Date.now() < end; await sleep(100)) {
+        const texts = await ev<string[]>(page, 'window.__wireSent');
+        if (texts.some((text) => parts.every((part) => text.includes(part)))) return true;
+    }
+    return false;
+}
+
+/** The stored settings, by their names without the page's prefix. */
+const stored = (page: Page, name: string): Promise<string | null> => ev(page, `(() => {
+  const key = Object.keys(localStorage).find((k) => k.endsWith('_${name}'));
+  return key === undefined ? null : localStorage.getItem(key);
+})()`);
+
+const video = (page: Page, mode: string): ReturnType<typeof waitWsVideo> =>
+    (mode === 'webrtc' ? waitWrVideo(page, 60) : waitWsVideo(page, 45));
+
+/** Whether the page asks the user for a file within some seconds. */
+const chosen = (page: Page): Promise<boolean> => page.waitForEvent('filechooser', { timeout: 5000 }).then(() => true, () => false);
+
+async function open(page: Page): Promise<boolean> {
+    if (await find(page, 'close_dashboard')) return true;
+    await press(page, 'activator');
+    return shows(page, 'close_dashboard');
+}
+
+/** Counts the page's requests for a microphone or a camera and grants none, and gives it a machine without MIDI devices. */
+const ASKED_JS = `window.__asked = 0;
+if (window.MediaDevices) MediaDevices.prototype.getUserMedia = () => {
+  window.__asked += 1;
+  return Promise.reject(new DOMException('refused', 'NotAllowedError'));
+};
+if ('requestMIDIAccess' in navigator) navigator.requestMIDIAccess = () => Promise.resolve({ inputs: new Map(), outputs: new Map(), onstatechange: null });`;
+
+/** Keeps the settings the core last handed the dashboard. */
+const SETTINGS_JS = "window.addEventListener('message', (e) => { if (e.data?.type === 'serverSettings') window.__settings ??= e.data; });";
+
+async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
+    const tag = `${engine}-${mode}`;
+    const res = new Checks(`rust-interface-${tag}`);
+    const folder = mkdtempSync(join(tmpdir(), 'selkies-rust-interface-'));
+    writeFileSync(join(folder, 'letter.txt'), 'hello');
+    writeFileSync(join(folder, 'picture.png'), 'x');
+    mkdirSync(join(folder, 'inside'));
+    const { url } = await host.start({
+        label: tag, mode,
+        env: {
+            SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'tactile', SELKIES_FILE_MANAGER_PATH: folder,
+            SELKIES_USE_CPU: 'true|locked', SELKIES_FILE_TRANSFERS: 'upload,download',
+        },
+    });
+    const browser = await launchBrowser(engine);
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
+        await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
+        await ctx.addInitScript({ content: WIRE_TAP_JS });
+        await ctx.addInitScript({ content: ASKED_JS });
+        await ctx.addInitScript({ content: SETTINGS_JS });
+        const page = await ctx.newPage();
+        const errors: string[] = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await video(page, mode)));
+        res.check('the handle is there and nothing else is open', await shows(page, 'activator') && !(await find(page, 'close_dashboard')));
+
+        await page.mouse.click(640, 600);
+        await ev(page, 'window.__wireSent.length = 0');
+        await page.keyboard.press('q');
+        res.check('shut, a key is the session\'s', await sent(page, 'kd,') || await sent(page, 'kc,'));
+        res.check('a screen reader is told the way in from the stream', await ev<boolean>(page,
+            "document.getElementById(document.getElementById('overlayInput').getAttribute('aria-describedby') ?? '') !== null"));
+        await ev(page, 'window.__wireSent.length = 0');
+        await page.keyboard.press('Control+Shift+KeyP');
+        res.check('Ctrl+Shift+P is the session\'s', await sent(page, 'kd,80') && !(await find(page, 'close_dashboard')));
+
+        res.check('a press on the handle opens it', await open(page));
+        await ev(page, 'window.__wireSent.length = 0');
+        await page.keyboard.press('ArrowDown');
+        await sleep(300);
+        res.check('open, a key is the interface\'s', !(await ev<string[]>(page, 'window.__wireSent')).some((text) => /^k[dc],/.test(text)));
+
+        await sleep(500);
+        res.check('opening it asks for no microphone', await ev<number>(page, 'window.__asked') === 0);
+
+        res.check('what the server locked is not offered', !(await find(page, 'set:use_cpu')));
+        await press(page, 'set:rate_control_mode:cbr');
+        await press(page, 'set:video_bitrate', 0.5);
+        const rate = Number(await stored(page, 'video_bitrate'));
+        res.check('a slider\'s pick is stored', rate > 100, rate);
+        res.check('and sent', await sent(page, 'SETTINGS', `"video_bitrate":${rate}`), rate);
+        await press(page, 'tab:2');
+        if (engine === 'chromium') {
+            const midi = page.locator('.selkies-ui-words [data-id="tool:stream:midi"]');
+            await press(page, 'tool:stream:midi');
+            res.check('the MIDI devices can be handed over', await until(async () => await midi.getAttribute('aria-pressed') === 'true')
+                && (await stored(page, 'midi_enabled')) === 'true');
+            await press(page, 'tool:stream:midi');
+            res.check('and taken back', await until(async () => await midi.getAttribute('aria-pressed') === 'false'));
+        }
+        if (engine === 'webkit') res.check('no switch for MIDI in a browser without it', await shows(page, 'stream:audio') && !(await find(page, 'tool:stream:midi')));
+        if (engine === 'chromium') res.check('the speakers can be picked', await shows(page, 'list:audio_output'));
+        await press(page, 'list:audio_input');
+        res.check('opening the list of microphones does', await until(async () => await ev<number>(page, 'window.__asked') === 1));
+        await page.keyboard.press('Escape');
+        await shows(page, 'set:audio_input:', true);
+        await press(page, 'tab:1');
+        await press(page, 'set:hide_on_blur');
+        res.check('a switch of the page\'s own is stored', (await stored(page, 'hide_on_blur')) === 'true');
+        await press(page, 'set:hide_on_blur');
+
+        await press(page, 'size:width');
+        await page.keyboard.type('1234');
+        await press(page, 'size:height');
+        await page.keyboard.type('700');
+        await press(page, 'size:apply');
+        res.check('a size typed by hand is stored', (await stored(page, 'manual_width')) === '1234' && (await stored(page, 'manual_height')) === '700');
+        res.check('and set', await sent(page, '1234', '700'));
+        await press(page, 'list:resolution');
+        await press(page, 'set:resolution:auto');
+
+        await press(page, 'tab:4');
+        await press(page, 'clipboard:box');
+        await page.keyboard.insertText('first line\nsecond');
+        await press(page, 'clipboard:send');
+        const copied = Buffer.from('first line\nsecond').toString('base64');
+        res.check('a text written in the clipboard\'s box goes to the session whole', await sent(page, copied));
+        const picked = chosen(page);
+        await press(page, 'tool:clipboard:picture');
+        res.check('a picture for it can be picked', await picked);
+        await press(page, 'set:enable_binary_clipboard');
+        res.check('but not where pictures are off', await shows(page, 'tool:clipboard:picture', true));
+        await press(page, 'set:enable_binary_clipboard');
+        res.check('the paper to cite is linked', await shows(page, 'tool:about:paper'));
+
+        res.check('nothing is said of printing before a document was printed', !(await find(page, 'tool:print:auto')));
+        await ev(page, `window.postMessage({ type: 'printDocument', name: 'bill.pdf', size: 4,
+            url: URL.createObjectURL(new Blob(['%PDF'], { type: 'application/pdf' })) }, window.location.origin)`);
+        res.check('a printed document is listed', await shows(page, 'tool:print:save:0') && await shows(page, 'tool:print:print:0'));
+        const bill = page.waitForEvent('download', { timeout: 5000 }).then((file) => file.suggestedFilename(), () => '');
+        await press(page, 'tool:print:save:0');
+        res.check('and saved', await bill === 'bill.pdf');
+        await press(page, 'tool:print:auto');
+        res.check('printing each by itself can be turned off', (await stored(page, 'print_auto')) === 'false');
+
+        // What a host that streams its own monitors says, and what it lacks.
+        await ev(page, `window.postMessage({ ...window.__settings, payload: { ...window.__settings.payload, server_os: { value: 'windows' },
+            second_screen: { value: true }, gamepads_available: { value: false } } }, window.location.origin)`);
+        await press(page, 'tab:3');
+        res.check('a host without a gamepad driver says so', await shows(page, 'gamepad:unavailable') && !(await find(page, 'gamepad:touch_toggle')));
+        await press(page, 'tab:1');
+        res.check('a second screen can show the same picture', await shows(page, 'tool:display:duplicate'));
+        await ev(page, 'window.postMessage(window.__settings, window.location.origin)');
+
+        // What a screen reader has of it: the same controls as elements, used through them.
+        const words = page.locator('.selkies-ui-words');
+        const bitrate = words.locator('[data-id="set:video_bitrate"]');
+        await press(page, 'tab:0');
+        await bitrate.waitFor({ state: 'attached', timeout: 5000 });
+        res.check('a slider is an element with its name and value', (await bitrate.getAttribute('aria-label') ?? '') !== ''
+            && /\d/.test(await bitrate.getAttribute('aria-valuetext') ?? ''));
+        await bitrate.evaluate((element: HTMLInputElement) => {
+            element.value = '20';
+            element.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await sleep(400);
+        const slid = Number(await stored(page, 'video_bitrate'));
+        res.check('moving the element moves the setting', slid > 0 && slid !== rate, [rate, slid]);
+        await press(page, 'set:video_bitrate', 0.5);
+        await words.getByRole('button', { name: /close/i }).first().waitFor({ state: 'attached', timeout: 5000 });
+        await page.keyboard.press('Tab');
+        await sleep(400);
+        const focus = await ev<string | null>(page, "document.activeElement?.closest('.selkies-ui-words') ? document.activeElement.dataset.id : null");
+        const ring = (await controls(page)).find((c) => c.focused)?.id;
+        res.check('the page\'s focus follows the interface\'s', focus !== null && focus === ring, [focus, ring]);
+
+        await words.locator('[data-id="files:open"]').evaluate((element: HTMLElement) => { element.click(); });
+        res.check('the files of the session are listed', await shows(page, 'file:letter.txt') && await shows(page, 'file:inside'));
+        const saved = page.waitForEvent('download', { timeout: 5000 }).then((file) => file.suggestedFilename(), () => '');
+        await press(page, 'file:letter.txt');
+        res.check('a press on a file saves it', await saved === 'letter.txt');
+        const uploads = chosen(page);
+        await press(page, 'files:upload');
+        res.check('and one on the upload asks for files', await uploads);
+        await press(page, 'files:find');
+        await page.keyboard.type('pict');
+        res.check('typing finds the ones that match', await shows(page, 'file:letter.txt', true) && await shows(page, 'file:picture.png'));
+        await press(page, 'files:mkdir_open');
+        await press(page, 'files:name');
+        await page.keyboard.type('Nëw folder');
+        await page.keyboard.press('Enter');
+        await sleep(1000);
+        res.check('a folder is made under the name typed', existsSync(join(folder, 'Nëw folder')));
+        await page.keyboard.press('Escape');
+        res.check('Escape closes the dialog and leaves the panels', await shows(page, 'files:refresh', true) && Boolean(await find(page, 'close_dashboard')));
+        await page.keyboard.press('Escape');
+        res.check('and then the panels', await shows(page, 'close_dashboard', true));
+
+        const say = (payload: Record<string, unknown>): Promise<unknown> => ev(page,
+            `window.postMessage(${JSON.stringify({ type: 'fileUpload', payload: { fileName: 'letter.txt', ...payload } })}, location.origin)`);
+        const said = page.locator('.selkies-ui-words [data-id="notice:letter.txt"]');
+        const notice = (): Promise<string> => said.textContent({ timeout: 5000 }).then((words) => words ?? '', () => '');
+        await say({ status: 'progress', progress: 40 });
+        res.check('a notice of the page is the interface\'s to draw', /letter\.txt.*40/.test(await notice())
+            && await page.locator('[data-sonner-toast]').count() === 0, await notice());
+        res.check('and a screen reader is told of it', /letter\.txt/.test(await page.locator('[role="status"]').allTextContents().then((all) => all.join(' '))));
+        await say({ status: 'error', message: 'no room' });
+        await sleep(300);
+        res.check('it changes in its place', /no room/.test(await notice()), await notice());
+        await press(page, 'notice:letter.txt:close');
+        await sleep(400);
+        res.check('and goes when it is closed', await said.count() === 0);
+        await say({ status: 'end' });
+        res.check('one that is over is said', /letter\.txt/.test(await notice()));
+        await sleep(5000);
+        res.check('and goes by itself', await said.count() === 0);
+
+        await page.keyboard.press('Control+Shift+KeyM');
+        res.check('Ctrl+Shift+M opens it', await shows(page, 'close_dashboard'));
+        await page.mouse.click(20, 20);
+        res.check('a press beside it closes it', await shows(page, 'close_dashboard', true));
+
+        await page.reload({ waitUntil: 'load' });
+        await video(page, mode);
+        await open(page);
+        const values = await ev<string>(page, 'window.__selkiesUiAgent(\'{"cmd":"layout"}\')');
+        res.check('after a reload the pick is there again', Number(await stored(page, 'video_bitrate')) === rate && values.includes('set:video_bitrate'));
+        res.check('nothing failed in the page', errors.length === 0, errors);
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+/** A phone types with the keys its own keyboard lacks, held ones with the next. */
+async function phone(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-phone');
+    const { url } = await host.start({ label: 'phone', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 430, height: 860 }, hasTouch: true, isMobile: true, locale: 'en-US' });
+        await ctx.addInitScript({ content: WIRE_TAP_JS });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await waitWsVideo(page, 45, 300)));
+        await page.touchscreen.tap(200, 300);
+        const handle = await find(page, 'activator');
+        const [x, y, w, h] = handle?.rect ?? [0, 0, 0, 0];
+        await page.touchscreen.tap(x + w / 2, y + h / 2);
+        res.check('a tap on the handle opens it', await shows(page, 'close_dashboard'));
+        const tap = async (id: string): Promise<void> => {
+            const [left, top, width, height] = (await find(page, id))?.rect ?? [0, 0, 0, 0];
+            await page.touchscreen.tap(left + width / 2, top + height / 2);
+        };
+        const keyboard = page.locator('.virtual-keyboard-button');
+        res.check('nothing of the page lies over it', !(await keyboard.isVisible()));
+        res.check('the soft keys are there', await shows(page, 'tool:hold:ControlLeft'));
+        await tap('tool:hold:ControlLeft');
+        res.check('one is held', await sent(page, 'kd,65507'));
+        await tap('tool:key:Tab');
+        res.check('and the next goes with it', await sent(page, 'kd,65289') && await sent(page, 'ku,65289'));
+        await tap('tool:hold:ControlLeft');
+        res.check('until it is let go', await sent(page, 'ku,65507'));
+        await tap('chord:new');
+        await page.keyboard.type('alt+shift+t');
+        await page.keyboard.press('Enter');
+        res.check('a chord of one\'s own is added', await shows(page, 'tool:chord:Alt+Shift+T'));
+        await tap('tool:chord:Alt+Shift+T');
+        res.check('and played', await sent(page, 'kd,65513') && await sent(page, 'kd,84') && await sent(page, 'ku,65513'));
+        await tap('tool:chord:Alt+Shift+T:remove');
+        res.check('and taken away', await shows(page, 'tool:chord:Alt+Shift+T', true));
+        await tap('close_dashboard');
+        await shows(page, 'close_dashboard', true);
+        await sleep(300);
+        res.check('shut, the keyboard button is back', await keyboard.isVisible());
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+/** Without its module the page has the usual dashboard, and says so. */
+async function missing(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-missing');
+    const { url } = await host.start({ label: 'missing', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
+        await ctx.route('**/selkies_ui_wasm.wasm', (route) => route.fulfill({ status: 404 }));
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        await video(page, 'websockets');
+        res.check('the usual dashboard is there', await until(async () => await page.locator('.edge-button, .toolbar, .sidebar').count() > 0));
+        res.check('and nothing of the interface', await page.locator('#selkies-rust-ui-canvas').count() === 0);
+        res.check('the user is told', await until(async () => await page.getByText('did not load').count() > 0));
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+/** A view-only page draws the interface with nothing of the session's in it. */
+async function viewer(host: Host): Promise<Checks> {
+    const res = new Checks('rust-interface-viewer');
+    const { url } = await host.start({ label: 'viewer', mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true' } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/?view=1`, { waitUntil: 'load' });
+        await video(page, 'websockets');
+        res.check('it opens', await open(page));
+        const ids = (await controls(page)).map((c) => c.id);
+        const session = ids.filter((id) => /^(stream:|preset:|files:|apps:|set:(video|audio_bit|encoder|framerate|transport))/.test(id));
+        res.check('nothing of the session\'s is offered', ids.length > 3 && session.length === 0, session);
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+/** The interface opens every display the server allows, each a page of its own, and then says why there is no other. */
+async function displays(host: Host, most: number): Promise<Checks> {
+    const res = new Checks(`rust-interface-displays-${most}`);
+    const { url } = await host.start({ label: `displays-${most}`, mode: 'websockets', env: {
+        SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'tactile', SELKIES_MAX_DISPLAYS: String(most),
+    } });
+    const browser = await launchBrowser('chromium');
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US' });
+        await ctx.addInitScript({ content: "window.__SELKIES_STREAMING_MODE__ = 'websockets';" });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('the primary streams', Boolean(await video(page, 'websockets')));
+        const add = 'display2:open_picker';
+        const pages: Page[] = [];
+        for (const [at, side] of (['right', 'down', 'left'] as const).slice(0, most - 1).entries()) {
+            await page.bringToFront();
+            await open(page);
+            await press(page, 'tab:1');
+            res.check(`${at + 1} open: another can be added`, await until(async () => await enabled(page, add) === true));
+            const opening = ctx.waitForEvent('page', { timeout: 15_000 }).catch(() => null);
+            await press(page, add);
+            await press(page, `display2:launch:${side}`);
+            const added = await opening;
+            res.check(`display${at + 2} opens`, added !== null);
+            if (!added) break;
+            pages.push(added);
+            res.check(`display${at + 2} streams`, Boolean(await video(added, 'websockets')));
+            const beside = (): Promise<number> => ev(added, 'window.webrtcInput?._layout?.rects.length ?? 1');
+            res.check(`and stands among ${at + 2}`, await until(async () => await beside() === at + 2), await beside());
+        }
+        await page.bringToFront();
+        await open(page);
+        await press(page, 'tab:1');
+        res.check(`${most} open: no other can be added`, await until(async () => await enabled(page, add) === false));
+        const last = pages.at(-1);
+        if (last) {
+            await last.bringToFront();
+            res.check('the last one has the interface', await open(last));
+            await press(last, 'tab:1');
+            res.check('and adds none itself', !(await find(last, add)));
+            await last.close();
+            await page.bringToFront();
+            res.check('as it is shut, another can be added again', await until(async () => await enabled(page, add) === true));
+        }
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
+for (const engine of ENGINES) {
+    for (const mode of engine === 'chromium' ? ['websockets', 'webrtc'] : ['websockets']) {
+        test(`${engine}-${mode}`, async () => {
+            const host = new Host(suiteOf(import.meta.filename));
+            try {
+                (await cell(host, engine, mode)).finish();
+            } finally {
+                await host.close();
+            }
+        });
+    }
+}
+
+test('phone', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await phone(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+for (const most of [2, 4]) {
+    test(`displays-${most}`, async () => {
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            (await displays(host, most)).finish();
+        } finally {
+            await host.close();
+        }
+    });
+}
+
+test('missing', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await missing(host)).finish();
+    } finally {
+        await host.close();
+    }
+});
+
+test('viewer', async () => {
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        (await viewer(host)).finish();
+    } finally {
+        await host.close();
+    }
+});

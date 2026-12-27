@@ -8,8 +8,8 @@
 //!
 //! The Selkies streaming server: a Linux or Windows desktop captured and encoded by `pixelflux`,
 //! its sound by `pcmflux`, and streamed to a browser over WebSockets, WebTransport, or WebRTC, with
-//! the browser's keyboard, mouse, touch, gamepads, clipboard, camera, and microphone carried
-//! back. The crate links both capture libraries directly as Rust, with no interpreter in
+//! the browser's keyboard, mouse, touch, gamepads, MIDI devices, clipboard, camera, and microphone
+//! carried back. The crate links both capture libraries directly as Rust, with no interpreter in
 //! the process, and `main.rs` is the `selkies` executable.
 //!
 //! What only one system has sits in a module of its own there. Where both serve the same calls, the
@@ -35,10 +35,12 @@ pub mod input;
 pub mod log;
 pub mod machine;
 pub mod media;
+pub mod midi;
 pub mod pelorus;
 #[cfg(target_os = "linux")]
 pub mod quarantine;
 pub mod remote;
+pub mod seamless;
 #[cfg(any(windows, test))]
 pub mod secure_desktop;
 pub mod server;

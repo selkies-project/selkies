@@ -290,8 +290,7 @@ fn desktop_without(own: u32) -> Option<DesktopView> {
         outputs,
         windows,
         desktop_count: 1,
-        current_desktop: 0,
-        menus: Vec::new(),
+        ..DesktopView::default()
     })
 }
 

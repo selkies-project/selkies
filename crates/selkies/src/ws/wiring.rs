@@ -587,6 +587,10 @@ impl Input for DispatcherInput {
         self.0.release_gamepad_slots_for_conn(conn_id, &lost);
     }
 
+    fn release_midi_for_conn(&self, conn_id: ClientId) {
+        self.0.release_midi_for_conn(conn_id);
+    }
+
     async fn apply_client_keyboard_layout(&self, layout: &str) {
         self.0.apply_client_keyboard_layout(layout).await;
     }
@@ -648,6 +652,12 @@ impl ScreenTransport for WsService {
     async fn republish_second_screen(&self) {
         WsService::republish_second_screen(self).await;
     }
+
+    async fn connect_machine(&self) {
+        if !self.reg.lock().owners.is_empty() {
+            self.connect_machine_again().await;
+        }
+    }
 }
 
 /// `input::InputHost` over the service: what the input stack's verbs do to the stream.
@@ -665,6 +675,10 @@ impl InputHost for WsInputHost {
 
     fn send_system_action(&self, conn: Option<ConnId>, action: &str) {
         self.service.send_system_action(action, conn);
+    }
+
+    fn answer(&self, conn: ConnId, action: &str) {
+        self.service.send_system_action(action, Some(conn));
     }
 
     fn send_cursor(&self, cursor: &CursorMessage) {

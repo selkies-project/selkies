@@ -138,6 +138,11 @@ pub enum ThreadCommand {
         on: bool,
         reply: std::sync::mpsc::Sender<bool>,
     },
+    /// Tell the window policy whether a client shows the windows apart ([`wm::Event::ShownApart`]).
+    ShownApart {
+        on: bool,
+        reply: std::sync::mpsc::Sender<bool>,
+    },
     SetCursorCallback(Option<Arc<dyn crate::sink::CursorSink>>),
     SetClipboardCallback(Arc<dyn crate::sink::ClipboardSink>),
     /// Install the window policy that manages the compositor's windows from here on.
@@ -212,6 +217,11 @@ pub enum ThreadCommand {
     /// consumer (selkies) can build its reverse keysym map from the IDENTICAL keymap.
     GetXkbKeymap {
         reply: std::sync::mpsc::Sender<String>,
+    },
+    /// Reply with the keymap keys are placed in before they reach the seat
+    /// ([`crate::wayland::keymap::SeatKeymap`]).
+    GetSeatKeymap {
+        reply: std::sync::mpsc::Sender<crate::wayland::keymap::SeatKeymap>,
     },
     /// Ack once every previously queued command has been fully processed (the channel is
     /// FIFO). The atexit sweep sends StopCapture + Barrier and waits, so the interpreter never
@@ -710,6 +720,21 @@ impl Compositor {
             .unwrap_or(false))
     }
 
+    /// Tell the installed window policy whether a client shows each window as one of its own
+    /// ([`wm::Event::ShownApart`]). False with no policy installed or where the compositor does
+    /// not answer.
+    pub fn shown_apart(&self, on: bool) -> Result<bool, Error> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.send(ThreadCommand::ShownApart {
+            on,
+            reply: reply_tx,
+        })
+        .map_err(|e| Error::Compositor(format!("Failed to tell how the windows are shown: {e}")))?;
+        Ok(reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false))
+    }
+
     /// Recreate the cursor theme at `size` pixels — no restart: subsequent named-cursor
     /// callbacks and the burned-in cursor overlay render at the new size. False for a
     /// non-positive size.
@@ -788,6 +813,18 @@ impl Compositor {
             Ok(s) => Ok(s),
             Err(_) => Ok(String::new()),
         }
+    }
+
+    /// The keymap keys are placed in before they reach the seat: a host's own over EIS, else
+    /// the seat's (`get_xkb_keymap_string`). Bounded like that call; an empty keymap when the
+    /// compositor does not answer in time.
+    pub fn get_seat_keymap(&self) -> Result<crate::wayland::keymap::SeatKeymap, Error> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.send(ThreadCommand::GetSeatKeymap { reply: reply_tx })
+            .map_err(|e| Error::Compositor(format!("Failed to request keymap: {e}")))?;
+        Ok(reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default())
     }
 
     /// Move the pointer to a point in physical union-layout coordinates. Returns the
@@ -1304,6 +1341,12 @@ pub fn window_request(id: wm::WindowId, request: wm::Request) -> bool {
 /// application alone; false where no compositor runs or none has a policy.
 pub fn desktop_mode(on: bool) -> bool {
     running_compositor().is_some_and(|be| be.desktop_mode(on).unwrap_or(false))
+}
+
+/// Tell the window policy installed on the running compositor whether a client shows each
+/// window as one of its own; false where no compositor runs or none has a policy.
+pub fn shown_apart(on: bool) -> bool {
+    running_compositor().is_some_and(|be| be.shown_apart(on).unwrap_or(false))
 }
 
 /// The variable naming the Xwayland a caller ships, found ahead of the host's

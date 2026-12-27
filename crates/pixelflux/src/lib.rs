@@ -39,6 +39,7 @@
 //! | [`nvgpufilter`] | Multi-GPU NVENC device filtering via ioctl |
 //! | [`vnc`] | A remote framebuffer captured over VNC in place of a local screen |
 //! | [`webcam`] | Virtual camera: client webcam uplink decoded into a V4L2 device (interposer ring, v4l2loopback, PipeWire node) |
+//! | [`midi`] | Virtual MIDI inputs: the client's MIDI devices played into a PipeWire node and an ALSA sequencer port |
 //!
 //! ## Data flow
 //!
@@ -146,7 +147,8 @@ pub mod fixtures;
 pub mod nvgpufilter;
 /// Frame-processing policy shared by the X11 and Wayland backends.
 pub mod pipeline;
-/// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink and host capture.
+/// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink, host capture, and
+/// the MIDI inputs.
 #[cfg(target_os = "linux")]
 pub mod pipewire;
 /// The session's runtime directory, or this user's own where none is set.
@@ -157,6 +159,9 @@ pub mod runtime_dir;
 pub mod x11;
 
 pub mod webcam;
+
+/// The client's MIDI devices as MIDI inputs of the session.
+pub mod midi;
 
 #[cfg(all(target_os = "linux", feature = "computer-use-server"))]
 pub use capture::start_computer_use;
@@ -175,7 +180,8 @@ pub use stream_info::{StreamInfo, StreamStats};
 pub use wayland::compositor::{
     Compositor, OutputDesc, ThreadCommand, WaylandGpuProbe, WindowDesc, XWAYLAND_VAR, desktop_mode,
     desktop_view, ensure_compositor, ensure_wayland_display, install_window_policy,
-    probe_wayland_gpu, running_compositor, start_xwayland, wayland_display_name, window_request,
+    probe_wayland_gpu, running_compositor, shown_apart, start_xwayland, wayland_display_name,
+    window_request,
 };
 
 #[cfg(windows)]
@@ -218,6 +224,40 @@ fn shm_usage_in(dir: &str) -> u64 {
 #[cfg(target_os = "linux")]
 fn get_shm_usage_bytes() -> u64 {
     shm_usage_in("/dev/shm")
+}
+
+/// What a consumer answers before a frame of a still screen's cleanup through the rate control is
+/// coded: whether its path has room for one of so many bytes. The cleanup waits where there is
+/// none, neither coding nor counting the frame, where a consumer that left the coded frame out
+/// instead would soon have none left the encoder can predict from, and take a key frame that
+/// throws the refined picture away. A frame that changed is coded at once, whatever the answer.
+#[derive(Clone, Default)]
+pub struct CleanupRoom(Option<std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync>>);
+
+impl CleanupRoom {
+    /// `ask` runs on the thread that encodes, once a frame while a cleanup is due or running, and
+    /// must not block.
+    pub fn new(ask: impl Fn(usize) -> bool + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(ask)))
+    }
+
+    /// Whether a cleanup frame of `bytes` may be coded now.
+    pub fn takes(&self, bytes: usize) -> bool {
+        self.0.as_ref().is_none_or(|ask| ask(bytes))
+    }
+}
+
+/// Who is asked says nothing of the stream, so settings that differ in it alone are the same.
+impl PartialEq for CleanupRoom {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CleanupRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "asked" } else { "always" })
+    }
 }
 
 /// The full set of capture + encode parameters a consumer hands the backend.
@@ -329,6 +369,9 @@ pub struct CaptureSettings {
     /// screen's constant-rate cleanup may run at (`pipeline::cleanup_rate`); 0 where none was
     /// said, which keeps the cleanup to the session's rate. Live, through `update_link_rate`.
     pub video_link_kbps: i32,
+    /// Whether the path has room for one more frame of a still screen's constant-rate cleanup
+    /// (`CleanupRoom`), asked before each is coded; room always by default.
+    pub cleanup_room: CleanupRoom,
     /// Whether a video session whose chroma is subsampled hands its consumer the exact pixels of
     /// a still screen as well (`FrameSink::still`, the `still` module). Only a capture told every
     /// change its source made sends them: every Wayland one, whose zero-copy session reads the
@@ -375,9 +418,9 @@ pub struct CaptureSettings {
 /// tick, so they retune a running capture: x264, x265, and libvpx reconfigure, NVENC and
 /// VA-API retarget their constant quantizer, kvazaar and SVT-AV1 re-open, JPEG is stateless.
 /// A changed reference depth (`video_reference_frames`) re-opens an x264 session, on a key
-/// frame; a hardware session keeps the depth it opened with. Applied on the thread that owns
-/// the settings copy. Structural switches (encoder, chroma, RC mode, device) still need a
-/// capture restart.
+/// frame, and a deeper one a VA-API session of H.264 or H.265; NVENC keeps the depth it opened
+/// with. Applied on the thread that owns the settings copy. Structural switches (encoder, chroma,
+/// RC mode, device) still need a capture restart.
 #[derive(Clone, Copy, Debug)]
 pub struct LiveTunables {
     pub jpeg_quality: i32,
@@ -477,6 +520,7 @@ impl Default for CaptureSettings {
             video_bitrate_kbps: 4000,
             video_vbv_multiplier: 0.0,
             video_link_kbps: 0,
+            cleanup_room: CleanupRoom::default(),
             still_lossless: false,
             still_max_mib: crate::still::DEFAULT_MAX_MIB,
             keyframe_interval_s: 0.0,

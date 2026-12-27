@@ -37,7 +37,7 @@ export LD_PRELOAD="${SELKIES_INTERPOSER}${LD_PRELOAD:+:${LD_PRELOAD}}"
 
 Do **not** preload this into the Selkies backend process itself. It hooks
 `read`, `close`, `ioctl`, and `epoll_ctl` for every file descriptor in the
-process, and its blocking device reads are exactly what an asyncio event loop
+process, and its blocking device reads are exactly what the server's event loop
 must never do: a hook that blocks there stops the server answering anything.
 The backend is the other end of these sockets and needs no preload;
 `SELKIES_INTERPOSER` alone tells it that applications have one.
@@ -96,7 +96,7 @@ The server publishes a slot's motion sensors the same way while the client drivi
 
 ## Unix domain socket protocol
 
-Selkies is the server (`SelkiesGamepad` in `selkies.input_handler`) and this library is the client. The sockets are `AF_UNIX`/`SOCK_STREAM` and live in `$SELKIES_JS_SOCKET_PATH` (set from `--js_socket_path`; unset, `$XDG_RUNTIME_DIR`, the session's private directory, and `/tmp/selkies-<uid>`, the user's own, where that is unset too): `selkies_js<0-3>.sock` backs `/dev/input/js<0-3>` and `selkies_event100<0-3>.sock` backs `/dev/input/event100<0-3>`.
+Selkies is the server (`crates/selkies/src/gamepad`) and this library is the client. The sockets are `AF_UNIX`/`SOCK_STREAM` and live in `$SELKIES_JS_SOCKET_PATH` (set from `--js-socket-path`; unset, `$XDG_RUNTIME_DIR`, the session's private directory, and `/tmp/selkies-<uid>`, the user's own, where that is unset too): `selkies_js<0-3>.sock` backs `/dev/input/js<0-3>` and `selkies_event100<0-3>.sock` backs `/dev/input/event100<0-3>`.
 
 Every `open()` of an interposed device makes its own connection (up to 16 per device), so each handle gets the full event stream. A connect is retried for 250 ms; if nothing is listening, `open()` fails with `EIO`.
 
@@ -123,7 +123,7 @@ Every `open()` of an interposed device makes its own connection (up to 16 per de
 | 1290 | `axes_map` | `uint8_t[64]` | 64 |
 | 1354 | `final_alignment_padding` | `uint8_t[6]` | 6 |
 
-`name` is a NUL-terminated UTF-8 string, truncated to fit. `btn_map` and `axes_map` are the evdev `BTN_*`/`ABS_*` codes of the mapping, zero-padded to their array length; `num_btns` and `num_axes` are the counts actually in use and never exceed those lengths. The last 6 bytes pad the 1354 bytes of fields up to the 1360 the C struct occupies, which is why the server packs the payload as `=255sxHHHHH512H64B` plus `6x` (`_make_interposer_config_payload` in `selkies.input_handler`) rather than as the fields alone.
+`name` is a NUL-terminated UTF-8 string, truncated to fit. `btn_map` and `axes_map` are the evdev `BTN_*`/`ABS_*` codes of the mapping, zero-padded to their array length; `num_btns` and `num_axes` are the counts actually in use and never exceed those lengths. The last 6 bytes pad the 1354 bytes of fields up to the 1360 the C struct occupies, which is why the server writes the payload with them (`interposer_config` in `crates/selkies/src/gamepad/mapper.rs`) rather than as the fields alone.
 
 ### Event records
 

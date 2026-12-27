@@ -17,7 +17,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use web_transport_proto::{StreamUni, VarInt};
 
-use super::tests::{ORIGIN, Served, client, client_tls, serve, served, transport};
+use super::tests::{ORIGIN, Served, client, client_tls, rebuild, serve, served, transport};
 use super::*;
 use crate::core::Role;
 use crate::ws::client::{Frame as Out, Liveness};
@@ -25,7 +25,7 @@ use crate::ws::host::TokenEntry;
 use crate::ws::server::Timings;
 use crate::ws::testkit::Rig;
 use crate::wt::frame::{HEADER, Kind, header};
-use crate::wt::repair::{OPCODE_SHARD, tests::rebuild};
+use crate::wt::repair::OPCODE_SHARD;
 
 /// Write to `send` until the peer takes no more for a while: what it took.
 async fn fill(send: &mut quinn::SendStream, most: usize) -> usize {

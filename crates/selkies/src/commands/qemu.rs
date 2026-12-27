@@ -128,7 +128,11 @@ impl Recipient for ToGuest {
         }
     }
 
-    fn deliver<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn deliver<'a>(
+        &'a self,
+        name: &'a str,
+        begun: oneshot::Sender<()>,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let (root, removes, path) = (self.root.clone(), self.removes, name.to_owned());
             // From here on the guest's copy is read by descriptor, whatever becomes of the name.
@@ -146,7 +150,7 @@ impl Recipient for ToGuest {
                 .ok()
                 .flatten()
                 .ok_or("the upload is no longer there")?;
-            self.guest.send(name.to_owned(), file, size).await
+            self.guest.send(name.to_owned(), file, size, begun).await
         })
     }
 }
@@ -1023,11 +1027,11 @@ mod tests {
                 guest,
             };
             assert!(to_guest.ready().is_err());
-            assert!(to_guest.deliver(name).await.is_err());
+            assert!(to_guest.deliver(name, oneshot::channel().0).await.is_err());
             assert_eq!(root.join(name).exists(), !removes);
             // Nor is what is no file, or no longer there, handed over.
             for other in ["dir", "gone", "../gone"] {
-                assert!(to_guest.deliver(other).await.is_err());
+                assert!(to_guest.deliver(other, oneshot::channel().0).await.is_err());
             }
         }
         assert!(root.join("dir").is_dir());

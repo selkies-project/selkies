@@ -18,7 +18,8 @@
  * as a copy of what the session holds and a dashboard push of it do. A payload that fits one message is sent only if its send is still the newest
  * once the worker has encoded it, since on the server it would end the newer
  * transfer. A read of the local clipboard that ends after a newer one found its
- * copy sends nothing. The bridge is loaded with the worker module Vite inlines left
+ * copy sends nothing. A paste event's copy that no connection took is sent by the
+ * next paste of it. The bridge is loaded with the worker module Vite inlines left
  * out, and encodes through a stand-in.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
@@ -27,7 +28,7 @@
 
 import { registerHooks } from 'node:module';
 
-import type { ClipboardSync } from '../../web/selkies-web-core/lib/clipboard-sync.ts';
+import type { ClipboardSkip, ClipboardSync } from '../../web/selkies-web-core/lib/clipboard-sync.ts';
 import type { ClipboardWorkerBridge } from '../../web/selkies-web-core/lib/clipboard-worker-bridge.ts';
 import { type StandIn, standIn } from './stand_in.ts';
 
@@ -529,6 +530,37 @@ for (const isChromium of [true, false]) {
     waiting[2]('a later copy');
     await Promise.all([again, empty]);
     check('... and one that ends after an empty read sends its copy', sent.length === 2 && sent[1] === 'a later copy', `sent=${JSON.stringify(sent)}`);
+}
+
+// A paste event's copy that finds no connection, or loses it on the way, goes with the next paste of it.
+for (const lost of ['clipboardSkipNotConnected', 'clipboardSkipSendFailed']) {
+    listeners.length = 0;
+    readPermission = null;
+    const clipboardSync = createClipboardSync({ sendRequest: () => {} });
+    const sent: unknown[] = [];
+    let connected = false;
+    const g = createClipboardGestures({
+        isChromium: false, clipboardSync, canSync: () => true, canRead: () => true, canWrite: () => true, binaryEnabled: () => false,
+        sendClipboardData: (data: string | ArrayBuffer, _mime?: string, onSkip?: ClipboardSkip | null) => {
+            if (connected) sent.push(data);
+            else onSkip?.('no connection', lost);
+            return Promise.resolve();
+        },
+        getSendInFlight: () => null, writer: createDeferredClipboardWriter(),
+    });
+    g.wire();
+    const paste = async (): Promise<void> => {
+        const event = { type: 'paste', clipboardData: { items: [], getData: () => 'copied elsewhere' }, preventDefault() {} };
+        for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(event));
+        await settle();
+    };
+    await paste();
+    connected = true;
+    await paste();
+    check(`a paste is sent again after ${lost}`, sent.length === 1 && sent[0] === 'copied elsewhere', `sent=${JSON.stringify(sent)}`);
+    await paste();
+    check('... and once', sent.length === 1, `sent=${JSON.stringify(sent)}`);
+    g.unwire();
 }
 
 process.exit(failed ? 1 : 0);

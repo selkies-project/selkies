@@ -177,6 +177,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     use crate::gamepad::GamepadSlots;
     use crate::http::{self, AppState, HttpConfig, Server};
     use crate::input::{Dispatcher, GamepadSink, InputConfig};
+    use crate::midi::MidiInputs;
     use crate::remote::Machine;
     use crate::remote::display::RemoteDisplay;
     use crate::session_screens::SessionScreens;
@@ -307,6 +308,19 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         files: files_state.clone(),
         present: AtomicBool::new(false),
     });
+    #[cfg(windows)]
+    if machine.is_none() {
+        let modes = modes.clone();
+        tokio::spawn(async move {
+            use http::Supervisor as _;
+            let mut watch = crate::display::geometry::MonitorWatch::default();
+            loop {
+                crate::display::win32_display::monitors_changed(&mut watch).await;
+                info!(target: "display", "The host gained or lost a monitor.");
+                modes.refresh_displays().await;
+            }
+        });
+    }
     let display = |screens: Arc<SessionScreens>| -> Arc<dyn ws::host::Display> {
         match &machine {
             Some(machine) => Arc::new(RemoteDisplay::new(machine.clone())),
@@ -338,6 +352,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     let gamepads = GamepadSlots::from_settings();
     gamepads.start().await;
     gamepads.run_sweeper();
+    let midi = MidiInputs::from_settings();
     let devices = Arc::new(devices::PublishedDevices::default());
     let pointer = stack::WsPointerSink(service.clone().into());
     let apps = Arc::new(crate::session_screens::AppsRunner::default());
@@ -353,6 +368,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         Some(devices.clone()),
         apps.clone(),
     );
+    dispatcher.set_midi(midi.clone());
     screens.attach(&dispatcher);
     let clipboard = Clipboard::new(
         service.clone(),
@@ -377,8 +393,8 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         stop: tokio::sync::Notify::new(),
     }));
 
-    // The WebRTC transport has its own input stack and clipboard over the same seat, gamepads, and
-    // devices, and a session ladder of its own; only one transport runs at a time.
+    // The WebRTC transport has its own input stack and clipboard over the same seat, gamepads,
+    // MIDI inputs, and devices, and a session ladder of its own; only one transport runs at a time.
     let rtc_screens = SessionScreens::telling(
         compositor.screens(),
         is_wayland,
@@ -429,6 +445,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
         websockets: Arc::downgrade(&dispatcher),
         webrtc: Arc::downgrade(&rtc_dispatcher),
     }));
+    rtc_dispatcher.set_midi(midi.clone());
     rtc_screens.attach(&rtc_dispatcher);
     let rtc_clipboard = Clipboard::new(
         RtcClipboardHost::new(rtc_service.engine().clone()),
@@ -604,6 +621,9 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
     }
     server.stop().await;
     gamepads.close().await;
+    if let Some(midi) = midi {
+        tokio::task::spawn_blocking(move || midi.close()).await.ok();
+    }
     crate::webcam::stop_shared_webcam().await;
     http::audit::close().await;
     tokio::task::spawn_blocking(pixelflux::shutdown).await.ok();

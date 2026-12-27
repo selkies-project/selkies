@@ -56,6 +56,21 @@ impl WaylandKeymapOwner {
         false
     }
 
+    /// No keymap was built, so no keysym has keys to press.
+    pub fn presses(&self, _keysym: u32) -> bool {
+        false
+    }
+
+    /// No keymap was built, so no chord has a key.
+    pub fn resolves_chord(&self, _keysym: u32) -> bool {
+        false
+    }
+
+    /// No keymap was built, so no keys pass through one to a host.
+    pub fn on_host(&self) -> bool {
+        false
+    }
+
     /// No keymap was built, so no keysym has a base keycode.
     pub fn base_keycode(&self, _keysym: u32) -> Option<u32> {
         None

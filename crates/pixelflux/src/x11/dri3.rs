@@ -1280,6 +1280,8 @@ where
             && let Some(t) = controls.tunables.lock().unwrap().take()
         {
             t.apply_to(&mut gpu.settings);
+            let live = gpu.settings.clone();
+            gpu.enc().deepen_references(&live);
         }
 
         let want_cursor = controls.capture_cursor.load(Ordering::Relaxed);

@@ -176,6 +176,8 @@ pub trait ScreenTransport: Send + Sync + 'static {
     /// Re-read what backs a second display and re-announce the server settings, so a page shows
     /// the offer the session allows now rather than the one it allowed when the page connected.
     async fn republish_second_screen(&self);
+    /// Connect to the machine the display shows, where this transport has a page to show it to.
+    async fn connect_machine(&self);
 }
 
 /// The answer a compositor gave on the KWin rung, with the socket identity it was measured on.

@@ -39,6 +39,8 @@ pub mod mediafoundation;
 /// NVIDIA NVENC hardware H.264 / HEVC / AV1 encoder loaded via runtime `libcuda` /
 /// `libnvidia-encode`.
 pub mod nvenc;
+/// The order NVENC sessions are destroyed in, which the driver depends on.
+mod nvenc_order;
 /// Cisco OpenH264 software H.264 encoder (BSD-licensed): the software H.264 encoder of a
 /// build without `gpl`, and always built for the test suite.
 #[cfg(any(feature = "openh264", test))]
@@ -1385,6 +1387,18 @@ impl FrameEncoder {
             #[cfg(windows)]
             FrameEncoder::MediaFoundation(enc) => enc.reconfigure_rate(settings),
         }
+    }
+
+    /// Keep as many reference frames as `settings` ask for where that is more than the session
+    /// opened with. VA-API's H.264 and H.265 do, on a key frame (`VaapiEncoder::deepen_references`);
+    /// NVENC keeps what it opened with, and no other session is held to `video_reference_frames`.
+    pub fn deepen_references(&mut self, settings: &CaptureSettings) {
+        #[cfg(target_os = "linux")]
+        if let FrameEncoder::Vaapi(enc) = self {
+            enc.deepen_references(settings);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = settings;
     }
 
     /// Encode one packed host frame (`stride` bytes per row; `rgba` names R,G,B,A byte order,

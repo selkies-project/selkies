@@ -166,7 +166,7 @@ function afterVerdict(reason: string, verdict: boolean, storedDisplay: string | 
     let next = 'display3';
     const nothing = (): void => {};
     run(`${block(wrSource, 'signaling.onshowalert = ')}; signaling.onshowalert(reason, verdict);`, {
-        signaling: {}, reason, verdict, fatalConnectionHalt: false, setMicrophone: nothing, stopWebcamCapture: nothing, releaseWakeLock: nothing, alert: nothing,
+        signaling: {}, reason, verdict, fatalConnectionHalt: false, setMicrophone: nothing, stopWebcamCapture: nothing, midi: { close: nothing }, releaseWakeLock: nothing, alert: nothing,
         storageDisplayId: 'display3', storedDisplay, queryDisplay: null, rememberSelectedDisplay: (display: string): void => { next = display; },
     });
     return next;

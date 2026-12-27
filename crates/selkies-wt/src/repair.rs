@@ -19,7 +19,7 @@
 //! blocks to come carry on top for it.
 //!
 //! The arithmetic is exclusive-or for addition and multiplication modulo x^8+x^4+x^3+x^2+1
-//! (0x11D), as in the page's `lib/webtransport-repair.ts`, which rebuilds.
+//! (0x11D). [`crate::join`] rebuilds, and the page's `lib/webtransport-repair.ts`.
 
 use std::time::{Duration, Instant};
 
@@ -63,12 +63,12 @@ const FIELD: Field = {
     Field { exp, log }
 };
 
-fn inverse(a: u8) -> u8 {
+pub(crate) fn inverse(a: u8) -> u8 {
     FIELD.exp[255 - usize::from(FIELD.log[usize::from(a)])]
 }
 
 /// What data shard `data` counts toward parity shard `parity`: 1 / (x + y), x and y apart.
-fn coefficient(parity: usize, data: usize) -> u8 {
+pub(crate) fn coefficient(parity: usize, data: usize) -> u8 {
     let x = (BLOCK_MAX + parity) as u8;
     inverse(x ^ data as u8)
 }
@@ -240,94 +240,15 @@ pub fn shards(
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
 
-    fn mul(a: u8, b: u8) -> u8 {
-        if a == 0 || b == 0 {
-            return 0;
-        }
-        FIELD.exp[usize::from(FIELD.log[usize::from(a)]) + usize::from(FIELD.log[usize::from(b)])]
-    }
-
-    /// Add `factor` times `from` to `to`.
-    fn add(to: &mut [u8], from: &[u8], factor: u8) {
-        for (to, from) in to.iter_mut().zip(from) {
-            *to ^= mul(factor, *from);
-        }
-    }
-
-    /// Rebuild a message from the shards that came, as the page does; `None` where they are too
-    /// few.
-    pub fn rebuild(shards: &[Bytes]) -> Option<Vec<u8>> {
-        let first = shards.first()?;
-        let len = u32::from_be_bytes(first[9..13].try_into().unwrap()) as usize;
-        let size = shards.iter().map(|s| s.len() - SHARD_HEADER).max()?;
-        let blocks = usize::from(shards.iter().map(|s| s[13]).max()?) + 1;
-        let mut out = Vec::new();
-        for block in 0..blocks {
-            let mine: Vec<_> = shards
-                .iter()
-                .filter(|s| usize::from(s[13]) == block)
-                .collect();
-            let have = usize::from(mine.first()?[15]);
-            if mine.len() < have {
-                return None;
-            }
-            let padded = |s: &Bytes| {
-                let mut v = s[SHARD_HEADER..].to_vec();
-                v.resize(size, 0);
-                v
-            };
-            let mut data: Vec<Option<Vec<u8>>> = vec![None; have];
-            let mut extra = Vec::new();
-            for s in mine {
-                match usize::from(s[14]) {
-                    place if place < have => data[place] = Some(padded(s)),
-                    place => extra.push((place - have, padded(s))),
-                }
-            }
-            let gone: Vec<usize> = (0..have).filter(|i| data[*i].is_none()).collect();
-            extra.truncate(gone.len());
-            // What the parity says of the missing shards alone, solved by elimination.
-            let mut rows: Vec<(Vec<u8>, Vec<u8>)> = extra
-                .into_iter()
-                .map(|(p, mut sum)| {
-                    for (i, shard) in data.iter().enumerate() {
-                        if let Some(shard) = shard {
-                            add(&mut sum, shard, coefficient(p, i));
-                        }
-                    }
-                    (gone.iter().map(|g| coefficient(p, *g)).collect(), sum)
-                })
-                .collect();
-            if rows.len() < gone.len() {
-                return None;
-            }
-            for i in 0..gone.len() {
-                let pivot = (i..gone.len()).find(|r| rows[*r].0[i] != 0)?;
-                rows.swap(i, pivot);
-                let by = inverse(rows[i].0[i]);
-                let (mut row, mut sum) = (vec![0; gone.len()], vec![0; size]);
-                add(&mut row, &rows[i].0, by);
-                add(&mut sum, &rows[i].1, by);
-                rows[i] = (row, sum);
-                for r in 0..gone.len() {
-                    let factor = rows[r].0[i];
-                    if r != i && factor != 0 {
-                        let (row, sum) = rows[i].clone();
-                        add(&mut rows[r].0, &row, factor);
-                        add(&mut rows[r].1, &sum, factor);
-                    }
-                }
-            }
-            for (g, (_, sum)) in gone.iter().zip(rows) {
-                data[*g] = Some(sum);
-            }
-            out.extend(data.into_iter().flatten().flatten());
-        }
-        out.truncate(len);
-        Some(out)
+    /// What the reader makes of the shards that came.
+    fn rebuild(shards: &[Bytes]) -> Option<Bytes> {
+        let mut joiner = crate::join::Joiner::default();
+        let now = Instant::now();
+        let mut came = shards.iter().map(|shard| joiner.push(shard, now).unwrap());
+        came.find_map(|whole| whole).map(|whole| whole.data)
     }
 
     fn message(len: usize) -> Bytes {

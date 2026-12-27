@@ -845,6 +845,9 @@ fn wayland_encode_loop<B: WlPayload>(
             && let Some(t) = cfg.controls.tunables.lock().unwrap().take()
         {
             t.apply_to(&mut settings);
+            if let Some(enc) = video_encoder.as_mut() {
+                enc.deepen_references(&settings);
+            }
         }
         settings.video_link_kbps = cfg.controls.link_kbps.load(Ordering::Relaxed);
         if cfg.controls.rate_dirty.swap(false, Ordering::Acquire) {
@@ -1837,6 +1840,20 @@ fn encode_shm_rows<T>(
         encode(rows, owner)
     })
     .map_err(|_| SHM_GONE.to_string())?
+}
+
+/// The seat's keymap as XKB_KEYMAP_FORMAT_TEXT_V1, empty where the seat has no keyboard.
+fn seat_keymap_text(state: &mut AppState) -> String {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return String::new();
+    };
+    keyboard.with_xkb_state(state, |context| match context.xkb().lock() {
+        Ok(guard) => {
+            let keymap = unsafe { guard.keymap() };
+            keymap.get_as_string(smithay::input::keyboard::xkb::KEYMAP_FORMAT_TEXT_V1)
+        }
+        Err(_) => String::new(),
+    })
 }
 
 /// Drop a host-capture session whose compositor connection has ended, stopping every
@@ -7094,6 +7111,9 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
             ThreadCommand::DesktopMode { on, reply } => {
                 let _ = reply.send(wayland::wm::desktop_mode(state, on));
             }
+            ThreadCommand::ShownApart { on, reply } => {
+                let _ = reply.send(wayland::wm::shown_apart(state, on));
+            }
             ThreadCommand::ListWindows { reply } => {
                 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
                 let mut list = Vec::new();
@@ -7325,6 +7345,17 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 let _ = state.dh.flush_clients();
                 let _ = reply.send(());
             }
+            ThreadCommand::GetSeatKeymap { reply } => {
+                let keymap = match state.host.as_ref().and_then(|h| h.key_keymap()) {
+                    Some(host) => host,
+                    None => crate::wayland::keymap::SeatKeymap {
+                        text: seat_keymap_text(state),
+                        layout: 0,
+                        host: false,
+                    },
+                };
+                let _ = reply.send(keymap);
+            }
             ThreadCommand::TypeHostText { text, reply } => {
                 let typed = state.host.as_ref().is_some_and(|h| h.type_text(&text));
                 let _ = reply.send(typed);
@@ -7346,20 +7377,7 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 let _ = reply.send(());
             }
             ThreadCommand::GetXkbKeymap { reply } => {
-                let mut keymap_str = String::new();
-                if let Some(keyboard) = state.seat.get_keyboard() {
-                    keymap_str =
-                        keyboard.with_xkb_state(state, |context| match context.xkb().lock() {
-                            Ok(guard) => {
-                                let keymap = unsafe { guard.keymap() };
-                                keymap.get_as_string(
-                                    smithay::input::keyboard::xkb::KEYMAP_FORMAT_TEXT_V1,
-                                )
-                            }
-                            Err(_) => String::new(),
-                        });
-                }
-                let _ = reply.send(keymap_str);
+                let _ = reply.send(seat_keymap_text(state));
             }
             ThreadCommand::PointerMotion { x, y, motion } => {
                 state.motion_applied = state.motion_applied.max(motion);

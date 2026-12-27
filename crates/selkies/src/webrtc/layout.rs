@@ -532,7 +532,7 @@ impl WebRtcService {
             }
             if !refused.is_empty() {
                 let reason = if self.deps.display.host_monitors() {
-                    "The host has no monitor for this display."
+                    crate::display::NO_MONITOR
                 } else {
                     "The X server cannot extend the desktop to fit this display."
                 };

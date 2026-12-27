@@ -1,0 +1,135 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! Why no session was opened, in a sentence that says what to do about it.
+//!
+//! The library's errors name the protocol's fault, which is for the log. The interface shows one of
+//! the strings `failure.*`, with the address that was tried.
+
+use selkies_client_core::types::{AuthConfig, ClientCoreError, Unreached};
+use selkies_ui::i18n::Translator;
+use url::Url;
+
+/// A session that was not opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unopened {
+    /// The key of the sentence.
+    pub says: &'static str,
+    /// The address tried, without what is secret in it.
+    pub address: String,
+    /// What the library says, for the log and for a failure that has no sentence of its own.
+    pub reason: String,
+    /// Whether a user name and a password may help.
+    pub wants_login: bool,
+}
+
+impl Unopened {
+    /// What `err` is to a user who opened `endpoint` with `auth`.
+    #[must_use]
+    pub fn new(err: &ClientCoreError, endpoint: &str, auth: &AuthConfig) -> Self {
+        let says = match err {
+            ClientCoreError::Auth(_) if *auth == AuthConfig::None => "failure.needsLogin",
+            ClientCoreError::Auth(_) => "failure.wrongLogin",
+            ClientCoreError::Unreached { why, .. } => match why {
+                Unreached::NameNotFound => "failure.name",
+                Unreached::Refused => "failure.refused",
+                Unreached::NoAnswer => "failure.noAnswer",
+                Unreached::SpeaksNoTls => "failure.noTls",
+                Unreached::SpeaksNoHttp => "failure.noHttp",
+                Unreached::NotSelkies => "failure.notSelkies",
+            },
+            _ => "failure.other",
+        };
+        Self {
+            says,
+            address: shown(endpoint),
+            reason: err.to_string(),
+            wants_login: matches!(err, ClientCoreError::Auth(_)),
+        }
+    }
+
+    /// The sentence in the user's language.
+    #[must_use]
+    pub fn words(&self, translator: Translator) -> String {
+        let vars = [
+            ("address", self.address.as_str()),
+            ("reason", self.reason.as_str()),
+        ];
+        translator.t_fmt(self.says, &vars)
+    }
+}
+
+/// An address without a user name, a password, and a query, any of which may be secret.
+#[must_use]
+pub fn shown(endpoint: &str) -> String {
+    let Ok(mut url) = Url::parse(endpoint) else {
+        return endpoint
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use selkies_ui::i18n::Locale;
+
+    use super::*;
+
+    const PLACE: &str = "https://ann:pw@host.example:3001/?token=abc";
+
+    #[test]
+    fn every_failure_has_a_sentence_in_every_language() {
+        let unreached = |why| ClientCoreError::Unreached {
+            why,
+            detail: "os error 111".to_owned(),
+        };
+        let login = AuthConfig::Basic {
+            username: "ann".to_owned(),
+            password: "pw".to_owned(),
+        };
+        let mut said = Vec::new();
+        for (err, auth) in [
+            (unreached(Unreached::NameNotFound), &AuthConfig::None),
+            (unreached(Unreached::Refused), &AuthConfig::None),
+            (unreached(Unreached::NoAnswer), &AuthConfig::None),
+            (unreached(Unreached::SpeaksNoTls), &AuthConfig::None),
+            (unreached(Unreached::SpeaksNoHttp), &AuthConfig::None),
+            (unreached(Unreached::NotSelkies), &AuthConfig::None),
+            (ClientCoreError::Auth("401".to_owned()), &AuthConfig::None),
+            (ClientCoreError::Auth("401".to_owned()), &login),
+            (ClientCoreError::Protocol("odd".to_owned()), &login),
+        ] {
+            let failure = Unopened::new(&err, PLACE, auth);
+            assert_eq!(failure.address, "https://host.example:3001");
+            for locale in Locale::ALL {
+                let translator = Translator::new(locale);
+                assert_ne!(translator.t(failure.says), failure.says, "{locale:?}");
+                let words = failure.words(translator);
+                assert!(words.contains(&failure.address), "{locale:?}: {words}");
+                assert!(!words.contains('{'), "{locale:?}: {words}");
+            }
+            said.push(failure.says);
+        }
+        let all = said.len();
+        said.sort_unstable();
+        said.dedup();
+        assert_eq!(said.len(), all, "each says something else");
+    }
+
+    #[test]
+    fn a_login_is_asked_for_where_one_was_refused() {
+        let auth = |err| Unopened::new(&err, PLACE, &AuthConfig::None).wants_login;
+        assert!(auth(ClientCoreError::Auth(String::new())));
+        assert!(!auth(ClientCoreError::Transport(String::new())));
+    }
+}

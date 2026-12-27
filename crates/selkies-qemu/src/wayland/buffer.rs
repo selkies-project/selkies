@@ -30,8 +30,8 @@ use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 
 use crate::event::{
-    PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
-    PIXMAN_X8R8G8B8, is_native_shm_format,
+    PIXMAN_A8B8G8R8, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8,
+    PIXMAN_R8G8B8X8, PIXMAN_X8B8G8R8, PIXMAN_X8R8G8B8, is_native_shm_format,
 };
 use crate::wayland::surface::WaylandState;
 
@@ -398,8 +398,12 @@ pub(crate) fn native_wl_format(format: u32) -> Option<wl_shm::Format> {
 /// Chooses the inline destination format, preserving alpha only where QEMU supplies it.
 pub(crate) fn inline_wl_format(format: u32) -> Option<wl_shm::Format> {
     match format {
-        PIXMAN_A8R8G8B8 | PIXMAN_B8G8R8A8 | PIXMAN_R8G8B8A8 => Some(wl_shm::Format::Argb8888),
-        PIXMAN_X8R8G8B8 | PIXMAN_B8G8R8X8 | PIXMAN_R8G8B8X8 => Some(wl_shm::Format::Xrgb8888),
+        PIXMAN_A8R8G8B8 | PIXMAN_A8B8G8R8 | PIXMAN_B8G8R8A8 | PIXMAN_R8G8B8A8 => {
+            Some(wl_shm::Format::Argb8888)
+        }
+        PIXMAN_X8R8G8B8 | PIXMAN_X8B8G8R8 | PIXMAN_B8G8R8X8 | PIXMAN_R8G8B8X8 => {
+            Some(wl_shm::Format::Xrgb8888)
+        }
         _ => None,
     }
 }
@@ -476,29 +480,16 @@ fn swizzle_row(format: u32, source: &[u8], destination: &mut [u8]) {
         .iter()
         .zip(destination.as_chunks_mut::<4>().0.iter_mut())
     {
-        match format {
-            PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 => {
-                destination[0] = source[3];
-                destination[1] = source[2];
-                destination[2] = source[1];
-                destination[3] = if format == PIXMAN_B8G8R8A8 {
-                    source[0]
-                } else {
-                    0xff
-                };
-            }
-            PIXMAN_R8G8B8X8 | PIXMAN_R8G8B8A8 => {
-                destination[0] = source[1];
-                destination[1] = source[2];
-                destination[2] = source[3];
-                destination[3] = if format == PIXMAN_R8G8B8A8 {
-                    source[0]
-                } else {
-                    0xff
-                };
-            }
-            _ => destination.copy_from_slice(source),
-        }
+        let [first, second, third, fourth] = *source;
+        *destination = match format {
+            PIXMAN_X8B8G8R8 => [third, second, first, 0xff],
+            PIXMAN_A8B8G8R8 => [third, second, first, fourth],
+            PIXMAN_B8G8R8X8 => [fourth, third, second, 0xff],
+            PIXMAN_B8G8R8A8 => [fourth, third, second, first],
+            PIXMAN_R8G8B8X8 => [second, third, fourth, 0xff],
+            PIXMAN_R8G8B8A8 => [second, third, fourth, first],
+            _ => *source,
+        };
     }
 }
 
@@ -567,12 +558,30 @@ mod tests {
         assert_eq!(clamp_damage((0, 0, 0, 1), 64, 32), None);
     }
 
+    /// One pixel of red 1, green 2, blue 3, and alpha 4, as pixman's `PIXMAN_FORMAT` codes each
+    /// order of the channels and lays it out in memory.
     #[test]
-    fn inline_copy_swizzles_bgrx_and_preserves_alpha() {
-        let source = [0x80, 0x11, 0x22, 0x33];
-        let mut destination = [0_u8; 8];
-        blit_rows(PIXMAN_B8G8R8A8, &source, 4, &mut destination, 8, 1, 0, 1, 1);
-        assert_eq!(&destination[4..], &[0x33, 0x22, 0x11, 0x80]);
+    fn every_order_of_the_channels_arrives_in_its_own_colors() {
+        let code = |order: u32, alpha: u32| 32 << 24 | order << 16 | alpha << 12 | 0x888;
+        for (order, pixel) in [
+            (2, [3, 2, 1, 4]), // ARGB
+            (3, [1, 2, 3, 4]), // ABGR
+            (8, [4, 1, 2, 3]), // BGRA
+            (9, [4, 3, 2, 1]), // RGBA
+        ] {
+            for (alpha, wl_format) in [(0, wl_shm::Format::Xrgb8888), (8, wl_shm::Format::Argb8888)]
+            {
+                let format = code(order, alpha);
+                assert!(crate::event::is_supported_inline_format(format));
+                assert_eq!(inline_wl_format(format), Some(wl_format), "{format:#x}");
+                let mut destination = [0_u8; 8];
+                blit_rows(format, &pixel, 4, &mut destination, 8, 1, 0, 1, 1);
+                assert_eq!(destination[4..7], [3, 2, 1], "{format:#x}");
+                if alpha > 0 {
+                    assert_eq!(destination[7], 4, "{format:#x}");
+                }
+            }
+        }
     }
 
     #[test]

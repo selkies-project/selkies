@@ -1,0 +1,39 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "selkies-client"
+description = "Standalone native Selkies client executable combining the application shell, streaming core, Sealskin launcher, credential vault, MIME/URL handler, and pure-Rust UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "selkies-client"
+path = "src/main.rs"
+
+# What Android loads in place of the program, empty elsewhere
+[lib]
+name = "selkies_client"
+crate-type = ["cdylib"]
+
+[dependencies]
+selkies-app = { path = "../selkies-app" }
+selkies-client-core = { path = "../selkies-client-core" }
+selkies-sealskin = { path = "../selkies-sealskin" }
+selkies-ui = { path = "../selkies-ui" }
+log = { version = "0.4", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }

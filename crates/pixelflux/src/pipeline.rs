@@ -313,6 +313,21 @@ impl StripeState {
         }
     }
 
+    /// A still region's frame came out as a key frame, coded at the rate control's own quality,
+    /// whoever asked for it or none did (x264 codes one where no frame its consumers hold is left
+    /// to predict from). It replaced the picture the cleanup had refined, so a cleanup running
+    /// through the rate control has its whole time again and has spent nothing, and one that ended
+    /// is due again. The cleanup's own first frame starts it no differently.
+    pub fn key_coded(&mut self, kbps: i32) {
+        if self.h264_burst_frames_remaining > 0 && self.cleanup_fps > 0.0 && self.sweep.is_none() {
+            self.begin_cleanup(self.cleanup_frames, kbps, self.cleanup_fps, false);
+            self.idle_frames = 0;
+            self.fine_frames = 0;
+        } else {
+            self.lost_frame();
+        }
+    }
+
     /// The stream's constant rate rose to `kbps` (`X11Pipeline::update_rate`). A cleanup through
     /// the rate control has its whole time again at `CLEANUP_RATE_RISE` times the lowest rate it
     /// came to: one still running goes on for as long, and one that ended runs again on the region's
@@ -738,6 +753,15 @@ pub fn paint_over_improves(settings: &CaptureSettings, encoder: EncoderQuality) 
         }
 }
 
+/// Whether the path has room for a cleanup frame now (`CaptureSettings::cleanup_room`), of a frame's
+/// budget, or of what the last frame came to, `bytes`, where that is less: asked for a whole
+/// budget, a path waits for room most of these frames do not need.
+pub fn cleanup_room(settings: &CaptureSettings, bytes: usize) -> bool {
+    let budget = frame_budget(settings.video_bitrate_kbps, settings.target_fps) as usize;
+    let len = if bytes > 0 { bytes.min(budget) } else { budget };
+    settings.cleanup_room.takes(len)
+}
+
 /// Outcome of the full-frame send decision produced by `decide_hw_fullframe`.
 pub struct HwFrameDecision {
     pub send: bool,
@@ -771,6 +795,24 @@ pub struct HwFrameDecision {
 }
 
 impl HwFrameDecision {
+    /// A frame that sends nothing.
+    fn idle(settings: &CaptureSettings) -> Self {
+        Self {
+            send: false,
+            force_idr: false,
+            target_qp: settings.video_crf as u32,
+            hold_qp: None,
+            hold_band: None,
+            hold_change: None,
+            measure: false,
+            cap: None,
+            refine: None,
+            constant: None,
+            refresh: None,
+            defer: None,
+        }
+    }
+
     /// The quality the whole frame is coded at in place of the session's `normal` one: a
     /// quantizer held for it, or a constant quality's paint-over one.
     pub(crate) fn cleanup_quality(&self, normal: u32) -> Option<u32> {
@@ -1028,6 +1070,15 @@ pub fn refinement_coded(
     if d.send && bytes > 0 {
         st.ledger.predicted(coded_as.0, coded_as.1);
         st.ledger.coded(capped, d.force_idr);
+        // One held at the cleanup's quality, which a session that reopens to hold it codes as a key
+        // frame, is the cleanup's own.
+        if settings.video_cbr_mode
+            && !d.force_idr
+            && d.hold_qp.is_none()
+            && coded_as.1 == Reference::None
+        {
+            st.key_coded(settings.video_bitrate_kbps);
+        }
         if let Some(plan) = d.refresh.as_ref().filter(|_| !capped) {
             // The last owed block refreshed, the cleanup the peak spent falls due again: its
             // frames refine the picture the refresh brought to the paint-over quality further,
@@ -1256,6 +1307,27 @@ pub fn decide_hw_fullframe(
         damage.is_motion(),
     );
     let recovery_idr = requested_idr || scheduled;
+    // A frame of a cleanup through the rate control the path has no room for waits for it, the
+    // cleanup standing where it was.
+    if settings.video_cbr_mode
+        && encoder.converges()
+        && !damage.is_dirty()
+        && !recovery_idr
+        && !is_animated
+        && !settings.video_streaming_mode
+        && (st.h264_burst_frames_remaining > 0
+            || st.sweep.is_some()
+            || cleanup_pending(
+                st,
+                settings.paint_over_trigger(),
+                refresh_start(settings.paint_over_trigger(), true),
+                paint_over_improves(settings, encoder),
+                encoder.ends_on_key,
+            ))
+        && !cleanup_room(settings, encoder.bytes.unwrap_or(0))
+    {
+        return HwFrameDecision::idle(settings);
+    }
     let d = if settings.video_cbr_mode {
         decide_constant_rate(
             st,
@@ -1286,7 +1358,6 @@ fn decide_constant_rate(
     recovery_idr: bool,
     encoder: EncoderQuality,
 ) -> HwFrameDecision {
-    let normal_qp = settings.video_crf as u32;
     let paint_qp = settings.video_paintover_crf as u32;
     let burst = settings.video_paintover_burst_frames;
     let improves = paint_over_improves(settings, encoder);
@@ -1325,20 +1396,7 @@ fn decide_constant_rate(
         Cleanup::Key => Some(paint_qp),
         _ => None,
     };
-    let mut d = HwFrameDecision {
-        send: false,
-        force_idr: false,
-        target_qp: normal_qp,
-        hold_qp: None,
-        hold_band: None,
-        hold_change: None,
-        measure: false,
-        cap: None,
-        refine: None,
-        constant: None,
-        refresh: None,
-        defer: None,
-    };
+    let mut d = HwFrameDecision::idle(settings);
     // What the last band came to, of a frame that held a change beside it by what each was to.
     if encoder.coarse_pass > 0 {
         let held = encoder.band.unwrap_or(0) as f64;
@@ -2593,9 +2651,13 @@ impl X11Pipeline {
     }
 
     /// Apply live per-frame tunables (quality, paint-over, streaming mode, keyframe
-    /// cadence); every encoder re-reads them from the settings on the next process().
+    /// cadence); every encoder re-reads them from the settings on the next process(), but for a
+    /// hardware session's reference depth (`FrameEncoder::deepen_references`).
     pub fn update_tunables(&mut self, t: &crate::LiveTunables) {
         t.apply_to(&mut self.settings);
+        if let Some(enc) = self.hw.as_mut() {
+            enc.deepen_references(&self.settings);
+        }
     }
 
     /// Encode one host-ARGB frame and return the encoded stripes.
@@ -3924,6 +3986,149 @@ mod tests {
             !still(&mut st, &s, 200).is_empty(),
             "and the next rise is judged against the rate it ran at"
         );
+    }
+
+    /// A frame of a running cleanup the path has no room for is neither coded nor counted, and one
+    /// that changed or was asked for goes all the same.
+    #[test]
+    fn a_cleanup_waits_for_room_on_the_path() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let room = std::sync::Arc::new(AtomicBool::new(true));
+        let asked = room.clone();
+        let s = CaptureSettings {
+            cleanup_room: crate::CleanupRoom::new(move |_| asked.load(Ordering::Relaxed)),
+            ..hw_settings()
+        };
+        let mut st = StripeState::default();
+        let mut frame = 0u16;
+        let mut go = |st: &mut StripeState, damage: Damage, asked: bool| {
+            frame += 1;
+            let encoder = refining(&s, u32::from(frame));
+            decide_hw_fullframe(st, &s, frame, damage, false, asked, encoder)
+        };
+        go(&mut st, Damage::Area(1.0), false);
+        assert!(go(&mut st, Damage::None, false).send, "the cleanup starts");
+        assert!(go(&mut st, Damage::None, false).send);
+        let left = st.h264_burst_frames_remaining;
+        let spent = st.cleanup_kbit;
+        room.store(false, Ordering::Relaxed);
+        for _ in 0..300 {
+            assert!(!go(&mut st, Damage::None, false).send, "no room, no frame");
+        }
+        assert_eq!(st.h264_burst_frames_remaining, left, "nor any of its time");
+        assert_eq!(st.cleanup_kbit, spent);
+        assert!(
+            go(&mut st, Damage::None, true).force_idr,
+            "a key frame asked for goes"
+        );
+        assert!(go(&mut st, Damage::Area(1.0), false).send, "and a change");
+        assert!(
+            !go(&mut st, Damage::None, false).send,
+            "the next cleanup waits too"
+        );
+        room.store(true, Ordering::Relaxed);
+        assert!(
+            go(&mut st, Damage::None, false).send,
+            "and starts with the room"
+        );
+    }
+
+    /// Room is asked for what the last frame came to, and for no more than a frame's budget.
+    #[test]
+    fn room_is_asked_for_no_more_than_a_frame_needs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let len = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = len.clone();
+        let s = CaptureSettings {
+            video_bitrate_kbps: 4800,
+            cleanup_room: crate::CleanupRoom::new(move |bytes| {
+                asked.store(bytes, Ordering::Relaxed);
+                true
+            }),
+            ..hw_settings()
+        };
+        for (last, want) in [(0, 10_000), (900, 900), (60_000, 10_000)] {
+            assert!(cleanup_room(&s, last));
+            assert_eq!(len.load(Ordering::Relaxed), want);
+        }
+    }
+
+    /// A key frame the encoder coded unasked replaced the refined picture: a running cleanup has
+    /// its whole time again and nothing spent, one that ended is due again.
+    #[test]
+    fn a_key_frame_starts_the_cleanup_anew() {
+        let mut st = StripeState::default();
+        st.begin_cleanup(1800, 8000, 60.0, false);
+        for _ in 0..1700 {
+            st.h264_burst_frames_remaining -= 1;
+            st.cleanup_frame(8000, 60.0);
+        }
+        st.key_coded(1000);
+        assert_eq!(
+            (
+                st.h264_burst_frames_remaining,
+                st.cleanup_kbit,
+                st.cleanup_kbps
+            ),
+            (1800, 0.0, 1000)
+        );
+        st.h264_burst_frames_remaining = 0;
+        st.paint_over_sent = true;
+        st.key_coded(1000);
+        assert!(!st.paint_over_sent, "the ended one is due again");
+    }
+
+    /// A key frame a hardware session coded unasked does so too, and one that is the cleanup's own
+    /// held frame does not, which would have it due without end.
+    #[test]
+    fn a_cleanups_own_key_frame_is_not_cleaned_up_again() {
+        let s = hw_settings();
+        for (hold, due) in [(None, true), (Some(10), false)] {
+            let mut st = StripeState {
+                paint_over_sent: true,
+                ..Default::default()
+            };
+            let d = HwFrameDecision {
+                send: true,
+                hold_qp: hold,
+                ..HwFrameDecision::idle(&s)
+            };
+            refinement_coded(
+                &mut st,
+                &s,
+                &d,
+                HOLDS,
+                (7, Reference::None),
+                100,
+                false,
+                false,
+            );
+            assert_eq!(!st.paint_over_sent, due);
+        }
+    }
+
+    /// What a cleanup spent on a picture a key frame replaced since does not count: one that then
+    /// ran out of its time at a cut rate runs again as the rate comes back.
+    #[test]
+    fn a_cleanup_behind_a_key_frame_runs_again_as_the_rate_comes_back() {
+        for (key, again) in [(true, true), (false, false)] {
+            let mut st = StripeState::default();
+            st.begin_cleanup(1800, 8000, 60.0, false);
+            let run = |st: &mut StripeState, frames: i32, kbps: i32| {
+                for _ in 0..frames {
+                    st.h264_burst_frames_remaining -= 1;
+                    st.cleanup_frame(kbps, 60.0);
+                }
+            };
+            run(&mut st, 1200, 8000);
+            if key {
+                st.key_coded(300);
+            }
+            let left = st.h264_burst_frames_remaining;
+            run(&mut st, left, 300);
+            st.rate_rose(8000);
+            assert_eq!(st.rate_rerun, again);
+        }
     }
 
     /// So is one that ended on a key frame (`EncoderQuality::ends_on_key`): at the rate it was

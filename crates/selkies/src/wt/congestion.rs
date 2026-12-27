@@ -19,11 +19,12 @@
 //!   [`QUEUE`] over the path's own, to what the path delivered in its own round trip and
 //!   [`ALLOWED`];
 //! - comes down to the same when a round lost more than [`LITTLE`] and even its least round trip
-//!   was [`LATE`]: a hop with little room drops before much of a queue can stand. Stray loss comes
-//!   with round trips as short as ever, and leaves the window growing;
-//! - comes down by [`LOSS_CUT`] when two rounds in a row lost more than [`LOSS`] of what they
-//!   sent, WebRTC's line between a lossy path and a full one, since a hop that drops rather than
-//!   queues shows no delay;
+//!   was [`LATE`]: a hop with little room drops before much of a queue can stand. Loss that stays
+//!   over [`LOSS`] for seconds does not come of that. Stray loss comes with round trips as short as
+//!   ever, and leaves the window growing;
+//! - gives way to a rate ([`Even`]) when two rounds in a row lost more than [`LOSS`] of what they
+//!   sent, WebRTC's line between a lossy path and a full one, on a path that showed no queue for
+//!   [`LOOK_AGAIN`]: a hop that drops rather than queues shows no delay;
 //! - gives up an eighth in a round whose packets a hop marked (ECN), which says full with no loss;
 //! - stays where it is while the stream does not fill it and nothing stands.
 //!
@@ -42,8 +43,30 @@
 //! it goes on from where it was if the queue is still another's; the share is over once the queue is
 //! gone.
 //!
-//! A delay that stood on while the window came down, and then is gone at once, was no queue: a
-//! radio's comes and goes so, and what was yielded to it comes back.
+//! A stream that has less in flight than a cut would leave its share made none of the queue with
+//! the rest: the share is kept through a little loss, and not looked at again. More than [`LOSS`]
+//! has any share give way, from what was in flight. The display's steer is told how long the
+//! other's queue stands ([`Path::others`]), or it would cut the rate for a queue that no cut of it
+//! shortens.
+//!
+//! A delay may come and go with no queue, as a radio's does, in less time than tells whose it is.
+//! So where a round of the last [`SWING_SPAN`] found the path with nothing queued, a delay of up to
+//! [`SWING`] leaves the window what that round brought across, and not what the delayed one did: a
+//! queue of the stream's own is as short after it. One that is gone though the window stayed was no
+//! queue. While such delays follow one another within twice that time, the window allows for them,
+//! and a packet on the longer way is late and not lost ([`Window::late`]). What was yielded to a
+//! longer one, which stood on while the window came down and then was gone at once, comes back.
+//!
+//! A hop that polices drops what comes faster than its rate, and so most of a frame whose packets
+//! come at once. A window does not hold them apart, so there the shards leave evenly
+//! ([`Path::pace`]), at a little under what came across. The rate goes up again after a rest, which
+//! doubles as long as that only finds the same hop. A burst of stray loss fills two rounds as well,
+//! so the loss of the last seconds has to be over [`LOSS`] too, or over half of it where two thirds
+//! of the window went for it. And it is a trial: loss that is not down to half by two cuts, or
+//! stays for long, does not come of the rate. The path is a lossy one then, and has its window
+//! back, less [`LOSS_CUT`] for each two rounds in a row that lose too much; the next trial waits,
+//! twice as long each time. A delayed round where the path was seen clear a moment ago is no queue,
+//! and ends no such rate.
 //!
 //! The path's own round trip is the least of the last [`FLOOR_SPAN`] to twice that, so a longer
 //! route becomes the path's own within that time.
@@ -103,8 +126,18 @@ const SHARE_PACE: f64 = 0.4;
 const MARK_CUT: f64 = 0.875;
 /// The share of a round lost past which it counts as congestion.
 const LOSS: f64 = 0.10;
-/// What two such rounds leave of the window.
+/// What two such rounds leave of the window where the rate is not what loses.
 const LOSS_CUT: f64 = 0.7;
+/// The share of what came across that a path which drops is sent, and the packets sent at a new
+/// rate that tell whether the loss went with it.
+const EVEN_SHARE: f64 = 0.9;
+const TELLS: u64 = 60;
+/// The longest a path found to lose at any rate is taken for one.
+const STRAY_MOST: Duration = Duration::from_secs(80);
+/// The longest delay that may be a swing of the path's own, and half the time for which a path that
+/// had nothing queued is remembered to.
+const SWING: Duration = Duration::from_millis(100);
+const SWING_SPAN: Duration = Duration::from_millis(500);
 /// How long the loss a path showed is told of ([`Path::loss`]).
 const LOSS_MEMORY: Duration = Duration::from_secs(3);
 /// The least a round is watched for: shorter, a path of a millisecond would be judged by a packet.
@@ -128,6 +161,14 @@ pub struct Path {
     loss: AtomicU64,
     /// Whether the page asked for a sign of life ([`Path::speak`]).
     asked: AtomicBool,
+    /// The bytes a second the shards leave evenly at, 0 where the window alone holds them, and
+    /// whether any waits for that ([`Path::hold`]).
+    pace: AtomicU64,
+    held: AtomicBool,
+    /// [`Path::carries`], 0 where it is not known.
+    carries: AtomicU64,
+    /// In microseconds, [`Path::others`].
+    others: AtomicU64,
     /// Woken when acknowledgments made room.
     pub room: Notify,
 }
@@ -143,6 +184,28 @@ impl Path {
     /// show it, a probe of QUIC's own, may be seconds off.
     pub fn speak(&self) {
         self.asked.store(true, Ordering::Relaxed);
+    }
+
+    /// The bytes a second the shards have to leave evenly at, on a path that drops what comes
+    /// faster.
+    pub fn pace(&self) -> Option<u64> {
+        Some(self.pace.load(Ordering::Relaxed)).filter(|pace| *pace > 0)
+    }
+
+    /// The pace once it was found to end the loss: what the path carries.
+    pub fn carries(&self) -> Option<u64> {
+        Some(self.carries.load(Ordering::Relaxed)).filter(|rate| *rate > 0)
+    }
+
+    /// Whether shards wait for [`Path::pace`]: QUIC has nothing to send then, though the stream
+    /// has.
+    pub fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::Relaxed);
+    }
+
+    /// How long a queue of another flow's stands on the path.
+    pub fn others(&self) -> Duration {
+        Duration::from_micros(self.others.load(Ordering::Relaxed))
     }
 
     /// The bytes that may be in flight.
@@ -180,6 +243,25 @@ impl Floor {
     }
 }
 
+/// The most of [`SWING_SPAN`] to twice that, forgotten in two halves.
+#[derive(Clone, Copy, Debug)]
+struct Best {
+    since: Instant,
+    now: f64,
+    before: f64,
+}
+
+impl Best {
+    fn take(&mut self, sample: Option<f64>, at: Instant) -> Option<f64> {
+        if at.saturating_duration_since(self.since) >= SWING_SPAN {
+            self.since = at;
+            self.before = std::mem::take(&mut self.now);
+        }
+        self.now = self.now.max(sample.unwrap_or(0.0));
+        Some(self.now.max(self.before)).filter(|best| *best > 0.0)
+    }
+}
+
 /// A queue that stands.
 #[derive(Clone, Copy, Debug)]
 struct Stands {
@@ -199,6 +281,31 @@ impl Stands {
             && 5 * self.last >= 4 * self.longest
             && 2 * now.saturating_duration_since(self.since) > 3 * self.longest
     }
+
+    /// Whether the window, `window` by then, stayed about where it was.
+    fn left_alone(&self, window: u64) -> bool {
+        10 * window >= 9 * self.before
+    }
+}
+
+/// A path sent to evenly, at a rate and not by a window: a hop on it drops what comes faster.
+#[derive(Clone, Copy, Debug)]
+struct Even {
+    /// The bytes a second, and what the window let through before.
+    rate: f64,
+    before: f64,
+    began: Instant,
+    /// When the rate last came down.
+    since: Instant,
+    /// The share lost over the seconds before.
+    usual: f64,
+    /// What was sent at that rate until it tells, and what of it was lost: the path's own loss,
+    /// which no rate cures.
+    sent: u64,
+    lost: u64,
+    /// Whether the loss stayed through the cut before, and whether there was one.
+    stayed: bool,
+    found: bool,
 }
 
 /// What a window on a path it shares goes by.
@@ -251,6 +358,19 @@ pub struct Window {
     full_at: Option<Instant>,
     /// Whether a hop marked a packet of the round.
     marked: bool,
+    /// The most a round brought a second of late with nothing queued.
+    best: Best,
+    /// How far the path's delay swings with no queue on it.
+    swing: Duration,
+    /// When a delay last went as it came, and how long it was.
+    swung: Option<(Instant, Duration)>,
+    even: Option<Even>,
+    /// When a round last found a queue, and when loss last did not go with the rate.
+    queued_at: Option<Instant>,
+    stray_at: Option<Instant>,
+    stray_for: Duration,
+    /// When loss first cut the window of late, and what it was before.
+    whole: Option<(Instant, u64)>,
     stands: Option<Stands>,
     share: Option<Share>,
     /// When a step up last brought nothing, and how long none is tried again.
@@ -285,6 +405,18 @@ impl Window {
             lost_at: None,
             full_at: None,
             marked: false,
+            best: Best {
+                since: now,
+                now: 0.0,
+                before: 0.0,
+            },
+            swing: Duration::ZERO,
+            swung: None,
+            even: None,
+            queued_at: None,
+            stray_at: None,
+            stray_for: LOOK_AGAIN,
+            whole: None,
             stands: None,
             share: None,
             alone_at: None,
@@ -298,6 +430,27 @@ impl Window {
 
     fn tell(&self) {
         self.path.window.store(self.bytes, Ordering::Relaxed);
+    }
+
+    /// Tell the rest of the link what a round found, `over` how far its least round trip stood over
+    /// the path's own.
+    fn tell_round(&self, over: Duration) {
+        let pace = self.even.map_or(0, |even| even.rate as u64);
+        let others = self.share.as_ref().map_or(0, |_| over.as_micros());
+        let others = u64::try_from(others).unwrap_or(u64::MAX);
+        let tested = (self.even).is_some_and(|even| even.sent >= TELLS * self.mtu && !even.stayed);
+        self.path.pace.store(pace, Ordering::Relaxed);
+        (self.path.carries).store(if tested { pace } else { 0 }, Ordering::Relaxed);
+        self.path.others.store(others, Ordering::Relaxed);
+    }
+
+    /// How long after it was sent a packet may be on its way still, behind a delay that swings, and
+    /// is not lost; zero on any other path.
+    fn late(&self) -> Duration {
+        if self.swing.is_zero() {
+            return Duration::ZERO;
+        }
+        self.floor.now.unwrap_or_default() + self.swing + ALLOWED
     }
 
     fn set(&mut self, bytes: u64) {
@@ -331,39 +484,93 @@ impl Window {
         let over = least.saturating_sub(floor);
         let little = few || self.lost as f64 <= LITTLE * sent as f64;
         let brought = self.acked as f64 / took.as_secs_f64().max(0.001);
+        let swings =
+            |(at, _): &(Instant, Duration)| now.saturating_duration_since(*at) <= 2 * SWING_SPAN;
+        self.swung = self.swung.filter(swings);
+        // Behind delays known to swing, a round whose acknowledgments were held back is enough to
+        // see the path between them.
+        let clear = if self.swing.is_zero() {
+            over <= LATE
+        } else {
+            over <= QUEUE
+        };
+        if self.swung.is_none() {
+            if !std::mem::take(&mut self.swing).is_zero() {
+                // Nor was the path seen clear for as long.
+                (self.best.now, self.best.before) = (0.0, 0.0);
+            }
+        } else if !self.swing.is_zero() {
+            self.best.since = now;
+        }
+        let best = self
+            .best
+            .take(
+                (over <= ALLOWED && self.ran_out || clear).then_some(brought),
+                now,
+            )
+            .filter(|_| over <= SWING);
         if over <= QUEUE {
-            // One that held up, and is gone at once, was a delay of the path's: a radio's comes and
-            // goes so. What was yielded to it comes back.
             if let Some(stood) = self.stands.take()
                 && self.share.is_none()
-                && stood.held_up(now, self.bytes)
-                && self.lost_at.is_none_or(|at| at < stood.since)
             {
-                self.set(stood.before);
+                if stood.held_up(now, self.bytes) && self.lost_at.is_none_or(|at| at < stood.since)
+                {
+                    self.set(stood.before);
+                } else if over <= QUEUE
+                    && (!self.swing.is_zero() || !self.filled || stood.left_alone(self.bytes))
+                {
+                    let swung = stood.longest.saturating_sub(floor).min(SWING);
+                    // A lone one may be a key frame's queue.
+                    if let Some((_, last)) = self.swung.replace((now, swung)) {
+                        self.swing = swung.max(last);
+                    }
+                }
             }
             if let Some(share) = self.share.take() {
                 self.full_at = Some(now);
                 self.shared = Some((now, self.bytes, share));
             }
-        } else if self.share.is_none() && self.is_shared(now, least, over) {
-            self.share = Some(self.share_again(now, least));
+        } else {
+            if !little && best.is_none() {
+                self.queued_at = Some(now);
+            }
+            if self.share.is_none() && self.is_shared(now, least, over) {
+                self.share = Some(self.share_again(now, least));
+            }
         }
-        if let Some(share) = self.share.take() {
-            let gives_way = !little || self.marked;
-            self.share = self.shared(now, share, least, over, gives_way);
-        } else if over > QUEUE || !little && over > LATE || self.marked {
+        if let Some(mut share) = self.share.take() {
+            // A stream that has less in flight than a cut would leave made no queue with the rest.
+            let in_flight = sent as f64 / took.as_secs_f64().max(0.001) * least.as_secs_f64();
+            if lossy && self.lossy {
+                self.set(self.bytes.min(in_flight as u64));
+            }
+            let uses = self.filled && !self.ran_out || in_flight > SHARE_CUT * self.bytes as f64;
+            if !uses {
+                share.since = now;
+            }
+            let gives_way = !little && uses || self.marked;
+            self.share = self.shared(now, share, least, over, gives_way, uses);
+        } else if self.marked
+            || !(self.even.is_some() && best.is_some())
+                && (over > QUEUE && (self.filled || sent > FEW * self.mtu)
+                    || !little && over > LATE && self.path.loss() <= LOSS)
+        {
             self.starting = false;
             self.full_at = Some(now);
-            let drained = self
-                .drained_at
-                .is_some_and(|at| now.saturating_duration_since(at) < DRAIN_EVERY);
+            self.even = None;
+            // A path that showed its own round trip of late has nothing to let go for it.
+            let drained = best.is_some()
+                || self
+                    .drained_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < DRAIN_EVERY);
             let held = if drained {
                 floor + ALLOWED.max(floor / 8)
             } else {
                 self.drained_at = Some(now);
                 floor.mul_f64(DRAIN)
             };
-            let mut most = brought * held.as_secs_f64();
+            let carries = best.map_or(brought, |best| best.max(brought));
+            let mut most = carries * (held + self.swing).as_secs_f64();
             if !self.filled {
                 most = most.max(self.bytes as f64 * UNFILLED_CUT);
             }
@@ -371,9 +578,35 @@ impl Window {
                 most = most.min(self.bytes as f64 * MARK_CUT);
             }
             self.set(self.bytes.min(most as u64));
+        } else if let Some(even) = self.even.take() {
+            self.even = self.evenly(now, even, floor, little, brought);
         } else if lossy && self.lossy {
             self.starting = false;
-            self.set((self.bytes as f64 * LOSS_CUT) as u64);
+            let lately = |at: Option<Instant>| {
+                at.is_some_and(|at| now.saturating_duration_since(at) <= LOOK_AGAIN)
+            };
+            let whole = self.whole.filter(|(at, _)| lately(Some(*at)));
+            let (_, whole) = *self.whole.insert(whole.unwrap_or((now, self.bytes)));
+            // One that loses less at random leaves more of the window.
+            let loss = self.path.loss();
+            let steady = loss > LOSS || loss > LOSS / 2.0 && 3 * self.bytes < whole;
+            if !steady || self.strays(now) || lately(self.queued_at) {
+                self.set((self.bytes as f64 * LOSS_CUT) as u64);
+            } else {
+                let let_through = whole as f64 / floor.as_secs_f64().max(0.001);
+                let even = Even {
+                    rate: let_through,
+                    before: let_through,
+                    began: now,
+                    since: now,
+                    usual: loss,
+                    sent: TELLS * self.mtu,
+                    lost: 0,
+                    stayed: false,
+                    found: false,
+                };
+                self.even = self.evenly(now, even, floor, little, brought);
+            }
         } else if self.filled && !lossy && !self.starting {
             let calm = self
                 .full_at
@@ -383,6 +616,7 @@ impl Window {
             let step = self.bytes as f64 * growth * rounds.min(4.0);
             self.set(self.bytes + step as u64);
         }
+        self.tell_round(over);
         self.lossy = lossy;
         self.round_from = now;
         self.least = None;
@@ -391,6 +625,95 @@ impl Window {
         self.filled = false;
         self.ran_out = false;
         self.marked = false;
+    }
+
+    /// Whether loss was lately found not to come of the rate.
+    fn strays(&self, now: Instant) -> bool {
+        (self.stray_at).is_some_and(|at| now.saturating_duration_since(at) <= self.stray_for)
+    }
+
+    /// Go back to the window: loss does not go with the rate, which is not tried again for a time
+    /// that doubles.
+    fn stray(&mut self, now: Instant, even: Even, floor: Duration) -> Option<Even> {
+        if self.stray_at.replace(now).is_some() {
+            self.stray_for = (2 * self.stray_for).min(STRAY_MOST);
+        }
+        (self.alone_at, self.rest) = (None, REST);
+        self.set((even.before * floor.as_secs_f64()) as u64);
+        None
+    }
+
+    /// Move the rate of a path sent to evenly at the end of a round that brought `brought` bytes a
+    /// second: `None` once it is back at what the window let through, and where the loss does not
+    /// go with the rate.
+    fn evenly(
+        &mut self,
+        now: Instant,
+        mut even: Even,
+        floor: Duration,
+        little: bool,
+        brought: f64,
+    ) -> Option<Even> {
+        let sent = self.acked + self.lost;
+        let took = now.saturating_duration_since(self.round_from);
+        let enough = TELLS * self.mtu;
+        let own = even.lost as f64 / even.sent.max(1) as f64;
+        let mut cuts = !little && self.lost as f64 > (LITTLE + 2.0 * own) * sent as f64;
+        if even.sent < enough {
+            // What was sent before the cut says nothing of it, and is told of as lost later.
+            if now.saturating_duration_since(even.since) > 2 * floor + took {
+                even.sent += sent;
+                even.lost += self.lost;
+            }
+            // Half of what is lost at any rate; that many are lost before all of them were sent.
+            cuts = even.lost as f64 > even.usual / 2.0 * even.sent.max(enough) as f64;
+            if even.sent < enough && !cuts {
+                return Some(even);
+            }
+            if cuts && even.stayed {
+                return self.stray(now, even, floor);
+            }
+            even.stayed = cuts;
+        }
+        let long = now.saturating_duration_since(even.began) > 2 * LOSS_MEMORY;
+        if long && self.path.loss() > LOSS / 2.0 {
+            return self.stray(now, even, floor);
+        }
+        if cuts {
+            // A round the stream did not fill tells of the stream.
+            let least = if self.filled { 0.0 } else { UNFILLED_CUT };
+            let floor_rate = (LEAST_PACKETS * self.mtu) as f64 / (floor + ALLOWED).as_secs_f64();
+            even.rate = even
+                .rate
+                .min((EVEN_SHARE * brought).max(least * even.rate))
+                .max(floor_rate);
+            even.since = now;
+            (even.sent, even.lost) = (0, 0);
+            if !even.found {
+                even.found = true;
+            } else if self.alone_at.replace(now).is_some() {
+                self.rest = (2 * self.rest).min(REST_MOST);
+            }
+        } else if self.filled && !self.rests(now) {
+            // What came across under the losses it was found by may be far less than it carries.
+            let growth = if self.alone_at.is_none() {
+                GROWTH
+            } else {
+                PROBE
+            };
+            let rounds = took.as_secs_f64() / floor.as_secs_f64().max(0.001);
+            even.rate *= 1.0 + growth * rounds;
+            if even.rate >= even.before {
+                (self.alone_at, self.rest) = (None, REST);
+                // What came across, and not what a stream that needs less never tried.
+                let used = brought.max(self.best.now).max(self.best.before);
+                self.set((even.rate.min(1.25 * used) * floor.as_secs_f64()) as u64);
+                return None;
+            }
+        }
+        // The rate holds the stream, and the window only what an outage leaves in flight.
+        self.set((2.0 * even.rate * (floor + ALLOWED).as_secs_f64()) as u64);
+        Some(even)
     }
 
     /// Whether the queue that stands, `least` the round's least round trip, is another flow's: it
@@ -404,6 +727,10 @@ impl Window {
         });
         stands.longest = stands.longest.max(least);
         stands.last = least;
+        // The window allows for as much as the delay swings: a queue of that may be its own.
+        if over <= self.swing + ALLOWED {
+            stands.since = now;
+        }
         let stands = *stands;
         // A share told what the hop carries at least: a queue this window could not have made
         // there is another's, whatever a step brought.
@@ -475,6 +802,7 @@ impl Window {
         trip: Duration,
         over: Duration,
         gives_way: bool,
+        uses: bool,
     ) -> Option<Share> {
         let mtu = self.mtu as f64;
         let bytes = self.bytes as f64;
@@ -534,7 +862,7 @@ impl Window {
             share.brought = brought;
             share.step = Step::Grow;
         }
-        if !self.filled || self.ran_out || over > SHARED_QUEUE {
+        if !uses || over > SHARED_QUEUE {
             return Some(share);
         }
         if share.lost.is_none() && self.rests(now) {
@@ -572,6 +900,7 @@ impl Window {
     /// A packet sent at `sent` was acknowledged.
     fn acknowledged(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool) {
         self.path.asked.store(false, Ordering::Relaxed);
+        let app_limited = app_limited && !self.path.held.load(Ordering::Relaxed);
         self.acked += bytes;
         let trip = now.saturating_duration_since(sent);
         self.least = Some(self.least.map_or(trip, |least| least.min(trip)));
@@ -605,6 +934,11 @@ impl Controller for Window {
         _largest: Option<u64>,
     ) {
         if let Some(least) = self.least {
+            // Another's queue is no part of the path's own round trip however long it stands, but
+            // for one that ends the growth of a share.
+            if self.share.is_some() && self.path.others() <= SHARED_QUEUE {
+                self.floor.since = now;
+            }
             let floor = self.floor.take(least, now);
             if now.saturating_duration_since(self.round_from) >= floor.max(ROUND_MIN) {
                 self.judge(now, floor);
@@ -615,11 +949,17 @@ impl Controller for Window {
 
     fn on_congestion_event(
         &mut self,
-        _now: Instant,
-        _sent: Instant,
+        now: Instant,
+        sent: Instant,
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        if lost_bytes > 0
+            && !is_persistent_congestion
+            && now.saturating_duration_since(sent) < self.late()
+        {
+            return;
+        }
         self.lost += lost_bytes;
         // quinn tells of a packet marked on its way (ECN) as a loss of nothing.
         self.marked |= lost_bytes == 0;
@@ -630,6 +970,9 @@ impl Controller for Window {
             (self.acked, self.lost) = (0, 0);
             self.share = None;
             self.stands = None;
+            self.even = None;
+            self.path.pace.store(0, Ordering::Relaxed);
+            self.path.carries.store(0, Ordering::Relaxed);
             self.set(0);
         }
     }
@@ -668,6 +1011,12 @@ mod tests {
 
     const MTU: u64 = 1200;
 
+    /// The next of a row of numbers that look like dice.
+    fn roll(dice: u64) -> u64 {
+        dice.wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407)
+    }
+
     /// A path of `rate` bytes a second and `delay` round trip under a window, its sender writing
     /// `offered` bytes a second in frames of a sixtieth, every `lose`th packet lost.
     struct Sim {
@@ -679,8 +1028,14 @@ mod tests {
         late: f64,
         offered: f64,
         lose: u64,
+        /// The share lost at random and how many in a row, whether it loses now, and the dice.
+        strays: Option<(f64, f64, bool, u64)>,
         free: Instant,
         out: VecDeque<(Instant, Instant, bool)>,
+        /// How many round trips after an answer would have come a loss is told, and those not told
+        /// yet: when they were sent, and when they are.
+        told: f64,
+        missed: VecDeque<(Instant, Instant)>,
         waiting: f64,
         packets: u64,
         queue: f64,
@@ -690,6 +1045,12 @@ mod tests {
         /// The queue in seconds past which the hop marks what comes.
         marks: f64,
         rival: Option<Cubic>,
+        /// Whether QUIC's pacing lets ten packets at most go at once, and what it has to go.
+        paced: Option<f64>,
+        /// The bytes a second a policer lets through, the most of them at once, and what it has.
+        police: Option<(f64, f64, f64)>,
+        /// What may go now of a stream sent evenly.
+        even: f64,
     }
 
     /// A download on the same hop: TCP's CUBIC (RFC 9438), or a window that never moves.
@@ -762,8 +1123,11 @@ mod tests {
                 late: 0.0,
                 offered,
                 lose,
+                strays: None,
                 free: now,
                 out: VecDeque::new(),
+                told: 0.0,
+                missed: VecDeque::new(),
                 waiting: 0.0,
                 packets: 0,
                 queue: 0.0,
@@ -771,27 +1135,79 @@ mod tests {
                 dropped: 0,
                 marks: f64::INFINITY,
                 rival: None,
+                paced: None,
+                police: None,
+                even: 0.0,
             }
+        }
+
+        /// Let a millisecond pass for what paces and polices.
+        fn fill(&mut self) {
+            if let Some(has) = &mut self.paced {
+                let trip = self.delay + self.queue;
+                let window = self.window.window() as f64;
+                let most = (window * 0.002 / trip).max(10.0 * MTU as f64);
+                *has = (*has + 1.25 * window * 0.001 / trip).min(most);
+            }
+            if let Some((rate, most, has)) = &mut self.police {
+                *has = (*has + *rate * 0.001).min(*most);
+            }
+            self.even = match self.window.path.pace() {
+                Some(pace) => (self.even + pace as f64 * 0.001).min(2.0 * MTU as f64),
+                None => f64::INFINITY,
+            };
         }
 
         /// Run for `seconds`, a millisecond a step; the most that stood unsent, in seconds of
         /// the offer, and the bytes delivered a second.
+        /// Whether a packet is lost at random.
+        fn strays(&mut self) -> bool {
+            let Some((share, row, loses, dice)) = &mut self.strays else {
+                return false;
+            };
+            *dice = roll(*dice);
+            let odds = (*dice >> 33) as f64 / f64::from(1u32 << 31);
+            let turns = if *loses {
+                1.0 / *row
+            } else {
+                *share / (*row * (1.0 - *share))
+            };
+            if odds < turns {
+                *loses = !*loses;
+            }
+            *loses
+        }
+
         fn run(&mut self, seconds: f64) -> (f64, f64) {
             let (mut most, mut delivered) = (0f64, 0u64);
             for step in 0..(seconds * 1000.0) as u64 {
                 self.now += Duration::from_millis(1);
+                self.fill();
                 if step % 16 == 0 {
                     self.waiting += self.offered / 62.5;
                 }
                 let limited = self.waiting < MTU as f64;
                 while self.waiting >= MTU as f64
-                    && (self.out.len() as u64 + 1) * MTU <= self.window.window()
+                    && self.paced.is_none_or(|has| has >= MTU as f64)
+                    && self.even >= MTU as f64
+                    && (self.out.len() + self.missed.len() + 1) as u64 * MTU <= self.window.window()
                 {
                     self.waiting -= MTU as f64;
                     self.packets += 1;
-                    let full =
-                        self.free.saturating_duration_since(self.now).as_secs_f64() > self.holds;
-                    let lost = full || self.lose > 0 && self.packets.is_multiple_of(self.lose);
+                    self.even -= MTU as f64;
+                    if let Some(has) = &mut self.paced {
+                        *has -= MTU as f64;
+                    }
+                    let over = self.police.as_mut().is_some_and(|(.., has)| {
+                        let over = *has < MTU as f64;
+                        *has -= if over { 0.0 } else { MTU as f64 };
+                        over
+                    });
+                    let full = over
+                        || self.free.saturating_duration_since(self.now).as_secs_f64() > self.holds;
+                    let lost = full
+                        || self.strays()
+                        || self.lose > 0 && self.packets.is_multiple_of(self.lose);
                     let queued = self.free.saturating_duration_since(self.now);
                     if queued.as_secs_f64() > self.marks {
                         self.window
@@ -832,13 +1248,18 @@ mod tests {
                 {
                     let (sent, _, lost) = self.out.pop_front().unwrap();
                     if lost {
-                        self.window.on_congestion_event(self.now, sent, false, MTU);
-                        self.waiting += MTU as f64;
+                        let later = Duration::from_secs_f64(self.told * self.delay);
+                        self.missed.push_back((sent, self.now + later));
                     } else {
                         self.window.acknowledged(self.now, sent, MTU, limited);
                         delivered += MTU;
                         any = true;
                     }
+                }
+                while self.missed.front().is_some_and(|(_, at)| *at <= self.now) {
+                    let (sent, _) = self.missed.pop_front().unwrap();
+                    self.window.on_congestion_event(self.now, sent, false, MTU);
+                    self.waiting += MTU as f64;
                 }
                 if any {
                     self.window.on_end_acks(self.now, 0, limited, None);
@@ -1068,18 +1489,76 @@ mod tests {
         }
     }
 
+    /// One that comes and goes within a tenth of a second is gone before it tells whose it is, and
+    /// leaves the stream what it needs too, from the start on.
+    #[test]
+    fn a_path_whose_delay_jumps_carries_the_stream() {
+        for (delay, up, down) in [
+            (50.0, 80, 80),
+            (50.0, 120, 80),
+            (20.0, 80, 80),
+            (100.0, 80, 80),
+        ] {
+            let mut sim = Sim::new(12.5e6, delay, 1e6, 0);
+            sim.paced = Some(0.0);
+            let (mut got, mut waited) = (0.0, 0f64);
+            let each = f64::from(up + down) / 1000.0;
+            for i in 0..100 {
+                for (longer, ms) in [(60.0, up), (0.0, down)] {
+                    sim.delay = (delay + longer) / 1000.0;
+                    sim.waiting = sim.waiting.min(0.2 * sim.offered);
+                    let share = sim.run(f64::from(ms) / 1000.0).1 * f64::from(ms) / 1000.0;
+                    if i >= 20 {
+                        got += share;
+                        waited = waited.max(sim.waiting / sim.offered);
+                    }
+                }
+            }
+            let got = got / (80.0 * each * 1e6);
+            let jumps = format!("{delay} ms, {up} of {} ms longer", up + down);
+            assert!(got > 0.95, "{jumps}: {got:.2} of it");
+            assert!(waited < 0.1, "{jumps}: {waited:.2} s stood unsent");
+        }
+    }
+
+    /// Packets a longer way delivers after those sent later were not lost.
+    #[test]
+    fn a_packet_on_the_longer_way_is_late_and_not_lost() {
+        let mut sim = Sim::new(12.5e6, 50.0, 1e6, 0);
+        for i in 0..40 {
+            sim.delay = if i % 2 == 0 { 0.11 } else { 0.05 };
+            sim.run(0.08);
+        }
+        assert!(sim.window.late() > Duration::from_millis(110));
+        for (ago, lost) in [(70, false), (200, true)] {
+            let sent = sim.now.checked_sub(Duration::from_millis(ago)).unwrap();
+            sim.window.on_congestion_event(sim.now, sent, false, MTU);
+            assert_eq!(sim.window.lost > 0, lost, "{ago} ms after it was sent");
+        }
+        // The path keeps to one way again, and is filled: what is over it is a queue.
+        (sim.delay, sim.rate, sim.offered) = (0.05, 0.5e6, 2e6);
+        sim.run(5.0);
+        assert_eq!(sim.window.late(), Duration::ZERO);
+    }
+
     /// Behind a queue of more than half a second there is still some of the path for the stream.
     #[test]
     fn a_deep_queue_of_anothers_leaves_the_stream_some() {
-        let mut sim = Sim::new(0.75e6, 40.0, 1e6, 0);
-        sim.run(5.0);
-        sim.rival = Some(Cubic {
-            fixed: true,
-            bytes: 500e3,
-            ..Cubic::new()
-        });
-        sim.run(5.0);
-        let share = sim.run(40.0).1 / 0.75e6;
+        // What one size leaves is a matter of phase, from a twentieth to a third.
+        let sizes = (400_000..=600_000).step_by(5000);
+        let mut carried = 0.0;
+        for bytes in sizes.clone() {
+            let mut sim = Sim::new(0.75e6, 40.0, 1e6, 0);
+            sim.run(5.0);
+            sim.rival = Some(Cubic {
+                fixed: true,
+                bytes: f64::from(bytes),
+                ..Cubic::new()
+            });
+            sim.run(5.0);
+            carried += sim.run(40.0).1 / 0.75e6;
+        }
+        let share = carried / sizes.count() as f64;
         assert!(share > 0.2, "{share:.2} of it");
     }
 
@@ -1234,6 +1713,222 @@ mod tests {
         let before = sim.window.window();
         sim.lose = 4;
         sim.run(3.0);
-        assert!(sim.window.window() < before / 2);
+        let path = &sim.window.path;
+        let may = path.pace().map_or(path.window(), |pace| pace / 25);
+        assert!(may < before / 2);
+    }
+
+    /// A hop that polices is sent to evenly at what it lets through, however little of it at once,
+    /// so that next to nothing is lost.
+    #[test]
+    fn a_hop_that_polices_is_sent_what_it_lets_through() {
+        for (rate, delay, burst) in [
+            (0.75e6, 50.0, 3e3),
+            (0.75e6, 50.0, 16e3),
+            (0.75e6, 50.0, 64e3),
+            (0.375e6, 50.0, 3e3),
+            (0.75e6, 20.0, 16e3),
+            (0.75e6, 100.0, 16e3),
+        ] {
+            let mut sim = Sim::new(12.5e6, delay, 1.2e6, 0);
+            (sim.paced, sim.police) = (Some(0.0), Some((rate, burst, burst)));
+            sim.run(5.0);
+            let (packets, dropped) = (sim.packets, sim.dropped);
+            let mut got = 0.0;
+            for _ in 0..200 {
+                got += sim.run(0.1).1 / 200.0;
+                sim.waiting = sim.waiting.min(0.1 * sim.offered);
+            }
+            let lost = (sim.dropped - dropped) as f64 / (sim.packets - packets) as f64;
+            let hop = format!("{rate} at {delay} ms, {burst} at once");
+            assert!(got > 0.8 * rate, "{hop}: {:.2} of it", got / rate);
+            assert!(lost < 0.03, "{hop}: {:.1} % lost", 100.0 * lost);
+            assert!(sim.window.path.carries().is_some(), "{hop}: told");
+            // It is left as the hop lets everything through again.
+            sim.police = None;
+            sim.run(30.0);
+            assert!(
+                sim.run(3.0).1 > 0.95 * sim.offered,
+                "{hop}: let through again"
+            );
+            assert_eq!(sim.window.path.carries(), None, "{hop}: no ceiling left");
+        }
+    }
+
+    /// A delay that swings a little unevenly, under a stream whose own frames queue as well, keeps
+    /// it fed, and leaves no queue where the path narrows after.
+    #[test]
+    fn a_path_whose_delay_swings_unevenly_feeds_the_stream() {
+        for (rate, offered, up, down, late) in [
+            (2.5e6, 0.6e6, 80, 80, 0.03),
+            (2e6, 1.4e6, 80, 80, 0.03),
+            (1.75e6, 1e6, 80, 80, 0.03),
+            (1.5e6, 1e6, 70, 90, 0.02),
+        ] {
+            let mut sim = Sim::new(rate, 50.0, 20.0, 0);
+            (sim.holds, sim.late) = (0.2, late);
+            sim.run(3.0);
+            (sim.offered, sim.waiting) = (offered, 0.0);
+            let (mut starved, turns) = (0, 30_000 / (up + down));
+            for turn in 0..turns {
+                let mut across = 0.0;
+                for (over, time) in [(0.06, up), (0.0, down)] {
+                    sim.delay = 0.05 + over;
+                    let time = f64::from(time) / 1000.0;
+                    across += sim.run(time).1 * time;
+                }
+                sim.waiting = sim.waiting.min(0.1 * offered);
+                let due = offered * f64::from(up + down) / 1000.0;
+                starved += u32::from(turn > turns / 6 && across < due / 2.0);
+            }
+            assert!(
+                starved < 3,
+                "{rate} {up}/{down}: {starved} of {turns} turns"
+            );
+            sim.rate = 0.25e6;
+            sim.run(4.0);
+            assert!(
+                sim.queue < 0.1,
+                "{rate} {up}/{down}: {:.2} s stay",
+                sim.queue
+            );
+        }
+    }
+
+    /// A round delayed by a machine that is busy says of no queue on a hop that polices, and QUIC
+    /// tells of a loss a quarter of a round trip late, which the trial has to allow for.
+    #[test]
+    fn a_hop_that_polices_is_found_behind_stalls() {
+        for (rate, burst) in [(0.75e6, 3e3), (0.375e6, 3e3), (0.75e6, 16e3)] {
+            let shares = [1u64, 2, 3, 4, 5, 6, 7, 8].map(|seed| {
+                let mut sim = Sim::new(12.5e6, 50.0, 1e6, 0);
+                (sim.paced, sim.police) = (Some(0.0), Some((rate, burst, burst)));
+                sim.told = 0.35;
+                let (mut dice, mut got) = (seed * 7919, 0.0);
+                for turn in 0..240 {
+                    dice = roll(dice);
+                    let stalls = (dice >> 40).is_multiple_of(20);
+                    sim.delay = if stalls { 0.095 } else { 0.05 };
+                    let across = sim.run(0.112).1;
+                    sim.waiting = sim.waiting.min(0.3 * sim.offered);
+                    got += if turn < 60 {
+                        0.0
+                    } else {
+                        across / rate / 180.0
+                    };
+                }
+                got
+            });
+            let hop = format!("{rate}, {burst} at once: {shares:.2?} of it");
+            assert!(shares.iter().sum::<f64>() / 8.0 > 0.8, "{hop}");
+            assert!(shares.iter().all(|share| *share > 0.6), "{hop}");
+        }
+    }
+
+    /// A hop with next to no queue drops as a policer does. The window that follows the trial is
+    /// of what came across, and not of a rate that was never reached.
+    #[test]
+    fn the_window_after_a_trial_does_not_overrun_the_hop() {
+        let mut sim = Sim::new(2.5e6, 40.0, 4e6, 0);
+        (sim.holds, sim.told) = (0.008, 0.35);
+        sim.run(5.0);
+        let (packets, dropped) = (sim.packets, sim.dropped);
+        let delivered = sim.run(10.0).1;
+        let share = (sim.dropped - dropped) as f64 / (sim.packets - packets) as f64;
+        assert!(share < 0.08, "{:.1} % dropped", 100.0 * share);
+        assert!(delivered > 0.85 * 2.5e6, "{delivered:.0} B/s");
+    }
+
+    /// Loss that does not care for the rate is let go of once the trial has shown it.
+    #[test]
+    fn random_loss_is_let_go_of_after_the_trial() {
+        for (share, offered, least) in [(0.08, 0.6e6, 0.98), (0.10, 0.6e6, 0.9)] {
+            let (mut carried, mut held) = (0.0, 0);
+            for seed in 1..=20 {
+                let mut sim = Sim::new(12.5e6, 50.0, offered, 0);
+                sim.strays = Some((share, 1.0, false, seed * 7919));
+                sim.run(5.0);
+                for _ in 0..240 {
+                    carried += sim.run(0.112).1 / offered / 4800.0;
+                    sim.waiting = sim.waiting.min(0.3 * offered);
+                    held += u32::from(sim.window.path.pace().is_some());
+                }
+            }
+            assert!(carried > least, "{share} lost: {carried:.2} of it");
+            assert!(held < 400, "{share} lost: held {held} turns of 4800");
+        }
+    }
+
+    /// A burst of stray loss fills two rounds as a policer does, and says nothing of the rate.
+    #[test]
+    fn loss_that_comes_in_bursts_leaves_the_stream_its_rate() {
+        for (rate, share, row) in [
+            (12.5e6, 0.02, 5.0),
+            (12.5e6, 0.02, 10.0),
+            (2.5e6, 0.05, 5.0),
+            (2.5e6, 0.08, 1.0),
+        ] {
+            let mut carried = 0.0;
+            for seed in 1..=8 {
+                let mut sim = Sim::new(rate, 50.0, 1.2e6, 0);
+                sim.holds = 0.2;
+                sim.strays = Some((share, row, false, seed * 7919));
+                sim.run(3.0);
+                for _ in 0..200 {
+                    carried += sim.run(0.112).1 / 1.2e6 / 1600.0;
+                    sim.waiting = sim.waiting.min(0.4 * sim.offered);
+                }
+            }
+            assert!(
+                carried > 0.95,
+                "{share} in rows of {row}: {carried:.2} of it"
+            );
+        }
+    }
+
+    /// Loss that is the same at a lower rate does not come of the rate, which is tried now and then
+    /// and otherwise left alone.
+    #[test]
+    fn loss_that_stays_through_the_cuts_does_not_pace_the_stream() {
+        for lose in [6, 8] {
+            let mut sim = Sim::new(12.5e6, 50.0, 1e6, lose);
+            sim.paced = Some(0.0);
+            sim.run(5.0);
+            let paced = (0..200).filter(|_| {
+                sim.run(0.1);
+                sim.window.path.pace().is_some()
+            });
+            let paced = paced.count();
+            assert!(paced < 20, "one in {lose} lost: {paced} tenths of 20 s");
+        }
+    }
+
+    /// A stream that needs less than its share of a hop keeps it through the losses there, and the
+    /// display's steer is told whose the queue is.
+    #[test]
+    fn a_stream_that_needs_less_than_its_share_keeps_it() {
+        let mut sim = Sim::new(2.5e6, 50.0, 1e6, 0);
+        sim.run(5.0);
+        assert_eq!(sim.window.path.others(), Duration::ZERO);
+        sim.rival = Some(Cubic {
+            fixed: true,
+            bytes: 400e3,
+            ..Cubic::new()
+        });
+        sim.run(5.0);
+        let (mut least, mut known) = (f64::INFINITY, 0);
+        for _ in 0..30 {
+            // The other's bursts overflow the hop.
+            sim.lose = 15;
+            let got = 0.2 * sim.run(0.2).1;
+            sim.lose = 0;
+            least = least.min((got + 0.8 * sim.run(0.8).1) / sim.offered);
+            known += usize::from(sim.window.path.others() > Duration::from_millis(100));
+        }
+        assert!(least > 0.9, "{least:.2} of it in its worst second");
+        assert!(
+            known > 20,
+            "the queue known for another's in {known} seconds of 30"
+        );
     }
 }

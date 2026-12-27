@@ -3,10 +3,11 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Fuzzes the parsers of what a peer sends in selkies-rtc (rtp, sctp, sdp,
-# stun), pixelflux (sps, keyframe, vnc), and pcmflux (red), and of what the
-# server sends its helper and the gamepad driver on Windows (secure_desktop and
-# gamepad_driver in selkies) and a virtual machine's guest its agent's peer
-# (vm_agent there), with ClusterFuzzLite:
+# stun), pixelflux (sps, keyframe, midi, vnc), and pcmflux (red), of what the server
+# sends the native client (server_messages in selkies-client-core), of what it
+# sends its helper and the gamepad driver on Windows (secure_desktop and
+# gamepad_driver in selkies), and of what a virtual machine's guest sends its
+# agent's peer (vm_agent there), with ClusterFuzzLite:
 # changed code for five minutes on a pull request, and every fuzzer for an
 # hour a day, whose corpus is then pruned. Corpora and crashes are kept as artifacts.
 name: Fuzz
@@ -17,9 +18,13 @@ on:
       - "crates/selkies-rtc/Cargo.toml"
       - "crates/selkies-rtc/src/**"
       - "crates/selkies-rtc/vendor/**"
-      - "crates/selkies/src/wt/frame.rs"
+      - "crates/selkies-wt/src/**"
       - "crates/selkies/fuzz/**"
       - "crates/selkies-rtc/fuzz/**"
+      - "crates/selkies-client-core/src/rtc/messages.rs"
+      - "crates/selkies-client-core/src/types.rs"
+      - "crates/selkies-client-core/src/ws/protocol.rs"
+      - "crates/selkies-client-core/fuzz/**"
       - "crates/selkies/src/input/windows_queue.rs"
       - "crates/selkies/src/secure_desktop/**"
       - "crates/selkies-pads/src/**"
@@ -28,6 +33,7 @@ on:
       - "crates/pixelflux/src/encoders/bits.rs"
       - "crates/pixelflux/src/encoders/codec.rs"
       - "crates/pixelflux/src/encoders/sps.rs"
+      - "crates/pixelflux/src/midi/message.rs"
       - "crates/pixelflux/src/vnc/**"
       - "crates/pixelflux/fuzz/**"
       - "crates/pcmflux/src/red.rs"

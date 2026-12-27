@@ -9,10 +9,12 @@
  *
  * Publishes what the server's status says as `window.__SELKIES_STREAMING_MODE__`,
  * `window.__SELKIES_MODES__`, `window.__SELKIES_DUAL_MODE__`, `window.__SELKIES_UI_LAYOUT__`,
- * `window.__SELKIES_UI_LAYOUT_ALLOWED__`, and `window.__SELKIES_PELORUS__`
+ * `window.__SELKIES_UI_LAYOUT_ALLOWED__`, `window.__SELKIES_UI_RUST__`,
+ * `window.__SELKIES_UI_RUST_SHELL__`, `window.__SELKIES_UI_RUST_SHELL_ALLOWED__`, and `window.__SELKIES_PELORUS__`
  * (whether the server serves Pelorus, which decides whether its panel is
  * offered), waits for the runtime-served core script to have started, then
- * mounts the dashboard: the full `App` under `#root` for
+ * mounts the dashboard, the full `App` under `#root` with the Rust interface as
+ * its layout where the server chose it, for
  * the primary display and for any page holding a session token, whose role
  * and grants the server's verdict decides; without a token, only the floating
  * gamepad button for the `#player2` to `#player4` hashes, and nothing for
@@ -40,6 +42,9 @@ declare global {
     __SELKIES_DUAL_MODE__?: boolean;
     __SELKIES_UI_LAYOUT__?: string;
     __SELKIES_UI_LAYOUT_ALLOWED__?: string[];
+    __SELKIES_UI_RUST__?: boolean;
+    __SELKIES_UI_RUST_SHELL__?: string;
+    __SELKIES_UI_RUST_SHELL_ALLOWED__?: string[];
     __SELKIES_PELORUS__?: boolean;
     __SELKIES_STATUS__?: Promise<unknown>;
     __SELKIES_CORE_STARTED__?: boolean;
@@ -67,6 +72,11 @@ async function publishStatus(): Promise<void> {
   if (typeof data.ui_layout === 'string') window.__SELKIES_UI_LAYOUT__ = data.ui_layout;
   if (Array.isArray(data.ui_layout_allowed)) {
     window.__SELKIES_UI_LAYOUT_ALLOWED__ = data.ui_layout_allowed.filter((l): l is string => typeof l === 'string');
+  }
+  if (typeof data.ui_rust === 'boolean') window.__SELKIES_UI_RUST__ = data.ui_rust;
+  if (typeof data.ui_rust_shell === 'string') window.__SELKIES_UI_RUST_SHELL__ = data.ui_rust_shell;
+  if (Array.isArray(data.ui_rust_shell_allowed)) {
+    window.__SELKIES_UI_RUST_SHELL_ALLOWED__ = data.ui_rust_shell_allowed.filter((s): s is string => typeof s === 'string');
   }
   window.__SELKIES_PELORUS__ = data.pelorus === true;
 }
@@ -122,7 +132,15 @@ void (async () => {
       console.error("CRITICAL: Dashboard mount point #root not found. Primary dashboard will not render.");
       return;
     }
-    ReactDOM.createRoot(mount).render(<React.StrictMode><App dashboardRoot={dashboardRoot} /></React.StrictMode>);
+    const wanted = window.__SELKIES_UI_RUST__ === true;
+    // Loaded here alone, as every other page would carry its 150 kB; without it the usual dashboard stands in.
+    const rust = wanted ? await import('./rust-ui/interface').catch((err: unknown) => {
+      console.error('The Rust interface did not load:', err);
+      return null;
+    }) : null;
+    // Its canvas and its module are made once, which the double effects of strict mode would undo.
+    const app = <App dashboardRoot={dashboardRoot} interface={rust?.default} missesInterface={wanted && !rust} />;
+    ReactDOM.createRoot(mount).render(rust ? app : <React.StrictMode>{app}</React.StrictMode>);
   } else if (player) {
     const playerRoot = document.createElement('div');
     playerRoot.id = 'player-ui-root';
