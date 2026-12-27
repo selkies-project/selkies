@@ -271,7 +271,11 @@ impl X11Backend {
     /// # Errors
     /// Why the display cannot be used.
     pub fn connect() -> Result<X11Backend, String> {
-        let (conn, screen) = RustConnection::connect(None).map_err(|e| format!("{e}"))?;
+        Self::connect_display(None)
+    }
+
+    fn connect_display(display: Option<&str>) -> Result<X11Backend, String> {
+        let (conn, screen) = RustConnection::connect(display).map_err(|e| format!("{e}"))?;
         let setup = conn.setup().clone();
         let root_screen = &setup.roots[screen];
         let root = root_screen.root;
@@ -1873,11 +1877,15 @@ impl X11Backend {
             {
                 self.sync_desktops();
             } else if event.atom == u32::from(xproto::AtomEnum::RESOURCE_MANAGER) {
+                let old = [self.cursor_arrow, self.cursor_hand, self.cursor_drag];
                 let (arrow, hand, drag) = load_cursors(&self.conn, self.screen);
                 self.cursor_arrow = arrow;
                 self.cursor_hand = hand;
                 self.cursor_drag = drag;
                 self.apply_cursor();
+                for cursor in old.into_iter().flatten() {
+                    let _ = self.conn.free_cursor(cursor);
+                }
                 let scale = self.read_scale();
                 if scale != self.scale {
                     let was = self.scale;
@@ -2291,10 +2299,8 @@ fn set_fixed_geometry(conn: &RustConnection, window: xproto::Window, x: i32, y: 
     );
 }
 
-/// Loads the hand and drag cursors from the cursor theme at the size the
-/// session's resources name.  The arrow is never loaded: the windows inherit
-/// the root window's cursor for it, so it is always the one the window manager
-/// shows.
+/// Loads the arrow, hand, and drag cursors from the cursor theme at the size the
+/// session's resources name.
 fn load_cursors(
     conn: &RustConnection,
     screen: usize,
@@ -2312,13 +2318,16 @@ fn load_cursors(
     else {
         return (None, None, None);
     };
-    let hand = ["pointer", "hand2", "hand1"]
-        .iter()
-        .find_map(|n| handle.load_cursor(conn, n).ok().filter(|c| *c != x11rb::NONE));
-    let drag = ["dnd-move", "grabbing", "fleur", "move"]
-        .iter()
-        .find_map(|n| handle.load_cursor(conn, n).ok().filter(|c| *c != x11rb::NONE));
-    (None, hand, drag)
+    let load = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|n| handle.load_cursor(conn, n).ok().filter(|c| *c != x11rb::NONE))
+    };
+    (
+        load(&["default", "left_ptr"]),
+        load(&["pointer", "hand2", "hand1"]),
+        load(&["dnd-move", "grabbing", "fleur", "move"]),
+    )
 }
 
 /// Allocates an anonymous shared memory file of a size.
@@ -2707,5 +2716,120 @@ impl Drop for X11Backend {
         }
         let _ = self.screen;
         let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct Xvfb(Child);
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.0.id()) {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn lock_holder(number: u32) -> Option<i32> {
+        std::fs::read_to_string(format!("/tmp/.X{number}-lock"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    fn xvfb() -> (Xvfb, String) {
+        let held = |number| lock_holder(number).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+        for number in (160..250).filter(|n| !held(*n)).take(8) {
+            let display = format!(":{number}");
+            let child = Command::new("Xvfb")
+                .args([
+                    display.as_str(),
+                    "-screen",
+                    "0",
+                    "1024x768x24",
+                    "-noreset",
+                    "-nolisten",
+                    "tcp",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("Xvfb on PATH");
+            let mut server = Xvfb(child);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline && matches!(server.0.try_wait(), Ok(None)) {
+                if x11rb::connect(Some(&display)).is_ok() {
+                    if lock_holder(number) == i32::try_from(server.0.id()).ok() {
+                        return (server, display);
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        panic!("no display number from 160 yielded an Xvfb of this test's own");
+    }
+
+    #[test]
+    fn loads_arrow_cursor_and_reloads_on_resource_manager_without_scale_change() {
+        let (_server, display) = xvfb();
+        let (ctrl, screen) = RustConnection::connect(Some(&display)).expect("connect");
+        let root = ctrl.setup().roots[screen].root;
+        let set_resources = |dpi: u32, cursor_size: u32| {
+            ctrl.change_property8(
+                xproto::PropMode::REPLACE,
+                root,
+                xproto::AtomEnum::RESOURCE_MANAGER,
+                xproto::AtomEnum::STRING,
+                format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{cursor_size}\n").as_bytes(),
+            )
+            .expect("resources")
+            .check()
+            .expect("resources");
+        };
+
+        set_resources(120, 24);
+        let mut backend = X11Backend::connect_display(Some(&display)).expect("backend connect");
+        assert_eq!(backend.scale, 1);
+        let initial = (
+            backend.cursor_arrow.expect("arrow cursor loaded"),
+            backend.cursor_hand.expect("hand cursor loaded"),
+            backend.cursor_drag.expect("drag cursor loaded"),
+        );
+        assert_ne!(initial.0, x11rb::NONE);
+        assert_ne!(initial.1, x11rb::NONE);
+        assert_ne!(initial.2, x11rb::NONE);
+
+        set_resources(120, 48);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let _ = backend.dispatch(true).expect("dispatch");
+            if backend.cursor_arrow != Some(initial.0) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(backend.scale, 1);
+        assert_ne!(backend.cursor_arrow, Some(initial.0));
+        assert_ne!(backend.cursor_hand, Some(initial.1));
+        assert_ne!(backend.cursor_drag, Some(initial.2));
+        assert!(backend.cursor_arrow.is_some());
+        assert!(backend.cursor_hand.is_some());
+        assert!(backend.cursor_drag.is_some());
     }
 }

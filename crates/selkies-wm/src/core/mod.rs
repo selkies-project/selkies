@@ -706,12 +706,17 @@ impl Engine {
         &self.config.mousebinds
     }
 
-    /// The look the frames are drawn with.
     /// Whether a move or resize grab is in progress.
     pub fn grabbing(&self) -> bool {
         self.grab.is_some()
     }
 
+    /// The pointer cursor name the engine last asked for.
+    pub fn cursor(&self) -> &'static str {
+        self.cursor
+    }
+
+    /// The look the frames are drawn with.
     pub fn look(&self) -> &crate::theme::Look {
         &self.theme.look
     }
