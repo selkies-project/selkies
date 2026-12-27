@@ -50,6 +50,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Filter controls...",
         },
         presets: {
+            balanced: "Balanced",
+            balancedHint: "For everyday desktop work.",
+            cinema: "Cinema",
+            cinemaHint: "Smooth video in 10-bit color, for a fast connection.",
+            crisp: "Crisp",
+            crispHint: "Sharp text, and still pictures refined further.",
+            lowBandwidth: "Low Bandwidth",
+            lowBandwidthHint: "Fewer pictures and less data, for a slow connection.",
             title: "Presets",
         },
         recording: {
@@ -246,6 +254,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Filtrar controles...",
         },
         presets: {
+            balanced: "Equilibrado",
+            balancedHint: "Para el trabajo diario en el escritorio.",
+            cinema: "Cine",
+            cinemaHint: "Vídeo fluido en color de 10 bits, para una conexión rápida.",
+            crisp: "Nítido",
+            crispHint: "Texto nítido, y las imágenes fijas se refinan aún más.",
+            lowBandwidth: "Ancho de banda bajo",
+            lowBandwidthHint: "Menos imágenes y menos datos, para una conexión lenta.",
             title: "Preajustes",
         },
         recording: {
@@ -442,6 +458,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "筛选控制项...",
         },
         presets: {
+            balanced: "均衡",
+            balancedHint: "适合日常桌面工作。",
+            cinema: "影院",
+            cinemaHint: "流畅的 10 位色彩视频，适合高速连接。",
+            crisp: "清晰",
+            crispHint: "文字锐利，静止画面会进一步优化。",
+            lowBandwidth: "低带宽",
+            lowBandwidthHint: "帧数和数据量更少，适合慢速连接。",
             title: "预设",
         },
         recording: {
@@ -638,6 +662,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "篩選控制項...",
         },
         presets: {
+            balanced: "平衡",
+            balancedHint: "適合日常桌面工作。",
+            cinema: "影院",
+            cinemaHint: "流暢的 10 位元色彩影片，適合高速連線。",
+            crisp: "清晰",
+            crispHint: "文字銳利，靜止畫面會進一步最佳化。",
+            lowBandwidth: "低頻寬",
+            lowBandwidthHint: "畫面數與資料量較少，適合慢速連線。",
             title: "預設",
         },
         recording: {
@@ -834,6 +866,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "नियंत्रण फ़िल्टर करें...",
         },
         presets: {
+            balanced: "संतुलित",
+            balancedHint: "रोज़मर्रा के डेस्कटॉप काम के लिए।",
+            cinema: "सिनेमा",
+            cinemaHint: "तेज़ कनेक्शन के लिए 10-बिट रंग में सहज वीडियो।",
+            crisp: "स्पष्ट",
+            crispHint: "तीखा टेक्स्ट, और स्थिर चित्र और निखारे जाते हैं।",
+            lowBandwidth: "कम बैंडविड्थ",
+            lowBandwidthHint: "धीमे कनेक्शन के लिए कम फ़्रेम और कम डेटा।",
             title: "प्रीसेट",
         },
         recording: {
@@ -1030,6 +1070,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Filtrar controles...",
         },
         presets: {
+            balanced: "Equilibrado",
+            balancedHint: "Para o trabalho diário na área de trabalho.",
+            cinema: "Cinema",
+            cinemaHint: "Vídeo fluido em cores de 10 bits, para uma conexão rápida.",
+            crisp: "Nítido",
+            crispHint: "Texto nítido, e as imagens paradas são refinadas ainda mais.",
+            lowBandwidth: "Baixa largura de banda",
+            lowBandwidthHint: "Menos quadros e menos dados, para uma conexão lenta.",
             title: "Predefinições",
         },
         recording: {
@@ -1226,6 +1274,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Filtrer les contrôles...",
         },
         presets: {
+            balanced: "Équilibré",
+            balancedHint: "Pour le travail de bureau quotidien.",
+            cinema: "Cinéma",
+            cinemaHint: "Vidéo fluide en couleurs 10 bits, pour une connexion rapide.",
+            crisp: "Net",
+            crispHint: "Texte net, et les images fixes sont encore affinées.",
+            lowBandwidth: "Faible bande passante",
+            lowBandwidthHint: "Moins d’images et moins de données, pour une connexion lente.",
             title: "Préréglages",
         },
         recording: {
@@ -1422,6 +1478,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Фильтр элементов...",
         },
         presets: {
+            balanced: "Сбалансированный",
+            balancedHint: "Для повседневной работы за рабочим столом.",
+            cinema: "Кино",
+            cinemaHint: "Плавное видео с 10-битным цветом, для быстрого соединения.",
+            crisp: "Чёткий",
+            crispHint: "Чёткий текст, а неподвижное изображение дополнительно улучшается.",
+            lowBandwidth: "Низкая пропускная способность",
+            lowBandwidthHint: "Меньше кадров и данных, для медленного соединения.",
             title: "Пресеты",
         },
         recording: {
@@ -1618,6 +1682,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Steuerelemente filtern...",
         },
         presets: {
+            balanced: "Ausgewogen",
+            balancedHint: "Für die tägliche Arbeit am Desktop.",
+            cinema: "Kino",
+            cinemaHint: "Flüssiges Video in 10-Bit-Farbe, für eine schnelle Verbindung.",
+            crisp: "Scharf",
+            crispHint: "Scharfer Text, und stehende Bilder werden weiter verfeinert.",
+            lowBandwidth: "Geringe Bandbreite",
+            lowBandwidthHint: "Weniger Bilder und weniger Daten, für eine langsame Verbindung.",
             title: "Vorlagen",
         },
         recording: {
@@ -1814,6 +1886,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Denetimleri filtrele...",
         },
         presets: {
+            balanced: "Dengeli",
+            balancedHint: "Günlük masaüstü işleri için.",
+            cinema: "Sinema",
+            cinemaHint: "Hızlı bir bağlantı için 10 bit renkte akıcı video.",
+            crisp: "Keskin",
+            crispHint: "Keskin metin; duran görüntüler daha da iyileştirilir.",
+            lowBandwidth: "Düşük Bant Genişliği",
+            lowBandwidthHint: "Yavaş bir bağlantı için daha az kare ve daha az veri.",
             title: "Ön ayarlar",
         },
         recording: {
@@ -2010,6 +2090,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Filtra controlli...",
         },
         presets: {
+            balanced: "Bilanciato",
+            balancedHint: "Per il lavoro quotidiano sul desktop.",
+            cinema: "Cinema",
+            cinemaHint: "Video fluido a colori a 10 bit, per una connessione veloce.",
+            crisp: "Nitido",
+            crispHint: "Testo nitido, e le immagini ferme vengono affinate ulteriormente.",
+            lowBandwidth: "Banda ridotta",
+            lowBandwidthHint: "Meno fotogrammi e meno dati, per una connessione lenta.",
             title: "Preset",
         },
         recording: {
@@ -2206,6 +2294,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Bediening filteren...",
         },
         presets: {
+            balanced: "Gebalanceerd",
+            balancedHint: "Voor dagelijks werk op het bureaublad.",
+            cinema: "Bioscoop",
+            cinemaHint: "Vloeiende video in 10-bits kleur, voor een snelle verbinding.",
+            crisp: "Scherp",
+            crispHint: "Scherpe tekst, en stilstaande beelden worden verder verfijnd.",
+            lowBandwidth: "Lage bandbreedte",
+            lowBandwidthHint: "Minder beelden en minder gegevens, voor een trage verbinding.",
             title: "Voorinstellingen",
         },
         recording: {
@@ -2402,6 +2498,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "تصفية عناصر التحكم...",
         },
         presets: {
+            balanced: "متوازن",
+            balancedHint: "للعمل اليومي على سطح المكتب.",
+            cinema: "سينما",
+            cinemaHint: "فيديو سلس بألوان 10 بت، لاتصال سريع.",
+            crisp: "حاد",
+            crispHint: "نص حاد، مع تحسين إضافي للصور الثابتة.",
+            lowBandwidth: "نطاق ترددي منخفض",
+            lowBandwidthHint: "إطارات أقل وبيانات أقل، لاتصال بطيء.",
             title: "الإعدادات المسبقة",
         },
         recording: {
@@ -2598,6 +2702,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "컨트롤 필터...",
         },
         presets: {
+            balanced: "균형",
+            balancedHint: "일상적인 데스크톱 작업용입니다.",
+            cinema: "영화",
+            cinemaHint: "빠른 연결을 위한 10비트 색상의 부드러운 영상입니다.",
+            crisp: "선명",
+            crispHint: "선명한 글자, 정지 화면은 더 다듬어집니다.",
+            lowBandwidth: "낮은 대역폭",
+            lowBandwidthHint: "느린 연결을 위해 프레임과 데이터를 줄입니다.",
             title: "프리셋",
         },
         recording: {
@@ -2794,6 +2906,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "コントロールを検索...",
         },
         presets: {
+            balanced: "バランス",
+            balancedHint: "日常のデスクトップ作業向けです。",
+            cinema: "シネマ",
+            cinemaHint: "高速な接続向けの、10 ビットカラーの滑らかな動画です。",
+            crisp: "くっきり",
+            crispHint: "文字が鮮明で、静止した画面はさらに補正されます。",
+            lowBandwidth: "低帯域幅",
+            lowBandwidthHint: "低速な接続向けに、フレーム数とデータ量を抑えます。",
             title: "プリセット",
         },
         recording: {
@@ -2990,6 +3110,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Lọc điều khiển...",
         },
         presets: {
+            balanced: "Cân bằng",
+            balancedHint: "Cho công việc hằng ngày trên máy tính.",
+            cinema: "Điện ảnh",
+            cinemaHint: "Video mượt mà với màu 10 bit, cho kết nối nhanh.",
+            crisp: "Sắc nét",
+            crispHint: "Chữ sắc nét, hình tĩnh được tinh chỉnh thêm.",
+            lowBandwidth: "Băng thông thấp",
+            lowBandwidthHint: "Ít khung hình và ít dữ liệu hơn, cho kết nối chậm.",
             title: "Cài sẵn",
         },
         recording: {
@@ -3186,6 +3314,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "กรองการควบคุม...",
         },
         presets: {
+            balanced: "สมดุล",
+            balancedHint: "สำหรับงานเดสก์ท็อปในชีวิตประจำวัน",
+            cinema: "ภาพยนตร์",
+            cinemaHint: "วิดีโอลื่นไหลด้วยสี 10 บิต สำหรับการเชื่อมต่อที่เร็ว",
+            crisp: "คมชัด",
+            crispHint: "ตัวอักษรคมชัด และภาพนิ่งได้รับการปรับปรุงเพิ่มเติม",
+            lowBandwidth: "แบนด์วิดท์ต่ำ",
+            lowBandwidthHint: "เฟรมและข้อมูลน้อยลง สำหรับการเชื่อมต่อที่ช้า",
             title: "พรีเซ็ต",
         },
         recording: {
@@ -3382,6 +3518,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Salain ang mga kontrol...",
         },
         presets: {
+            balanced: "Balanse",
+            balancedHint: "Para sa araw-araw na gawain sa desktop.",
+            cinema: "Sine",
+            cinemaHint: "Maayos na video sa 10-bit na kulay, para sa mabilis na koneksyon.",
+            crisp: "Malinaw",
+            crispHint: "Malinaw na teksto, at lalo pang pinapaganda ang mga hindi gumagalaw na larawan.",
+            lowBandwidth: "Mababang Bandwidth",
+            lowBandwidthHint: "Mas kaunting frame at data, para sa mabagal na koneksyon.",
             title: "Mga Preset",
         },
         recording: {
@@ -3578,6 +3722,14 @@ export const clientTranslations: Record<string, Dictionary> = {
             placeholder: "Filtrer styring...",
         },
         presets: {
+            balanced: "Balanceret",
+            balancedHint: "Til dagligt arbejde på skrivebordet.",
+            cinema: "Biograf",
+            cinemaHint: "Flydende video i 10-bit farver, til en hurtig forbindelse.",
+            crisp: "Skarp",
+            crispHint: "Skarp tekst, og stillestående billeder forfines yderligere.",
+            lowBandwidth: "Lav båndbredde",
+            lowBandwidthHint: "Færre billeder og mindre data, til en langsom forbindelse.",
             title: "Forudindstillinger",
         },
         recording: {

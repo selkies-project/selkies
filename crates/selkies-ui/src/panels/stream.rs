@@ -178,10 +178,11 @@ pub(super) fn presets(make: &Make<'_>) -> Option<Node> {
     let mut picks = Vec::new();
     for preset in &make.s.presets.presets {
         let on = make.s.active_preset_id.as_ref() == Some(&preset.id);
+        let (label, hint) = preset.words(make.t);
         picks.push(
-            make.pick(format!("preset:{}", preset.id), clean(&preset.label), on)
+            make.pick(format!("preset:{}", preset.id), clean(label), on)
                 .with_sub(summary(preset))
-                .with_hint(clean(&preset.summary))
+                .with_hint(clean(hint))
                 .with_icon(match picks.len() % 4 {
                     0 => icon::SPARKLE,
                     1 => icon::SLIDERS,

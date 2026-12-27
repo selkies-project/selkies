@@ -22,6 +22,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{Locale, Translator};
+
 /// Supported schema version for serialized [`PresetCatalog`] files.
 pub const PRESET_CATALOG_VERSION: u32 = 1;
 
@@ -36,6 +38,22 @@ pub const MAX_PRESET_ID_LEN: usize = 64;
 
 /// Maximum length in Unicode scalar values for a preset display label.
 pub const MAX_PRESET_LABEL_LEN: usize = 64;
+
+/// The words of the built-in presets, by the preset's id: its label's key and its summary's.
+const PLACEHOLDER_WORDS: [(&str, &str, &str); 4] = [
+    ("placeholder_crisp", "presets.crisp", "presets.crispHint"),
+    (
+        "placeholder_balanced",
+        "presets.balanced",
+        "presets.balancedHint",
+    ),
+    (
+        "placeholder_low_bandwidth",
+        "presets.lowBandwidth",
+        "presets.lowBandwidthHint",
+    ),
+    ("placeholder_cinema", "presets.cinema", "presets.cinemaHint"),
+];
 
 /// Single streaming quality preset entry rendered in UI shells and applied by the host.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -67,6 +85,30 @@ pub struct QualityPreset {
     /// Whether 4:4:4 chroma subsampling is requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chroma_444: Option<bool>,
+}
+
+impl QualityPreset {
+    /// The label and the summary as shown in `t`'s language: a built-in preset's are translated,
+    /// and what an operator wrote is shown as written, also under a built-in one's id.
+    pub fn words(&self, t: Translator) -> (&str, &str) {
+        let Some((_, label, summary)) = PLACEHOLDER_WORDS.iter().find(|(id, ..)| *id == self.id)
+        else {
+            return (&self.label, &self.summary);
+        };
+        (
+            own_words(t, &self.label, label),
+            own_words(t, &self.summary, summary),
+        )
+    }
+}
+
+/// What `key` says in `t`'s language where `given` is its English, else `given`.
+fn own_words<'a>(t: Translator, given: &'a str, key: &'static str) -> &'a str {
+    if Translator::new(Locale::En).t(key) == given {
+        t.t(key)
+    } else {
+        given
+    }
 }
 
 /// Versioned collection of streaming quality presets.
@@ -191,8 +233,7 @@ impl PresetCatalog {
                 QualityPreset {
                     id: "placeholder_crisp".to_string(),
                     label: "Crisp".to_string(),
-                    summary: "Placeholder default: sharp text with paint-over refinement."
-                        .to_string(),
+                    summary: "Sharp text, and still pictures refined further.".to_string(),
                     video_bitrate_kbps: Some(12_000),
                     framerate: Some(60),
                     crf: Some(18),
@@ -204,8 +245,7 @@ impl PresetCatalog {
                 QualityPreset {
                     id: "placeholder_balanced".to_string(),
                     label: "Balanced".to_string(),
-                    summary: "Placeholder default: general desktop and interactive use."
-                        .to_string(),
+                    summary: "For everyday desktop work.".to_string(),
                     video_bitrate_kbps: Some(8_000),
                     framerate: Some(60),
                     crf: Some(25),
@@ -217,8 +257,7 @@ impl PresetCatalog {
                 QualityPreset {
                     id: "placeholder_low_bandwidth".to_string(),
                     label: "Low Bandwidth".to_string(),
-                    summary: "Placeholder default: reduced bitrate for constrained links."
-                        .to_string(),
+                    summary: "Fewer pictures and less data, for a slow connection.".to_string(),
                     video_bitrate_kbps: Some(2_500),
                     framerate: Some(30),
                     crf: Some(32),
@@ -230,7 +269,7 @@ impl PresetCatalog {
                 QualityPreset {
                     id: "placeholder_cinema".to_string(),
                     label: "Cinema".to_string(),
-                    summary: "Placeholder default: high-bitrate 10-bit motion quality.".to_string(),
+                    summary: "Smooth video in 10-bit color, for a fast connection.".to_string(),
                     video_bitrate_kbps: Some(20_000),
                     framerate: Some(60),
                     crf: Some(16),
@@ -348,6 +387,23 @@ mod tests {
         let json = serde_json::to_vec(&catalog).expect("serialize placeholders");
         let parsed = PresetCatalog::from_json_bytes(&json).expect("parse placeholders");
         assert_eq!(parsed, catalog);
+    }
+
+    #[test]
+    fn a_built_in_preset_is_named_in_the_language_shown_and_an_operators_as_written() {
+        let german = Translator::new(Locale::De);
+        for preset in PresetCatalog::placeholders().presets {
+            let english = (preset.label.as_str(), preset.summary.as_str());
+            assert_eq!(preset.words(Translator::new(Locale::En)), english);
+            let (label, summary) = preset.words(german);
+            assert_ne!(label, english.0, "{}", preset.id);
+            assert_ne!(summary, english.1, "{}", preset.id);
+            let theirs = QualityPreset {
+                label: "Balanced, for the lab".to_owned(),
+                ..preset.clone()
+            };
+            assert_eq!(theirs.words(german), ("Balanced, for the lab", summary));
+        }
     }
 
     #[test]

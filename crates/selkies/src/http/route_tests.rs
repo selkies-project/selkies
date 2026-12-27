@@ -4669,6 +4669,17 @@ async fn ui_presets_serves_placeholders_custom_file_and_safe_fallbacks() {
         .map(|p| p["id"].clone())
         .collect();
     assert_eq!(json!(ids), expected_placeholder_ids);
+    // The interface translates a built-in preset's words where they are its own English ones.
+    let words: serde_json::Value =
+        serde_json::from_str(include_str!("../../../selkies-ui/locales/en.json")).unwrap();
+    for (at, name) in ["crisp", "balanced", "lowBandwidth", "cinema"]
+        .iter()
+        .enumerate()
+    {
+        let preset = &body["presets"][at];
+        assert_eq!(preset["label"], words[format!("presets.{name}")]);
+        assert_eq!(preset["summary"], words[format!("presets.{name}Hint")]);
+    }
     app.stop().await;
 
     // Valid custom JSON file is served cleanly without leaking the filesystem path.

@@ -171,7 +171,7 @@ fn placeholder_preset_catalog() -> UiPresetCatalog {
             UiQualityPreset {
                 id: "placeholder_crisp".to_string(),
                 label: "Crisp".to_string(),
-                summary: "Placeholder default: sharp text with paint-over refinement.".to_string(),
+                summary: "Sharp text, and still pictures refined further.".to_string(),
                 video_bitrate_kbps: Some(12_000),
                 framerate: Some(60),
                 crf: Some(18),
@@ -183,7 +183,7 @@ fn placeholder_preset_catalog() -> UiPresetCatalog {
             UiQualityPreset {
                 id: "placeholder_balanced".to_string(),
                 label: "Balanced".to_string(),
-                summary: "Placeholder default: general desktop and interactive use.".to_string(),
+                summary: "For everyday desktop work.".to_string(),
                 video_bitrate_kbps: Some(8_000),
                 framerate: Some(60),
                 crf: Some(25),
@@ -195,7 +195,7 @@ fn placeholder_preset_catalog() -> UiPresetCatalog {
             UiQualityPreset {
                 id: "placeholder_low_bandwidth".to_string(),
                 label: "Low Bandwidth".to_string(),
-                summary: "Placeholder default: reduced bitrate for constrained links.".to_string(),
+                summary: "Fewer pictures and less data, for a slow connection.".to_string(),
                 video_bitrate_kbps: Some(2_500),
                 framerate: Some(30),
                 crf: Some(32),
@@ -207,7 +207,7 @@ fn placeholder_preset_catalog() -> UiPresetCatalog {
             UiQualityPreset {
                 id: "placeholder_cinema".to_string(),
                 label: "Cinema".to_string(),
-                summary: "Placeholder default: high-bitrate 10-bit motion quality.".to_string(),
+                summary: "Smooth video in 10-bit color, for a fast connection.".to_string(),
                 video_bitrate_kbps: Some(20_000),
                 framerate: Some(60),
                 crf: Some(16),

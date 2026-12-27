@@ -86,7 +86,7 @@ A native client streams over whichever transport the server is in the mode of, a
 
 Quality presets are read from a file through [`PresetCatalog`](https://github.com/selkies-project/selkies/blob/main/crates/selkies-ui/src/presets.rs):
 
-- **Placeholder defaults:** `PresetCatalog::placeholders()` provides four concise placeholder presets (`placeholder_crisp`, `placeholder_balanced`, `placeholder_low_bandwidth`, `placeholder_cinema`) used only when no external catalog path is configured.
+- **Placeholder defaults:** `PresetCatalog::placeholders()` provides four concise placeholder presets (`placeholder_crisp`, `placeholder_balanced`, `placeholder_low_bandwidth`, `placeholder_cinema`), named in the interface's language and used only when no external catalog path is configured.
 - **File override:** Operators point a server or client file path setting at a JSON catalog file loaded via `PresetCatalog::load_file`.
 - **Bounded, validated parsing:** `PresetCatalog::from_json_bytes` and `PresetCatalog::load_file` enforce `MAX_PRESET_FILE_BYTES` (256 KiB via metadata check and capped `Read::take`), `MAX_PRESETS` (32), schema `version == 1`, unique ASCII `[a-zA-Z0-9_-]` identifiers up to 64 characters, and non-empty labels up to 64 characters.
 - **Settings precedence:** Effective stream parameters follow `SettingPrecedence` from highest to lowest: `Locked`, `ExplicitClient`, `ServerOverride`, `Conditional`, and `ServerDefault`.
