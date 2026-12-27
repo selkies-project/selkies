@@ -62,6 +62,8 @@ struct Stand {
     /// Keep a pool's file for each buffer made from it, even after the pool goes away.
     files: HashMap<ObjectId, Arc<File>>,
     shown: Option<(wl_buffer::WlBuffer, Arc<File>)>,
+    /// The toplevel index of each commit with a buffer, in order.
+    paints: Vec<usize>,
     pool_size: i32,
     outputs: Vec<wl_output::WlOutput>,
     /// The last viewport source: `(x, y, width, height)`.
@@ -384,6 +386,79 @@ async fn a_guest_flipping_faster_than_imports_finish_is_still_shown() {
     }
     let shown = rig.on_host(|stand, _| stand.frames).await;
     assert!(shown >= 10, "{shown} of 50 flips were shown");
+}
+
+/// All four files stay with the compositor while the guest draws on both screens.
+/// Return the newer buffer on the second screen first, then the older one on the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_screen_resumes_only_on_its_own_release() {
+    use crate::dbus::display::inline_scanout;
+    use crate::event::PIXMAN_X8R8G8B8;
+
+    let rig = Rig::start(2);
+    rig.until("the primary", |s| s.fullscreen.len() == 1).await;
+    rig.on_host(|_, dh| {
+        dh.create_global::<Stand, wl_output::WlOutput, _>(4, ());
+    })
+    .await;
+    rig.until("both screens", |s| s.fullscreen.len() == 2).await;
+    let draw = |screen, byte| {
+        let data = vec![byte; 64 * 64 * 4];
+        let event = inline_scanout(screen, 64, 64, 256, PIXMAN_X8R8G8B8, data).unwrap();
+        assert!(rig.display.push(event));
+    };
+    let mut held = Vec::new();
+    for byte in 1..=4 {
+        draw(u32::from(byte % 2 == 0), byte);
+        rig.until("a new buffer", move |s| s.paints.len() == usize::from(byte))
+            .await;
+        held.push(rig.on_host(|s, _| s.shown.clone().unwrap()).await);
+    }
+    for byte in 5..=204 {
+        draw(0, byte);
+        draw(1, 255 - byte);
+    }
+    let barrier = |width| {
+        assert!(rig.display.push(DisplayEvent::CursorDefine {
+            console: 0,
+            width,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            data: vec![0xff; width as usize * 4],
+        }));
+    };
+    barrier(1);
+    rig.until("the cursor after both bursts", |s| s.buffer_width == 1)
+        .await;
+    let check = |bytes: [u8; 4]| {
+        let mut pixels = [0; 64 * 64 * 4];
+        for ((_, file), byte) in held.iter().zip(bytes) {
+            file.read_exact_at(&mut pixels, 0).unwrap();
+            assert!(pixels.iter().all(|&b| b == byte), "expected {byte}");
+        }
+    };
+    check([1, 2, 3, 4]);
+    let release = |index: usize| {
+        let buffer = held[index].0.clone();
+        rig.on_host(move |_, _| buffer.release())
+    };
+    release(3).await;
+    rig.until("the second screen", |s| s.paints.len() == 5)
+        .await;
+    check([1, 2, 3, 51]);
+    release(0).await;
+    rig.until("the first screen", |s| s.paints.len() == 6).await;
+    check([204, 2, 3, 51]);
+    release(1).await;
+    release(2).await;
+    barrier(2);
+    rig.until("the cursor after the releases", |s| s.buffer_width == 2)
+        .await;
+    assert_eq!(
+        rig.on_host(|s, _| s.paints.clone()).await,
+        [0, 1, 0, 1, 1, 0]
+    );
 }
 
 /// Read from the compositor's file again, including after the client has drawn more.
@@ -1016,7 +1091,8 @@ impl Dispatch<wl_surface::WlSurface, Attached> for Stand {
                     return;
                 };
                 state.frames += 1;
-                if state.windows.contains(surface) {
+                if let Some(window) = state.windows.iter().position(|w| w == surface) {
+                    state.paints.push(window);
                     state.shown = state.files.get(&b.id()).map(|file| (b, Arc::clone(file)));
                 }
             }
