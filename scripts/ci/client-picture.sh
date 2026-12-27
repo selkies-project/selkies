@@ -15,7 +15,7 @@
 # verify-client-session.sh: "<field> <left> <top> <right> <bottom>" for each.
 #
 # `button` prints the middle of the first button of the notices in the picture's upper half,
-# "<x> <y>": the uppermost rows that are full of the accent color. `answer` prints the same of the
+# "<x> <y>": the uppermost rows that begin in the accent color. `answer` prints the same of the
 # button that a question in the middle of the picture proposes: the tallest such rows there.
 #
 # Usage: client-picture.sh hub <picture> <file with the program's log>
@@ -91,14 +91,17 @@ if [ "${WHAT}" = fields ]; then
 fi
 
 if [ "${WHAT}" = button ]; then
-    rows 0 "$((height / 2))" 8 | awk -v least="$((width / 90))" '
-        $3 > 170 && $4 < 100 && $5 > 60 && $5 < 160 { many[$1]++; sum[$1] += $2; if (many[$1] > most) most = many[$1] }
+    # The button runs from the accent's pink to its violet, so its rows have less of the pink than the
+    # line along its upper edge, and no line is as high as a button
+    rows 0 "$((height / 2))" 8 | awk -v least="$((width / 90))" -v high="$((width / 36))" '
+        $3 > 170 && $4 < 100 && $5 > 60 && $5 < 160 { many[$1]++; sum[$1] += $2 }
         { last = $1 }
         END {
-            for (y = 0; y <= last; y += 8) {
-                if (most > least && many[y] * 2 >= most) { n++; down += y; across += sum[y] / many[y] } else if (n) break
+            for (y = 0; y <= last + 8; y += 8) {
+                if (many[y] > least) { n++; down += y; across += sum[y] / many[y]; continue }
+                if (n * 8 >= high) { print int(across / n), int(down / n); exit }
+                n = down = across = 0
             }
-            if (n) print int(across / n), int(down / n)
         }'
     exit
 fi
