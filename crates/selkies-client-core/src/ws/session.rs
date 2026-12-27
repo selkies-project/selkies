@@ -31,7 +31,7 @@ use parking_lot::{Mutex, RwLock};
 use selkies_ui::contract::{ConnectionStatus, TelemetrySnapshot, TransportKind, ViewerGrants};
 use serde_json::{Map, Value};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_websockets::{ClientBuilder, CloseCode, Connector, Limits, Message};
 use url::Url;
@@ -56,6 +56,9 @@ use crate::ws::unread::Unread;
 
 /// Bounded capacity of the inbound [`TransportEvent`] queue.
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
+/// The bytes of pictures and sound that may be here at a time, in that queue or behind it: seconds of
+/// the fastest stream, where one message may be a quarter of it.
+const MOST_HELD: usize = 64 * 1024 * 1024;
 
 /// Bounded capacity of the outbound WebSocket frame queue.
 const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
@@ -444,6 +447,8 @@ struct SessionShared {
     frame_ack: Mutex<FrameAckState>,
     /// The still tile whose parts come.
     still_parts: Mutex<Joiner>,
+    /// The room for the bytes of messages somebody here still has.
+    room: Arc<Semaphore>,
     /// Whether the link says when a frame arrived whole, which is then what is acknowledged.
     tells_arrivals: bool,
     ending: Mutex<Ending>,
@@ -564,6 +569,7 @@ impl WsTransport {
             viewer_grants: Mutex::new(ViewerGrants::default()),
             frame_ack: Mutex::new(FrameAckState::default()),
             still_parts: Mutex::default(),
+            room: Arc::new(Semaphore::new(MOST_HELD)),
             tells_arrivals,
             ending: Mutex::default(),
             drained: Notify::new(),
@@ -1287,6 +1293,23 @@ fn ack_arrival(data: &[u8], shared: &SessionShared, outbound_tx: &mpsc::Sender<O
     }
 }
 
+/// A message that takes its room for as long as somebody has a part of it.
+struct Held {
+    message: Bytes,
+    _room: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.message
+    }
+}
+
+/// How much room a message takes, which is never more than there is.
+fn room_of(message: &Bytes) -> u32 {
+    u32::try_from(message.len().min(MOST_HELD)).unwrap_or(u32::MAX)
+}
+
 async fn dispatch_binary_frame(
     frame: Bytes,
     shared: &Arc<SessionShared>,
@@ -1296,7 +1319,18 @@ async fn dispatch_binary_frame(
     clipboard: &mut ClipboardReceiver,
 ) -> bool {
     let raw_len = frame.len();
+    let room = Arc::clone(&shared.room);
+    let held = |message, room| {
+        Bytes::from_owner(Held {
+            message,
+            _room: room,
+        })
+    };
     if frame.first() == Some(&OPCODE_STILL) {
+        let Ok(room) = room.acquire_many_owned(room_of(&frame)).await else {
+            return false;
+        };
+        let frame = held(frame, room);
         let taken = shared.still_parts.lock().take(&frame);
         return match taken {
             // One left out would leave a stale part of the picture standing.
@@ -1311,14 +1345,25 @@ async fn dispatch_binary_frame(
             }
         };
     }
+    // Without room a picture or a sound is let go, as with a full queue: it is answered all the same.
+    let (frame, has_room) = match room.try_acquire_many_owned(room_of(&frame)) {
+        Ok(room) => (held(frame, room), true),
+        Err(_) => (frame, false),
+    };
+    let tell = |event, kind| {
+        if has_room {
+            return try_send_media_event(event_tx, event, kind);
+        }
+        debug!("ws-client has no room; dropping {kind}");
+        true
+    };
     match parse_binary_frame(frame, audio_red) {
         Ok(ParsedBinaryFrame::Audio(packets)) => {
             if !packets.is_empty() {
                 shared.telemetry.lock().note_audio_bytes(raw_len);
             }
             for pkt in packets {
-                if !try_send_media_event(event_tx, TransportEvent::AudioPacket(pkt), "audio packet")
-                {
+                if !tell(TransportEvent::AudioPacket(pkt), "audio packet") {
                     return false;
                 }
             }
@@ -1333,7 +1378,7 @@ async fn dispatch_binary_frame(
                 .telemetry
                 .lock()
                 .note_video_frame(stripe.frame_id, raw_len, None, None);
-            try_send_media_event(event_tx, TransportEvent::JpegStripe(stripe), "jpeg stripe")
+            tell(TransportEvent::JpegStripe(stripe), "jpeg stripe")
         }
         Ok(ParsedBinaryFrame::VideoFrame(video)) => {
             let frame_id = video.frame_id;
@@ -1346,7 +1391,7 @@ async fn dispatch_binary_frame(
             if !shared.tells_arrivals {
                 ack_receipt(frame_id, shared, outbound_tx);
             }
-            try_send_media_event(event_tx, TransportEvent::VideoFrame(video), "video frame")
+            tell(TransportEvent::VideoFrame(video), "video frame")
         }
         Ok(ParsedBinaryFrame::GzipControl(text)) => {
             handle_control_text(&text, shared, event_tx, outbound_tx, clipboard).await
@@ -2391,6 +2436,82 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "immediate receipt ack took too long: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn pictures_nobody_takes_are_held_up_to_a_bound() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let addr = listener.local_addr().expect("its address");
+        let large = |frame_id| {
+            encode_video_frame(&EncodedVideoFrame {
+                codec: VideoCodec::H264,
+                is_keyframe: true,
+                is_anchor: false,
+                frame_id,
+                stripe_y: 0,
+                width: 1280,
+                height: 720,
+                reference_frame_id: frame_id,
+                payload: vec![1; 8 * 1024 * 1024].into(),
+                chop: None,
+            })
+            .expect("a frame")
+        };
+        let acknowledges = |message: &Message, frame_id: u16| {
+            let text = message.as_text().unwrap_or_default();
+            text.starts_with(&format!("CLIENT_FRAME_ACK {frame_id} 0.0 "))
+        };
+        let (says, mut again) = mpsc::channel::<()>(1);
+        let (sends, mut sent) = mpsc::channel::<()>(1);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("a client");
+            let (_, mut ws) = ServerBuilder::new().accept(tcp).await.expect("a socket");
+            for frame_id in 0..20 {
+                if frame_id == 19 {
+                    sends.send(()).await.expect("the client waits");
+                    again.recv().await;
+                }
+                ws.send(Message::binary(large(frame_id)))
+                    .await
+                    .expect("sent");
+                // Each is answered, whether or not there was room for it.
+                let answered = async {
+                    while !acknowledges(&ws.next().await.expect("open").expect("sound"), frame_id) {
+                    }
+                };
+                let limit = Duration::from_secs(20);
+                tokio::time::timeout(limit, answered)
+                    .await
+                    .expect("an answer");
+            }
+            ws
+        });
+
+        let config = ClientConfig::new(format!("ws://{addr}"));
+        let transport = WsTransport::connect(config).await.expect("connected");
+        // None is taken until the server has sent all but the last.
+        sent.recv().await.expect("all but the last");
+        let mut held = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(200), transport.recv_event()).await
+        {
+            if let TransportEvent::VideoFrame(frame) = event {
+                held.push(frame);
+            }
+        }
+        assert_eq!(held.len(), 7, "of 8 MB and a little each, in 64");
+        drop(held);
+        says.send(()).await.expect("the server waits");
+        let last = async {
+            loop {
+                if let Some(TransportEvent::VideoFrame(frame)) = transport.recv_event().await {
+                    return frame.frame_id;
+                }
+            }
+        };
+        let last = tokio::time::timeout(Duration::from_secs(20), last).await;
+        assert_eq!(last.expect("there is room again"), 19);
+        drop(server.await);
     }
 
     #[tokio::test]
