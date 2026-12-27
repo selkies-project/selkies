@@ -26,15 +26,30 @@ const UPLOADS: &str = "/api/upload";
 /// A file to send, with the path it is to have there.
 type Sent = (PathBuf, String);
 
-/// The files under what was picked, each by its path from the folder that holds the pick.
-fn listed(picked: &[PathBuf]) -> Vec<Sent> {
+/// The files under what was picked, each by its path from the folder that holds the pick, and why
+/// some are left out, where any are.
+fn listed(picked: &[PathBuf]) -> (Vec<Sent>, Option<String>) {
     let mut out = Vec::new();
-    let mut open: Vec<(PathBuf, String, usize)> = picked
-        .iter()
-        .filter_map(|path| Some((path.clone(), path.file_name()?.to_str()?.to_owned(), 0)))
-        .collect();
+    let mut left_out = None;
+    let mut open = Vec::new();
+    let mut take = |open: &mut Vec<_>, path: PathBuf, folder: &str, depth: usize| {
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        if let Some(name) = name.to_str() {
+            open.push((path.clone(), format!("{folder}{name}"), depth));
+        } else {
+            let why = format!("{} has a name that cannot be sent", path.display());
+            left_out.get_or_insert(why);
+        }
+    };
+    for path in picked {
+        take(&mut open, path.clone(), "", 0);
+    }
+    let mut end = None;
     while let Some((path, name, depth)) = open.pop() {
         if out.len() >= MOST_FILES {
+            end = Some(format!("only the first {MOST_FILES} files are sent"));
             break;
         }
         // A link is left alone: it may lead anywhere, in a circle as well.
@@ -45,22 +60,24 @@ fn listed(picked: &[PathBuf]) -> Vec<Sent> {
             out.push((path, name));
         } else if kind.is_dir() && depth < DEEPEST {
             let inside = std::fs::read_dir(&path).into_iter().flatten().flatten();
-            open.extend(inside.filter_map(|entry| {
-                let own = entry.file_name().into_string().ok()?;
-                Some((entry.path(), format!("{name}/{own}"), depth + 1))
-            }));
+            for entry in inside {
+                take(&mut open, entry.path(), &format!("{name}/"), depth + 1);
+            }
+        } else if kind.is_dir() {
+            end = Some(format!("{name} is too deep in its folder"));
         }
     }
-    out
+    (out, end.or(left_out))
 }
 
-/// Sends files and folders into a folder of the session, and returns their names.
+/// Sends files and folders into a folder of the session, and returns their names. Where some cannot
+/// go the others do, and it is an error all the same: whoever sent them would count on all.
 pub async fn send(
     http: &SelkiesHttpClient,
     folder: &str,
     picked: &[PathBuf],
 ) -> Result<String, String> {
-    let files = listed(picked);
+    let (files, left_out) = listed(picked);
     let folder = folder.trim_matches('/');
     for (path, name) in &files {
         let to = if folder.is_empty() {
@@ -71,6 +88,9 @@ pub async fn send(
         http.upload_from(UPLOADS, &to, path)
             .await
             .map_err(|e| e.to_string())?;
+    }
+    if let Some(why) = left_out {
+        return Err(why);
     }
     let names: Vec<&str> = picked
         .iter()
@@ -110,7 +130,10 @@ pub async fn answer_open(
     picked: &[PathBuf],
 ) -> Result<(), String> {
     let sent = async {
-        let files = listed(picked);
+        let (files, left_out) = listed(picked);
+        if let Some(why) = left_out {
+            log::warn!(target: "front", "the application is handed less than was picked: {why}");
+        }
         for (path, name) in &files {
             http.upload_from(&route(id, "upload"), name, path).await?;
         }
@@ -174,12 +197,24 @@ mod tests {
         std::fs::write(root.join("note.txt"), b"n").expect("written");
         #[cfg(unix)]
         std::os::unix::fs::symlink("/", root.join("trip/all")).expect("linked");
-        let mut names: Vec<String> = listed(&[root.join("trip"), root.join("note.txt")])
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect();
-        names.sort();
-        assert_eq!(names, ["note.txt", "trip/day one/a.jpg"]);
+        let picked = [root.join("trip"), root.join("note.txt")];
+        let names = || {
+            let (files, left_out) = listed(&picked);
+            let mut names: Vec<String> = files.into_iter().map(|(_, name)| name).collect();
+            names.sort();
+            (names, left_out)
+        };
+        let all = ["note.txt", "trip/day one/a.jpg"].map(str::to_owned);
+        assert_eq!(names(), (all.to_vec(), None));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let odd = std::ffi::OsStr::from_bytes(b"men\xfc.txt");
+            std::fs::write(root.join("trip").join(odd), b"n").expect("written");
+            let (names, left_out) = names();
+            assert_eq!(names, all, "the others go");
+            assert!(left_out.expect("it is said").contains("trip/men"));
+        }
         std::fs::remove_dir_all(&root).expect("removed");
     }
 
