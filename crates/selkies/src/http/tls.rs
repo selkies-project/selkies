@@ -459,13 +459,12 @@ pub fn build(cfg: &TlsConfig) -> Result<Option<Tls>, TlsError> {
             "The certificate or its key cannot be served. Leave https_cert and https_key unset to have a self-signed \
              certificate made, or let no account but yours, SYSTEM, and the Administrators read the key and change \
              either file.");
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         log::error!(target: "server",
-            "Certificate or private key file not found or incorrect. To use a self-signed certificate, install the \
-             package \"ssl-cert\" and add the group \"ssl-cert\" to your user in Debian-based distributions, or \
-             generate a new certificate with root using: openssl req -x509 -newkey rsa:4096 -keyout \
-             /etc/ssl/private/ssl-cert-snakeoil.key -out /etc/ssl/certs/ssl-cert-snakeoil.pem -days 3650 -nodes \
-             -subj \"/CN=localhost\"");
+            "The certificate {} or its key {} cannot be served. Both have to be PEM files the server's user can \
+             read, and belong together. To have a self-signed certificate made, set https_cert to a path where no \
+             file is yet, and https_key to one beside it.",
+            cert.display(), key.as_deref().unwrap_or(&cert).display());
     })?;
     let resolver = Arc::new(CertResolver::new(certified));
     let mut server_config = ServerConfig::builder_with_provider(provider())
