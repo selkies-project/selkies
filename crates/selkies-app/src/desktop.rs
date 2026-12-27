@@ -1356,7 +1356,9 @@ impl DesktopApp {
             .with_resizable(true)
             .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
         let side = config.display_position.unwrap_or_default();
-        let attrs = self.beside_the_primary(event_loop, attrs, side);
+        let (attrs, side) = self.beside_the_primary(event_loop, attrs, side);
+        // The pointer crosses to it where the user sees it, whichever side it was asked for on.
+        config.display_position = Some(side);
         let crosses = match &attrs.fullscreen {
             Some(Fullscreen::Borderless(to)) if self.seamless_overlay => to.clone(),
             _ => None,
