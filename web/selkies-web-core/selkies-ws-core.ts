@@ -460,6 +460,7 @@ type VideoWorkerMessage = { ack?: boolean } & (
   | { type: 'decodePace'; fps: number | null }
   | { type: 'decodeStats'; bytes: number; decodeMs: number; frames: number; shown: PresentFigures }
   | { type: 'decodeFacts'; format: VideoPixelFormat | null | undefined; hardware: boolean | null }
+  | { type: 'wireFirst'; gen: number }
   | { type: 'wireStats'; chunks: number; frames: number; presents?: number; lastId: number; rows?: Record<string, number>; gen: number }
   | { type: 'wireDims'; w: number; h: number }
   | { type: 'mode'; mode: string; jpegDecode?: boolean; track?: MediaStreamTrack }
@@ -2924,6 +2925,12 @@ const avcFramed = (codec) => wireAvcc && typeof codec === 'string' && codec.star
 // just left, still in flight, and must not build (and lose) a decoder here.
 let wireExpect = null;
 let wireChunks = 0, wireFrames = 0, wireLastId = -1, wireStatsTimer = null, wireGen = 0;
+// A stream's first frame is told at once: the page starts by it, and what waits
+// for the picture, the dashboard for one, would wait for the second to pass.
+function countWireFrame(frameId) {
+  if (wireLastId < 0) self.postMessage({ type: 'wireFirst', gen: wireGen });
+  wireFrames++; wireLastId = frameId;
+}
 // Also runs for a decoder the page feeds chunk by chunk, whose presented frames
 // the page's watchdog and decode pace read from here alike.
 function startWireStats() {
@@ -3083,7 +3090,7 @@ function onJpegStripe(buffer, at, handedOver) {
   const y = (head[4] << 8) | head[5];
   if (!handedOver) {
     wireChunks++;
-    if (frameId !== wireLastId) { wireFrames++; wireLastId = frameId; }
+    if (frameId !== wireLastId) countWireFrame(frameId);
     stripeClock.note(frameId);
   }
   const data = buffer.slice(6);
@@ -3137,7 +3144,7 @@ function onWire(message) {
   const h = (head[8] << 8) | head[9];
   const reference = (head[10] << 8) | head[11];
   wireChunks++;
-  if (frameId !== wireLastId) { wireFrames++; wireLastId = frameId; }
+  if (frameId !== wireLastId) countWireFrame(frameId);
   const payload = buffer.slice(12);
   const bytes = new Uint8Array(payload);
   let codec = wireCodec;
@@ -3649,6 +3656,10 @@ function ensureVideoWorker(): boolean {
         workerDecode.format = m.format;
         workerDecode.hardware = m.hardware;
         describeClient();
+        return;
+      }
+      if (m.type === 'wireFirst') {
+        if (!streamStarted && m.gen === videoWireGen) startStream();
         return;
       }
       if (m.type === 'wireStats') {
