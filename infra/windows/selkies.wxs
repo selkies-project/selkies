@@ -110,6 +110,12 @@
       <RegistrySearch Id="ServiceFound" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Selkies"
                       Name="ImagePath" Type="raw" Win64="yes" />
     </Property>
+    <!-- One that was removed and that a program still holds open, whose key Windows keeps until that lets
+         go: it counts as none -->
+    <Property Id="SERVICEGOING">
+      <RegistrySearch Id="ServiceGoing" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Selkies" Name="DeleteFlag" Type="raw" Win64="yes" />
+    </Property>
+    <CustomAction Id="PassOverGoing" Property="SERVICEFOUND" Value="" />
     <Property Id="SERVICEKEPT" Secure="yes">
       <RegistrySearch Id="ServiceKept" Root="HKLM" Key="Software\Selkies\Setup" Name="Service" Type="raw" Win64="yes" />
     </Property>
@@ -273,6 +279,7 @@
            choices does. -->
       <StopServices>NOT Installed OR REMOVE~="ALL" OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a"))</StopServices>
       <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
+      <Custom Action="PassOverGoing" Sequence="51">SERVICEGOING</Custom>
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
       <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
@@ -401,6 +408,7 @@
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
 
       <InstallUISequence>
+        <Custom Action="PassOverGoing" Sequence="51">SERVICEGOING</Custom>
         <Custom Action="OfferPassword" After="CostFinalize">NOT Installed AND NOT REPLACED AND NOT PASSWORDLATER</Custom>
         <Custom Action="TickPassword" After="OfferPassword">NOT Installed AND NOT REPLACED AND NOT PASSWORDLATER</Custom>
         <Custom Action="TickService" After="CostFinalize">Installed AND !Service=3</Custom>
