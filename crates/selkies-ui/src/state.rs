@@ -650,6 +650,9 @@ pub struct SealSkinAppCard {
     /// Whether a session of it can keep its files in a home folder.
     #[serde(default)]
     pub keeps_home: bool,
+    /// The endings of the files it opens.
+    #[serde(default)]
+    pub extensions: Vec<String>,
 }
 
 /// Active SealSkin session that can be monitored or reattached from the Session Hub.
@@ -700,6 +703,18 @@ pub struct SealSkinWorkspace {
     /// The account's home folders, or `None` where it keeps none.
     #[serde(default)]
     pub homes: Option<Homes>,
+    /// What the user has in hand to open, until a session or an application is picked for it.
+    #[serde(default)]
+    pub opening: Option<Opening>,
+}
+
+/// A link or a file to open in a workspace.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Opening {
+    /// The link, or the name of the file.
+    pub name: String,
+    /// Whether it is a link, which not every application opens.
+    pub is_link: bool,
 }
 
 /// The folders in which a workspace keeps what its applications write.

@@ -122,6 +122,8 @@
  "client.nothingFound": "Ничего не найдено.",
  "client.nowDecodes": "Теперь поток в формате {format}, который это устройство может декодировать.",
  "client.off": "Выкл.",
+ "client.openFile": "Выберите файл",
+ "client.openingSays": "Выберите приложение, чтобы открыть {name}",
  "client.overview": "Обзор",
  "client.pair": "Связать",
  "client.pairCode": "Код сопряжения",

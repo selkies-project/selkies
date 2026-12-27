@@ -122,6 +122,8 @@
  "client.nothingFound": "Niets gevonden.",
  "client.nowDecodes": "De stream is nu {format}, wat dit apparaat kan decoderen.",
  "client.off": "Uit",
+ "client.openFile": "Bestand Kiezen",
+ "client.openingSays": "Kies een applicatie om {name} te openen",
  "client.overview": "Overzicht",
  "client.pair": "Koppelen",
  "client.pairCode": "Koppelcode",

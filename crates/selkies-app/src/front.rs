@@ -52,9 +52,9 @@ use selkies_client_core::{
     TransportChoice, TransportEvent, UntrustedCertificate, Wire,
 };
 use selkies_sealskin::{
-    Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
-    PairingPayload, ParsedKeyFile, SealSkinClient, SealSkinError, ServerProfile, SessionInfo,
-    homes, homes::Home, parse_pairing_payload,
+    Application, ApplicationKey, LaunchFileRequest, LaunchRequest, LaunchSimpleRequest,
+    LaunchUrlRequest, PairingPayload, ParsedKeyFile, SealSkinClient, SealSkinError, ServerProfile,
+    SessionInfo, Uploaded, homes, homes::Home, parse_pairing_payload,
 };
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
@@ -68,7 +68,7 @@ use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt, HomeAsk, Homes,
     HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo, ModalKind,
-    RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
+    Opening, RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
     StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
 };
 use serde::{Deserialize, Serialize};
@@ -272,6 +272,8 @@ pub enum WindowAction {
         /// The folder, by its path in the session.
         folder: String,
     },
+    /// Ask the user for a file to open in the workspace.
+    PickToOpen,
     /// Ask the user for the files, or the place, an application's dialog wants.
     PickFor(FilePrompt),
     /// Enable or disable microphone uplink capture.
@@ -363,11 +365,58 @@ enum Waiting {
     SealSkinLaunch(Launch),
 }
 
+/// What is to be opened in a SealSkin server's session.
+#[derive(Clone, Debug)]
+pub enum Opens {
+    /// A link.
+    Link(String),
+    /// A file of this device.
+    File(PathBuf),
+}
+
+impl Opens {
+    /// What the user knows it by.
+    fn name(&self) -> String {
+        match self {
+            Self::Link(url) => url.clone(),
+            Self::File(path) => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                name.to_string_lossy().into_owned()
+            }
+        }
+    }
+}
+
+/// Uploads a file of this device for a session to take, and tells of its way.
+async fn upload(
+    client: &SealSkinClient,
+    path: &Path,
+    tx: &Tells<SealSkinUpdate>,
+) -> selkies_sealskin::Result<Uploaded> {
+    let name = Opens::File(path.to_owned()).name();
+    let unread = |err: std::io::Error| SealSkinError::Protocol(format!("{name}: {err}"));
+    let file = tokio::fs::File::open(path).await.map_err(unread)?;
+    let about = file.metadata().await.map_err(unread)?;
+    if !about.is_file() {
+        return Err(SealSkinError::Protocol(format!("{name}: not a file")));
+    }
+    let size = about.len();
+    let tell = |sent: u64| {
+        let pct = (sent * 100).checked_div(size).unwrap_or(100) as u8;
+        // One that finds no place is followed by the next.
+        let _ = tx.try_send(SealSkinUpdate::Uploading {
+            name: name.clone(),
+            pct,
+        });
+    };
+    client.upload(&name, size, file, tell).await
+}
+
 /// An application to start at a SealSkin server.
 #[derive(Clone, Debug)]
 struct Launch {
     app_id: String,
-    open_url: Option<String>,
+    opens: Option<Opens>,
     /// Whether it takes its home folder though a running session has it.
     shares_home: bool,
 }
@@ -386,10 +435,10 @@ pub enum Linked {
 }
 
 impl Launch {
-    const fn of(app_id: String, open_url: Option<String>) -> Self {
+    const fn of(app_id: String, opens: Option<Opens>) -> Self {
         Self {
             app_id,
-            open_url,
+            opens,
             shares_home: false,
         }
     }
@@ -540,6 +589,13 @@ enum SealSkinUpdate {
         sessions: Vec<SessionInfo>,
         homes: Option<Vec<String>>,
     },
+    /// How far a file is on its way to the server.
+    Uploading {
+        name: String,
+        pct: u8,
+    },
+    /// A session took what was to be opened in it.
+    OpenedIn(String),
     /// The home folders after one was made or deleted, or why that failed.
     Homes(std::result::Result<Vec<String>, String>),
     /// A running session has the home folder of a launch.
@@ -637,6 +693,8 @@ pub struct FrontController {
     pub certificate_question: Option<CertificateQuestion>,
     /// The link its user is asked about.
     link_question: Option<Linked>,
+    /// What the user has in hand to open in the workspace.
+    in_hand: Option<Opens>,
     /// What waits for a word about a home folder.
     home_question: Option<HomeQuestion>,
     /// What carries the session, beside what the user chose, for the interface to show.
@@ -866,6 +924,7 @@ impl FrontController {
                 running: Vec::new(),
                 active_launch: None,
                 homes: None,
+                opening: None,
             });
         }
         ui_state.snapshot = SessionSnapshot {
@@ -943,6 +1002,7 @@ impl FrontController {
             certificate_question: None,
             link_question: None,
             home_question: None,
+            in_hand: None,
             transport_in_use: None,
             blocked: None,
             session_caret: None,
@@ -1197,8 +1257,9 @@ impl FrontController {
             running: Vec::new(),
             active_launch: None,
             homes: None,
+            opening: None,
         });
-        self.home_question = None;
+        (self.home_question, self.in_hand) = (None, None);
         self.ui.state.hub.active_tab = selkies_ui::state::HubTab::SealSkinApps;
 
         match SealSkinClient::new(profile) {
@@ -1207,7 +1268,10 @@ impl FrontController {
                 self.sealskin_client = Some(Arc::clone(&client));
                 self.spawn_sealskin_refresh(Arc::clone(&client));
                 if let Some(app_id) = auto_launch_app {
-                    self.spawn_sealskin_launch(client, Launch::of(app_id, auto_open_url));
+                    self.spawn_sealskin_launch(
+                        client,
+                        Launch::of(app_id, auto_open_url.map(Opens::Link)),
+                    );
                 }
             }
             Err(err) => {
@@ -1463,9 +1527,10 @@ impl FrontController {
             (Some(HomeQuestion::Delete(name)), "delete") => {
                 self.change_homes(async move |client| client.delete_homedir(&name).await);
             }
-            (Some(HomeQuestion::InUse { session_id, .. }), "open") => {
-                self.execute_ui_command(UiCommand::HubAttachSession { session_id });
-            }
+            (Some(HomeQuestion::InUse { session_id, launch }), "open") => match launch.opens {
+                Some(opens) => self.open_in(session_id, opens),
+                None => self.execute_ui_command(UiCommand::HubAttachSession { session_id }),
+            },
             (Some(HomeQuestion::InUse { mut launch, .. }), "launch") => {
                 launch.shares_home = true;
                 if let Some(client) = self.sealskin_client.clone() {
@@ -1476,10 +1541,54 @@ impl FrontController {
         }
     }
 
+    /// Takes what is to be opened in the workspace, for the user to pick where.
+    pub fn take_in_hand(&mut self, opens: Opens) {
+        if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+            ws.opening = Some(Opening {
+                name: opens.name(),
+                is_link: matches!(opens, Opens::Link(_)),
+            });
+            self.in_hand = Some(opens);
+        }
+        self.ui.mark_dirty();
+    }
+
+    /// What was in hand to open, which is somebody's from now on.
+    fn leave_hand(&mut self) -> Option<Opens> {
+        if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+            ws.opening = None;
+        }
+        self.ui.mark_dirty();
+        self.in_hand.take()
+    }
+
+    /// Has the running session `session_id` open what the user picked it for.
+    fn open_in(&mut self, session_id: String, opens: Opens) {
+        let Some(client) = self.sealskin_client.clone() else {
+            return;
+        };
+        let tx = self.sealskin_tx.clone();
+        self.runtime.spawn(async move {
+            let took = match &opens {
+                Opens::Link(url) => client.open_url_in_session(&session_id, url).await,
+                Opens::File(path) => match upload(&client, path, &tx).await {
+                    Ok(file) => client.send_file_to_session(&session_id, &file).await,
+                    Err(err) => Err(err),
+                },
+            };
+            let told = match took {
+                Ok(()) => SealSkinUpdate::OpenedIn(session_id),
+                Err(err) => SealSkinUpdate::LaunchFailed {
+                    app_id: opens.name(),
+                    error: err.to_string(),
+                },
+            };
+            let _ = tx.send(told).await;
+        });
+    }
+
     fn spawn_sealskin_launch(&mut self, client: Arc<SealSkinClient>, launch: Launch) {
-        let Launch {
-            app_id, open_url, ..
-        } = launch.clone();
+        let Launch { app_id, opens, .. } = launch.clone();
         let pick = self.home_pick();
         if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
             ws.active_launch = Some(UiLaunchProgress {
@@ -1518,8 +1627,21 @@ impl FrontController {
                     return;
                 }
             };
-            let req = match open_url {
-                Some(url) => LaunchRequest::Url(LaunchUrlRequest {
+            let req = match opens {
+                Some(Opens::File(path)) => match upload(&client, &path, &tx).await {
+                    Ok(file) => LaunchRequest::File(LaunchFileRequest {
+                        app_id: app_id.clone(),
+                        file,
+                        open_file_on_launch: true,
+                        homedir,
+                        extra: Map::new(),
+                    }),
+                    Err(err) => {
+                        let _ = tx.send(failed(app_id, &err)).await;
+                        return;
+                    }
+                },
+                Some(Opens::Link(url)) => LaunchRequest::Url(LaunchUrlRequest {
                     app_id: app_id.clone(),
                     url,
                     homedir,
@@ -2233,13 +2355,22 @@ impl FrontController {
             }
             UiCommand::HubLaunchApp { app_id } => {
                 if let Some(client) = self.sealskin_client.clone() {
-                    let open_url = self
-                        .sealskin_launch
-                        .as_ref()
-                        .and_then(|cfg| cfg.open_url.clone());
-                    self.spawn_sealskin_launch(client, Launch::of(app_id, open_url));
+                    let asked = self.sealskin_launch.as_ref();
+                    let asked = asked.and_then(|cfg| cfg.open_url.clone()).map(Opens::Link);
+                    let opens = self.leave_hand().or(asked);
+                    self.spawn_sealskin_launch(client, Launch::of(app_id, opens));
                 } else {
                     self.notice(ToastLevel::Warn, "client.noWorkspace", "");
+                }
+            }
+            UiCommand::HubOpenLink { url } => self.take_in_hand(Opens::Link(url)),
+            UiCommand::HubChooseFile => self.pending_actions.push(WindowAction::PickToOpen),
+            UiCommand::HubOpenNothing => {
+                self.leave_hand();
+            }
+            UiCommand::HubOpenIn { session_id } => {
+                if let Some(opens) = self.leave_hand() {
+                    self.open_in(session_id, opens);
                 }
             }
             UiCommand::HubPickHome { home } => {
@@ -3146,6 +3277,26 @@ impl FrontController {
                 self.ui.mark_dirty();
                 true
             }
+            SealSkinUpdate::Uploading { name, pct } => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.active_launch = Some(UiLaunchProgress {
+                        launch_id: "upload".to_owned(),
+                        app_name: name,
+                        stage: String::new(),
+                        pct,
+                        error: None,
+                    });
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::OpenedIn(session_id) => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.active_launch = None;
+                }
+                self.execute_ui_command(UiCommand::HubAttachSession { session_id });
+                true
+            }
             SealSkinUpdate::HomeInUse { launch, session } => {
                 if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
                     ws.active_launch = None;
@@ -3196,6 +3347,7 @@ impl FrontController {
                             url_support: app.supports_url,
                             dri3_support: app.dri3_support,
                             keeps_home: app.home_directories || app.is_meta_app,
+                            extensions: app.extensions,
                         }
                     })
                     .collect();
@@ -5335,6 +5487,48 @@ mod tests {
         use_it(&mut front, "home_ask:cancel");
         assert!(front.home_question.is_none());
         assert!(!front.vault.prefs.picks.contains_key("home_ask"));
+    }
+
+    #[test]
+    fn what_is_in_hand_goes_to_the_one_that_is_picked_and_to_nobody_after() {
+        let dir = TempDirGuard::new("in-hand");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        front.take_in_hand(Opens::Link("https://selkies.io".to_owned()));
+        assert!(front.in_hand.is_none(), "there is no workspace");
+        front.ui.state.hub.sealskin = Some(SealSkinWorkspace::default());
+        let shown = |front: &FrontController| {
+            let held = front.ui.state.hub.sealskin.as_ref().expect("a workspace");
+            held.opening.clone()
+        };
+        front.take_in_hand(Opens::File(dir.0.join("보고서 #1.odt")));
+        let opening = |name: &str, is_link| {
+            Some(Opening {
+                name: name.to_owned(),
+                is_link,
+            })
+        };
+        assert_eq!(shown(&front), opening("보고서 #1.odt", false));
+        front.execute_ui_command(UiCommand::HubOpenLink {
+            url: "https://selkies.io".to_owned(),
+        });
+        assert_eq!(shown(&front), opening("https://selkies.io", true));
+        assert!(matches!(front.leave_hand(), Some(Opens::Link(_))));
+        assert_eq!(shown(&front), None);
+        assert!(front.leave_hand().is_none());
+        front.take_in_hand(Opens::Link("https://selkies.io".to_owned()));
+        front.execute_ui_command(UiCommand::HubOpenNothing);
+        assert!(shown(&front).is_none() && front.in_hand.is_none());
+        front.execute_ui_command(UiCommand::HubChooseFile);
+        let asks = front.drain_window_actions();
+        assert!(
+            asks.iter()
+                .any(|asked| matches!(asked, WindowAction::PickToOpen))
+        );
     }
 
     #[test]

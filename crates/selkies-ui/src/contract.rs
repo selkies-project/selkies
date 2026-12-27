@@ -629,6 +629,20 @@ pub enum UiCommand {
         /// Its name.
         name: String,
     },
+    /// Takes a link in hand, to open in the workspace.
+    HubOpenLink {
+        /// The link.
+        url: String,
+    },
+    /// Asks the user for a file to open in the workspace.
+    HubChooseFile,
+    /// Puts away what was in hand to open.
+    HubOpenNothing,
+    /// Opens what is in hand in a running session, and that session with it.
+    HubOpenIn {
+        /// The session the user picked.
+        session_id: String,
+    },
     /// Requests pairing or connecting to a SealSkin workspace or QR pairing target.
     HubPairSealSkin {
         /// SealSkin server URL or pairing URI target.

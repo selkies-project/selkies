@@ -19,8 +19,8 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, LinkAsk, ModalKind, PageNotice,
-    PageTool, Unfinished,
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, HubTab, LinkAsk, ModalKind, Opening,
+    PageNotice, PageTool, Unfinished,
 };
 use selkies_ui::tree::What;
 use serde_json::{Value, json};
@@ -799,6 +799,58 @@ fn a_home_folder_is_neither_deleted_nor_shared_by_default() {
                 for word in words {
                     let id = format!("home_ask:{word}");
                     assert_eq!(answers(&press(&mut ui, &id)), [json!(word)], "{place}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_in_hand_opens_only_where_the_user_picks() {
+    let opening = |name: &str, is_link| {
+        Some(Opening {
+            name: name.to_owned(),
+            is_link,
+        })
+    };
+    let into = |session: &str| UiCommand::HubOpenIn {
+        session_id: session.to_owned(),
+    };
+    // Down the page on a small screen, so by name.
+    let used = |ui: &mut SelkiesUi, id: &str| ui.handle_input(&UiInput::Use { id: id.to_owned() });
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let place = format!("{look} {}", preset.as_str());
+            let mut ui = SelkiesUi::demo_desktop();
+            ui.state.active_shell = look;
+            let _ = ui.handle_input(&UiInput::Resize(preset.metrics()));
+            ui.state.hub.active_tab = HubTab::RunningSessions;
+            ui.state.snapshot.status = ConnectionStatus::Disconnected;
+            for (held, web, code) in [
+                (None, None, None),
+                (opening("https://selkies.io/a?b=c", true), Some(()), None),
+                (opening("보고서 #1.odt", false), Some(()), Some(())),
+            ] {
+                let place = format!("{place} {held:?}");
+                let workspace = ui.state.hub.sealskin.as_mut().expect("a workspace");
+                workspace.opening.clone_from(&held);
+                ui.rebuild();
+                for (session, opens) in [("sess-ff-01", web), ("sess-code-02", code)] {
+                    let id = format!("hub:open_in:{session}");
+                    assert_eq!(ui.scene().find(&id).is_some(), opens.is_some(), "{place}");
+                    if opens.is_some() {
+                        assert_eq!(used(&mut ui, &id), [into(session)], "{place}");
+                    }
+                }
+                let cut = [LayoutLintKind::FocusOccluded];
+                let found = ui.inspect().lints();
+                let found = found.iter().find(|lint| !cut.contains(&lint.kind));
+                assert!(found.is_none(), "{place}: {found:?}");
+                let says = ui.scene().find("opening:say").is_some();
+                assert_eq!(says, held.is_some(), "{place}");
+                if says {
+                    let left = used(&mut ui, "hub:open_nothing");
+                    assert_eq!(left, [UiCommand::HubOpenNothing], "{place}");
                 }
             }
         }

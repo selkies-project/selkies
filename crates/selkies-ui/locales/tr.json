@@ -122,6 +122,8 @@
  "client.nothingFound": "Hiçbir şey bulunamadı.",
  "client.nowDecodes": "Yayın artık bu cihazın çözebildiği {format} biçiminde.",
  "client.off": "Kapalı",
+ "client.openFile": "Dosya Seç",
+ "client.openingSays": "{name} adresini açmak için bir uygulama seçin",
  "client.overview": "Genel bakış",
  "client.pair": "Eşleştir",
  "client.pairCode": "Eşleştirme kodu",

@@ -32,6 +32,8 @@ pub enum Wanted {
     Folder(String),
     /// For an application's dialog.
     Dialog(FilePrompt),
+    /// To open in the workspace, one alone.
+    ToOpen,
 }
 
 /// What was picked, and for what.
@@ -71,7 +73,10 @@ impl Picker {
                 let folder = dialog.pick_folder();
                 Box::pin(async move { folder.await.map(one).into_iter().collect() })
             }
-            Wanted::Dialog(asked) if !asked.multiple => {
+            Wanted::Dialog(FilePrompt {
+                multiple: false, ..
+            })
+            | Wanted::ToOpen => {
                 let file = dialog.pick_file();
                 Box::pin(async move { file.await.map(one).into_iter().collect() })
             }

@@ -122,6 +122,8 @@
  "client.nothingFound": "Walang nakita.",
  "client.nowDecodes": "{format} na ang stream, na kayang i-decode ng device na ito.",
  "client.off": "Patay",
+ "client.openFile": "Pumili ng File",
+ "client.openingSays": "Pumili ng aplikasyon upang buksan ang {name}",
  "client.overview": "Buod",
  "client.pair": "I-pair",
  "client.pairCode": "Pairing code",

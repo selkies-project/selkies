@@ -122,6 +122,8 @@
  "client.nothingFound": "Intet fundet.",
  "client.nowDecodes": "Streamen er nu {format}, som denne enhed kan afkode.",
  "client.off": "Fra",
+ "client.openFile": "Vælg Fil",
+ "client.openingSays": "Vælg en applikation til at åbne {name}",
  "client.overview": "Oversigt",
  "client.pair": "Par",
  "client.pairCode": "Parringskode",

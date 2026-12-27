@@ -122,6 +122,8 @@
  "client.nothingFound": "찾은 항목이 없습니다.",
  "client.nowDecodes": "이제 스트림은 이 기기에서 디코딩할 수 있는 {format}입니다.",
  "client.off": "끔",
+ "client.openFile": "파일 선택",
+ "client.openingSays": "{name}을(를) 열 애플리케이션을 선택하세요",
  "client.overview": "개요",
  "client.pair": "페어링",
  "client.pairCode": "페어링 코드",

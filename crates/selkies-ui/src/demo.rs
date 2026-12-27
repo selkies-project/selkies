@@ -210,6 +210,7 @@ fn seed_demo_hub(state: &mut UiState) {
                 url_support: true,
                 dri3_support: true,
                 keeps_home: true,
+                extensions: Vec::new(),
             },
             SealSkinAppCard {
                 id: "vscode".to_owned(),
@@ -221,6 +222,7 @@ fn seed_demo_hub(state: &mut UiState) {
                 url_support: false,
                 dri3_support: true,
                 keeps_home: true,
+                extensions: Vec::new(),
             },
             SealSkinAppCard {
                 id: "blender".to_owned(),
@@ -232,6 +234,7 @@ fn seed_demo_hub(state: &mut UiState) {
                 url_support: false,
                 dri3_support: true,
                 keeps_home: true,
+                extensions: Vec::new(),
             },
             SealSkinAppCard {
                 id: "steam".to_owned(),
@@ -243,12 +246,14 @@ fn seed_demo_hub(state: &mut UiState) {
                 url_support: false,
                 dri3_support: true,
                 keeps_home: true,
+                extensions: Vec::new(),
             },
         ],
         homes: Some(Homes {
             names: vec!["work".to_owned(), "family".to_owned()],
             picked: "auto".to_owned(),
         }),
+        opening: None,
         running: vec![
             RunningSessionCard {
                 session_id: "sess-ff-01".to_owned(),

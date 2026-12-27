@@ -122,6 +122,8 @@
  "client.nothingFound": "見つかりませんでした。",
  "client.nowDecodes": "ストリームは、このデバイスでデコードできる {format} になりました。",
  "client.off": "オフ",
+ "client.openFile": "ファイルを選択",
+ "client.openingSays": "{name} を開くアプリケーションを選択してください",
  "client.overview": "概要",
  "client.pair": "ペアリング",
  "client.pairCode": "ペアリングコード",

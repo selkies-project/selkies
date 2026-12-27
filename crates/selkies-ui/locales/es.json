@@ -122,6 +122,8 @@
  "client.nothingFound": "No se encontró nada.",
  "client.nowDecodes": "La transmisión ahora es {format}, que este dispositivo puede decodificar.",
  "client.off": "No",
+ "client.openFile": "Elegir Archivo",
+ "client.openingSays": "Elija una aplicación para abrir {name}",
  "client.overview": "Resumen",
  "client.pair": "Emparejar",
  "client.pairCode": "Código de emparejamiento",

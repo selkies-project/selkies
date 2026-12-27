@@ -11,7 +11,7 @@ use serde_json::json;
 use super::Make;
 use crate::contract::{ConnectionStatus, UiCommand};
 use crate::icons::ui as icon;
-use crate::state::{Homes, HubTab, SavedHost, SealSkinWorkspace, UiState};
+use crate::state::{Homes, HubTab, SavedHost, SealSkinAppCard, SealSkinWorkspace, UiState};
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
 
 /// The tabs of the hub, each with how many things it holds.
@@ -255,15 +255,27 @@ fn apps(make: &Make<'_>) -> Vec<Node> {
         )
         .saying_while_empty(make.t.t("client.search")),
     ];
+    out.extend(opening(make, held));
     if let Some(homes) = &held.homes {
         out.push(Node {
             width: Width::Full,
             ..home_pick(make, homes)
         });
     }
-    for app in held.apps.iter().filter(|a| {
-        a.name.to_lowercase().contains(&words) || a.category.to_lowercase().contains(&words)
-    }) {
+    let opening = held.opening.as_ref();
+    let is_named = |app: &&SealSkinAppCard| {
+        app.name.to_lowercase().contains(&words) || app.category.to_lowercase().contains(&words)
+    };
+    let opens =
+        |app: &&SealSkinAppCard| app.url_support || opening.is_none_or(|opening| !opening.is_link);
+    let mut apps: Vec<_> = held.apps.iter().filter(is_named).filter(opens).collect();
+    let file = opening.filter(|opening| !opening.is_link);
+    if let Some((_, ending)) = file.and_then(|file| file.name.rsplit_once('.')) {
+        // Those that open such a file by their own word come first; any other may as well.
+        let takes = |known: &String| known.eq_ignore_ascii_case(ending);
+        apps.sort_by_key(|app| !app.extensions.iter().any(takes));
+    }
+    for app in apps {
         let picture = make
             .s
             .hub_app_logo(&app.id)
@@ -294,6 +306,52 @@ fn apps(make: &Make<'_>) -> Vec<Node> {
             width: Width::Full,
             ..card
         }));
+    }
+    out
+}
+
+/// What is in hand to open, or the ways to take something.
+fn opening(make: &Make<'_>, held: &SealSkinWorkspace) -> Vec<Node> {
+    if let Some(opening) = &held.opening {
+        let says = make.t.t("client.openingSays");
+        let says = says.replace("{name}", &clean(&opening.name));
+        return vec![
+            Node::text("opening:say", says, Prose::Body).sharing(420.0),
+            Node::button(
+                "hub:open_nothing",
+                make.words("fileDialog.cancel"),
+                Act::named("hub:open_nothing"),
+            )
+            .sharing(110.0),
+        ];
+    }
+    let link = make.s.text("hub:link");
+    let mut out = vec![
+        Node::field(
+            "hub:link",
+            make.words("client.address"),
+            link,
+            Act::named("hub:open_link"),
+        )
+        .saying_while_empty("https://")
+        .sharing(420.0),
+        Node::button(
+            "hub:open_link",
+            make.words("client.launch"),
+            Act::named("hub:open_link"),
+        )
+        .disabled_if(!crate::act::is_link(link.trim()))
+        .sharing(110.0),
+    ];
+    if !make.s.is_phone() {
+        out.push(Node {
+            width: Width::Full,
+            ..Node::button(
+                "hub:choose_file",
+                make.words("client.openFile"),
+                Act::named("hub:choose_file"),
+            )
+        });
     }
     out
 }
@@ -370,6 +428,7 @@ fn sessions(make: &Make<'_>) -> Vec<Node> {
         return nothing(make, "client.noWorkspace");
     };
     let mut out = vec![workspace(make, held)];
+    out.extend(opening(make, held));
     if held.running.is_empty() {
         out.push(Node::text(
             "hub:none",
@@ -394,7 +453,23 @@ fn sessions(make: &Make<'_>) -> Vec<Node> {
         };
         let mut node =
             Node::new(format!("hub:session:{id}"), clean(&session.app_name), what).sharing(280.0);
-        if session.can_reattach {
+        let opens = held.opening.as_ref().is_some_and(|opening| {
+            let app = held.apps.iter().find(|app| app.id == session.app_id);
+            !opening.is_link || app.is_some_and(|app| app.url_support)
+        });
+        if opens && session.can_reattach {
+            node.act = Act::Named(format!("hub:open_in:{id}"));
+            node.children.push(
+                Node::button(
+                    format!("hub:open_in:{id}"),
+                    make.words("client.launch"),
+                    node.act.clone(),
+                )
+                .with_icon(icon::PLAY)
+                .with_tone(Tone::Primary)
+                .sharing(90.0),
+            );
+        } else if session.can_reattach {
             node.act = Act::Named(format!("hub:reattach:{id}"));
             node.children.push(
                 Node::button(

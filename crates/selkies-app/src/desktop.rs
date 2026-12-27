@@ -71,7 +71,7 @@ use crate::canvas::{BarStripTarget, Canvas, Draws, Small};
 use crate::chrome::{ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge};
 use crate::clickthrough::ClickThrough;
 use crate::front::{
-    FrontController, FrontMode, Linked, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
+    FrontController, FrontMode, Linked, Opens, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
     WindowAction, rate_of,
 };
 use crate::gamepad_io::Gamepads;
@@ -464,6 +464,11 @@ impl DesktopApp {
         while let Some((wanted, mut picked)) = self.picker.take() {
             match wanted {
                 Wanted::Folder(folder) => self.front.send_files(folder, picked),
+                Wanted::ToOpen => {
+                    if let Some(file) = picked.pop() {
+                        self.front.take_in_hand(Opens::File(file));
+                    }
+                }
                 Wanted::Dialog(asked) if asked.save && !picked.is_empty() => {
                     self.front.accept_save(asked.id, picked.swap_remove(0));
                 }
@@ -1335,6 +1340,7 @@ impl DesktopApp {
                     self.audio.set_playback_enabled(enabled);
                 }
                 WindowAction::PickFiles { folder } => self.pick(Wanted::Folder(folder)),
+                WindowAction::PickToOpen => self.pick(Wanted::ToOpen),
                 WindowAction::PickFor(asked) => self.pick(Wanted::Dialog(asked)),
                 WindowAction::SetVolume(volume) => self.audio.set_volume(volume),
                 WindowAction::SetMuted(muted) => self.audio.set_muted(muted),

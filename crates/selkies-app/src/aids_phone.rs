@@ -25,6 +25,8 @@ pub enum Wanted {
     Folder(String),
     /// For an application's dialog.
     Dialog(FilePrompt),
+    /// To open in the workspace, one alone.
+    ToOpen,
 }
 
 /// Answers every question at once with nothing, so that no application waits.

@@ -122,6 +122,8 @@
  "client.nothingFound": "لم يُعثر على شيء.",
  "client.nowDecodes": "البث الآن بترميز {format} الذي يستطيع هذا الجهاز فك ترميزه.",
  "client.off": "إيقاف",
+ "client.openFile": "اختر ملف",
+ "client.openingSays": "اختر تطبيقًا لفتح {name}",
  "client.overview": "نظرة عامة",
  "client.pair": "اقتران",
  "client.pairCode": "رمز الاقتران",

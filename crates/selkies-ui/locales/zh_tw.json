@@ -122,6 +122,8 @@
  "client.nothingFound": "找不到任何項目。",
  "client.nowDecodes": "串流現為 {format}，此裝置可以解碼。",
  "client.off": "關",
+ "client.openFile": "選擇檔案",
+ "client.openingSays": "選擇要用來開啟 {name} 的應用程式",
  "client.overview": "概覽",
  "client.pair": "配對",
  "client.pairCode": "配對碼",

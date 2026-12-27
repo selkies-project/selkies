@@ -122,6 +122,8 @@
  "client.nothingFound": "Nothing found.",
  "client.nowDecodes": "The stream is now {format}, which this device can decode.",
  "client.off": "Off",
+ "client.openFile": "Choose File",
+ "client.openingSays": "Choose an application to open {name}",
  "client.overview": "Overview",
  "client.pair": "Pair",
  "client.pairCode": "Pairing code",

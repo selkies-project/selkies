@@ -122,6 +122,8 @@
  "client.nothingFound": "Aucun résultat.",
  "client.nowDecodes": "Le flux est désormais en {format}, que cet appareil peut décoder.",
  "client.off": "Non",
+ "client.openFile": "Choisir un Fichier",
+ "client.openingSays": "Choisissez une application pour ouvrir {name}",
  "client.overview": "Aperçu",
  "client.pair": "Associer",
  "client.pairCode": "Code d'association",

@@ -122,6 +122,8 @@
  "client.nothingFound": "कुछ नहीं मिला।",
  "client.nowDecodes": "स्ट्रीम अब {format} है, जिसे यह डिवाइस डिकोड कर सकता है।",
  "client.off": "बंद",
+ "client.openFile": "फ़ाइल चुनें",
+ "client.openingSays": "{name} खोलने के लिए एक एप्लिकेशन चुनें",
  "client.overview": "अवलोकन",
  "client.pair": "पेयर करें",
  "client.pairCode": "पेयरिंग कोड",

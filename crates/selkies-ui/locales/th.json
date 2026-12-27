@@ -122,6 +122,8 @@
  "client.nothingFound": "ไม่พบรายการ",
  "client.nowDecodes": "ตอนนี้สตรีมเป็น {format} ซึ่งอุปกรณ์นี้ถอดรหัสได้",
  "client.off": "ปิด",
+ "client.openFile": "เลือกไฟล์",
+ "client.openingSays": "เลือกแอปพลิเคชันเพื่อเปิด {name}",
  "client.overview": "ภาพรวม",
  "client.pair": "จับคู่",
  "client.pairCode": "รหัสจับคู่",

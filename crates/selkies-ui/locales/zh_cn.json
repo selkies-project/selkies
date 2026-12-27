@@ -122,6 +122,8 @@
  "client.nothingFound": "未找到任何内容。",
  "client.nowDecodes": "视频流现为 {format}，此设备可以解码。",
  "client.off": "关",
+ "client.openFile": "选择文件",
+ "client.openingSays": "选择一个应用程序来打开 {name}",
  "client.overview": "概览",
  "client.pair": "配对",
  "client.pairCode": "配对码",

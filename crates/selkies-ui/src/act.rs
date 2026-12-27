@@ -368,6 +368,16 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
             return vec![UiCommand::Disconnect];
         }
         "hub:refresh" => return vec![UiCommand::HubRefresh],
+        "hub:open_link" => {
+            let url = state.text("hub:link").trim().to_owned();
+            if !is_link(&url) {
+                return Vec::new();
+            }
+            state.set_text("hub:link", "");
+            return vec![UiCommand::HubOpenLink { url }];
+        }
+        "hub:choose_file" => return vec![UiCommand::HubChooseFile],
+        "hub:open_nothing" => return vec![UiCommand::HubOpenNothing],
         "hub:home_create" => {
             let name = state.text("home:name").trim().to_owned();
             if !is_home_name(&name) {
@@ -601,13 +611,21 @@ fn set_word(key: &str, word: &str, state: &mut UiState) -> Vec<UiCommand> {
     }
 }
 
-/// Does something with a host, an app, or a session of the hub.
+/// Whether a workspace takes the text for a link.
+pub fn is_link(text: &str) -> bool {
+    let known = ["http://", "https://", "ftp://", "magnet:?"];
+    let rest = known.iter().find_map(|scheme| text.strip_prefix(scheme));
+    let is_plain = |c: char| !c.is_whitespace() && !c.is_control();
+    rest.is_some_and(|rest| !rest.is_empty() && rest.chars().all(is_plain)) && text.len() <= 8192
+}
+
 /// Whether a home folder can have the name.
 pub fn is_home_name(name: &str) -> bool {
     let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     !name.is_empty() && name.chars().all(fits) && !name.starts_with("auto-") && name != "cleanroom"
 }
 
+/// Does something with a host, an app, or a session of the hub.
 fn on_hub(rest: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
     let Some((what, id)) = rest.split_once(':') else {
         return Vec::new();
@@ -666,6 +684,9 @@ fn on_hub(rest: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
                 home: id.to_owned(),
             }]
         }
+        "open_in" => vec![UiCommand::HubOpenIn {
+            session_id: id.to_owned(),
+        }],
         "home_delete" => vec![UiCommand::HubDeleteHome {
             name: id.to_owned(),
         }],
@@ -705,5 +726,38 @@ fn on_hub(rest: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
             }]
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workspace_takes_links_and_home_names_as_its_server_does() {
+        for link in ["https://a", "http://a/b?c#d", "ftp://a", "magnet:?xt=urn"] {
+            assert!(is_link(link), "{link}");
+        }
+        for none in [
+            "",
+            "https://",
+            "a.b",
+            "file:///etc/passwd",
+            "https://a b",
+            "javascript:1",
+        ] {
+            assert!(!is_link(none), "{none}");
+        }
+        assert!(is_home_name("My-files_2"));
+        for none in [
+            "",
+            "two words",
+            "../up",
+            "한글",
+            "auto-firefox",
+            "cleanroom",
+        ] {
+            assert!(!is_home_name(none), "{none}");
+        }
     }
 }

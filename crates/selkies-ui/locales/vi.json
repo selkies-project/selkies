@@ -122,6 +122,8 @@
  "client.nothingFound": "Không tìm thấy gì.",
  "client.nowDecodes": "Luồng hiện là {format}, thiết bị này giải mã được.",
  "client.off": "Tắt",
+ "client.openFile": "Chọn tập tin",
+ "client.openingSays": "Chọn một ứng dụng để mở {name}",
  "client.overview": "Tổng quan",
  "client.pair": "Ghép nối",
  "client.pairCode": "Mã ghép nối",
