@@ -152,6 +152,12 @@ impl Capture {
             .collect()
     }
 
+    /// Every captured line, whatever its target.
+    pub(crate) fn all(&self) -> Vec<String> {
+        let lines = self.lines.lock().unwrap();
+        lines.iter().map(|(_, line)| line.clone()).collect()
+    }
+
     pub(crate) fn clear(&self) {
         self.lines.lock().unwrap().clear();
     }

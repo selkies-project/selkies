@@ -699,7 +699,8 @@ async fn shell(args: &Json) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    log::info!(target: "pelorus", "shell: {command}");
+    // A command can hold a password, and a log is what its user sends with a report.
+    log::info!(target: "pelorus", "running a command of {} characters", command.chars().count());
     let mut child = match child.spawn() {
         Ok(child) => child,
         Err(e) => return Output::fail(format!("The command could not be started: {e}")),
@@ -979,6 +980,55 @@ pub async fn handle_tool(_grant: Grant, body: Bytes) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an agent types, runs, or presses stays out of the log at every level up to debug,
+    /// whatever becomes of the call.
+    #[tokio::test]
+    async fn no_text_of_a_call_reaches_the_log() {
+        use crate::http::testing::{Capture, parse_settings, rerun_alone};
+        if rerun_alone("pelorus::tools::tests::no_text_of_a_call_reaches_the_log") {
+            return;
+        }
+        crate::settings::install(parse_settings(&["--command-enabled=true"], &[]));
+        let log = Capture::install();
+        let secret = "hunter2-correct-horse";
+        let all = Capabilities {
+            shell: true,
+            vision: true,
+            windows: true,
+            apps: false,
+            looking: false,
+        };
+        let agent = Agent::outside("log", "Logged");
+        let ran = call(
+            "shell",
+            &json!({"command": format!("echo {secret}")}),
+            all,
+            &agent,
+        )
+        .await;
+        assert!(ran.text.contains(secret), "{}", ran.text);
+        for (name, args) in [
+            ("shell", json!({"command": format!("exit 3 # {secret}")})),
+            ("type", json!({"text": secret, "enter": true})),
+            ("type", json!({"text": secret, "ref": secret})),
+            ("key", json!({"keys": secret})),
+            ("click", json!({"ref": secret})),
+            ("click", json!({"at": [1, 1], "button": secret})),
+            ("launch", json!({"app": secret})),
+            (secret, json!({})),
+        ] {
+            call(name, &args, all, &agent).await;
+        }
+        let lines = log.all();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("running a command of 26")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|line| line.contains(secret)), "{lines:?}");
+    }
 
     #[test]
     fn a_long_output_keeps_its_end() {
