@@ -11,7 +11,7 @@
 //! older ones, including their subsequent damage, while cursor and disable transitions retain
 //! their order. At the cap the queue keeps each console's newest state and all its damage, so no
 //! pixel that changed goes unannounced. Inline updates carry pixels nothing else holds: they
-//! alone wait for room.
+//! alone wait for room, which there is for so many events and for so many bytes of pixels.
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
@@ -52,6 +52,9 @@ pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
 pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
 
 const DISPLAY_QUEUE_CAPACITY: usize = 64;
+/// The most bytes of pixels the queue holds, but for one event with more: a guest that redraws a
+/// large screen faster than it is shown would have the host keep every state of it.
+const DISPLAY_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// A buffer damage rectangle `(x, y, width, height)`.
 pub type Damage = (i32, i32, i32, i32);
@@ -233,6 +236,16 @@ impl DisplayEvent {
         }
     }
 
+    /// The bytes of the pixels it carries itself.
+    fn pixel_bytes(&self) -> usize {
+        match self {
+            Self::ScanoutInline { data, .. }
+            | Self::UpdateInline { data, .. }
+            | Self::CursorDefine { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+
     fn damage_mut(&mut self) -> Option<&mut Damage> {
         match self {
             Self::UpdateMap { damage, .. } | Self::UpdateDmabuf { damage, .. } => Some(damage),
@@ -333,6 +346,14 @@ struct QueueState {
 }
 
 impl QueueState {
+    /// Whether `event` is one too many, or its pixels are.
+    fn is_full_for(&self, event: &DisplayEvent) -> bool {
+        let held: usize = self.events.iter().map(DisplayEvent::pixel_bytes).sum();
+        let more = event.pixel_bytes();
+        self.events.len() >= DISPLAY_QUEUE_CAPACITY
+            || (held > 0 && more > 0 && held + more > DISPLAY_QUEUE_BYTES)
+    }
+
     /// Keeps of a full queue what shows the newest state: a console's last scanout or disable
     /// and what came after it, its damage as one rectangle, and its last cursor. Inline updates
     /// stay, as nothing else holds their pixels.
@@ -477,11 +498,9 @@ impl DisplaySender {
                 state.events.truncate(index);
             }
         }
-        if state.events.len() >= DISPLAY_QUEUE_CAPACITY {
+        if state.is_full_for(&event) {
             state.compact();
-            if state.events.len() >= DISPLAY_QUEUE_CAPACITY
-                && matches!(event, DisplayEvent::UpdateInline { .. })
-            {
+            if state.is_full_for(&event) && matches!(event, DisplayEvent::UpdateInline { .. }) {
                 return Err(event);
             }
         }
@@ -693,6 +712,50 @@ mod tests {
         };
         let accepted = (0..200).filter(|&row| tx.push(update(row))).count();
         assert_eq!(rx.drain_now(usize::MAX).len(), accepted);
+    }
+
+    #[test]
+    fn pixels_nobody_takes_are_bounded_and_the_newest_picture_is_not_refused() {
+        const MIB: usize = 1024 * 1024;
+        let (tx, mut rx) = display_channel();
+        let update = |mib: usize| DisplayEvent::UpdateInline {
+            console: 0,
+            damage: (0, 0, 1, 1),
+            stride: 4,
+            format: PIXMAN_X8R8G8B8,
+            data: vec![0; mib * MIB],
+        };
+        let picture = || DisplayEvent::ScanoutInline {
+            console: 0,
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: PIXMAN_X8R8G8B8,
+            data: vec![0; 40 * MIB],
+        };
+        let pointer = || DisplayEvent::CursorVisible {
+            console: 0,
+            visible: true,
+        };
+        let held = |tx: &DisplaySender| {
+            let state = tx.shared.lock();
+            state.events.iter().map(DisplayEvent::pixel_bytes).sum()
+        };
+        // One larger than the bound goes alone.
+        assert!(tx.push(update(100)));
+        assert!(!tx.push(update(1)));
+        assert_eq!(rx.drain_now(8).len(), 1);
+
+        let taken = (0..200).filter(|_| tx.push(update(16))).count();
+        assert_eq!(taken * 16 * MIB, DISPLAY_QUEUE_BYTES);
+        for _ in 0..50 {
+            assert!(tx.push(picture()) && tx.push(pointer()));
+            let held: usize = held(&tx);
+            assert!(held <= DISPLAY_QUEUE_BYTES + 40 * MIB, "{held} bytes");
+        }
+        let events = rx.drain_now(64);
+        let last = events.iter().rfind(|event| event.is_scanout());
+        assert!(matches!(last, Some(DisplayEvent::ScanoutInline { .. })));
     }
 
     #[tokio::test]
