@@ -451,6 +451,8 @@ pub struct Client {
     frag: AtomicBool,
     /// Whether this connection receives frame-attached seamless chop masks (`FRAME_CHOP`).
     chop: AtomicBool,
+    /// Whether the page may lack the mask it was last sent.
+    chop_lost: AtomicBool,
     /// The display's steered video rate in kbit/s, `None` at its ceiling, when the steer said,
     /// and the audio written by then with its rate since the tick before, in bytes a second
     /// (`Client::narrowed_path`).
@@ -555,6 +557,7 @@ impl Client {
             still: AtomicBool::new(false),
             frag: AtomicBool::new(false),
             chop: AtomicBool::new(false),
+            chop_lost: AtomicBool::new(false),
             steered: Mutex::new(None),
             primary: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
@@ -677,8 +680,20 @@ impl Client {
         self.chop.load(Ordering::Relaxed)
     }
 
+    /// Has the next frame bring its mask though it is the one last sent, which may have gone with
+    /// a frame that was lost.
+    pub fn lose_chop(&self) {
+        self.chop_lost.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::lose_chop`] was called since this was last asked.
+    pub fn take_chop_lost(&self) -> bool {
+        self.chop_lost.swap(false, Ordering::Relaxed)
+    }
+
     /// Enables or disables frame-attached seamless chop masks on this connection.
     pub fn set_chop(&self, on: bool) {
+        self.lose_chop();
         self.chop.store(on, Ordering::Relaxed);
     }
 

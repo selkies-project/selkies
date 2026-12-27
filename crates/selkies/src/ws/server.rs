@@ -698,6 +698,9 @@ impl WsService {
     /// report told: most such reports name frames encoded before the page's last report reached
     /// the encoder, which it covers, and telling one would hold the floor a second longer.
     pub(crate) fn lost_frame(&self, client: ClientId, display_id: &str, frame_id: i64) {
+        if let Some(client) = self.client(client) {
+            client.lose_chop();
+        }
         self.tell_lost_frames(client, display_id, Some((frame_id & 0xFFFF) as u16));
     }
 
@@ -3877,14 +3880,12 @@ impl WsService {
                         frame.data.len(), WS_MESSAGE_SIZE_HARD_CAP);
                     continue;
                 }
-                let chop = (frame.stripe_y_start == 0)
-                    .then(|| batch_chop.clone())
-                    .flatten();
                 self.fan_out(
                     &display_id,
                     RelayItem {
                         data: frame_bytes(frame),
-                        chop,
+                        // On each stripe: a relay sends it with the first that goes out.
+                        chop: batch_chop.clone(),
                         frame_id: (frame.frame_id & 0xFFFF) as u16,
                         capture_ns: frame.timing.capture_ns,
                         encode_start_ns: frame.timing.encode_start_ns,

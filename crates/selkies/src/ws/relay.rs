@@ -1440,7 +1440,7 @@ impl VideoRelay {
             let relay = Arc::downgrade(&self);
             Arc::new(move || relay.upgrade().is_some_and(|r| r.waits()))
         };
-        let mut last_chop: Option<Bytes> = None;
+        let mut masks = SentMask::default();
         loop {
             // Read before this relay's lock is taken: neither lock is taken under the other,
             // here or where the writer asks `waiting`.
@@ -1514,26 +1514,11 @@ impl VideoRelay {
             let ping_behind = self.host.note_send(self.client.id, &self.display_id, &item);
             let what = format!("Video relay for '{}'", self.display_id);
             let data = item.data;
-            let wire = if self.client.wants_chop() {
-                if let Some(chop) = item.chop {
-                    let is_key = video_header(&data).is_some_and(|h| h.key);
-                    if is_key || last_chop.as_ref() != Some(&chop) {
-                        if let Some(spliced) = splice_chop(&data, &chop) {
-                            last_chop = Some(chop);
-                            spliced
-                        } else {
-                            data.clone()
-                        }
-                    } else {
-                        data.clone()
-                    }
-                } else {
-                    data.clone()
-                }
-            } else {
-                last_chop = None;
-                data.clone()
-            };
+            if self.client.take_chop_lost() {
+                masks = SentMask::default();
+            }
+            let chop = item.chop.filter(|_| self.client.wants_chop());
+            let wire = masks.attach(&data, chop, item.frame_id);
             match self
                 .client
                 .send_bulk(Frame::Binary(wire), &what, ping_behind, &waiting)
@@ -1684,6 +1669,36 @@ impl VideoRelay {
     }
 }
 
+/// The mask a page has, so that it is sent when it changes and with each key frame.
+#[derive(Default)]
+struct SentMask {
+    mask: Option<Bytes>,
+    /// The key frame it last went with, which comes in several rows.
+    key: Option<u16>,
+}
+
+impl SentMask {
+    /// `data`, a frame or a stripe of one, with the frame's mask where the page needs it.
+    fn attach(&mut self, data: &Bytes, chop: Option<Bytes>, frame_id: u16) -> Bytes {
+        let Some(chop) = chop else {
+            return data.clone();
+        };
+        let key = video_header(data).is_some_and(|h| h.key);
+        let key = key && self.key != Some(frame_id);
+        if !key && self.mask.as_ref() == Some(&chop) {
+            return data.clone();
+        }
+        let Some(wire) = splice_chop(data, &chop) else {
+            return data.clone();
+        };
+        self.mask = Some(chop);
+        if key {
+            self.key = Some(frame_id);
+        }
+        wire
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -1724,6 +1739,28 @@ mod tests {
             encode_start_ns: 0,
             encode_end_ns: 0,
         }
+    }
+
+    #[test]
+    fn a_mask_goes_out_as_it_changes_with_whatever_goes_out_first() {
+        let mut masks = SentMask::default();
+        let (one, two) = (Bytes::from_static(b"one"), Bytes::from_static(b"two"));
+        let carries = |wire: &Bytes| wire[1] & crate::ws::protocol::FRAME_CHOP != 0;
+        // A JPEG whose top did not change: its first stripe lies lower.
+        let stripe =
+            |y: u8| Bytes::from(vec![crate::ws::protocol::OPCODE_JPEG, 0, 0, 5, 0, y, 9, 9]);
+        assert!(carries(&masks.attach(&stripe(64), Some(one.clone()), 5)));
+        assert!(!carries(&masks.attach(&stripe(128), Some(one), 5)));
+        assert!(carries(&masks.attach(&stripe(128), Some(two.clone()), 6)));
+        // A frame without one leaves the page the mask it has.
+        assert!(!carries(&masks.attach(&stripe(0), None, 7)));
+        assert!(!carries(&masks.attach(&stripe(0), Some(two.clone()), 8)));
+        // Each key frame brings it, in its first row alone.
+        let rows = [0, 64].map(|row| chunk(9, 9, true, 40, row, WIRE_H264, false).data);
+        assert!(carries(&masks.attach(&rows[0], Some(two.clone()), 9)));
+        assert!(!carries(&masks.attach(&rows[1], Some(two.clone()), 9)));
+        assert!(carries(&masks.attach(&key(10).data, Some(two.clone()), 10)));
+        assert!(!carries(&masks.attach(&delta(11, 10).data, Some(two), 11)));
     }
 
     fn delta(frame_id: u16, reference: u16) -> RelayItem {

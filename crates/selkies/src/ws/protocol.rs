@@ -64,8 +64,9 @@ const JPEG_HEADER_LEN: usize = 6;
 /// Bytes of a `0x04` video frame header ahead of the video bitstream.
 const VIDEO_HEADER_LEN: usize = 12;
 
-/// Attaches a serialized Y-X banded chop mask directly to a `0x04` video frame or stripe-0 `0x03`
-/// JPEG frame for seamless click-through clients.
+/// Attaches a serialized Y-X banded chop mask directly to a `0x04` video frame or a `0x03` JPEG
+/// stripe for seamless click-through clients. A frame comes in the stripes that changed, so the
+/// first of them may lie anywhere.
 ///
 /// Sets [`FRAME_CHOP`] in byte 1 and inserts `[len_be16, chop...]` immediately after the fixed
 /// header so `frame_id`, codec, keyframe, and dimension fields remain at their standard offsets.
@@ -73,9 +74,7 @@ pub fn splice_chop(frame: &bytes::Bytes, chop: &[u8]) -> Option<bytes::Bytes> {
     let chop_len = u16::try_from(chop.len()).ok()?;
     let header_len = match *frame.first()? {
         OPCODE_VIDEO if frame.len() > VIDEO_HEADER_LEN => VIDEO_HEADER_LEN,
-        OPCODE_JPEG if frame.len() > JPEG_HEADER_LEN && frame[4] == 0 && frame[5] == 0 => {
-            JPEG_HEADER_LEN
-        }
+        OPCODE_JPEG if frame.len() > JPEG_HEADER_LEN => JPEG_HEADER_LEN,
         _ => return None,
     };
     if frame[1] & FRAME_CHOP != 0 {
