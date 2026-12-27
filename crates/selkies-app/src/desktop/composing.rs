@@ -84,6 +84,10 @@ fn tell_place(window: &Window, at: [f32; 4], known: &mut Option<[f64; 4]>) {
 impl DesktopApp {
     /// What an input method writes, for the interface's field or the session.
     pub(super) fn input_method_wrote(&mut self, ime: Ime) {
+        if ime == Ime::Enabled {
+            // The place was told to the method that was there before, if this one was chosen since.
+            self.writing_at = None;
+        }
         if !self.types_for_session() {
             let input = match ime {
                 Ime::Preedit(text, _) => UiInput::Compose(text),
@@ -108,6 +112,11 @@ impl DesktopApp {
 
     /// What an input method writes in the window of a display beside the primary.
     pub(super) fn wrote_beside(&mut self, win_id: WindowId, ime: Ime) {
+        if ime == Ime::Enabled
+            && let Some(sec) = self.secondaries.get_mut(&win_id)
+        {
+            sec.writing_at = None;
+        }
         let Some(sec) = self.secondaries.get(&win_id) else {
             return;
         };
