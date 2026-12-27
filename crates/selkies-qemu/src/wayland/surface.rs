@@ -997,8 +997,8 @@ impl WaylandState {
             why.clone_into(&mut self.dmabuf_warned);
             warn!(
                 target: "wayland",
-                "the guest's GPU buffers are not shown: {why}. Run QEMU on the GPU Selkies uses, or \
-                 its display with gl=off"
+                "the guest's GPU buffers are not shown: {why}. Name the render node of QEMU's \
+                 display in SELKIES_RENDER_DRI and SELKIES_ENCODE_DRI, or run it with gl=off"
             );
         }
     }

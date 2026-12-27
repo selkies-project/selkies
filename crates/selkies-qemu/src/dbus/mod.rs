@@ -104,6 +104,8 @@ pub struct QemuProbe {
     /// Whether the bridge can be the peer of the guest's agent ([`agent`]).
     pub has_agent: bool,
     pub vdagent: Option<qmp::VdagentStatus>,
+    /// The render node of the GPU that QEMU draws on ([`qmp::render_node`]).
+    pub render_node: Option<PathBuf>,
 }
 
 /// Probes a running QEMU instance for graphic consoles, D-Bus audio, and clipboard support
@@ -146,9 +148,12 @@ pub async fn probe(
     .await;
     let webcam = chardev::find(&control, destination.as_deref(), chardev::WEBCAM_NAME).await;
     let agent = chardev::find(&control, destination.as_deref(), agent::PORT_NAME).await;
-    let vdagent = match transport {
-        Transport::Qmp { socket } => qmp::query_vdagent(socket).await.ok(),
-        _ => None,
+    let (vdagent, render_node) = match transport {
+        Transport::Qmp { socket } => (
+            qmp::query_vdagent(socket).await.ok(),
+            qmp::render_node(socket).await,
+        ),
+        _ => (None, None),
     };
     Ok(QemuProbe {
         vm,
@@ -158,6 +163,7 @@ pub async fn probe(
         has_webcam: matches!(webcam, Ok(Some(_))),
         has_agent: matches!(agent, Ok(Some(_))),
         vdagent,
+        render_node,
     })
 }
 

@@ -400,6 +400,31 @@ fn names_no_sound(config: &Config) -> bool {
         && config.audio_source.is_none()
 }
 
+/// Whether the settings leave it open which GPU the server uses.
+fn names_no_gpu(settings: &Settings) -> bool {
+    settings.render_dri().is_empty()
+        && settings.encode_dri().is_empty()
+        && settings.gpu_id().is_empty()
+        && settings.auto_gpu() == "true"
+}
+
+/// `node`, the GPU of QEMU's display, where this user may use it as well: a compositor on another
+/// one cannot show the guest's pictures.
+fn shared_gpu(node: PathBuf) -> Option<PathBuf> {
+    let opened = fs::OpenOptions::new().read(true).write(true).open(&node);
+    match opened {
+        Ok(_) => {
+            info!(target: "qemu", "using the GPU of QEMU's display, {}", node.display());
+            Some(node)
+        }
+        Err(error) => {
+            let node = node.display();
+            warn!(target: "qemu", "the GPU of QEMU's display cannot be used, {node}: {error}");
+            None
+        }
+    }
+}
+
 /// A sound server for this process alone, as a session has one ([`Session::sound_server`]): the
 /// server makes the sink it records there, and the guest plays into it. It ends with this, and
 /// nothing else does: QEMU itself may be a child of this process, from the script that ran both.
@@ -569,6 +594,7 @@ fn run_integrated(
             audio_out: config.audio_mode.plays_output(),
             audio_in: config.audio_mode.captures_input() && config.microphone,
             mute: None,
+            render_node: None,
             clipboard: config.clipboard,
             webcam: false,
             agent: false,
@@ -653,6 +679,10 @@ fn run_integrated(
         warn!(target: "audio", "{UNHEARD}: {mute}");
         sound = None;
     }
+    caps.render_node = caps
+        .render_node
+        .filter(|_| names_no_gpu(&preflight))
+        .and_then(shared_gpu);
     if let Some(server) = sound.as_ref().and_then(OwnSound::server) {
         config.pulse_server = Some(server.to_owned());
         // SAFETY: called single-threaded, between the probe's runtime and the server's.
@@ -1068,6 +1098,7 @@ mod tests {
             audio_out: true,
             audio_in: false,
             mute: None,
+            render_node: None,
             clipboard: true,
             webcam: false,
             agent: false,
@@ -1167,6 +1198,44 @@ mod tests {
             }
         }
         assert!(root.join("dir").is_dir());
+    }
+
+    #[test]
+    fn the_gpu_of_qemus_display_is_used_unless_another_is_named() {
+        let caps = DetectedCapabilities {
+            graphic_consoles: 1,
+            audio_out: false,
+            audio_in: false,
+            mute: None,
+            render_node: Some("/dev/dri/renderD129".into()),
+            clipboard: false,
+            webcam: false,
+            agent: false,
+            uploads: None,
+            qmp: false,
+            fixed_resolution: None,
+        };
+        let settings = resolve_integrated_settings(&[], &caps, &env_map(&[]));
+        assert_eq!(settings.render_dri(), "/dev/dri/renderD129");
+        assert_eq!(settings.encode_dri(), "/dev/dri/renderD129");
+
+        let caps = DetectedCapabilities {
+            render_node: None,
+            ..caps
+        };
+        let open = |args: &[&str], env: &[(&str, &str)]| {
+            names_no_gpu(&resolve_integrated_settings(
+                &argv(args),
+                &caps,
+                &env_map(env),
+            ))
+        };
+        assert!(open(&[], &[]));
+        assert!(!open(&["--gpu-id=1"], &[]));
+        assert!(!open(&["--auto-gpu=intel"], &[]));
+        assert!(!open(&["--auto-gpu=false"], &[]));
+        assert!(!open(&["--encode-dri=/dev/dri/renderD128"], &[]));
+        assert!(!open(&[], &[("SELKIES_RENDER_DRI", "/dev/dri/renderD128")]));
     }
 
     #[test]

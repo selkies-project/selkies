@@ -17,7 +17,7 @@ use std::io::IoSlice;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
@@ -120,6 +120,55 @@ pub async fn query_vdagent_over(stream: UnixStream) -> Result<VdagentStatus, Str
         }
     } else {
         VdagentStatus::Absent
+    })
+}
+
+/// The render node of the GPU the QEMU at `path` draws its display on, where it says so or can be
+/// seen to; `None` too where its display does without a GPU.
+pub async fn render_node(path: &Path) -> Option<PathBuf> {
+    let ask = async {
+        let stream = UnixStream::connect(path).await.ok()?;
+        let qemu = stream.peer_cred().ok().and_then(|peer| peer.pid());
+        let mut reader = BufReader::new(stream);
+        read_json_line(&mut reader).await.ok()?.get("QMP")?;
+        let negotiate = json!({ "execute": "qmp_capabilities" });
+        send_command(&mut reader, &negotiate, None).await.ok()?;
+        let query = json!({ "execute": "query-display-options" });
+        let options = send_command(&mut reader, &query, None).await.ok()?;
+        Some((options, qemu))
+    };
+    let (options, qemu) = timeout(QMP_TIMEOUT, ask).await.ok()??;
+    let gl = options.get("gl").and_then(Value::as_str)?;
+    if gl == "off" {
+        return None;
+    }
+    let node = match options.get("rendernode").and_then(Value::as_str) {
+        // It may be named by a link of `/dev/dri/by-path`.
+        Some(named) => std::fs::canonicalize(named).ok()?,
+        None => held_node(Path::new(&format!("/proc/{}/fd", qemu?)))?,
+    };
+    is_render_node(&node).then_some(node)
+}
+
+/// The one render node among the descriptors of `directory`, which takes the rights of the
+/// process they belong to.
+fn held_node(directory: &Path) -> Option<PathBuf> {
+    let links = std::fs::read_dir(directory).ok()?.flatten();
+    let mut nodes = links
+        .filter_map(|link| std::fs::read_link(link.path()).ok())
+        .filter(|target| is_render_node(target));
+    let first = nodes.next()?;
+    nodes.all(|other| other == first).then_some(first)
+}
+
+/// Whether `path` is a render node's by its name, which is all of it: it goes into settings that a
+/// shell may read.
+fn is_render_node(path: &Path) -> bool {
+    let number = path
+        .to_str()
+        .and_then(|path| path.strip_prefix("/dev/dri/renderD"));
+    number.is_some_and(|number| {
+        !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
     })
 }
 
@@ -315,6 +364,62 @@ mod tests {
         }
         let text = String::from_utf8(buf[..msg.bytes].to_vec()).unwrap();
         (text, received)
+    }
+
+    #[tokio::test]
+    async fn a_display_without_a_gpu_or_with_another_device_names_none() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("qmp.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        for options in [
+            r#""gl":"on","rendernode":"/dev/null""#,
+            r#""gl":"on","rendernode":"/nowhere'; id; '""#,
+            r#""gl":"off","rendernode":"/dev/dri/renderD128""#,
+            r#""rendernode":"/dev/dri/renderD128""#,
+        ] {
+            let listener = listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut client, _) = listener.accept().unwrap();
+                client.write_all(b"{\"QMP\":{}}\n").unwrap();
+                recv_with_fd(&client);
+                client.write_all(b"{\"return\":{}}\n").unwrap();
+                assert!(recv_with_fd(&client).0.contains("query-display-options"));
+                writeln!(client, "{{\"return\":{{\"type\":\"dbus\",{options}}}}}").unwrap();
+            });
+            assert_eq!(render_node(&path).await, None, "{options}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_process_that_holds_one_render_node_draws_on_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let hold = |name: &str, target: &str| {
+            std::os::unix::fs::symlink(target, directory.path().join(name)).unwrap();
+        };
+        hold("0", "/dev/null");
+        hold("1", "socket:[1]");
+        assert_eq!(held_node(directory.path()), None);
+        hold("2", "/dev/dri/renderD129");
+        hold("3", "/dev/dri/renderD129");
+        let held = held_node(directory.path());
+        assert_eq!(held.as_deref(), Some(Path::new("/dev/dri/renderD129")));
+        hold("4", "/dev/dri/renderD128");
+        assert_eq!(held_node(directory.path()), None, "either may be it");
+    }
+
+    #[test]
+    fn only_a_render_nodes_own_path_is_one() {
+        assert!(is_render_node(Path::new("/dev/dri/renderD128")));
+        for other in [
+            "/dev/dri/renderD",
+            "/dev/dri/card0",
+            "/dev/dri/renderD128'; id; '",
+            "/tmp/dev/dri/renderD128",
+        ] {
+            assert!(!is_render_node(Path::new(other)), "{other}");
+        }
     }
 
     #[tokio::test]

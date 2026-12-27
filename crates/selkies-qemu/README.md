@@ -258,6 +258,8 @@ starting the server via `selkies qemu --print-selkies-env`:
     its own where the host has none.
   - Enables `SELKIES_MICROPHONE_ENABLED` only when audio is active and
     `--microphone` is requested.
+  - Sets `SELKIES_RENDER_DRI` and `SELKIES_ENCODE_DRI` to the GPU of QEMU's
+    display, with `--qmp`, where that uses one.
   - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
     device of the guest's [camera](#webcam).
   - Hides clipboard automatically when `--no-clipboard` is passed, or, with
@@ -319,6 +321,13 @@ On a host with a GPU, `-device virtio-vga-gl` with
 `-display dbus,p2p=yes,gl=on,audiodev=guest-audio` gives the guest 3D graphics
 and hands its pictures on without a copy. Without one, QEMU ends over `gl=on`
 with `egl: no drm render node available`.
+
+Selkies has to draw on the same GPU to show those pictures. With `--qmp` it takes
+the one of QEMU's display by itself, for its encoder too, unless one of its own
+settings names a GPU. A QEMU of another user has to be told its GPU for that,
+with `rendernode=/dev/dri/renderD129` behind `gl=on`. With `--dbus-addr` or
+`--attach` on a host with several GPUs, name it on both sides: there, and as
+`SELKIES_RENDER_DRI` and `SELKIES_ENCODE_DRI` for Selkies.
 
 Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +
 automatic capability-pruned dashboard profile):

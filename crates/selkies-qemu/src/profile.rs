@@ -17,6 +17,7 @@
 
 use std::fmt::Write as _;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -78,6 +79,8 @@ pub struct DetectedCapabilities {
     pub audio_in: bool,
     /// Why the sound a virtual machine has is not played, though it was asked for.
     pub mute: Option<&'static str>,
+    /// The render node of the GPU that QEMU draws on, for the compositor to take its pictures.
+    pub render_node: Option<PathBuf>,
     pub clipboard: bool,
     pub webcam: bool,
     /// Whether the bridge is the peer of the guest's agent, for pictures and files.
@@ -106,6 +109,7 @@ pub async fn resolve_capabilities(
             audio_out,
             audio_in: audio_out && request.microphone,
             mute: None,
+            render_node: None,
             clipboard: request.clipboard,
             webcam: false,
             agent: false,
@@ -172,6 +176,7 @@ pub async fn resolve_capabilities(
         audio_out,
         audio_in,
         mute,
+        render_node: probe.render_node,
         clipboard,
         webcam: probe.has_webcam,
         agent: probe.has_agent,
@@ -295,6 +300,11 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
 
     pairs.push(("SELKIES_VM_CONTROLS", caps.qmp.to_string()));
 
+    if let Some(node) = caps.render_node.as_ref().and_then(|node| node.to_str()) {
+        // The encoder follows the compositor to a GPU only where that one picked it by itself.
+        pairs.push(("SELKIES_RENDER_DRI", node.to_owned()));
+        pairs.push(("SELKIES_ENCODE_DRI", node.to_owned()));
+    }
     if let Some((width, height)) = caps.fixed_resolution {
         pairs.push(("SELKIES_MANUAL_RESOLUTION", "true|locked".to_owned()));
         pairs.push(("SELKIES_MANUAL_WIDTH", width.to_string()));
@@ -346,6 +356,7 @@ mod tests {
             audio_out: false,
             audio_in: false,
             mute: None,
+            render_node: None,
             clipboard: false,
             webcam: false,
             agent: false,
@@ -402,6 +413,7 @@ mod tests {
             audio_out: true,
             audio_in: true,
             mute: None,
+            render_node: None,
             clipboard: true,
             webcam: true,
             agent: true,
