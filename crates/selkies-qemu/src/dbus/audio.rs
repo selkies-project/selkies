@@ -26,6 +26,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 use crate::config::{AudioMode, Config};
+use crate::seldom::Seldom;
 
 /// Default PCM format before QEMU sends `Init`: 48 kHz signed 16-bit stereo, little-endian.
 pub const DEFAULT_PCM_FORMAT: PcmFormat = PcmFormat {
@@ -45,6 +46,8 @@ const OUTPUT_CHUNKS: usize = 8;
 const OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_READ_BYTES: usize = 65_536;
 const PULSE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// The guest's streams, in the log.
+static SAID: Seldom = Seldom::new();
 
 /// A validated PCM stream layout from `AudioOutListener.Init` or `AudioInListener.Init`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,16 +474,20 @@ impl AudioOutListener {
         )
         .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unsupported PCM format".to_owned()))?;
         self.output.open(id, format).map_err(|error| {
-            warn!(target: "audio", "QEMU playback stream {id} is not played: {error}");
+            if SAID.may() {
+                warn!(target: "audio", "QEMU playback stream {id} is not played: {error}");
+            }
             zbus::fdo::Error::Failed(error)
         })?;
-        info!(
-            target: "audio",
-            "QEMU playback stream {id} active: {} Hz, {} ch, {}",
-            format.rate,
-            format.channels,
-            format.pulse_name()
-        );
+        if SAID.may() {
+            info!(
+                target: "audio",
+                "QEMU playback stream {id} active: {} Hz, {} ch, {}",
+                format.rate,
+                format.channels,
+                format.pulse_name()
+            );
+        }
         Ok(())
     }
 
@@ -802,13 +809,15 @@ impl AudioInListener {
         // QEMU announces the streams the guest has open and then which of them record.
         let holder = streams.recording.unwrap_or(id);
         self.hand_over(&mut streams, holder);
-        info!(
-            target: "audio",
-            "QEMU capture stream {id} active: {} Hz, {} ch, {}",
-            format.rate,
-            format.channels,
-            format.pulse_name()
-        );
+        if SAID.may() {
+            info!(
+                target: "audio",
+                "QEMU capture stream {id} active: {} Hz, {} ch, {}",
+                format.rate,
+                format.channels,
+                format.pulse_name()
+            );
+        }
         Ok(())
     }
 

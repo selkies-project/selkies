@@ -44,6 +44,7 @@ use crate::keymap::{
     QEMU_BUTTON_WHEEL_DOWN, QEMU_BUTTON_WHEEL_LEFT, QEMU_BUTTON_WHEEL_RIGHT, QEMU_BUTTON_WHEEL_UP,
     evdev_to_qemu, linux_button_to_qemu,
 };
+use crate::seldom::Seldom;
 use crate::{qmp, usbredir};
 use audio::{AudioInListener, AudioOut, AudioOutListener, Microphone};
 use clipboard::{ClipboardBridge, GUEST_SETTLE};
@@ -765,7 +766,8 @@ fn handle_properties_signal(message: &Message, state: &ConsoleState) {
     {
         let previous = state.is_absolute(slot);
         state.set_absolute(slot, absolute);
-        if previous != absolute {
+        static SAID: Seldom = Seldom::new();
+        if previous != absolute && SAID.may() {
             info!(
                 target: "input",
                 "Console_{qemu_id} mouse mode changed: absolute={absolute}"

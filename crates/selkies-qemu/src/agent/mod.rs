@@ -40,6 +40,7 @@ use self::peer::{Event, Peer};
 use self::protocol::{Copied, Mouse};
 use self::size::{Follow, Screens};
 use crate::event::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent};
+use crate::seldom::Seldom;
 
 /// The name of the agent's port, and of the character device that makes the bridge its peer.
 pub const PORT_NAME: &str = "com.redhat.spice.0";
@@ -73,6 +74,8 @@ const FIRST_CLAIM: Duration = Duration::from_millis(200);
 /// How long after the guest closed the port, or wrote what makes no sense, it is served again.
 const AGAIN: Duration = Duration::from_secs(1);
 const AGAIN_AFTER_ERROR: Duration = Duration::from_secs(5);
+/// The agent's coming and going, in the log.
+static SAID: Seldom = Seldom::new();
 
 /// A file for the guest.
 #[derive(Debug)]
@@ -298,7 +301,9 @@ impl Agent {
             };
             match ended {
                 Ok(()) => {
-                    info!(target: "qemu", "the guest's agent went away");
+                    if SAID.may() {
+                        info!(target: "qemu", "the guest's agent went away");
+                    }
                     told.clear();
                     sleep(AGAIN).await;
                 }
@@ -375,12 +380,14 @@ impl Served<'_> {
                 && peer.takes_mouse()
             {
                 agent.fresh.store(true, Ordering::Relaxed);
-                info!(
-                    target: "qemu",
-                    "the guest's agent is there: files={}, clipboard={}",
-                    peer.takes_files(),
-                    agent.clipboard
-                );
+                if SAID.may() {
+                    info!(
+                        target: "qemu",
+                        "the guest's agent is there: files={}, clipboard={}",
+                        peer.takes_files(),
+                        agent.clipboard
+                    );
+                }
             }
             taken.send_if_modified(|taken| {
                 std::mem::replace(taken, peer.takes_files()) != peer.takes_files()

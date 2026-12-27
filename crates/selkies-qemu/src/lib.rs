@@ -22,6 +22,7 @@ pub mod event;
 pub mod keymap;
 pub mod profile;
 pub mod qmp;
+mod seldom;
 pub mod session;
 pub mod usbredir;
 pub mod wayland;

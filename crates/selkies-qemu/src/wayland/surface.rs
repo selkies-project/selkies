@@ -51,6 +51,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use crate::event::{Damage, DisplayEvent, InputEvent, MAX_DISPLAY_SIDE, Screen};
+use crate::seldom::Seldom;
 use crate::wayland::buffer::{
     BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, blit_rows,
     clamp_damage, inline_wl_format, native_wl_format, new_buffer_busy, pool_size,
@@ -989,7 +990,8 @@ impl WaylandState {
     /// Says that the guest's GPU buffers are not shown and why, once for each reason: a guest hands
     /// one over with every frame it draws.
     fn warn_refused(&mut self, why: &str) {
-        if self.dmabuf_warned != why {
+        static SAID: Seldom = Seldom::new();
+        if self.dmabuf_warned != why && SAID.may() {
             why.clone_into(&mut self.dmabuf_warned);
             warn!(
                 target: "wayland",
