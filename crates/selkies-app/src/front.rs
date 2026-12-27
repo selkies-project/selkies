@@ -143,7 +143,7 @@ pub struct Seamless {
     /// When the connection was lost, while another is being opened.
     lost: Option<Instant>,
     /// The host's reason why it cannot, a key as the server's are.
-    pub host_refusal: Option<&'static str>,
+    host_refusal: Option<&'static str>,
     /// The reason the server gave last.
     server_refusal: Option<String>,
 }
@@ -4183,6 +4183,15 @@ impl FrontController {
         }
     }
 
+    /// Says why the host has no window that is seen through, or that it has. The mode would lay an
+    /// opaque picture over the whole desktop without, and ends.
+    pub fn set_seamless_host(&mut self, refusal: Option<&'static str>) {
+        self.seamless.host_refusal = refusal;
+        if let Some(reason) = refusal.filter(|_| self.seamless.wanted) {
+            self.refuse_seamless(reason);
+        }
+    }
+
     /// Goes back to one opaque window for the whole session.
     pub fn end_seamless(&mut self) {
         if !std::mem::take(&mut self.seamless.wanted) {
@@ -6633,6 +6642,18 @@ mod tests {
         front.apply_session_update(SessionUpdate::RoleChanged(SessionRole::Viewer));
         assert!(!front.seamless.wanted);
         assert_eq!(front.seamless_refusal(), Some("viewer"));
+
+        // The compositor goes while the mode is on, and comes back
+        front.apply_session_update(SessionUpdate::RoleChanged(SessionRole::Controller));
+        front.start_seamless();
+        front.set_seamless_host(None);
+        assert!(front.seamless.wanted);
+        front.set_seamless_host(Some("no_compositor"));
+        assert!(!front.seamless.wanted);
+        front.start_seamless();
+        assert!(!front.seamless.wanted, "it is refused");
+        front.set_seamless_host(None);
+        assert_eq!(front.seamless_refusal(), None);
     }
 
     /// The sound was left muted, and a program that starts anew plays none of it.

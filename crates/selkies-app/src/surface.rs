@@ -122,6 +122,37 @@ fn x11_see_through(window: &Window, on: bool) -> Result<(), String> {
     told().map_err(|err| err.to_string())
 }
 
+/// Whether what is behind the window can be seen through it at all. An X server without a compositor
+/// shows black there. One that does not answer is believed to have one.
+#[must_use]
+pub fn can_see_through(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) =
+        window.window_handle().map(|handle| handle.as_raw())
+    {
+        return x11_blends().unwrap_or(true);
+    }
+    let _ = window;
+    true
+}
+
+/// Whether a compositor runs on the X server, or behind it, as one of Wayland's does.
+#[cfg(target_os = "linux")]
+fn x11_blends() -> Result<bool, Box<dyn std::error::Error>> {
+    use x11rb::connection::RequestConnection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (conn, screen) = x11rb::connect(None)?;
+    // An older one of Wayland's has no extension to be known by.
+    let is_beside_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if is_beside_wayland || conn.extension_information("XWAYLAND")?.is_some() {
+        return Ok(true);
+    }
+    let name = format!("_NET_WM_CM_S{screen}");
+    let compositor = conn.intern_atom(false, name.as_bytes())?.reply()?.atom;
+    let owner = conn.get_selection_owner(compositor)?.reply()?.owner;
+    Ok(owner != x11rb::NONE)
+}
+
 /// How far the system covers the window from the top, the right, the bottom, and the left, in
 /// points.
 #[must_use]

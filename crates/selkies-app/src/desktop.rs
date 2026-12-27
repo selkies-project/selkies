@@ -1636,6 +1636,10 @@ impl DesktopApp {
             }
             WindowEvent::Focused(true) => {
                 self.follow_opened();
+                // A compositor is started and ended as its user likes.
+                if let Some(p) = &self.primary {
+                    self.front.set_seamless_host(no_see_through(p));
+                }
                 if std::mem::take(&mut self.front.ui.state.covered) {
                     self.front.ui.mark_dirty();
                 }
@@ -2499,10 +2503,6 @@ impl ApplicationHandler for DesktopApp {
             event_loop.exit();
             return;
         };
-        if !renderer.is_gpu {
-            // It would be an opaque picture over the whole desktop.
-            self.front.seamless.host_refusal = Some("no_graphics_card");
-        }
         self.voice = Some(Voice::new(event_loop, &window, &self.wake));
         window.set_visible(true);
         // A window manager of X11 does not hear it of a window that is not shown.
@@ -2560,6 +2560,8 @@ impl ApplicationHandler for DesktopApp {
             last_active_split: None,
             last_bar_strip: None,
         });
+        let refusal = self.primary.as_ref().and_then(no_see_through);
+        self.front.set_seamless_host(refusal);
     }
 
     /// Android takes the surface of a program it puts in the background; [`Self::resumed`] makes
@@ -2998,6 +3000,14 @@ fn map_chop_to_window(
         }
     }
     out
+}
+
+/// Why the window cannot be seen through, which seamless mode needs.
+fn no_see_through(primary: &PrimaryWindow) -> Option<&'static str> {
+    if !primary.is_gpu() {
+        return Some("no_graphics_card");
+    }
+    (!surface::can_see_through(&primary.window)).then_some("no_compositor")
 }
 
 /// Detects which edge (`"top"` or `"bottom"`) the remote desktop panel should sit on so it does
