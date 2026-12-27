@@ -183,6 +183,8 @@ async function writeRoot(staging: string, index: DocsVersions): Promise<void> {
   await writeFile(join(staging, '.nojekyll'), '');
   // docs.selkies.io/install.sh, for `curl | sh`, which follows no redirect page.
   await cp(join(repoRoot, 'scripts/install.sh'), join(staging, 'install.sh'));
+  // docs.selkies.io/install.ps1, for `irm | iex`, which follows no redirect page.
+  await cp(join(repoRoot, 'infra/windows/install.ps1'), join(staging, 'install.ps1'));
   await cp(join(staging, index.default, '404.html'), join(staging, '404.html'));
   await writeRedirects(staging, '', index.default);
 }
