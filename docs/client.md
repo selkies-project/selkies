@@ -44,7 +44,7 @@ The client does not look for updates unless you turn on *Tell me of newer versio
 
 ### Builds of `main`
 
-The [pre-releases](https://github.com/selkies-project/selkies/releases) carry the same files, with the version `0.0.0.dev0`, where a change touched the client. The run of [the CI workflow](https://github.com/selkies-project/selkies/actions/workflows/ci.yaml?query=branch%3Amain+is%3Asuccess) that made one keeps for 14 days, for those signed in to GitHub, what no release has:
+The [pre-releases](https://github.com/selkies-project/selkies/releases) carry the same files, with the version `0.0.0.dev0`, where the client changed since the last one that has them. The run of [the CI workflow](https://github.com/selkies-project/selkies/actions/workflows/ci.yaml?query=branch%3Amain+is%3Asuccess) that made one keeps for 14 days, for those signed in to GitHub, what no release has:
 
 - `client-android`, the package for arm64 and x86_64 devices. Android asks to allow installing from the program you opened it with. Each run signs with a key of its own, and Android takes no update from another key: remove the package you have first, which removes its saved desktops too.
 - `client-ios-simulator`, a build for the simulator of Xcode.

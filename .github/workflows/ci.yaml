@@ -563,11 +563,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Compare with the commit before
+      # A push to main is compared with the last pre-release that carries the client: the runs of the
+      # pushes since may have failed, or given way to a newer one before they began. Where none is
+      # found, the client is built.
+      - name: Compare with the last client that was built, or with the pull request's base
         id: compare
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "${GITHUB_EVENT_NAME}" = push ]; then
+            BASE="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq '[.[]
+              | select(.prerelease and any(.assets[]; .name | startswith("selkies-client-")))][0].target_commitish // empty' || true)"
+          fi
           client="$(scripts/ci/client-changed.sh "${BASE}")"
           echo "client=${client}" | tee -a "$GITHUB_OUTPUT"
 
