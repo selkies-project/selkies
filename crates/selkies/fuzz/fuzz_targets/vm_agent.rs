@@ -25,6 +25,10 @@ mod peer;
 )]
 #[path = "../../../selkies-qemu/src/agent/protocol.rs"]
 mod protocol;
+/// What the peer takes of `size.rs`, whose clock this target has no use for.
+mod size {
+    pub type Screens = [(u32, u32); 2];
+}
 
 use peer::{Event, Peer};
 use protocol::{Copied, Kind, Mouse, Reader, Writer, kind};
