@@ -140,7 +140,7 @@ To change what users start with, set `--audio-codec` (`SELKIES_AUDIO_CODEC`), `-
 <details>
   <summary>Open Answer</summary>
 
-Firefox where it plays through JACK, about 25 ms less than Chromium. Without JACK it is Chromium with Low Latency Hint on, by up to 10 ms; with it off, the two are about equal. Chromium has no JACK output, and its ALSA output asks for a buffer of at least 40 ms.
+Firefox where it plays through JACK, about 25 ms less than Chromium. Without JACK it is Chromium with Low Latency Hint on, by up to 10 ms; with it off, there is little between them. Chromium has no JACK output, and its ALSA output asks for a buffer of at least 40 ms.
 
 Firefox needs `pipewire-jack` or JACK on the client and a build with JACK in it, which Arch Linux's package is and Mozilla's own builds are not by default. In a profile of its own, add `media.cubeb.backend` in `about:config` as a string with the value `jack`, and set `media.cubeb.sandbox` to `false`. That takes away a layer of protection around Firefox's audio, so keep the profile for Selkies alone. Then start it with the buffer of your sound card:
 
@@ -166,7 +166,8 @@ PipeWire suppresses repeats.
 The lever is the quantum, which Selkies sets through `PIPEWIRE_LATENCY` (the
 container and the AppImage both default it to `256/48000`, about 5.3 ms).
 Raising it, for example to `512/48000`, gives the converter more room at the
-cost of a little more audio latency:
+cost of a little more audio latency. A Target Buffer below 10 ms can bring the
+quantum down again, so leave that at 10 ms or more:
 
 ```bash
 export PIPEWIRE_LATENCY="512/48000"
