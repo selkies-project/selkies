@@ -40,7 +40,7 @@ export const LIFT_S = 20;
 export const SEARCH_STEP = 2;
 /** How far each rise goes from then on. */
 export const LIFT_STEP = 1.1;
-/** How soon after a rise falling behind takes it back, in seconds. */
+/** How soon after a rise falling behind takes it back, in seconds with frames. */
 export const REGRET_S = 10;
 /** A pace rising this high asks for nothing: no display the page follows runs faster. */
 export const CAP_CEILING = 240;
@@ -131,7 +131,6 @@ export class DecodePace {
    * @returns The new pace where it changed (null: ask for nothing), undefined where it stayed.
    */
   public second(): number | null | undefined {
-    const now = ++this._second;
     const frames = this._frames;
     const decisions = this._decisions;
     const behind = this._drops > 0 || (decisions > 0 && this._backlog / decisions > BEHIND_QUEUE);
@@ -140,6 +139,7 @@ export class DecodePace {
     this._backlog = 0;
     this._drops = 0;
     if (!decisions) return undefined;
+    const now = ++this._second;
     const was = this.cap;
     if (behind) {
       this._keeping = 0;

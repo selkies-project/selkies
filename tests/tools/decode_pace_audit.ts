@@ -148,6 +148,19 @@ function run(pace: DecodePace, seconds: number, { fps = 60, backlog = 0, drops =
 
 {
   const pace = new DecodePace();
+  run(pace, ENGAGE_S, { fps: 25, backlog: 6 });
+  const before = pace.cap!;
+  run(pace, LIFT_S, { fps: before, backlog: 0 });
+  run(pace, 2 * REGRET_S, { fps: 0 });
+  const regret = run(pace, ENGAGE_S, { fps: 25, backlog: 6 });
+  run(pace, 2 * LIFT_S, { fps: before, backlog: 0 });
+  check('a rise is taken back as well where a still screen came between',
+    regret.length === 1 && regret[0] === before && pace.cap === Math.ceil(before * LIFT_STEP),
+    `${before} -> ${JSON.stringify(regret)}, then ${String(pace.cap)}`);
+}
+
+{
+  const pace = new DecodePace();
   run(pace, ENGAGE_S, { fps: 200, backlog: 6 });
   let cleared = false;
   for (let i = 0; i < 20 && !cleared; i++) {
