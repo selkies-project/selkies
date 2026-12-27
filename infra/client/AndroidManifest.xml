@@ -6,7 +6,7 @@
 
   infra/client/android.sh gives it the versions. The program is a library, which the system's
   own NativeActivity loads (crates/selkies-client/src/lib.rs). The only Java in the package is the
-  view the keyboard on the screen writes in, and what takes a link or a file (infra/client/android).
+  view the keyboard on the screen writes in, and what takes, picks, and opens files (infra/client/android).
   A link connects to nothing before the user says so.
   Every change of the system is the program's own to take (configChanges): for one that is not
   named, as the phone finding its network, the system would make the activity anew.
@@ -16,12 +16,15 @@
   <!-- The user is asked for each of the two as it is first turned on (crates/selkies-app/src/permission.rs) -->
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
   <uses-permission android:name="android.permission.CAMERA" />
+  <!-- For the folder of downloads up to Android 10, asked for as the first file comes; later ones want none -->
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <uses-feature android:name="android.hardware.microphone" android:required="false" />
   <uses-feature android:name="android.hardware.camera" android:required="false" />
   <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
   <application android:label="Selkies Client" android:icon="@mipmap/icon" android:hasCode="true"
       android:allowBackup="false" android:extractNativeLibs="false"
+      android:requestLegacyExternalStorage="true"
       android:usesCleartextTraffic="false"
       android:theme="@style/Client">
     <activity android:name="android.app.NativeActivity" android:exported="true" android:launchMode="singleTask"

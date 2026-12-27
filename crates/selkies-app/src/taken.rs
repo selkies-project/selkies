@@ -70,7 +70,11 @@ pub async fn take_counted(
     most: u64,
     came: &AtomicU64,
 ) -> Result<(PathBuf, u64), ClientCoreError> {
-    let begun = blocking(move || Arriving::begin(&folders, &name, size.min(most)));
+    let begun = blocking(move || {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        crate::kept_phone::make_ready();
+        Arriving::begin(&folders, &name, size.min(most))
+    });
     let mut file = begun.await?;
     let mut download = http.download(source, most).await?;
     while let Some(part) = download.next().await? {

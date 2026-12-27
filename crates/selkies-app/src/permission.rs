@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 /// How often the system is looked at while its user is being asked.
-const LOOK: Duration = Duration::from_millis(250);
+pub const LOOK: Duration = Duration::from_millis(250);
 /// How long the program has the focus after it asked before that is a no: the system's window takes
 /// a moment to come.
 const NO: Duration = Duration::from_secs(2);
@@ -50,6 +50,12 @@ impl Permission {
     #[cfg(target_os = "android")]
     pub const fn camera() -> Self {
         Self::of("android.permission.CAMERA")
+    }
+
+    /// The folder of downloads, up to Android 10.
+    #[cfg(target_os = "android")]
+    pub const fn files() -> Self {
+        Self::of("android.permission.WRITE_EXTERNAL_STORAGE")
     }
 
     const fn of(name: &'static str) -> Self {

@@ -26,6 +26,8 @@ pub enum PickedFile {
         /// It, where the system could open it.
         file: Option<Arc<File>>,
     },
+    /// One to be made among the downloads, by its name, on a system that asks for no place.
+    New(String),
 }
 
 impl PickedFile {
@@ -37,7 +39,7 @@ impl PickedFile {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 name.to_string_lossy().into_owned()
             }
-            Self::Open { name, .. } => crate::keep::local_name(name),
+            Self::Open { name, .. } | Self::New(name) => crate::keep::local_name(name),
         }
     }
 
@@ -46,7 +48,7 @@ impl PickedFile {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::At(path) => Some(path),
-            Self::Open { .. } => None,
+            Self::Open { .. } | Self::New(_) => None,
         }
     }
 
@@ -63,6 +65,7 @@ impl PickedFile {
                 file.rewind()?;
                 Ok(file)
             }
+            Self::New(_) => Err(io::ErrorKind::NotFound.into()),
         }
     }
 
@@ -82,6 +85,7 @@ impl PickedFile {
                 io::Write::write_all(&mut held(file.as_deref())?, bytes)?;
                 Ok(self.name().into())
             }
+            Self::New(name) => crate::keep::keep(&crate::keep::downloads(), name, bytes),
         }
     }
 }
@@ -136,5 +140,17 @@ mod tests {
         assert!(refused.open().is_err() && refused.write(b"b").is_err());
         #[cfg(not(unix))]
         std::fs::remove_file(&at).expect("removed");
+    }
+
+    #[test]
+    fn a_new_file_takes_the_place_of_none() {
+        let name = format!("new-{}.txt", std::process::id());
+        let new = PickedFile::New(name);
+        let kept = [b"one", b"two"].map(|text| new.write(text).expect("written"));
+        assert_ne!(kept[0], kept[1]);
+        assert_eq!(std::fs::read(&kept[0]).expect("read"), b"one");
+        for path in kept {
+            std::fs::remove_file(path).expect("removed");
+        }
     }
 }

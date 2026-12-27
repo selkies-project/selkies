@@ -89,8 +89,11 @@
       <string>Viewer</string>
     </dict>
   </array>
+  <!-- Both for the Files app to show the folder of what is downloaded (crates/selkies-app/src/kept_phone.rs) -->
   <key>LSSupportsOpeningDocumentsInPlace</key>
-  <false/>
+  <true/>
+  <key>UIFileSharingEnabled</key>
+  <true/>
   <key>UIDeviceFamily</key>
   <array>
     <integer>1</integer>

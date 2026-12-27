@@ -162,6 +162,11 @@ impl FrontController {
             self.pending_actions.push(action);
             return;
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(path) = id.strip_prefix(super::coming::OPEN) {
+            Self::open_kept(path.into());
+            return;
+        }
         if id == midi::SWITCH {
             self.turn_midi();
             return;

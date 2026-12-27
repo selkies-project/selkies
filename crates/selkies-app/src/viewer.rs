@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const MOST_OPENED: usize = 5;
 const OPENED_IN: Duration = Duration::from_secs(30);
 /// How long an opener has to say that it opened nothing.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 const SAYS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Whether a file is called a PDF, by which the opener picks what reads it, and begins as one.
@@ -55,8 +55,11 @@ pub fn open_document(path: &Path) -> io::Result<()> {
     open(path)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use crate::kept_phone::open;
+
 /// Hands a file to the program the system opens such files with.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 fn open(path: &Path) -> io::Result<()> {
     use std::process::{Command, Stdio};
     let opener = if cfg!(target_os = "macos") {
@@ -70,7 +73,7 @@ fn open(path: &Path) -> io::Result<()> {
 }
 
 /// Runs an opener, and returns once it ended or stays.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 fn begin(opener: &mut std::process::Command) -> io::Result<()> {
     let mut child = opener.spawn()?;
     let until = Instant::now() + SAYS_WITHIN;
@@ -147,7 +150,7 @@ mod tests {
         std::fs::remove_dir_all(&folder).expect("removed");
     }
 
-    #[cfg(unix)]
+    #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
     #[test]
     fn an_opener_that_opens_nothing_is_an_error() {
         let ends = |code: &str| {

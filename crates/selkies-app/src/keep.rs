@@ -37,6 +37,10 @@ pub fn downloads() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join("selkies-app-test-downloads");
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(folder) = crate::kept_phone::folder() {
+        return folder;
+    }
     dirs::download_dir()
         .or_else(|| {
             let home = dirs::home_dir()?;

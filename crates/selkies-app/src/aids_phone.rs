@@ -67,6 +67,8 @@ impl Picker {
         };
         match kind {
             Some(kind) => pick(kind, &name, window, answer),
+            // A phone without a picker of places keeps the file among the downloads.
+            None if !name.is_empty() => answer(vec![PickedFile::New(name)]),
             None => answer(Vec::new()),
         }
     }

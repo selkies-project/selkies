@@ -125,10 +125,11 @@ mod system {
                 &self,
                 _application: &UIApplication,
                 link: &NSURL,
-                _options: &NSDictionary<NSString, AnyObject>,
+                options: &NSDictionary<NSString, AnyObject>,
             ) -> bool {
                 let came = if link.isFileURL() {
-                    Some(format!("\n{}", read(link).unwrap_or_default()))
+                    let text = read(link, is_in_place(options));
+                    Some(format!("\n{}", text.unwrap_or_default()))
                 } else {
                     link.absoluteString().map(|link| link.to_string())
                 };
@@ -138,14 +139,36 @@ mod system {
         }
     );
 
-    /// The text of a file, a copy the system made for the program, which goes with the reading: it
-    /// may hold a password.
-    fn read(file: &NSURL) -> Option<String> {
+    /// Whether a file is the user's own where they keep it, and no copy for the program.
+    fn is_in_place(options: &NSDictionary<NSString, AnyObject>) -> bool {
+        #[expect(
+            deprecated,
+            reason = "the key for programs with scenes, which this is none of"
+        )]
+        // SAFETY: the system sets it before the program starts.
+        let key = unsafe { objc2_ui_kit::UIApplicationOpenURLOptionsOpenInPlaceKey };
+        options.objectForKey(key).is_some_and(|told| {
+            // SAFETY: the value is a number that is yes or no, by the system's documentation.
+            unsafe { msg_send![&*told, boolValue] }
+        })
+    }
+
+    /// The text of a file. A copy the system made for the program goes with the reading: it may hold a
+    /// password. The user's own, `in_place`, stays.
+    fn read(file: &NSURL, in_place: bool) -> Option<String> {
         let path = file.path()?.to_string();
+        // SAFETY: it is ended below where it was given.
+        let given = in_place && unsafe { file.startAccessingSecurityScopedResource() };
         let mut text = String::new();
         // No more than a byte past what it may have is looked at.
         let read = File::open(&path).and_then(|file| file.take(MOST + 1).read_to_string(&mut text));
-        let _ = fs::remove_file(&path);
+        if given {
+            // SAFETY: it was given above.
+            unsafe { file.stopAccessingSecurityScopedResource() };
+        }
+        if !in_place {
+            let _ = fs::remove_file(&path);
+        }
         (read.ok()? as u64 <= MOST).then_some(text)
     }
 

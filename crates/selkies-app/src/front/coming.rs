@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use selkies_client_core::http::{SelkiesHttpClient, Source};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use selkies_ui::contract::UiCommand;
 use selkies_ui::state::{FileEntry, ToastLevel};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
@@ -25,6 +27,10 @@ use crate::taken;
 
 /// How often it is told how far a download is, and how long one may take without a word.
 const TOLD: Duration = Duration::from_secs(1);
+
+/// What the button that opens a file that came is known by, before the file's path.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(super) const OPEN: &str = "kept:";
 
 /// A download on its way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,7 +129,26 @@ impl FrontController {
         let vars = [("file", prints::placed(path))];
         let vars = vars.each_ref().map(|(name, text)| (*name, text.as_str()));
         let words = self.ui.state.translator().t_fmt("client.fileKept", &vars);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if crate::kept_phone::is_kept(path) {
+            // A phone's user has no folder open beside the program.
+            let open = UiCommand::PageTool(format!("{OPEN}{}", path.display()));
+            self.ui.state.push_offer(words, "client.launch", open);
+            return;
+        }
         self.ui.state.push_toast(ToastLevel::Success, words, 5_000);
+    }
+
+    /// Opens a file that the notice of it offered to.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(super) fn open_kept(path: PathBuf) {
+        if crate::kept_phone::is_kept(&path) {
+            std::thread::spawn(move || {
+                if let Err(err) = crate::kept_phone::open(&path) {
+                    log::warn!(target: "files", "{} was not opened: {err}", path.display());
+                }
+            });
+        }
     }
 
     fn show_downloads(&mut self) {

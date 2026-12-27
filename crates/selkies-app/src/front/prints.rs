@@ -58,6 +58,14 @@ const FILE: &str = "//print/";
 pub(super) fn placed(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let folder = path.parent().unwrap_or(path);
+    // One the system put where its user said has its name alone.
+    if folder.as_os_str().is_empty() {
+        return name.into_owned();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if crate::kept_phone::is_kept(path) {
+        return format!("{name} ({})", crate::kept_phone::FOLDER);
+    }
     format!("{name} ({})", folder.display())
 }
 
