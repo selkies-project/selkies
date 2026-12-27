@@ -325,24 +325,18 @@ impl ClientVault {
         fs::create_dir_all(&data_dir)?;
         set_dir_permissions_private(&data_dir);
 
-        let key = load_or_create_key(&data_dir.join(KEY_FILE_NAME))?;
+        let key_path = data_dir.join(KEY_FILE_NAME);
+        let key = load_or_create_key(&key_path).or_else(|why| {
+            set_aside(&key_path, why)?;
+            load_or_create_key(&key_path)
+        })?;
 
-        let prefs_path = data_dir.join(PREFS_FILE_NAME);
-        let prefs = if prefs_path.exists() {
-            let raw = fs::read_to_string(&prefs_path)?;
-            serde_json::from_str(&raw)?
-        } else {
-            ClientPreferences::default()
-        };
-
-        let secrets_path = data_dir.join(SECRETS_FILE_NAME);
-        let secrets = if secrets_path.exists() {
-            let ciphertext = fs::read(&secrets_path)?;
-            let plaintext = decrypt_blob(&key, &ciphertext)?;
-            serde_json::from_slice(&plaintext)?
-        } else {
-            VaultSecrets::default()
-        };
+        let prefs = read_or_begin(&data_dir.join(PREFS_FILE_NAME), |raw| {
+            Ok(serde_json::from_slice(raw)?)
+        })?;
+        let secrets = read_or_begin(&data_dir.join(SECRETS_FILE_NAME), |raw| {
+            Ok(serde_json::from_slice(&decrypt_blob(&key, raw)?)?)
+        })?;
 
         Ok(Self {
             data_dir,
@@ -534,16 +528,12 @@ impl FilePinStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let pins = if path.exists() {
-            let raw = fs::read_to_string(&path)?;
-            if raw.trim().is_empty() {
-                BTreeMap::new()
-            } else {
-                serde_json::from_str(&raw)?
+        let pins = read_or_begin(&path, |raw| {
+            if raw.trim_ascii().is_empty() {
+                return Ok(BTreeMap::new());
             }
-        } else {
-            BTreeMap::new()
-        };
+            Ok(serde_json::from_slice(raw)?)
+        })?;
         Ok(Self {
             path,
             pins: RwLock::new(pins),
@@ -605,6 +595,40 @@ impl TlsPinStore for FilePinStore {
 }
 
 /// Loads an existing 32-byte key from `path` or generates and persists a new random key.
+/// What a file of the vault holds, or nothing where there is none. One that cannot be made sense of,
+/// as after a crash or from a later version, is put aside, so that the program starts all the same.
+fn read_or_begin<T: Default>(
+    path: &Path,
+    read: impl FnOnce(&[u8]) -> VaultResult<T>,
+) -> VaultResult<T> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(why) => return Err(why.into()),
+    };
+    read(&raw).or_else(|why| {
+        set_aside(path, why)?;
+        Ok(T::default())
+    })
+}
+
+/// Renames a file that was not understood, which its user may still save something of; one that was
+/// not even read is left alone.
+fn set_aside(path: &Path, why: VaultError) -> VaultResult<()> {
+    if matches!(why, VaultError::Io(_)) {
+        return Err(why);
+    }
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".damaged");
+    fs::rename(path, &aside)?;
+    log::warn!(
+        target: "vault",
+        "{} is not understood and now has \".damaged\" at its end: {why}",
+        path.display()
+    );
+    Ok(())
+}
+
 fn load_or_create_key(path: &Path) -> VaultResult<[u8; VAULT_KEY_LEN]> {
     if path.exists() {
         let bytes = fs::read(path)?;
@@ -945,11 +969,41 @@ mod tests {
             Some("sk-app-secret-key")
         );
 
-        // Tampering with ciphertext must fail authentication cleanly.
+        // What was tampered with is not taken, and is still there for its user.
         let mut tampered = enc_bytes;
         let last = tampered.len() - 1;
         tampered[last] ^= 0xFF;
         fs::write(dir.0.join(SECRETS_FILE_NAME), &tampered).expect("write tampered");
+        let opened = ClientVault::open(&dir.0).expect("it starts all the same");
+        assert_eq!(opened.host_auth("workstation"), AuthConfig::None);
+        assert_eq!(opened.prefs, reopened.prefs);
+        let aside = dir.0.join(format!("{SECRETS_FILE_NAME}.damaged"));
+        assert_eq!(fs::read(aside).expect("put aside"), tampered);
+    }
+
+    #[test]
+    fn a_file_a_crash_left_empty_does_not_keep_the_program_from_starting() {
+        let dir = TempDirGuard::new("damaged");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        vault.prefs.grab_shortcut = "Right Ctrl".to_owned();
+        vault.save_all().expect("saved");
+        let pins = vault.open_pin_store().expect("the pins");
+        pins.set_pin("host:443", format!("sha256:{}", "a".repeat(64)));
+        for name in [PREFS_FILE_NAME, PINS_FILE_NAME, KEY_FILE_NAME] {
+            fs::write(dir.0.join(name), [0; 9]).expect("written");
+        }
+        let vault = ClientVault::open(&dir.0).expect("it starts");
+        assert_eq!(vault.prefs, ClientPreferences::default());
+        let pins = vault.open_pin_store().expect("the pins");
+        assert_eq!(pins.get_pin("host:443"), None, "and asks again");
+        vault.save_all().expect("saved");
+        ClientVault::open(&dir.0).expect("and starts again");
+        for name in [PREFS_FILE_NAME, PINS_FILE_NAME, KEY_FILE_NAME] {
+            assert!(dir.0.join(format!("{name}.damaged")).exists(), "{name}");
+        }
+        // A folder in the place of a file is no damaged file.
+        fs::remove_file(dir.0.join(PREFS_FILE_NAME)).expect("removed");
+        fs::create_dir(dir.0.join(PREFS_FILE_NAME)).expect("made");
         assert!(ClientVault::open(&dir.0).is_err());
     }
 
