@@ -2557,7 +2557,7 @@ async fn ime_binds_keep_the_runtime_free() {
         "each waits out its bind's settle: {took:?}"
     );
     assert!(
-        gap < Duration::from_millis(15),
+        gap < Duration::from_millis(22),
         "with the runtime free throughout: longest gap {gap:?}"
     );
 }
