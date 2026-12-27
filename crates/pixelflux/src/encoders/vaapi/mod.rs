@@ -1922,8 +1922,11 @@ impl VaapiEncoder {
     /// Keep as many reference frames as `settings` ask for (`video_reference_frames`) where that is
     /// more than an H.264 or H.265 session opened with. A session has the buffer it opened with
     /// for its life, so another opens on the same device and takes its place, starting on a key
-    /// frame. This one goes on where none opens, where the driver keeps track of one frame alone,
-    /// and at a shallower depth asked for.
+    /// frame. Until it has coded that, it says the size and the quantizer of this one's last frame:
+    /// a still screen's cleanup is cut to a few frames on an encoder that says no size
+    /// (`EncoderQuality::converges`), and ends on a key frame at a low rate on one that says no
+    /// quantizer with it (`ends_cleanup_on_key`). This one goes on where none opens, where the
+    /// driver keeps track of one frame alone, and at a shallower depth asked for.
     pub fn deepen_references(&mut self, settings: &CaptureSettings) {
         let asked = super::reference_frames(settings);
         if asked <= self.reference_cap
@@ -1934,9 +1937,8 @@ impl VaapiEncoder {
         }
         match Self::on_device(self.device.clone(), settings, self.codec, self.input) {
             Ok(mut session) => {
-                // One that has coded nothing says no size yet, and a still screen's cleanup is cut
-                // to a few frames on an encoder that says none (`EncoderQuality::converges`).
                 session.last_bytes = self.last_bytes;
+                session.last_quality = self.last_quality;
                 *self = session;
             }
             Err(e) => {

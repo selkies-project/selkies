@@ -48,6 +48,8 @@ pub(crate) struct Driver {
     pub pictures: Vec<(VAContextID, VASurfaceID, Vec<usize>)>,
     /// The bytes handed back as the coded picture in place of what `coded_picture` builds.
     pub coded: Option<Vec<u8>>,
+    /// The average quantizer reported of each coded picture, 0 for none.
+    pub average_qp: u32,
     /// The buffers of the images created or derived so far.
     pub images: Vec<VABufferID>,
     /// How many images were put onto surfaces.
@@ -571,7 +573,7 @@ unsafe extern "C" fn map_buffer(
             d.segment = VACodedBufferSegment {
                 size: d.coded_out.len() as u32,
                 bit_offset: 0,
-                status: 0,
+                status: d.average_qp,
                 reserved: 0,
                 buf: d.coded_out.as_mut_ptr() as *mut c_void,
                 next: ptr::null_mut(),

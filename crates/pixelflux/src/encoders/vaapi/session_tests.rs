@@ -942,6 +942,36 @@ fn a_deepened_session_refines_a_still_screen_again() {
     }
 }
 
+/// A deeper session says what the one before it did until it has coded a frame of its own: at a low
+/// rate one whose driver reports a quantizer is not taken for one that reports none, whose cleanup
+/// ends on a key frame.
+#[test]
+fn a_deepened_session_says_what_the_one_before_it_said() {
+    for (average_qp, ends_on_key) in [(0, true), (30, false)] {
+        let mut driver = Driver::generous();
+        driver.average_qp = average_qp;
+        mock::reset(driver);
+        let deep = CaptureSettings {
+            video_bitrate_kbps: 80,
+            ..settings(Codec::H264, true)
+        };
+        let one = CaptureSettings {
+            video_reference_frames: 1,
+            ..deep.clone()
+        };
+        let mut enc = open(Codec::H264, &one).unwrap();
+        encode(&mut enc, 0, true);
+        let said = |enc: &VaapiEncoder| {
+            let last = (enc.last_size(), enc.last_quality());
+            (last, enc.ends_cleanup_on_key())
+        };
+        let before = said(&enc);
+        assert_eq!(before.1, ends_on_key, "a quantizer of {average_qp}");
+        enc.deepen_references(&deep);
+        assert_eq!(said(&enc), before, "a quantizer of {average_qp}");
+    }
+}
+
 /// A session goes on as it is where a deeper buffer does it no good or does not open: for a codec
 /// whose buffer `video_reference_frames` does not bound, on a driver that writes the slice headers
 /// itself, and on one that opens no other session.
