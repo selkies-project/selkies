@@ -90,6 +90,7 @@ mod heard;
 mod menu;
 mod midi;
 mod newer;
+mod offers;
 mod palette;
 mod playing;
 mod pointer;
@@ -711,6 +712,7 @@ pub struct FrontController {
     pub seen: Seen,
     /// What the server said of itself.
     heard: heard::Heard,
+    offers: offers::Offers,
     newer: newer::Newer,
     menu: menu::Menu,
     /// The session's pointer, where this program draws it.
@@ -1060,6 +1062,7 @@ impl FrontController {
             pictures: 0,
             seen: Seen::default(),
             heard: heard::Heard::default(),
+            offers: offers::Offers::default(),
             newer: newer::Newer::default(),
             menu: menu::Menu::default(),
             pointer: pointer::Pointer::default(),
@@ -2164,6 +2167,12 @@ impl FrontController {
     /// Routes a normalized [`UiInput`] through [`SelkiesUi`] and executes every emitted
     /// [`UiCommand`].
     pub fn handle_ui_input(&mut self, input: &UiInput) {
+        if self
+            .offers
+            .is_too_soon(input, self.ui.scene(), Instant::now())
+        {
+            return;
+        }
         let commands = self.ui.handle_input(input);
         for cmd in commands {
             self.execute_ui_command(cmd);
@@ -3512,6 +3521,7 @@ impl FrontController {
         self.painter.await_picture(awaits);
         // After all that was heard, as the loop may sleep from here on.
         needs_redraw |= self.tell_interface();
+        self.offers.look(self.ui.scene(), Instant::now());
         needs_redraw
     }
 
