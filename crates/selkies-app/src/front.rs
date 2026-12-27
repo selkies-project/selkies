@@ -2207,6 +2207,7 @@ impl FrontController {
                 .max(1.0)
         };
         (metrics.width, metrics.height) = (logical(size.0) as u32, logical(size.1) as u32);
+        self.ui.state.device.density = f64::from(metrics.scale);
         self.handle_ui_input(&UiInput::Resize(metrics));
 
         let prev_dpi = self.topology.primary().scaling_dpi;

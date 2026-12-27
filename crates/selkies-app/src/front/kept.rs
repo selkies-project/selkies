@@ -190,6 +190,19 @@ fn a_still_screens_exact_pixels_are_asked_for_named_or_not() {
 }
 
 #[test]
+fn the_scale_shown_is_the_windows_until_one_is_picked() {
+    let dir = TempDirGuard::new("kept-scale");
+    let mut desk = Desk::begun(&dir.0, &settings());
+    let shown = |desk: &Desk| desk.front.ui.state.number("scaling_dpi");
+    assert!((shown(&desk) - 96.0).abs() < 0.5);
+    desk.front.on_window_resized((1920, 1080), 2.0);
+    assert!((shown(&desk) - 192.0).abs() < 0.5);
+    desk.front.ui.state.set("scaling_dpi", json!(120));
+    desk.front.on_window_resized((1920, 1080), 1.5);
+    assert!((shown(&desk) - 120.0).abs() < 0.5);
+}
+
+#[test]
 fn controllers_that_were_turned_off_stay_so_and_no_server_is_told() {
     let (settings, dir) = (settings(), TempDirGuard::new("kept-pads"));
     let set = |desk: &mut Desk| {
