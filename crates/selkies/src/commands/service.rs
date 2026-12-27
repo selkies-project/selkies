@@ -45,8 +45,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_DOES_NOT_EXIST,
-    ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree,
-    NO_ERROR, SetHandleInformation, WAIT_TIMEOUT, WIN32_ERROR,
+    ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, HANDLE,
+    HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, NO_ERROR, SetHandleInformation, WAIT_TIMEOUT,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
@@ -205,6 +206,10 @@ fn explain(what: &str, error: Error) -> String {
         format!("{what} needs administrator rights; start the prompt with \"Run as administrator\"")
     } else if is(ERROR_SERVICE_EXISTS) {
         "the service is installed already; uninstall it to change how it starts the server".into()
+    } else if is(ERROR_SERVICE_MARKED_FOR_DELETE) {
+        "the service that was removed is still held open; close the Services window and Task Manager, or restart \
+         Windows, and try again"
+            .into()
     } else if is(ERROR_SERVICE_DOES_NOT_EXIST) {
         "the service is not installed".into()
     } else if is(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
@@ -1304,6 +1309,14 @@ mod tests {
         let line = command_line(program, &[&["service", "run"], &given[..]].concat());
         assert_eq!(server_arguments(&line), given);
         assert!(server_arguments(&command_line(program, &["service", "run"])).is_empty());
+    }
+
+    #[test]
+    fn what_keeps_a_service_from_being_made_is_said_with_its_cure() {
+        let said =
+            |error: WIN32_ERROR| explain("installing the service", error.to_hresult().into());
+        assert!(said(ERROR_ACCESS_DENIED).contains("Run as administrator"));
+        assert!(said(ERROR_SERVICE_MARKED_FOR_DELETE).contains("close the Services window"));
     }
 
     #[test]

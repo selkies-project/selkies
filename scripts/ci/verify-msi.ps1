@@ -67,6 +67,14 @@ Invoke-Installer "/i `"$first`"" 1603
 Assert ([bool](Select-String -Quiet -SimpleMatch 'was not made by this installer' $log)) 'a folder made by hand is refused, and the log says so'
 Remove-Item -Recurse $folder
 
+# A service that the installer cannot see and that is in the way of its own
+sc.exe create Selkies binPath= "$env:windir\System32\cmd.exe" | Out-Null
+Remove-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\Selkies ImagePath
+Invoke-Installer "/i `"$first`" ADDLOCAL=Selkies,Service" 1603
+Assert ([bool](Select-String -Quiet -SimpleMatch 'the Event Viewer has the reason' $log)) 'a service that cannot be made is told, and where the reason is'
+sc.exe delete Selkies | Out-Null
+Assert-Gone
+
 Invoke-Installer "/i `"$first`""
 foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
