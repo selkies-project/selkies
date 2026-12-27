@@ -19,7 +19,15 @@ Run the server in the session whose desktop it streams, by hand or through [the 
 
 ## Download and install
 
-Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
+Install from PowerShell:
+
+```powershell
+irm https://docs.selkies.io/install.ps1 | iex
+```
+
+The script downloads `selkies-<version>-x86_64.msi` from the latest release that carries Windows files, verifies its SHA-256 against the release's `SHA256SUMS`, and starts Windows Installer elevated. Set `SELKIES_VERSION` to pin a release tag, `SELKIES_CHANNEL` to `stable` or `prerelease`, or `SELKIES_SILENT=1` with `SELKIES_FEATURES=Selkies,Service,Firewall,Camera` for an unattended install. To read it first, open [the script](https://docs.selkies.io/install.ps1).
+
+Or download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
 
 The installer is not signed yet, so you are asked more than once:
 
