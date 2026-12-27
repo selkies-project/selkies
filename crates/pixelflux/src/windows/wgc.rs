@@ -41,6 +41,9 @@ use super::monitors::Monitor;
 use super::wait::{Alarm, Event};
 use crate::capturer::{Area, Capturer, Facts, Lost, Payload, Picture};
 
+/// What this way in is called.
+pub(super) const PATH: &str = "Windows.Graphics.Capture";
+
 /// Textures of the pool: the one the encoder reads, the one on its way, and one to draw into.
 const FRAMES: i32 = 3;
 
@@ -189,7 +192,7 @@ impl Wgc {
             .map_err(said("Closed"))?;
         let mut wgc = Self {
             facts: Facts {
-                path: "Windows.Graphics.Capture",
+                path: PATH,
                 width: size.Width.max(0) as u32,
                 height: size.Height.max(0) as u32,
                 hdr_white: white,
