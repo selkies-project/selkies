@@ -42,6 +42,10 @@ pub const ATLAS_SIZE: u32 = 2048;
 /// How many pieces are kept drawn, and how many widths, before the store starts anew.
 const MOST_KEPT: usize = 8192;
 
+/// How many bytes the kept pieces take at most, several times what a screen's text does: words of a
+/// script whose letters join are kept whole, and whoever writes them decides how many there are.
+const MOST_BYTES: usize = 32 * 1024 * 1024;
+
 /// The gap around a piece in the atlas, so that none shows at the edge of another.
 const ATLAS_PADDING: u32 = 1;
 
@@ -287,6 +291,8 @@ type PieceKey = (Face, u16, bool, String);
 struct Store {
     letters: Box<dyn Type>,
     drawn: HashMap<PieceKey, Arc<RasterizedGlyph>>,
+    /// The bytes of those.
+    bytes: usize,
     widths: HashMap<PieceKey, f32>,
     heights: HashMap<(Face, u16), FontMetrics>,
 }
@@ -297,9 +303,12 @@ impl Store {
             return Arc::clone(held);
         }
         let glyph = Arc::new(self.letters.raster(key.0, pixels(key.1), &key.3, key.2));
-        if self.drawn.len() >= MOST_KEPT {
+        let bytes = glyph.alpha.len() + glyph.color.as_ref().map_or(0, Vec::len);
+        if self.drawn.len() >= MOST_KEPT || self.bytes + bytes > MOST_BYTES {
             self.drawn.clear();
+            self.bytes = 0;
         }
+        self.bytes += bytes;
         self.drawn.insert(key.clone(), Arc::clone(&glyph));
         glyph
     }
@@ -561,6 +570,7 @@ fn store() -> MutexGuard<'static, Store> {
     let new = || Store {
         letters: letters(),
         drawn: HashMap::new(),
+        bytes: 0,
         widths: HashMap::new(),
         heights: HashMap::new(),
     };
@@ -587,6 +597,7 @@ pub fn set_type(host: Box<dyn Type>) {
 pub fn letters_changed() {
     let mut held = store();
     held.drawn.clear();
+    held.bytes = 0;
     held.widths.clear();
     held.heights.clear();
     drop(held);
@@ -743,6 +754,47 @@ mod tests {
             .into_iter()
             .map(|piece| piece.text.into_owned())
             .collect()
+    }
+
+    #[test]
+    fn the_pieces_that_are_kept_have_an_end_in_bytes() {
+        /// Draws each piece as large as a long word is on a phone.
+        struct Large;
+
+        impl Type for Large {
+            fn metrics(&mut self, _: Face, _: f32) -> FontMetrics {
+                unreachable!("nothing is measured")
+            }
+
+            fn advance(&mut self, _: Face, _: f32, _: &str, _: bool) -> f32 {
+                0.0
+            }
+
+            fn raster(&mut self, _: Face, _: f32, _: &str, _: bool) -> RasterizedGlyph {
+                let ink = Ink::Text(vec![1; 1024 * 64]);
+                let drawn = Drawn {
+                    left: 0,
+                    top: 0,
+                    width: 1024,
+                    height: 64,
+                    ink,
+                };
+                together(0.0, &[drawn])
+            }
+        }
+
+        let mut store = Store {
+            letters: Box::new(Large),
+            drawn: HashMap::new(),
+            bytes: 0,
+            widths: HashMap::new(),
+            heights: HashMap::new(),
+        };
+        for n in 0..2_000 {
+            store.drawn(&(Face::Regular, 28, true, n.to_string()));
+            let held: usize = store.drawn.values().map(|one| one.alpha.len()).sum();
+            assert!(held == store.bytes && held <= MOST_BYTES, "{held}");
+        }
     }
 
     #[test]
