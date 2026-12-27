@@ -253,8 +253,9 @@ pub trait SocketLink: Send + Sync {
         "websockets"
     }
 
-    /// Whether audio passes bulk frames on the way: it needs no pieces to go between, and may be
-    /// lost without the page counting it (`Flight::wrote`).
+    /// Whether messages go apart, so that a lost segment holds up its own alone. Audio passes
+    /// bulk frames on the way then: it needs no pieces to go between, and may be lost without
+    /// the page counting it (`Flight::wrote`).
     fn sends_apart(&self) -> bool {
         false
     }
@@ -954,6 +955,11 @@ impl Client {
     /// (`Flight::paced_rate`); `None` on a path that is not paced.
     pub fn paced_bps(&self) -> Option<f64> {
         self.flight.lock().paced_rate(now()).map(|rate| rate * 8.0)
+    }
+
+    /// Whether a lost segment holds up its own message alone ([`SocketLink::sends_apart`]).
+    pub fn sends_apart(&self) -> bool {
+        self.link.sends_apart()
     }
 
     /// What the link knows of its path ([`SocketLink::path_known`]).

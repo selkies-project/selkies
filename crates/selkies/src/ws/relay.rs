@@ -1687,10 +1687,11 @@ impl VideoRelay {
     /// The owner's frames left out for want of room on its paced path within `span` seconds:
     /// stream that stands behind the path as what waits here does, to the display's steer.
     /// Zero once the path has had room for `VIDEO_RELAY_LEFT_OUT_SECONDS`: what a lost segment
-    /// held up is through by then, and the frames left out meanwhile stand behind nothing.
-    pub fn left_out_frames(&self, span: f64) -> usize {
+    /// held up is through by then, and the frames left out meanwhile stand behind nothing. Where
+    /// frames go `apart` a loss holds up its own alone, and they were left out of a full path.
+    pub fn left_out_frames(&self, span: f64, apart: bool) -> usize {
         let (mut inner, at) = (self.inner.lock(), now());
-        if inner.left_out_since(at, VIDEO_RELAY_LEFT_OUT_SECONDS) == 0 {
+        if !apart && inner.left_out_since(at, VIDEO_RELAY_LEFT_OUT_SECONDS) == 0 {
             return 0;
         }
         inner.left_out_since(at, span)
@@ -2375,7 +2376,7 @@ mod tests {
         }
         assert_eq!(r.ids(), (2..12).collect::<Vec<u16>>());
         assert!(r.server.reports().is_empty());
-        assert_eq!(r.relay.left_out_frames(1.0), 0);
+        assert_eq!(r.relay.left_out_frames(1.0, false), 0);
     }
 
     /// The writer's word to the relay: it paces, and its path has room for a frame (`ROOMY`)
@@ -2616,7 +2617,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            r.relay.left_out_frames(1.0),
+            r.relay.left_out_frames(1.0, false),
             4,
             "frames 3 to 6 were left out"
         );
@@ -2625,9 +2626,14 @@ mod tests {
         assert!(r.relay.waits(), "which is stream waiting, to the writer");
         advance(VIDEO_RELAY_LEFT_OUT_SECONDS + 0.01);
         assert_eq!(
-            r.relay.left_out_frames(1.0),
+            r.relay.left_out_frames(1.0, false),
             0,
             "the path has had room since"
+        );
+        assert_eq!(
+            r.relay.left_out_frames(1.0, true),
+            4,
+            "which says nothing of a path where a loss holds up one frame"
         );
         assert!(!r.relay.waits(), "until none was left out for a while");
     }

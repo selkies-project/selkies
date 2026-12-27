@@ -4440,7 +4440,8 @@ impl WsService {
         };
         // What the relay left out of a paced path over the last two checks.
         let left_out = relay.as_ref().map_or(0, |relay| {
-            relay.left_out_frames(2.0 * self.timings.backpressure_check_s)
+            let apart = client.as_ref().is_some_and(|client| client.sends_apart());
+            relay.left_out_frames(2.0 * self.timings.backpressure_check_s, apart)
         });
         let left_out_bytes = relay.as_ref().map_or(0, |relay| {
             relay.left_out_bytes(2.0 * self.timings.backpressure_check_s)
