@@ -392,6 +392,7 @@ impl X11Backend {
         backend.monitors = backend.read_monitors();
         backend.load_keymap();
         backend.apply_geometry();
+        backend.apply_cursor();
         backend
             .conn
             .map_window(backend.desktop.window)
@@ -648,6 +649,7 @@ impl X11Backend {
                 };
                 let _ = self.conn.map_window(surface.window);
                 self.bars.push((id, surface));
+                self.apply_cursor();
             }
             let height = (monitor.h + s - 1) / s;
             let bar_h = (self.panel_height + ui::POPUP_AREA_HEIGHT).min(height);
@@ -1409,6 +1411,7 @@ impl X11Backend {
         surface.height = h;
         let _ = self.conn.map_window(window);
         self.windows.push(X11Window { id, surface });
+        self.apply_cursor();
         self.events.push(Event::Configured {
             surface: SurfaceId::Window(id),
             width,
@@ -1883,6 +1886,13 @@ impl X11Backend {
                 self.cursor_hand = hand;
                 self.cursor_drag = drag;
                 self.apply_cursor();
+                if self.drag.is_some() {
+                    let _ = self.conn.change_active_pointer_grab(
+                        self.cursor_drag.unwrap_or(x11rb::NONE),
+                        self.last_time,
+                        xproto::EventMask::BUTTON_RELEASE | xproto::EventMask::POINTER_MOTION,
+                    );
+                }
                 for cursor in old.into_iter().flatten() {
                     let _ = self.conn.free_cursor(cursor);
                 }
@@ -2787,9 +2797,57 @@ mod tests {
 
     #[test]
     fn loads_arrow_cursor_and_reloads_on_resource_manager_without_scale_change() {
+        use x11rb::protocol::xfixes;
+
         let (_server, display) = xvfb();
         let (ctrl, screen) = RustConnection::connect(Some(&display)).expect("connect");
+        xfixes::query_version(&ctrl, 4, 0)
+            .expect("xfixes")
+            .reply()
+            .expect("xfixes");
         let root = ctrl.setup().roots[screen].root;
+
+        // Put a distinct core glyph cursor (crosshair = 34) on the root window so any child
+        // window left at `x11rb::NONE` visibly inherits `root_serial` instead of `cursor_arrow`.
+        let font = ctrl.generate_id().expect("font id");
+        let root_cursor = ctrl.generate_id().expect("cursor id");
+        ctrl.open_font(font, b"cursor").expect("open cursor font");
+        ctrl.create_glyph_cursor(
+            root_cursor,
+            font,
+            font,
+            34,
+            35,
+            0,
+            0,
+            0,
+            u16::MAX,
+            u16::MAX,
+            u16::MAX,
+        )
+        .expect("glyph cursor");
+        ctrl.close_font(font).expect("close font");
+        ctrl.change_window_attributes(
+            root,
+            &xproto::ChangeWindowAttributesAux::new().cursor(root_cursor),
+        )
+        .expect("set root cursor")
+        .check()
+        .expect("set root cursor");
+
+        let cursor_at = |win: xproto::Window, x: i16, y: i16| {
+            ctrl.warp_pointer(x11rb::NONE, win, 0, 0, 0, 0, x, y)
+                .expect("warp")
+                .check()
+                .expect("warp");
+            let reply = xfixes::get_cursor_image(&ctrl)
+                .expect("get_cursor_image")
+                .reply()
+                .expect("get_cursor_image");
+            (reply.cursor_serial, reply.width, reply.height)
+        };
+        let (root_serial, _, _) = cursor_at(root, 10, 10);
+
         let set_resources = |dpi: u32, cursor_size: u32| {
             ctrl.change_property8(
                 xproto::PropMode::REPLACE,
@@ -2815,6 +2873,15 @@ mod tests {
         assert_ne!(initial.1, x11rb::NONE);
         assert_ne!(initial.2, x11rb::NONE);
 
+        // Both desktop and panel windows receive `cursor_arrow` at startup rather than inheriting
+        // the root window's cursor.
+        let (desktop_serial_24, width_24, _) = cursor_at(backend.desktop.window, 200, 200);
+        let (panel_serial_24, _, _) = cursor_at(backend.panel.window, 100, 10);
+        assert_ne!(desktop_serial_24, root_serial);
+        assert_eq!(panel_serial_24, desktop_serial_24);
+
+        // Updating `Xcursor.size` without a scale change reloads and applies the new arrow cursor
+        // onto live X11 windows.
         set_resources(120, 48);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -2824,12 +2891,32 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        let _ = backend.conn.flush();
         assert_eq!(backend.scale, 1);
         assert_ne!(backend.cursor_arrow, Some(initial.0));
         assert_ne!(backend.cursor_hand, Some(initial.1));
         assert_ne!(backend.cursor_drag, Some(initial.2));
-        assert!(backend.cursor_arrow.is_some());
-        assert!(backend.cursor_hand.is_some());
-        assert!(backend.cursor_drag.is_some());
+
+        let (desktop_serial_48, width_48, height_48) = cursor_at(backend.desktop.window, 200, 200);
+        let (panel_serial_48, _, _) = cursor_at(backend.panel.window, 100, 10);
+        assert_ne!(desktop_serial_48, desktop_serial_24);
+        assert_ne!(desktop_serial_48, root_serial);
+        assert_eq!(panel_serial_48, desktop_serial_48);
+        if width_24 == 24 {
+            assert_eq!((width_48, height_48), (48, 48));
+        }
+
+        // Newly opened shell windows also receive the active cursor immediately.
+        backend.perform(&Request::OpenWindow {
+            id: 1,
+            title: "Files".to_string(),
+            width: 300,
+            height: 200,
+            app_id: "files",
+            icon_name: "folder",
+            icon: None,
+        });
+        let (win_serial, _, _) = cursor_at(backend.windows[0].surface.window, 50, 50);
+        assert_eq!(win_serial, desktop_serial_48);
     }
 }

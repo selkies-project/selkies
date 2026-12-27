@@ -50,3 +50,4 @@ pelorus = { path = "../pelorus" }
 [dev-dependencies]
 # Scratch directories for the tests.
 tempfile = "3"
+x11rb = { version = "0.14", features = ["xfixes"] }
