@@ -469,6 +469,13 @@ pub fn parse_handoff_url(raw: &str) -> HandlerResult<HandoffIntent> {
             })
         }
         SELKIES_URL_SCHEME => parse_selkies_scheme(&parsed),
+        // A file manager hands a file over by its address where the program takes links too.
+        "file" => match parsed.to_file_path() {
+            Ok(path) => parse_handoff_file(&path),
+            Err(()) => Err(HandlerError::InvalidIntent(
+                "no file of this computer".to_owned(),
+            )),
+        },
         other => Err(HandlerError::InvalidIntent(format!(
             "unsupported handoff URL scheme {other:?}"
         ))),
@@ -710,11 +717,13 @@ fn delete_windows_registry_key() -> HandlerResult<()> {
 
 /// Quotes an executable path for a Freedesktop `Exec=` line when it contains whitespace or quotes.
 fn escape_desktop_exec(path: &str) -> String {
+    // One alone would begin what stands for the link.
+    let path = path.replace('%', "%%");
     if path.contains([' ', '\t', '"', '\\']) {
         let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
-        path.to_owned()
+        path
     }
 }
 
@@ -770,6 +779,8 @@ mod tests {
         let body = fs::read_to_string(&path).expect("read desktop file");
         assert!(body.contains("Exec=/usr/local/bin/selkies-client --open-url %u"));
         assert!(body.contains("MimeType=x-scheme-handler/selkies;application/x-selkies-session;"));
+
+        assert_eq!(escape_desktop_exec("/opt/100%u/a b"), "\"/opt/100%%u/a b\"");
 
         let removed = unregister_linux_handler(&opts).expect("unregister linux handler");
         assert!(!path.exists());
@@ -873,6 +884,13 @@ mod tests {
         )
         .expect("write handoff file");
         let from_file = parse_handoff_file(&file_path).expect("parse handoff file");
+        let address = Url::from_file_path(&file_path).expect("an address");
+        let from_address = parse_handoff_url(address.as_str()).expect("the same file");
+        assert_eq!(from_address, from_file);
+        assert!(
+            parse_handoff_text(address.as_str()).is_err(),
+            "not from a file"
+        );
         assert!(matches!(
             from_file,
             HandoffIntent::DirectConnect {
