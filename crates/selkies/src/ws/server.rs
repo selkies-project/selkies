@@ -2665,6 +2665,9 @@ impl WsService {
             };
             if !self.holds_role(token, &perms.role) {
                 client.revoke();
+                if let Some(input) = self.input() {
+                    input.withdraw_windows(client.id);
+                }
             }
         }
         for client in clients {
@@ -2720,6 +2723,7 @@ impl WsService {
             let access = self.mk_access_verdict(new_role, Some(&token));
             if !access && let Some(input) = self.input() {
                 input.release_midi_for_conn(client.id);
+                input.withdraw_windows(client.id);
             }
             let verdict = if access { "MK_ACCESS,1" } else { "MK_ACCESS,0" };
             if client.send(Frame::text(verdict)).await.is_ok() && access {

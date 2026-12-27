@@ -2379,6 +2379,60 @@ async fn input_handed_on_lets_go_of_its_holder_s_midi() {
     assert_eq!(*rig.input.lost_midi.lock(), [holder.id()]);
 }
 
+/// The session's windows are for who controls it: a page that is made a viewer, whose token goes,
+/// that hands the input on, or whose display another takes is told no more of them at once.
+#[tokio::test]
+async fn who_controls_the_session_no_more_loses_its_windows() {
+    let rig = Rig::new();
+    let controller = |token: &str| (token.to_owned(), entry("controller", Json::Null));
+    let tokens = ["demoted", "gone", "holder", "next"];
+    *rig.tokens.table.lock() = Some(tokens.map(controller).to_vec());
+    *rig.tokens.mk.lock() = Some("holder".into());
+    let mut pages = Vec::new();
+    for token in tokens {
+        rig.service.st.lock().last_connections.clear();
+        pages.push(rig.connect(token, "", None).await.unwrap());
+    }
+    let [demoted, gone, holder, next] = &pages[..] else {
+        unreachable!("four pages")
+    };
+    for page in [demoted, gone, holder] {
+        page.client().set_chop(true);
+    }
+    let lost = || std::mem::take(&mut *rig.input.lost_windows.lock());
+    rig.service.reconcile_clients().await;
+    let others = [demoted.id(), gone.id(), next.id()];
+    assert_eq!(lost(), others, "the holder of the input keeps them");
+
+    *rig.tokens.table.lock() = Some(vec![
+        ("demoted".into(), entry("viewer", Json::Null)),
+        controller("holder"),
+        controller("next"),
+    ]);
+    *rig.tokens.mk.lock() = Some("next".into());
+    rig.service.reconcile_clients().await;
+    assert_eq!(lost(), [demoted.id(), gone.id(), holder.id()]);
+    for page in [demoted, gone] {
+        let is_masked = page.client().wants_chop();
+        assert!(!is_masked, "nor while its socket is being closed");
+    }
+}
+
+#[tokio::test]
+async fn a_page_whose_display_another_takes_loses_its_windows() {
+    let rig = Rig::new();
+    let mut old = rig.controller().await;
+    old.say(r#"SETTINGS,{"displayId":"display2","tabId":"a"}"#)
+        .await;
+    settle().await;
+    let mut new = rig.controller().await;
+    new.say(r#"SETTINGS,{"displayId":"display2","tabId":"b"}"#)
+        .await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(new.id(), "display2"));
+    assert_eq!(*rig.input.lost_windows.lock(), [old.id()]);
+}
+
 #[tokio::test]
 async fn stats_go_only_to_a_page_that_asked() {
     let rig = Rig::new();

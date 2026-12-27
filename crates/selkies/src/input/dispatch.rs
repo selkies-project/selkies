@@ -730,6 +730,12 @@ impl Dispatcher {
         }
     }
 
+    /// Tell the connection no more of the session's windows, and that it is not told: it lost the
+    /// input, or its place.
+    pub fn withdraw_windows(&self, conn: ConnId) {
+        self.windows.withdraw(conn);
+    }
+
     /// Disassociate the one-based `slots` this connection's pads drive: a token table that
     /// takes a slot from a connection leaves its page no way to.
     pub fn release_gamepad_slots_for_conn(&self, conn: ConnId, slots: &[u8]) {

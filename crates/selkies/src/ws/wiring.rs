@@ -594,6 +594,9 @@ impl Input for DispatcherInput {
     fn release_midi_for_conn(&self, conn_id: ClientId) {
         self.0.release_midi_for_conn(conn_id);
     }
+    fn withdraw_windows(&self, conn_id: ClientId) {
+        self.0.withdraw_windows(conn_id);
+    }
 
     async fn apply_client_keyboard_layout(&self, layout: &str) {
         self.0.apply_client_keyboard_layout(layout).await;

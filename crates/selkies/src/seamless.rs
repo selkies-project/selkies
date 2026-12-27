@@ -14,7 +14,8 @@
 //! system action `windows`. Nothing is made until a client asks.
 //!
 //! `wm,<json>` holds one [`WmAction`]. `set_mode` with `chop` subscribes the connection, and any
-//! other mode ends that. `windows,<json>` holds one [`Message`]. Where the session cannot do it the
+//! other mode ends that, as does the loss of the input: the windows are the controller's to have
+//! ([`Feed::withdraw`]). `windows,<json>` holds one [`Message`]. Where the session cannot do it the
 //! message is `unavailable` with the reason: only Selkies' own window manager knows the windows, so
 //! another desktop, a remote machine, and Windows have none to tell.
 
@@ -27,7 +28,7 @@ use parking_lot::Mutex;
 use pixelflux::wm::{DesktopView, Rect, WindowType};
 use serde::{Deserialize, Serialize};
 
-use crate::core::PRIMARY_DISPLAY;
+use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::gamepad::ConnId;
 use crate::input::InputHost;
 
@@ -85,6 +86,8 @@ pub enum Message {
 const NO_WINDOW_MANAGER: &str = "no_window_manager";
 /// [`SUBSCRIBER_LIMIT`] connections are in the mode already.
 const TOO_MANY: &str = "too_many_clients";
+/// The connection watches the session and does not control it, or not any more.
+const VIEWER: &str = "viewer";
 /// The connection's transport carries no mask with its frames (WebRTC), without which a client would
 /// lay an opaque picture over its user's desktop and take every click on it.
 const NO_MASKS: &str = "no_frame_masks";
@@ -213,6 +216,11 @@ impl Feed {
         match action {
             WmAction::SetMode(mode) if mode == "chop" => {
                 self.subscribe(conn, display_id, host).await;
+                // The right to it may have gone while the window manager was asked.
+                let sender = host.sender(Some(conn));
+                if sender.role != Some(Role::Controller) || !sender.input_authorized {
+                    self.withdraw(conn);
+                }
             }
             WmAction::SetMode(_) => self.release(conn),
             WmAction::PanelEdge(edge) => apply_panel_edge(&edge),
@@ -223,6 +231,16 @@ impl Feed {
     /// End what `conn` is told, as it goes or shows the whole picture again.
     pub fn release(&self, conn: ConnId) {
         let _ = self.subscribers.lock().remove(&conn);
+    }
+
+    /// End what `conn` is told as it may not ask for it any more, and say so: left alone, it would
+    /// go on showing the windows it was told of last.
+    pub fn withdraw(&self, conn: ConnId) {
+        let ended = self.subscribers.lock().remove(&conn);
+        if let Some(ended) = ended {
+            info!(target: "wm", "connection {conn} ({}) may not have the windows any more", ended.display_id);
+            send(&ended.host, conn, &Message::Unavailable { reason: VIEWER });
+        }
     }
 
     /// Subscribe `conn` on any display to frame-attached Y-X banded chop masks.

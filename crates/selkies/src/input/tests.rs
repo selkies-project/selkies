@@ -4345,6 +4345,51 @@ async fn the_controller_alone_has_masks_and_until_it_asks_no_more() {
     assert_eq!(desktop.apart.lock().unwrap().last(), Some(&false));
 }
 
+/// The input goes to another while the session is asked for its windows.
+struct HandedOn(Arc<Rec>);
+
+impl crate::seamless::Desktop for HandedOn {
+    fn view(&self) -> Option<pixelflux::wm::DesktopView> {
+        self.0.sender.lock().unwrap().role = Some(Role::Viewer);
+        let there = OneWindow {
+            is_there: true,
+            apart: Mutex::default(),
+        };
+        there.view()
+    }
+}
+
+/// Who loses the input loses the windows with it and is told, once, also where the loss comes
+/// between the question and its answer.
+#[tokio::test]
+async fn who_loses_the_input_has_no_masks_any_more() {
+    const NO_MORE: &str = r#"windows,{"kind":"unavailable","reason":"viewer"}"#;
+    let (_, rec) = dispatcher(InputConfig::default(), None);
+    rec.masks.store(true, std::sync::atomic::Ordering::Relaxed);
+    let told = |rec: &Rec| {
+        let sent = std::mem::take(&mut *rec.sent.lock().unwrap());
+        sent.into_iter().map(|(_, what)| what).collect::<Vec<_>>()
+    };
+    let feed = crate::seamless::Feed::new(Arc::new(OneWindow {
+        is_there: true,
+        apart: Mutex::default(),
+    }));
+    let host: Arc<dyn InputHost> = rec.clone();
+    let chop = r#"{"action":"set_mode","data":"chop"}"#;
+    feed.handle(chop, "primary", A, &host).await.unwrap();
+    told(&rec);
+    for expected in [vec![NO_MORE.to_owned()], Vec::new()] {
+        feed.withdraw(A.unwrap());
+        assert_eq!(told(&rec), expected);
+    }
+    assert_eq!(rec.calls(), ["masks true primary", "masks false primary"]);
+
+    let feed = crate::seamless::Feed::new(Arc::new(HandedOn(rec.clone())));
+    feed.handle(chop, "primary", A, &host).await.unwrap();
+    assert_eq!(told(&rec).last().map(String::as_str), Some(NO_MORE));
+    assert_eq!(rec.calls().last().unwrap(), "masks false primary");
+}
+
 /// What a user typed is in no line of the log, at any level, when none of it arrives: a password
 /// is typed like any other text, and its keys fail with the rest. Every way a key takes fails
 /// here, on Wayland, on a captured host, and on X11, and so do messages no page of ours sends;

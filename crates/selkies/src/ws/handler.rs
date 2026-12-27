@@ -1286,6 +1286,9 @@ impl Connection {
         warn!(target: "ws", "Killing old client for '{display_id}' at {}. Reason: {reason} (tab {}, the new page's {})",
             old.remote, short(&old_tab), short(&self.tab_id));
         service.apply_decode_pace(display_id, None);
+        if let Some(input) = service.input() {
+            input.withdraw_windows(old.id);
+        }
         supersede(&old, &reason).await;
     }
 

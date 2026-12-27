@@ -687,9 +687,10 @@ impl Client {
         !self.still.swap(true, Ordering::Relaxed)
     }
 
-    /// Whether this connection receives frame-attached seamless chop masks.
+    /// Whether this connection receives frame-attached seamless chop masks. One that is revoked
+    /// receives none, however long its close takes.
     pub fn wants_chop(&self) -> bool {
-        self.chop.load(Ordering::Relaxed)
+        self.chop.load(Ordering::Relaxed) && !self.revoked()
     }
 
     /// Has the next frame bring its mask though it is the one last sent, which may have gone with

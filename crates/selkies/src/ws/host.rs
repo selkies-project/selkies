@@ -84,6 +84,8 @@ pub trait Input: Send + Sync {
     /// Let go of what the MIDI inputs of a connection hold, as a table update takes the input from
     /// it.
     fn release_midi_for_conn(&self, conn_id: ClientId);
+    /// Tell the connection no more of the session's windows, which are the controller's to have.
+    fn withdraw_windows(&self, conn_id: ClientId);
 
     /// Take a page's xkb layout hint (`de`, `ch(fr)`).
     async fn apply_client_keyboard_layout(&self, layout: &str);
