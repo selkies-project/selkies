@@ -5889,11 +5889,16 @@ impl WsService {
     pub(crate) async fn shutdown_pipelines(&self) {
         debug!(target: "ws", "Initiating unified pipeline shutdown...");
         self.reconfigure_displays().await;
-        let _guard = self.reconfigure_lock.lock().await;
+        let guard = self.reconfigure_lock.lock().await;
         self.deps.audio.stop().await;
         let ids: Vec<String> = self.st.lock().display_ids();
         for display_id in ids {
             self.ensure_backpressure_stopped(&display_id, true).await;
+        }
+        drop(guard);
+        // The page of another display that left meanwhile asked for the pass that ends its capture.
+        if self.layout_requested() {
+            self.reconfigure_displays().await;
         }
     }
 
