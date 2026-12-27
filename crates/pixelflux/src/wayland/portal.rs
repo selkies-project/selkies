@@ -996,6 +996,11 @@ impl PortalSession {
         self.mutter || self.direct.is_some()
     }
 
+    /// Whether this session is Mutter's own ([`Self::open_mutter`]), not the portal's.
+    pub(crate) fn mutter_own(&self) -> bool {
+        self.direct.is_some()
+    }
+
     /// Whether this session can hand out an EIS socket: a RemoteDesktop session (input was
     /// granted) on a backend new enough to carry `ConnectToEIS`.
     pub fn eis_capable(&self) -> bool {

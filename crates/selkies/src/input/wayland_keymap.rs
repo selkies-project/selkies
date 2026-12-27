@@ -1321,6 +1321,10 @@ mod tests {
         german.release(0x0100_65E5).unwrap();
         assert_eq!(seat.injected(), Vec::new());
 
+        // A spacing accent the layout has only as a dead key is no key of it either.
+        assert!(german.type_text("a´b", true).unwrap());
+        assert_eq!(presses(&seat), [38, 56]);
+
         // A client that switched its own layout after the seat's was set: the key it struck.
         let (mut russian, seat) = owner(&ru);
         assert!(russian.type_text("ф", true).unwrap());

@@ -53,6 +53,7 @@ use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use reis::handshake::ei_handshake_blocking;
 use smithay::input::keyboard::xkb;
 
+use crate::dead_keys::{dead_key_keysyms, spacing_accent_keysyms};
 use crate::wayland::eikeymap::TextKeymap;
 use crate::wayland::keymap::{compile_keymap, host_keymap_changed, keysym_for_char};
 use crate::wayland::wlclient::wake_pipe;
@@ -76,6 +77,11 @@ const IDLE_RESET: Duration = Duration::from_secs(60);
 /// How long after a keymap change failed none is asked for, the characters it would bind not
 /// typed meanwhile, so a compositor that refuses does not hold every text for its timeout.
 const KEYMAP_RETRY: Duration = Duration::from_secs(30);
+
+/// The pause before a dead key, after it, and after its letter, where the keymap cannot be set:
+/// some clients put a dead key and letter sent back to back before the key typed ahead of them.
+/// The commands behind wait it out; the worker does not.
+const DEAD_KEY_GAP: Duration = Duration::from_millis(10);
 
 /// The worker's one-shot readiness report to `spawn`: ready once a device bound, else the reason
 /// the session yielded no injector.
@@ -133,6 +139,12 @@ pub(crate) struct EiInjector {
     texts: bool,
     /// Whether a text with characters not typed has been warned of; later ones go to debug.
     warned: Arc<AtomicBool>,
+    /// Where the keymap cannot be set, the desktop's keymap and the active layout, as the worker
+    /// last took them: which characters its own keys and dead keys spell.
+    own_keys: OwnKeys,
+    /// The keys sent down and not yet up whose keysym is a modifier acting while held: a text
+    /// typed through a dead key under one would come out changed, so none is taken here then.
+    held: Mutex<Vec<u32>>,
     /// Set by the worker once it has ended, its keymap given back.
     finished: Arc<(Mutex<bool>, Condvar)>,
     /// The compositor's keymap and active layout, as the worker last saw them.
@@ -146,12 +158,21 @@ type HostKeymap = Arc<Mutex<Option<(String, u32)>>>;
 impl EiInjector {
     /// Bring up an injector over an EIS socket (from the portal's `ConnectToEIS`), returning it
     /// only once the handshake has bound a keyboard or a pointer. The worker thread owns the
-    /// socket for the session's life.
+    /// socket for the session's life. `own_session` is a session of Mutter's own, not the
+    /// portal's.
     pub(crate) fn spawn(
         fd: OwnedFd,
         setter: Option<Box<dyn KeymapSetter>>,
+        own_session: bool,
     ) -> Result<Self, String> {
-        Self::spawn_tuned(fd, setter, IDLE_RESET, KEYMAP_CYCLE_LIMIT, KEYMAP_RETRY)
+        Self::spawn_tuned(
+            fd,
+            setter,
+            own_session,
+            IDLE_RESET,
+            KEYMAP_CYCLE_LIMIT,
+            KEYMAP_RETRY,
+        )
     }
 
     /// [`EiInjector::spawn`], giving the user's keymap back after `idle` with no key, holding
@@ -160,13 +181,15 @@ impl EiInjector {
     fn spawn_tuned(
         fd: OwnedFd,
         setter: Option<Box<dyn KeymapSetter>>,
+        own_session: bool,
         idle: Duration,
         cycle_limit: Duration,
         retry: Duration,
     ) -> Result<Self, String> {
         let texts = setter.is_some();
-        let link = setter.map(KeymapLink::spawn).transpose()?;
         let warned = Arc::new(AtomicBool::new(false));
+        let own_keys = OwnKeys::default();
+        let link = setter.map(KeymapLink::spawn).transpose()?;
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let keymap = HostKeymap::default();
         let stream = std::os::unix::net::UnixStream::from(fd);
@@ -186,6 +209,7 @@ impl EiInjector {
             cycle_limit,
             retry,
             warned: warned.clone(),
+            own_keys: own_session.then(|| own_keys.clone()),
             finished: finished.clone(),
             keymap: keymap.clone(),
         };
@@ -206,6 +230,8 @@ impl EiInjector {
             alive,
             texts,
             warned,
+            own_keys,
+            held: Mutex::new(Vec::new()),
             finished,
             keymap,
         })
@@ -281,14 +307,28 @@ impl EiInjector {
     }
 
     /// Type `text` as keys after the keys queued before it, binding the characters the active
-    /// layout lacks to spare keys; whether the worker took it, false once the session ended.
+    /// layout lacks to spare keys, or with no keymap to set, typing those a dead key of the
+    /// layout spells through it; whether the worker took it, false once the session ended.
     pub(crate) fn type_text(&self, text: &str) -> bool {
         self.push(Cmd::Text(text.to_string()))
     }
 
+    /// Whether every character of `text` is spelled by a key or a dead key of the desktop's own
+    /// keymap, where that keymap cannot be set on a session of Mutter's own: only then is it
+    /// typed here, and anything else, and any text through the portal, goes the way it went
+    /// before, a paste where one reaches the desktop.
+    pub(crate) fn types_on_its_keys(&self, text: &str) -> bool {
+        if !self.held.lock().unwrap().is_empty() {
+            return false;
+        }
+        let own = self.own_keys.lock().unwrap();
+        own.as_ref()
+            .is_some_and(|(keymap, layout)| text.chars().all(|ch| spelled(keymap, *layout, ch)))
+    }
+
     /// Say that `count` characters go to another way of typing text, this Mutter session having
-    /// no `SetKeymap` (Mutter 46 to 49, or one reached through the portal): a warning the first
-    /// time in the session, debug lines after.
+    /// no `SetKeymap` (Mutter 46 to 49, or one reached through the portal) and its layout no key
+    /// or dead key for one of them: a warning the first time in the session, debug lines after.
     pub(crate) fn note_unbindable(&self, count: usize) {
         warn_once(
             &self.warned,
@@ -301,6 +341,27 @@ impl EiInjector {
     /// Press or release a key (xkb keycode) as it is: the caller placed it in the compositor's
     /// keymap ([`Self::keymap`]), so nothing here places it again.
     pub(crate) fn key(&self, xkb_keycode: u32, pressed: bool) {
+        let modifier = self
+            .own_keys
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(keymap, layout)| {
+                (0xffe1..=0xffee)
+                    .chain([0xfe03])
+                    .filter(|&sym| acts_while_held(sym))
+                    .any(|sym| {
+                        keymap
+                            .key(sym, *layout)
+                            .is_some_and(|(code, _)| code == xkb_keycode)
+                    })
+            });
+        let mut held = self.held.lock().unwrap();
+        held.retain(|&code| code != xkb_keycode);
+        if pressed && modifier {
+            held.push(xkb_keycode);
+        }
+        drop(held);
         self.push(Cmd::Key {
             xkb_keycode,
             pressed,
@@ -342,6 +403,23 @@ fn warn_once(warned: &AtomicBool, what: &str) {
     } else {
         eprintln!("[HostCapture] {what}. Later ones are logged at debug level.");
     }
+}
+
+/// The desktop's keymap and active layout, shared by the worker with its injector where the
+/// keymap cannot be set.
+type OwnKeys = Arc<Mutex<Option<(TextKeymap, u32)>>>;
+
+/// Whether `ch` has a key of its own on `layout`, or the dead key and letter that spell it.
+fn spelled(keymap: &TextKeymap, layout: u32, ch: char) -> bool {
+    let sym = keysym_for_char(ch);
+    (sym != 0 && keymap.key(sym, layout).is_some()) || dead_pair(keymap, layout, ch).is_some()
+}
+
+/// The dead key and the key after it that spell `ch` on `layout`: a dead key and its letter, or
+/// a spacing accent's dead key twice.
+fn dead_pair(keymap: &TextKeymap, layout: u32, ch: char) -> Option<[u32; 2]> {
+    let resolves = |sym| keymap.key(sym, layout).is_some();
+    dead_key_keysyms(ch, resolves).or_else(|| spacing_accent_keysyms(ch, resolves))
 }
 
 /// A keymap to set, `None` for the user's own, on a layout, the call's number, and where to
@@ -425,6 +503,7 @@ struct Ends {
     cycle_limit: Duration,
     retry: Duration,
     warned: Arc<AtomicBool>,
+    own_keys: Option<OwnKeys>,
     finished: Arc<(Mutex<bool>, Condvar)>,
     keymap: HostKeymap,
 }
@@ -554,6 +633,13 @@ struct Worker {
     /// When each spare key was last pressed.
     sent: HashMap<u32, Instant>,
     warned: Arc<AtomicBool>,
+    /// On a session of Mutter's own where the keymap cannot be set, its keymap and layout for
+    /// the injector to read; none elsewhere, where no text is typed on them.
+    own_keys: Option<OwnKeys>,
+    /// The keys of dead pairs still to press, one a [`DEAD_KEY_GAP`] after the one before.
+    taps: VecDeque<(u32, Vec<u32>)>,
+    /// Until when nothing more is sent, a dead pair's gap.
+    gap_until: Option<Instant>,
     /// Whether the compositor holds a keymap with binds of ours.
     standing: bool,
     /// When the last key or text was taken.
@@ -592,6 +678,7 @@ impl Worker {
             cycle_limit,
             retry,
             warned,
+            own_keys,
             finished,
             keymap,
         } = ends;
@@ -622,6 +709,9 @@ impl Worker {
             reported: (0, 0, 0, 0),
             sent: HashMap::new(),
             warned,
+            own_keys,
+            taps: VecDeque::new(),
+            gap_until: None,
             standing: false,
             last_key: Instant::now(),
             idle,
@@ -689,6 +779,10 @@ impl Worker {
                 .map(|(_, at)| *at)
                 .or(c.deadline),
             None => self.standing.then_some(self.last_key + self.idle),
+        };
+        let next = match (next, self.gap_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         next.map_or(-1, |at| {
             let left = at.saturating_duration_since(Instant::now());
@@ -858,6 +952,11 @@ impl Worker {
                 self.last_serial = evt.serial;
                 self.publish_layout(evt.group);
                 self.layout = evt.group;
+                if let Some(own) = &self.own_keys
+                    && let Some((_, layout)) = own.lock().unwrap().as_mut()
+                {
+                    *layout = evt.group;
+                }
                 self.reported = (evt.depressed, evt.latched, evt.locked, evt.group);
                 if let Some(state) = self.mirror.as_mut() {
                     state.update_mask(evt.depressed, evt.latched, evt.locked, 0, 0, evt.group);
@@ -885,7 +984,14 @@ impl Worker {
             self.last_key = Instant::now();
         }
         self.pending.extend(taken);
-        while self.cycle.is_none() {
+        while self.cycle.is_none() && self.gap_until.is_none_or(|at| Instant::now() >= at) {
+            self.gap_until = None;
+            if let Some((code, mods)) = self.taps.pop_front() {
+                self.tap(code, &mods);
+                let _ = self.context.flush();
+                self.gap_until = Some(Instant::now() + DEAD_KEY_GAP);
+                continue;
+            }
             let Some(cmd) = self.pending.pop_front() else {
                 break;
             };
@@ -936,7 +1042,7 @@ impl Worker {
     /// other is the user's own, a layout switch among them, and the binds are made again over
     /// it.
     fn keyboard_added(&mut self, text: String) -> bool {
-        if self.link.is_none() {
+        if self.link.is_none() && self.own_keys.is_none() {
             return false;
         }
         self.mirror = compile_keymap(&text).map(|keymap| {
@@ -945,6 +1051,13 @@ impl Worker {
             state.update_mask(dep, lat, lock, 0, 0, group);
             state
         });
+        if self.link.is_none() {
+            self.text = TextKeymap::new(text);
+            if let Some(own) = &self.own_keys {
+                *own.lock().unwrap() = self.text.clone().map(|keymap| (keymap, self.layout));
+            }
+            return false;
+        }
         let marked = crate::wayland::eikeymap::marked(&text);
         if let Some(cycle) = self.cycle.as_ref().filter(|c| c.deadline.is_some()) {
             if cycle.want.is_empty() && !marked {
@@ -1264,6 +1377,11 @@ impl Worker {
                 self.tap(code, &mods);
                 continue;
             }
+            if self.link.is_none() && neutral && self.plan_dead_keys(ch) {
+                note_untyped(&self.warned, untyped, "the desktop's keymap cannot be set");
+                let rest = &text[at + ch.len_utf8()..];
+                return (!rest.is_empty()).then(|| rest.to_string());
+            }
             let layout = self.layout;
             let now = Instant::now();
             let Some(keymap) = self
@@ -1316,6 +1434,27 @@ impl Worker {
         };
         note_untyped(&self.warned, untyped, why);
         None
+    }
+
+    /// Plan `ch` as the dead key and letter that spell it on the active layout, as a person on
+    /// that layout types it, each pressed a [`DEAD_KEY_GAP`] after what went before; whether it
+    /// was. For a compositor whose keymap cannot be set (Mutter 46 to 49), which reports no
+    /// layout: the first is taken, as for every key.
+    fn plan_dead_keys(&mut self, ch: char) -> bool {
+        let Some(keymap) = self.text.as_ref() else {
+            return false;
+        };
+        let layout = self.layout;
+        let Some(syms) = dead_pair(keymap, layout, ch) else {
+            return false;
+        };
+        let keys: Vec<_> = syms
+            .iter()
+            .filter_map(|&sym| keymap.key(sym, layout))
+            .collect();
+        self.taps.extend(keys);
+        self.gap_until = Some(Instant::now() + DEAD_KEY_GAP);
+        true
     }
 
     /// The key that types `sym` on `layout`: its own key while the keyboard is `neutral`, else
@@ -1717,6 +1856,9 @@ mod tests {
     #[derive(Default)]
     struct Mutter {
         typed: String,
+        /// The keysym of each key pressed, as the keyboard's keymap reads it at its layout: a
+        /// dead key types no text, so only this shows it.
+        syms: Vec<u32>,
         sets: Vec<(Option<String>, u32)>,
         /// How many keymap changes have been carried out, the keyboard asked for added.
         carried: usize,
@@ -1796,11 +1938,21 @@ mod tests {
 
     impl FakeMutter {
         fn start(keymap: &str, layout: u32) -> Self {
+            Self::started(keymap, layout, true)
+        }
+
+        /// Mutter 46 to 49 as 46.2 behaves (measured): no `SetKeymap`, and no modifiers or
+        /// layout reported to an EIS client.
+        fn start_46(keymap: &str) -> Self {
+            Self::started(keymap, 0, false)
+        }
+
+        fn started(keymap: &str, layout: u32, reports: bool) -> Self {
             let (server, client) = UnixStream::pair().unwrap();
             let seen = Arc::new(Mutex::new(Mutter::default()));
             let (ctl, rx) = mpsc::channel();
             let (base, out) = (keymap.to_string(), seen.clone());
-            std::thread::spawn(move || fake_mutter(server, base, layout, out, rx));
+            std::thread::spawn(move || fake_mutter(server, base, layout, reports, out, rx));
             Self {
                 seen,
                 ctl,
@@ -1838,7 +1990,21 @@ mod tests {
                 seen: self.seen.clone(),
             };
             let (fd, setter) = (self.client.take().unwrap(), Some(Box::new(setter) as _));
-            EiInjector::spawn_tuned(fd, setter, idle, cycle_limit, retry)
+            EiInjector::spawn_tuned(fd, setter, true, idle, cycle_limit, retry)
+                .expect("injector binds the keyboard")
+        }
+
+        /// An injector with no `SetKeymap` to call, as on Mutter 46 to 49.
+        fn injector_without_setter(&mut self) -> EiInjector {
+            let fd = self.client.take().unwrap();
+            EiInjector::spawn_tuned(fd, None, true, IDLE_RESET, PATIENCE, KEYMAP_RETRY)
+                .expect("injector binds the keyboard")
+        }
+
+        /// An injector of a session through the portal, which hands on no `SetKeymap`.
+        fn injector_through_portal(&mut self) -> EiInjector {
+            let fd = self.client.take().unwrap();
+            EiInjector::spawn_tuned(fd, None, false, IDLE_RESET, PATIENCE, KEYMAP_RETRY)
                 .expect("injector binds the keyboard")
         }
 
@@ -1870,6 +2036,16 @@ mod tests {
             self.seen.lock().unwrap().typed.clone()
         }
 
+        /// Wait for the keyboards to have pressed `want`, keysym by keysym; what they pressed.
+        fn wait_syms(&self, want: &[u32]) -> Vec<u32> {
+            let deadline = std::time::Instant::now() + PATIENCE;
+            let syms = || self.seen.lock().unwrap().syms.clone();
+            while syms() != want && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            syms()
+        }
+
         fn sets(&self) -> Vec<(Option<String>, u32)> {
             self.seen.lock().unwrap().sets.clone()
         }
@@ -1889,6 +2065,7 @@ mod tests {
         sock: UnixStream,
         mut base: String,
         mut layout: u32,
+        reports: bool,
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Receiver<Ctl>,
     ) {
@@ -1930,7 +2107,7 @@ mod tests {
                 },
             );
             device.resumed();
-            if let Some(kbd) = device.interface::<eis::Keyboard>() {
+            if let Some(kbd) = device.interface::<eis::Keyboard>().filter(|_| reports) {
                 handle.with_next_serial(|serial| kbd.modifiers(serial, 0, 0, 0, layout));
             }
             let _ = handle.flush();
@@ -2026,6 +2203,7 @@ mod tests {
                             continue;
                         }
                         let changed = if press {
+                            out.syms.push(state.key_get_one_sym(code).raw());
                             let text = state.key_get_utf8(code);
                             if !text.chars().any(char::is_control) {
                                 out.typed.push_str(&text);
@@ -2035,6 +2213,7 @@ mod tests {
                             state.update_key(code, xkb::KeyDirection::Up)
                         };
                         if changed != 0
+                            && reports
                             && let Some(kbd) = device.interface::<eis::Keyboard>()
                         {
                             let mods = |c| state.serialize_mods(c);
@@ -2229,6 +2408,128 @@ mod tests {
         let injector = mutter.injector();
         injector.type_text("a b");
         assert_eq!(mutter.wait_typed("a b"), "a b");
+    }
+
+    /// On a Mutter without `SetKeymap` (46 to 49), text is typed on the layout's own keys, and
+    /// a character it has no key for through a dead key and its base letter, as a person on
+    /// that layout types it: on French, é on its own key, ê and Ê as the circumflex and e or E,
+    /// and É as the acute on AltGr and E.
+    #[test]
+    fn without_set_keymap_text_is_typed_on_the_layouts_own_and_dead_keys() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("fr"));
+        let injector = mutter.injector_without_setter();
+        injector.type_text("pépêpÊpÉp");
+        let want = [
+            0x70, 0xe9, 0x70, 0xfe52, 0x65, 0x70, 0xfe52, 0xffe1, 0x45, 0x70, 0xfe03, 0xfe51,
+            0xffe1, 0x45, 0x70,
+        ];
+        assert_eq!(mutter.wait_syms(&want), want);
+    }
+
+    /// On German, é, ê, and É go through the acute and circumflex dead keys.
+    #[test]
+    fn without_set_keymap_german_accents_are_typed_through_dead_keys() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        injector.type_text("éêÉ");
+        let want = [0xfe51, 0x65, 0xfe52, 0x65, 0xfe51, 0xffe1, 0x45];
+        assert_eq!(mutter.wait_syms(&want), want);
+    }
+
+    /// A spacing accent the layout has only as a dead key is that dead key twice, as X's Compose
+    /// table spells it: the browser sends the accent as the preview of a dead key the user
+    /// pressed, then a BackSpace, which would take the character before if the accent were left
+    /// out (measured on German, Chromium and Firefox).
+    #[test]
+    fn without_set_keymap_a_spacing_accent_is_its_dead_key_twice() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        injector.type_text("p´p");
+        let want = [0x70, 0xfe51, 0xfe51, 0x70];
+        assert_eq!(mutter.wait_syms(&want), want);
+    }
+
+    /// What neither a key of the layout nor a dead key spells is left out, the rest typed: Ç on
+    /// French, which has no cedilla dead key, and é on US, which has no dead keys.
+    #[test]
+    fn without_set_keymap_what_no_key_spells_is_left_out() {
+        for layout in ["fr", "us"] {
+            let mut mutter = FakeMutter::start_46(&rmlvo(layout));
+            let injector = mutter.injector_without_setter();
+            injector.type_text(if layout == "fr" { "pÇp" } else { "pép" });
+            assert_eq!(mutter.wait_syms(&[0x70, 0x70]), [0x70, 0x70], "{layout}");
+        }
+    }
+
+    /// On a Mutter without `SetKeymap`, a text is taken only where the layout's own keys and
+    /// dead keys spell all of it; any other goes the way it went before.
+    #[test]
+    fn without_set_keymap_only_text_the_layout_spells_is_taken() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("fr"));
+        let injector = mutter.injector_without_setter();
+        assert!(injector.types_on_its_keys("pêÉ´"));
+        assert!(!injector.types_on_its_keys("pÇ"));
+        assert!(!injector.types_on_its_keys("🤷"));
+        injector.key(50, true);
+        assert!(!injector.types_on_its_keys("p"), "not under a held Shift");
+        injector.key(50, false);
+        assert!(injector.types_on_its_keys("p"));
+        let mut mutter = FakeMutter::start_46(&rmlvo("us"));
+        assert!(!mutter.injector_without_setter().types_on_its_keys("é"));
+        let mut mutter = FakeMutter::start(&rmlvo("fr"), 0);
+        assert!(
+            !mutter.injector().types_on_its_keys("p"),
+            "with SetKeymap, all text is taken"
+        );
+    }
+
+    /// A session through the portal takes no text without `SetKeymap`, whatever its layout
+    /// spells: it goes the way it went before, to a paste the portal's desktop takes.
+    #[test]
+    fn through_the_portal_no_text_is_taken_without_set_keymap() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("fr"));
+        let injector = mutter.injector_through_portal();
+        assert!(!injector.types_on_its_keys("p"));
+        assert!(!injector.types_on_its_keys("pêÉ"));
+    }
+
+    /// The gaps around a dead pair hold the commands behind it, not the worker: a session that
+    /// ends in the middle of a long text of dead pairs has its worker finished by the time the
+    /// injector is dropped, well inside the second the drop waits for it.
+    #[test]
+    fn without_set_keymap_a_session_ends_in_the_middle_of_dead_pairs() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        injector.type_text(&"é".repeat(60));
+        let deadline = Instant::now() + PATIENCE;
+        while mutter.seen.lock().unwrap().syms.len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(mutter.seen.lock().unwrap().syms[..2], [0xfe51, 0x65]);
+        let finished = injector.finished.clone();
+        drop(injector);
+        assert!(
+            *finished.0.lock().unwrap(),
+            "the worker was still typing when the session ended"
+        );
+    }
+
+    /// A modifier the user holds would change what a dead key or its letter types, so nothing
+    /// is planned under it, and it is still held after.
+    #[test]
+    fn without_set_keymap_no_dead_key_is_typed_under_a_held_modifier() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("fr"));
+        let injector = mutter.injector_without_setter();
+        injector.key(50, true);
+        injector.type_text("ê");
+        injector.key(26, true);
+        injector.key(26, false);
+        injector.key(50, false);
+        injector.type_text("p");
+        assert_eq!(
+            mutter.wait_syms(&[0xffe1, 0x45, 0x70]),
+            [0xffe1, 0x45, 0x70]
+        );
     }
 
     /// Text comes out as sent whatever the user has locked or holds: Caps Lock does not raise
@@ -2488,8 +2789,8 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let server = eis_server(server_sock, vec![vec![(12, 24, 2176, 2160)]], seen.clone());
 
-        let injector =
-            EiInjector::spawn(OwnedFd::from(client_sock), None).expect("injector binds a device");
+        let injector = EiInjector::spawn(OwnedFd::from(client_sock), None, false)
+            .expect("injector binds a device");
         injector.pointer_motion_abs(400.0, 300.0, None);
         injector.pointer_motion_abs(1440.0, 672.0, Some((0.75, 0.75)));
         injector.pointer_button(0x110, true);
@@ -2547,8 +2848,8 @@ mod tests {
         let regions = vec![vec![(0, 0, 2544, 1318)], vec![(0, 1318, 2556, 1302)]];
         let server = eis_server(server_sock, regions, seen.clone());
 
-        let injector =
-            EiInjector::spawn(OwnedFd::from(client_sock), None).expect("injector binds a device");
+        let injector = EiInjector::spawn(OwnedFd::from(client_sock), None, false)
+            .expect("injector binds a device");
         injector.pointer_motion_abs(100.0, 1400.0, None);
         injector.pointer_motion_abs(100.0, 100.0, None);
         injector.pointer_motion_abs(100.0, 1400.0, Some((0.5, 0.5)));

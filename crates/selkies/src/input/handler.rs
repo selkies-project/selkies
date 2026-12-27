@@ -957,7 +957,9 @@ impl Dispatcher {
     /// paste. Never through the keymap overlay. On a host capture whose host lets its
     /// keymap be set (Mutter's `SetKeymap`), the batch goes to the host whole after the
     /// virtual keyboard, typed as keys over its own keymap with spare keys bound to what its
-    /// layout lacks ([`Self::host_type_text`]).
+    /// layout lacks ([`Self::host_type_text`]); on a session of Mutter's own without it, only
+    /// a batch its layout spells all of with its own keys and dead keys, and none while a
+    /// modifier is held.
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;

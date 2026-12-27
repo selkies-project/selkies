@@ -3223,6 +3223,25 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     assert_eq!(*pasted.lock().unwrap(), [("漢".to_string(), 9)]);
     pasted.lock().unwrap().clear();
 
+    send(&h, &["co,end,´"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        seat.fake_input.lock().unwrap().as_ref().map(Vec::len),
+        Some(9),
+        "a spacing accent the keymap has only as a dead key goes through no fake input"
+    );
+    assert_eq!(
+        pasted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["´"],
+        "it is pasted"
+    );
+    pasted.lock().unwrap().clear();
+
     let shift = seat.pressed();
     send(&h, &["kd,65505"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;

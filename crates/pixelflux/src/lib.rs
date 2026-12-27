@@ -96,6 +96,8 @@ mod python;
 
 /// The Anthropic Computer Use actions for AI agent desktop control.
 pub mod computer_use;
+/// The dead keys that spell accented letters on a layout without a key for them.
+pub mod dead_keys;
 /// The rectangles damage is measured in.
 pub mod geometry;
 /// Per-block stillness and cleanliness of a region, for refining blocks while others move.
