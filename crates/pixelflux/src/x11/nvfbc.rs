@@ -1246,6 +1246,7 @@ where
                 follows_cap: false,
                 finer: 0,
                 ends_on_key: false,
+                fine: None,
             },
         );
         let normal = gpu.settings.video_crf as u32;
@@ -1330,6 +1331,7 @@ where
                     follows_cap: false,
                     finer: 0,
                     ends_on_key: false,
+                    fine: None,
                 };
                 refinement_coded(
                     &mut state,
