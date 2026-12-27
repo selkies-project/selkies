@@ -129,6 +129,9 @@ const FAILURE_STAYS_MS: u32 = 15_000;
 /// What a host that cannot place its windows on its user's desktop says of seamless mode.
 pub const NO_PLACES: &str = "no_window_places";
 
+/// How long a server may take to answer that it sends masks: one from before the mode never does.
+const SEAMLESS_ANSWER: Duration = Duration::from_secs(3);
+
 /// Seamless mode as the session and the host stand: what a switch for it shows, and the session's
 /// windows while it is on.
 #[derive(Debug, Default)]
@@ -137,6 +140,8 @@ pub struct Seamless {
     pub wanted: bool,
     /// `true` once the server confirmed frame-attached seamless chop mode (`{"kind":"chop"}`).
     pub chop_active: bool,
+    /// When the server was asked for the mode, until it answers.
+    asked: Option<Instant>,
     /// Panel edge (`"top"` or `"bottom"`) last sent to the remote desktop shell, re-sent on
     /// transport reconnect so a restarted server keeps the bar opposite the host taskbar.
     pub panel_edge: Option<&'static str>,
@@ -3211,6 +3216,7 @@ impl FrontController {
         let mut updates = Vec::new();
         let mut newest = None;
         self.drop_lost_windows();
+        self.give_up_on_masks(Instant::now());
         self.end_chord(Instant::now());
 
         if let Some(session) = self.session.as_mut() {
@@ -3684,7 +3690,7 @@ impl FrontController {
                 self.transport_in_use = Some(in_use);
                 // Re-request seamless chop mode and panel edge when the transport reconnects.
                 if self.seamless.wanted {
-                    self.send_control(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
+                    self.ask_for_masks();
                     if let Some(edge) = self.seamless.panel_edge {
                         self.send_control(format!(
                             r#"wm,{{"action":"panel_edge","data":"{edge}"}}"#
@@ -4124,7 +4130,26 @@ impl FrontController {
         }
         self.seamless.wanted = true;
         self.ui.state.snapshot.display_mode = DisplayMode::Seamless;
+        self.ask_for_masks();
+    }
+
+    fn ask_for_masks(&mut self) {
+        self.seamless.asked = Some(Instant::now());
         self.send_control(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
+    }
+
+    /// Takes the switch back where the server has said nothing to it by `now`. A connection that is
+    /// away is asked again as it returns.
+    fn give_up_on_masks(&mut self, now: Instant) {
+        let unanswered = self.seamless.lost.is_none()
+            && self
+                .seamless
+                .asked
+                .is_some_and(|asked| now.saturating_duration_since(asked) >= SEAMLESS_ANSWER);
+        if unanswered {
+            log::info!(target: "front", "the server does not answer to seamless mode");
+            self.refuse_seamless("no_answer");
+        }
     }
 
     /// Goes back to one opaque window for the whole session.
@@ -4133,6 +4158,7 @@ impl FrontController {
             return;
         }
         self.seamless.chop_active = false;
+        self.seamless.asked = None;
         self.seamless.panel_edge = None;
         self.seamless.desktop = None;
         self.seamless.revision = self.seamless.revision.wrapping_add(1);
@@ -4194,6 +4220,7 @@ impl FrontController {
         match applied {
             Ok(Applied::Current) => {}
             Ok(Applied::Chop(available)) => {
+                self.seamless.asked = None;
                 self.seamless.chop_active = available;
                 if !available {
                     self.refuse_seamless("no_window_manager");
@@ -6546,6 +6573,8 @@ mod tests {
         assert!(!front.seamless.chop_active, "not active before server ack");
         told(&mut front, r#"{"kind":"chop","available":true}"#);
         assert!(front.seamless.chop_active);
+        front.give_up_on_masks(Instant::now() + SEAMLESS_ANSWER * 2);
+        assert!(front.seamless.chop_active, "it answered");
         told(&mut front, FULL);
         assert!(front.seamless.desktop.is_some());
         front.apply_session_update(SessionUpdate::InUse(InUse {
@@ -6578,6 +6607,22 @@ mod tests {
         assert_eq!(front.ui.state.snapshot.display_mode, DisplayMode::Windowed);
         front.start_seamless();
         assert!(front.seamless.wanted, "it may be asked for again");
+        assert_eq!(asked(), [on, off, on]);
+
+        // A server from before the mode says nothing
+        let now = Instant::now();
+        front.give_up_on_masks(now);
+        assert!(front.seamless.wanted, "it has its time");
+        front.seamless.lost = Some(now);
+        front.give_up_on_masks(now + SEAMLESS_ANSWER);
+        assert!(front.seamless.wanted, "a lost connection cannot answer");
+        front.seamless.lost = None;
+        front.give_up_on_masks(now + SEAMLESS_ANSWER);
+        assert!(!front.seamless.wanted);
+        assert_eq!(front.ui.state.snapshot.display_mode, DisplayMode::Windowed);
+        assert_eq!(asked(), [off]);
+        assert_eq!(front.seamless_refusal(), None, "it may be asked for again");
+        front.start_seamless();
         front.apply_session_update(SessionUpdate::RoleChanged(SessionRole::Viewer));
         assert!(!front.seamless.wanted);
         assert_eq!(front.seamless_refusal(), Some("viewer"));
