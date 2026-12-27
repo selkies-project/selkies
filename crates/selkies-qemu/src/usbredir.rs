@@ -110,22 +110,29 @@ where
     }
 }
 
-/// Serves one plugged-in camera, and returns why it ended.
-async fn session(mut stream: UnixStream, mut webcam: Webcam) -> String {
+/// Serves one plugged-in camera, and returns why it ended. The guest is answered whatever the
+/// webcam's server does, since it waits seconds for each request that is left open.
+async fn session(mut stream: UnixStream, webcam: Webcam) -> String {
     let mut camera = Camera::new(webcam.format());
+    let mut webcam = Some(webcam);
+    // The webcam while it is let go of.
+    let mut stopping = None;
     let mut input = Vec::new();
     let mut reading = false;
     let ended: std::io::Result<()> = async {
         loop {
             stream.write_all(&camera.output).await?;
             camera.output.clear();
-            if camera.streaming != reading {
+            if camera.streaming != reading
+                && let Some(mut open) = webcam.take()
+            {
                 reading = camera.streaming;
                 debug!(target: "usbredir", "the guest reads the camera: {reading}");
                 if reading {
-                    webcam.start()?;
+                    open.start()?;
+                    webcam = Some(open);
                 } else {
-                    webcam.stop().await?;
+                    stopping = Some(Box::pin(open.stop()));
                 }
             }
             tokio::select! {
@@ -136,8 +143,15 @@ async fn session(mut stream: UnixStream, mut webcam: Webcam) -> String {
                     let used = camera.receive(&input).map_err(std::io::Error::other)?;
                     input.drain(..used);
                 }
+                stopped = async { stopping.as_mut().expect("it is let go of").await },
+                    if stopping.is_some() =>
+                {
+                    stopping = None;
+                    webcam = Some(stopped?);
+                }
                 // Without a doorbell while nobody reads, but it notices the server's end.
-                frame = webcam.frame() => camera.show(frame?),
+                frame = async { webcam.as_mut().expect("it is open").frame().await },
+                    if webcam.is_some() => camera.show(frame?),
             }
         }
     }
@@ -840,16 +854,33 @@ mod tests {
         server.publish(b"picture");
         idle.try_write(&[1]).unwrap();
         answers(&mut qemu, &mut copy, 1).await;
-        assert_eq!(pictures(&taken(&mut copy)), [b"picture"]);
+        let mut shown = taken(&mut copy);
+        assert_eq!(pictures(&shown), [b"picture"]);
 
         qemu.write_all(&control(0x02, 1, 0, 0x81, 0, &[]))
             .await
             .unwrap();
+        answers(&mut qemu, &mut copy, 1).await;
+        assert_eq!(taken(&mut copy).len(), 1);
+        // The server has yet to answer, and the guest goes on asking.
+        qemu.write_all(&control(0x80, 6, 0x0100, 0, 18, &[]))
+            .await
+            .unwrap();
+        let answered = answers(&mut qemu, &mut copy, 1);
+        let answered = tokio::time::timeout(Duration::from_secs(5), answered).await;
+        assert!(answered.is_ok(), "the guest waits for the server");
+        assert_eq!(taken(&mut copy).len(), 1);
         let again = server.accept().await;
         assert!(!reads(&again).await, "the guest stopped");
+        qemu.write_all(&bulk(2, 16_384)).await.unwrap();
+        assert!(reads(&again).await, "and reads once more");
+        server.publish(b"another");
+        again.try_write(&[1]).unwrap();
+        answers(&mut qemu, &mut copy, 1).await;
+        shown.extend(taken(&mut copy));
+        assert_eq!(pictures(&shown), [b"picture", b"another"]);
         // The server's end unplugs the camera.
         drop((again, idle));
-        answers(&mut qemu, &mut copy, 1).await;
         assert_eq!(qemu.read(&mut [0; 8]).await.unwrap(), 0);
         camera.abort();
     }

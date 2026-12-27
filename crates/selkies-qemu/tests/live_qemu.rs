@@ -412,3 +412,112 @@ async fn live_qemu_takes_back_a_caps_lock_left_on() {
     .await
     .expect("the guest's lock was still on: this press switched it off");
 }
+
+/// A webcam's server that gives every connection a ring without a picture.
+fn serve_webcam(path: &std::path::Path) {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::os::fd::AsFd;
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    std::thread::spawn(move || {
+        let ring = tempfile::tempfile().unwrap();
+        ring.set_len(4096 + 2 * 4096).unwrap();
+        let mut words = [
+            1, 1, 1280, 720, 1, 30, 1, 2, 4096, 4096, 128, 64, 0, 6144, 0, 0_u32,
+        ];
+        words[0] = u32::from_le_bytes(*b"SWKC");
+        words[4] = u32::from_le_bytes(*b"MJPG");
+        let config = words.map(u32::to_le_bytes).concat();
+        let mut clients = Vec::new();
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            let descriptors = [ring.as_fd()];
+            assert!(control.push(SendAncillaryMessage::ScmRights(&descriptors)));
+            let config = [std::io::IoSlice::new(&config)];
+            sendmsg(&client, &config, &mut control, SendFlags::empty()).unwrap();
+            clients.push(client);
+        }
+    });
+}
+
+/// The firmware looks at every USB device before it boots, and gets past a camera that is there
+/// from the machine's first moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs qemu-system-x86_64"]
+async fn live_qemu_firmware_boots_with_the_camera_plugged_in() {
+    for controller in ["qemu-xhci", "usb-ehci"] {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).display().to_string();
+        serve_webcam(&dir.path().join("cam"));
+        let _qemu = ChildGuard(
+            Command::new("qemu-system-x86_64")
+                // It starts once the camera is there.
+                .args(["-machine", "q35", "-m", "128M", "-nodefaults", "-S"])
+                .args(["-device", "VGA", "-display", "dbus,p2p=yes"])
+                .args(["-device", controller])
+                .args(["-chardev", "dbus,id=cam,name=org.qemu.usbredir.webcam"])
+                .args(["-device", "usb-redir,chardev=cam"])
+                .args(["-chardev", &format!("file,id=said,path={}", at("said"))])
+                .args(["-device", "isa-debugcon,iobase=0x402,chardev=said"])
+                .args(["-qmp", &format!("unix:{},server=on,wait=off", at("qmp"))])
+                .args([
+                    "-monitor",
+                    &format!("unix:{},server=on,wait=off", at("hmp")),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn qemu-system-x86_64"),
+        );
+        let args = ["--qmp", &at("qmp"), "--wait", "--audio-mode", "null"].map(str::to_owned);
+        let Action::Run(config) = Config::parse(args, |_| None).unwrap() else {
+            panic!("expected runnable config");
+        };
+        let (display_tx, _display_rx) = display_channel();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let client = QemuClient::connect(
+            &config,
+            display_tx,
+            AudioOut::new(),
+            Microphone::new(MICROPHONE_CAPACITY),
+            None,
+            stop_rx,
+        );
+        let client = tokio::time::timeout(Duration::from_secs(10), client);
+        let client = client.await.expect("in time").expect("connect to QEMU");
+        let camera = dir.path().join("cam");
+        let camera = tokio::spawn(async move { client.run_webcam(camera).await });
+
+        let monitor = |command: &str| {
+            use std::io::{Read, Write};
+            let mut monitor = std::os::unix::net::UnixStream::connect(at("hmp")).unwrap();
+            monitor
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            writeln!(monitor, "{command}").unwrap();
+            let mut answer = Vec::new();
+            let _ = monitor.read_to_end(&mut answer);
+            String::from_utf8_lossy(&answer).into_owned()
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        monitor("cont");
+        let booted = async {
+            loop {
+                let said = std::fs::read(at("said")).unwrap_or_default();
+                if String::from_utf8_lossy(&said).contains("No bootable device") {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let booted = tokio::time::timeout(Duration::from_secs(60), booted).await;
+        assert!(booted.is_ok(), "{controller}: the firmware does not get on");
+        // Plugged in, and given an address by the firmware.
+        let devices = monitor("info usb");
+        let camera_line = devices.lines().find(|line| line.contains("480 Mb/s"));
+        let camera_line = camera_line.unwrap_or_else(|| panic!("{controller}: {devices}"));
+        assert!(!camera_line.contains("Device 0.0,"), "{camera_line}");
+        camera.abort();
+    }
+}

@@ -199,6 +199,10 @@ const OWN_TARGETS: &[&str] = &[
     "wm",
     "qemu",
     "qmp",
+    "usbredir",
+    "files",
+    "midi",
+    "http",
     "wayland",
     "clipboard",
     "pelorus",
@@ -463,6 +467,31 @@ mod tests {
         assert!(!enabled(&logger(false), xdg, Level::Warn));
         assert!(enabled(&logger(true), xdg, Level::Error));
         assert!(!enabled(&logger(true), xdg, Level::Info));
+    }
+
+    /// A target that is not listed is taken for another crate's, and shows its warnings alone.
+    #[test]
+    fn every_target_the_server_logs_under_is_its_own() {
+        fn named(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    named(&path, found);
+                } else if path.extension().is_some_and(|kind| kind == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let targets = source.split("target: \"").skip(1);
+                    found.extend(targets.map(|rest| rest.split('"').next().unwrap().to_owned()));
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = std::collections::BTreeSet::new();
+        for sources in ["src", "../selkies-qemu/src"] {
+            named(&crates.join(sources), &mut found);
+        }
+        assert!(found.contains("usbredir") && found.contains("ws"));
+        found.retain(|target| !is_own(target));
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

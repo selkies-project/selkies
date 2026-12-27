@@ -115,18 +115,25 @@ impl Webcam {
         self.socket.try_write(&[1]).map(|_| ())
     }
 
-    /// Stops being a reader, for which the protocol knows only a new connection.
+    /// Stops being a reader, for which the protocol knows only a new connection. It takes as long
+    /// as the server does to answer that.
     ///
     /// # Errors
     ///
     /// Fails where the server is gone, or came back with another camera.
-    pub async fn stop(&mut self) -> Result<()> {
-        let fresh = Self::connect(&self.path).await?;
-        if fresh.format != self.format {
+    pub async fn stop(self) -> Result<Self> {
+        let Self {
+            path,
+            socket,
+            format,
+            ..
+        } = self;
+        drop(socket);
+        let fresh = Self::connect(&path).await?;
+        if fresh.format != format {
             return Err(Error::other("the camera changed"));
         }
-        *self = fresh;
-        Ok(())
+        Ok(fresh)
     }
 
     /// Waits for a frame newer than the last. Dropping the future loses none.
@@ -370,7 +377,7 @@ pub(crate) mod tests {
         assert_eq!(webcam.frame().await.unwrap(), b"new");
 
         let (stopped, again) = tokio::join!(webcam.stop(), server.accept());
-        stopped.unwrap();
+        let mut webcam = stopped.unwrap();
         client.readable().await.unwrap();
         let left = client.try_read(&mut [0; 8]);
         assert!(!matches!(left, Ok(1..)), "still a reader: {left:?}");
