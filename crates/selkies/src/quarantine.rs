@@ -361,8 +361,14 @@ pub fn write_daemon_services(
     let Some(env) = env else {
         return Ok(Vec::new());
     };
-    let dir = runtime_dir.join("dbus-1/services");
+    // Their owner's alone whatever the umask: a bus refuses either where others may write it.
+    use std::os::unix::fs::PermissionsExt;
+    let private = runtime_dir.join("dbus-1");
+    let dir = private.join("services");
     std::fs::create_dir_all(&dir)?;
+    for dir in [&private, &dir] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let home = settings_home(root);
     let mut written = Vec::new();
     for name in SETTINGS_DAEMONS {
@@ -510,6 +516,7 @@ pub fn apply_to_process(mode: Mode) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -900,6 +907,12 @@ mod tests {
             Vec::<String>::new(),
             "no env, no service files"
         );
+        // As a umask that lets the group write leaves it.
+        let private = runtime.join("dbus-1");
+        for dir in [private.clone(), private.join("services")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        }
         let written = write_daemon_services(
             &runtime,
             &root,
@@ -919,6 +932,14 @@ mod tests {
             "'XDG_CONFIG_HOME={}' /usr/libexec/dconf-service",
             settings_home(&root).display()
         )));
+        for dir in [&private, &services] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "a bus reads no directory others may write"
+            );
+        }
         assert!(services.join(format!("{PROBE_NAME}.service")).is_file());
         assert!(!services.join("org.xfce.Xfconf.service").exists());
     }
