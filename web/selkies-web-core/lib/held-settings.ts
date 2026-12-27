@@ -36,7 +36,7 @@ import { endInTab, keepForReload, keepInTab, outlastsPage, storeItem } from './p
 export const DISPLAY_SETTINGS: string[] = ['encoder', 'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
   'video_streaming_mode', 'jpeg_quality', 'paint_over_jpeg_quality', 'use_paint_over_quality',
   'video_lossless_still', 'video_paintover_crf', 'video_paintover_burst_frames', 'video_bitrate', 'rate_control_mode', 'use_cpu',
-  'cpu_encode_threading', 'audio_bitrate'];
+  'cpu_encode_threading', 'audio_bitrate', 'audio_codec', 'audio_frame_duration_ms'];
 /**
  * The settings the WebSockets core's crash ladder resets, with their safe
  * values (null clears the setting). A setting the user picks again in the

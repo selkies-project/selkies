@@ -9,7 +9,8 @@
  *
  * AudioFrameProcessor is the source the WebSockets core hands `addModule`,
  * run under a stand-in AudioWorkletProcessor, so priming, an underrun
- * re-priming one packet deeper once a late packet ends it, the server's quiet
+ * re-priming with a deeper reserve where the packet that ended it was late and
+ * with the same one where sound was lost before it, the server's quiet
  * mark playing a sound shorter than the priming depth at once and making the
  * silence after it no underrun (also when the mark trails the queue running
  * dry), the standing-depth trim, the clean-stretch decay, the drop-oldest
@@ -19,12 +20,13 @@
  * after it. The frame the server sends behind the mark, carrying the end of
  * the sound and marked quiet too, is appended to that sound and never taken
  * for new sound or a late one. While the server says the path starves the
- * audio the target deepens past the ceiling, and the drop-oldest ceiling with
+ * audio the reserve deepens past the ceiling, and the drop-oldest ceiling with
  * it; starved no more but still narrowed, both are back under the ceiling; once
- * the path is wide again the target is back where it stood before it narrowed,
+ * the path is wide again the reserve is back where it stood before it narrowed,
  * and what is queued over it goes at once. A path only narrowed deepens no
- * further than a wide one. What it reports to the page names the highest sample
- * any channel put out since the last report. A processor told
+ * further than a wide one. However long packets come on time, the reserve never
+ * shrinks under the one it starts at. What it reports to the page names the
+ * highest sample any channel put out since the last report. A processor told
  * that it ends finishes.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
@@ -60,20 +62,24 @@ interface StandInPort {
 /** The fields of AudioFrameProcessor the checks read and drive. */
 interface Processor {
   port: StandInPort;
-  target: number;
+  reserve: number;
+  held: number;
+  frameSamples: number;
   underrunPending: boolean;
   underrunSamples: number;
+  suspect: number;
   priming: boolean;
   senderQuiet: boolean;
   path: string;
   audioBufferQueue: Float32Array[];
-  droppedOldest: number;
-  MAX_BUFFER_PACKETS: number;
-  TARGET_MIN: number;
-  TARGET_MAX: number;
-  TARGET_STARVED: number;
-  MAX_STARVED_PACKETS: number;
+  droppedSamples: number;
   STEP: number;
+  CLEAN_MIN: number;
+  cleanNeeded: number;
+  RESERVE_MIN: number;
+  RESERVE_MAX: number;
+  RESERVE_STARVED: number;
+  HEADROOM: number;
   enqueue(buffer: ArrayBuffer): void;
   process(inputs: Float32Array[][], outputs: Float32Array[][], parameters: object): boolean;
 }
@@ -117,13 +123,18 @@ out.onePacketHolds = silent(run());
 feed(0.5);
 out.minTargetPlays = !silent(run());
 
-// Drain to a mid-stream underrun: the late packet that ends it deepens the
-// target by one, and output re-primes at the new depth.
+// Drain to a mid-stream underrun: output re-primes with the reserve as it was
+// until the packets after it tell whether it was late, and a second underrun
+// before they do deepens the reserve by how late the two were.
 for (let i = 0; i < 30; i++) run();
 out.underrunSilent = silent(run());
-out.judgedOnArrival = (p.target === 2 && p.underrunPending);
+out.judgedOnArrival = (p.reserve === p.RESERVE_MIN && p.underrunPending);
 feed(0.25);
-out.deepened = (p.target === 3 && p.underrunSamples > 0);
+out.firstUnderrunJudged = (p.reserve === p.RESERVE_MIN && p.suspect >= 2 * p.STEP && p.underrunSamples === p.suspect);
+feed(0.25);
+for (let i = 0; i < 30; i++) run();
+feed(0.25);
+out.deepened = (p.reserve === p.RESERVE_MIN + 2 * p.STEP && p.suspect === 0);
 feed(0.25);
 out.reprimeHolds = silent(run());
 feed(0.25);
@@ -135,25 +146,26 @@ out.reprimePlays = !silent(run());
 // running dry just before a mark that trails the last packet.
 post(p, { quiet: true });
 for (let i = 0; i < 40; i++) run();
-const quietTarget = p.target, quietUnder = p.underrunSamples;
+const quietReserve = p.reserve, quietUnder = p.underrunSamples;
 feed(0.3);
 out.shortSoundHeld = silent(run());
 post(p, { quiet: true });
 out.quietPlaysShortSound = !silent(run());
 for (let i = 0; i < 40; i++) run();
-out.quietKeepsDepth = (p.priming && p.target === quietTarget && p.underrunSamples === quietUnder);
-for (let i = 0; i < quietTarget; i++) feed(0.3);
+out.quietKeepsDepth = (p.priming && p.reserve === quietReserve && p.underrunSamples === quietUnder);
+const primed = (reserve: number): number => 1 + reserve / PKT;
+for (let i = 0; i < primed(quietReserve); i++) feed(0.3);
 out.nextSoundPrimesAgain = p.senderQuiet === false && !silent(run());
 for (let i = 0; i < 40; i++) run();
 out.dryBeforeMarkPending = p.underrunPending;
 post(p, { quiet: true });
-out.markAfterDryKeepsDepth = (!p.underrunPending && p.target === quietTarget && p.underrunSamples === quietUnder);
+out.markAfterDryKeepsDepth = (!p.underrunPending && p.reserve === quietReserve && p.underrunSamples === quietUnder);
 
 // The frame that ends a sound, sent right behind the mark and marked too, is
 // appended to that sound: the silence after it is still the sender's, and a
 // queue that ran dry before it arrived is judged silence, not a late delivery.
 for (let i = 0; i < 40; i++) run();
-const endTarget = p.target, endUnder = p.underrunSamples;
+const endReserve = p.reserve, endUnder = p.underrunSamples;
 const ending = (): void => post(p, { audioData: new Float32Array(PKT).fill(0.2).buffer, quiet: true });
 feed(0.3);
 post(p, { quiet: true });
@@ -161,34 +173,35 @@ ending();
 out.endingFramePlays = !silent(run()) && p.audioBufferQueue.length === 1;
 out.endingFrameKeepsQuiet = p.senderQuiet;
 for (let i = 0; i < 40; i++) run();
-out.endingFrameKeepsDepth = (p.priming && !p.underrunPending && p.target === endTarget && p.underrunSamples === endUnder);
-for (let i = 0; i < endTarget; i++) feed(0.3);
+out.endingFrameKeepsDepth = (p.priming && !p.underrunPending && p.reserve === endReserve && p.underrunSamples === endUnder);
+for (let i = 0; i < primed(endReserve); i++) feed(0.3);
 for (let i = 0; i < 40; i++) run();
 out.dryBeforeEndingPending = p.underrunPending;
 ending();
-out.endingFrameEndsPendingAsSilence = (!p.underrunPending && p.senderQuiet && p.target === endTarget && p.underrunSamples === endUnder);
+out.endingFrameEndsPendingAsSilence = (!p.underrunPending && p.senderQuiet && p.reserve === endReserve && p.underrunSamples === endUnder);
 
-// Standing depth above target trims away and the deepened target decays
+// Standing depth above the reserve trims away and the deepened reserve shrinks
 // over proven slack, under arrival exactly rate-matched to consumption
 // (4 packets per 15 calls = 128 samples per call) -- with no audible
 // probe: reclaiming latency must not itself conceal.
 for (let v = 1; v <= 8; v++) feed(v / 10);
 const before = p.audioBufferQueue.length;
 const underBefore = p.underrunSamples;
-for (let i = 0; i < 4600; i++) {
+for (let i = 0; i < 9200; i++) {
   run();
   if (i % 15 === 3 || i % 15 === 7 || i % 15 === 11 || i % 15 === 14) feed(0.9);
 }
-out.trimmed = (p.audioBufferQueue.length <= p.target + 1);
+out.trimmed = (p.held <= p.reserve + PKT + 128);
 const trimStats = `before=${before} after=${p.audioBufferQueue.length} ` +
-  `target=${p.target} underruns=${p.underrunSamples - underBefore}`;
-out.decayedOverProvenSlack = (p.target <= 3);
+  `reserve=${p.reserve} underruns=${p.underrunSamples - underBefore}`;
+out.decayedOverProvenSlack = (p.reserve < quietReserve);
 out.reclaimWasSilentFree = (p.underrunSamples === underBefore);
 
 // Drop-oldest ceiling is intact.
 for (let v = 0; v < 12; v++) feed(v);
-out.ringCapped = (p.audioBufferQueue.length === p.MAX_BUFFER_PACKETS);
-out.droppedCounted = (p.droppedOldest > 0);
+const ceiling = (q: Processor, reserve: number): number => reserve + q.frameSamples + q.HEADROOM;
+out.ringCapped = (p.held <= ceiling(p, p.RESERVE_MAX) && p.held > ceiling(p, p.RESERVE_MAX) - PKT);
+out.droppedCounted = (p.droppedSamples > 0);
 
 // The direct port line feeds the same queue and carries the quiet mark.
 const fakePort: StandInPort = { onmessage: null };
@@ -206,9 +219,9 @@ const starvedOnPort = p.path === 'starved';
 direct({ path: 'wide' });
 out.portCarriesThePath = starvedOnPort && p.path === 'wide';
 
-// The path the server reads: underruns deepen the target past the ceiling
+// The path the server reads: underruns deepen the reserve past the ceiling
 // while it starves the audio, and the drop-oldest ceiling goes with it; starved
-// no more but narrowed, both are back under the ceiling; wide again, the target
+// no more but narrowed, both are back under the ceiling; wide again, the reserve
 // is back where it stood before the path narrowed and the queue over it is let
 // go at once. Narrowed alone, underruns deepen it no further than a wide path.
 {
@@ -217,44 +230,76 @@ out.portCarriesThePath = starvedOnPort && p.path === 'wide';
   const play = (n: number): void => { for (let i = 0; i < n; i++) q.process([], [[new Float32Array(128)]], {}); };
   const starve = (rounds: number): void => {
     for (let k = 0; k < rounds; k++) {
-      fill(q.target);
-      play(4 * q.target + 8);
+      fill(primed(q.reserve));
+      play(4 * primed(q.reserve) + 8);
     }
   };
   const path = (p: string): void => q.port.onmessage?.({ data: { path: p } });
-  const depthBefore = q.target;
+  const reserveBefore = q.reserve;
   path('narrowed');
   starve(40);
-  out.narrowedKeepsCeiling = q.target === q.TARGET_MAX;
+  out.narrowedKeepsCeiling = q.reserve === q.RESERVE_MAX;
   path('starved');
   starve(40);
-  out.starvedDeepensPastCeiling = q.target > q.TARGET_MAX && q.target <= q.TARGET_STARVED;
-  const dropped = q.droppedOldest;
-  fill(q.MAX_STARVED_PACKETS + 3);
-  out.starvedCeilingDeeper = q.audioBufferQueue.length === q.MAX_STARVED_PACKETS && q.droppedOldest - dropped >= 3;
+  out.starvedDeepensPastCeiling = q.reserve > q.RESERVE_MAX && q.reserve <= q.RESERVE_STARVED;
+  const dropped = q.droppedSamples;
+  fill(ceiling(q, q.RESERVE_STARVED) / PKT + 3);
+  out.starvedCeilingDeeper = q.held <= ceiling(q, q.RESERVE_STARVED) && q.held > ceiling(q, q.RESERVE_MAX) && q.droppedSamples - dropped >= 3 * PKT;
   path('narrowed');
-  out.narrowedAgainUnderCeiling = q.target === q.TARGET_MAX && q.audioBufferQueue.length === q.MAX_BUFFER_PACKETS;
+  out.narrowedAgainUnderCeiling = q.reserve === q.RESERVE_MAX && q.held === ceiling(q, q.RESERVE_MAX);
   path('wide');
-  out.wideRestoresDepth = q.target === Math.max(depthBefore, q.TARGET_MIN) && q.audioBufferQueue.length <= q.target;
+  out.wideRestoresDepth = q.reserve === reserveBefore && q.held <= q.reserve + PKT;
   path('starved');
   starve(40);
   path('wide');
-  out.starvedToWideRestoresDepth = q.target === Math.max(depthBefore, q.TARGET_MIN) && q.audioBufferQueue.length <= q.target;
+  out.starvedToWideRestoresDepth = q.reserve === reserveBefore && q.held <= q.reserve + PKT;
   starve(20);
-  out.wideKeepsCeiling = q.target <= q.TARGET_MAX;
+  out.wideKeepsCeiling = q.reserve <= q.RESERVE_MAX;
 }
 
-// The depths follow the frame duration: the default 10 ms frame keeps two to
-// six packets under a ceiling of eight, 2.5 ms frames reach the same 50 ms of
-// slack in twenty-one, and 60 ms frames stop at two.
+// The reserve is a duration, whatever the packets': a packet or 10 ms at the
+// least, whichever is less, and up to 50, or the 60 ms of the longest packet.
 const sized = (frames: number): string => {
   const q = new Cls({ processorOptions: { channels: 1 } });
   q.enqueue(new Float32Array(frames).buffer);
-  return [q.TARGET_MIN, q.TARGET_MAX, q.STEP, q.MAX_BUFFER_PACKETS].join(',');
+  return [q.RESERVE_MIN, q.reserve, q.RESERVE_MAX].map((n) => n / 48).join(',');
 };
-out.sized10ms = sized(480) === '2,6,1,8';
-out.sized2_5ms = sized(120) === '2,21,2,29';
-out.sized60ms = sized(2880) === '2,2,1,3';
+out.sized10ms = sized(480) === '10,10,50';
+out.sized2_5ms = sized(120) === '2.5,2.5,50';
+out.sized60ms = sized(2880) === '10,10,60';
+
+// What an underrun says of the path is told by the packets after it. Sound the
+// sender lost moves them all, so a loss that runs the queue dry deepens no
+// reserve and adds no delay; one late packet leaves them on time,
+// and deepens it. The quiet mark coming first settles it as a late one.
+let lossStats: string;
+{
+  const steady = (seconds: number, delay: (packet: number) => number): { q: Processor; held: number } => {
+    const q = new Cls({ processorOptions: { channels: 1 } });
+    let next = 0, held = 0;
+    for (let i = 0; i < seconds * 375; i++) {
+      while (next * PKT + delay(next) <= i * 128) {
+        held = q.held;
+        q.enqueue(new Float32Array(PKT).fill(0.4).buffer);
+        next++;
+      }
+      q.process([], [[new Float32Array(128)]], {});
+    }
+    return { q, held };
+  };
+  const clean = steady(60, () => 0);
+  out.neverShrinksUnderTheLeast = clean.q.reserve === clean.q.RESERVE_MIN && clean.held > clean.q.RESERVE_MIN - 128 && clean.q.underrunSamples === 0;
+  const lossy = steady(60, (n) => 256 * Math.floor(n / 500));
+  out.lostSoundKeepsReserve = lossy.q.underrunSamples > 0 && lossy.q.reserve <= lossy.q.RESERVE_MIN && lossy.q.cleanNeeded === lossy.q.CLEAN_MIN;
+  out.lostSoundAddsNoDelay = lossy.held <= clean.held + 256;
+  const late = steady(20, (n) => (n === 1800 ? 1200 : 0));
+  out.latePacketDeepens = late.q.underrunSamples > 0 && late.q.reserve > late.q.RESERVE_MIN && late.q.cleanNeeded === 2 * late.q.CLEAN_MIN;
+  lossStats = `clean=${clean.q.reserve}/${clean.held} lossy=${lossy.q.reserve}/${lossy.held} late=${late.q.reserve}`;
+  const marked = steady(18.1, (n) => (n === 1800 ? 1200 : 0)).q;
+  const suspected = marked.suspect > 0 && marked.reserve === marked.RESERVE_MIN;
+  post(marked, { quiet: true });
+  out.markSettlesItAsLate = suspected && marked.suspect === 0 && marked.reserve > marked.RESERVE_MIN;
+}
 
 // The peak the page is told: a sound on one channel alone counts, once.
 {
@@ -266,7 +311,7 @@ out.sized60ms = sized(2880) === '2,2,1,3';
   };
   const right = new Float32Array(2 * PKT);
   right[2 * 200 + 1] = -0.25;
-  for (let i = 0; i < q.TARGET_MIN; i++) q.enqueue(right.slice().buffer);
+  while (q.held < q.RESERVE_MIN + PKT) q.enqueue(right.slice().buffer);
   out.reportsPeakOfAnyChannel = peakOver(8) === 0.25;
   out.reportsPeakOnce = peakOver(8) === 0;
 }
@@ -291,18 +336,18 @@ let seamStats: string;
     for (const x of buf) { maxStep = Math.max(maxStep, Math.abs(x - prev)); prev = x; }
   };
   for (let i = 0; i < 12; i++) q.enqueue(tone());
-  const droppedBefore = q.droppedOldest;
+  const droppedBefore = q.droppedSamples;
   for (let i = 0; i < 1200; i++) {
     step();
     if (i % 15 === 3 || i % 15 === 7 || i % 15 === 11 || i % 15 === 14) q.enqueue(tone());
   }
-  out.seamsDropped = q.droppedOldest - droppedBefore >= 2;
+  out.seamsDropped = q.droppedSamples - droppedBefore >= PKT;
   for (let i = 0; i < 60; i++) step();
   out.seamsRanDry = q.priming;
   for (let i = 0; i < 3; i++) q.enqueue(tone());
   for (let i = 0; i < 20; i++) step();
   out.seamsStepSmall = maxStep < 0.08;
-  seamStats = `dropped=${q.droppedOldest - droppedBefore} maxStep=${maxStep.toFixed(4)}`;
+  seamStats = `dropped=${q.droppedSamples - droppedBefore} maxStep=${maxStep.toFixed(4)}`;
 }
 
 // A processor told to end finishes, so that the engine lets go of its node and context.
@@ -315,7 +360,7 @@ let seamStats: string;
 }
 
 for (const [name, ok] of Object.entries(out)) {
-  check(name, ok, name === 'trimmed' ? trimStats : name === 'seamsStepSmall' ? seamStats : '');
+  check(name, ok, name === 'trimmed' ? trimStats : name === 'seamsStepSmall' ? seamStats : name === 'lostSoundKeepsReserve' ? lossStats : '');
 }
 console.log(`[audio-worklet] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

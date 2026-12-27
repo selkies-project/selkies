@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use crate::coder::{FrameCoder, Sink};
 use crate::{
-    AudioCaptureSettings, AudioFrame, BufferPool, Error, MAX_OPUS_PACKET, OPUS_BITRATE_MAX,
-    OPUS_BITRATE_MIN, PcmEncoder, PoolTaker, RED_PREFIX_MAX, multiopus_layout, ogg_sink,
+    AudioCaptureSettings, AudioFrame, BufferPool, Error, OPUS_BITRATE_MAX, OPUS_BITRATE_MIN,
+    PcmEncoder, PoolTaker, RED_PREFIX_MAX, multiopus_layout, ogg_sink,
 };
 
 /// Synchronous push-PCM Opus encoder producing [`AudioFrame`]s with optional WebSocket framing
@@ -53,22 +53,12 @@ impl PushAudioEncoder {
     /// or an `output_socket` that cannot be bound.
     pub fn new(settings: AudioCaptureSettings) -> Result<Self, Error> {
         let parsed = settings.validate()?;
-        let mut encoder = PcmEncoder::new(
-            parsed.sample_rate,
-            parsed.channels,
-            parsed.use_vbr,
-            parsed.opus_bitrate,
-            parsed.opus_complexity,
-        )
-        .map_err(Error::Start)?;
+        let mut encoder = parsed.encoder().map_err(Error::Start)?;
 
         let frame_size_per_channel =
             (f64::from(parsed.sample_rate) * parsed.frame_duration_ms / 1000.0) as usize;
         let channels = parsed.channels as usize;
-        let max_pkt = multiopus_layout(parsed.channels)
-            .map_or(1, |(streams, _, _)| streams as usize)
-            * MAX_OPUS_PACKET;
-        let pool = Arc::new(BufferPool::new(RED_PREFIX_MAX + max_pkt));
+        let pool = Arc::new(BufferPool::new(RED_PREFIX_MAX + parsed.max_packet()));
 
         let ogg_scale = 48_000 / u64::from(parsed.sample_rate.max(1));
         let lookahead = encoder.lookahead().max(0) as usize;
@@ -411,6 +401,96 @@ mod tests {
         let mut marks = Vec::new();
         enc.flush_quiet(|f| marks.push(f.as_bytes().to_vec()));
         assert_eq!(marks, vec![vec![0x01, WS_QUIET]]);
+    }
+
+    /// Raw PCM is what was pushed, bit for bit and with no lookahead, and a pause is marked as
+    /// Opus's is.
+    #[test]
+    fn raw_pcm_is_the_samples_pushed_and_waits_for_nothing() {
+        for channels in [2, 6] {
+            let mut enc = PushAudioEncoder::new(AudioCaptureSettings {
+                channels,
+                frame_duration_ms: 5.0,
+                pcm: true,
+                ..Default::default()
+            })
+            .expect("an encoder");
+            let samples = 240 * channels as usize;
+            let pcm: Vec<f32> = (0..samples).map(|i| (i as f32 * 0.37).sin()).collect();
+            let mut packets = Vec::new();
+            enc.push_f32(&pcm, |f| packets.push(f.as_bytes().to_vec()));
+            enc.push_f32(&vec![0.0; 3 * samples], |f| {
+                packets.push(f.as_bytes().to_vec());
+            });
+            assert_eq!(packets[0][..2], [0x01, 0x40], "marked as PCM");
+            let heard: Vec<f32> = packets[0][2..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            assert_eq!(heard, pcm, "bit for bit, in its own packet");
+            let rest: Vec<(usize, u8)> = packets[1..].iter().map(|p| (p.len(), p[1])).collect();
+            assert_eq!(
+                rest,
+                [(2, 0x80), (2 + 4 * samples, 0xC0)],
+                "the pause mark and the frame ending the sound, then nothing"
+            );
+        }
+    }
+
+    /// A frame leaves with the sample that fills it, and a sound is heard in the packet of the
+    /// frame it began in, later by the encoder's lookahead alone: 2.5 ms, at every duration.
+    #[test]
+    fn a_sound_is_heard_in_its_own_packet_a_lookahead_late() {
+        const LOOKAHEAD: usize = 120;
+        for frame_duration_ms in [5.0, 10.0, 20.0, 40.0] {
+            let mut enc = PushAudioEncoder::new(AudioCaptureSettings {
+                sample_rate: 48000,
+                channels: 2,
+                frame_duration_ms,
+                use_silence_gate: false,
+                ..Default::default()
+            })
+            .expect("encoder");
+            let frame = enc.frame_size_per_channel();
+            let onset = frame * 3 + frame / 4;
+            let mut pcm = vec![0i16; frame * 5 * 2];
+            pcm[onset * 2..].copy_from_slice(
+                &(onset..frame * 5)
+                    .flat_map(|i| {
+                        [if ((i - onset) / 24).is_multiple_of(2) {
+                            16000
+                        } else {
+                            -16000
+                        }; 2]
+                    })
+                    .collect::<Vec<i16>>(),
+            );
+
+            let mut dec = crate::OpusPlaybackDecoder::new(48000, 2).expect("decoder");
+            let mut heard: Vec<i16> = Vec::new();
+            for (pushed, sample) in pcm.chunks(2).enumerate() {
+                enc.push_i16(sample, |packet| {
+                    assert_eq!(
+                        (pushed + 1) % frame,
+                        0,
+                        "a packet waits for no later sample"
+                    );
+                    let bytes = dec.decode_to_pcm(&packet.as_bytes()[2..]).expect("decodes");
+                    heard.extend(bytemuck::cast_slice::<u8, i16>(bytes).iter().step_by(2));
+                });
+            }
+            assert_eq!(heard.len(), frame * 5);
+            let first = heard
+                .iter()
+                .position(|v| v.abs() > 8000)
+                .expect("the sound is heard");
+            assert!(
+                first.abs_diff(onset + LOOKAHEAD) <= 12,
+                "{frame_duration_ms} ms: heard at {first}, begun at {onset}"
+            );
+        }
     }
 
     /// The same sound pushed as `f32` and as `i16`, in chunks of different sizes, codes to the

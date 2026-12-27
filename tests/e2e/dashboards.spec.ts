@@ -23,9 +23,10 @@ import { Checks } from '../lib/checks.ts';
 import {
     BAR_MENU_TRIGGERS, barCloseMenus, barClosePanel, barGamepadPanel, barMenuText, barOpenMenuItem, barShow, barTool, CHROME,
     closeDialogs, EDGE_BUTTON, EDGE_FAN, EDGE_MORE, edgeCloseFan, edgeFanOpen, edgeFanPage, edgeOpenFan, isEdge,
-    openBarSettingsTab, openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarMenuItem,
+    openAudioSettings, openBarSettingsTab, openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarMenuItem,
     sidebarMenuClose, sidebarOpen, sidebarSection, switchOn, waitChunk,
 } from '../lib/dashboard.ts';
+import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { standInMonitors } from '../lib/monitors.ts';
@@ -1607,6 +1608,222 @@ async function settingsFollowBlock(host: Host, dashboard: string, mode = 'websoc
             await browser.close();
         }
     } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/** The audio settings a page shows, null for a control it does not, and what its player was built and runs with. */
+interface AudioShown {
+    codec: string | null;
+    buffer: string | null;
+    bitrate: string | null;
+    bitrateLocked: boolean;
+    hint: string | null;
+    /** The packet duration stored, which is what the display runs with. */
+    packet: string | null;
+    /** The `latencyHint` of the page's newest playback context. */
+    asked: unknown;
+    /** The channels its player was built for. */
+    channels: unknown;
+}
+
+/** Read `AudioShown` off a page whose audio settings are open. */
+const audioShown = (page: Page): Promise<AudioShown> => ev<AudioShown>(page, `(() => {
+    const el = (id) => document.getElementById(id);
+    const label = (id) => el(id) ? document.querySelector('label[for="' + id + '"]').textContent : null;
+    const stored = Object.keys(localStorage).find((k) => k.endsWith('_audio_frame_duration_ms'));
+    return {
+        codec: el('audioCodecSelect') && el('audioCodecSelect').value,
+        buffer: label('audioBufferSizeSlider'),
+        bitrate: label('audioBitrateSlider'),
+        bitrateLocked: !!el('audioBitrateSlider') && el('audioBitrateSlider').disabled,
+        hint: el('audioLowLatencyHintToggle') && el('audioLowLatencyHintToggle').getAttribute('aria-checked'),
+        packet: stored ? localStorage.getItem(stored) : null,
+        asked: (window.__hints || []).at(-1),
+        channels: (window.__channels || []).at(-1),
+    };
+})()`);
+
+/** Move the Target Buffer slider to `ms` by the keyboard, a stop at a time. */
+async function pickBuffer(page: Page, ms: number): Promise<void> {
+    const slider = page.locator('#audioBufferSizeSlider');
+    const label = page.locator('label[for="audioBufferSizeSlider"]');
+    await slider.focus({ timeout: 5000 });
+    for (let i = 0; i < 8; i++) {
+        const at = Number(/\(([\d.]+) ms\)/.exec((await label.textContent()) ?? '')?.[1]);
+        if (at === ms) break;
+        await page.keyboard.press(at < ms ? 'ArrowRight' : 'ArrowLeft');
+        await sleep(150);
+    }
+    await sleep(2500);
+}
+
+/**
+ * The least sound a page's player held over two seconds, in milliseconds. It
+ * goes up to two 10 ms packets under the size picked: one for where the calls
+ * fall between two packets as the sound starts, one for a packet that is late.
+ */
+async function leastHeld(page: Page): Promise<number> {
+    let least = Infinity;
+    for (let i = 0; i < 20; i++) {
+        least = Math.min(least, await ev<number>(page, 'window.currentAudioBufferDuration || 0'));
+        await sleep(100);
+    }
+    return least;
+}
+
+/**
+ * The audio codec, Target Buffer, and Low Latency Hint controls. A size up to
+ * 10 ms and the codec are the display's, so a page beside this one shows them
+ * too; a larger size and the hint are the page's own. Each holds over a
+ * reload, 2.5 ms among them. A shared viewer leaves PCM on. An operator's size
+ * starts the slider, holds its reserve on a page that picked none, and hides
+ * the slider where it is the only one, as a lock does the hint's switch. A mono
+ * session's raw samples are played by a mono player. WebRTC and WebTransport
+ * show none of the three.
+ */
+async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chromium'): Promise<Checks> {
+    const res = new Checks(`audio-${dashboard}-${engine}`);
+    const opened = async (browser: Browser, url: string, mode = 'websockets', shows = '#audioCodecSelect'): Promise<Page> => {
+        const ctx = await modeContext(browser, mode);
+        await ctx.addInitScript({ content: `(() => {
+            const Context = window.AudioContext;
+            window.__hints = [];
+            window.__channels = [];
+            const Node = window.AudioWorkletNode;
+            window.AudioWorkletNode = class extends Node {
+                constructor(context, name, options) { super(context, name, options); if (name === 'audio-frame-processor') window.__channels.push(options.processorOptions.channels); }
+            };
+            window.AudioContext = class extends Context {
+                constructor(options) { super(options); if (options && options.sampleRate === 48000 && options.latencyHint !== undefined) window.__hints.push(options.latencyHint); }
+            };
+        })()` });
+        const page = await ctx.newPage();
+        await page.goto(url, { waitUntil: 'load' });
+        await settled(page, mode, shows);
+        return page;
+    };
+    const settled = async (page: Page, mode = 'websockets', shows = '#audioCodecSelect'): Promise<void> => {
+        await waitVideo(page, mode);
+        await sleep(2000);
+        await openAudioSettings(page, dashboard, shows);
+        await sleep(1000);
+    };
+    const tone = pulseSine();
+    const browser = await launchBrowser(engine);
+    try {
+        let url = await dashboardServer(host, `audio-${dashboard}-${engine}`, dashboard);
+        let page = await opened(browser, url);
+        const beside = await opened(browser, url);
+        let s = await audioShown(page);
+        res.check('the settings start at Opus, 10 ms, and the hint off',
+            s.codec === 'opus' && !!s.buffer?.includes('(10 ms)') && s.hint === 'false' && s.asked === 'interactive', s);
+
+        await pickBuffer(page, 2.5);
+        s = await audioShown(page);
+        res.check('2.5 ms is a packet duration', !!s.buffer?.includes('(2.5 ms)') && s.packet === '2.5', s);
+        s = await audioShown(beside);
+        res.check('which the page beside it shows too', !!s.buffer?.includes('(2.5 ms)') && s.packet === '2.5', s);
+        await page.reload({ waitUntil: 'load' });
+        await settled(page);
+        s = await audioShown(page);
+        res.check('2.5 ms holds over a reload', !!s.buffer?.includes('(2.5 ms)') && s.packet === '2.5', s);
+
+        await pickBuffer(page, 80);
+        s = await audioShown(page);
+        let held = await leastHeld(page);
+        res.check('80 ms is a reserve the player holds, with packets of 10 ms', !!s.buffer?.includes('(80 ms)') && s.packet === '10' && held >= 60, [held, s]);
+        s = await audioShown(beside);
+        held = await leastHeld(beside);
+        res.check('which the page beside it does not', !!s.buffer?.includes('(10 ms)') && held < 60, [held, s]);
+
+        await page.selectOption('#audioCodecSelect', 'pcm', { timeout: 5000 });
+        await sleep(2500);
+        s = await audioShown(page);
+        res.check('PCM shows its own bitrate, read-only', !!s.bitrate?.includes('3072') && s.bitrateLocked, s);
+        s = await audioShown(beside);
+        res.check('and the page beside it follows the codec', s.codec === 'pcm' && s.bitrateLocked, s);
+        const mark = await host.mark();
+        const viewer = await (await modeContext(browser, 'websockets')).newPage();
+        await viewer.goto(`${url}#shared`, { waitUntil: 'load' });
+        await sleep(6000);
+        const log = await host.log(mark);
+        res.check('PCM goes on beside a shared viewer', log.includes(' connected (') && !log.includes('Audio coding changed'), log.slice(-600));
+        await viewer.context().close();
+
+        await page.locator('#audioLowLatencyHintToggle').click({ timeout: 5000 });
+        await sleep(3000);
+        s = await audioShown(page);
+        held = await leastHeld(page);
+        res.check("the hint on rebuilds the playback on the browser's smallest buffer, and it plays on", s.hint === 'true' && s.asked === 0 && held >= 60, [held, s]);
+        s = await audioShown(beside);
+        res.check('and leaves the page beside it as it was', s.hint === 'false' && s.asked === 'interactive', s);
+        await page.reload({ waitUntil: 'load' });
+        await settled(page);
+        s = await audioShown(page);
+        const hints = await ev<unknown[]>(page, 'window.__hints');
+        res.check('the picks hold over a reload', s.codec === 'pcm' && !!s.buffer?.includes('(80 ms)') && s.hint === 'true' && hints.every((h) => h === 0), [hints, s]);
+        await page.context().close();
+        await beside.context().close();
+        await host.stop();
+
+        url = await dashboardServer(host, `audio-${dashboard}-list`, dashboard, 'websockets', { SELKIES_AUDIO_TARGET_BUFFER_MS: '40,10,20' });
+        page = await opened(browser, url);
+        s = await audioShown(page);
+        held = await leastHeld(page);
+        const stops = await ev<string>(page, "document.getElementById('audioBufferSizeSlider').max");
+        res.check("the slider starts at the operator's first size, held in reserve, among the ones listed",
+            !!s.buffer?.includes('(40 ms)') && held >= 20 && stops === '2', [held, stops, s]);
+        await page.context().close();
+        await host.stop();
+
+        url = await dashboardServer(host, `audio-${dashboard}-fixed`, dashboard, 'websockets',
+            { SELKIES_AUDIO_TARGET_BUFFER_MS: '40', SELKIES_AUDIO_LOW_LATENCY_HINT: 'true|locked' });
+        page = await opened(browser, url);
+        s = await audioShown(page);
+        held = await leastHeld(page);
+        res.check('a single size hides the slider and holds, and a locked hint hides its switch',
+            s.codec === 'opus' && s.buffer === null && s.hint === null && s.asked === 0 && held >= 20, [held, s]);
+        await page.context().close();
+        await host.stop();
+
+        url = await dashboardServer(host, `audio-${dashboard}-mono`, dashboard, 'websockets', { SELKIES_AUDIO_CHANNELS: '1', SELKIES_AUDIO_CODEC: 'pcm' });
+        page = await opened(browser, url, 'websockets', '#audioBufferSizeSlider');
+        s = await audioShown(page);
+        const dry = await ev<number>(page, 'window.currentAudioUnderrunSamples || 0');
+        await sleep(3000);
+        const drier = await ev<number>(page, 'window.currentAudioUnderrunSamples || 0');
+        res.check('a mono session is played by a mono player, without gaps', s.channels === 1 && drier - dry < 4800, [dry, drier, s]);
+        await page.context().close();
+        await host.stop();
+
+        url = await dashboardServer(host, `audio-${dashboard}-webrtc`, dashboard, 'webrtc');
+        page = await opened(browser, url, 'webrtc', '#audioBitrateSlider');
+        s = await audioShown(page);
+        res.check('WebRTC shows the bitrate alone', s.bitrate !== null && s.codec === null && s.buffer === null && s.hint === null, s);
+        await page.context().close();
+        await host.stop();
+
+        url = await dashboardServer(host, `audio-${dashboard}-webtransport`, dashboard, 'webtransport', { SELKIES_AUDIO_CODEC: 'pcm,opus' });
+        const start = await host.mark();
+        page = await opened(browser, url, 'webtransport', '#audioBitrateSlider');
+        s = await audioShown(page);
+        const coded = await host.log(start);
+        res.check('so does WebTransport, whose sound is Opus whatever is set', s.bitrate !== null && !s.bitrateLocked && s.codec === null && s.buffer === null
+            && s.hint === null && coded.includes('Opus at ') && !coded.includes('raw PCM'), [s, coded.slice(-600)]);
+        const back = await host.mark();
+        await page.evaluate(() => fetch('/api/switch', { method: 'POST', body: JSON.stringify({ mode: 'websockets' }) }));
+        await sleep(5000);
+        await openAudioSettings(page, dashboard, '#audioCodecSelect');
+        await sleep(1000);
+        s = await audioShown(page);
+        const recoded = await host.log(back);
+        res.check('and the three are back, the codec in force, once the mode is WebSockets',
+            s.codec === 'pcm' && s.buffer !== null && s.hint === 'false' && recoded.includes('raw PCM'), [s, recoded.slice(-600)]);
+    } finally {
+        await browser.close();
+        pulseUnload(tone);
         await host.stop();
     }
     return res;
@@ -3732,6 +3949,8 @@ const RUNS: Record<string, Run> = {
     'rate-control-webrtc': perLayout((h, l) => rateControlBlock(h, l, 'webrtc')),
     'settings-follow': perLayout((h, l) => settingsFollowBlock(h, l)),
     'settings-follow-webrtc': perLayout((h, l) => settingsFollowBlock(h, l, 'webrtc')),
+    audio: perLayout((h, l) => audioBlock(h, l)),
+    'audio-firefox': async (h) => [await audioBlock(h, 'default', 'firefox')],
     'paint-over': perLayout(async (h, l) => { const out: Checks[] = []; for (const e of ENGINES) out.push(await paintOverBlock(h, l, e)); return out; }),
     'page-socket': perLayout(async (h, l) => { const out: Checks[] = []; for (const e of ENGINES) out.push(await pageSocketBlock(h, l, e)); return out; }),
     'transport-advice': async (h) => {

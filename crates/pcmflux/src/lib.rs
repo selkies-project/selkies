@@ -165,6 +165,10 @@ const RED_BLOCK_PT: u8 = 0;
 /// the sound the encoder held back, so a player appends that frame to the sound rather than
 /// taking it for a new one. Never part of `n_red`, which fits below it (`RED_MAX_DISTANCE`).
 const WS_QUIET: u8 = 0x80;
+/// Bit of the same byte that says the chunk after the two-byte header is not Opus but the
+/// frame's samples as they were captured: interleaved little-endian `f32`. Such a chunk carries
+/// no redundant blocks.
+const WS_PCM: u8 = 0x40;
 
 /// The magnitude below which a captured sample counts as silence: half a 16-bit step,
 /// which a 16-bit capture rounds to zero. Float capture carries detail far below that
@@ -447,6 +451,12 @@ pub struct AudioCaptureSettings {
     pub omit_audio_header: bool,
     /// Redundant copies of recent frames each frame carries, 0 to `RED_MAX_DISTANCE`.
     pub red_distance: i32,
+    /// Deliver the captured samples themselves, interleaved little-endian `f32`, in place of
+    /// Opus: nothing is lost and nothing waits for an encoder's lookahead, at 32 bits a sample
+    /// (3 Mbit/s for 48 kHz stereo). The two-byte header then carries `WS_PCM`, `opus_bitrate`
+    /// says nothing, and neither `red_distance` nor `output_socket`, which carry Opus, may be
+    /// set. A surround capture's stereo companion is Opus still.
+    pub pcm: bool,
     /// Unix socket path on which the capture serves its packets as an Ogg Opus stream to
     /// every consumer that connects; empty serves none. A path that cannot be bound fails
     /// the start like any other startup error.
@@ -468,6 +478,7 @@ impl Default for AudioCaptureSettings {
             latency_ms: 0,
             omit_audio_header: false,
             red_distance: 0,
+            pcm: false,
             output_socket: String::new(),
         }
     }
@@ -517,7 +528,40 @@ impl AudioCaptureSettings {
                 parsed.latency_ms
             ));
         }
+        if parsed.pcm && parsed.red_distance > 0 {
+            return settings_error("red_distance must be 0 with pcm: redundancy carries Opus");
+        }
+        if parsed.pcm && !parsed.output_socket.is_empty() {
+            return settings_error("output_socket must be empty with pcm: it serves Opus");
+        }
         Ok(parsed)
+    }
+
+    /// The most bytes one frame makes, its header and redundancy left out: the samples
+    /// themselves, or one maximal Opus packet for each stream of the layout.
+    fn max_packet(&self) -> usize {
+        if self.pcm {
+            let frames = (f64::from(self.sample_rate) * self.frame_duration_ms / 1000.0) as usize;
+            return frames * self.channels as usize * size_of::<f32>();
+        }
+        // Surround encodes one self-delimited packet per multistream stream (4 for 5.1, 5 for
+        // 7.1), so the worst-case body scales with the stream count of the actual layout.
+        multiopus_layout(self.channels).map_or(1, |(streams, _, _)| streams as usize)
+            * MAX_OPUS_PACKET
+    }
+
+    /// The encoder these settings ask for.
+    fn encoder(&self) -> Result<PcmEncoder, String> {
+        if self.pcm {
+            return Ok(PcmEncoder::Raw);
+        }
+        PcmEncoder::new(
+            self.sample_rate,
+            self.channels,
+            self.use_vbr,
+            self.opus_bitrate,
+            self.opus_complexity,
+        )
     }
 }
 
@@ -1424,11 +1468,12 @@ fn downmix_stereo(src: &[f32], channels: usize, dst: &mut [f32]) {
     }
 }
 
-/// One encode surface over both Opus APIs: the single-stream C encoder for mono/stereo, and
-/// the multistream one for 6/8-channel surround.
+/// One encode surface over both Opus APIs, the single-stream C encoder for mono/stereo and the
+/// multistream one for 6/8-channel surround, and over none: `Raw` packs the samples as they are.
 enum PcmEncoder {
     Stereo(MonoOpus),
     Multi(MultiOpus),
+    Raw,
 }
 
 /// Owning wrapper over a raw `OpusEncoder` (the mono/stereo single-stream encoder).
@@ -1603,6 +1648,16 @@ impl PcmEncoder {
                     Ok(n as usize)
                 }
             },
+            PcmEncoder::Raw => {
+                let bytes = size_of_val(pcm);
+                let packet = out
+                    .get_mut(..bytes)
+                    .ok_or_else(|| format!("{bytes} bytes of PCM outgrow the packet"))?;
+                for (dst, sample) in packet.as_chunks_mut::<4>().0.iter_mut().zip(pcm) {
+                    *dst = sample.to_le_bytes();
+                }
+                Ok(bytes)
+            }
         }
     }
 
@@ -1627,10 +1682,11 @@ impl PcmEncoder {
                 );
                 if ret == 0 { value } else { 0 }
             },
+            PcmEncoder::Raw => 0,
         }
     }
 
-    /// Retune the encoder's target bitrate live (bits/s), for either API.
+    /// Retune the encoder's target bitrate live (bits/s), for either API; raw samples have none.
     fn set_bitrate(&mut self, bits: i32) -> Result<(), String> {
         match self {
             PcmEncoder::Stereo(enc) => unsafe {
@@ -1657,6 +1713,7 @@ impl PcmEncoder {
                     Ok(())
                 }
             },
+            PcmEncoder::Raw => Ok(()),
         }
     }
 }
@@ -2590,6 +2647,22 @@ mod tests {
                 ..defaults.clone()
             },
             "latency_ms",
+        );
+        refused(
+            AudioCaptureSettings {
+                pcm: true,
+                red_distance: 1,
+                ..defaults.clone()
+            },
+            "red_distance",
+        );
+        refused(
+            AudioCaptureSettings {
+                pcm: true,
+                output_socket: "/run/audio.sock".to_string(),
+                ..defaults.clone()
+            },
+            "output_socket",
         );
         refused(
             AudioCaptureSettings {

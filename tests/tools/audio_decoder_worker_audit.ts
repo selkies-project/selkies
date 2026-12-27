@@ -169,6 +169,19 @@ check('a new socket of the same capture decodes what is new, a lost frame off th
   onward === 2 && recovered === 2, `${onward} and ${recovered}`);
 check('a new socket of a restarted server decodes from its first packet', restarted === 3, String(restarted));
 
+// Raw PCM reaches the worklet as the samples sent, its pause marked as Opus's
+// is, and a message that is not whole frames is dropped.
+toWorklet.length = 0;
+const pcm = (flags: number, samples: number[]): number[] => [0x01, flags, ...new Uint8Array(new Float32Array(samples).buffer)];
+send(pcm(0x40, [0.1, -0.2, 0.3, 1.5]));
+send([0x01, 0x80]);
+send(pcm(0xc0, [0, 0]));
+send(pcm(0x40, [0.5]));
+send([0x01, 0x40]);
+const raw = toWorklet.map((m) => (m.audioData ? Array.from(new Float32Array(m.audioData), (x) => x.toFixed(1)).join(' ') : 'mark') + (m.audioData && m.quiet ? ' ending' : ''));
+check('raw PCM goes to the worklet undecoded, in whole frames, with its marks',
+  JSON.stringify(raw) === JSON.stringify(['0.1 -0.2 0.3 1.5', 'mark', '0.0 0.0 ending']), JSON.stringify(raw));
+
 /** A description read as an OpusHead: its channels where it is a family-0 head at 48 kHz with no pre-skip, else what it is. */
 const head = (description: ArrayBuffer | undefined): string => {
   if (!description) return 'none';
@@ -241,7 +254,7 @@ const core = readSource(CORE);
 const page: unknown = vm.runInThisContext(`(function (Worker, performance, console, lines) {
   let audioDecoderWorker = null, audioDecoderStartedAt = 0, audioDecoderFailures = 0, decoderSaysPath = 'starved', isAudioPipelineActive = true;
   const audioDecoderWorkerCode = '', audioWorkletProcessorPort = { postMessage: (m) => lines.push('path:' + m.path) };
-  const workersBlocked = () => false, getAudioChannelCount = () => 2, opusWasmUrl = () => '';
+  const workersBlocked = () => false, playbackChannels = 2, opusWasmUrl = () => '';
   const wireDecoderToWorklet = () => lines.push('worklet'), wireSocketToDecoder = () => lines.push('socket');
   const AUDIO_DECODER_PROVEN_MS = ${literal(core, 'AUDIO_DECODER_PROVEN_MS')}, audioDecodable = ${literal(core, 'audioDecodable')};
   ${declaration(core, 'startAudioDecoder')}

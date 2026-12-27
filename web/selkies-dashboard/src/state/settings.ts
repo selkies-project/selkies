@@ -41,10 +41,11 @@ import { displayLabel, canPlayEncoder, decoderSupportReady, canDecodeFullColor, 
     codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, isMacDesktop, webTransportBar } from "../../../selkies-web-core/lib/util.ts";
 import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { BITRATE_STOPS, CRF_STOPS, FRAMERATE_STOPS, framerateStopIndex, stopIndex, stopsWithin, withDisplayStop } from "../../../selkies-web-core/lib/slider-stops.ts";
+import { audioBuffer, audioPacketFor } from "../../../selkies-web-core/lib/audio-buffer.ts";
 import { FRAMERATE_DISPLAY, followsDisplay, framerateLabel, matchDisplay } from "../../../selkies-web-core/lib/display-refresh.ts";
 import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettingPinned, HIDPI_SPEC, RATE_CONTROL_SPEC,
     USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC, VIDEO_STREAMING_MODE_SPEC,
-    USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
+    USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, AUDIO_LOW_LATENCY_HINT_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
     tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
     MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
     KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
@@ -64,6 +65,8 @@ export { displayLabel, canPlayEncoder, framerateLabel };
  */
 const audioBitrateOptions = [32000, 48000, 64000, 96000, 128000, 192000, 256000, 320000, 384000, 510000];
 const DEFAULT_AUDIO_BITRATE = 128000;
+/** One channel of the server's raw PCM in kbps: 32-bit float at 48 kHz, whatever rate its sound server runs at. */
+const PCM_CHANNEL_KBPS = 48000 * 32 / 1000;
 
 /** UI scaling stops offered until the server's `scaling_dpi` enum arrives. */
 const dpiScalingOptions = [
@@ -137,6 +140,7 @@ export const WEBCAM_ENCODER_OPTIONS = ["auto", "h264", "h265", "vp8", "vp9", "av
 const VIDEO_ENCODERS = ["h264enc", "h265enc", "vp8enc", "vp9enc", "av1enc"];
 
 const readStored = (key: string) => localStorage.getItem(getPrefixedKey(key));
+const readAudioBufferPick = () => Number(readStored("audio_target_buffer_ms")) || null;
 
 /**
  * Suffix of the marker an explicit choice writes beside its value; settings
@@ -302,6 +306,9 @@ export function useStreamSettings() {
         return !Number.isNaN(parsed) ? parsed : DEFAULT_VIDEO_BITRATE;
     });
     const [audioBitRate, setAudioBitRate] = useState(() => Number.parseInt(readStored("audio_bitrate") ?? "", 10) || DEFAULT_AUDIO_BITRATE);
+    const [audioCodecChoice, setAudioCodecChoice] = useState(() => readStored("audio_codec"));
+    const [audioPacketStored, setAudioPacketStored] = useState(() => readStored("audio_frame_duration_ms"));
+    const [audioBufferPick, setAudioBufferPick] = useState(readAudioBufferPick);
     const [encoder, setEncoder] = useState(() => readStored("encoder") || "h264enc");
     const [webcamEncoderChoice, setWebcamEncoderChoice] = useState(() => readStored("webcam_encoder"));
     const [framerate, setFramerate] = useState(() => Number.parseFloat(readStored("framerate") ?? "") || 60);
@@ -447,6 +454,7 @@ export function useStreamSettings() {
         }
     });
     useEffect(() => { rederivePaintOver(); }, [encoder, videoStreamingMode]);
+    const [audioLowLatencyHint, setAudioLowLatencyHint] = useConditionalSetting(AUDIO_LOW_LATENCY_HINT_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [useCpu, setUseCpu] = useConditionalSetting(USE_CPU_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     // The server's value is what the display's encoder runs with unless the user chose
     // (single-threaded for VP8): only an explicit pick read back from storage outranks it.
@@ -576,6 +584,10 @@ export function useStreamSettings() {
                 : Number.parseInt(String(s_audio_bitrate.value), 10);
             setAudioBitRate(final);
         }
+        // Another page of the display may have picked these: the core holds its picks in storage.
+        setAudioCodecChoice(readStored("audio_codec"));
+        setAudioPacketStored(readStored("audio_frame_duration_ms"));
+        setAudioBufferPick(readAudioBufferPick());
         if (serverSettings.video_crf) setVideoCRF(clamped(serverSettings.video_crf, "video_crf"));
         if (serverSettings.jpeg_quality) setJpegQuality(clamped(serverSettings.jpeg_quality, "jpeg_quality"));
         if (serverSettings.paint_over_jpeg_quality) setPaintOverJpegQuality(clamped(serverSettings.paint_over_jpeg_quality, "paint_over_jpeg_quality"));
@@ -753,6 +765,23 @@ export function useStreamSettings() {
     const videoCRFChoices: number[] = stopsWithin(CRF_STOPS, serverSettings?.video_crf?.min ?? 5, serverSettings?.video_crf?.max ?? 50);
     const videoPaintoverCRFChoices: number[] = stopsWithin(CRF_STOPS, serverSettings?.video_paintover_crf?.min ?? 5, serverSettings?.video_paintover_crf?.max ?? 50);
     const audioBitrateChoices: number[] = (serverSettings?.audio_bitrate?.allowed?.map((v: string) => Number.parseInt(v, 10))) || audioBitrateOptions;
+    // WebRTC and WebTransport take no PCM and none of the buffer's settings, and a second display plays no sound.
+    const picksAudioFormat = streamMode === STREAM_MODE_WEBSOCKETS && !isSecondaryDisplay;
+    // Derived like the webcam encoder: the server's value stands in for a missing or refused choice.
+    const audioCodecChoices: string[] = serverSettings?.audio_codec?.allowed ?? [];
+    const audioCodec: string = (audioCodecChoices.includes(audioCodecChoice ?? "") ? audioCodecChoice : stringOr(serverSettings?.audio_codec?.value)) ?? "opus";
+    /** What PCM takes, which nothing but the channel count sets, or null while Opus is what plays. */
+    const pcmBitrateKbps: number | null = picksAudioFormat && audioCodec === 'pcm'
+        ? PCM_CHANNEL_KBPS * (Number(serverSettings?.audio_channels?.value) || 2) : null;
+    const audioPacketAllowed: string[] = serverSettings?.audio_frame_duration_ms?.allowed ?? [];
+    /** The packet duration the display runs with: this page's pick or another's, held in storage, else the server's. */
+    const audioPacket = Number(audioPacketAllowed.includes(audioPacketStored ?? "") ? audioPacketStored : serverSettings?.audio_frame_duration_ms?.value) || null;
+    const { stops: audioBufferChoices, ms: audioBufferSize } = audioBuffer(serverSettings, audioBufferPick, audioPacket);
+    const setAudioBufferSize = (ms: number) => {
+        // The core asks the server for the packets the size runs with, and stores them.
+        setAudioPacketStored(audioPacketFor(serverSettings, ms));
+        storeAndPost('audio_target_buffer_ms', ms, setAudioBufferPick);
+    };
     const dpiScalingChoices: { label: string; value: number }[] = (serverSettings?.scaling_dpi?.allowed?.map((v: string) => {
         const value = Number.parseInt(v, 10);
         return { label: `${Math.round((value / 96) * 100)}%`, value };
@@ -899,7 +928,10 @@ export function useStreamSettings() {
         paintOverJpeg: showJpegOptions && usePaintOverQuality && renderable.paintOverJpegQuality,
         cpu: softwareChoiceAvailable(encoder, conditionalCtx.encoderBackends) && renderable.useCpu,
         cpuThreading: cpuEncodeThreadingApplies(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit) && renderable.cpuEncodeThreading,
-        audioBitrate: renderable.audioBitrate,
+        audioBitrate: renderable.audioBitrate || pcmBitrateKbps !== null,
+        audioCodec: renderable.audioCodec && picksAudioFormat,
+        audioBufferSize: audioBufferChoices.length > 1 && picksAudioFormat,
+        audioLowLatencyHint: renderable.audioLowLatencyHint && picksAudioFormat,
         audioInputDevice: renderable.audioInputDevice,
         hidpi: !isSecondaryDisplay && renderable.hidpi,
         forceAligned: !isSecondaryDisplay && renderable.forceAlignedResolution,
@@ -966,8 +998,11 @@ export function useStreamSettings() {
         useCpu, toggleCpu: () => writeConditional(USE_CPU_SPEC, !useCpu, setUseCpu, { persist: true }), cpuLocked: locked('use_cpu'),
         cpuEncodeThreading, toggleCpuThreading: () => writeConditional(CPU_ENCODE_THREADING_SPEC, !cpuEncodeThreading, setCpuEncodeThreading, { persist: true }),
         cpuThreadingLocked: locked('cpu_encode_threading'),
-        audioBitRate, audioBitrateChoices,
+        audioBitRate, audioBitrateChoices, pcmBitrateKbps,
         setAudioBitRate: (value: number) => storeAndPost('audio_bitrate', value, setAudioBitRate),
+        audioCodec, audioCodecChoices, setAudioCodec: (value: string) => storeAndPost('audio_codec', value, setAudioCodecChoice),
+        audioBufferSize, audioBufferChoices, setAudioBufferSize,
+        audioLowLatencyHint, toggleAudioLowLatencyHint: () => writeConditional(AUDIO_LOW_LATENCY_HINT_SPEC, !audioLowLatencyHint, setAudioLowLatencyHint, { persist: true }),
         audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
         audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, relistAudioDevices, audioOutputsUnnamed, askForAudioOutputs, selectAudioDevice,
         antiAliasing, toggleAntiAliasing,

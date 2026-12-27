@@ -371,6 +371,9 @@ export const USE_PAINT_OVER_QUALITY_SPEC: SettingSpec = {
 /** The still screen's exact pixels laid over a 4:2:0 stream (`video_lossless_still`). */
 export const VIDEO_LOSSLESS_STILL_SPEC: SettingSpec = boolSpec("video_lossless_still", false,
     (value, _ctx, io) => io.postSetting({ video_lossless_still: value }));
+/** Whether this page asks its browser for the smallest audio output buffer (`audio_low_latency_hint`); the core rebuilds its playback for it. */
+export const AUDIO_LOW_LATENCY_HINT_SPEC: SettingSpec = boolSpec("audio_low_latency_hint", false,
+    (value, _ctx, io) => io.postSetting({ audio_low_latency_hint: value }));
 export const USE_CPU_SPEC: SettingSpec = boolSpec("use_cpu", false,
     (value, _ctx, io) => io.postSetting({ use_cpu: value }));
 export const CPU_ENCODE_THREADING_SPEC: SettingSpec = boolSpec("cpu_encode_threading", true,

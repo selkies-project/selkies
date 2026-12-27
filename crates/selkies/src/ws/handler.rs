@@ -33,7 +33,12 @@
 //! and watched off the loop (`WsService::tell`), so a page that stops reading holds up no
 //! other page's loop and is still dropped at its own stall bound.
 //!
-//! Dispatch order: `_gz,1`, `_ping,1`, `_pong,`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_still,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
+//! A page says what audio it takes beside plain Opus with `_audio,` and any of `red` and `pcm`,
+//! a shared viewer too, which sends no `SETTINGS`. Its first word stands for the connection, since
+//! each change may restart the capture every page hears.
+//!
+//! Dispatch order: `_gz,1`, `_ping,1`, `_pong,`, `_pad,1`, `_frag,1`, `_stillparts,1`, `_still,1`,
+//! `_audio,` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
 //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
 //! `SET_NATIVE_CURSOR_RENDERING,`; then the gamepad slot gate, the secure-input gate, the
@@ -62,7 +67,7 @@ use serde_json::{Map, Value as Json, json};
 use tokio::task::JoinHandle;
 use tokio_websockets::Message;
 
-use crate::audio::MicWrite;
+use crate::audio::{AudioDecodes, MicWrite};
 use crate::core::PRIMARY_DISPLAY;
 use crate::http::access::{Access, Routes};
 use crate::http::auth::{Principal, handshake_session_token, query_param};
@@ -455,6 +460,8 @@ pub(crate) struct Connection {
     pub(crate) display_id: Option<String>,
     tab_id: Option<String>,
     initial_settings_processed: bool,
+    /// Whether the page has said what audio it takes (`say_audio`).
+    audio_said: bool,
     visibility_asked: bool,
     mic: Option<Box<dyn MicUplink>>,
     mic_disabled_sent: bool,
@@ -484,6 +491,7 @@ impl Connection {
             display_id: None,
             tab_id: None,
             initial_settings_processed: false,
+            audio_said: false,
             visibility_asked: false,
             mic: None,
             mic_disabled_sent: false,
@@ -789,6 +797,14 @@ impl Connection {
             }
             return Flow::Continue(());
         }
+        if let Some(takes) = message.strip_prefix("_audio,") {
+            let says = |what: &str| takes.split(',').any(|t| t == what);
+            self.say_audio(AudioDecodes {
+                red: says("red"),
+                pcm: says("pcm"),
+            });
+            return Flow::Continue(());
+        }
         if let Some(n) = message.strip_prefix("_sent,") {
             if let Ok(n) = n.parse::<u64>() {
                 self.client.reply(Frame::text(format!("_sent,{n}")));
@@ -980,6 +996,17 @@ impl Connection {
         }
     }
 
+    /// Take a page's first word on the audio it takes beside plain Opus; a later one changes
+    /// nothing.
+    fn say_audio(&mut self, decodes: AudioDecodes) {
+        if !std::mem::replace(&mut self.audio_said, true) {
+            self.service
+                .deps
+                .audio
+                .client_decodes(self.client.id, decodes);
+        }
+    }
+
     /// `SETTINGS,{json}`: a viewer's joins the stream, that of the display it asks for while a
     /// controller streams that one ([`crate::ws::state::Registry::seat_viewer`]); a controller's
     /// seats it on its display, or beside the display's owner, and applies what it changed.
@@ -994,10 +1021,11 @@ impl Connection {
         debug!(target: "ws", "Parsed client settings for '{}'", parsed.display_id);
         let service = self.service.clone();
         let id = self.client.id;
-        service
-            .deps
-            .audio
-            .client_settings(id, parsed.audio_redundancy.unwrap_or(false));
+        // For a page that said nothing of its audio before.
+        self.say_audio(AudioDecodes {
+            red: parsed.audio_redundancy.unwrap_or(false),
+            pcm: false,
+        });
         if self.client.is_viewer() {
             let display_id = service.reg.lock().seat_viewer(id, &parsed.display_id);
             info!(target: "ws", "Viewer {} joins the '{display_id}' stream.", self.client.remote);

@@ -90,6 +90,10 @@ pub struct Seeds {
     /// `cbr` or `crf`.
     pub rc_mode: String,
     pub audio_bitrate: i64,
+    /// `opus` or `pcm`.
+    pub audio_codec: String,
+    /// One of `audio_frame_duration_ms`'s spellings.
+    pub audio_frame_duration_ms: String,
     pub display_width: i32,
     pub display_height: i32,
 }
@@ -116,6 +120,8 @@ impl Seeds {
             .parse::<f64>()
             .map(|v| v as i64)
             .unwrap_or(128_000);
+        let audio_codec = s.audio_codec().to_string();
+        let audio_frame_duration_ms = s.audio_packet_ms();
         let provided = s.was_provided("cpu_encode_threading");
         drop(s);
         Seeds {
@@ -137,6 +143,8 @@ impl Seeds {
             video_paintover_burst_frames: initial_i64("video_paintover_burst_frames", 5),
             rc_mode,
             audio_bitrate,
+            audio_codec,
+            audio_frame_duration_ms,
             display_width: w,
             display_height: h,
         }
@@ -410,6 +418,11 @@ pub fn display_settings(state: Option<&DisplayState>, seeds: &Seeds) -> Map<Stri
         values.insert("use_cpu".into(), json!(seeds.use_cpu));
     }
     values.insert("audio_bitrate".into(), json!(seeds.audio_bitrate));
+    values.insert("audio_codec".into(), json!(seeds.audio_codec));
+    values.insert(
+        "audio_frame_duration_ms".into(),
+        json!(seeds.audio_frame_duration_ms),
+    );
     debug_assert!(values.keys().all(|k| STREAM_SETTINGS.contains(&k.as_str())));
     values
 }
@@ -929,6 +942,8 @@ mod tests {
             "the use_cpu it asks for, not the one JPEG implies"
         );
         assert_eq!(values["audio_bitrate"], json!(128000));
+        assert_eq!(values["audio_codec"], json!("opus"));
+        assert_eq!(values["audio_frame_duration_ms"], json!("10"));
         assert!(
             !display_settings(None, &seeds).contains_key("video_bitrate"),
             "the keys it lacks are left out"

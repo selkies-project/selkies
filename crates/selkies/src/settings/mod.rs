@@ -275,6 +275,8 @@ pub const STREAM_SETTINGS: &[&str] = &[
     "use_cpu",
     "cpu_encode_threading",
     "audio_bitrate",
+    "audio_codec",
+    "audio_frame_duration_ms",
 ];
 /// The fallback ladder, one order on both transports: the full-frame codecs by the measured
 /// time per frame of their software encoders, and JPEG last.
@@ -287,6 +289,9 @@ pub const HARDWARE_LADDER: &[&str] = &["av1enc", "h265enc", "vp9enc", "h264enc",
 pub const AUTO_ENCODE_NODE: i32 = -2;
 /// Non-bool settings a client may not change once an operator set them.
 const OPERATOR_LOCKED_WHEN_OVERRIDDEN: &[&str] = &["scaling_dpi"];
+/// The longest packet `audio_target_buffer_ms` asks for, in milliseconds: a longer one delays the
+/// sound and protects it from nothing, so what is over it is the page's reserve.
+const AUDIO_PACKET_MAX_MS: f64 = 10.0;
 /// Pipelines a session starts on or off by policy, each named by a `*_on_start` setting.
 pub const START_STATE_PIPELINES: &[&str] = &["video", "audio", "microphone", "webcam", "gamepad"];
 /// Bounds for client numerics without declared ones; the min is not 0 because -1 sentinels
@@ -1018,6 +1023,7 @@ impl Settings {
         }
         self.resolve_paint_over_default();
         self.resolve_cpu_encode_threading_default();
+        self.resolve_audio_target_buffer_default();
 
         if !self.bool_setting("audio_enabled").on && self.bool_setting("microphone_enabled").on {
             warn!(target: "settings", "Microphone support requires audio to be enabled. Disabling microphone support.");
@@ -1506,6 +1512,58 @@ impl Settings {
         }
         let on = effective_cpu_encode_threading(self.str_value("encoder"), None, true, false);
         self.set_bool("cpu_encode_threading", on);
+    }
+
+    /// Start `audio_target_buffer_ms` at an operator's `audio_frame_duration_ms` where that is one of
+    /// its packet durations and nothing sets the buffer itself.
+    fn resolve_audio_target_buffer_default(&mut self) {
+        if self.was_provided("audio_target_buffer_ms") {
+            return;
+        }
+        let packet = self.audio_frame_duration_ms().to_string();
+        if packet
+            .parse::<f64>()
+            .is_ok_and(|ms| ms <= AUDIO_PACKET_MAX_MS)
+        {
+            self.set_str("audio_target_buffer_ms", packet);
+        }
+    }
+
+    /// The packet duration a buffer of `buffer_ms` runs with: the longest `audio_frame_duration_ms`
+    /// allows up to the buffer and [`AUDIO_PACKET_MAX_MS`], or its shortest where all are longer.
+    fn audio_packet_for(&self, buffer_ms: &str) -> Option<String> {
+        let most = buffer_ms.parse::<f64>().ok()?.min(AUDIO_PACKET_MAX_MS);
+        let mut allowed: Vec<(f64, String)> = self
+            .enum_allowed("audio_frame_duration_ms")
+            .into_iter()
+            .filter_map(|text| Some((text.parse().ok()?, text)))
+            .collect();
+        allowed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let fits = allowed.iter().rposition(|(ms, _)| *ms <= most);
+        (!allowed.is_empty()).then(|| allowed.swap_remove(fits.unwrap_or(0)).1)
+    }
+
+    /// The packet duration a WebSockets capture starts with: what an operator's
+    /// `audio_target_buffer_ms` runs with, else `audio_frame_duration_ms`.
+    pub fn audio_packet_ms(&self) -> String {
+        self.was_provided("audio_target_buffer_ms")
+            .then(|| self.audio_packet_for(self.audio_target_buffer_ms()))
+            .flatten()
+            .unwrap_or_else(|| self.audio_frame_duration_ms().to_string())
+    }
+
+    /// The packet duration a page's pick gives: the pick where a buffer `audio_target_buffer_ms`
+    /// allows runs with it, else the one the capture starts with.
+    pub fn audio_packet_picked(&self, pick: String) -> String {
+        let offered = self
+            .enum_allowed("audio_target_buffer_ms")
+            .iter()
+            .any(|buffer| self.audio_packet_for(buffer).as_ref() == Some(&pick));
+        if offered {
+            pick
+        } else {
+            self.audio_packet_ms()
+        }
     }
 
     /// Whether a connecting page starts with `pipeline` on: a shared viewer and a second
@@ -2184,6 +2242,95 @@ mod tests {
             driver(&[("SELKIES_GAMEPAD_DRIVER", "vigembus")]),
             "vigembus"
         );
+    }
+
+    #[test]
+    fn the_audio_buffer_sets_the_packet_duration_up_to_10_ms() {
+        let run = |env: &[(&str, &str)]| {
+            let s = parse(&[], env);
+            (s.audio_target_buffer_ms().to_string(), s.audio_packet_ms())
+        };
+        const BUFFER: &str = "SELKIES_AUDIO_TARGET_BUFFER_MS";
+        const PACKET: &str = "SELKIES_AUDIO_FRAME_DURATION_MS";
+        let case = |env: &[(&str, &str)], buffer: &str, packet: &str| {
+            assert_eq!(run(env), (buffer.into(), packet.into()), "{env:?}");
+        };
+        case(&[], "10", "10");
+        case(&[(BUFFER, "2.5")], "2.5", "2.5");
+        case(&[(BUFFER, "160")], "160", "10");
+        case(&[(BUFFER, "40,10")], "40", "10");
+        case(&[(BUFFER, "30")], "10", "10");
+        // The packet duration alone goes on as it did.
+        case(&[(PACKET, "5")], "5", "5");
+        case(&[(PACKET, "20")], "10", "20");
+        // Together the buffer picks among the durations allowed.
+        case(&[(BUFFER, "40"), (PACKET, "5")], "40", "5");
+        case(&[(BUFFER, "2.5"), (PACKET, "10,5")], "2.5", "5");
+        case(&[(BUFFER, "10"), (PACKET, "20,40")], "10", "20");
+    }
+
+    #[test]
+    fn a_page_picks_only_packets_the_allowed_buffers_run_with() {
+        let picked = |env: &[(&str, &str)], pick: &str| {
+            parse(&[], env).audio_packet_picked(pick.to_string())
+        };
+        assert_eq!(picked(&[], "2.5"), "2.5");
+        assert_eq!(
+            picked(&[], "40"),
+            "10",
+            "no buffer runs with a 40 ms packet"
+        );
+        let fixed = [("SELKIES_AUDIO_TARGET_BUFFER_MS", "40")];
+        assert_eq!(picked(&fixed, "2.5"), "10");
+        let narrowed = [("SELKIES_AUDIO_TARGET_BUFFER_MS", "5,20")];
+        assert_eq!(picked(&narrowed, "2.5"), "5");
+        assert_eq!(picked(&narrowed, "10"), "10", "a 20 ms buffer's packet");
+        let long = [("SELKIES_AUDIO_FRAME_DURATION_MS", "20")];
+        assert_eq!(picked(&long, "20"), "20");
+    }
+
+    /// The dashboard hides the slider on a single allowed value and starts it at `value`.
+    #[test]
+    fn the_page_is_told_the_audio_buffers_it_may_pick() {
+        let entry = |env: &[(&str, &str)]| {
+            let payload = parse(&[], env).client_payload();
+            let entry = &payload["audio_target_buffer_ms"];
+            (entry["value"].clone(), entry["allowed"].clone())
+        };
+        assert_eq!(
+            entry(&[]),
+            (
+                json!("10"),
+                json!(["2.5", "5", "10", "20", "40", "80", "160"])
+            )
+        );
+        let fixed = [("SELKIES_AUDIO_TARGET_BUFFER_MS", "40")];
+        assert_eq!(entry(&fixed), (json!("40"), json!(["40"])));
+    }
+
+    /// A list starts at its first codec and offers them all; the dashboard hides the selector on a
+    /// single one.
+    #[test]
+    fn the_page_is_told_the_audio_codecs_it_may_pick() {
+        let told = |args: &[&str]| {
+            let s = parse(args, &[]);
+            let entry = s.client_payload()["audio_codec"].clone();
+            assert_eq!(entry["value"], json!(s.audio_codec()), "{args:?}");
+            (s.audio_codec().to_string(), entry["allowed"].clone())
+        };
+        let both = |first: &str| (first.to_string(), json!(["opus", "pcm"]));
+        assert_eq!(told(&[]), both("opus"));
+        assert_eq!(told(&["--audio-codec=opus,pcm"]), both("opus"));
+        let (codec, mut offered) = told(&["--audio-codec=pcm,opus"]);
+        offered
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|codec| codec.to_string());
+        assert_eq!((codec, offered), both("pcm"));
+        for only in ["opus", "pcm"] {
+            let fixed = (only.to_string(), json!([only]));
+            assert_eq!(told(&[&format!("--audio-codec={only}")]), fixed);
+        }
     }
 
     #[test]

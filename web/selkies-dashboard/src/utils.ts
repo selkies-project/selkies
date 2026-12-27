@@ -321,6 +321,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.mediaKeys = r.media && isSettingRenderable(s.media_keys) && 'mediaSession' in navigator;
   r.videoBitrate = isSettingRenderable(s.video_bitrate);
   r.audioBitrate = isSettingRenderable(s.audio_bitrate);
+  r.audioCodec = isSettingRenderable(s.audio_codec);
+  r.audioLowLatencyHint = isSettingRenderable(s.audio_low_latency_hint);
   // The HiDPI toggle drives use_css_scaling, inverted.
   r.hidpi = isSettingRenderable(s.use_css_scaling);
   r.forceAlignedResolution = isSettingRenderable(s.force_aligned_resolution);

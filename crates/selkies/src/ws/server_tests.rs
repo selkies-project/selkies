@@ -13,13 +13,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::{Value as Json, json};
 
+use crate::audio::AudioDecodes;
 use crate::core::PRIMARY_DISPLAY;
+use crate::ws::app::PushAudioHost;
 use crate::ws::client::Frame;
 use crate::ws::client::testing::FakeSocket;
 use crate::ws::clock_tests::{advance, reset_clock};
 use crate::ws::host::{CaptureHandle, KeyFrameCause, TokenEntry};
 use crate::ws::protocol::{gzip_frame, still_message};
 use crate::ws::relay::RelayHost;
+use crate::ws::server::Timings;
 use crate::ws::steer::CongestionSteer;
 use crate::ws::testkit::*;
 use crate::ws::trains::{PathTrains, TrainTick};
@@ -1776,6 +1779,147 @@ async fn a_pick_needs_full_permissions_on_both_pages() {
         "another token holds keyboard and mouse"
     );
     *rig.tokens.mk.lock() = None;
+}
+
+/// The coding and the packet duration a page picks reach the capture together, sanitized, and are
+/// what the display's pages are told it runs with; a later payload that repeats them sends none.
+#[tokio::test]
+async fn a_picked_audio_format_reaches_the_capture_once() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    assert!(
+        rig.audio.formats.lock().is_empty(),
+        "a page that picked none changes none"
+    );
+    let picks = r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"2.5"}"#;
+    owner.say(picks).await;
+    owner.say(picks).await;
+    settle().await;
+    let formats = || rig.audio.formats.lock().clone();
+    assert_eq!(formats(), [(Some("pcm".into()), Some("2.5".into()))]);
+    {
+        let st = rig.service.st.lock();
+        assert_eq!(st.seeds.audio_codec, "pcm");
+        assert_eq!(st.seeds.audio_frame_duration_ms, "2.5");
+    }
+    owner
+        .say(r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"3"}"#)
+        .await;
+    settle().await;
+    assert_eq!(
+        formats().last(),
+        Some(&(None, Some("10".into()))),
+        "a duration Opus lacks falls back to the server's"
+    );
+    owner
+        .say(r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"5"}"#)
+        .await;
+    owner
+        .say(r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"40"}"#)
+        .await;
+    settle().await;
+    assert_eq!(
+        rig.service.st.lock().seeds.audio_frame_duration_ms,
+        "10",
+        "a packet no buffer size runs with is not taken"
+    );
+}
+
+/// Over WebTransport the capture sends Opus in the server's packets whatever is picked, and the
+/// picks are in force again once the mode is WebSockets.
+#[tokio::test]
+async fn picked_audio_formats_hold_over_the_websocket_alone() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    owner
+        .say(r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"2.5"}"#)
+        .await;
+    settle().await;
+    let last = || rig.audio.formats.lock().last().cloned();
+    let format = |codec: &str, ms: &str| Some((Some(codec.to_string()), Some(ms.to_string())));
+    rig.service.follow_audio_picks(false);
+    assert_eq!(last(), format("opus", "10"));
+    owner
+        .say(r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"5"}"#)
+        .await;
+    settle().await;
+    assert_eq!(last(), format("opus", "10"), "a pick meanwhile waits");
+    rig.service.follow_audio_picks(true);
+    assert_eq!(last(), format("pcm", "5"));
+}
+
+/// A page's first word on the audio it takes stands: a payload that says nothing of it, as the
+/// late keyboard layout's, takes nothing back, and no page can have the capture restarted over
+/// and over. An older page says it in its first `SETTINGS`.
+#[tokio::test]
+async fn the_first_word_on_the_audio_a_page_takes_stands() {
+    let rig = Rig::new();
+    let said = || rig.audio.decodes.lock().clone();
+    let mut page = rig.controller().await;
+    page.say("_audio,red,pcm").await;
+    let both = AudioDecodes {
+        red: true,
+        pcm: true,
+    };
+    assert_eq!(said(), [(page.id(), both)], "before any SETTINGS");
+    page.say(r#"SETTINGS,{"tabId":"a","audioRedundancy":true}"#)
+        .await;
+    page.say(r#"SETTINGS,{"keyboardLayout":"se"}"#).await;
+    page.say("_audio,red").await;
+    settle().await;
+    assert_eq!(said(), [(page.id(), both)]);
+
+    let mut older = rig.controller().await;
+    older
+        .say(r#"SETTINGS,{"tabId":"a","audioRedundancy":true}"#)
+        .await;
+    let red = AudioDecodes {
+        red: true,
+        pcm: false,
+    };
+    assert_eq!(said().last(), Some(&(older.id(), red)));
+}
+
+/// A second display's page plays no sound, so the picks its browser stored change no audio.
+#[tokio::test]
+async fn a_second_display_leaves_the_audio_format_alone() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second
+        .say(r#"SETTINGS,{"tabId":"b","displayId":"display2","initialClientWidth":640,"initialClientHeight":480,"audio_codec":"pcm","audio_frame_duration_ms":"2.5"}"#)
+        .await;
+    settle().await;
+    assert!(rig.service.st.lock().displays.contains_key("display2"));
+    assert!(rig.audio.formats.lock().is_empty());
+    assert_eq!(rig.service.st.lock().seeds.audio_codec, "opus");
+}
+
+/// An embedding application's encoder keeps its coding and packets, so its pages are offered those
+/// alone and a pick their browser stored for another server is not shown as taken.
+#[tokio::test]
+async fn an_application_s_audio_format_is_the_only_one_offered() {
+    let audio = PushAudioHost::new(pcmflux::AudioCaptureSettings {
+        frame_duration_ms: 20.0,
+        ..Default::default()
+    })
+    .expect("an encoder");
+    let rig = Rig::with(
+        Timings::default(),
+        |deps| deps.audio = audio,
+        |_, fake| fake,
+    );
+    let mut owner = rig.owner("a").await;
+    owner
+        .say(r#"SETTINGS,{"tabId":"a","audio_codec":"pcm","audio_frame_duration_ms":"2.5"}"#)
+        .await;
+    settle().await;
+    let payload = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
+    for (key, only) in [("audio_codec", "opus"), ("audio_frame_duration_ms", "20")] {
+        assert_eq!(payload[key]["value"], json!(only));
+        assert_eq!(payload[key]["allowed"], json!([only]));
+    }
 }
 
 #[tokio::test]

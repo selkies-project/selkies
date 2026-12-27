@@ -29,7 +29,7 @@ use pixelflux::{AppPipeline, CaptureSettings, LiveTunables, StreamInfo, StreamSt
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioPacket, MicWrite, PtsClock, RED_SETTLE, RedCapability};
+use crate::audio::{AudioCapability, AudioDecodes, AudioPacket, MicWrite, PtsClock, RED_SETTLE};
 use crate::capture::FrameBatch;
 use crate::display::Layouts;
 use crate::stats::StreamSource;
@@ -428,8 +428,10 @@ pub struct PushAudioHost {
     /// The distance the settings asked for, which the pages may hold to 0.
     red_distance: usize,
     /// What each page said about Opus+RED, and when it joined.
-    clients: Mutex<HashMap<ClientId, (RedCapability, std::time::Instant)>>,
+    clients: Mutex<HashMap<ClientId, (AudioCapability, std::time::Instant)>>,
     sample_rate: u32,
+    /// The duration of one packet, in milliseconds.
+    packet_ms: f64,
     /// The channels the encoder codes; a two-channel frame of a surround stream is its stereo
     /// companion.
     channels: usize,
@@ -437,13 +439,19 @@ pub struct PushAudioHost {
 
 impl PushAudioHost {
     /// Create a push-PCM audio host with `settings` (defaults to 48 kHz stereo 128 kbps Opus
-    /// with Selkies' WebSocket framing).
+    /// with Selkies' WebSocket framing). Raw PCM is not sent from here, since a page may join
+    /// that takes none.
     ///
     /// # Errors
     ///
     /// The encoder's, for settings pcmflux refuses.
     pub fn new(settings: AudioCaptureSettings) -> Result<Arc<Self>, pcmflux::Error> {
+        let settings = AudioCaptureSettings {
+            pcm: false,
+            ..settings
+        };
         let sample_rate = settings.sample_rate;
+        let packet_ms = settings.frame_duration_ms;
         let red_distance = settings.red_distance.max(0) as usize;
         let mut encoder = PushAudioEncoder::new(settings)?;
         encoder.set_red_distance(0);
@@ -463,6 +471,7 @@ impl PushAudioHost {
             red_distance,
             clients: Mutex::new(HashMap::new()),
             sample_rate,
+            packet_ms,
             channels,
         }))
     }
@@ -496,8 +505,8 @@ impl PushAudioHost {
         let plain = clients
             .values()
             .any(|(capability, joined)| match capability {
-                RedCapability::Capable(red) => !red,
-                RedCapability::Unsettled => joined.elapsed() >= RED_SETTLE,
+                AudioCapability::Settled(decodes) => !decodes.red,
+                AudioCapability::Unsettled => joined.elapsed() >= RED_SETTLE,
             });
         if clients.is_empty() || plain {
             0
@@ -563,6 +572,14 @@ impl Audio for PushAudioHost {
         let _ = self.encoder.lock().set_bitrate(bps);
     }
 
+    /// Nothing: the application's encoder keeps the coding and the packet duration it was
+    /// opened with.
+    fn set_format(&self, _codec: Option<&str>, _frame_ms: Option<&str>) {}
+
+    fn fixed_packet_ms(&self) -> Option<String> {
+        Some(self.packet_ms.to_string())
+    }
+
     fn red_distance(&self) -> usize {
         if self.is_capturing() {
             self.gated_distance()
@@ -578,12 +595,12 @@ impl Audio for PushAudioHost {
     fn client_joined(&self, id: ClientId) {
         self.clients
             .lock()
-            .insert(id, (RedCapability::Unsettled, std::time::Instant::now()));
+            .insert(id, (AudioCapability::Unsettled, std::time::Instant::now()));
     }
 
-    fn client_settings(&self, id: ClientId, audio_redundancy: bool) {
+    fn client_decodes(&self, id: ClientId, decodes: AudioDecodes) {
         if let Some(client) = self.clients.lock().get_mut(&id) {
-            client.0 = RedCapability::Capable(audio_redundancy);
+            client.0 = AudioCapability::Settled(decodes);
         }
     }
 
@@ -1156,10 +1173,16 @@ mod tests {
         };
         assert_eq!(blocks(&audio), vec![0, 0], "no page, plain Opus");
         audio.client_joined(1);
-        audio.client_settings(1, true);
+        audio.client_decodes(
+            1,
+            AudioDecodes {
+                red: true,
+                pcm: false,
+            },
+        );
         assert_eq!(blocks(&audio), vec![0, 1], "a page that decodes RED");
         audio.client_joined(2);
-        audio.client_settings(2, false);
+        audio.client_decodes(2, AudioDecodes::default());
         assert_eq!(
             blocks(&audio),
             vec![0, 0],

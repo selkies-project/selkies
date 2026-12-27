@@ -80,7 +80,9 @@
   Windows host's touchscreen, `tc`, taking the pointer's role;
   ahead of it each transport echoes `_sent,<n>` to any role, and the data WebSocket takes from any role its own
   socket's framing capabilities, `_gz,1`, `_pad,1`, `_ping,1` (the server's pings as text the page
-  answers `_pong,<n>`), `_frag,1` (video cut into `0x09` pieces the page joins) and `_still,1`, which change only how that socket is sent to),
+  answers `_pong,<n>`), `_frag,1` (video cut into `0x09` pieces the page joins) and `_still,1`, which change only how that socket is sent to,
+  and once a connection `_audio,` with what it takes beside plain Opus, by which the one audio stream every page hears
+  is coded as all of them take it),
   `core` (`Role`), and on a Wayland session the display control socket (`display/control.rs`,
   `$XDG_RUNTIME_DIR/selkies-display-<the compositor's socket name>`, mode 0600, a peer of another uid closed
   unanswered), which takes one `resize WxH` line from `selkies resize` and sizes the primary's screen, fitted

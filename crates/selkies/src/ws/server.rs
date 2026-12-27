@@ -177,6 +177,9 @@ pub struct WsService {
     /// Held while a host's monitors are arranged for the pages or put back.
     host_turn: tokio::sync::Mutex<()>,
     reconfigure_pending: AtomicBool,
+    /// Whether the pages' picks of the audio's coding and packet duration are followed
+    /// ([`WsService::follow_audio_picks`]).
+    audio_picks_followed: AtomicBool,
     video_capture_lock: tokio::sync::Mutex<()>,
     settings_received: watch::Sender<bool>,
     runtime: Handle,
@@ -199,16 +202,22 @@ impl WsService {
     /// A service with its periods given.
     pub fn with_timings(deps: WsDeps, timings: Timings) -> Arc<WsService> {
         let (settings_received, _) = watch::channel(false);
+        let mut st = ServerState::new();
+        if let Some(packet) = deps.audio.fixed_packet_ms() {
+            st.seeds.audio_codec = "opus".into();
+            st.seeds.audio_frame_duration_ms = packet;
+        }
         Arc::new_cyclic(|me| WsService {
             deps,
             input: RwLock::new(None),
             timings,
             me: me.clone(),
             reg: Mutex::new(Registry::default()),
-            st: Mutex::new(ServerState::new()),
+            st: Mutex::new(st),
             reconfigure_lock: tokio::sync::Mutex::new(()),
             host_turn: tokio::sync::Mutex::new(()),
             reconfigure_pending: AtomicBool::new(false),
+            audio_picks_followed: AtomicBool::new(true),
             video_capture_lock: tokio::sync::Mutex::new(()),
             settings_received,
             runtime: Handle::current(),
@@ -1408,6 +1417,62 @@ impl WsService {
         self.deps.audio.set_bitrate(sanitized as i32);
     }
 
+    /// Apply the primary page's picks of the audio's coding and packet duration to the one capture
+    /// every page hears: both at once, so a payload that carries both restarts it once at the
+    /// most. The primary's alone, since a second display plays no sound and its browser's stored
+    /// picks would change what the primary's pages hear.
+    fn apply_audio_format(&self, s: &ClientSettings) {
+        if self.deps.audio.fixed_packet_ms().is_some() {
+            return;
+        }
+        let pick = |name: &str, value: &Option<String>| {
+            let value = value.as_ref()?;
+            sanitize(name, Some(&json!(value)))?
+                .as_str()
+                .map(str::to_string)
+        };
+        let codec = pick("audio_codec", &s.audio_codec);
+        let frame_ms = pick("audio_frame_duration_ms", &s.audio_frame_duration_ms)
+            .map(|picked| settings().audio_packet_picked(picked));
+        if codec.is_none() && frame_ms.is_none() {
+            return;
+        }
+        {
+            let mut st = self.st.lock();
+            if let Some(codec) = &codec {
+                st.seeds.audio_codec.clone_from(codec);
+            }
+            if let Some(frame_ms) = &frame_ms {
+                st.seeds.audio_frame_duration_ms.clone_from(frame_ms);
+            }
+            if self.audio_picks_followed.load(Ordering::Relaxed) {
+                self.deps
+                    .audio
+                    .set_format(codec.as_deref(), frame_ms.as_deref());
+            }
+        }
+    }
+
+    /// Follow the audio's coding and packet duration as set and picked, which holds over the
+    /// WebSocket alone, or, over WebTransport, send what WebRTC does: Opus in packets of
+    /// `audio_frame_duration_ms`. The picks are kept meanwhile. The format goes to the capture
+    /// under the state's lock, so a pick that comes during the switch is not left in force.
+    pub fn follow_audio_picks(&self, follow: bool) {
+        let st = self.st.lock();
+        self.audio_picks_followed.store(follow, Ordering::Relaxed);
+        let (codec, frame_ms) = if follow {
+            let seeds = &st.seeds;
+            (
+                seeds.audio_codec.clone(),
+                seeds.audio_frame_duration_ms.clone(),
+            )
+        } else {
+            let frame_ms = settings().audio_frame_duration_ms().to_string();
+            ("opus".to_string(), frame_ms)
+        };
+        self.deps.audio.set_format(Some(&codec), Some(&frame_ms));
+    }
+
     /// The rate a display that opens a new capped CRF session under congestion control, where
     /// nothing has steered it yet, is capped at (`seed_capped_rate`): the rate its stream ran at
     /// before, the client's bitrate, rather than the range's high end, which a slower path would
@@ -2144,6 +2209,16 @@ impl WsService {
             live
         };
         live.retain(|k, _| STREAM_SETTINGS.contains(&k.as_str()));
+        if let Some(packet) = self.deps.audio.fixed_packet_ms() {
+            for (key, only) in [
+                ("audio_codec", "opus"),
+                ("audio_frame_duration_ms", &packet),
+            ] {
+                if let Some(Json::Object(entry)) = payload.get_mut(key) {
+                    entry.insert("allowed".into(), json!([only]));
+                }
+            }
+        }
         with_live_stream_settings(&mut payload, &live);
         payload.insert(
             "ws_max_message_bytes".into(),
@@ -2927,6 +3002,9 @@ impl WsService {
         {
             self.st.lock().seeds.audio_bitrate = value;
             self.deps.audio.set_bitrate(value as i32);
+        }
+        if did == PRIMARY_DISPLAY {
+            self.apply_audio_format(&s);
         }
         if let Some(v) = s.enable_binary_clipboard
             && let Some(on) =

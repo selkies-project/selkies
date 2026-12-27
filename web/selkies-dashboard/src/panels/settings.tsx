@@ -162,17 +162,39 @@ export function PerformanceSettings() {
   );
 }
 
-/** The audio bitrate. */
+/** The names the audio codec menu shows for the `audio_codec` values. */
+const AUDIO_CODEC_LABELS: Record<string, string> = { opus: "Opus", pcm: "PCM" };
+
+/** How the audio is coded, its bitrate, and how much sound is buffered. */
 export function AudioQualitySettings() {
   const s = useSettings();
+  const bitrateDetails = t(s.pcmBitrateKbps !== null ? 'sections.audio.pcmBitrateDetails' : 'sections.audio.bitrateDetails');
   return (
     <>
+      {s.show.audioCodec && (
+        <Field htmlFor="audioCodecSelect" label={tl('sections.audio.codecLabel')} title={t('sections.audio.codecDetails')}>
+          <NativeSelect id="audioCodecSelect" title={t('sections.audio.codecDetails')} value={s.audioCodec} onValueChange={s.setAudioCodec}
+            options={s.audioCodecChoices.map((codec) => ({ value: codec, label: AUDIO_CODEC_LABELS[codec] ?? codec }))} />
+        </Field>
+      )}
       {s.show.audioBitrate && (
-        <Field htmlFor="audioBitrateSlider" label={tl('sections.audio.bitrateLabel', { bitrate: s.audioBitRate / 1000 })}>
-          <RangeSlider id="audioBitrateSlider" className={TOUCH_RANGE} min={0} max={s.audioBitrateChoices.length - 1} step={1} aria-valuetext={`${s.audioBitRate / 1000} kbps`}
-            value={Math.max(0, s.audioBitrateChoices.indexOf(s.audioBitRate))}
+        <Field htmlFor="audioBitrateSlider" label={tl('sections.audio.bitrateLabel', { bitrate: s.pcmBitrateKbps ?? s.audioBitRate / 1000 })} title={bitrateDetails}>
+          <RangeSlider id="audioBitrateSlider" title={bitrateDetails} className={TOUCH_RANGE} min={0} max={s.audioBitrateChoices.length - 1} step={1} aria-valuetext={`${s.pcmBitrateKbps ?? s.audioBitRate / 1000} kbps`}
+            disabled={s.pcmBitrateKbps !== null}
+            value={s.pcmBitrateKbps !== null ? s.audioBitrateChoices.length - 1 : Math.max(0, s.audioBitrateChoices.indexOf(s.audioBitRate))}
             onValueChange={(index) => s.setAudioBitRate(s.audioBitrateChoices[index])} />
         </Field>
+      )}
+      {s.show.audioBufferSize && (
+        <Field htmlFor="audioBufferSizeSlider" label={tl('sections.audio.bufferSizeLabel', { ms: s.audioBufferSize })} title={t('sections.audio.bufferSizeDetails')}>
+          <RangeSlider id="audioBufferSizeSlider" title={t('sections.audio.bufferSizeDetails')} className={TOUCH_RANGE} min={0} max={s.audioBufferChoices.length - 1} step={1}
+            value={Math.max(0, s.audioBufferChoices.indexOf(s.audioBufferSize))}
+            onValueChange={(index) => s.setAudioBufferSize(s.audioBufferChoices[index])} />
+        </Field>
+      )}
+      {s.show.audioLowLatencyHint && (
+        <SwitchRow id="audioLowLatencyHintToggle" label={t('sections.audio.lowLatencyHintLabel')} title={t('sections.audio.lowLatencyHintDetails')}
+          checked={s.audioLowLatencyHint} onToggle={s.toggleAudioLowLatencyHint} />
       )}
     </>
   );

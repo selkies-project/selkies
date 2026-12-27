@@ -126,13 +126,17 @@ impl StreamingService for WsStreaming {
 
     /// The UDP port is open in the one mode alone. Its sessions end with it as in a cut, after
     /// which a page comes back over the WebSocket and finds its capture and its keys as they were.
+    /// The audio's coding and packets are the pages' to pick over the WebSocket alone.
     async fn enter(&self, mode: &str) -> Result<(), String> {
         self.service.expect_back();
         if mode == "webtransport" {
             let opened = self.webtransport.open().await;
-            return opened.map_err(|e| format!("WebTransport cannot be served: {e}."));
+            opened.map_err(|e| format!("WebTransport cannot be served: {e}."))?;
+            self.service.follow_audio_picks(false);
+            return Ok(());
         }
         self.webtransport.stop().await;
+        self.service.follow_audio_picks(true);
         Ok(())
     }
 

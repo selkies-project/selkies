@@ -111,7 +111,7 @@ export const PANELS: PanelSpec[] = [
   {
     id: "audio", contentId: "audio-settings-content", title: "sections.audio.title", tab: "settingsTabs.audio", kind: "settings", shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.audio,
     cards: [
-      { value: "quality", title: "settingsSections.quality", shown: ({ s }) => s.show.audioBitrate, Body: AudioQualitySettings },
+      { value: "quality", title: "settingsSections.quality", shown: ({ s }) => s.show.audioBitrate || s.show.audioCodec || s.show.audioBufferSize || s.show.audioLowLatencyHint, Body: AudioQualitySettings },
       { value: "devices", title: "settingsSections.devices", shown: () => true, Body: AudioDeviceSettings },
     ],
   },

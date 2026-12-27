@@ -431,6 +431,18 @@ export function openVideoSettings(page: Page, layout: string, reveal = ''): Prom
 }
 
 /**
+ * Reach the audio settings: the sidebar's Audio section, or a bar layout's
+ * settings card on its Audio tab holding `reveal` open.
+ * @param page The dashboard.
+ * @param layout The dashboard's layout.
+ * @param reveal A control to bring into the open card.
+ * @returns True when the controls were reached.
+ */
+export function openAudioSettings(page: Page, layout: string, reveal = ''): Promise<boolean> {
+    return layout === 'default' ? sidebarSection(page, 'Audio') : openBarSettingsTab(page, 'Audio', reveal);
+}
+
+/**
  * Reach the screen settings: the sidebar's Screen section, or a bar layout's
  * settings card on its Resolution tab holding `reveal` open.
  * @param page The dashboard.

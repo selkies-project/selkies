@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     AudioCaptureSettings, AudioFrame, AudioSink, BufferPool, DeliveryRing, DeliveryThread, Inner,
-    MAX_OPUS_PACKET, PcmEncoder, PoolTaker, RED_PREFIX_MAX, RunState, ST_IDLE, coder, gettid,
-    multiopus_layout, ogg_sink,
+    PcmEncoder, PoolTaker, RED_PREFIX_MAX, RunState, ST_IDLE, coder, gettid, multiopus_layout,
+    ogg_sink,
 };
 
 /// Tries for a start that finds the device it NAMES missing. The sink whose monitor is recorded may
@@ -38,9 +38,9 @@ pub(crate) const RECONNECT_TRIES: u32 = 40;
 ///
 /// The settings are copied into the per-frame atomics of `inner` first. The delivery thread pops
 /// from the [`DeliveryRing`] and calls the sink there, so a stalled sink cannot back up the sound
-/// system. The buffer pool is sized to the worst-case body: the RED prefix and a largest Opus packet
-/// for every stream of the layout. A run without a sink has no delivery thread: its ring starts
-/// closed, so every encoded frame goes back to the pool and only the output socket is served.
+/// system. The buffer pool is sized to the worst-case body: the RED prefix and the largest packet the
+/// settings make. A run without a sink has no delivery thread: its ring starts closed, so every
+/// encoded frame goes back to the pool and only the output socket is served.
 pub(crate) fn capture_run<C: FnOnce()>(
     inner: &Arc<Inner>,
     settings: &AudioCaptureSettings,
@@ -60,34 +60,28 @@ pub(crate) fn capture_run<C: FnOnce()>(
         .emit_audio_header
         .store(!settings.omit_audio_header, Ordering::Relaxed);
 
-    let encoder = match PcmEncoder::new(
-        settings.sample_rate,
-        settings.channels,
-        settings.use_vbr,
-        settings.opus_bitrate,
-        settings.opus_complexity,
-    ) {
+    let encoder = match settings.encoder() {
         Ok(e) => e,
         Err(e) => {
             inner.fail(e);
             return;
         }
     };
-    elog!(
-        "[pcmflux] SUCCESS: Opus encoder created ({} ch).",
-        settings.channels
-    );
+    if settings.pcm {
+        elog!("[pcmflux] Sending raw PCM ({} ch).", settings.channels);
+    } else {
+        elog!(
+            "[pcmflux] SUCCESS: Opus encoder created ({} ch).",
+            settings.channels
+        );
+    }
 
     let frame_size_per_channel =
         (f64::from(settings.sample_rate) * settings.frame_duration_ms / 1000.0) as usize;
     let channels = settings.channels as usize;
 
     let ring = Arc::new(DeliveryRing::new(8));
-    // Surround encodes one self-delimited packet per multistream stream (4 for 5.1, 5 for
-    // 7.1), so the worst-case body scales with the stream count of the actual layout.
-    let max_pkt = multiopus_layout(settings.channels).map_or(1, |(streams, _, _)| streams as usize)
-        * MAX_OPUS_PACKET;
-    let pool = Arc::new(BufferPool::new(RED_PREFIX_MAX + max_pkt));
+    let pool = Arc::new(BufferPool::new(RED_PREFIX_MAX + settings.max_packet()));
     let delivery = match sink {
         None => {
             ring.close();

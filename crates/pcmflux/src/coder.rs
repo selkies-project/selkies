@@ -27,7 +27,8 @@
 //!    minutes-old audio as its redundancy.
 //! 3. **Encode in place**: the RFC 2198 framing prefix (which depends only on `pts` and the
 //!    history) is written into a pooled buffer and the Opus packet encoded directly after it,
-//!    so there is no assembly copy and the steady state allocates nothing.
+//!    so there is no assembly copy and the steady state allocates nothing. A PCM stream's
+//!    samples are copied there instead of encoded, and its header says so (`WS_PCM`).
 //! 4. **Retain redundancy**: with a RED distance, the packet just encoded is copied onto the
 //!    bounded history, into the buffer the retiring entry hands back.
 //! 5. **Hand off**: the packet goes to the sink, and for a surround stream asked for it, its
@@ -36,7 +37,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    PcmEncoder, PoolTaker, WS_QUIET, downmix_stereo, ogg_sink, sounds, write_ws_prefix_into,
+    PcmEncoder, PoolTaker, WS_PCM, WS_QUIET, downmix_stereo, ogg_sink, sounds, write_ws_prefix_into,
 };
 
 /// Where a coded packet goes: `(packet, pts, channels)`. A sink that does not keep the
@@ -153,6 +154,9 @@ impl FrameCoder {
             self.red_history.push_back((slot, pts));
         }
         data.truncate(prefix + encoded);
+        if header && matches!(self.encoder, PcmEncoder::Raw) {
+            data[1] |= WS_PCM;
+        }
         let ending = silent && header;
         if ending {
             self.mark(pts, sink);

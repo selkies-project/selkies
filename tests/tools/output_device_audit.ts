@@ -109,6 +109,8 @@ const loadPipeline: unknown = vm.runInThisContext(`(function (AudioContext, Audi
   let audioContext = null, audioWorkletNode = null, audioWorkletProcessorPort = null, audioDecoderWorker = null, audioGainNode;
   let preferredOutputDeviceId = 'headset', outputRoute = null, playbackMuted = false, playbackSuspended = false, currentVolume = 0.5;
   const workersBlocked = () => false, workletModuleURL = () => '', getAudioChannelCount = () => 2, errorName = String;
+  let playbackLowLatency = false, playbackChannels = 2;
+  const wantsLowLatencyAudio = () => false, playbackContextOptions = () => ({}), playbackFitsSettings = () => true, audioReserveMs = () => 10;
   const wireDecoderToWorklet = () => {}, wireSocketToDecoder = () => {}, startAudioDecoder = () => { audioDecoderWorker = new Worker(''); };
   const WORKLET_END_MS = ${literal(core, 'WORKLET_END_MS')};
   const AUDIO_STARVED_CEILING_MS = ${literal(core, 'AUDIO_STARVED_CEILING_MS')};

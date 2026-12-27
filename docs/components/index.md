@@ -105,6 +105,7 @@ Opus is currently the only adequate full-band audio codec supported in web brows
 | Encoder | Codec | Operating Systems | Browsers | Notes |
 |---|---|---|---|---|
 | `pcmflux` | Opus | Linux | All major | Bitrate via `--audio-bitrate`; Opus RED (RFC 2198) redundancy via `--audio-redundancy` |
+| `pcmflux` | PCM | Linux | All major, WebSockets only (not supported over WebRTC) | Uncompressed 32-bit float at 48 kHz, about 3 Mbit/s for stereo, via `--audio-codec=pcm` |
 
 ### Audio Capture
 

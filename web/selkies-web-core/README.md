@@ -146,6 +146,9 @@ All messages sent to the client must be JavaScript objects with a `type` propert
         *   `video_crf` (Number): Constant Rate Factor for H.264 (used if CRF).
         *   `encoder` (String): Video encoder (e.g., `'h264enc'`, `'av1enc'`, `'jpeg'`).
         *   `audio_bitrate` (Number): Audio bitrate in bps (e.g., 320000).
+        *   `audio_codec` (String): `opus` or `pcm`.
+        *   `audio_target_buffer_ms` (Number): How much sound the player aims to keep buffered, in milliseconds. Up to 10 it is the length of one audio packet, which the server is asked for and every page of the display shares. Over that it is what this page's player aims to hold in reserve, and the server is only asked for its longest packets up to 10 ms.
+        *   `audio_low_latency_hint` (Boolean): Ask the browser for its smallest audio output buffer. This page's own; its playback is rebuilt.
         *   `scaling_dpi` (Number): Custom DPI scaling for the remote desktop.
         *   `enable_binary_clipboard` (Boolean): Enables image (binary) copy/pasting. The matching `clipboard_in_enabled` / `clipboard_out_enabled` flags toggle paste-into-session and copy-from-session.
         *   *Advanced Toggles:* `use_cpu`, `cpu_encode_threading`, `video_fullcolor`, `video_10bit`, `video_streaming_mode`, `jpeg_quality`, `use_paint_over_quality`.

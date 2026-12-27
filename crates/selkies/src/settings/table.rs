@@ -538,9 +538,51 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "audio_frame_duration_ms",
         kind: Kind::Enum,
         default: "10",
-        help: "Opus frame duration in milliseconds for server-to-client audio. Lower values cut audio latency (each frame must fill before it can be sent, and the client buffers a fixed number of frames) at a small bitrate-efficiency and packet-rate cost. On WebRTC the SDP ptime/minptime follow this value.",
+        help: "Opus frame duration in milliseconds for server-to-client audio. Lower values cut audio latency (each frame must fill before it can be sent) at a small bitrate-efficiency and packet-rate cost. On WebRTC the SDP ptime/minptime follow this value. Over WebSockets audio_target_buffer_ms picks among the durations allowed here, where it is set or a page changes it.",
         env_vars: &[],
         allowed: &["2.5", "5", "10", "20", "40", "60"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "audio_target_buffer_ms",
+        kind: Kind::Enum,
+        default: "10",
+        help: "How much sound, in milliseconds, the browser aims to keep buffered over WebSockets, and where the dashboard's Target Buffer slider starts. Up to 10 it is the packet duration, which every page of the display shares: 2.5 and 5 give less delay, for playing an instrument, on a network and machines that keep up. From 20 up packets stay at 10 ms and only that browser holds the longer reserve, which rides out interruptions a little shorter than it at the price of that much delay. The buffer grows where packets arrive late and goes back toward this size once they come on time; where they come unevenly it may hold a little less. Unset, it follows an audio_frame_duration_ms of up to 10. A page can pick another; a single value fixes it and hides the slider.",
+        env_vars: &[],
+        allowed: &["2.5", "5", "10", "20", "40", "80", "160"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "audio_low_latency_hint",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Ask the browser for the smallest audio output buffer it runs, over WebSockets, for less delay: Chromium-based browsers grant it, others play as they do without it. Audio may then crackle on a busy client. Off, the output buffer is the browser's usual one. A page can change it for itself.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "audio_codec",
+        kind: Kind::Enum,
+        default: "opus",
+        help: "How server-to-client audio is coded. opus compresses it to audio_bitrate. pcm sends the captured samples unchanged (32-bit float at 48 kHz), which is lossless and a few milliseconds faster, at 3 Mbit/s for stereo and with no redundancy, so it is meant for a fast, steady network alone and stays PCM on a slow one, where audio then drops out. It applies over WebSockets while every connected page can play it; otherwise audio is Opus. WebRTC and WebTransport do not support it and always carry Opus. A list sets the default and what a page can pick over WebSockets: opus,pcm unless set, and pcm,opus to start with PCM. A single codec fixes it and hides the menu's selector.",
+        env_vars: &[],
+        allowed: &["opus", "pcm"],
         value_range: None,
         min: None,
         max: None,
@@ -3398,6 +3440,14 @@ impl Settings {
 
     pub fn audio_frame_duration_ms(&self) -> &str {
         self.str_value("audio_frame_duration_ms")
+    }
+
+    pub fn audio_target_buffer_ms(&self) -> &str {
+        self.str_value("audio_target_buffer_ms")
+    }
+
+    pub fn audio_codec(&self) -> &str {
+        self.str_value("audio_codec")
     }
 
     pub fn audio_bitrate(&self) -> &str {

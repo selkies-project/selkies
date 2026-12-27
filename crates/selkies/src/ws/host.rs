@@ -26,7 +26,7 @@ use pixelflux::sink::CursorSink;
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
 
-use crate::audio::{AudioPacket, MicWrite};
+use crate::audio::{AudioDecodes, AudioPacket, MicWrite};
 use crate::capture::FrameBatch;
 use crate::display::Layouts;
 use crate::stats::StreamSource;
@@ -364,14 +364,23 @@ pub trait Audio: Send + Sync {
     fn is_capturing(&self) -> bool;
     /// Retarget the Opus bitrate, live on a running capture and kept for the next start.
     fn set_bitrate(&self, bps: i32);
+    /// Change how the audio is coded (`audio_codec`) and how long its packets are
+    /// (`audio_frame_duration_ms`), each where given. A running capture they change restarts off
+    /// the caller's path.
+    fn set_format(&self, codec: Option<&str>, frame_ms: Option<&str>);
+    /// The packet duration of a host that sends Opus of that one alone, as `audio_frame_duration_ms`
+    /// spells it: pages are offered no other and no other codec. `None` where `set_format` applies.
+    fn fixed_packet_ms(&self) -> Option<String> {
+        None
+    }
     /// The RED depth the running capture frames with (0 when stopped).
     fn red_distance(&self) -> usize;
     /// Every encoded frame from now on, pcmflux's native header included.
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket>;
     /// A page connected; it joins the RED gate.
     fn client_joined(&self, id: ClientId);
-    /// A page's settings said whether it decodes Opus+RED.
-    fn client_settings(&self, id: ClientId, audio_redundancy: bool);
+    /// A page said what it takes beside plain Opus.
+    fn client_decodes(&self, id: ClientId, decodes: AudioDecodes);
     /// A page left; with `ends_capture` the capture stops, else the RED gate is recomputed.
     async fn client_left(&self, id: ClientId, ends_capture: bool);
     /// Bring the capture in line with the start policy once a page's first settings are in.

@@ -35,6 +35,8 @@ use crate::ws::client::{Client, ClientId, Frame};
 
 /// The second byte's bit pcmflux sets where a sound ends, apart from the block count.
 const AUDIO_QUIET: u8 = 0x80;
+/// The second byte's bit pcmflux sets on raw PCM, which carries no redundant blocks.
+const AUDIO_PCM: u8 = 0x40;
 
 /// A frame of pcmflux's WebSocket framing carrying at most `depth` redundant blocks: `None` where
 /// it carries no more already, or is not that framing, else the frame with its oldest blocks
@@ -44,7 +46,7 @@ const AUDIO_QUIET: u8 = 0x80;
 pub fn shed_red(data: &[u8], depth: usize) -> Option<Bytes> {
     let (&[tag, flags], rest) = data.split_first_chunk::<2>()?;
     let n = usize::from(flags & !AUDIO_QUIET);
-    if tag != 0x01 || n <= depth {
+    if tag != 0x01 || flags & AUDIO_PCM != 0 || n <= depth {
         return None;
     }
     let pts = rest.get(..4)?;
@@ -384,6 +386,11 @@ mod tests {
         assert_eq!(shed_red(&red_frame(2, false), 2), None);
         assert_eq!(shed_red(&red_frame(0, false), 0), None);
         assert_eq!(shed_red(&[0x01, AUDIO_QUIET], 0), None);
+        assert_eq!(
+            shed_red(&[&[0x01, AUDIO_PCM][..], &[0; 3840]].concat(), 0),
+            None,
+            "raw PCM has nothing to shed"
+        );
         let frame = red_frame(2, false);
         assert_eq!(shed_red(&frame[..12], 1), None, "headers cut short");
         assert_eq!(

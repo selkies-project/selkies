@@ -70,6 +70,7 @@ fn extract_settings(s: &Bound<'_, PyAny>) -> PyResult<crate::AudioCaptureSetting
         latency_ms: s.getattr("latency_ms")?.extract()?,
         omit_audio_header: s.getattr("omit_audio_header")?.extract()?,
         red_distance: s.getattr("red_distance")?.extract()?,
+        pcm: s.getattr("pcm")?.extract()?,
         output_socket: s.getattr("output_socket")?.extract()?,
     })
 }
@@ -129,6 +130,9 @@ struct PyAudioCaptureSettings {
     omit_audio_header: bool,
     #[pyo3(get, set)]
     red_distance: i32,
+    /// Deliver the captured samples as interleaved little-endian `f32` in place of Opus.
+    #[pyo3(get, set)]
+    pcm: bool,
     /// Unix socket path on which the capture serves its packets as an Ogg Opus stream to
     /// every consumer that connects; empty serves none. A path that cannot be bound fails the
     /// start like any other startup error.
@@ -154,6 +158,7 @@ impl PyAudioCaptureSettings {
             latency_ms: d.latency_ms,
             omit_audio_header: d.omit_audio_header,
             red_distance: d.red_distance,
+            pcm: d.pcm,
             output_socket: d.output_socket,
         }
     }

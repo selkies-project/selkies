@@ -1383,9 +1383,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			else if (setting.allowed !== undefined) {
 				const isNumericEnum = !Number.isNaN(Number.parseFloat(setting.allowed[0]));
 				const clientValueStr = isNumericEnum
-					? getIntParam(storeKey, Number.parseInt(String(setting.value), 10))!.toString()
+					? Number.parseFloat(getStringParam(storeKey, String(setting.value))).toString()
 					: getStringParam(storeKey, setting.value);
-				const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? Number.parseInt(String(val), 10) : val; };
+				const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? Number.parseFloat(String(val)) : val; };
 				if (wasUnset) {
 					applyRuntime(setting.value);
 				} else if (!(typeof clientValueStr === 'string' && setting.allowed.includes(clientValueStr))) {
@@ -1395,8 +1395,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					changes[key] = setting.value;
 				} else {
 					applyRuntime(clientValueStr);
-					if (isNumericEnum) setIntParam(storeKey, Number.parseInt(String(clientValueStr), 10));
-					else setStringParam(storeKey, clientValueStr);
+					setStringParam(storeKey, clientValueStr);
 				}
 			}
 			else if (typeof setting.value === 'boolean') {
