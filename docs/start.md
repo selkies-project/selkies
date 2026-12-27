@@ -17,7 +17,7 @@ Everything renders in software, and this is the whole command:
 
 ```bash
 docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
-    ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04
+    ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
 ### Intel or AMD
@@ -27,7 +27,7 @@ Pass the DRM render node in. `--group-add` covers a host that keeps that node to
 ```bash
 docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
     --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" \
-    ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04
+    ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
 On Kubernetes, `securityContext.supplementalGroups` does what `--group-add` does: list the render node's group ID on the host (`stat -c %g /dev/dri/renderD128` there).
@@ -39,7 +39,7 @@ The [NVIDIA Container Toolkit](https://github.com/NVIDIA/nvidia-container-toolki
 ```bash
 docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
     --gpus 1 --runtime nvidia \
-    ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04
+    ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
 ### What the flags are for
@@ -52,15 +52,11 @@ The container serves HTTPS by default, on the distribution's snakeoil certificat
 
 ## Desktop Container
 
-Full desktop containers that can be used out-of-the-box are available in separate repositories. If you can deploy Docker® or Podman containers, this is the easiest way to get started.
+The image above is the [Desktop Container](components/desktop-image.md): Selkies' own desktop shell and window manager on X11 or Wayland, with Firefox, Google Chrome, and the applications a desktop needs, and an embedded TURN server for WebRTC. Its page covers its settings, and [Container Customization](development.md#container-customization) how to build an image of your own on it.
 
-[`docker-selkies-egl-desktop`](https://github.com/selkies-project/docker-selkies-egl-desktop) and [`docker-selkies-glx-desktop`](https://github.com/selkies-project/docker-selkies-glx-desktop) are ready-to-go KDE Plasma desktops built on the [Base Container](components/base-image.md), with hardware acceleration on NVIDIA, AMD, and Intel GPUs: the first reaches the GPU through EGL on the base's own display servers (X11 or Wayland, sharing one GPU between containers), the second runs its own X.Org server on the GPU.
+[`docker-selkies-egl-desktop`](https://github.com/selkies-project/docker-selkies-egl-desktop) and [`docker-selkies-glx-desktop`](https://github.com/selkies-project/docker-selkies-glx-desktop) carry KDE Plasma instead, in repositories of their own, on the same [Base Container](components/base-image.md), with hardware acceleration on NVIDIA, AMD, and Intel GPUs: the first reaches the GPU through EGL on the base's own display servers (X11 or Wayland, sharing one GPU between containers), the second runs its own X.Org server on the GPU. [KDE Plasma Desktops](components/kde-images.md) compares them.
 
-## Minimal Container
-
-The [Desktop Container](https://github.com/selkies-project/selkies/tree/main/addons/desktop) is the reference minimal-functionality container developers can base upon, or test Selkies quickly. Selkies' own desktop shell, [selkies-desktop](https://github.com/selkies-project/selkies-desktop), runs over the Selkies window manager on X11 and Wayland, together with Firefox and Google Chrome, as well as an embedded TURN server inside the container for quick WebRTC firewall traversal.
-
-Instructions are available in the [Desktop Container](components/desktop-image.md) section.
+## Ports
 
 **With the default WebSocket transport, a single exposed port is all you need.** WebTransport needs the same port number published for UDP as well (`-p 8080:8080/udp`). A TURN server only becomes relevant if you opt into the WebRTC transport (`--mode=webrtc`) inside a Docker® or Kubernetes container without `--network=host` or `hostNetwork: true`, or in other cases where the HTML5 web interface loads but the WebRTC connection fails. In that case, follow the instructions from [WebRTC and Firewall Issues](firewall.md) to make the container or self-hosted standalone instance use an external TURN server. This is required for all self-hosted WebRTC applications, unlike proprietary services which provide a TURN server for you.
 
@@ -76,7 +72,7 @@ mkdir -p "$HOME/selkies/home" "$HOME/selkies/tmp"
 apptainer run --nv --writable-tmpfs --contain --cleanenv \
     --home "$HOME/selkies/home:/home/ubuntu" -B "$HOME/selkies/tmp:/tmp" -B /dev/dri \
     --env "DISPLAY=:$N,SELKIES_PORT=$PORT,PASSWD=mypasswd" \
-    docker://ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04
+    docker://ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
 Reach it with `ssh -L 8080:<node>:$PORT <login-node>` and open `https://localhost:8080`. What each flag is for, measured rather than assumed:
@@ -88,7 +84,7 @@ Reach it with `ssh -L 8080:<node>:$PORT <login-node>` and open `https://localhos
 - **`--nv`** binds the NVIDIA driver in. Whether it also binds the driver's GBM backend, which is what draws on the GPU behind both backends, depends on the Apptainer: one that does places it next to the driver's libraries, and the session needs nothing more:
 
   ```bash
-  apptainer exec --nv docker://ghcr.io/selkies-project/selkies/desktop:main-ubuntu26.04 ls /.singularity.d/libs/nvidia-drm_gbm.so
+  apptainer exec --nv docker://ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04 ls /.singularity.d/libs/nvidia-drm_gbm.so
   ```
 
   When that file is missing, the X11 backend's framebuffer server stays in software with OpenGL through Zink on the Vulkan driver, and the Wayland backend (`SELKIES_WAYLAND=true`) falls back to X11. Bind the two files the backend consists of from the host, under the names the container looks them up by:
@@ -110,10 +106,19 @@ The [docker-selkies-egl-desktop](https://github.com/selkies-project/docker-selki
 
 ## Without a container
 
-On Linux, one command installs the package for your distribution and says how to start:
+On Linux, one command installs the package for your distribution, writes a password for it, and says how to start:
 
 ```bash
 curl -fsSL https://docs.selkies.io/install.sh | sh
 ```
 
-[Native Install](native.md) covers the native packages and the AppImage, how to attach Selkies to a display and audio server you already run, and the full session script for a standalone machine.
+[Native Install](native.md) covers the native packages, the AppImage, and the single file, how to attach Selkies to a display and audio server you already run, and the full session script for a standalone machine. `selkies qemu`, [there as well](native.md#a-virtual-machine), streams a virtual machine.
+
+On Windows 10 and 11 (experimental), the installer of [Windows streaming](windows.md) streams the desktop of the signed-in user.
+
+## Next
+
+- [Usage](usage.md): the shortcuts, the clipboard, files, printing, sharing a session, and the rest of what the page does.
+- [Settings Reference](settings.md): every option of the server, on a container as `-e SELKIES_<NAME>=`.
+- [Troubleshooting and FAQs](faq.md), where something does not work.
+- [Native client](client.md) (experimental): the same session in a window of its own in place of a browser tab.
