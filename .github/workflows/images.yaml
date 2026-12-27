@@ -13,6 +13,17 @@ name: Images
 # Actions tab, from main alone since the images leave the run, and then builds
 # the bundles first.
 
+# The tags of `base` and `desktop`, each flavor's and, without a suffix, the
+# default flavor's (DEFAULT_FLAVOR below); `coturn` and `turn-rest` have the
+# names without a suffix alone. What the Release workflow's `latest` input says
+# decides, and `auto` takes every release for the latest, an older version made
+# again too, which therefore has to be run with `never`.
+#
+#   push to main                    main-<flavor>, main
+#   release (auto, always)          <version>-<flavor>, <version>, latest-<flavor>, latest
+#   release or older one (never)    <version>-<flavor>, <version>
+#   pre-release, as 2.4.0rc1 (auto) <version>-<flavor>, <version>
+
 on:
   workflow_dispatch:
     inputs:
@@ -53,6 +64,8 @@ env:
   REGISTRY_NAMESPACE: ghcr.io/selkies-project/selkies
   BASE_IMAGE_NAME: ghcr.io/selkies-project/selkies/base
   IMAGE_NAME: ghcr.io/selkies-project/selkies/desktop
+  # The flavor the tags without one name
+  DEFAULT_FLAVOR: ubuntu26.04
   # ghcr answers a secondary rate limit with 403 on the push itself. buildx
   # reports that as a build failure rather than a response this can read a
   # Retry-After from, so the pause is the minute GitHub asks for when it names
@@ -278,13 +291,16 @@ jobs:
           # each build job left behind, named after that digest
           publish() {
             local image="$1" dir="$2"
-            local tags=("-t" "${image}:${TAG_PREFIX}-${FLAVOR}")
+            local names=("${TAG_PREFIX}") tags=() sources=() name digest
             if [ "${TAG_PREFIX}" != "main" ] && [ "${FLOATING_TAGS}" = "true" ]; then
-              # Release builds also carry the floating `latest-*` tags, unless
+              # Release builds also carry the floating `latest` tags, unless
               # the caller holds them back
-              tags+=("-t" "${image}:latest-${FLAVOR}")
+              names+=(latest)
             fi
-            local sources=()
+            for name in "${names[@]}"; do
+              tags+=("-t" "${image}:${name}-${FLAVOR}")
+              if [ "${FLAVOR}" = "${DEFAULT_FLAVOR}" ]; then tags+=("-t" "${image}:${name}"); fi
+            done
             for digest in "${dir}"/*; do sources+=("${image}@sha256:$(basename "${digest}")"); done
             "${GITHUB_WORKSPACE}/scripts/ci/retry.sh" 3 "${PUSH_RETRY_DELAY}" \
               docker buildx imagetools create "${tags[@]}" "${sources[@]}"

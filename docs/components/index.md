@@ -47,10 +47,25 @@ export DISTRIB_FLAVOR="ubuntu26.04"
 
 | Image | Built from | Tags |
 | --- | --- | --- |
-| `ghcr.io/selkies-project/selkies/base` | [`addons/base`](https://github.com/selkies-project/selkies/tree/main/addons/base) | `main-${DISTRIB_FLAVOR}` for the newest commit, `${SELKIES_VERSION}-${DISTRIB_FLAVOR}` per release, `latest-${DISTRIB_FLAVOR}` for the newest release |
+| `ghcr.io/selkies-project/selkies/base` | [`addons/base`](https://github.com/selkies-project/selkies/tree/main/addons/base) | [below](#tags) |
 | `ghcr.io/selkies-project/selkies/desktop` | [`addons/desktop`](https://github.com/selkies-project/selkies/tree/main/addons/desktop) | the same |
 | `ghcr.io/selkies-project/selkies-egl-desktop`, `ghcr.io/selkies-project/selkies-glx-desktop` | [their repositories](kde-images.md) | `26.04`, `26.04-<build>`, `latest` |
 | `ghcr.io/selkies-project/selkies/coturn`, `ghcr.io/selkies-project/selkies/turn-rest` | [`addons/coturn`](https://github.com/selkies-project/selkies/tree/main/addons/coturn), [`addons/turn-rest`](https://github.com/selkies-project/selkies/tree/main/addons/turn-rest) | `main`, `${SELKIES_VERSION}`, `latest` |
+
+### Tags
+
+`base` and `desktop` are published with these tags, here for the release 2.4.0:
+
+| Tag | What it is |
+| --- | --- |
+| `2.4.0-ubuntu26.04`, `2.4.0-debiantrixie` | That release, on that distribution. **Pin one of these for what you build on** |
+| `latest-ubuntu26.04`, `latest-debiantrixie` | The newest release, moved with each one |
+| `main-ubuntu26.04`, `main-debiantrixie` | The newest commit of `main` that passed its checks |
+| `2.4.0`, `latest`, `main` | Other names of the `ubuntu26.04` images above, from 2.4.0 on |
+
+The package pages on GitHub also list versions without a tag. They are the parts of an image for each processor, which the tagged one points to, and nothing to pull by hand.
+
+The path has two segments after the organization's name, `selkies/desktop`: there is no `ghcr.io/selkies-project/selkies`. The images under `ghcr.io/selkies-project/selkies-vdi` are those of the former project and are not maintained.
 
 Every image is multi-architecture (`x86_64` and `aarch64`). When instructed to install [binfmt](https://github.com/tonistiigi/binfmt) for building the other architecture, use the following command with Docker®/Podman:
 

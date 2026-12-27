@@ -41,7 +41,9 @@ docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
     ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
-Open <https://localhost:8080>, accept the container's self-signed certificate, and log in as `ubuntu` with the password `mypasswd`; `-e PASSWD=` sets another, which it needs before anyone else can reach the session. [Getting Started](https://docs.selkies.io/start) has the commands for Intel, AMD, and NVIDIA GPUs and what each flag is for. The tag names the distribution inside the image, `ubuntu26.04` or `debiantrixie`, after `latest` for the newest release or `main` for the newest commit.
+Open <https://localhost:8080>, accept the container's self-signed certificate, and log in as `ubuntu` with the password `mypasswd`; `-e PASSWD=` sets another, which it needs before anyone else can reach the session. [Getting Started](https://docs.selkies.io/start) has the commands for Intel, AMD, and NVIDIA GPUs and what each flag is for.
+
+The image's path has two segments, `selkies/desktop`. Its tag is `latest` for the newest release, `main` for the newest commit, or a version, and then the distribution inside, `ubuntu26.04` or `debiantrixie`; pin `<version>-<distribution>` for what you build on. The images under `selkies-vdi` are those of the former project and are not maintained. [All the tags](https://docs.selkies.io/main/components#tags) are in the documentation.
 
 Other ways to run it:
 

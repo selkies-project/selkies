@@ -986,6 +986,75 @@ type GateCase = (
 
 const CANONICAL: &str = "selkies-project/selkies";
 
+/// What an image is tagged as, by the step that pushes its manifests: each flavor's own names,
+/// and those without a suffix for the default flavor alone.
+#[test]
+fn an_image_has_its_flavors_names_and_the_default_flavor_the_short_ones_too() {
+    let images = workflow("images.yaml");
+    let script = step_script(&images, "- name: Create and push the multi-arch manifests")
+        .expect("the step that pushes the manifests");
+    let default = images
+        .lines()
+        .find_map(|ln| ln.strip_prefix("  DEFAULT_FLAVOR: "))
+        .expect("the default flavor");
+    let work = scratch("tags");
+    std::fs::create_dir_all(work.join("bin")).expect("the scratch directory");
+    let docker = work.join("bin/docker");
+    std::fs::write(&docker, "#!/bin/sh\n").expect("the stand-in for docker");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&docker, mode).expect("its mode");
+    let path = std::env::var("PATH").unwrap_or_default();
+    let pushed = |prefix: &str, floating: &str, flavor: &str| -> Vec<String> {
+        let ran = Command::new("bash")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:{path}", work.join("bin").display()))
+            .env("GITHUB_WORKSPACE", repo())
+            .env("PUSH_RETRY_DELAY", "0")
+            .env("BASE_IMAGE_NAME", "base")
+            .env("IMAGE_NAME", "desktop")
+            .env("DEFAULT_FLAVOR", default)
+            .env("TAG_PREFIX", prefix)
+            .env("FLOATING_TAGS", floating)
+            .env("FLAVOR", flavor)
+            .output()
+            .expect("bash");
+        assert!(ran.status.success(), "{ran:?}");
+        String::from_utf8_lossy(&ran.stdout)
+            .lines()
+            .filter_map(|ln| ln.strip_prefix("pushed: "))
+            .flat_map(|tags| tags.split_whitespace().filter(|word| *word != "-t"))
+            .filter_map(|tag| tag.strip_prefix("desktop:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let suffixed = |names: &[&str], flavor: &str, short: bool| -> Vec<String> {
+        let own = |name: &&str| {
+            let mut tags = vec![format!("{name}-{flavor}")];
+            tags.extend(short.then(|| (*name).to_owned()));
+            tags
+        };
+        names.iter().flat_map(own).collect()
+    };
+    for (what, prefix, floating, names) in [
+        ("a push to main", "main", "true", &["main"][..]),
+        ("the latest release", "2.4.0", "true", &["2.4.0", "latest"]),
+        ("an older release made again", "2.3.1", "false", &["2.3.1"]),
+        ("a pre-release", "2.4.0rc1", "false", &["2.4.0rc1"]),
+    ] {
+        for (flavor, short) in [(default, true), ("another", false)] {
+            assert_eq!(
+                pushed(prefix, floating, flavor),
+                suffixed(names, flavor, short),
+                "{what}, {flavor}"
+            );
+        }
+    }
+    assert!(
+        images.contains(&format!("flavor: [{default}, ")),
+        "the default flavor is one that is published"
+    );
+}
+
 /// What a job's `needs:` line names.
 fn needs(source: &str, name: &str) -> Vec<String> {
     job(source, name)
