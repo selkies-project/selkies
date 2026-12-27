@@ -153,12 +153,13 @@ fn rule_for(rule: &INetFwRule, program: &str) -> windows::core::Result<Option<Ru
         if !named.is_empty() && !named.eq_ignore_ascii_case(program) {
             return Ok(None);
         }
-        // One for a service, or for an application out of the store, is not for this program.
+        // One for a service, or for an application out of the store, is not for this program. The rules of
+        // Windows 11 for such applications can lack the package's ID, but name the user whose it is.
         if !rule.ServiceName()?.is_empty() {
             return Ok(None);
         }
         if let Ok(rule) = rule.cast::<INetFwRule3>()
-            && !rule.LocalAppPackageId()?.is_empty()
+            && !(rule.LocalAppPackageId()?.is_empty() && rule.LocalUserOwner()?.is_empty())
         {
             return Ok(None);
         }
@@ -263,6 +264,8 @@ pub async fn watch(ports: Vec<u16>) {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule;
+
     use super::*;
 
     const HOME: Network = Network {
@@ -340,6 +343,22 @@ mod tests {
         }
         let refused = [rule(false, i32::MAX, "8080")];
         assert!(refusal(Network { open: true, ..CAFE }, &refused, 8080).is_some());
+    }
+
+    #[test]
+    fn a_rule_for_an_application_out_of_the_store_is_not_the_servers() {
+        let _com = Com::start().unwrap();
+        // SAFETY: COM is started on this thread, and the rule is one of its own, in no list of Windows.
+        unsafe {
+            let rule: INetFwRule3 =
+                CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER).unwrap();
+            rule.SetDirection(NET_FW_RULE_DIR_IN).unwrap();
+            rule.SetEnabled(VARIANT_BOOL::from(true)).unwrap();
+            let read = || rule_for(&rule.cast().unwrap(), "selkies.exe").unwrap();
+            assert!(read().is_some_and(|rule| rule.lets_in), "for every program");
+            rule.SetLocalUserOwner(&BSTR::from("S-1-5-32-545")).unwrap();
+            assert!(read().is_none(), "for a user's application");
+        }
     }
 
     /// The rules are read to their end. What they say is the machine's.
