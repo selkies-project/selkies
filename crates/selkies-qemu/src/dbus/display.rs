@@ -17,6 +17,8 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use rustix::fs::{SeekFrom, seek};
+
 use crate::event::{
     DisplayEvent, DisplaySender, MAX_DISPLAY_SIDE, is_native_shm_format, is_supported_inline_format,
 };
@@ -274,9 +276,11 @@ impl DisplayListener {
         if stride == 0 {
             return Err(ListenerError::failed("DMA-BUF stride is zero"));
         }
+        let fds = vec![OwnedFd::from(dmabuf)];
+        validate_planes(&fds, &[0], &[stride], height).map_err(ListenerError::failed)?;
         let event = DisplayEvent::ScanoutDmabuf {
             console: self.console,
-            fds: vec![OwnedFd::from(dmabuf)],
+            fds,
             offsets: vec![0],
             strides: vec![stride],
             x: 0,
@@ -481,7 +485,8 @@ impl Dmabuf2Listener {
                 "DMA-BUF crop {x},{y} {width}x{height} exceeds backing {backing_width}x{backing_height}"
             )));
         }
-        let fds = dmabuf.into_iter().map(OwnedFd::from).collect();
+        let fds: Vec<_> = dmabuf.into_iter().map(OwnedFd::from).collect();
+        validate_planes(&fds, &offset, &stride, backing_height).map_err(ListenerError::failed)?;
         if self.sender.push(DisplayEvent::ScanoutDmabuf {
             console: self.console,
             fds,
@@ -613,6 +618,31 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the planes of a DMA-BUF lie within it, the first with all its rows and the others, which
+/// may have fewer, with one. A compositor ends the connection over one that does not, and the
+/// session with it. A descriptor that does not tell its size is left to the import.
+fn validate_planes(
+    fds: &[OwnedFd],
+    offsets: &[u32],
+    strides: &[u32],
+    height: u32,
+) -> Result<(), String> {
+    for (plane, ((fd, &offset), &stride)) in fds.iter().zip(offsets).zip(strides).enumerate() {
+        let Ok(size) = seek(fd, SeekFrom::End(0)) else {
+            continue;
+        };
+        let _ = seek(fd, SeekFrom::Start(0));
+        let rows = if plane == 0 { height } else { 1 };
+        let end = u64::from(offset) + u64::from(stride) * u64::from(rows);
+        if end > size || end > u64::from(u32::MAX) {
+            return Err(format!(
+                "DMA-BUF plane {plane} needs {end} bytes, its buffer has {size}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_stride(width: u32, stride: u32) -> Result<(), String> {
     let minimum = u64::from(width) * 4;
     if u64::from(stride) < minimum {
@@ -679,6 +709,27 @@ mod tests {
     use super::*;
     use crate::event::PIXMAN_X8R8G8B8;
     use std::io::Write;
+
+    #[test]
+    fn a_gpu_buffer_smaller_than_its_planes_is_refused() {
+        let buffer = |bytes| {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(bytes).unwrap();
+            OwnedFd::from(file)
+        };
+        let whole = |fds: &[OwnedFd], offsets: &[u32], strides: &[u32], height| {
+            validate_planes(fds, offsets, strides, height).is_ok()
+        };
+        let one = [buffer(8192)];
+        assert!(whole(&one, &[0], &[256], 32));
+        assert!(!whole(&one, &[1], &[256], 32));
+        assert!(!whole(&one, &[0], &[256], 33));
+        assert!(!whole(&one, &[u32::MAX], &[u32::MAX], 16_384));
+        // The second plane has fewer rows than the first, and its size does not say how many.
+        let two = [buffer(8192), buffer(300)];
+        assert!(whole(&two, &[0, 44], &[256, 256], 32));
+        assert!(!whole(&two, &[0, 45], &[256, 256], 32));
+    }
 
     #[test]
     fn shared_scanout_checks_format_stride_and_file_bounds() {
