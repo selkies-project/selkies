@@ -1918,10 +1918,9 @@ impl FrontController {
     fn ask_about(&mut self, question: CertificateQuestion) {
         let why = question.certificate.to_string();
         log::warn!(target: "front", "{why}");
-        eprintln!(
-            "{why}\nTo trust it, pass --fingerprint {}",
-            question.certificate.fingerprint
-        );
+        let known = &question.certificate.fingerprint;
+        let says = format!("{why}\nTo trust it, pass --fingerprint {known}\n");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), says.as_bytes());
         self.mode = FrontMode::Error(why);
         self.certificate_question = Some(question);
         self.ui.mark_dirty();

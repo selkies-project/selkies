@@ -31,9 +31,9 @@ const FILE_BYTES: usize = 4 << 20;
 static FILE: Mutex<Option<(File, usize)>> = Mutex::new(None);
 
 /// Writes a line to the standard error stream and the file. A line that finds no place in either
-/// is lost: the log never ends the program.
+/// is lost: the log never ends the program, not where nobody reads the stream any more either.
 fn write_line(line: &str) {
-    eprintln!("{line}");
+    let _ = writeln!(std::io::stderr(), "{line}");
     let mut file = FILE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((file, left)) = file.as_mut()
         && line.len() < *left
