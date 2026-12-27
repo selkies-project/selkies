@@ -60,9 +60,29 @@ pub fn local_name(remote: &str) -> String {
         "download".to_owned()
     } else if is_device(kept) {
         format!("_{kept}")
+    } else if cfg!(windows) && is_acted_on(kept) {
+        format!("{kept}.download")
     } else {
         kept.to_owned()
     }
+}
+
+/// Whether Explorer reads a file of this name as soon as its folder is shown, and fetches the icon it
+/// names from any computer, which is told the user's login by that. A browser renames them too.
+fn is_acted_on(name: &str) -> bool {
+    const KINDS: [&str; 9] = [
+        "desktop.ini",
+        ".lnk",
+        ".local",
+        ".scf",
+        ".url",
+        ".library-ms",
+        ".search-ms",
+        ".searchconnector-ms",
+        ".theme",
+    ];
+    let name = name.to_ascii_lowercase();
+    KINDS.iter().any(|kind| name.ends_with(kind))
 }
 
 /// The beginning of `text` in whole characters, at most `most` bytes of it.
@@ -428,6 +448,24 @@ mod tests {
             assert_eq!(local_name(name), name);
         }
         assert_eq!(local_name(&"한".repeat(300)).len(), 198);
+    }
+
+    #[test]
+    fn a_file_explorer_reads_by_itself_is_known_by_its_name() {
+        for name in [
+            "a.lnk",
+            "Bill.pdf.URL",
+            "x.SCF",
+            "Desktop.ini",
+            "a.library-ms",
+        ] {
+            assert!(is_acted_on(name), "{name}");
+            let kept = local_name(name);
+            assert_eq!(kept.ends_with(".download"), cfg!(windows), "{kept}");
+        }
+        for name in ["bill.pdf", "lnk", "url.txt", "a.lnk.txt", "setup.ini"] {
+            assert!(!is_acted_on(name), "{name}");
+        }
     }
 
     #[test]
