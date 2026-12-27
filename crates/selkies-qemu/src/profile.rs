@@ -16,6 +16,7 @@
 //! server.
 
 use std::fmt::Write as _;
+use std::io::ErrorKind;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -114,14 +115,11 @@ pub async fn resolve_capabilities(
     let probe = dbus::probe(transport, request.wait_for_qemu, request.consoles, shutdown).await?;
 
     let pulse_ok = if request.audio_mode == AudioMode::Pulse && probe.has_audio {
-        let reachable = pulse_server_reachable(request.pulse_server.as_deref()).await;
-        if !reachable {
-            warn!(
-                target: "audio",
-                "QEMU exposes D-Bus audio but no PulseAudio/PipeWire-Pulse server answered pactl info; disabling audio in generated Selkies env"
-            );
+        let missing = missing_for_sound(request.pulse_server.as_deref()).await;
+        if let Some(missing) = missing {
+            warn!(target: "audio", "the guest's sound is not played: {missing}");
         }
-        reachable
+        missing.is_none()
     } else {
         false
     };
@@ -183,9 +181,9 @@ pub async fn resolve_capabilities(
     })
 }
 
-/// Checks whether a PulseAudio or PipeWire-Pulse server responds to `pactl info` within a short
-/// bound.
-async fn pulse_server_reachable(pulse_server: Option<&str>) -> bool {
+/// What the guest's sound lacks to be played: `pactl`, which comes with `pacat`, or a PulseAudio or
+/// PipeWire-Pulse server that answers it within a short bound.
+async fn missing_for_sound(pulse_server: Option<&str>) -> Option<&'static str> {
     let mut command = Command::new("pactl");
     command
         .arg("info")
@@ -196,10 +194,13 @@ async fn pulse_server_reachable(pulse_server: Option<&str>) -> bool {
     if let Some(server) = pulse_server {
         command.env("PULSE_SERVER", server);
     }
-    matches!(
-        timeout(PULSE_PROBE_TIMEOUT, command.status()).await,
-        Ok(Ok(status)) if status.success()
-    )
+    match timeout(PULSE_PROBE_TIMEOUT, command.status()).await {
+        Ok(Ok(status)) if status.success() => None,
+        Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {
+            Some("pactl and pacat are not installed (Debian has them in pulseaudio-utils)")
+        }
+        _ => Some("no PulseAudio or PipeWire-Pulse server answers"),
+    }
 }
 
 /// Produces the exact `(KEY, VALUE)` pairs for running `selkies --wayland` in front of a QEMU VM.
@@ -331,6 +332,12 @@ pub fn render_selkies_env(caps: &DetectedCapabilities, format: EnvFormat) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sound_without_a_server_says_what_it_lacks() {
+        let missing = missing_for_sound(Some("unix:/nonexistent/pulse")).await;
+        assert!(missing.is_some());
+    }
 
     #[test]
     fn minimal_vm_profile_prunes_all_nonfunctional_controls() {
