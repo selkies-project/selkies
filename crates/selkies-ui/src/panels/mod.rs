@@ -193,7 +193,7 @@ impl<'a> Make<'a> {
             let shown = tools.into_iter().map(|one| tool(one, least)).collect();
             Node::group(format!("tools:{card}:{name}"), shown)
         };
-        let rows = [row("short", short, 64.0), row("long", long, 120.0)];
+        let rows = [row("short", short, 48.0), row("long", long, 120.0)];
         let mut rows: Vec<Node> = rows
             .into_iter()
             .filter(|row| !row.children.is_empty())

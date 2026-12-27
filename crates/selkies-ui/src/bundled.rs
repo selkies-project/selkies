@@ -50,6 +50,25 @@ impl Cut {
     }
 }
 
+/// A letter as it stands in text from the right: what opens there closes here.
+const fn mirrored(c: char) -> char {
+    match c {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '«' => '»',
+        '»' => '«',
+        '‹' => '›',
+        '›' => '‹',
+        other => other,
+    }
+}
+
 /// The fonts the interface carries: the marks and prompts, and in a native build a Latin, Greek,
 /// and Cyrillic text face for a device that has none.
 pub struct Bundled {
@@ -131,7 +150,7 @@ impl Type for Bundled {
         let mut drawn = Vec::new();
         let mut pen = 0.0;
         let letters: Vec<char> = if from_right {
-            text.chars().rev().collect()
+            text.chars().rev().map(mirrored).collect()
         } else {
             text.chars().collect()
         };

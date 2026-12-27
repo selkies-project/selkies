@@ -699,6 +699,11 @@ impl SelkiesUi {
                 self.metrics = sane(*metrics);
                 self.state.device.touch |= self.metrics.touch;
                 self.dirty = true;
+                // A phone's keyboard takes the lower half, where the field may be.
+                if let Some(written) = self.state.editing.as_ref().map(|e| e.id.clone()) {
+                    self.rebuild();
+                    self.focus_on(written);
+                }
                 Vec::new()
             }
             UiInput::PointerMove { x, y } => return self.pointer_move(*x, *y),

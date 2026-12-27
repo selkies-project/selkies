@@ -11,6 +11,7 @@
  * @module
  */
 import { snapshotMeters, snapshotRows, snapshotTiles, type Snapshot } from '@/panels/stats-data';
+import { t } from '@/i18n';
 import { numberOr } from '../../../selkies-web-core/lib/narrow.ts';
 import type { WasmEvent, WasmTold } from './wasm-bridge';
 
@@ -43,7 +44,7 @@ export function figureEvents(): WasmEvent[] {
     key: row.key, name: '', value: row.value, detail: row.reason || row.detail, good: GOOD[row.status] ?? null, share: null,
   }));
   const tiles: WasmTold[] = snapshotTiles(snapshot).map((tile) => ({
-    key: tile.key, name: tile.label, value: tile.value, detail: tile.detail, good: tile.warn ? false : null, share: null,
+    key: tile.key, name: t(`sections.stats.tiles.${tile.key}`, tile.label), value: tile.value, detail: tile.detail, good: tile.warn ? false : null, share: null,
   }));
   const meters: WasmTold[] = snapshotMeters(snapshot).map((meter) => ({
     key: meter.key, name: '', value: meter.text, detail: meter.detail, good: null, share: meter.percent / 100,

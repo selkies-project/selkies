@@ -302,6 +302,21 @@ impl<'a> Flow<'a> {
                     self.words(&node.name, body) + room(38.0)
                 }
             }
+            What::Pick { sub, .. } => {
+                let mark = if node.icon.is_empty() { 24.0 } else { 52.0 };
+                let name = self.words(&node.name, self.look.body());
+                let about = font::measure_text(Face::Regular, self.look.small(), sub).0;
+                name.max(about) + self.look.px(mark)
+            }
+            What::Meter { value, .. } => {
+                let small = self.look.small();
+                let name = font::measure_text(Face::Regular, small, &node.name).0;
+                name + font::measure_text(Face::MonoBold, small, value).0 + self.look.gap()
+            }
+            What::Figure { .. } => {
+                let name = self.look.case(&node.name);
+                font::measure_text(Face::Regular, self.look.small(), &name).0 + self.look.px(20.0)
+            }
             _ => 0.0,
         };
         self.look.px(least).max(words)
@@ -400,6 +415,43 @@ impl<'a> Flow<'a> {
         heights + gap * rows.len().saturating_sub(1) as f32
     }
 
+    /// How wide each node of a row is: tabs have the room of their names, and all else shares alike.
+    fn widths(&self, nodes: &[Node], row: &Row) -> Vec<f32> {
+        let nodes = &nodes[row.from..row.to];
+        let alike = vec![row.width; nodes.len()];
+        if !nodes
+            .iter()
+            .all(|node| matches!(node.what, What::Tab { .. }))
+        {
+            return alike;
+        }
+        let marked = self.look.marked_tabs || row.width < self.look.px(84.0);
+        let size = if marked {
+            self.look.px(11.0)
+        } else {
+            self.look.body()
+        };
+        let names = nodes.iter().map(|node| self.words(&node.name, size) + 8.0);
+        let names: Vec<f32> = names.collect();
+        let spare =
+            (row.width * nodes.len() as f32 - names.iter().sum::<f32>()) / nodes.len() as f32;
+        if spare < 0.0 || names.iter().all(|name| *name <= row.width) {
+            return alike;
+        }
+        names.into_iter().map(|name| name + spare).collect()
+    }
+
+    /// Whether a figure has no room on the line of its name.
+    pub(crate) fn is_folded(look: &Look, node: &Node, width: f32) -> bool {
+        let What::Line { value, good } = &node.what else {
+            return false;
+        };
+        let mark = if good.is_some() { look.px(14.0) } else { 0.0 };
+        let name = font::measure_text(Face::Regular, look.body(), &node.name).0;
+        let value = font::measure_text(Face::Mono, look.body(), value).0;
+        name + value + look.gap() + mark > width
+    }
+
     /// The height of a row: that of its tallest.
     fn row_height(&self, nodes: &[Node], row: &Row) -> f32 {
         nodes[row.from..row.to]
@@ -448,6 +500,7 @@ impl<'a> Flow<'a> {
         let gap = self.gap_between(&nodes);
         let rows = self.rows(&nodes, width);
         let mut top = y;
+        let widths: Vec<_> = rows.iter().map(|row| self.widths(&nodes, row)).collect();
         let mut nodes = nodes.into_iter();
         let heights: Vec<f32> = rows
             .iter()
@@ -462,12 +515,11 @@ impl<'a> Flow<'a> {
                 )
             })
             .collect();
-        for (row, height) in rows.iter().zip(heights) {
-            for at in 0..row.to - row.from {
-                if let Some(node) = nodes.next() {
-                    let left = x + (row.width + self.look.gap()) * at as f32;
-                    self.place(node, [left, top, row.width, height]);
-                }
+        for ((row, height), widths) in rows.iter().zip(heights).zip(widths) {
+            let mut left = x;
+            for (node, wide) in nodes.by_ref().take(row.to - row.from).zip(widths) {
+                self.place(node, [left, top, wide, height]);
+                left += wide + self.look.gap();
             }
             top += height + gap;
         }
@@ -598,6 +650,7 @@ impl<'a> Flow<'a> {
                 lines(face, size, &node.name, width, prose.lines()).len() as f32 * size * 1.4
             }
             What::Figure { .. } => look.px(48.0),
+            What::Line { .. } if Self::is_folded(look, node, width) => look.px(46.0),
             What::Line { .. } => look.px(26.0),
             What::Meter { .. } => look.px(38.0),
             What::Graph { .. } => look.px(76.0),
@@ -673,6 +726,14 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// How wide a button at the end of a row is.
+    fn beside_a_row(&self, button: &Node) -> f32 {
+        self.look.px(match button.width {
+            Width::Own(wide) => wide,
+            _ => 112.0,
+        })
+    }
+
     /// Places a node, and what is in it, in `rect`.
     pub fn place(&mut self, mut node: Node, rect: Rect) {
         let look = self.look;
@@ -682,6 +743,11 @@ impl<'a> Flow<'a> {
         if matches!(node.what, What::Status { .. }) {
             // The painter does not see what stands beside the words.
             node.width = Width::Own(self.room_for_words(&node, w));
+        }
+        if matches!(node.what, What::Item { tile: false, .. }) {
+            // Nor how much of a row its buttons take.
+            let taken = |child| self.beside_a_row(child) + look.gap();
+            node.width = Width::Own(node.children.iter().map(taken).sum());
         }
         let children = if keep {
             Vec::new()
@@ -745,13 +811,15 @@ impl<'a> Flow<'a> {
                 self.stack(children, x + inset, y + h - own - inset, w - inset * 2.0);
             }
             What::Item { .. } if !children.is_empty() => {
-                let each = look.px(112.0);
                 let height = look.control().min(h - look.px(8.0));
-                let mut left =
-                    x + w - look.px(8.0) - (each + look.gap()) * children.len() as f32 + look.gap();
-                for child in children {
-                    self.place(child, [left, y + (h - height) * 0.5, each, height]);
-                    left += each + look.gap();
+                let end = x + w - look.px(8.0);
+                let wide = |child| self.beside_a_row(child);
+                let widths: Vec<f32> = children.iter().map(wide).collect();
+                let all: f32 = widths.iter().map(|wide| wide + look.gap()).sum();
+                let mut left = end + look.gap() - all;
+                for (child, wide) in children.into_iter().zip(widths) {
+                    self.place(child, [left, y + (h - height) * 0.5, wide, height]);
+                    left += wide + look.gap();
                 }
             }
             _ => {

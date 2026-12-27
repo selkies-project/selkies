@@ -102,7 +102,9 @@ export class FieldInput {
       font: `${next.touch ? Math.max(16, next.size) : next.size}px${next.lines > 1 ? '/1.4' : ''} system-ui, sans-serif`,
       color: next.ink, caretColor: next.ink,
     });
-    element.dir = next.right_to_left ? 'rtl' : 'auto';
+    // An address is read from the left wherever it stands.
+    element.dir = 'auto';
+    element.style.textAlign = next.right_to_left ? 'right' : '';
     element.setAttribute('aria-label', next.name);
     element.placeholder = '';
     if (other && element instanceof HTMLInputElement) element.type = next.secret ? 'password' : 'text';
