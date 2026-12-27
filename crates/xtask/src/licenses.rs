@@ -268,6 +268,11 @@ const ROLES: &[Role] = &[
         notes: "",
     },
     Role {
+        crates: &["rmcp"],
+        how: "the Model Context Protocol, over which agents reach Pelorus's tools",
+        notes: "",
+    },
+    Role {
         crates: &[
             "rustls",
             "tokio-rustls",

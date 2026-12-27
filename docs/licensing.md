@@ -63,6 +63,7 @@ dependency of the workspace's crates, by what it does:
 | `rtc-crypto`, `rtc-dtls`, `rtc-ice`, `rtc-mdns`, `rtc-sctp`, `rtc-sdp`, `rtc-shared`, `rtc-srtp`, `rtc-stun`, `rtc-turn`, `sansio` | Apache-2.0 OR MIT | permissive | the [webrtc-rs](https://github.com/webrtc-rs/rtc) protocol crates `selkies-rtc` is built over | `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` vendored (below) |
 | `tokio`, `tokio-util`, `futures`, `async-trait`, `bytes` | MIT; Apache-2.0 OR MIT | permissive | async runtime |  |
 | `axum`, `matchit`, `tokio-websockets`, `hyper`, `hyper-util`, `tower`, `tower-http`, `http`, `http-body-util` | MIT; BSD-3-Clause AND MIT; Apache-2.0 OR MIT | permissive | HTTP and WebSocket server |  |
+| `rmcp` | Apache-2.0 | permissive | the Model Context Protocol, over which agents reach Pelorus's tools |  |
 | `rustls`, `tokio-rustls`, `hyper-rustls`, `rustls-native-certs` | Apache-2.0 OR ISC OR MIT; Apache-2.0 OR MIT | permissive | HTTPS, TLS to TURN servers, and the outgoing requests of the TURN REST and Cloudflare sources | cryptography from `aws-lc-rs` |
 | `quinn`, `quinn-proto`, `web-transport-proto` | Apache-2.0 OR MIT | permissive | WebTransport: QUIC, and the HTTP/3 session over it | cryptography from `aws-lc-rs` |
 | `rcgen` | Apache-2.0 OR MIT | permissive | self-signed certificates |  |
@@ -126,7 +127,7 @@ Most crates in either graph, the dependencies of pixelflux and pcmflux included,
 | --- | --- | --- |
 | (Apache-2.0 OR ISC) AND ISC | permissive | `aws-lc-rs` |
 | (Apache-2.0 OR MIT) AND BSD-3-Clause | permissive | `encoding_rs` |
-| (Apache-2.0 OR MIT) AND Unicode-3.0 | permissive | `unicode-ident` |
+| (Apache-2.0 OR MIT) AND Unicode-3.0 | permissive | `unicode-ident`, `unicode-normalization` |
 | Apache-2.0 AND (Apache-2.0 OR ISC) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) AND BSD-3-Clause AND ISC AND MIT | permissive | `aws-lc-sys` |
 | Apache-2.0 AND ISC | permissive | `ring` |
 | BSD-2-Clause | permissive | `arrayref`, `av1-grain`, `openh264`, `openh264-sys2`, `rav1e`, `v_frame` |
