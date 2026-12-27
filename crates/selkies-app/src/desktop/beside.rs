@@ -19,6 +19,27 @@ use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
 use super::*;
 
+/// A chord of the program's own that a window of a further display has too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chord {
+    /// That window fills the screen, or stands on it again.
+    Fill,
+    /// The controls open, which are in the first window.
+    Controls,
+}
+
+/// The chord that `key` makes with what is `held`.
+fn chord(key: PhysicalKey, held: ModifierMask) -> Option<Chord> {
+    if !(held.ctrl && held.shift) || held.alt {
+        return None;
+    }
+    match key {
+        PhysicalKey::Code(WinitKeyCode::KeyF) => Some(Chord::Fill),
+        PhysicalKey::Code(WinitKeyCode::KeyM) => Some(Chord::Controls),
+        _ => None,
+    }
+}
+
 /// A monitor's place among the monitors: its corner and its size.
 type Monitor = ((i32, i32), (u32, u32));
 
@@ -65,6 +86,58 @@ fn corner_and_size(monitor: &MonitorHandle) -> Monitor {
 }
 
 impl DesktopApp {
+    /// Takes a chord of the program's own in the window of a further display; whether it was one.
+    pub(super) fn own_key_beside(
+        &mut self,
+        id: WindowId,
+        event: &KeyEvent,
+        held: ModifierMask,
+    ) -> bool {
+        if event.state != ElementState::Pressed || !self.chords() {
+            return false;
+        }
+        let chord = chord(event.physical_key, held);
+        let chord = chord.filter(|chord| *chord != Chord::Fill || !self.seamless_overlay);
+        let (Some(chord), Some(sec)) = (chord, self.secondaries.get_mut(&id)) else {
+            return false;
+        };
+        if event.repeat {
+            return true;
+        }
+        // The other keys of the chord are down in the session, which the change forgets.
+        self.keys.clear();
+        self.front
+            .tell(&sec.id, &sec.display, encoder::key_release_all());
+        match chord {
+            Chord::Fill => {
+                let whole = sec.window.fullscreen().is_none();
+                let to = whole.then_some(Fullscreen::Borderless(None));
+                sec.window.set_fullscreen(to);
+                sec.chrome.fullscreen = whole;
+                sec.window.request_redraw();
+            }
+            Chord::Controls => {
+                if !self.front.ui.state.dashboard_open
+                    && let Some(key) = map_winit_key_to_ui(&event.logical_key)
+                {
+                    let mods = UiModifiers {
+                        ctrl: held.ctrl,
+                        shift: held.shift,
+                        alt: held.alt,
+                        meta: held.meta,
+                    };
+                    self.front.handle_ui_input(&UiInput::KeyPress { key, mods });
+                }
+                if let Some(primary) = self.primary.as_ref() {
+                    primary.window.set_minimized(false);
+                    primary.window.focus_window();
+                    primary.window.request_redraw();
+                }
+            }
+        }
+        true
+    }
+
     /// `attrs` for the window of a display on `side` of the primary, and the side it comes to stand
     /// on. That is the one asked for where a Wayland desktop puts the window, as nobody is told where.
     pub(super) fn beside_the_primary(
@@ -121,6 +194,28 @@ impl SecondaryWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_further_window_has_the_chords_of_the_controls_and_the_whole_screen() {
+        let held = |ctrl, shift, alt| ModifierMask {
+            ctrl,
+            shift,
+            alt,
+            meta: false,
+        };
+        let [m, f, x] = [WinitKeyCode::KeyM, WinitKeyCode::KeyF, WinitKeyCode::KeyX];
+        let of = |key, held| chord(PhysicalKey::Code(key), held);
+        assert_eq!(of(m, held(true, true, false)), Some(Chord::Controls));
+        assert_eq!(of(f, held(true, true, false)), Some(Chord::Fill));
+        assert_eq!(of(x, held(true, true, false)), None);
+        for other in [
+            held(true, false, false),
+            held(false, true, false),
+            held(true, true, true),
+        ] {
+            assert_eq!(of(m, other), None, "it is the session's");
+        }
+    }
 
     #[test]
     fn a_display_counts_as_on_the_side_its_monitor_is_on() {

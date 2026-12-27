@@ -2519,6 +2519,12 @@ impl DesktopApp {
             return;
         };
         let modifiers = modifier_mask_from_winit(sec.modifiers, event.physical_key, event.state);
+        if self.own_key_beside(win_id, event, modifiers) {
+            return;
+        }
+        let Some(sec) = self.secondaries.get_mut(&win_id) else {
+            return;
+        };
         match self.keys.change(event, modifiers, &mut self.front.grab) {
             Does::Grab {
                 grabbed,
