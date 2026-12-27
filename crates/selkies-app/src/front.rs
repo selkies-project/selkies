@@ -4046,7 +4046,14 @@ impl FrontController {
             }
             SessionUpdate::CursorUpdate(cursor) => {
                 match parse_remote_cursor_update(&cursor) {
-                    Ok(update) => {
+                    Ok(mut update) => {
+                        // Its picture is kept by the number its server gives it, and shown again for
+                        // that number: in another session it is another's.
+                        if let RemoteCursorUpdate::Custom { handle, .. } = &mut update
+                            && *handle != 0
+                        {
+                            *handle = (self.next_session_id << 32) | (*handle & 0xffff_ffff);
+                        }
                         self.keep_cursor(&update);
                         self.pending_actions
                             .push(WindowAction::SetRemoteCursor(update));
@@ -5998,6 +6005,32 @@ mod tests {
                 return request;
             }
         }
+    }
+
+    #[test]
+    fn a_cursor_a_server_numbers_is_no_other_servers() {
+        let mut desk = heard::tests::Desk::new("cursors");
+        let front = &mut desk.front;
+        let png = encode_test_png(1, 1, PngColorType::Rgba, &[0; 4]);
+        let cursor = json!({"curdata": BASE64_STANDARD.encode(&png), "handle": 7}).to_string();
+        let mut numbers = Vec::new();
+        for address in ["https://127.0.0.1:9", "https://127.0.0.1:10"] {
+            front.connect_direct(ClientConfig::new(address));
+            for _ in 0..2 {
+                front.drain_window_actions();
+                front.apply_session_update(SessionUpdate::CursorUpdate(cursor.clone().into()));
+                let shown = front.drain_window_actions().pop();
+                let Some(WindowAction::SetRemoteCursor(RemoteCursorUpdate::Custom {
+                    handle, ..
+                })) = shown
+                else {
+                    panic!("no cursor");
+                };
+                numbers.push(handle);
+            }
+        }
+        assert!(numbers[0] == numbers[1] && numbers[2] == numbers[3]);
+        assert_ne!(numbers[0], numbers[2], "the first one's picture would show");
     }
 
     #[test]
