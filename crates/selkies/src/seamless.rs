@@ -647,6 +647,33 @@ impl Drop for Feed {
     }
 }
 
+/// How long a frame waits for its mask from the window manager.
+const MASK_WAIT: Duration = Duration::from_millis(4);
+
+/// The masks of a capture that attaches none, asked of the window manager one at a time.
+///
+/// It answers within a fraction of a millisecond, and in two seconds at worst, while the frames
+/// of everybody who watches the display stand behind the one that waits. So a frame waits only
+/// [`MASK_WAIT`] and then goes without, by which a client keeps the mask it has, and the answer
+/// goes with the next frame after it.
+#[derive(Default)]
+pub(crate) struct AskedMasks(Option<tokio::task::JoinHandle<Option<bytes::Bytes>>>);
+
+impl AskedMasks {
+    /// The mask for the next frame. `ask` blocks; it is called unless an answer is still due.
+    pub(crate) async fn next(
+        &mut self,
+        ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
+    ) -> Option<bytes::Bytes> {
+        let asked = self
+            .0
+            .get_or_insert_with(|| tokio::task::spawn_blocking(ask));
+        let mask = tokio::time::timeout(MASK_WAIT, asked).await.ok()?;
+        self.0 = None;
+        mask.ok().flatten()
+    }
+}
+
 /// Computes a fallback Y-X banded chop mask for `display_id` from [`crate::wm::desktop_view`]
 /// when the capture backend (such as X11) does not attach one atomically inside `pixelflux`.
 pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
@@ -865,6 +892,43 @@ mod tests {
         let mut windows: Vec<_> = scene.windows.values().collect();
         windows.sort_by_key(|w| w.z_order);
         windows.iter().map(|w| w.id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_window_manager_that_is_slow_holds_up_no_frame() {
+        let mask = bytes::Bytes::from_static(b"mask");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let mut masks = AskedMasks::default();
+        let slow = {
+            let mask = mask.clone();
+            move || {
+                wait.recv().ok()?;
+                Some(mask)
+            }
+        };
+        let begun = std::time::Instant::now();
+        assert_eq!(masks.next(slow).await, None);
+        for _ in 0..20 {
+            let again = masks.next(|| unreachable!("one question at a time"));
+            assert_eq!(again.await, None);
+        }
+        assert!(begun.elapsed() < Duration::from_secs(1));
+        go.send(()).unwrap();
+        let mut late = None;
+        while late.is_none() {
+            late = masks.next(|| None).await;
+        }
+        assert_eq!(late, Some(mask.clone()));
+        let now = {
+            let mask = mask.clone();
+            move || Some(mask)
+        };
+        let mut masks = AskedMasks::default();
+        let mut at_once = masks.next(now).await;
+        while at_once.is_none() {
+            at_once = masks.next(|| None).await;
+        }
+        assert_eq!(at_once, Some(mask));
     }
 
     #[test]

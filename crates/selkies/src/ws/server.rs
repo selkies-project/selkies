@@ -3818,6 +3818,7 @@ impl WsService {
         display_id: String,
         mut rx: broadcast::Receiver<Arc<FrameBatch>>,
     ) {
+        let mut masks = crate::seamless::AskedMasks::default();
         loop {
             let batch = match rx.recv().await {
                 Ok(batch) => batch,
@@ -3851,22 +3852,22 @@ impl WsService {
                 continue;
             }
             self.reg.lock().framed.insert(display_id.clone());
-            let batch_chop = batch
-                .chop
-                .as_ref()
-                .map(|c| shared_bytes(c.clone()))
-                .or_else(|| {
-                    let any_chop = {
-                        let reg = self.reg.lock();
-                        reg.streams_to(&display_id)
-                            .into_iter()
-                            .filter_map(|id| reg.clients.get(&id))
-                            .any(|c| c.wants_chop())
-                    };
-                    any_chop
-                        .then(|| crate::seamless::display_chop(&display_id))
-                        .flatten()
-                });
+            let wants_chop = || {
+                let reg = self.reg.lock();
+                reg.streams_to(&display_id)
+                    .into_iter()
+                    .filter_map(|id| reg.clients.get(&id))
+                    .any(|c| c.wants_chop())
+            };
+            let batch_chop = match &batch.chop {
+                Some(chop) => Some(shared_bytes(chop.clone())),
+                None if wants_chop() => {
+                    let display = display_id.clone();
+                    let ask = move || crate::seamless::display_chop(&display);
+                    masks.next(ask).await
+                }
+                None => None,
+            };
             for frame in &batch.frames {
                 if frame.data.is_empty() {
                     continue;
