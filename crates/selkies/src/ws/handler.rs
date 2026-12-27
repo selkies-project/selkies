@@ -1147,10 +1147,24 @@ impl Connection {
         self.kill_superseded(&display_id).await;
         self.seat(&display_id, &parsed).await;
         if display_id == PRIMARY_DISPLAY {
-            let mut reg = service.reg.lock();
-            if let Some(audio) = reg.beside_audio.remove(&id) {
+            let told = {
+                let mut reg = service.reg.lock();
                 // Owning the display, its own audio is the session's now.
-                reg.session_audio = Some(audio);
+                let own = reg.beside_audio.remove(&id);
+                own.filter(|own| reg.session_audio.replace(*own) != Some(*own))
+                    .map(|own| {
+                        let others = reg.clients.values();
+                        let others = others.filter(|c| c.id != id && !reg.is_beside(c.id));
+                        (own, others.cloned().collect::<Vec<_>>())
+                    })
+            };
+            if let Some((own, others)) = told {
+                let word = if own {
+                    "AUDIO_STARTED"
+                } else {
+                    "AUDIO_STOPPED"
+                };
+                service.tell(&others, word).await;
             }
         }
         let initial = !self.initial_settings_processed;
@@ -1598,7 +1612,8 @@ impl Connection {
 
     /// `START_AUDIO`, its own task after the first controller's settings: a start the sound
     /// server is slow to answer holds up the audio alone. A page beside the owner starts its own
-    /// audio; the owner's starts its own and the viewers'. A re-request supersedes a pending one.
+    /// audio, and so does one that asks before its `SETTINGS` seat it; the owner's starts its own
+    /// and the viewers'. A re-request supersedes a pending one.
     fn handle_start_audio(&mut self) {
         if let Some(task) = self.start_audio_task.take() {
             task.abort();
@@ -1617,7 +1632,7 @@ impl Connection {
             }
             let told = {
                 let mut reg = service.reg.lock();
-                if reg.is_beside(client.id) {
+                if reg.keeps_own_audio(&client) {
                     reg.beside_audio.insert(client.id, true);
                     vec![client.clone()]
                 } else {
@@ -1641,7 +1656,7 @@ impl Connection {
         tokio::spawn(async move {
             let told = {
                 let mut reg = service.reg.lock();
-                if reg.is_beside(client.id) {
+                if reg.keeps_own_audio(&client) {
                     reg.beside_audio.insert(client.id, false);
                     vec![client.clone()]
                 } else {

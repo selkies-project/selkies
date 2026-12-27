@@ -2078,6 +2078,41 @@ async fn audio_is_the_owners_for_itself_and_the_viewers_and_each_beside_pages_ow
     assert!(beside.has("AUDIO_STOPPED").await);
 }
 
+/// The page asks for its audio before it sends its settings.
+#[tokio::test]
+async fn audio_asked_for_before_the_settings_is_the_pages_own() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    let viewer = rig.viewer().await;
+    owner.say("STOP_AUDIO").await;
+    settle().await;
+    owner.clear().await;
+    viewer.clear().await;
+    let mut beside = rig.controller().await;
+    beside.say("START_AUDIO").await;
+    settle().await;
+    beside.say(r#"SETTINGS,{"tabId":"b"}"#).await;
+    settle().await;
+    assert!(beside.has("AUDIO_STARTED").await);
+    assert!(rig.service.reg.lock().hears_audio(beside.id()));
+    assert!(*rig.audio.capturing.lock());
+    assert!(
+        !owner.has("AUDIO_STARTED").await && !viewer.has("AUDIO_STARTED").await,
+        "the owner switched the session's off"
+    );
+    assert!(!rig.service.reg.lock().hears_audio(viewer.id()));
+    // The owner's tab, loaded again, takes its display and the session's audio with it.
+    let mut again = rig.controller().await;
+    again.say("START_AUDIO").await;
+    settle().await;
+    assert!(!viewer.has("AUDIO_STARTED").await);
+    again.say(r#"SETTINGS,{"tabId":"a"}"#).await;
+    settle().await;
+    assert!(viewer.has("AUDIO_STARTED").await);
+    assert!(rig.service.reg.lock().hears_audio(viewer.id()));
+    assert!(rig.service.reg.lock().hears_audio(again.id()));
+}
+
 #[tokio::test]
 async fn the_reconnect_grace_holds_the_display_then_tears_it_down() {
     let rig = Rig::new();

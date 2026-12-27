@@ -526,7 +526,8 @@ pub struct Registry {
     /// When the invalidation line was last logged per display and cause (`withheld` by a
     /// relay, else lost by a client), and how many it stands for since.
     pub invalidation_log: HashMap<(DisplayId, bool), (f64, u64)>,
-    /// The audio each controller beside the owner asked for; `session_audio` is the owner's.
+    /// The audio each controller beside the owner asked for, and each that is not on a display
+    /// yet; `session_audio` is the owner's.
     pub beside_audio: HashMap<ClientId, bool>,
     pub session_audio: Option<bool>,
     pub stats_subscribers: HashSet<ClientId>,
@@ -652,11 +653,21 @@ impl Registry {
         self.owners.get(display_id) == Some(&client)
     }
 
+    /// Whether a page's audio is its own: a controller's beside the primary's owner, and one's
+    /// whose `SETTINGS` have not said yet where it goes.
+    pub fn keeps_own_audio(&self, client: &Client) -> bool {
+        self.is_beside(client.id)
+            || (!client.is_viewer() && !self.owners.values().any(|o| *o == client.id))
+    }
+
     /// Whether the audio fan-out serves a page: a controller beside the primary's owner by its
     /// own `START_AUDIO`, every other page by the owner's.
     pub fn hears_audio(&self, client: ClientId) -> bool {
+        if let Some(own) = self.beside_audio.get(&client) {
+            return *own;
+        }
         if self.is_beside(client) {
-            return self.beside_audio.get(&client).copied().unwrap_or(false);
+            return false;
         }
         self.session_audio
             .unwrap_or_else(|| settings().pipeline_starts_on("audio", PRIMARY_DISPLAY, false))
