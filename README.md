@@ -41,9 +41,11 @@ docker run --name selkies -it -d --rm --shm-size=2g -p 8080:8080 \
     ghcr.io/selkies-project/selkies/desktop:latest-ubuntu26.04
 ```
 
-Open <https://localhost:8080>, accept the container's self-signed certificate, and log in as `ubuntu` with the password `mypasswd`; `-e PASSWD=` sets another, which it needs before anyone else can reach the session. [Getting Started](https://docs.selkies.io/start) has the commands for Intel, AMD, and NVIDIA GPUs and what each flag is for.
+Open <https://localhost:8080>, or the machine's address in place of `localhost` from another one, accept the container's self-signed certificate, and log in as `ubuntu` with the password `mypasswd`; `-e PASSWD=` sets another, which it needs before anyone else can reach the session. [Getting Started](https://docs.selkies.io/start) has the commands for Intel, AMD, and NVIDIA GPUs and what each flag is for. `docker stop selkies` ends it and removes what was in it; `-v selkies-home:/home/ubuntu` keeps your files.
 
 The image's path has two segments, `selkies/desktop`. Its tag is `latest` for the newest release, `main` for the newest commit, or a version, and then the distribution inside, `ubuntu26.04` or `debiantrixie`; pin `<version>-<distribution>` for what you build on. The images under `selkies-vdi` are those of the former project and are not maintained. [All the tags](https://docs.selkies.io/main/components#tags) are in the documentation.
+
+**In a window of its own** in place of a browser tab (experimental): the native client opens any of these servers. Its files on the [releases](https://github.com/selkies-project/selkies/releases) page are those that begin with `selkies-client-`, of the newest release that has them or else of the newest pre-release; [its page](https://docs.selkies.io/main/client) has the steps. Those that begin with `selkies-` and a version are the server.
 
 Other ways to run it:
 
