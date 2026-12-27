@@ -84,6 +84,52 @@
  
          // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
          // users, since it can break a lot of things, thus it'll ask users to redraw instead.
+--- a/src/platform_impl/linux/wayland/window/mod.rs
++++ b/src/platform_impl/linux/wayland/window/mod.rs
+@@ -626,7 +626,21 @@
+     }
+ 
+     #[inline]
+-    pub fn focus_window(&self) {}
++    pub fn focus_window(&self) {
++        let Some(xdg_activation) = self.xdg_activation.as_ref() else {
++            return;
++        };
++        let surface = self.surface().clone();
++        let data = XdgActivationTokenData::Attention((surface.clone(), std::sync::Weak::new()));
++        let xdg_activation_token = xdg_activation.get_activation_token(&self.queue_handle, data);
++        if let Some((seat, serial)) =
++            self.window_state.lock().unwrap().latest_pointer_seat_serial()
++        {
++            xdg_activation_token.set_serial(serial, &seat);
++        }
++        xdg_activation_token.set_surface(&surface);
++        xdg_activation_token.commit();
++    }
+ 
+     #[inline]
+     pub fn surface(&self) -> &WlSurface {
+--- a/src/platform_impl/linux/wayland/window/state.rs
++++ b/src/platform_impl/linux/wayland/window/state.rs
+@@ -455,6 +455,18 @@
+         Ok(())
+     }
+ 
++    /// Returns the seat and latest pointer button serial received on this window, if any.
++    pub fn latest_pointer_seat_serial(&self) -> Option<(WlSeat, u32)> {
++        let mut found = None;
++        self.apply_on_pointer(|_, data| {
++            let serial = data.latest_button_serial();
++            if serial != 0 {
++                found = Some((data.seat().clone(), serial));
++            }
++        });
++        found
++    }
++
+     /// Tells whether the window should be closed.
+     #[allow(clippy::too_many_arguments)]
+     pub fn frame_click(
 --- a/src/platform_impl/linux/x11/event_processor.rs
 +++ b/src/platform_impl/linux/x11/event_processor.rs
 @@ -1080,6 +1080,8 @@
@@ -106,6 +152,122 @@
  
              let event =
                  Event::WindowEvent { window_id, event: WindowEvent::CursorEntered { device_id } };
+--- a/src/platform_impl/macos/cursor.rs
++++ b/src/platform_impl/macos/cursor.rs
+@@ -1,6 +1,6 @@
+ use std::ffi::c_uchar;
+ use std::slice;
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+ 
+ use objc2::rc::Retained;
+ use objc2::runtime::Sel;
+@@ -14,23 +14,37 @@
+ use crate::cursor::{CursorImage, OnlyCursorImageSource};
+ use crate::window::CursorIcon;
+ 
+-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+-pub struct CustomCursor(pub(crate) Retained<NSCursor>);
++#[derive(Clone, Debug)]
++pub struct CustomCursor(pub(crate) Arc<CursorImage>);
+ 
+-// SAFETY: NSCursor is immutable and thread-safe
+-// TODO(madsmtm): Put this logic in objc2-app-kit itself
+-unsafe impl Send for CustomCursor {}
+-unsafe impl Sync for CustomCursor {}
++impl PartialEq for CustomCursor {
++    fn eq(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.0, &other.0)
++    }
++}
++
++impl Eq for CustomCursor {}
++
++impl std::hash::Hash for CustomCursor {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        Arc::as_ptr(&self.0).hash(state);
++    }
++}
+ 
+ impl CustomCursor {
+     pub(crate) fn new(cursor: OnlyCursorImageSource) -> CustomCursor {
+-        Self(cursor_from_image(&cursor.0))
++        Self(Arc::new(cursor.0))
+     }
+ }
+ 
+-pub(crate) fn cursor_from_image(cursor: &CursorImage) -> Retained<NSCursor> {
++pub(crate) fn cursor_from_image(cursor: &CursorImage, scale_factor: f64) -> Retained<NSCursor> {
+     let width = cursor.width;
+     let height = cursor.height;
++    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
++        scale_factor
++    } else {
++        1.0
++    };
+ 
+     let bitmap = unsafe {
+         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+@@ -50,12 +64,20 @@
+     let bitmap_data = unsafe { slice::from_raw_parts_mut(bitmap.bitmapData(), cursor.rgba.len()) };
+     bitmap_data.copy_from_slice(&cursor.rgba);
+ 
++    // Keep full physical bitmap resolution while sizing the NSImage and hotspot in logical points
++    // so Retina (2x) physical cursor bitmaps render sharp at their true logical size.
+     let image = unsafe {
+-        NSImage::initWithSize(NSImage::alloc(), NSSize::new(width.into(), height.into()))
++        NSImage::initWithSize(
++            NSImage::alloc(),
++            NSSize::new(f64::from(width) / scale, f64::from(height) / scale),
++        )
+     };
+     unsafe { image.addRepresentation(&bitmap) };
+ 
+-    let hotspot = NSPoint::new(cursor.hotspot_x as f64, cursor.hotspot_y as f64);
++    let hotspot = NSPoint::new(
++        f64::from(cursor.hotspot_x) / scale,
++        f64::from(cursor.hotspot_y) / scale,
++    );
+ 
+     NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
+ }
+@@ -182,9 +204,14 @@
+         NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
+     }
+ 
++    struct InvisibleCursor(Retained<NSCursor>);
++    // SAFETY: NSCursor is immutable and thread-safe.
++    unsafe impl Send for InvisibleCursor {}
++    unsafe impl Sync for InvisibleCursor {}
++
+     // Cache this for efficiency
+-    static CURSOR: OnceLock<CustomCursor> = OnceLock::new();
+-    CURSOR.get_or_init(|| CustomCursor(new_invisible())).0.clone()
++    static CURSOR: OnceLock<InvisibleCursor> = OnceLock::new();
++    CURSOR.get_or_init(|| InvisibleCursor(new_invisible())).0.clone()
+ }
+ 
+ pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
+--- a/src/platform_impl/macos/window_delegate.rs
++++ b/src/platform_impl/macos/window_delegate.rs
+@@ -27,7 +27,7 @@
+ use tracing::{trace, warn};
+ 
+ use super::app_state::ApplicationDelegate;
+-use super::cursor::cursor_from_icon;
++use super::cursor::{cursor_from_icon, cursor_from_image};
+ use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
+ use super::observer::RunLoop;
+ use super::view::WinitView;
+@@ -1108,7 +1108,7 @@
+ 
+         let cursor = match cursor {
+             Cursor::Icon(icon) => cursor_from_icon(icon),
+-            Cursor::Custom(cursor) => cursor.inner.0,
++            Cursor::Custom(cursor) => cursor_from_image(&cursor.inner.0, self.scale_factor()),
+         };
+ 
+         if view.cursor_icon() == cursor {
 --- a/src/platform_impl/windows/raw_input.rs
 +++ b/src/platform_impl/windows/raw_input.rs
 @@ -2,7 +2,7 @@
