@@ -269,8 +269,9 @@ Invoke-Part 'The service serves the desktop over HTTPS' {
 
 Invoke-Part 'The program is double-clicked beside the service' {
     $second = Open-FromExplorer $program
-    $text = Wait-Console $second 'nothing was started: the service on this computer streams this desktop already. Open its page at https://localhost:8080' 60
-    Assert (($text -replace '\s').Contains("signinas$user.")) "it says whose the page is:`n$text"
+    $text = Wait-Console $second 'nothing was started: the service on this computer streams this desktop already.' 60
+    $wanted = "Sign in as $user to its page at https://localhost:8080. The browser warns"
+    Assert (($text -replace '\s').Contains(($wanted -replace '\s'))) "it says where the page is and whose:`n$text"
     Save-Screen 'double-click-beside-the-service'
     Assert (-not $second.HasExited) 'and stays to be read'
     Invoke-Desk type $second.Id ''
