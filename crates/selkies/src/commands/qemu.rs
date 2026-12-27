@@ -20,7 +20,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -461,6 +461,15 @@ fn run_attach(config: &Config, prog: &str) -> i32 {
     }
 }
 
+/// Creates the directory `--runtime-dir` names, for this user alone, where it is missing: the
+/// compositor binds its socket there first of all.
+fn make_runtime_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
 fn run_integrated(
     mut config: Box<Config>,
     selkies_args: &[String],
@@ -474,6 +483,10 @@ fn run_integrated(
         return 1;
     };
     if explicit_runtime_dir {
+        if let Err(error) = make_runtime_dir(runtime_dir) {
+            eprintln!("{prog}: create {}: {error}", runtime_dir.display());
+            return 1;
+        }
         // SAFETY: called single-threaded before creating the Tokio runtime.
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", runtime_dir) };
     }
@@ -833,6 +846,19 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn a_runtime_directory_that_is_missing_is_made_for_the_user_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("run/vm");
+        for _ in 0..2 {
+            make_runtime_dir(&path).unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        fs::write(home.path().join("file"), "").unwrap();
+        assert!(make_runtime_dir(&home.path().join("file")).is_err());
     }
 
     #[test]
