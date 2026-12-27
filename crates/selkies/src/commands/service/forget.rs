@@ -33,6 +33,8 @@ const MADE: [&str; 8] = [
 ];
 /// The print spool, which goes where no document waits in it; the printer's own file there does too.
 const SPOOL: &str = "print";
+/// The display layout from before a server changed it.
+const LAYOUT: &str = "display-layout.txt";
 
 /// Remove what is kept of this user.
 pub(super) fn forget() -> Result<String, String> {
@@ -45,8 +47,12 @@ pub(super) fn forget() -> Result<String, String> {
     crate::display::win32_display::restore_left_layout(false);
     let kept =
         remove(&dir).map_err(|error| format!("{} could not be cleared: {error}", dir.display()))?;
-    let layout = selkies_display_agent::win::default_state_path().is_ok_and(|path| path.exists());
-    Ok(if layout {
+    Ok(left(&dir, kept))
+}
+
+/// What is said of `dir` once it was cleared, where `kept` is whether something is in it.
+fn left(dir: &Path, kept: bool) -> String {
+    if dir.join(LAYOUT).exists() {
         format!(
             "what the server made is removed, but for the saved display layout in {}, which Windows \
              did not let be put back; run this again with the computer unlocked",
@@ -59,7 +65,7 @@ pub(super) fn forget() -> Result<String, String> {
         )
     } else {
         format!("{} is removed", dir.display())
-    })
+    }
 }
 
 /// Remove what the server made in `dir`, and `dir` where nothing else is in it; whether something
@@ -131,12 +137,12 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let top = tempfile::tempdir().unwrap();
         let file = |name: &str| top.path().join(name);
-        std::fs::write(file("display-layout.txt"), "x").unwrap();
+        std::fs::write(file(LAYOUT), "x").unwrap();
         std::fs::write(file("selkies.key"), "x").unwrap();
         let mut held = std::fs::OpenOptions::new();
         let held = held.write(true).create(true).truncate(false).share_mode(0);
         let _held = held.open(file("display-layout.lock")).unwrap();
         assert!(remove(top.path()).is_err());
-        assert!(file("display-layout.txt").exists() && !file("selkies.key").exists());
+        assert!(file(LAYOUT).exists() && !file("selkies.key").exists());
     }
 }
