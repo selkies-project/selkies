@@ -95,7 +95,10 @@ impl YUVSource for I420Picture {
 /// An H.264 encoder that takes pictures as cameras have them.
 pub struct CameraEncoder {
     encoder: Encoder,
+    rate: f32,
     bitrate: u32,
+    /// The size of the pictures `encoder` has had.
+    size: Option<(usize, usize)>,
     picture: I420Picture,
     began: Instant,
     key_at: Option<Instant>,
@@ -122,6 +125,18 @@ impl CameraEncoder {
     /// Returns [`ClientCoreError::Codec`] where OpenH264 does not start.
     pub fn new(bitrate: u32, rate: f32) -> Result<Self> {
         let bitrate = bitrate.clamp(*BITRATES.start(), *BITRATES.end());
+        Ok(Self {
+            encoder: Self::begin(bitrate, rate)?,
+            rate,
+            bitrate,
+            size: None,
+            picture: I420Picture::default(),
+            began: Instant::now(),
+            key_at: None,
+        })
+    }
+
+    fn begin(bitrate: u32, rate: f32) -> Result<Encoder> {
         let config = EncoderConfig::new()
             .usage_type(UsageType::CameraVideoRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
@@ -129,15 +144,7 @@ impl CameraEncoder {
             .max_frame_rate(FrameRate::from_hz(rate.clamp(1.0, 60.0)))
             .num_threads(1)
             .vui(VuiConfig::bt601());
-        let encoder =
-            Encoder::with_api_config(OpenH264API::from_source(), config).map_err(failed)?;
-        Ok(Self {
-            encoder,
-            bitrate,
-            picture: I420Picture::default(),
-            began: Instant::now(),
-            key_at: None,
-        })
+        Encoder::with_api_config(OpenH264API::from_source(), config).map_err(failed)
     }
 
     /// Holds the frames from here on to `bitrate` bits a second. They go on from those before, so a
@@ -185,6 +192,13 @@ impl CameraEncoder {
     /// Returns [`ClientCoreError::Codec`] for a picture that cannot be read or encoded.
     pub fn encode(&mut self, raw: &RawPicture<'_>, keyframe: bool) -> Result<Option<Coded>> {
         self.picture.take(raw)?;
+        // For pictures of another size, as a phone that is turned gives them, OpenH264 begins anew
+        // with the bitrate it was made with, whatever it was told since.
+        let size = self.picture.dimensions();
+        if self.size.replace(size).is_some_and(|before| before != size) {
+            self.encoder = Self::begin(self.bitrate, self.rate)?;
+            self.key_at = None;
+        }
         let now = Instant::now();
         let due = self.key_at.is_none_or(|at| now - at >= KEYFRAME_EVERY);
         // The first picture is a key frame by itself, and nothing can be asked before it.
@@ -334,6 +348,43 @@ mod tests {
         let _ = takes(&mut encoder);
         let wider = takes(&mut encoder);
         assert!(narrow * 2 < wide && wide < wider, "{wide} {narrow} {wider}");
+    }
+
+    #[test]
+    fn a_picture_that_is_turned_keeps_to_the_bitrate() {
+        let mut encoder = CameraEncoder::new(5_000_000, 30.0).expect("an encoder");
+        let mut seed = 1u32;
+        let mut takes = |encoder: &mut CameraEncoder, (width, height): (usize, usize)| {
+            let (mut bytes, mut keys) = (0, 0);
+            for _ in 0..60 {
+                let mut data = vec![128; W * H * 3 / 2];
+                for y in &mut data[..W * H] {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    *y = 64 + (seed >> 24) as u8 / 2;
+                }
+                let turned = RawPicture {
+                    width: width as u32,
+                    height: height as u32,
+                    stride: width as u32,
+                    ..raw(&data)
+                };
+                let coded = encoder.encode(&turned, false).expect("encoded");
+                bytes += coded.as_ref().map_or(0, |frame| frame.data.len());
+                keys += u32::from(coded.is_some_and(|frame| frame.keyframe));
+            }
+            (bytes, keys)
+        };
+        let _ = takes(&mut encoder, (W, H));
+        encoder.set_bitrate(300_000).expect("taken");
+        let _ = takes(&mut encoder, (W, H));
+        let (lying, _) = takes(&mut encoder, (W, H));
+        let (began, keys) = takes(&mut encoder, (H, W));
+        let (standing, _) = takes(&mut encoder, (H, W));
+        assert_eq!(keys, 1, "the first of another size can be read by itself");
+        assert!(
+            standing < lying * 2 && began < lying * 3,
+            "{lying} {began} {standing}"
+        );
     }
 
     #[test]
