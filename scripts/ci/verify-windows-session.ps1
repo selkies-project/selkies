@@ -304,6 +304,10 @@ Invoke-Part 'The line for PowerShell opens the installer, and asks for the passw
 # --- the service ---
 
 $state = "$env:LOCALAPPDATA\Selkies"
+# The lines of the server's log with $text; none while it has not begun one
+function Get-Said([string]$text) {
+    if (Test-Path "$state\server.log") { Select-String -SimpleMatch $text "$state\server.log" }
+}
 $user = $env:USERNAME
 $pin = $null
 $pair = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:$word"))
@@ -534,12 +538,12 @@ Invoke-Part 'The server says when no other computer reaches it' {
         Remove-Item "$state\server.log"
         Start-Service Selkies
         $said = Wait-For 'the server says why others get no answer' 60 {
-            Select-String -SimpleMatch 'through the network that Windows has as public: the rule of' "$state\server.log" -ErrorAction Ignore
+            Get-Said 'through the network that Windows has as public: the rule of'
         }
         "ok: $($said[0].Line)"
         Set-Network Private
         $said = Wait-For 'it says that they reach it' 60 {
-            Select-String -SimpleMatch 'lets other computers reach the server now' "$state\server.log" -ErrorAction Ignore
+            Get-Said 'lets other computers reach the server now'
         }
         "ok: $($said[0].Line)"
     } catch {
@@ -564,6 +568,7 @@ Invoke-Part 'The line brings drivers, and the server finds them' {
             # Selkies is there, so its installer is closed, and the drivers come all the same
             Press-Button '^Selkies Setup$' '^Cancel$' 90
             Press-Button '^Selkies Setup$|^Selkies$' '^Yes$' 20
+            Press-Button '^Selkies Setup$' '^Finish$' 60
             Wait-For 'Windows asks about the publisher, or the line ends' 120 {
                 $shell.HasExited -or (Get-Process | Where-Object MainWindowTitle -eq 'Windows Security')
             } | Out-Null
@@ -594,7 +599,7 @@ Invoke-Part 'The line brings drivers, and the server finds them' {
     $words = "--headless=new --no-first-run --ignore-certificate-errors --user-data-dir=`"$room\page`" $page"
     $browser = Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" $words -PassThru
     try {
-        Wait-For 'a page streams' 40 { Select-String -SimpleMatch '[pcmflux] Recording' "$state\server.log" -ErrorAction Ignore } | Out-Null
+        Wait-For 'a page streams' 40 { Get-Said '[pcmflux] Recording' } | Out-Null
         Start-Sleep 5
         Save-Screen 'with-drivers'
         $said = Get-Content "$state\server.log" | Select-String 'display|monitor|audio|pcmflux|\[Windows\]' | ForEach-Object Line
