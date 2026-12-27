@@ -3,7 +3,7 @@ title: Base Container
 description: The session with no desktop in it, how it starts, how it is laid out, how to run a checkout inside it, and how to build a desktop of your own on it.
 ---
 
-The [Base Container](https://github.com/selkies-project/selkies/tree/main/addons/base), `ghcr.io/selkies-project/selkies/base:main-${DISTRIB_FLAVOR}`, is the whole session apart from what it looks like: the display servers, the audio stack, the GPU wiring, the gamepad and webcam plumbing, service supervision, an embedded TURN server, and Selkies itself. The [Desktop Container](desktop-image.md) turns on the desktop shell it carries, [selkies-desktop](https://github.com/selkies-project/selkies-desktop), and adds the applications, and the [KDE Plasma desktops](kde-images.md) add Plasma; a desktop of your own is built the same way, and everything on this page applies to all of them unchanged.
+The [Base Container](https://github.com/selkies-project/selkies/tree/main/addons/base), `ghcr.io/selkies-project/selkies/base:main-${DISTRIB_FLAVOR}`, is the whole session apart from what it looks like: the display servers, the audio stack, the GPU wiring, the gamepad and webcam plumbing, service supervision, an embedded TURN server, and Selkies itself. The [Desktop Container](desktop-image.md) turns on the desktop shell it carries, [selkies-desktop](https://github.com/selkies-project/selkies/tree/main/crates/selkies-desktop), and adds the applications, and the [KDE Plasma desktops](kde-images.md) add Plasma; a desktop of your own is built the same way, and everything on this page applies to all of them unchanged.
 
 ## What is in the image
 

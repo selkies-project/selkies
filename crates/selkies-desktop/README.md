@@ -1,18 +1,20 @@
 <h1 align="center">Selkies Desktop</h1>
 
-<p align="center">Part of <a href="https://www.linuxserver.io"><img src="https://raw.githubusercontent.com/selkies-project/selkies-desktop/main/assets/linuxserver.svg" alt="LinuxServer.io" title="LinuxServer.io" width="182" align="middle"></a></p>
-
-[![Checks](https://github.com/selkies-project/selkies-desktop/actions/workflows/checks.yml/badge.svg)](https://github.com/selkies-project/selkies-desktop/actions/workflows/checks.yml) [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-brightgreen.svg)](https://opensource.org/licenses/MPL-2.0) [![Discord](https://img.shields.io/badge/dynamic/json?logo=discord&label=Discord%20Members&query=approximate_member_count&url=https%3A%2F%2Fdiscordapp.com%2Fapi%2Finvites%2FwDNGDeSW5F%3Fwith_counts%3Dtrue)](https://discord.gg/wDNGDeSW5F) [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue)](https://deepwiki.com/selkies-project/selkies-desktop)
+<p align="center">Part of <a href="https://www.linuxserver.io"><img src="assets/linuxserver.svg" alt="LinuxServer.io" title="LinuxServer.io" width="182" align="middle"></a></p>
 
 > **Notice:** Selkies Desktop is **not** intended for general consumption. It is
 > not aiming to be a general-purpose Desktop Environment (DE) for people to use
 > outside of its specific ecosystem.
 
-Selkies Desktop is the panel, start menu, taskbar and desktop layer of
-[Selkies](https://github.com/selkies-project/selkies) containers.  It runs on
-top of the **labwc** Wayland compositor or the **openbox** X11 window manager,
-which stay in charge of the windows; one static binary supports both and picks
-Wayland when a compositor with layer shell support is reachable, X11 otherwise.
+Selkies Desktop is the panel, start menu, taskbar and desktop layer of a
+[Selkies](../../README.md) session.  It runs on top of the window manager
+built into the Selkies server, on Wayland and on X11: the server's `--desktop`
+option ([`SELKIES_DESKTOP`](../../docs/settings.md#backends)) starts both and
+keeps the shell running.  The **labwc** Wayland compositor and the
+**openbox** X11 window manager carry it as well.  The window manager stays in
+charge of the windows; one binary supports both display servers and picks
+Wayland when a compositor with layer shell support is reachable, X11
+otherwise.
 
 Rather than a configurable desktop environment, it is the fixed set of things
 people reach for in a multi-application container:
@@ -94,11 +96,12 @@ people reach for in a multi-application container:
   that moves files to a folder other than their own, between file manager
   windows, between them and the desktop, or onto a folder icon, asks with a
   menu whether to copy or move them.
-* **Window frames** that follow the theme: a window manager theme is
-  generated from the colors and the frame settings under `~/.themes`, where
-  labwc and openbox both look before the system themes, and the running
-  window manager is told to reload, so title bars, borders and the
-  right-click menus match the bar and the popups at once.  Three styles
+* **Window frames** that follow the theme, so title bars, borders and the
+  right-click menus match the bar and the popups at once: the Selkies window
+  manager reads the colors and the frame settings from the same
+  configuration, and for labwc and openbox a theme is generated from them
+  under `~/.themes`, where both look before the system themes, and the
+  running one is told to reload.  Three styles
   come ready: Linux as the desktop is with a gently rounded bar, Fruit
   with a rounder dock, circle buttons on the left and a grid of
   applications in the start menu, and Redmond with square frames, a square
@@ -109,7 +112,7 @@ people reach for in a multi-application container:
   buttons sit on, their glyphs, the corner radius, the bar's layout and
   margin and the start menu's layout can each be set alone; the bar and the
   popups take the same shading and corners.  The button
-  side and the corners live in the window manager's `rc.xml`, which is
+  side and the corners of labwc and openbox live in their `rc.xml`, which is
   edited in place for labwc and copied from the system file for openbox; a
   hardened image that locks that file keeps its layout and takes the colors
   only.  Openbox draws no rounded corners.  The labwc edit also turns the
@@ -160,6 +163,10 @@ people reach for in a multi-application container:
   application hands it the paths on Wayland.  Hidden files toggle with
   Ctrl+H, the location field opens with Ctrl+L, and a folder that changes
   on disk refreshes on its own.
+* **Notifications** of the session's applications, which the shell serves
+  itself: they pop up in its colors and gather in a notification center
+  behind a bell on the bar, with a Do not disturb switch.  An image that runs
+  a notification daemon of its own keeps it.
 * **Every display** gets a bar of its own while `panel_every_display` is on:
   the same items and settings as the primary's, its start menu and popups
   opening on that display, and its taskbar listing the windows there.
@@ -276,48 +283,33 @@ Touching `panel-reload` in the configuration directory (`~/.config/panel-reload`
 where `XDG_CONFIG_HOME` is unset), the trigger earlier versions used, still forces
 a reload.
 
-## Releases
+## Where it is installed
 
-This repository builds and publishes the binary; the images that run it live
-in [docker-baseimage-selkies](https://github.com/linuxserver/docker-baseimage-selkies).
-Every release on GitHub carries `selkies-desktop-x86_64` and
-`selkies-desktop-aarch64`, static musl binaries with a `.sha256` file beside
-each.  A push to `main` publishes them as a pre-release named by the short
-commit hash; a `MAJOR.MINOR.PATCH` tag publishes a release whose notes are
-`release-notes/<tag>.md`, with `Cargo.toml` carrying the same version.  A
-`-rc1` style tag is published as a pre-release using the notes of the release
-it leads to.
+The shell is built beside the server and shipped with it, as
+`/usr/bin/selkies-desktop` by the packages and as
+`/usr/local/bin/selkies-desktop` in the
+[container images](../../docs/components/desktop-image.md); the
+[other downloads](../../docs/native.md) carry it inside.  It links nothing
+beyond the C library and the compiler's runtime, and speaks Wayland and X11
+over its own transports.  At runtime it reads what a desktop image already
+has: the system fonts, an icon theme with hicolor, the shared-mime-info
+database for the file manager, the desktop files under `XDG_DATA_DIRS`,
+`pactl` for the volume control and a terminal for `Terminal=true` entries.
 
-Releases are cut by running the
-[Release](https://github.com/selkies-project/selkies-desktop/actions/workflows/release.yml)
-workflow from the Actions tab, **Run workflow** with **Use workflow from** on
-`main` and the tag, or by pushing the tag.  A run releases the commit it
-started from: a new tag is created on it once the checks pass, and a tag that
-already exists has to be on it, so an earlier commit's tag is released by a
-run started from that tag.  The `latest` input decides the "Latest" badge:
-`auto` gives it to a release and not to a pre-release, `never` holds it back
-for a fix to an older series, and `always` gives it to a pre-release as well.
-
-An image installs the desktop by placing the binary at
-`/usr/bin/selkies-desktop`.  It links no system library and speaks Wayland
-and X11 over its own transports, so one build serves every distribution.  At
-runtime it reads what a desktop image already has: the system fonts, an icon
-theme with hicolor, the shared-mime-info database for the file manager, the
-desktop files under `XDG_DATA_DIRS`, `pactl` for the volume control and a
-terminal for `Terminal=true` entries.
+The images of [docker-baseimage-selkies](https://github.com/linuxserver/docker-baseimage-selkies)
+take the shell from a repository of its own,
+[selkies-desktop](https://github.com/selkies-project/selkies-desktop), with
+releases of its own.
 
 ## Building
 
 ```bash
-cargo build --release                                            # target/release/selkies-desktop
-cargo build --release --target x86_64-unknown-linux-musl         # static, as released
-cargo build --release --target aarch64-unknown-linux-musl
+cargo build --release --locked -p selkies-desktop   # target/release/selkies-desktop
+cargo test --locked -p selkies-desktop
 ```
 
-`.cargo/config.toml` makes the musl targets self-contained through rustup's
-CRT objects and rust-lld; no cross toolchain is needed.  `cargo test`,
-`cargo clippy --all-targets -- -D warnings` and `pre-commit run --all-files`
-are what the checks run.
+`tests/driver` and `tests/trayicon` are tools for looking at it by hand: a
+pointer that stays while a screenshot is taken, and a tray icon to dock.
 
 ## License
 
