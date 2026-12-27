@@ -15,31 +15,114 @@
 //! of the start before it kept as `client.log.old`, from the level `SELKIES_LOG` names (`off`,
 //! `error`, `warn`, `info`, `debug`, or `trace`), `info` without it. Each line opens with its time in
 //! UTC. The libraries below this program are heard from a warning on, and wholly at `trace` alone.
+//!
+//! Much of what a line quotes a server wrote, so each is one line with an end ([`Line`]), whoever
+//! logs it, and a file that is full keeps how the program started and what came last ([`Kept`]).
 
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-/// What one start of the program writes into its file at most.
-const FILE_BYTES: usize = 4 << 20;
+/// What one start of the program keeps in its file at most.
+const FILE_BYTES: u64 = 4 << 20;
+/// What a line takes at most.
+const LINE_BYTES: usize = 4096;
 
-/// The log's file and what it still takes, absent until [`start_log`] opened one.
-static FILE: Mutex<Option<(File, usize)>> = Mutex::new(None);
+/// The log's file, absent until [`start_log`] opened one.
+static FILE: Mutex<Option<Kept>> = Mutex::new(None);
 
-/// Writes a line to the standard error stream and the file. A line that finds no place in either
-/// is lost: the log never ends the program, not where nobody reads the stream any more either.
-fn write_line(line: &str) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-    let mut file = FILE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((file, left)) = file.as_mut()
-        && line.len() < *left
-    {
-        *left -= line.len() + 1;
-        let _ = writeln!(file, "{line}");
+/// A log's file, which takes at most `most` bytes. Its first half stays; where the rest is full, that
+/// is begun anew, so that nobody who has much written hides how the program started or ended.
+struct Kept {
+    file: File,
+    most: u64,
+    /// How much is written, and where the last line in the first half ends.
+    size: u64,
+    half: u64,
+    /// Whether the rest was begun anew.
+    is_begun_anew: bool,
+}
+
+impl Kept {
+    const fn new(file: File, most: u64) -> Self {
+        Self {
+            file,
+            most,
+            size: 0,
+            half: 0,
+            is_begun_anew: false,
+        }
+    }
+
+    /// Writes a line that ends in its break.
+    fn write(&mut self, line: &str) -> std::io::Result<()> {
+        if self.size + line.len() as u64 > self.most {
+            self.file.set_len(self.half)?;
+            self.file.seek(SeekFrom::Start(self.half))?;
+            self.size = self.half;
+            self.is_begun_anew = true;
+            self.put("(lines are left out here)\n")?;
+        }
+        self.put(line)?;
+        if !self.is_begun_anew && self.size <= self.most / 2 {
+            self.half = self.size;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, line: &str) -> std::io::Result<()> {
+        self.file.write_all(line.as_bytes())?;
+        self.size += line.len() as u64;
+        Ok(())
+    }
+}
+
+/// One line of the log as it is written into: without what would begin another, drive the terminal
+/// it is read on, or turn the order of its letters, each of which it has escaped; and cut at its end.
+#[derive(Default)]
+struct Line(String);
+
+impl fmt::Write for Line {
+    /// An error once the line is full, so that no more is put into words.
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for c in text.chars() {
+            if self.0.len() >= LINE_BYTES {
+                self.0.push('\u{2026}');
+                return Err(fmt::Error);
+            }
+            let turns = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if turns || (c.is_control() && c != '\t') {
+                self.0.extend(c.escape_default());
+            } else {
+                self.0.push(c);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Line {
+    fn of(words: fmt::Arguments<'_>) -> Self {
+        let mut line = Self::default();
+        let _ = line.write_fmt(words);
+        line
+    }
+
+    /// Writes it to the standard error stream and the file. A line that finds no place in either is
+    /// lost: the log never ends the program, not where nobody reads the stream any more either.
+    fn write(mut self) {
+        self.0.push('\n');
+        let _ = std::io::stderr().write_all(self.0.as_bytes());
+        let mut file = FILE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = file.as_mut() {
+            let _ = kept.write(&self.0);
+        }
     }
 }
 
@@ -75,6 +158,17 @@ fn time_of_day(since: Duration) -> String {
     format!("{hours:02}:{minutes:02}:{:02}.{millis:03}", seconds % 60)
 }
 
+/// The line of `record`, logged at `since` the epoch.
+fn line_of(since: Duration, record: &Record<'_>) -> Line {
+    Line::of(format_args!(
+        "{} {:<5} {}: {}",
+        time_of_day(since),
+        record.level(),
+        record.target(),
+        record.args()
+    ))
+}
+
 struct Lines;
 
 impl Log for Lines {
@@ -87,13 +181,7 @@ impl Log for Lines {
             return;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        write_line(&format!(
-            "{} {:<5} {}: {}",
-            time_of_day(now.unwrap_or_default()),
-            record.level(),
-            record.target(),
-            record.args()
-        ));
+        line_of(now.unwrap_or_default(), record).write();
     }
 
     fn flush(&self) {}
@@ -109,18 +197,22 @@ pub fn start_log(folder: Option<&Path>) {
     }
     match folder.map(|folder| (folder, open_file(folder))) {
         Some((_, Ok(file))) => {
-            *FILE.lock().unwrap_or_else(PoisonError::into_inner) = Some((file, FILE_BYTES));
+            *FILE.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Kept::new(file, FILE_BYTES));
         }
         Some((folder, Err(err))) => log::warn!("no log is kept in {}: {err}", folder.display()),
         None => log::warn!("no log is kept, as this user has no folder for settings"),
     }
     std::panic::set_hook(Box::new(|panic| {
         let trace = std::backtrace::Backtrace::capture();
-        write_line(&format!("PANIC {panic}\n{trace}"));
+        Line::of(format_args!("PANIC {panic}")).write();
+        for line in trace.to_string().lines() {
+            Line::of(format_args!("{line}")).write();
+        }
         if std::thread::current().name() == Some("main") {
-            fail(&format!(
-                "selkies-client stopped at a fault of its own: {panic}"
-            ));
+            // One line, since what went wrong may quote a server.
+            let what = format_args!("selkies-client stopped at a fault of its own: {panic}");
+            fail(&Line::of(what).0);
         }
     }));
 }
@@ -139,7 +231,9 @@ pub fn attach() {
 
 /// Says why the program ends, in a dialog where no console and no file would hold it.
 pub fn fail(what: &str) {
-    write_line(what);
+    for line in what.lines() {
+        Line::of(format_args!("{line}")).write();
+    }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle as _;
@@ -180,6 +274,54 @@ mod tests {
         }
         assert!(!is_kept("tracing::span", Level::Trace, info));
         assert!(!is_kept("pulseaudio::client", Level::Error, info));
+    }
+
+    #[test]
+    fn no_words_of_a_server_make_a_line_of_their_own() {
+        let written = |words: &str| {
+            let mut record = Record::builder();
+            let record = record.level(Level::Info).target("front");
+            line_of(
+                Duration::ZERO,
+                &record.args(format_args!("mode: {words}")).build(),
+            )
+            .0
+        };
+        let begins = "00:00:00.000 INFO  front: mode: ";
+        let plain = "h264\tDésktop \u{645}\u{631} \u{1f5a5}";
+        assert_eq!(written(plain), format!("{begins}{plain}"));
+
+        let faked = "a\r\n00:00:01.000 ERROR front: b\u{1b}[2J\u{85}\u{9b}\u{2028}\u{202e}\0";
+        let line = written(faked);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(!line.contains(char::is_control), "{line}");
+        assert_eq!(
+            line,
+            format!(
+                "{begins}a\\r\\n00:00:01.000 ERROR front: b\\u{{1b}}[2J\\u{{85}}\\u{{9b}}\\u{{2028}}\\u{{202e}}\\u{{0}}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_line_and_the_file_have_an_end_and_the_file_keeps_both_of_its() {
+        let line = Line::of(format_args!("{}", "\u{1b}".repeat(1 << 20))).0;
+        assert!(line.len() < LINE_BYTES + 16 && line.ends_with('\u{2026}'));
+
+        let folder =
+            std::env::temp_dir().join(format!("selkies-client-full-{}", std::process::id()));
+        let mut kept = Kept::new(open_file(&folder).unwrap(), 10_000);
+        let path = folder.join("client.log");
+        for n in 0..5_000 {
+            kept.write(&format!("line {n}\n")).unwrap();
+            assert!(fs::metadata(&path).unwrap().len() <= 10_000, "{n}");
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        assert!(text.starts_with("line 0\nline 1\n"));
+        assert!(text.ends_with("line 4998\nline 4999\n"));
+        let gaps = text.lines().filter(|line| !line.starts_with("line "));
+        assert_eq!(gaps.count(), 1, "what is missing is said once");
     }
 
     #[test]
