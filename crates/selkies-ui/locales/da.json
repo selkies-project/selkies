@@ -123,6 +123,7 @@
  "client.noSessions": "Ingen sessioner kører.",
  "client.noSound": "Der kunne ikke åbnes nogen lydudgang: {reason}",
  "client.noWorkspace": "Intet arbejdsområde endnu. Tilføj et med dets parringskode.",
+ "client.notKept": "Denne bruger har ingen mappe til indstillinger, så intet af det, du indtaster, gemmes, når klienten lukkes.",
  "client.notOffered": "Serveren tilbyder ikke {picked}, så sessionen kører over {carries}.",
  "client.nothingFound": "Intet fundet.",
  "client.nowDecodes": "Streamen er nu {format}, som denne enhed kan afkode.",

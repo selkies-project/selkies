@@ -19,9 +19,7 @@ mod console;
 // SAFETY: the name is the glue's, and no other symbol of the library has it.
 #[unsafe(no_mangle)]
 pub fn android_main(app: selkies_app::desktop::AndroidApp) {
-    if let Some(folder) = app.internal_data_path() {
-        console::start_log(&folder);
-    }
+    console::start_log(app.internal_data_path().as_deref());
     if let Err(err) = selkies_app::desktop::run_android_app(app) {
         console::fail(&format!("selkies-client error: {err}"));
     }

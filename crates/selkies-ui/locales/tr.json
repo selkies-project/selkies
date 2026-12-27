@@ -123,6 +123,7 @@
  "client.noSessions": "Çalışan oturum yok.",
  "client.noSound": "Hiçbir ses çıkışı açılamadı: {reason}",
  "client.noWorkspace": "Henüz çalışma alanı yok. Eşleştirme koduyla bir tane ekleyin.",
+ "client.notKept": "Bu kullanıcının ayarlar için bir klasörü yok; istemci kapanınca girdiğiniz hiçbir şey saklanmaz.",
  "client.notOffered": "Sunucu {picked} sunmuyor, bu yüzden oturum {carries} üzerinden çalışıyor.",
  "client.nothingFound": "Hiçbir şey bulunamadı.",
  "client.nowDecodes": "Yayın artık bu cihazın çözebildiği {format} biçiminde.",

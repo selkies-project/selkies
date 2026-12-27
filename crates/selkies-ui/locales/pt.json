@@ -123,6 +123,7 @@
  "client.noSessions": "Nenhuma sessão em andamento.",
  "client.noSound": "Não foi possível abrir nenhuma saída de som: {reason}",
  "client.noWorkspace": "Ainda não há espaço de trabalho. Adicione um com o código de pareamento.",
+ "client.notKept": "Este usuário não tem pasta para configurações, por isso nada do que você inserir é mantido quando o cliente é encerrado.",
  "client.notOffered": "O servidor não oferece {picked}, por isso a sessão usa {carries}.",
  "client.nothingFound": "Nada encontrado.",
  "client.nowDecodes": "A transmissão agora é {format}, que este dispositivo consegue decodificar.",

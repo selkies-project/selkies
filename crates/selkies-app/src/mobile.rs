@@ -34,8 +34,8 @@ pub enum MobileError {
 /// Configuration for initializing a mobile native Selkies host (Android or iOS).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MobileHostConfig {
-    /// Persistent app-private configuration and vault directory.
-    pub data_dir: PathBuf,
+    /// Persistent app-private configuration and vault directory, `None` where the system names none.
+    pub data_dir: Option<PathBuf>,
     /// Logical viewport geometry and safe-area notch/home-indicator insets.
     pub metrics: DisplayMetrics,
     /// Platform capabilities advertised to `selkies-ui` (always omits Seamless).
@@ -50,7 +50,7 @@ impl MobileHostConfig {
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
-            data_dir: data_dir.into(),
+            data_dir: Some(data_dir.into()),
             metrics: ViewportPreset::MobilePortrait.metrics(),
             capabilities: ClientCapabilities::mobile_native(),
             initial_handoff_url: None,
@@ -188,12 +188,10 @@ fn property(name: &std::ffi::CStr) -> Option<String> {
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn android_host_config(app: &android_activity::AndroidApp) -> MobileHostConfig {
-    let data_dir = app
-        .internal_data_path()
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/selkies-client"));
     MobileHostConfig {
+        data_dir: app.internal_data_path(),
         initial_handoff_url: address_to_open(),
-        ..MobileHostConfig::new(data_dir)
+        ..MobileHostConfig::new(PathBuf::new())
     }
 }
 

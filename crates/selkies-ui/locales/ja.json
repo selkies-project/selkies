@@ -123,6 +123,7 @@
  "client.noSessions": "実行中のセッションはありません。",
  "client.noSound": "音声出力を開けませんでした: {reason}",
  "client.noWorkspace": "ワークスペースがまだありません。ペアリングコードで追加してください。",
+ "client.notKept": "このユーザーには設定用のフォルダーがないため、クライアントを終了すると入力した内容は残りません。",
  "client.notOffered": "サーバーが {picked} を提供していないため、セッションは {carries} で動作します。",
  "client.nothingFound": "見つかりませんでした。",
  "client.nowDecodes": "ストリームは、このデバイスでデコードできる {format} になりました。",

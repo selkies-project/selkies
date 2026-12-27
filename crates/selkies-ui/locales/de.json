@@ -123,6 +123,7 @@
  "client.noSessions": "Es laufen keine Sitzungen.",
  "client.noSound": "Es konnte keine Tonausgabe geöffnet werden: {reason}",
  "client.noWorkspace": "Noch kein Arbeitsbereich. Fügen Sie einen mit seinem Kopplungscode hinzu.",
+ "client.notKept": "Dieser Benutzer hat keinen Ordner für Einstellungen, daher bleibt nach dem Ende des Clients nichts von Ihren Eingaben erhalten.",
  "client.notOffered": "Der Server bietet {picked} nicht an, darum läuft die Sitzung über {carries}.",
  "client.nothingFound": "Nichts gefunden.",
  "client.nowDecodes": "Der Stream ist jetzt {format}, was dieses Gerät dekodieren kann.",

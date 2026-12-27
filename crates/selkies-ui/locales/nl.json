@@ -123,6 +123,7 @@
  "client.noSessions": "Er zijn geen actieve sessies.",
  "client.noSound": "Er kon geen geluidsuitvoer worden geopend: {reason}",
  "client.noWorkspace": "Nog geen werkruimte. Voeg er een toe met de koppelcode.",
+ "client.notKept": "Deze gebruiker heeft geen map voor instellingen, dus niets van wat u invoert blijft bewaard nadat de client is afgesloten.",
  "client.notOffered": "De server biedt {picked} niet aan, dus de sessie loopt via {carries}.",
  "client.nothingFound": "Niets gevonden.",
  "client.nowDecodes": "De stream is nu {format}, wat dit apparaat kan decoderen.",

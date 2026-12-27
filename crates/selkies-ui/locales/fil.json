@@ -123,6 +123,7 @@
  "client.noSessions": "Walang tumatakbong session.",
  "client.noSound": "Walang nabuksang output ng tunog: {reason}",
  "client.noWorkspace": "Wala pang workspace. Magdagdag gamit ang pairing code.",
+ "client.notKept": "Walang folder para sa mga setting ang user na ito, kaya walang mananatili sa inilagay mo kapag nagsara ang client.",
  "client.notOffered": "Hindi inaalok ng server ang {picked}, kaya tumatakbo ang session sa {carries}.",
  "client.nothingFound": "Walang nakita.",
  "client.nowDecodes": "{format} na ang stream, na kayang i-decode ng device na ito.",

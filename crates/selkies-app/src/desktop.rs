@@ -378,8 +378,8 @@ struct DesktopApp {
 impl DesktopApp {
     fn new(launch: DesktopLaunchConfig, wake: EventLoopProxy<()>) -> Result<Self, DesktopError> {
         Abilities::ask();
-        let data_dir = resolve_data_dir(launch.data_dir.as_deref());
-        let vault = ClientVault::open(&data_dir)
+        let vault = resolve_data_dir(launch.data_dir.as_deref())
+            .map_or_else(ClientVault::of_this_run, ClientVault::open)
             .map_err(|e| DesktopError::Init(format!("failed to open vault: {e}")))?;
 
         let metrics = DisplayMetrics {
@@ -2832,7 +2832,7 @@ pub fn run_android_app(app: AndroidApp) -> Result<(), DesktopError> {
     if let Some(left) = LEFT.lock().take() {
         config.direct_connect = Some(left);
     }
-    config.data_dir = Some(host.data_dir);
+    config.data_dir = host.data_dir;
     let mut builder = EventLoop::builder();
     builder.with_android_app(app);
     let ended = run(builder, config)?;

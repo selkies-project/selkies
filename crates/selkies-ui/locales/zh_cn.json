@@ -123,6 +123,7 @@
  "client.noSessions": "没有正在运行的会话。",
  "client.noSound": "无法打开声音输出：{reason}",
  "client.noWorkspace": "还没有工作区。请用配对码添加。",
+ "client.notKept": "此用户没有用于保存设置的文件夹，因此客户端退出后不会保留您输入的任何内容。",
  "client.notOffered": "服务器不提供 {picked}，因此会话使用 {carries}。",
  "client.nothingFound": "未找到任何内容。",
  "client.nowDecodes": "视频流现为 {format}，此设备可以解码。",

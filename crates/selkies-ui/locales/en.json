@@ -123,6 +123,7 @@
  "client.noSessions": "No sessions are running.",
  "client.noSound": "No sound output could be opened: {reason}",
  "client.noWorkspace": "No workspace yet. Add one with its pairing code.",
+ "client.notKept": "This user has no folder for settings, so nothing you enter is kept once the client ends.",
  "client.notOffered": "The server does not offer {picked}, so the session runs over {carries}.",
  "client.nothingFound": "Nothing found.",
  "client.nowDecodes": "The stream is now {format}, which this device can decode.",

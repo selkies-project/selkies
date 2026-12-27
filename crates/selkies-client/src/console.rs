@@ -101,17 +101,18 @@ impl Log for Lines {
 
 /// Starts the log, its file in `folder`, and has a panic of the main thread shown as what ends the
 /// program.
-pub fn start_log(folder: &Path) {
+pub fn start_log(folder: Option<&Path>) {
     let level = std::env::var("SELKIES_LOG").ok();
     let level = level.and_then(|level| level.trim().parse().ok());
     if log::set_logger(&Lines).is_ok() {
         log::set_max_level(level.unwrap_or(LevelFilter::Info));
     }
-    match open_file(folder) {
-        Ok(file) => {
+    match folder.map(|folder| (folder, open_file(folder))) {
+        Some((_, Ok(file))) => {
             *FILE.lock().unwrap_or_else(PoisonError::into_inner) = Some((file, FILE_BYTES));
         }
-        Err(err) => log::warn!("no log is kept in {}: {err}", folder.display()),
+        Some((folder, Err(err))) => log::warn!("no log is kept in {}: {err}", folder.display()),
+        None => log::warn!("no log is kept, as this user has no folder for settings"),
     }
     std::panic::set_hook(Box::new(|panic| {
         let trace = std::backtrace::Backtrace::capture();

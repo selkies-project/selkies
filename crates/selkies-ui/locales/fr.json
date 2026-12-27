@@ -123,6 +123,7 @@
  "client.noSessions": "Aucune session en cours.",
  "client.noSound": "Aucune sortie audio n'a pu être ouverte : {reason}",
  "client.noWorkspace": "Aucun espace de travail. Ajoutez-en un avec son code d'association.",
+ "client.notKept": "Cet utilisateur n’a pas de dossier de réglages : rien de ce que vous saisissez n’est conservé à la fermeture du client.",
  "client.notOffered": "Le serveur ne propose pas {picked}, la session passe donc par {carries}.",
  "client.nothingFound": "Aucun résultat.",
  "client.nowDecodes": "Le flux est désormais en {format}, que cet appareil peut décoder.",

@@ -123,6 +123,7 @@
  "client.noSessions": "沒有執行中的工作階段。",
  "client.noSound": "無法開啟聲音輸出：{reason}",
  "client.noWorkspace": "還沒有工作區。請用配對碼新增。",
+ "client.notKept": "此使用者沒有用於儲存設定的資料夾，因此用戶端結束後不會保留您輸入的任何內容。",
  "client.notOffered": "伺服器不提供 {picked}，因此工作階段使用 {carries}。",
  "client.nothingFound": "找不到任何項目。",
  "client.nowDecodes": "串流現為 {format}，此裝置可以解碼。",

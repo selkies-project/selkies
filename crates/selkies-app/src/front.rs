@@ -996,7 +996,7 @@ impl FrontController {
             runtime.spawn_blocking(clear_downloads);
         }
 
-        Ok(Self {
+        let mut front = Self {
             mode: FrontMode::Hub,
             ui,
             grab,
@@ -1059,7 +1059,12 @@ impl FrontController {
             ear: Ear::default(),
             settling: None,
             saves: BTreeMap::new(),
-        })
+        };
+        if !front.vault.keeps() {
+            let words = front.ui.state.translator().t("client.notKept").to_owned();
+            front.ui.state.push_toast(ToastLevel::Warn, words, 10_000);
+        }
+        Ok(front)
     }
 
     /// Returns the shared Tokio runtime handle for spawning auxiliary tasks (such as `display2`).
@@ -7432,6 +7437,20 @@ mod tests {
         assert_eq!(host_of("https://127.0.0.1:9/m.yml"), "");
         assert_eq!(host_of("https://127.0.0.1:8/m.yml"), "127.0.0.1");
         assert_eq!(host_of(""), "", "the server serves it");
+    }
+
+    #[test]
+    fn what_is_not_kept_is_said() {
+        let front = |vault: ClientVault| {
+            let metrics = ViewportPreset::Desktop720p.metrics();
+            FrontController::new(vault, metrics, ClientCapabilities::desktop_native())
+                .expect("create front controller")
+        };
+        let dir = TempDirGuard::new("kept");
+        let kept = front(ClientVault::open(&dir.0).expect("open vault"));
+        assert!(kept.ui.state.toasts.is_empty());
+        let passing = front(ClientVault::of_this_run().expect("a vault"));
+        assert_eq!(passing.ui.state.toasts.len(), 1);
     }
 
     #[test]

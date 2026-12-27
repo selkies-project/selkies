@@ -229,17 +229,41 @@ pub struct VaultSecrets {
     pub sealskin_secrets: BTreeMap<String, SealSkinSecret>,
 }
 
-/// Resolves the application data directory, honoring an explicit `--data-dir` override first and
-/// falling back to `dirs::config_dir()/selkies-client` or a temp directory in minimal environments.
+/// The application's data directory: the one `--data-dir` names, or `selkies-client` where this device
+/// keeps settings. `None` where it has no such place, as for a user without a home: a folder all share
+/// is none, since whoever made it first would own what is kept there.
 #[must_use]
-pub fn resolve_data_dir(override_dir: Option<&Path>) -> PathBuf {
-    if let Some(dir) = override_dir {
-        return dir.to_path_buf();
+pub fn resolve_data_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    override_dir
+        .map(Path::to_path_buf)
+        .or_else(|| Some(dirs::config_dir()?.join(DEFAULT_DATA_DIR_NAME)))
+}
+
+/// A folder for what one run hands to other programs, as copied files and printed documents: for this
+/// user alone, under a name nobody can foretell, and gone with the last who holds it.
+#[derive(Debug)]
+struct Passing(PathBuf);
+
+impl Passing {
+    fn new() -> VaultResult<Self> {
+        let name = format!("{DEFAULT_DATA_DIR_NAME}-{}", ClientVault::free_id()?);
+        let path = std::env::temp_dir().join(name);
+        #[cfg_attr(
+            not(unix),
+            expect(unused_mut, reason = "a user's own folder is private there")
+        )]
+        let mut folder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(&path)?;
+        Ok(Self(path))
     }
-    if let Some(cfg) = dirs::config_dir() {
-        return cfg.join(DEFAULT_DATA_DIR_NAME);
+}
+
+impl Drop for Passing {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
-    std::env::temp_dir().join(DEFAULT_DATA_DIR_NAME)
 }
 
 /// Parses a human-readable grab shortcut specification (such as `"Ctrl+Alt+G"`, `"Right Ctrl"`,
@@ -329,6 +353,8 @@ pub struct ClientVault {
     pub secrets: VaultSecrets,
     /// What both were as this program last read or wrote them.
     known: Arc<Mutex<[Value; 2]>>,
+    /// Where nothing is kept, the folder of this run.
+    passing: Option<Arc<Passing>>,
 }
 
 impl ClientVault {
@@ -365,7 +391,28 @@ impl ClientVault {
             prefs,
             secrets,
             known: Arc::new(Mutex::new(known)),
+            passing: None,
         })
+    }
+
+    /// A vault of this run alone, for a device without a place for settings: it writes none of what it
+    /// holds, and [`Self::data_dir`] is gone with it.
+    pub fn of_this_run() -> VaultResult<Self> {
+        let passing = Passing::new()?;
+        Ok(Self {
+            data_dir: passing.0.clone(),
+            key: [0; VAULT_KEY_LEN],
+            prefs: ClientPreferences::default(),
+            secrets: VaultSecrets::default(),
+            known: Arc::default(),
+            passing: Some(Arc::new(passing)),
+        })
+    }
+
+    /// Whether what the vault holds is there in the next run too.
+    #[must_use]
+    pub const fn keeps(&self) -> bool {
+        self.passing.is_none()
     }
 
     /// Returns the vault's root data directory.
@@ -420,6 +467,9 @@ impl ClientVault {
 
     /// Persists non-secret preferences to `prefs.json` atomically.
     pub fn save_prefs(&self) -> VaultResult<()> {
+        if !self.keeps() {
+            return Ok(());
+        }
         let read = |raw: &[u8]| Ok(serde_json::from_slice(raw)?);
         let write = |all: &Value| {
             let bytes = serde_json::to_vec_pretty(all)?;
@@ -439,6 +489,9 @@ impl ClientVault {
     /// Encrypts [`Self::secrets`] with `AES-256-GCM` and writes `vault.enc` atomically (`0600` on
     /// Unix).
     pub fn save_secrets(&self) -> VaultResult<()> {
+        if !self.keeps() {
+            return Ok(());
+        }
         let read = |raw: &[u8]| Ok(serde_json::from_slice(&decrypt_blob(&self.key, raw)?)?);
         let write = |all: &Value| {
             let ciphertext = encrypt_blob(&self.key, &serde_json::to_vec(all)?)?;
@@ -550,15 +603,19 @@ impl ClientVault {
 
     /// Opens the companion [`FilePinStore`] inside this vault's data directory.
     pub fn open_pin_store(&self) -> VaultResult<FilePinStore> {
+        if !self.keeps() {
+            return Ok(FilePinStore::default());
+        }
         FilePinStore::open(self.data_dir.join(PINS_FILE_NAME))
     }
 }
 
 /// Disk-backed [`TlsPinStore`] persisting Trust-On-First-Use SHA-256 leaf certificate fingerprints
 /// to a JSON map (`host:port -> sha256:...`).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FilePinStore {
-    path: PathBuf,
+    /// `None` for one that forgets them with this run.
+    path: Option<PathBuf>,
     pins: RwLock<BTreeMap<String, String>>,
     /// What they were as this program last read or wrote them.
     known: Mutex<Value>,
@@ -578,16 +635,10 @@ impl FilePinStore {
             Ok(serde_json::from_slice(raw)?)
         })?;
         Ok(Self {
-            path,
+            path: Some(path),
             known: Mutex::new(serde_json::to_value(&pins)?),
             pins: RwLock::new(pins),
         })
-    }
-
-    /// Returns the backing JSON file path.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Returns a cloned snapshot of all currently persisted `host:port -> sha256:...` pins.
@@ -606,10 +657,13 @@ impl FilePinStore {
     }
 
     fn flush(&self) -> VaultResult<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
         let read = |raw: &[u8]| Ok(serde_json::from_slice(raw)?);
-        let write = |all: &Value| atomic_write(&self.path, &serde_json::to_vec_pretty(all)?, false);
-        let folder = self.path.parent().unwrap_or(Path::new("."));
-        let name = self.path.file_name().unwrap_or_default();
+        let write = |all: &Value| atomic_write(path, &serde_json::to_vec_pretty(all)?, false);
+        let folder = path.parent().unwrap_or(Path::new("."));
+        let name = path.file_name().unwrap_or_default();
         let pins = self.pins.read().clone();
         save(folder, name, &pins, &mut self.known.lock(), read, write)
     }
@@ -631,8 +685,7 @@ impl TlsPinStore for FilePinStore {
         if let Err(err) = self.flush() {
             log::warn!(
                 target: "vault",
-                "failed to persist TLS pin for {host_key} to {}: {err}",
-                self.path.display()
+                "failed to persist TLS pin for {host_key}: {err}"
             );
         }
     }
@@ -957,6 +1010,37 @@ mod tests {
         let vault = ClientVault::open(&dir.0).expect("open it again");
         assert_eq!(vault.prefs.saved_hosts, [lab], "what one forgot is gone");
         assert!(vault.secrets.host_auth.is_empty());
+    }
+
+    #[test]
+    fn a_vault_of_one_run_writes_nothing_and_takes_its_folder_with_it() {
+        let mut vault = ClientVault::of_this_run().expect("a folder");
+        let other = ClientVault::of_this_run().expect("another");
+        assert_ne!(vault.data_dir(), other.data_dir());
+        let desk = host("https://desk.example");
+        let id = desk.id.clone();
+        vault.upsert_host(desk, Some(login("desk"))).expect("held");
+        let pins = vault.open_pin_store().expect("the pins");
+        pins.set_pin("desk.example:443", "sha256:1".to_owned());
+        assert_eq!(vault.host_auth(&id), login("desk"));
+        assert!(pins.get_pin("desk.example:443").is_some());
+        assert!(!vault.keeps());
+        let folder = vault.data_dir().to_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&folder)
+                .expect("the folder")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        assert_eq!(fs::read_dir(&folder).expect("the folder").count(), 0);
+        let held = vault.clone();
+        drop(vault);
+        assert!(folder.exists());
+        drop(held);
+        assert!(!folder.exists());
     }
 
     #[test]

@@ -123,6 +123,7 @@
  "client.noSessions": "Không có phiên nào đang chạy.",
  "client.noSound": "Không mở được đầu ra âm thanh nào: {reason}",
  "client.noWorkspace": "Chưa có không gian làm việc. Hãy thêm bằng mã ghép nối.",
+ "client.notKept": "Người dùng này không có thư mục cho cài đặt, nên mọi thứ bạn nhập sẽ không được giữ lại khi đóng ứng dụng khách.",
  "client.notOffered": "Máy chủ không cung cấp {picked}, nên phiên chạy qua {carries}.",
  "client.nothingFound": "Không tìm thấy gì.",
  "client.nowDecodes": "Luồng hiện là {format}, thiết bị này giải mã được.",

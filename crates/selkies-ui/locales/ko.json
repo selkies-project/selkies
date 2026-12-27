@@ -123,6 +123,7 @@
  "client.noSessions": "실행 중인 세션이 없습니다.",
  "client.noSound": "소리 출력을 열 수 없습니다: {reason}",
  "client.noWorkspace": "아직 작업 공간이 없습니다. 페어링 코드로 추가하세요.",
+ "client.notKept": "이 사용자에게 설정을 저장할 폴더가 없어 클라이언트를 종료하면 입력한 내용이 남지 않습니다.",
  "client.notOffered": "서버가 {picked}을(를) 제공하지 않아 세션이 {carries}(으)로 실행됩니다.",
  "client.nothingFound": "찾은 항목이 없습니다.",
  "client.nowDecodes": "이제 스트림은 이 기기에서 디코딩할 수 있는 {format}입니다.",
