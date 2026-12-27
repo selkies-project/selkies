@@ -92,6 +92,7 @@ use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 use selkies_winsec::acl::{Descriptor, SYSTEM, token_user};
 use selkies_winsec::files::{Others, check_for_one_user};
 
+use crate::http::listen::{ListenError, bind_listen_sockets, resolve_listen_addresses};
 use crate::secure_desktop::helper;
 use crate::secure_desktop::wire::Refusal;
 use crate::server::SUPERVISED;
@@ -180,8 +181,8 @@ pub fn main(args: &[String], prog: &str) -> i32 {
 }
 
 /// The settings of a server that Explorer started, resolved by `resolve`: a password is asked for
-/// where none is set, and the window says where the page is. None where the service serves it, which
-/// the window then says until it is closed: a second server would find its port taken.
+/// where none is set, and the window says where the page is. None where the service serves it, or where
+/// something else has the port, which the window then says until it is closed.
 pub fn from_explorer(resolve: impl Fn() -> Settings) -> Option<Settings> {
     let mut settings = resolve();
     let mut set = None;
@@ -205,6 +206,15 @@ pub fn from_explorer(resolve: impl Fn() -> Settings) -> Option<Settings> {
         return None;
     }
     if !crate::http::lacks_password(&settings) {
+        if let Some(port) = taken(&settings) {
+            println!(
+                "\nSelkies: nothing was started: port {port} is taken on this computer, by another program, by \
+                 Selkies in another window, or by Windows. Close what has it, or start the server in a prompt with \
+                 another port, as in \"selkies.exe --port=9000\"."
+            );
+            crate::server::hold_window();
+            return None;
+        }
         println!(
             "Open {} in a browser on this computer and sign in as {}. Closing this window ends the server.",
             crate::http::local_page(&settings),
@@ -212,6 +222,20 @@ pub fn from_explorer(resolve: impl Fn() -> Settings) -> Option<Settings> {
         );
     }
     Some(settings)
+}
+
+/// The port a server with the settings `s` would open and something on this computer has already.
+fn taken(s: &Settings) -> Option<u16> {
+    let ports = crate::http::ports(s).into_iter();
+    ports
+        .filter_map(|port| u16::try_from(port).ok())
+        .find(|port| {
+            let opened = resolve_listen_addresses(s.addr(), *port)
+                .and_then(|at| bind_listen_sockets(s.addr(), &at));
+            // The other program may keep the port to itself, and Windows some for its own use.
+            let taken = [io::ErrorKind::AddrInUse, io::ErrorKind::PermissionDenied];
+            matches!(opened, Err(ListenError::Bind { errno, .. }) if taken.contains(&errno.kind()))
+        })
 }
 
 /// Whether something on this computer answers at the TCP port `port`.
@@ -1341,6 +1365,18 @@ mod tests {
         let line = command_line(program, &[&["service", "run"], &given[..]].concat());
         assert_eq!(server_arguments(&line), given);
         assert!(server_arguments(&command_line(program, &["service", "run"])).is_empty());
+    }
+
+    #[test]
+    fn a_port_that_something_has_is_known_before_the_page_is_named() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let args = texts(&["--addr=127.0.0.1", &format!("--port={port}")]);
+        let settings = Settings::parse(&args, &|_| None);
+        assert_eq!(taken(&settings), Some(port));
+        drop(held);
+        assert_eq!(taken(&settings), None);
+        assert_eq!(taken(&settings), None, "asking does not take it");
     }
 
     #[test]
