@@ -3568,7 +3568,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			if (/Firefox/.test(navigator.userAgent)) videoElement.disablePictureInPicture = true;
 			// WebKit can refuse the track's play() and start the video by itself
 			// moments later; the button its refusal showed then has nothing to start.
+			// The page asks for the dashboard on the event (lib/core-first.ts).
 			videoElement.addEventListener('playing', (): void => {
+				window.dispatchEvent(new Event('selkiesStreamShown'));
 				if (!showStart || videoElement!.paused) return;
 				showStart = false;
 				hidePlayButton();

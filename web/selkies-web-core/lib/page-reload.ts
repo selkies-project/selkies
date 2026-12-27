@@ -21,7 +21,8 @@ import type { Plugin } from 'vite';
 /**
  * Loads the page again when a module script or a stylesheet of its own failed.
  *
- * It acts once every one of them has come or failed, when the browser's cache
+ * It acts once every one of them has come or failed, those `coreFirst` holds
+ * back (`core-first.ts`) among them, when the browser's cache
  * holds the others, so the next load asks for little more than the lost one.
  * The window's `load` may be long after that: the core streams before the
  * dashboard has come, and Chromium holds `load` back for a `<video>` without a
@@ -44,7 +45,7 @@ import type { Plugin } from 'vite';
  */
 function reloadOnLostFile(): void {
     const MAX_RELOADS = 3;
-    const FILES = 'script[type=module][src], link[rel=stylesheet]';
+    const FILES = 'script[type=module][src], script[type=after-core], link[rel=stylesheet]';
     const state: unknown = history.state;
     const reloads = typeof state === 'object' && state !== null && 'selkiesReloads' in state ? Number(state.selkiesReloads) : 0;
     const count = (n: number): void => { history.replaceState(Object.assign({}, history.state, { selkiesReloads: n }), ''); };
