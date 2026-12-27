@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::clipboard::Told;
 use super::framebuffer::Framebuffer;
@@ -31,7 +31,7 @@ use super::handshake::{self, Credentials, Demand, Failure};
 use super::message::{self, After, Event, Reader};
 use super::transport::{Both, Incoming, Outgoing, Target};
 use super::writer::{self, Outbound, Peer};
-use super::{Controls, Trouble, cursor};
+use super::{Controls, Spaced, Trouble, cursor};
 
 /// The first wait before connecting again, doubled by each failure.
 pub const MIN_BACKOFF: Duration = Duration::from_millis(500);
@@ -53,7 +53,7 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
         demand = Some(Demand::Username);
     }
     while !controls.stopped() {
-        let since = std::time::Instant::now();
+        let since = Instant::now();
         let failure = match connect(controls, target, demand) {
             Ok((from, to, name, fb)) => {
                 // A weak login is for a server that has nothing better, as this one has.
@@ -218,6 +218,7 @@ fn serve(
 fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reader) -> String {
     let mut changes: VecDeque<i64> = VecDeque::with_capacity(BUSY_CHANGES);
     let mut size = (reader.fb.width(), reader.fb.height());
+    let mut said = Spaced::default();
     loop {
         if controls.stopped() {
             return "stopped".to_string();
@@ -231,10 +232,12 @@ fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reade
         };
         let now_size = (reader.fb.width(), reader.fb.height());
         if now_size != size {
-            println!(
-                "[VNC] The server's framebuffer is {}x{} now, from {}x{}",
-                now_size.0, now_size.1, size.0, size.1
-            );
+            if said.may(Instant::now()) {
+                println!(
+                    "[VNC] The server's framebuffer is {}x{} now, from {}x{}",
+                    now_size.0, now_size.1, size.0, size.1
+                );
+            }
             size = now_size;
             peer.set_size(size.0, size.1);
             if peer.continuous() {
@@ -293,7 +296,11 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
                 controls.outbox.push(early);
             }
         }
-        Event::SizeRefused(why) => println!("[VNC] The server refused the size: {why}"),
+        Event::SizeRefused(why) => {
+            if peer.size_refused() {
+                println!("[VNC] The server refused the size: {why}");
+            }
+        }
         Event::TakesKeyNumbers => {
             peer.key_numbers.store(true, Ordering::Relaxed);
             controls.key_numbers.store(true, Ordering::Relaxed);

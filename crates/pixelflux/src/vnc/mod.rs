@@ -100,6 +100,33 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// The type the server's text goes to the clipboard sink as.
 const TEXT_MIME: &str = "text/plain;charset=utf-8";
 
+/// Holds a line the server decides on, as each new size is, to ten at once and then one a second:
+/// one that changes its size without end would fill the disk with them.
+#[derive(Default)]
+struct Spaced {
+    /// The lines that count against the next, and since when.
+    said: u32,
+    since: Option<Instant>,
+}
+
+impl Spaced {
+    const AT_ONCE: u32 = 10;
+
+    /// Whether the line may be said `now`, which then counts.
+    fn may(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        let passed = now.saturating_duration_since(since).as_secs();
+        if passed > 0 {
+            let passed = u32::try_from(passed).unwrap_or(u32::MAX);
+            self.said = self.said.saturating_sub(passed);
+            self.since = Some(now);
+        }
+        let may = self.said < Self::AT_ONCE;
+        self.said += u32::from(may);
+        may
+    }
+}
+
 /// A password, which neither a log line nor a settings value printed for debugging shows.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Password(String);

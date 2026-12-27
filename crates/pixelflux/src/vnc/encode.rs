@@ -15,9 +15,9 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::Controls;
 use super::framebuffer::{PIXEL, Rect};
 use super::screen::Picture;
+use super::{Controls, Spaced};
 use crate::CaptureSettings;
 use crate::encoders::FrameSource;
 use crate::encoders::overlay::Marked;
@@ -39,6 +39,7 @@ pub fn run(controls: &Controls, mut settings: CaptureSettings, deliver: &dyn Fn(
     let recording = RecordingSink::try_bind(&settings.recording_socket, settings.target_fps);
     let mut pace = FramePace::windowed();
     let mut pipeline: Option<X11Pipeline> = None;
+    let mut said = Spaced::default();
     let mut marked = Marked::new(&settings);
     let mut still = StillRefresh::with_max_mib(settings.still_max_mib);
     while let Some((mut picture, trigger, period)) = controls.next_frame(&mut pace) {
@@ -66,7 +67,9 @@ pub fn run(controls: &Controls, mut settings: CaptureSettings, deliver: &dyn Fn(
                 drop(pipeline.take());
                 let source = FrameSource::Host { rgba: false };
                 let opened = X11Pipeline::reading(settings.clone(), source, "VNC");
-                println!("{}", opened.settings_line(&settings));
+                if said.may(Instant::now()) {
+                    println!("{}", opened.settings_line(&settings));
+                }
                 pipeline = Some(opened);
             }
             picture.retired.clear();

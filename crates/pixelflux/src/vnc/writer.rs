@@ -147,6 +147,8 @@ struct Sizing {
     screen: Option<Screen>,
     /// The size asked for before it did.
     early: Option<(u16, u16)>,
+    /// One was asked for, and no refusal heard since.
+    asked: bool,
 }
 
 impl Peer {
@@ -170,6 +172,12 @@ impl Peer {
         sizing.screen = Some(screen);
         let (width, height) = sizing.early.take()?;
         Some(Outbound::Size { width, height })
+    }
+
+    /// The server refused a size: whether one was asked for since the last refusal. A server can
+    /// send any number of them unasked.
+    pub fn size_refused(&self) -> bool {
+        std::mem::take(&mut self.sizing().asked)
     }
 
     /// This client's clipboard, as the server knows it.
@@ -445,7 +453,10 @@ fn write(
         Outbound::Size { width, height } => {
             let mut sizing = peer.sizing();
             match sizing.screen {
-                Some(screen) => message::set_desktop_size(*width, *height, screen),
+                Some(screen) => {
+                    sizing.asked = true;
+                    message::set_desktop_size(*width, *height, screen)
+                }
                 None => {
                     // The server says that it takes sizes with an update, if at all.
                     sizing.early = Some((*width, *height));
@@ -540,6 +551,15 @@ mod tests {
             input,
             ..Stall::new(0)
         }
+    }
+
+    #[test]
+    fn a_refused_size_counts_once_for_each_that_was_asked_for() {
+        let peer = Peer::default();
+        assert!(!peer.size_refused(), "none was asked for");
+        peer.sizing().asked = true;
+        assert!(peer.size_refused());
+        assert!(!peer.size_refused());
     }
 
     #[test]

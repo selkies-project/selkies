@@ -1133,3 +1133,15 @@ mod tls {
         assert!(error.to_string().contains("SHA-256"), "{error}");
     }
 }
+
+#[test]
+fn a_line_the_server_decides_on_comes_ten_times_and_then_once_a_second() {
+    let (mut said, start) = (super::Spaced::default(), Instant::now());
+    let mut lines = |from: u64, to: u64| {
+        let at = |ms| start + Duration::from_millis(ms);
+        (from..to).filter(|ms| said.may(at(*ms))).count()
+    };
+    assert_eq!(lines(0, 1000), 10);
+    assert_eq!(lines(1000, 6000), 5);
+    assert_eq!(lines(60_000, 60_500), 10, "quiet makes room for as many");
+}
