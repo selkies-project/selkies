@@ -921,10 +921,10 @@ impl FrontController {
             .hub
             .saved_hosts
             .clone_from(&vault.prefs.saved_hosts);
-        if let Some(first_ss) = vault.prefs.sealskin_profiles.first() {
+        if let Some(saved) = vault.prefs.sealskin_profiles.last() {
             ui_state.hub.sealskin = Some(SealSkinWorkspace {
-                server_url: first_ss.url.clone(),
-                auth_kind: first_ss.auth_kind,
+                server_url: saved.url.clone(),
+                auth_kind: saved.auth_kind,
                 connected: false,
                 apps: Vec::new(),
                 running: Vec::new(),
@@ -1181,6 +1181,21 @@ impl FrontController {
         }
         self.sealskin_launch = Some(config);
         self.ui.mark_dirty();
+    }
+
+    /// Opens the workspace used last again, with the key kept for it.
+    pub fn open_saved_workspace(&mut self) {
+        let Some(saved) = self.vault.prefs.sealskin_profiles.last().cloned() else {
+            return;
+        };
+        let secret = self.vault.sealskin_secret(&saved.id);
+        let tab = self.ui.state.hub.active_tab;
+        match profile_of(&saved, secret) {
+            Ok(profile) => self.activate_sealskin_profile(profile, saved.auth_kind, None, None),
+            Err(err) => self.notice(ToastLevel::Error, "client.failed", &err),
+        }
+        // Nobody asked to see it just now.
+        self.ui.state.hub.active_tab = tab;
     }
 
     fn build_sealskin_profile(
@@ -4715,6 +4730,27 @@ pub fn parse_remote_cursor_update(payload: &str) -> Result<RemoteCursorUpdate, S
     })
 }
 
+/// A saved workspace with its kept key, which is what its user gave: a key, a key file, or the code
+/// they paired with.
+fn profile_of(
+    saved: &SealSkinProfileRecord,
+    secret: Option<&SealSkinSecret>,
+) -> Result<ServerProfile, String> {
+    let paired = |text: &str| parse_pairing_payload(text)?.into_server_profile(&saved.name);
+    let given = secret.and_then(|s| s.key_file_payload.as_deref().or(s.app_key.as_deref()));
+    let profile = match given {
+        None => Ok(ServerProfile::new(&saved.name, &saved.url)),
+        Some(text) => match (ApplicationKey::parse(text), ParsedKeyFile::parse(text)) {
+            (Ok(key), _) => ServerProfile::from_application_key(&saved.name, key, Some(&saved.url)),
+            (_, Ok(file)) => file.into_server_profile(&saved.name),
+            _ => paired(text),
+        },
+    };
+    let mut profile = profile.map_err(|e| e.to_string())?;
+    profile.tls_fingerprint.clone_from(&saved.tls_fingerprint);
+    Ok(profile)
+}
+
 /// Downscales a [`DecodedFrame`] into an opaque RGBA8 Hub session thumbnail
 /// capped at `max_width` pixels ([`downscale_rgba`]).
 fn downscale_frame_for_hub_preview(
@@ -5798,6 +5834,40 @@ mod tests {
         let cursors = front.drain_window_actions().into_iter();
         let cursors = cursors.filter(|a| matches!(a, WindowAction::SetRemoteCursor(_)));
         assert!(cursors.count() >= 200, "and all is heard, in {turns} turns");
+    }
+
+    #[test]
+    fn a_workspace_is_there_again_after_a_restart() {
+        let dir = TempDirGuard::new("workspace");
+        let start = || {
+            let vault = ClientVault::open(&dir.0).expect("open vault");
+            let metrics = ViewportPreset::Desktop720p.metrics();
+            let native = ClientCapabilities::desktop_native();
+            FrontController::new(vault, metrics, native).expect("a front")
+        };
+        let exported = json!({"signIn": "app_key", "applicationKey": "ssk_b_two@127.0.0.1:9"});
+        for (given, server, key) in [
+            ("ssk_a_one@127.0.0.1:7", "https://127.0.0.1:7", "ssk_a_one"),
+            (&exported.to_string(), "https://127.0.0.1:9", "ssk_b_two"),
+        ] {
+            let mut front = start();
+            let target = given.to_owned();
+            front.execute_ui_command(UiCommand::HubPairSealSkin { target });
+            assert!(front.sealskin_client.is_some(), "{given}");
+            drop(front);
+
+            let mut front = start();
+            let shown = front.ui.state.hub.sealskin.as_ref().expect("it is shown");
+            assert_eq!(shown.server_url, server, "the one used last");
+            front.open_saved_workspace();
+            let client = front.sealskin_client.as_ref().expect("and open");
+            assert_eq!(client.profile().url, server);
+            let selkies_sealskin::SealSkinAuth::ApplicationKey(held) = &client.profile().auth
+            else {
+                panic!("without its key");
+            };
+            assert_eq!(held.token(), key);
+        }
     }
 
     #[test]

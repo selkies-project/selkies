@@ -486,22 +486,21 @@ impl ClientVault {
             .unwrap_or_default()
     }
 
-    /// Upserts a SealSkin server profile and optional encrypted [`SealSkinSecret`].
+    /// Upserts a SealSkin server profile and optional encrypted [`SealSkinSecret`]. The one that was
+    /// used last is the last.
     pub fn upsert_sealskin_profile(
         &mut self,
         profile: SealSkinProfileRecord,
         secret: Option<SealSkinSecret>,
     ) -> VaultResult<()> {
         let id = profile.id.clone();
-        if let Some(existing) = self.prefs.sealskin_profiles.iter_mut().find(|p| p.id == id) {
-            if !same_server(&existing.url, &profile.url) {
-                self.secrets.sealskin_secrets.remove(&id);
-            }
-            *existing = profile;
-        } else {
+        let profiles = &mut self.prefs.sealskin_profiles;
+        let before = profiles.iter().position(|p| p.id == id);
+        let before = before.map(|at| profiles.remove(at));
+        if !before.is_some_and(|before| same_server(&before.url, &profile.url)) {
             self.secrets.sealskin_secrets.remove(&id);
-            self.prefs.sealskin_profiles.push(profile);
         }
+        profiles.push(profile);
         if let Some(sec) = secret {
             self.secrets.sealskin_secrets.insert(id, sec);
         }

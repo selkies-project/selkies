@@ -418,6 +418,9 @@ impl DesktopApp {
                 front.configure_sealskin(ss);
             }
         }
+        if launch.sealskin.is_none() && launch.direct_connect.is_none() {
+            front.open_saved_workspace();
+        }
         if let Some(direct) = launch.direct_connect.clone() {
             if launch.linked {
                 front.open_link(Linked::Session(Box::new(direct)));
