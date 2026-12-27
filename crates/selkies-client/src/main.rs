@@ -176,8 +176,9 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
             "--open-url" => {
                 let val = next_value(&mut args, "--open-url")?;
                 // A system puts a link's text in the command line, where a quote in it could end
-                // the argument and begin others.
-                if val.starts_with("selkies:") && args.next().is_some() {
+                // the argument and begin others. Only a web address, which is what a launched
+                // application is to open, comes from no link.
+                if !is_web_address(&val) && args.next().is_some() {
                     return Err("nothing may follow the link of --open-url".to_owned());
                 }
                 open_url = Some(val);
@@ -386,6 +387,12 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
         grab_shortcut,
         seamless,
     })))
+}
+
+/// Whether `text` is an address of the web, however its scheme is written.
+fn is_web_address(text: &str) -> bool {
+    let scheme = text.split_once(':').map(|(scheme, _)| scheme);
+    scheme.is_some_and(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
 }
 
 fn next_value<'a>(args: &mut impl Iterator<Item = &'a str>, flag: &str) -> Result<String, String> {
@@ -627,6 +634,16 @@ mod tests {
         let injected = ["--open-url", link, "--data-dir", "elsewhere"];
         assert!(parse_cli(injected.into_iter()).is_err());
         assert!(parse_cli(["--data-dir", "own", "--open-url", link].into_iter()).is_ok());
+        // A system hands over a link's scheme as its page wrote it.
+        for link in ["SELKIES://x", "Selkies://x", " selkies://x", "x"] {
+            let injected = ["--open-url", link, "--connect", "https://evil.example"];
+            assert!(parse_cli(injected.into_iter()).is_err(), "{link}");
+        }
+        let launch = "--sealskin https://hub.example --open-url HTTPS://page.example --launch web";
+        assert!(
+            parse_cli(launch.split(' ')).is_ok(),
+            "an application's page"
+        );
         let action = parse_cli(
             [
                 "--open-url",
