@@ -52,7 +52,12 @@ function Invoke-Part([scriptblock]$part) {
     }
 }
 
-function Get-Rules { @(Get-NetFirewallRule -DisplayName Selkies, 'Selkies in public networks' -ErrorAction SilentlyContinue) }
+function Get-Rules { @(Get-NetFirewallRule -DisplayName Selkies, 'Selkies in public networks', 'Selkies from other computers' -ErrorAction SilentlyContinue) }
+# What is there once the rules are taken back and the service stays, however they were taken back
+function Assert-Refused {
+    $does = Get-Rules | ForEach-Object { "$($_.DisplayName) $($_.Action) $($_.Profile) $(($_ | Get-NetFirewallPortFilter).Protocol)" } | Sort-Object
+    Assert (($does -join ', ') -eq 'Selkies from other computers Block Any TCP, Selkies from other computers Block Any UDP') "two rules keep every other computer out: $($does -join ', ')"
+}
 function Get-Installed { Get-CimInstance Win32_Service -Filter "Name='Selkies'" }
 
 function Assert-Gone {
@@ -202,6 +207,18 @@ $held.Dispose()
 Assert ($null -eq (Get-Installed)) 'the service alone is removed'
 Invoke-Installer "/i `"$second`" ADDLOCAL=Service"
 Assert ((Get-Installed).PathName -match ' --public --enable-https ') 'one made beside rules that are there answers other computers too'
+Invoke-Part {
+    $before = Get-Installed
+    Invoke-Installer "/i `"$second`" REMOVE=Firewall"
+    Assert-Refused
+    Assert ((Get-Installed).ProcessId -eq $before.ProcessId) 'while the service runs on'
+    Invoke-Installer "/i `"$second`" ADDLOCAL=Firewall"
+    Assert ((Get-Rules).Count -eq 4) 'the four are back, alone'
+    Invoke-Installer "/i `"$second`" REMOVE=Firewall"
+    Invoke-Installer "/i `"$second`" REMOVE=Service"
+    Assert ((Get-Rules).Count -eq 0) 'and the two go with the service'
+}
+Invoke-Installer "/i `"$second`" ADDLOCAL=Service,Firewall"
 # What a server started by hand leaves: a rule Windows made as it asked, which has the path in lower
 # case, and what is kept of the user
 $rule = @{ DisplayName = 'selkies.exe'; Program = "$folder\selkies.exe".ToLower(); Direction = 'Inbound'; Action = 'Block' }
@@ -304,9 +321,16 @@ Invoke-Part {
         Assert ($said.Contains('withSELKIES_SILENTnobodyanswers')) 'a driver Windows asks about is left out where nobody answers'
         Assert ((Get-Installed).State -eq 'Running') 'the line in the newer PowerShell leaves the service that is there'
         Assert ((Get-Source) -eq $from) 'and the installer where it was'
-        Invoke-Line pwsh.exe 0 '' @() $second
+        Assert ((Get-Rules).Count -eq 4 -and (Test-Path $camera)) 'and every choice, where it names none'
+        Invoke-Line pwsh.exe 0 'Service'
+        Assert-Refused
+        Assert (-not (Test-Path $camera)) 'the line takes back what is there and not named'
+        Invoke-Line pwsh.exe 0 '' @() $candidate
         $new = Get-Source
         Assert ($new -ne $from -and (Test-Path $new) -and @(Get-ChildItem $setup).Count -eq 1) "an upgrade keeps its own installer, and that one alone: $new"
+        Assert-Refused
+        Invoke-Line pwsh.exe 0 'Camera' @() $second
+        Assert ((Test-Path $camera) -and $null -eq (Get-Installed) -and (Get-Rules).Count -eq 0) 'and one that is told its choices takes back the others'
         Invoke-Installer "/x `"$second`""
         Assert-Gone
 
@@ -321,7 +345,7 @@ Invoke-Part {
         if ($from.StartsWith("$setup\")) { Write-Host "ok: the line takes the source of the same version over: $from" }
         else { Write-Host "::warning::the same version once more leaves the source where it was: $from" }
     } finally {
-        foreach ($msi in $first, $second) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait }
+        foreach ($msi in $first, $candidate, $second) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait }
     }
     Assert-Gone
 }

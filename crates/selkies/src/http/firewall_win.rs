@@ -104,8 +104,9 @@ fn refusal(network: Network, rules: &[Rule], port: u16) -> Option<String> {
         "Windows' firewall is set to refuse every connection there".to_string()
     } else if refused && !is_for_private {
         format!(
-            "a rule of Windows' firewall refuses this program there, as Windows makes one when it asks about a \
-             program and keeps it after a Cancel. {allow}"
+            "a rule of Windows' firewall refuses this program there. The installer makes one where its permission \
+             for private networks was taken back, and Windows as it asks about a program, which it keeps after a \
+             Cancel. {allow}"
         )
     } else if !refused && (network.open || here.any(|rule| rule.lets_in)) {
         return None;

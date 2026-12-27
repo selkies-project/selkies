@@ -16,7 +16,8 @@
 #                     alone and without an administrator
 #   SELKIES_SILENT    1 to install without a dialog
 #   SELKIES_FEATURES  what the dialog would have asked: any of Service, Firewall,
-#                     and Camera, with commas between
+#                     and Camera, with commas between. What is installed and not
+#                     named is taken back, as by a box without its tick
 #   SELKIES_OPTIONAL_DRIVERS  drivers of others to install as well, with a comma
 #                     between: vdd (Virtual Display Driver), audio (VB-CABLE)
 #
@@ -176,7 +177,11 @@
         }
 
         $how = ''
-        if ($features) { $how = "ADDLOCAL=$((@('Selkies') + $features | Select-Object -Unique) -join ',')" }
+        if ($features) {
+            $how = "ADDLOCAL=$((@('Selkies') + $features | Select-Object -Unique) -join ',')"
+            $without = 'Service', 'Firewall', 'Camera' | Where-Object { $_ -notin $features }
+            if ($without) { $how = "$how REMOVE=$($without -join ',')" }
+        }
         # The installer's last page would set the password of the administrator Windows asks for, who
         # may be somebody else; it is asked for below
         if (-not $client) { $how = "$how PASSWORDLATER=1" }
