@@ -1,0 +1,200 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! What a user set is there at the next start: every control of every page is used once, the client
+//! starts anew, and the pages show the same. The settings are those of a server with a graphics card.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use selkies_client_core::ClientConfig;
+use selkies_ui::contract::{ClientCapabilities, ConnectionStatus};
+use selkies_ui::input::{UiInput, ViewportPreset};
+use selkies_ui::panels::View;
+use selkies_ui::tree::{Act, What};
+use serde_json::{Map, Value};
+use tokio::sync::mpsc;
+
+use super::tests::TempDirGuard;
+use super::*;
+
+/// What is the session's alone and off or on again in the next: how the window is, what plays, and what
+/// listens and watches, which a user turns on anew each time. What a preset sets is kept, and its mark
+/// is not.
+const PASSES: [&str; 7] = [
+    "mode:fullscreen",
+    "mode:seamless",
+    "preset:",
+    "stream:audio",
+    "stream:microphone",
+    "stream:video",
+    "stream:webcam",
+];
+
+/// A control's page and id.
+type Place = (usize, String);
+
+/// A session as the client begins one.
+struct Desk {
+    front: FrontController,
+    told: mpsc::Receiver<SessionCommand>,
+}
+
+impl Desk {
+    fn begun(dir: &Path, settings: &Map<String, Value>) -> Self {
+        let vault = ClientVault::open(dir).expect("a vault");
+        let metrics = ViewportPreset::Desktop1080p.metrics();
+        let native = ClientCapabilities::desktop_native();
+        let mut front = FrontController::new(vault, metrics, native).expect("a front");
+        let (cmd_tx, told) = mpsc::channel(256);
+        let (mic_tx, _) = mpsc::channel(4);
+        let (update_tx, update_rx) = tells::channel::<SessionUpdate>(16, &Arc::default());
+        front.session = Some(ActiveSession {
+            config: ClientConfig::new("wss://host.example/websockets"),
+            cmd_tx,
+            mic_tx,
+            update_rx,
+            update_tx,
+            latest_video: Arc::new(Mutex::new(None)),
+        });
+        front.mode = FrontMode::Streaming;
+        let state = &mut front.ui.state;
+        state.snapshot.status = ConnectionStatus::Connected;
+        state.snapshot.input_ownership = InputOwnership::OsdCaptured;
+        state.dashboard_open = true;
+        front.apply_session_update(SessionUpdate::ServerSettings(settings.clone().into()));
+        Self { front, told }
+    }
+
+    /// Shows a page.
+    fn turn_to(&mut self, page: usize) {
+        self.front.ui.state.active_tab = page;
+        self.front.ui.rebuild();
+    }
+
+    /// How each control of each page stands.
+    fn stands(&mut self) -> BTreeMap<Place, What> {
+        let before = self.front.ui.state.active_tab;
+        let mut stands = BTreeMap::new();
+        for (page, _) in View::available(&self.front.ui.state) {
+            self.turn_to(page);
+            for item in self.front.ui.scene().items() {
+                let node = &item.node;
+                if node.act != Act::None && !node.disabled {
+                    stands.insert((page, node.id.clone()), node.what.clone());
+                }
+            }
+        }
+        self.turn_to(before);
+        stands
+    }
+
+    /// Uses a control: a slider goes to another place, and a list to its last entry.
+    fn change(&mut self, (page, id): &Place, what: &What) {
+        self.turn_to(*page);
+        let id = id.clone();
+        if let What::Slider { at, .. } = what {
+            let at = if *at > 0.5 { 0.3 } else { 0.7 };
+            self.front.handle_ui_input(&UiInput::SlideTo { id, at });
+            return;
+        }
+        let ids = |desk: &Self| -> Vec<String> {
+            let items = desk.front.ui.scene().items();
+            let usable = items.filter(|item| item.node.act != Act::None);
+            usable.map(|item| item.node.id.clone()).collect()
+        };
+        let before: BTreeSet<_> = ids(self).into_iter().collect();
+        self.front.handle_ui_input(&UiInput::Use { id });
+        if matches!(what, What::Select { .. }) {
+            self.front.ui.rebuild();
+            let mut entries = ids(self).into_iter().filter(|id| !before.contains(id));
+            if let Some(id) = entries.next_back() {
+                self.front.handle_ui_input(&UiInput::Use { id });
+            }
+        }
+    }
+
+    /// What the server is told of its settings.
+    fn told(&mut self) -> Map<String, Value> {
+        let mut told = Map::new();
+        while let Ok(command) = self.told.try_recv() {
+            if let SessionCommand::SendSettings(settings) = command {
+                told.extend(settings);
+            }
+        }
+        told
+    }
+}
+
+fn settings() -> Map<String, Value> {
+    serde_json::from_str(include_str!("kept/settings.json")).expect("settings")
+}
+
+#[test]
+fn what_a_user_set_is_there_at_the_next_start() {
+    let settings = settings();
+    let first = TempDirGuard::new("kept-first");
+    let all = Desk::begun(&first.0, &settings).stands();
+    let (mut tried, mut kept) = (BTreeSet::new(), 0);
+    let mut lost = Vec::new();
+    for (place, what) in &all {
+        // The quick panel is beside every page.
+        let holds = !matches!(what, What::Button { .. } | What::Tab { .. });
+        let passes = PASSES.iter().any(|id| place.1.starts_with(id));
+        if !holds || !tried.insert(&place.1) || passes {
+            continue;
+        }
+        let dir = TempDirGuard::new("kept-one");
+        let mut desk = Desk::begun(&dir.0, &settings);
+        desk.change(place, what);
+        let after = desk.stands().remove(place);
+        if after.as_ref() == Some(what) {
+            continue;
+        }
+        drop(desk);
+        let again = Desk::begun(&dir.0, &settings).stands().remove(place);
+        kept += 1;
+        if again != after {
+            lost.push(format!(
+                "{place:?}: {what:?}, then {after:?}, now {again:?}"
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+    assert!(kept > 40, "{kept} of {} were tried", all.len());
+}
+
+#[test]
+fn controllers_that_were_turned_off_stay_so_and_no_server_is_told() {
+    let (settings, dir) = (settings(), TempDirGuard::new("kept-pads"));
+    let set = |desk: &mut Desk| {
+        let actions = desk.front.drain_window_actions().into_iter();
+        let set = actions.filter_map(|action| match action {
+            WindowAction::SetGamepadEnabled(enabled) => Some(enabled),
+            _ => None,
+        });
+        set.last()
+    };
+    let switch = (0, "stream:gamepad".to_owned());
+    for (held, on) in [(None, false), (Some(false), true)] {
+        let mut desk = Desk::begun(&dir.0, &settings);
+        assert_eq!(set(&mut desk), held);
+        assert!(!desk.told().contains_key(PADS));
+        desk.change(
+            &switch,
+            &What::Status {
+                good: None,
+                goes_on: false,
+            },
+        );
+        assert_eq!(set(&mut desk), Some(on));
+        assert!(!desk.told().contains_key(PADS));
+    }
+    let mut desk = Desk::begun(&dir.0, &settings);
+    assert_eq!(set(&mut desk), None, "on, as a program begins");
+}

@@ -127,6 +127,8 @@ mod agents;
 mod capture;
 mod coming;
 mod cover;
+#[cfg(test)]
+mod kept;
 mod paste;
 mod prints;
 
@@ -901,6 +903,8 @@ const SOUND_INPUT: &str = "sound_input";
 const SOUND_OUTPUT: &str = "sound_output";
 /// Whether a controller shakes.
 const RUMBLE: &str = "gamepad_rumble";
+/// Whether the controllers here are handed to a session, which is no word for its server.
+const PADS: &str = "gamepad_enabled";
 
 /// Gives the interface a setting the user picked in an earlier session.
 fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
@@ -1013,6 +1017,9 @@ impl FrontController {
         let mut pending_actions = sound_as_left(&ui_state);
         if !ui_state.gamepad_rumble {
             pending_actions.push(WindowAction::SetGamepadRumble(false));
+        }
+        if vault.prefs.picks.get(PADS) == Some(&Value::Bool(false)) {
+            pending_actions.push(WindowAction::SetGamepadEnabled(false));
         }
         let ui = SelkiesUi::new(ui_state, metrics);
         let primary_geom = DisplayGeometry::from_logical(
@@ -2274,6 +2281,7 @@ impl FrontController {
                     });
                 }
                 StreamKind::Gamepad => {
+                    self.keep_pick(PADS, json!(enabled));
                     self.pending_actions
                         .push(WindowAction::SetGamepadEnabled(enabled));
                     if !enabled {

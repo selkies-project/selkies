@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use selkies_ui::rules::FOLLOW_DISPLAY;
 use serde_json::{Map, Value};
 
-use super::FrontController;
+use super::{FrontController, PADS};
 
 /// How long a window is out of sight before its picture stops: switching between programs takes
 /// it away for less.
@@ -196,6 +196,7 @@ impl FrontController {
     pub(super) fn picks_on_the_wire(&self) -> Map<String, Value> {
         let picks = self.vault.prefs.picks.iter();
         picks
+            .filter(|(key, _)| *key != PADS)
             .filter_map(|(key, value)| {
                 let value = self.on_the_wire(key, value.clone())?;
                 Some((key.clone(), value))
