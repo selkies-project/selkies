@@ -186,6 +186,10 @@ pub fn wayland_time() -> InputTime {
 
 use crate::pace::{FramePace, TickTrigger};
 
+/// A zero-copy session's encoder, shared between the event loop and the encode thread that
+/// drives it; empty once it was taken back or given up.
+pub type ZeroCopyEncoder = Arc<Mutex<Option<FrameEncoder>>>;
+
 /// One capture pipeline bound to one output (display id): its settings, encoder set,
 /// frame pools, delivery thread, and per-stream bookkeeping. Exactly one capture may run per
 /// output; all fields mirror the pipeline strategy documented on [`AppState`], instantiated
@@ -199,7 +203,7 @@ pub struct WlCapture {
     /// Zero-copy GPU session (GLES render + same-GPU dmabuf encode), driven by the encode
     /// thread on `gpu_pool`'s targets and taken back by a restart (`crate::wayland::thread::ZeroCopySession`);
     /// `None` whenever a readback path is active for this display.
-    pub zero_copy: Option<Arc<Mutex<Option<FrameEncoder>>>>,
+    pub zero_copy: Option<ZeroCopyEncoder>,
     /// The zero-copy session's render targets, handed between the calloop, which composites
     /// into one, and the encode thread, which encodes it in place; `gpu_ring` owns them.
     pub gpu_pool: Option<Arc<crate::wayland::thread::WlFramePool<Dmabuf>>>,
@@ -1339,6 +1343,9 @@ pub struct AppState {
     /// consumer inside Python); reaped like the deliver threads, with the
     /// unclaimed encoder dropped here on the event loop — its usual home.
     pub encode_reaper: Vec<std::thread::JoinHandle<Option<crate::FrameEncoder>>>,
+    /// Zero-copy encoders of stopped captures whose encode threads were still at a frame,
+    /// dropped here on the event loop once they are done with it.
+    pub zero_copy_reaper: Vec<ZeroCopyEncoder>,
     /// The installed window policy and what the compositor keeps for it; `None` leaves every
     /// window fullscreen on its output (`crate::wayland::wm`).
     pub wm: Option<crate::wayland::wm::WmState>,

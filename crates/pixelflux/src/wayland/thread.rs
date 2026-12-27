@@ -10,7 +10,7 @@
 use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,7 +92,9 @@ use smithay::{
 use smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 
 use super::cursor::{Cursor, CursorJob};
-use super::frontend::{AppState, ClientState, FocusTarget, next_serial, wayland_time};
+use super::frontend::{
+    AppState, ClientState, FocusTarget, ZeroCopyEncoder, next_serial, wayland_time,
+};
 use crate::encoders::overlay::OverlayState;
 use crate::encoders::software::{EncodedStripe, FrameTiming, MAX_STRIPE_CAPACITY, StripeState};
 use crate::encoders::vaapi::DmabufReader;
@@ -657,7 +659,7 @@ struct WlEncodeConfig {
 /// capture's encode thread. The calloop opens it and takes it back at a restart to reuse in
 /// place; the thread holds the lock for one encode at a time, never across a delivery.
 struct ZeroCopySession {
-    encoder: Arc<Mutex<Option<FrameEncoder>>>,
+    encoder: ZeroCopyEncoder,
     /// The renderer's EGL display (`FrameSource::Dmabuf`), as an address, for a rebuild after
     /// repeated encode errors.
     egl_display: usize,
@@ -910,6 +912,9 @@ fn wayland_encode_loop<B: WlPayload>(
                 .as_ref()
                 .is_some_and(|s| s.should_force_idr());
 
+        // Handed on with the session's lock let go: a consumer behind on its deliveries would
+        // else keep it from the event loop.
+        let mut refined = Vec::new();
         if settings.still_lossless {
             let subsampled = settings.codec.is_video()
                 && !encoders::session_fullcolor(video_encoder.as_ref(), &settings);
@@ -926,7 +931,7 @@ fn wayland_encode_loop<B: WlPayload>(
                 });
                 still.frame(width, height, changed, pixels, again, at)
             };
-            let updates = match (live, f.shm.as_ref(), f.buf.rows()) {
+            refined = match (live, f.shm.as_ref(), f.buf.rows()) {
                 (true, Some(shm), _) => {
                     encode_shm_rows(shm, width, height, |rows, _| Ok(refresh(Some(rows))))
                         .unwrap_or_else(|_| refresh(None))
@@ -934,9 +939,6 @@ fn wayland_encode_loop<B: WlPayload>(
                 (true, None, Some(rows)) => refresh(Some(rows)),
                 _ => refresh(None),
             };
-            if !updates.is_empty() {
-                let _ = cfg.deliver_tx.send(Delivery::Still(updates));
-            }
             if zero_copy.is_some()
                 && subsampled
                 && let Some(read) = still.read_back(at)
@@ -1203,6 +1205,9 @@ fn wayland_encode_loop<B: WlPayload>(
         }
         drop(guard);
 
+        if !refined.is_empty() {
+            let _ = cfg.deliver_tx.send(Delivery::Still(refined));
+        }
         let WlFrame { id, buf, chop, .. } = f;
         pool.recycle(id, buf);
         cfg.stats.recycled.fetch_add(1, Ordering::Release);
@@ -1287,20 +1292,39 @@ fn teardown_capture(
     (join, encode_join)
 }
 
+/// Drop a stopped capture's zero-copy encoder, or leave it in `reaper` while its encode thread
+/// holds it. The encoder goes on this thread, the calloop's: its EGLImage and CUDA teardown
+/// races with neither the compositor's EGL display nor an encoder opened after it. The thread
+/// is not waited for: the loop also carries input and every other display.
+fn drop_zero_copy(cap: &mut wayland::frontend::WlCapture, reaper: &mut Vec<ZeroCopyEncoder>) {
+    reaper.extend(cap.zero_copy.take());
+    reap_zero_copy(reaper);
+}
+
+/// Drop the encoders in `reaper` that no encode thread holds any more.
+fn reap_zero_copy(reaper: &mut Vec<ZeroCopyEncoder>) {
+    reaper.retain(|session| {
+        let encoder = match session.try_lock() {
+            Ok(mut held) => held.take(),
+            Err(TryLockError::Poisoned(held)) => held.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return true,
+        };
+        drop(encoder);
+        false
+    });
+}
+
 /// Stop a capture's zero-copy session: its encode thread ends after the frame in flight, and
 /// its render targets go. False where none ran.
-fn end_zero_copy(cap: &mut wayland::frontend::WlCapture) -> bool {
+fn end_zero_copy(
+    cap: &mut wayland::frontend::WlCapture,
+    reaper: &mut Vec<ZeroCopyEncoder>,
+) -> bool {
     let Some(pool) = cap.gpu_pool.take() else {
         return false;
     };
     pool.shutdown();
-    // Extract and drop the zero-copy encoder on the calloop thread so its EGLImage/CUDA
-    // teardown never races with the compositor's EGL display or a successor encoder.
-    let zero_copy = cap
-        .zero_copy
-        .take()
-        .and_then(|z| z.lock().unwrap_or_else(|e| e.into_inner()).take());
-    drop(zero_copy);
+    drop_zero_copy(cap, reaper);
     cap.gpu_ring.clear();
     cap.host_still = None;
     cap.encode_controls.take_still_read();
@@ -1327,10 +1351,11 @@ fn note_target_bind(cap: &mut wayland::frontend::WlCapture, refused: bool) -> bo
 /// no zero-copy session ran.
 fn demote_zero_copy_to_readback(
     cap: &mut wayland::frontend::WlCapture,
+    reaper: &mut Vec<ZeroCopyEncoder>,
     display_id: u32,
     reason: &str,
 ) -> bool {
-    if !end_zero_copy(cap) {
+    if !end_zero_copy(cap, reaper) {
         return false;
     }
     cap.target_bind_refusals = 0;
@@ -2858,14 +2883,7 @@ fn stop_capture_on_display(state: &mut AppState, display_id: u32) {
     if let Some(mut cap) = state.output_nodes[idx].capture.take() {
         crate::log::debug!("[Wayland] Capture loop stopped (display {display_id}).");
         let (join, encode_join) = teardown_capture(&mut cap);
-        // Extract and drop the zero-copy encoder synchronously on the calloop thread
-        // (matching `start_capture_on_display`) so its EGLImage/CUDA/NVENC teardown never races
-        // with the compositor's GLES/EGL context or a successor encoder opened right after stop.
-        let zero_copy = cap
-            .zero_copy
-            .take()
-            .and_then(|z| z.lock().unwrap_or_else(|e| e.into_inner()).take());
-        drop(zero_copy);
+        drop_zero_copy(&mut cap, &mut state.zero_copy_reaper);
         release_host_inflight(state.host.as_ref(), &mut cap, display_id, true);
         state.deliver_reaper.extend(join);
         state.encode_reaper.extend(encode_join);
@@ -5109,7 +5127,7 @@ fn render_node_tick(
         if let Some(pool) = cap.encode_pool.take() {
             pool.shutdown();
         }
-        if end_zero_copy(cap) {
+        if end_zero_copy(cap, &mut state.zero_copy_reaper) {
             let _report = report::enter(&cap.report);
             report::capture("readback", false);
             report::capture_reason("the zero-copy encoder failed repeatedly and was given up");
@@ -5582,7 +5600,7 @@ fn render_node_tick(
                 report::capture("readback", false);
                 report::zero_copy_available(false);
                 report::capture_reason("the host compositor delivers software frames only");
-                end_zero_copy(cap);
+                end_zero_copy(cap, &mut state.zero_copy_reaper);
                 let predecessor = cap.encode_join.take();
                 release_host_inflight(state.host.as_ref(), cap, node.id, true);
                 let s = &cap.settings;
@@ -5954,6 +5972,7 @@ fn render_node_tick(
             );
             if demote_zero_copy_to_readback(
                 cap,
+                &mut state.zero_copy_reaper,
                 node.id,
                 "the renderer cannot bind the zero-copy render targets",
             ) {
@@ -7568,6 +7587,7 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
         capture_started: false,
         deliver_reaper: Vec::new(),
         encode_reaper: Vec::new(),
+        zero_copy_reaper: Vec::new(),
         wm: None,
         foreign_toplevel: wayland::foreign_toplevel::ForeignToplevelState::new(&dh),
         workspace: wayland::workspace::WorkspaceState::new(&dh),
@@ -8363,6 +8383,7 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 for join in state.deliver_reaper.drain(..) {
                     let _ = join.join();
                 }
+                reap_zero_copy(&mut state.zero_copy_reaper);
                 let _ = reply.send(());
             }
             ThreadCommand::GetXkbKeymap { reply } => {
@@ -9044,6 +9065,7 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     i += 1;
                 }
             }
+            reap_zero_copy(&mut state.zero_copy_reaper);
             for readbacks in [&mut state.screenshot_readbacks, &mut state.still_readbacks] {
                 if readbacks.has_idle(Instant::now())
                     && let Some(renderer) = state.gles_renderer.as_mut()
@@ -9521,6 +9543,35 @@ mod target_bind_fallback_tests {
         (cap, rx)
     }
 
+    /// The event loop goes on while the encode thread is busy with a stopped session, and
+    /// drops the encoder itself once the thread is done with it.
+    #[test]
+    fn a_stopped_session_is_not_waited_for() {
+        let (mut cap, _rx) = zero_copy_capture(CaptureSettings::default());
+        let session = cap.zero_copy.clone().expect("a zero-copy session");
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (done, done_rx) = std::sync::mpsc::channel::<()>();
+        let encode = thread::spawn(move || {
+            let _encoding = session.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        held.recv().unwrap();
+
+        let mut reaper = Vec::new();
+        assert!(end_zero_copy(&mut cap, &mut reaper));
+        assert!(cap.zero_copy.is_none() && cap.gpu_pool.is_none());
+        assert_eq!(reaper.len(), 1, "waited for the frame in flight");
+        reap_zero_copy(&mut reaper);
+        assert_eq!(reaper.len(), 1, "it is still encoding");
+
+        done.send(()).unwrap();
+        encode.join().unwrap();
+        reap_zero_copy(&mut reaper);
+        assert!(reaper.is_empty(), "nobody holds it any more");
+        teardown_capture(&mut cap);
+    }
+
     /// A bound target clears the count, so only refusals in a row give the session up.
     #[test]
     fn only_refusals_in_a_row_give_the_targets_up() {
@@ -9555,8 +9606,10 @@ mod target_bind_fallback_tests {
             refusals += 1;
         }
         assert_eq!(refusals + 1, HW_ERROR_RECOVERY_THRESHOLD);
+        let mut reaper = Vec::new();
         assert!(demote_zero_copy_to_readback(
             &mut cap,
+            &mut reaper,
             display_id,
             "the renderer cannot bind the zero-copy render targets"
         ));
@@ -9570,7 +9623,7 @@ mod target_bind_fallback_tests {
             "the renderer cannot bind the zero-copy render targets"
         );
         assert!(
-            !demote_zero_copy_to_readback(&mut cap, display_id, "again"),
+            !demote_zero_copy_to_readback(&mut cap, &mut reaper, display_id, "again"),
             "a readback capture has no session to give up"
         );
 
