@@ -1,6 +1,7 @@
 import { RootProvider } from 'fumadocs-ui/provider/next';
 import type { Metadata } from 'next';
 import { Roboto, Roboto_Mono } from 'next/font/google';
+import { ThemeProvider } from '@/components/theme-provider';
 import { siteDescription, siteName, siteUrl, withBasePath } from '@/lib/shared';
 import './global.css';
 
@@ -22,15 +23,22 @@ export default function Layout({ children }: LayoutProps<'/'>) {
       suppressHydrationWarning
     >
       <body className="flex flex-col min-h-screen">
-        <RootProvider
-          search={{
-            // A static export has no search server, so the index ships to the
-            // browser and is queried there.
-            options: { type: 'static', api: withBasePath('/api/search') },
-          }}
+        <ThemeProvider
+          attribute="class"
+          defaultTheme="system"
+          enableSystem
+          disableTransitionOnChange
         >
-          {children}
-        </RootProvider>
+          <RootProvider
+            search={{
+              // A static export has no search server, so the index ships to the
+              // browser and is queried there.
+              options: { type: 'static', api: withBasePath('/api/search') },
+            }}
+          >
+            {children}
+          </RootProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

@@ -5,7 +5,7 @@ description: The drivers that virtual monitors, sound, gamepads, and printing ne
 
 # Windows drivers
 
-The server installs no driver. Each driver below goes on the machine that hosts the session, and only for the feature it serves. Download it from its own project, and check that it is signed: none of them needs test signing or Secure Boot turned off. One needs a certificate that you would have to trust for the whole computer, and we do not advise that; see [SudoVDA](#sudovda).
+The server installs no driver. Each driver below goes on the machine that hosts the session, and only for the feature it serves. Download it from its own project, and check that it is signed: none of them needs test signing or Secure Boot turned off. One needs a certificate that you would have to trust for the whole computer, and we do not advise that; see [SudoVDA](#sudovda). The `SELKIES_OPTIONAL_DRIVERS` option of the PowerShell installer in [Windows streaming](windows.md#download-and-install) can install the Virtual Display Driver, VB-CABLE, and ViGEmBus for you; each still comes from its own project and is subject to the notes below.
 
 | Feature | Driver |
 | --- | --- |

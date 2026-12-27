@@ -1,13 +1,16 @@
-import { join, posix, relative, sep } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join, posix, relative, resolve, sep } from 'node:path';
 import type { Root } from 'mdast';
 import type { Transformer } from 'unified';
 import { visit } from 'unist-util-visit';
 import { siteUrl, withBasePath } from './shared';
 
 const PROTOCOL = /^[a-z][a-z0-9+.-]*:/i;
+const INCLUDE = /^<include\s+lang="([^"]+)"\s+meta='title="([^"]+)"'>\s*([\s\S]*?)\s*<\/include>$/;
 
 // The pages' directory, beside the site's (next.config.ts roots the bundler above both).
 const docsDir = join(process.cwd(), '..', 'docs');
+const repoRoot = resolve(docsDir, '..');
 
 /**
  * Reconciles the Markdown dialect the pages are written in with this site's.
@@ -27,10 +30,28 @@ const docsDir = join(process.cwd(), '..', 'docs');
  * - A release whose Developer Reference is a download (`REFERENCE_FROM`,
  *   generate-reference.ts) has no rustdoc pages, so a link into them goes to
  *   the page linking that download.
+ * - `<include lang="..." meta='title="...">path</include>` embeds a source
+ *   file as a highlighted code block, so the page shows the script it runs.
  */
 export function remarkDocsCompat(): Transformer<Root, Root> {
   const referenceDownloaded = process.env.REFERENCE_FROM === 'release';
   return (tree, file) => {
+    visit(tree, 'html', (node, index, parent) => {
+      const match = INCLUDE.exec(node.value.trim());
+      if (!match || !parent || index === undefined) return;
+      const [, lang, title, specifier] = match;
+      const target = resolve(docsDir, specifier.trim());
+      if (!target.startsWith(`${repoRoot}${sep}`)) {
+        throw new Error(`include path escapes the repository: ${specifier.trim()}`);
+      }
+      const value = readFileSync(target, 'utf8').replace(/\r?\n$/, '');
+      parent.children[index] = {
+        type: 'code',
+        lang,
+        meta: `title="${title}"`,
+        value,
+      };
+    });
     visit(tree, 'link', (node) => {
       if (referenceDownloaded && node.url.startsWith('/rustdoc/')) node.url = '/reference/';
       if (PROTOCOL.test(node.url) || node.url.startsWith('/')) return;
