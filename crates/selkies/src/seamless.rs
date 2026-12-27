@@ -714,18 +714,26 @@ mod tests {
         assert_eq!(told, moved().unwrap());
         assert!(!masks.stale());
         assert_eq!(masks.late(moved).await, None, "it is told once");
+        while masks.stale() {
+            assert_eq!(masks.late(moved).await, None, "nor by a later answer");
+        }
         // One that never answers within a frame's wait is heard all the same
-        let slow = |mask: &'static [u8]| {
-            move || {
-                std::thread::sleep(MASK_WAIT * 4);
-                Some(bytes::Bytes::from_static(mask))
-            }
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let before = move || {
+            wait.recv().ok()?;
+            Some(bytes::Bytes::from_static(b"before the frame"))
         };
-        assert_eq!(masks.next(slow(b"before the frame")).await, None);
-        assert_eq!(masks.next(slow(b"unasked")).await, None);
+        assert_eq!(masks.next(before).await, None);
+        let again = masks.next(|| unreachable!("one question at a time"));
+        assert_eq!(again.await, None);
+        go.send(()).unwrap();
+        let after = || {
+            std::thread::sleep(MASK_WAIT * 4);
+            Some(bytes::Bytes::from_static(b"after it"))
+        };
         let begun = std::time::Instant::now();
         let told = loop {
-            if let Some(mask) = masks.late(slow(b"after it")).await {
+            if let Some(mask) = masks.late(after).await {
                 break mask;
             }
             assert!(begun.elapsed() < Duration::from_secs(5));
