@@ -14,8 +14,9 @@
 //! the action opens is there to be seen. `look` at a window activates it first: a control it
 //! lists is then one a click reaches, not one under another window; for a caller that may only
 //! look it leaves the window where it is and gives points in place of references. Calls run one at
-//! a time, since two callers moving one pointer would each be told of the other's changes, and
-//! give way to a person ([`super::presence`]).
+//! a time, since two callers moving one pointer would each be told of the other's changes, but for
+//! `wait`, which would hold the others up; and they give way to a person ([`super::presence`]). A
+//! read that its caller leaves holds its turn until it is over, so that none pile up.
 //!
 //! `look` numbers the controls it lists and this module keeps where each number points
 //! ([`References`]); the pointer tools take the number. Numbers are never reused, so one from
@@ -358,6 +359,31 @@ fn format_wait_reply(
     lines.join("\n")
 }
 
+/// [`computer`] in the turn it holds until it is over, whatever becomes of the call.
+async fn in_turn(turn: &Turn, action: Json) -> Result<Json, String> {
+    let part = turn.part();
+    let action = tokio::spawn(async move {
+        let answer = computer(action).await;
+        drop(part);
+        answer
+    });
+    action.await.unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// What `read` finds, in the turn it holds until it is over, as [`in_turn`] does.
+async fn read_in_turn<T: Send + 'static>(
+    turn: &Turn,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let part = turn.part();
+    let reading = tokio::task::spawn_blocking(move || {
+        let found = read();
+        drop(part);
+        found
+    });
+    reading.await.ok()
+}
+
 /// Carry out input actions in order, for as long as `turn` goes on, and answer with what they
 /// changed among the windows. Each action lets go of what it presses and is carried out whole,
 /// whatever becomes of the call.
@@ -369,13 +395,7 @@ async fn act(turn: &Turn, actions: Vec<Json>) -> Output {
         {
             return Output::fail(why);
         }
-        let part = turn.part();
-        let action = tokio::spawn(async move {
-            let answer = computer(action).await;
-            drop(part);
-            answer
-        });
-        if let Err(e) = action.await.unwrap_or_else(|e| Err(e.to_string())) {
+        if let Err(e) = in_turn(turn, action).await {
             return Output::fail(format!("The action failed: {e}"));
         }
     }
@@ -446,7 +466,7 @@ fn window_id(args: &Json) -> Result<u32, String> {
         .ok_or_else(|| "`window` must be a window number from the window list".to_string())
 }
 
-async fn look(args: &Json, looking: bool) -> Output {
+async fn look(turn: &Turn, args: &Json, looking: bool) -> Output {
     let Some(id) = args.get("window").filter(|v| !v.is_null()) else {
         let screen = screen_counter().await;
         return match desktop().await {
@@ -486,8 +506,8 @@ async fn look(args: &Json, looking: bool) -> Output {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    match tokio::task::spawn_blocking(move || read_window(id)).await {
-        Ok(Ok(read)) => {
+    match read_in_turn(turn, move || read_window(id)).await {
+        Some(Ok(read)) => {
             let outline_text = {
                 let covered = |x: i32, y: i32| read.above.iter().any(|frame| frame.contains(x, y));
                 let write = |marks| {
@@ -518,11 +538,11 @@ async fn look(args: &Json, looking: bool) -> Output {
                 read.title
             ))
         }
-        Ok(Err(why)) => {
+        Some(Err(why)) => {
             let screen = screen_counter().await;
             Output::ok(format!("{} [screen {screen}]", why.answer().1))
         }
-        Err(_) => Output::fail("The window could not be read."),
+        None => Output::fail("The window could not be read."),
     }
 }
 
@@ -767,7 +787,7 @@ async fn shell(args: &Json) -> Output {
     Output::ok(text)
 }
 
-async fn screenshot(args: &Json) -> Output {
+async fn screenshot(turn: &Turn, args: &Json) -> Output {
     if let Some(since) = args.get("since").and_then(Json::as_u64) {
         let current = screen_counter().await;
         if current == since {
@@ -777,20 +797,20 @@ async fn screenshot(args: &Json) -> Output {
         }
     }
     let Some(id) = args.get("window").filter(|v| !v.is_null()) else {
-        return match tokio::task::spawn_blocking(|| {
+        return match read_in_turn(turn, || {
             let counter = pixelflux::computer_use::screen_change_counter(0);
             let png = pixelflux::screenshot_png(0).map_err(|e| e.to_string())?;
             Ok::<_, String>((png, counter))
         })
         .await
         {
-            Ok(Ok((png, counter))) => Output {
+            Some(Ok((png, counter))) => Output {
                 text: format!("The screen. [screen {counter}]"),
                 image: Some(png),
                 failed: false,
             },
-            Ok(Err(e)) => Output::fail(format!("No screenshot: {e}")),
-            Err(_) => Output::fail("No screenshot."),
+            Some(Err(e)) => Output::fail(format!("No screenshot: {e}")),
+            None => Output::fail("No screenshot."),
         };
     };
     let Some(id) = id.as_u64() else {
@@ -812,7 +832,7 @@ async fn screenshot(args: &Json) -> Output {
         rect.x + rect.w,
         rect.y + rect.h
     ]);
-    match computer(json!({"action": "zoom", "region": region})).await {
+    match in_turn(turn, json!({"action": "zoom", "region": region})).await {
         Ok(reply) => {
             let counter = reply
                 .get("change_counter")
@@ -851,8 +871,12 @@ async fn wait_for_change(args: &Json) -> Output {
     let before = desktop().await.map(|(w, _)| w);
     let timeout = Duration::from_secs_f64(seconds);
     let quiet = Duration::from_millis(pixelflux::screen_change::DEFAULT_QUIET_MS);
+    // Gone with this call, whose caller may leave it, or a person stop it.
+    let call = std::sync::Arc::new(());
+    let there = std::sync::Arc::downgrade(&call);
     let result = tokio::task::spawn_blocking(move || {
-        pixelflux::computer_use::wait_for_screen_change(0, since, timeout, quiet)
+        let wanted = || there.strong_count() > 0;
+        pixelflux::computer_use::wait_for_screen_change_while(0, since, timeout, quiet, &wanted)
     })
     .await
     .unwrap_or(pixelflux::screen_change::WaitResult {
@@ -862,6 +886,7 @@ async fn wait_for_change(args: &Json) -> Output {
         elapsed: timeout,
         region: None,
     });
+    drop(call);
     let after = desktop().await.map(|(w, _)| w);
     Output::ok(format_wait_reply(
         result,
@@ -928,13 +953,18 @@ pub async fn call(name: &str, args: &Json, capabilities: Capabilities, agent: &A
     let Some(tool) = offered.iter().find(|tool| tool.name == name) else {
         return Output::fail(format!("There is no tool named `{name}` in this session."));
     };
-    let turn = match agent.begin(disturbs(tool.effect, name, args)).await {
+    let begun = if name == "wait" {
+        agent.begin_beside().await
+    } else {
+        agent.begin(disturbs(tool.effect, name, args)).await
+    };
+    let turn = match begun {
         Ok(turn) => turn,
         Err(why) => return Output::fail(why),
     };
     let done = async {
         match name {
-            "look" => look(args, capabilities.looking).await,
+            "look" => look(&turn, args, capabilities.looking).await,
             "click" => click(&turn, args).await,
             "type" => type_text(&turn, args).await,
             "key" => key(&turn, args).await,
@@ -944,7 +974,7 @@ pub async fn call(name: &str, args: &Json, capabilities: Capabilities, agent: &A
             "launch" => super::launch::launch(args).await,
             "apps" => super::apps::call(args, capabilities.windows).await,
             "shell" => shell(args).await,
-            "screenshot" => screenshot(args).await,
+            "screenshot" => screenshot(&turn, args).await,
             "wait" => wait_for_change(args).await,
             _ => Output::fail(format!("There is no tool named `{name}` in this session.")),
         }

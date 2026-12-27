@@ -46,6 +46,9 @@ const CONTINUOUS_CHANGE_MIN_UPDATES: u64 = 4;
 /// Maximum number of recent change rectangles retained per display for `since` union queries.
 const RECENT_REGIONS_CAP: usize = 32;
 
+/// How often a wait asks whether it is wanted still ([`ScreenChangeTracker::wait_while`]).
+const ASKED_EVERY: Duration = Duration::from_millis(250);
+
 /// Axis-aligned rectangle in display logical/framebuffer coordinates describing where a screen
 /// change occurred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -314,6 +317,20 @@ impl ScreenChangeTracker {
         timeout: Duration,
         quiet: Duration,
     ) -> WaitResult {
+        self.wait_while(display, since, timeout, quiet, None)
+    }
+
+    /// As [`Self::wait`], for as long as it is `wanted`: a wait nobody is there for any more ends
+    /// within [`ASKED_EVERY`], and what it returns is of no use.
+    pub fn wait_while(
+        &self,
+        display: u32,
+        since: Option<u64>,
+        timeout: Duration,
+        quiet: Duration,
+        wanted: Option<&dyn Fn() -> bool>,
+    ) -> WaitResult {
+        let at_most = wanted.map_or(Duration::MAX, |_| ASKED_EVERY);
         let tracker = self.tracker_for(display);
         let start = Instant::now();
         let deadline = start + timeout;
@@ -374,6 +391,12 @@ impl ScreenChangeTracker {
 
         loop {
             let now = Instant::now();
+            // One that is not wanted is over now, whatever it has seen.
+            let deadline = if wanted.is_none_or(|wanted| wanted()) {
+                deadline
+            } else {
+                now
+            };
             if state.counter > seen_counter {
                 if let Some(rect) = state.union_since(seen_counter) {
                     accum_region = Some(match accum_region {
@@ -427,7 +450,8 @@ impl ScreenChangeTracker {
                 }
                 let wait_for = quiet
                     .saturating_sub(since_last)
-                    .min(deadline.saturating_duration_since(now));
+                    .min(deadline.saturating_duration_since(now))
+                    .min(at_most);
                 let (next_state, _) = tracker
                     .cvar
                     .wait_timeout(state, wait_for)
@@ -443,7 +467,7 @@ impl ScreenChangeTracker {
                         region: None,
                     };
                 }
-                let wait_for = deadline.saturating_duration_since(now);
+                let wait_for = deadline.saturating_duration_since(now).min(at_most);
                 let (next_state, _) = tracker
                     .cvar
                     .wait_timeout(state, wait_for)
@@ -465,6 +489,17 @@ pub fn global() -> &'static ScreenChangeTracker {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn a_wait_nobody_is_there_for_ends() {
+        let tracker = ScreenChangeTracker::new();
+        let began = Instant::now();
+        let wanted = || began.elapsed() < Duration::from_millis(400);
+        let quiet = Duration::from_millis(200);
+        let result = tracker.wait_while(0, None, Duration::from_secs(30), quiet, Some(&wanted));
+        assert_eq!(result.outcome, WaitOutcome::Unchanged);
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
 
     /// Whole-buffer damage at any scale converts without overflow and, clipped to a display,
     /// covers that display.

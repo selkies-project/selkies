@@ -1222,6 +1222,18 @@ pub fn wait_for_screen_change(
     crate::screen_change::global().wait(display, since, timeout, quiet)
 }
 
+/// As [`wait_for_screen_change`], for as long as it is `wanted`.
+pub fn wait_for_screen_change_while(
+    display: u32,
+    since: Option<u64>,
+    timeout: Duration,
+    quiet: Duration,
+    wanted: &dyn Fn() -> bool,
+) -> crate::screen_change::WaitResult {
+    watch_changes();
+    crate::screen_change::global().wait_while(display, since, timeout, quiet, Some(wanted))
+}
+
 /// A request a transport answers as a bad request, with the JSON reply saying why: a body that
 /// is no Computer Use action, or a recording [`record_start`] is asked to name other than an
 /// MP4.

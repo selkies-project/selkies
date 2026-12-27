@@ -245,6 +245,16 @@ impl Agent {
 
     /// Take the turn of one call, which `acts` or only reads, or the sentence it is refused with.
     pub async fn begin(&self, acts: bool) -> Result<Turn, String> {
+        self.enter(acts, true).await
+    }
+
+    /// Begin a call that only waits for the screen, which others are carried out beside: it would
+    /// hold them up for as long as it likes. A pause and a stop hold for it as for any other.
+    pub async fn begin_beside(&self) -> Result<Turn, String> {
+        self.enter(false, false).await
+    }
+
+    async fn enter(&self, acts: bool, alone: bool) -> Result<Turn, String> {
         let desk = self.desk;
         let call = Call::enter(self);
         let mut state = desk.state.subscribe();
@@ -266,11 +276,12 @@ impl Agent {
                 }
                 // Whoever held the turn before may have held it for long, so the rest is asked again
                 // once it is here.
-                if let Some(one) = one.take() {
+                let one_taken = one.take();
+                if one_taken.is_some() || !alone {
                     return Ok(Turn {
                         agent: self.clone(),
                         began: desk.epoch.elapsed(),
-                        one: Arc::new(one),
+                        one: one_taken.map(Arc::new),
                         _call: call,
                     });
                 }
@@ -372,10 +383,11 @@ impl Drop for Call {
     }
 }
 
-/// Holds the turn while a part of its call is carried out.
-pub type Part = Arc<MutexGuard<'static, ()>>;
+/// Holds the turn while a part of its call is carried out; none is held by a call beside others.
+pub type Part = Option<Arc<MutexGuard<'static, ()>>>;
 
-/// The turn of one call: no other is carried out while it is held.
+/// The turn of one call: no other is carried out while it is held, but for those that only wait
+/// ([`Agent::begin_beside`]).
 pub struct Turn {
     agent: Agent,
     began: Duration,
@@ -630,6 +642,19 @@ mod tests {
         assert!(!next.is_finished());
         drop(part);
         assert!(next.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_only_waits_holds_nobody_up_and_is_stopped_like_any() {
+        let desk = desk();
+        let watching = outside(desk).begin_beside().await.unwrap();
+        let acting = outside(desk).begin(true).await.unwrap();
+        let beside = outside(desk).begin_beside().await;
+        assert!(beside.is_ok(), "nor is it held up itself");
+        drop(acting);
+        desk.control(Control::Stop);
+        assert_eq!(watching.stopped().await, STOPPED);
+        assert!(outside(desk).begin_beside().await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
