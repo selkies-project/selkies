@@ -118,9 +118,7 @@ impl DesktopApp {
                 sec.window.request_redraw();
             }
             Chord::Controls => {
-                if !self.front.ui.state.dashboard_open
-                    && let Some(key) = map_winit_key_to_ui(&event.logical_key)
-                {
+                if let Some(key) = map_winit_key_to_ui(&event.logical_key) {
                     let mods = UiModifiers {
                         ctrl: held.ctrl,
                         shift: held.shift,
@@ -130,8 +128,11 @@ impl DesktopApp {
                     self.front.handle_ui_input(&UiInput::KeyPress { key, mods });
                 }
                 if let Some(primary) = self.primary.as_ref() {
-                    primary.window.set_minimized(false);
-                    primary.window.focus_window();
+                    // A Wayland desktop leaves the focus here, where the chord then closes it as well.
+                    if self.front.ui.state.dashboard_open {
+                        primary.window.set_minimized(false);
+                        primary.window.focus_window();
+                    }
                     primary.window.request_redraw();
                 }
             }
