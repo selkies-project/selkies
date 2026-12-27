@@ -110,6 +110,33 @@ impl DesktopApp {
         self.show_unfinished(text);
     }
 
+    /// Writes what an input method has not finished in window `id`, and has it begin anew: the user
+    /// presses the pointer there, and the session's caret may go where that is.
+    ///
+    /// On Windows alone: a Wayland compositor does it itself, X11 can hand the text over without its last
+    /// character, and on macOS `winit` leaves the method as it is.
+    pub(super) fn finish_writing(&mut self, id: WindowId) {
+        if !cfg!(windows) {
+            return;
+        }
+        let beside = self.secondaries.get(&id);
+        let (window, text) = match (beside, &self.primary, &self.front.ui.state.unfinished) {
+            (Some(sec), _, _) if sec.unfinished.is_some() => (&sec.window, &sec.composing),
+            (None, Some(p), Some(unfinished)) if p.window.id() == id => {
+                (&p.window, &unfinished.text)
+            }
+            _ => return,
+        };
+        let (window, written) = (Arc::clone(window), Ime::Commit(text.clone()));
+        if beside.is_some() {
+            self.wrote_beside(id, written);
+        } else {
+            self.input_method_wrote(written);
+        }
+        window.set_ime_allowed(false);
+        window.set_ime_allowed(true);
+    }
+
     /// What an input method writes in the window of a display beside the primary.
     pub(super) fn wrote_beside(&mut self, win_id: WindowId, ime: Ime) {
         if ime == Ime::Enabled
@@ -132,12 +159,13 @@ impl DesktopApp {
         };
         self.keys.set_composing(!text.is_empty());
         let line = self.line_beside(sec);
-        let unfinished = line.and_then(|line| unfinished_on(text, line));
+        let unfinished = line.and_then(|line| unfinished_on(text.clone(), line));
         let (size, scale) = (surface::size(&sec.window), sec.window.scale_factor() as f32);
         let ui = &self.front.ui;
         let picture = unfinished.map(|one| ui.draw_unfinished(&one, size.into(), scale));
         if let Some(sec) = self.secondaries.get_mut(&win_id) {
             sec.show_unfinished(picture);
+            sec.composing = text;
         }
     }
 
