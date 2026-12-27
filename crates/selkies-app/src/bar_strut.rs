@@ -471,6 +471,7 @@ mod wl {
         wl_shm_pool, wl_surface,
     };
     use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+    use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
     use wayland_protocols::xdg::activation::v1::client::{
         xdg_activation_token_v1, xdg_activation_v1,
     };
@@ -805,6 +806,8 @@ mod wl {
 
     struct ActiveBar {
         wl_surface: wl_surface::WlSurface,
+        /// Shows the strip in its own pixels at any scale, also one that is no whole number.
+        viewport: Option<wp_viewport::WpViewport>,
         layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         monitor_name: Option<String>,
         edge: BarEdge,
@@ -817,6 +820,9 @@ mod wl {
 
     impl ActiveBar {
         fn destroy(self) {
+            if let Some(viewport) = &self.viewport {
+                viewport.destroy();
+            }
             self.layer.destroy();
             self.wl_surface.destroy();
         }
@@ -825,6 +831,7 @@ mod wl {
     struct State {
         compositor: Option<wl_compositor::WlCompositor>,
         shm: Option<wl_shm::WlShm>,
+        viewporter: Option<wp_viewporter::WpViewporter>,
         layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
         activation: Option<xdg_activation_v1::XdgActivationV1>,
         seat: Option<wl_seat::WlSeat>,
@@ -891,7 +898,9 @@ mod wl {
                 );
                 layer
                     .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+                let viewporter = self.viewporter.as_ref();
                 self.bar = Some(ActiveBar {
+                    viewport: viewporter.map(|all| all.get_viewport(&wl_surface, qh, ())),
                     wl_surface,
                     layer,
                     monitor_name,
@@ -923,7 +932,9 @@ mod wl {
                 bar.layer.set_size(0, thickness_logical);
                 bar.layer
                     .set_exclusive_zone(i32::try_from(thickness_logical).unwrap_or(0));
-                bar.wl_surface.set_buffer_scale(scale.max(1));
+                if bar.viewport.is_none() {
+                    bar.wl_surface.set_buffer_scale(scale.max(1));
+                }
                 bar.wl_surface.commit();
             }
         }
@@ -949,17 +960,16 @@ mod wl {
             if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
                 return;
             }
-            let scale_u = u32::try_from(scale.max(1)).unwrap_or(1);
-            let target_w = if bar.configured_w > 0 {
-                bar.configured_w.saturating_mul(scale_u)
-            } else {
-                width
+            let fitted = |side: u32, of_buffer: u32| {
+                let scale = u32::try_from(scale.max(1)).unwrap_or(1);
+                match side {
+                    _ if bar.viewport.is_some() => of_buffer,
+                    0 => of_buffer,
+                    side => side.saturating_mul(scale),
+                }
             };
-            let target_h = if bar.configured_h > 0 {
-                bar.configured_h.saturating_mul(scale_u)
-            } else {
-                height
-            };
+            let target_w = fitted(bar.configured_w, width);
+            let target_h = fitted(bar.configured_h, height);
             if target_w == 0 || target_h == 0 {
                 return;
             }
@@ -999,7 +1009,14 @@ mod wl {
             bar.wl_surface.set_input_region(Some(&region));
             region.destroy();
 
-            bar.wl_surface.set_buffer_scale(scale.max(1));
+            if let Some(viewport) = &bar.viewport {
+                let side = |side: u32| i32::try_from(side).ok().filter(|side| *side > 0);
+                if let Some((w, h)) = side(bar.configured_w).zip(side(bar.configured_h)) {
+                    viewport.set_destination(w, h);
+                }
+            } else {
+                bar.wl_surface.set_buffer_scale(scale.max(1));
+            }
             bar.wl_surface.attach(Some(&slot.buffer), 0, 0);
             bar.wl_surface.damage_buffer(
                 0,
@@ -1034,6 +1051,7 @@ mod wl {
         let mut state = State {
             compositor: None,
             shm: None,
+            viewporter: None,
             layer_shell: None,
             activation: None,
             seat: None,
@@ -1168,6 +1186,9 @@ mod wl {
                     }
                     "zwlr_layer_shell_v1" if state.layer_shell.is_none() => {
                         state.layer_shell = Some(registry.bind(name, version.clamp(1, 4), qh, ()));
+                    }
+                    "wp_viewporter" if state.viewporter.is_none() => {
+                        state.viewporter = Some(registry.bind(name, 1, qh, ()));
                     }
                     "xdg_activation_v1" if state.activation.is_none() => {
                         state.activation = Some(registry.bind(name, 1, qh, ()));
@@ -1406,6 +1427,8 @@ mod wl {
     delegate_noop!(State: ignore wl_region::WlRegion);
     delegate_noop!(State: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
     delegate_noop!(State: ignore xdg_activation_v1::XdgActivationV1);
+    delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+    delegate_noop!(State: ignore wp_viewport::WpViewport);
 }
 
 // ================================================================================================
