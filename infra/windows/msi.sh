@@ -11,7 +11,10 @@
 # search for a folder and leaves the properties a search sets out of the ones
 # that reach the elevated half of an installation, so both are written into the
 # finished tables. So is what a person is told where the program could not install or
-# remove the service: Windows' own words for that blame the package.
+# remove the service: Windows' own words for that blame the package. The library's
+# dialog for a setup that is resumed comes up for one that was told its features on the
+# command line too, and speaks of completing an installation that is complete: it is
+# kept to the first.
 #
 # Where the directory holds the native client, which build.sh makes in place of the
 # server's programs, the installer is selkies-client-<version>-x86_64.msi
@@ -52,5 +55,8 @@ msibuild "${MSI}" -q 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, 
     "INSERT INTO \`DrLocator\` (\`Signature_\`, \`Path\`, \`Depth\`) VALUES ('HandMade', '[ProgramFiles64Folder]Selkies', 0)" \
     "INSERT INTO \`AppSearch\` (\`Property\`, \`Signature_\`) VALUES ('HANDMADE', 'HandMade')" \
     "INSERT INTO \`Error\` (\`Error\`, \`Message\`) VALUES (1722, 'A step of the setup did not finish: [2]. What was done so far is taken back. For the service, the Event Viewer has the reason, under Windows Logs, Application, with the source Selkies.')" \
+    "UPDATE \`InstallUISequence\` SET \`Condition\` = 'Installed AND RESUME' WHERE \`Action\` = 'ResumeDlg'" \
     "UPDATE \`Property\` SET \`Value\` = 'NEWER;REPLACED;SERVICEFOUND;SERVICEKEPT;FIREWALLKEPT;HANDMADE' WHERE \`Property\` = 'SecureCustomProperties'"
+msiinfo export "${MSI}" InstallUISequence | grep -q '^ResumeDlg.Installed AND RESUME.' ||
+    { echo "msi.sh: the dialog library has no ResumeDlg to change" >&2; exit 1; }
 echo "${MSI}"
