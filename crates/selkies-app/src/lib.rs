@@ -137,6 +137,9 @@ pub const fn app_info() -> AppInfo {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod x11_server;
+
 #[cfg(test)]
 mod tests {
     use super::*;

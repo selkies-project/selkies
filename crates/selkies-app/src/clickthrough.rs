@@ -156,26 +156,26 @@ fn apply_platform(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Re
     match handle {
         RawWindowHandle::Xlib(h) => {
             let xid = u32::try_from(h.window).map_err(|_| "invalid Xlib window id".to_owned())?;
-            apply_x11(xid, rects)
+            apply_x11(None, xid, rects)
         }
-        RawWindowHandle::Xcb(h) => apply_x11(h.window.get(), rects),
+        RawWindowHandle::Xcb(h) => apply_x11(None, h.window.get(), rects),
         RawWindowHandle::Wayland(_) => apply_wayland(window, rects),
         _ => Ok(()),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn apply_x11(xid: u32, rects: Option<&[(i32, i32, i32, i32)]>) -> Result<(), String> {
-    use x11rb::connection::Connection as _;
+fn apply_x11(
+    server: Option<&str>,
+    xid: u32,
+    rects: Option<&[(i32, i32, i32, i32)]>,
+) -> Result<(), String> {
     use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
     use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
 
-    let (conn, _) = x11rb::connect(None).map_err(|err| err.to_string())?;
-    match rects {
-        None => {
-            conn.shape_mask(SO::SET, SK::INPUT, xid, 0, 0, x11rb::NONE)
-                .map_err(|err| err.to_string())?;
-        }
+    let (conn, _) = x11rb::connect(server).map_err(|err| err.to_string())?;
+    let asked = match rects {
+        None => conn.shape_mask(SO::SET, SK::INPUT, xid, 0, 0, x11rb::NONE),
         Some(slice) => {
             let xrects: Vec<Rectangle> = slice
                 .iter()
@@ -200,10 +200,11 @@ fn apply_x11(xid: u32, rects: Option<&[(i32, i32, i32, i32)]>) -> Result<(), Str
                 0,
                 &xrects,
             )
-            .map_err(|err| err.to_string())?;
         }
-    }
-    conn.flush().map_err(|err| err.to_string())
+    };
+    // The answer is waited for: the server leaves undone what a program asks as it hangs up.
+    let asked = asked.map_err(|err| err.to_string())?;
+    asked.check().map_err(|err| err.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -403,6 +404,35 @@ fn apply_platform(_window: &Window, _rects: Option<&[(i32, i32, i32, i32)]>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One that is lost leaves the clicks to whatever the window covers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_region_is_lost_on_the_way_to_the_x_server() {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::shape::{ConnectionExt as _, SK};
+        use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+
+        let Some(server) = crate::x11_server::Server::start() else {
+            return;
+        };
+        let (to, screen) = x11rb::connect(Some(&server.name)).unwrap();
+        let root = to.setup().roots[screen].root;
+        let window = to.generate_id().unwrap();
+        let (only, how) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+        to.create_window(0, window, root, 0, 0, 500, 500, 0, only, 0, &how)
+            .unwrap()
+            .check()
+            .unwrap();
+        let parts = [(10, 10, 20, 20), (50, 50, 20, 20), (90, 90, 9, 9)];
+        for turn in 0..200 {
+            let rects = (turn % 2 == 0).then_some(&parts[..]);
+            apply_x11(Some(&server.name), window, rects).unwrap();
+            let region = to.shape_get_rectangles(window, SK::INPUT).unwrap();
+            let has = region.reply().unwrap().rectangles.len();
+            assert_eq!(has, rects.map_or(1, <[_]>::len), "turn {turn}");
+        }
+    }
 
     #[test]
     fn a_union_is_made_for_other_parts_alone() {
