@@ -650,14 +650,24 @@ impl Drop for Feed {
 /// How long a frame waits for its mask from the window manager.
 const MASK_WAIT: Duration = Duration::from_millis(4);
 
+/// How long no frame comes until a mask that was late for the last one is looked at again.
+pub(crate) const MASK_QUIET: Duration = Duration::from_millis(100);
+
 /// The masks of a capture that attaches none, asked of the window manager one at a time.
 ///
 /// It answers within a fraction of a millisecond, and in two seconds at worst, while the frames
 /// of everybody who watches the display stand behind the one that waits. So a frame waits only
 /// [`MASK_WAIT`] and then goes without, by which a client keeps the mask it has, and the answer
-/// goes with the next frame after it.
+/// goes with the next frame after it. Where none comes, the picture stands still under a mask of
+/// before: the masks are [`stale`](Self::stale) then, and [`has_changed`](Self::has_changed) says
+/// whether a frame is needed to carry the right one.
 #[derive(Default)]
-pub(crate) struct AskedMasks(Option<tokio::task::JoinHandle<Option<bytes::Bytes>>>);
+pub(crate) struct AskedMasks {
+    asked: Option<tokio::task::JoinHandle<Option<bytes::Bytes>>>,
+    /// The mask the last frame that had one went with.
+    given: Option<bytes::Bytes>,
+    stale: bool,
+}
 
 impl AskedMasks {
     /// The mask for the next frame. `ask` blocks; it is called unless an answer is still due.
@@ -665,11 +675,37 @@ impl AskedMasks {
         &mut self,
         ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
     ) -> Option<bytes::Bytes> {
+        let mask = self.answer(ask).await?;
+        self.given = Some(mask.clone());
+        Some(mask)
+    }
+
+    /// Whether the last frame may have gone with a mask from before it.
+    pub(crate) fn stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Whether the mask is another by now than the last frame's, asked while no frame comes.
+    pub(crate) async fn has_changed(
+        &mut self,
+        ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
+    ) -> bool {
+        let mask = self.answer(ask).await;
+        !self.stale && mask.is_some() && mask != self.given
+    }
+
+    async fn answer(
+        &mut self,
+        ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
+    ) -> Option<bytes::Bytes> {
+        let late = self.asked.is_some();
+        self.stale = true;
         let asked = self
-            .0
+            .asked
             .get_or_insert_with(|| tokio::task::spawn_blocking(ask));
         let mask = tokio::time::timeout(MASK_WAIT, asked).await.ok()?;
-        self.0 = None;
+        self.asked = None;
+        self.stale = late;
         mask.ok().flatten()
     }
 }
@@ -919,6 +955,17 @@ mod tests {
             late = masks.next(|| None).await;
         }
         assert_eq!(late, Some(mask.clone()));
+        assert!(masks.stale(), "the answer is from before the frame");
+        while masks.stale() {
+            let same = mask.clone();
+            assert!(!masks.has_changed(move || Some(same)).await);
+        }
+        let begun = std::time::Instant::now();
+        let moved = || Some(bytes::Bytes::from_static(b"moved"));
+        while !masks.has_changed(moved).await {
+            assert!(begun.elapsed() < Duration::from_secs(5));
+        }
+        assert!(!masks.stale(), "a frame is asked for once");
         let now = {
             let mask = mask.clone();
             move || Some(mask)

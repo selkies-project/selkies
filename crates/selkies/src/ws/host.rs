@@ -477,6 +477,8 @@ pub enum KeyFrameCause {
     Relay,
     /// The fan-out fell behind the capture, and every relay lost frames.
     FanoutLag,
+    /// The picture stands still under a seamless mask that came too late for its last frame.
+    Mask,
     /// The capture restarted on new stream settings.
     Restart,
 }
@@ -491,6 +493,7 @@ impl KeyFrameCause {
             Self::Reprobe => "reprobe",
             Self::Relay => "relay",
             Self::FanoutLag => "fanout_lag",
+            Self::Mask => "mask",
             Self::Restart => "restart",
         }
     }

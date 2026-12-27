@@ -3908,8 +3908,37 @@ impl WsService {
         mut rx: broadcast::Receiver<Arc<FrameBatch>>,
     ) {
         let mut masks = crate::seamless::AskedMasks::default();
+        let wants_chop = || {
+            let reg = self.reg.lock();
+            reg.streams_to(&display_id)
+                .into_iter()
+                .filter_map(|id| reg.clients.get(&id))
+                .any(|c| c.wants_chop())
+        };
+        let ask = || {
+            let display = display_id.clone();
+            move || crate::seamless::display_chop(&display)
+        };
         loop {
-            let batch = match rx.recv().await {
+            let quiet = async {
+                match masks.stale() {
+                    true => tokio::time::sleep(crate::seamless::MASK_QUIET).await,
+                    false => std::future::pending().await,
+                }
+            };
+            let received = tokio::select! {
+                biased;
+                received = rx.recv() => received,
+                () = quiet => {
+                    if !wants_chop() {
+                        masks = crate::seamless::AskedMasks::default();
+                    } else if masks.has_changed(ask()).await {
+                        self.schedule_idr(&display_id, KeyFrameCause::Mask);
+                    }
+                    continue;
+                }
+            };
+            let batch = match received {
                 Ok(batch) => batch,
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     debug!(target: "ws", "Fan-out for '{display_id}' fell {missed} frames behind; asking for a key frame.");
@@ -3941,20 +3970,9 @@ impl WsService {
                 continue;
             }
             self.reg.lock().framed.insert(display_id.clone());
-            let wants_chop = || {
-                let reg = self.reg.lock();
-                reg.streams_to(&display_id)
-                    .into_iter()
-                    .filter_map(|id| reg.clients.get(&id))
-                    .any(|c| c.wants_chop())
-            };
             let batch_chop = match &batch.chop {
                 Some(chop) => Some(shared_bytes(chop.clone())),
-                None if wants_chop() => {
-                    let display = display_id.clone();
-                    let ask = move || crate::seamless::display_chop(&display);
-                    masks.next(ask).await
-                }
+                None if wants_chop() => masks.next(ask()).await,
                 None => None,
             };
             for frame in &batch.frames {
