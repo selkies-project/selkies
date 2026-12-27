@@ -481,7 +481,7 @@ mod wayland_activation {
 
 #[cfg(target_os = "linux")]
 mod wl {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -728,8 +728,11 @@ mod wl {
                 return None;
             }
             let name = c"selkies-bar-strut";
+            // glibc wraps it only from 2.27, and the packages are built on an older one.
             // SAFETY: `name` is a valid NUL-terminated C string.
-            let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+            let raw_fd =
+                unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) }
+                    as RawFd;
             if raw_fd < 0 {
                 return None;
             }
