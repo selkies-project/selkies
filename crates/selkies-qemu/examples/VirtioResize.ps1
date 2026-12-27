@@ -1,5 +1,19 @@
 # Dot-source in a normal desktop PowerShell session, then keep the returned
 # process until the session ends. The 3D helper exits when its stdin closes.
+<#
+.SYNOPSIS
+Start the matching vgpu3d resize helper on the signed-in desktop if missing.
+.PARAMETER Sha256
+The SHA-256 of viogpuap.exe from the trusted driver package.
+.OUTPUTS
+System.Diagnostics.Process for a new helper. Keep it until the session ends
+and pass it to Stop-VirtioResize. A matching existing helper returns no
+output ($null) and remains under its original owner's control.
+.NOTES
+Throws for an elevated or noninteractive session, an inactive service, a
+service command other than the bare driver-store executable, an unexpected
+helper hash or process, or a startup failure.
+#>
 function Start-VirtioResize {
     [CmdletBinding()]
     param([Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256)
@@ -40,7 +54,15 @@ function Start-VirtioResize {
     return [Diagnostics.Process]::Start($info)
 }
 
-# A null handle means the service already supplied the helper for this user.
+<#
+.SYNOPSIS
+Ask the helper started by Start-VirtioResize to exit and dispose its handle.
+.PARAMETER Process
+Pass the result of Start-VirtioResize. A null handle leaves the session alone.
+.NOTES
+Throws if the command fails, the process exits with an error, or it takes
+more than three seconds. A timeout does not guarantee that the helper exited.
+#>
 function Stop-VirtioResize {
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowNull()][Diagnostics.Process]$Process)

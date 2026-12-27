@@ -156,7 +156,9 @@ use the service and helper from the same 3D package instead. When the service
 is running but no helper appears on the signed-in desktop, the
 [PowerShell example](examples/VirtioResize.ps1) can start one for that
 session. Run it from this directory in a regular desktop PowerShell window.
-Set `$helperHash` to the SHA-256 of `viogpuap.exe` from the trusted package.
+The service command must be the driver-store executable alone, optionally
+quoted. The example rejects service arguments. Set `$helperHash` to the
+SHA-256 of `viogpuap.exe` from the trusted package.
 
 ```powershell
 . .\examples\VirtioResize.ps1
@@ -170,7 +172,8 @@ try {
 
 The example keeps the helper's input open and sends it `q` on exit.
 If the service already supplied a matching helper, the example leaves it
-running. Check the resolution in Windows and click in the newly exposed
+running. If shutdown times out, check the desktop for a surviving helper
+before retrying. Check the resolution in Windows and click in the newly exposed
 area. A browser can show a larger frame while the desktop keeps its old size.
 
 On macOS nothing has to be installed, and there is no agent, so no clipboard and
