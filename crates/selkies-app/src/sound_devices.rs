@@ -46,6 +46,9 @@ pub struct Alive {
     dry: Arc<AtomicBool>,
     /// Whether it can be opened with more room, so that one that runs dry is given up.
     has_deeper: bool,
+    /// The way its sound goes, which is left with it where that is not the usual one.
+    #[cfg(target_os = "linux")]
+    route: Option<crate::pipewire::Route>,
 }
 
 impl Alive {
@@ -55,6 +58,24 @@ impl Alive {
             has_deeper,
             ..Self::default()
         }
+    }
+
+    /// One that plays by `PipeWire`'s own interface.
+    #[cfg(target_os = "linux")]
+    pub fn by(route: crate::pipewire::Route) -> Self {
+        Self {
+            route: Some(route),
+            ..Self::default()
+        }
+    }
+
+    /// The device is lost for the reason `why`, and the way its sound went with it.
+    #[cfg(target_os = "linux")]
+    pub fn leave(&self, why: &str) {
+        if let Some(route) = &self.route {
+            route.leave(why);
+        }
+        self.lost.store(true, Ordering::Relaxed);
     }
 
     /// The device took or gave sound.
@@ -68,6 +89,8 @@ impl Alive {
     }
 
     fn lose(&self) {
+        #[cfg(target_os = "linux")]
+        self.leave("its device took no sound any more");
         self.lost.store(true, Ordering::Relaxed);
     }
 

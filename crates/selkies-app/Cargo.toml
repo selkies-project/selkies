@@ -148,6 +148,10 @@ midir = "0.11.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 libc = "0.2"
+# For PipeWire's library, which is never linked.
+libloading = "0.9"
+# What cpal has too: it alone does not say which server answers.
+pulseaudio = "0.3"
 rustix = { version = "1", features = ["event", "time"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

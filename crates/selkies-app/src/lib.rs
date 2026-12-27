@@ -84,6 +84,8 @@ pub mod picked;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod picker_phone;
 pub mod picture;
+#[cfg(target_os = "linux")]
+mod pipewire;
 #[cfg(not(target_family = "wasm"))]
 pub mod place;
 pub mod printing;

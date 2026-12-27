@@ -67,6 +67,8 @@ struct Shared {
     packet: AtomicUsize,
     /// Whether sound came, until somebody was told.
     came: AtomicBool,
+    /// Whether the user picked how much is held.
+    picked: AtomicBool,
 }
 
 /// The player, and what it is told, at its device's side of the ring.
@@ -160,6 +162,7 @@ impl Ear {
     pub fn choose(&self, reserve: Option<f64>) {
         let mut hearing = self.0.hearing.lock();
         hearing.own = reserve.map(reserve_of);
+        self.0.picked.store(reserve.is_some(), Ordering::Relaxed);
         self.hold(&hearing);
     }
 
@@ -274,6 +277,13 @@ impl Ear {
         self.0.packet.store(0, Ordering::Relaxed);
         self.0.tell(Word::Begin(0), &[]);
         self.0.came.store(false, Ordering::Relaxed);
+        self.0.picked.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the user picked how much is held ([`Self::choose`]).
+    #[must_use]
+    pub fn is_picked(&self) -> bool {
+        self.0.picked.load(Ordering::Relaxed)
     }
 
     /// Whether sound came since this was asked last.

@@ -32,10 +32,16 @@ use cpal::{
     StreamConfig, SupportedStreamConfig,
 };
 
+#[cfg(target_os = "linux")]
+use crate::pipewire::{self, Route};
 #[cfg(not(target_family = "wasm"))]
-use crate::sound_devices::{Alive, Devices, InUse};
+use crate::sound_devices::{Alive, Devices, InUse, Opened};
 #[cfg(target_os = "ios")]
 use crate::sound_session::SoundSession;
+
+/// What keeps an output open.
+#[cfg(not(target_family = "wasm"))]
+type Output = Box<dyn Send>;
 
 /// What Linux's devices are asked to take at a time: left to themselves some take 100 ms.
 #[cfg(not(target_family = "wasm"))]
@@ -46,6 +52,10 @@ const LINUX_PERIOD_MIN: u32 = OPUS_SAMPLE_RATE / 400;
 /// The most they are asked for once they ran dry with less.
 #[cfg(not(target_family = "wasm"))]
 const LINUX_PERIOD_MAX: u32 = 4 * LINUX_PERIOD;
+/// The least `PipeWire` is asked for at a time without the user's pick: it then runs all that plays
+/// on the device with as little.
+#[cfg(target_os = "linux")]
+const PIPEWIRE_PERIOD_MIN: u32 = 256;
 /// How much of the full level the sound gets louder or quieter by with each frame: a step is heard
 /// as a click, and 2 ms are not.
 const GLIDE: f32 = 500.0 / OPUS_SAMPLE_RATE as f32;
@@ -153,7 +163,9 @@ pub struct AudioEngine {
     #[cfg(not(target_family = "wasm"))]
     devices: Devices,
     #[cfg(not(target_family = "wasm"))]
-    output: InUse<Stream>,
+    output: InUse<Output>,
+    #[cfg(target_os = "linux")]
+    route: Route,
     /// The channels of the sound the output was opened for.
     #[cfg(not(target_family = "wasm"))]
     channels: usize,
@@ -216,6 +228,8 @@ impl AudioEngine {
             devices: Devices::begin(),
             #[cfg(not(target_family = "wasm"))]
             output: InUse::default(),
+            #[cfg(target_os = "linux")]
+            route: Route::default(),
             #[cfg(not(target_family = "wasm"))]
             channels: 2,
             #[cfg(not(target_family = "wasm"))]
@@ -320,6 +334,10 @@ impl AudioEngine {
             self.output.close();
             self.input.close();
             (self.period, self.period_asked) = (LINUX_PERIOD, LINUX_PERIOD);
+            #[cfg(target_os = "linux")]
+            if !self.route.is_new() {
+                self.route = Route::default();
+            }
             return changed;
         }
         #[cfg(target_os = "ios")]
@@ -334,6 +352,12 @@ impl AudioEngine {
         } else {
             self.period_asked
         };
+        #[cfg(target_os = "linux")]
+        let asked = if self.route.is_open() && !self.ear.is_picked() {
+            asked.max(PIPEWIRE_PERIOD_MIN)
+        } else {
+            asked
+        };
         if std::mem::replace(&mut self.period_asked, asked) != asked {
             self.period = asked;
             self.output.close();
@@ -346,7 +370,13 @@ impl AudioEngine {
         let (ear, level) = (self.ear.clone(), Arc::clone(&self.level));
         // One that is picked and does not open is stood in for by the system's own.
         let output = &mut self.output;
+        #[cfg(target_os = "linux")]
+        let route = self.route.clone();
         let tried = output.tend(&known.outputs, &known.selected_output, now, move |id| {
+            #[cfg(target_os = "linux")]
+            if let Some(opened) = own_output_of(id, channels, period, &ear, &level, &route) {
+                return Ok(opened);
+            }
             let opened = output_of(id, channels, period, &ear, &level);
             if id.is_some() {
                 opened.or_else(|_| output_of(None, channels, period, &ear, &level))
@@ -393,6 +423,67 @@ impl AudioEngine {
     }
 }
 
+/// The connection that devices are looked up by for `PipeWire`'s own interface, which is kept as
+/// long as it answers: the library leaves one that no stream was made of behind.
+#[cfg(target_os = "linux")]
+static LOOKUP: parking_lot::Mutex<Option<cpal::Host>> = parking_lot::Mutex::new(None);
+
+/// The output by `PipeWire`'s own interface, or none where the sound goes the usual way. The
+/// device and its speakers are looked up as for that one, so that a pick means the same in both.
+#[cfg(target_os = "linux")]
+fn own_output_of(
+    asked: Option<&str>,
+    channels: usize,
+    period: u32,
+    ear: &Ear,
+    level: &Arc<Level>,
+    route: &Route,
+) -> Option<(Output, Alive)> {
+    if !route.is_open() {
+        return None;
+    }
+    let mut lookup = LOOKUP.lock();
+    let kept = lookup.take();
+    let kept = kept.filter(|host| host.default_output_device().is_some());
+    let host = kept.unwrap_or_else(cpal::default_host);
+    if host.id() != cpal::HostId::PulseAudio || !pipewire::is_the_server() {
+        route.leave("the sound server is another");
+        return None;
+    }
+    let host = lookup.insert(host);
+    let picked = asked.and_then(|id| find_device(host, id));
+    let device = picked.clone().or_else(|| host.default_output_device())?;
+    let count = output_config(host, &device, channels).ok()?.channels();
+    let target = picked.and_then(|device| Some(device.id().ok()?.id().to_owned()));
+    drop(lookup);
+    let alive = Alive::by(route.clone());
+    let (turns, ends) = (alive.clone(), alive.clone());
+    let (ear, level) = (ear.clone(), Arc::clone(level));
+    let mut render = Render::new(ear, level, OPUS_SAMPLE_RATE, count.into(), Order::Wave);
+    let play = move |out: &mut [f32]| {
+        turns.turn();
+        render.play(out);
+        for sample in out {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+    };
+    let lost = move |why: &'static str| ends.leave(why);
+    match pipewire::play(target.as_deref(), count.into(), period, play, lost) {
+        Ok(playing) => {
+            route.take();
+            log::info!(
+                target: "audio",
+                "{channels} channels play on {device} ({OPUS_SAMPLE_RATE} Hz, {count} speakers)"
+            );
+            Some((Box::new(playing), alive))
+        }
+        Err(why) => {
+            route.leave(&why);
+            None
+        }
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn output_of(
     asked: Option<&str>,
@@ -400,13 +491,13 @@ fn output_of(
     period: u32,
     ear: &Ear,
     level: &Arc<Level>,
-) -> Result<(Stream, Alive), String> {
+) -> Opened<Output> {
     let host = cpal::default_host();
     let candidates = output_candidates(&host, asked);
     let mut last_err = None;
     for device in candidates {
         match open_output_device(&host, device, channels, period, ear, level) {
-            Ok(opened) => return Ok(opened),
+            Ok((stream, alive)) => return Ok((Box::new(stream), alive)),
             Err(err) => {
                 log::debug!(target: "audio", "audio output candidate failed: {err}");
                 last_err = Some(err);
@@ -870,5 +961,77 @@ mod tests {
             alive.turns() > 0,
             "audio callback should be actively running"
         );
+    }
+
+    /// Runs `pactl`, whose streams are those of this test alone where the server is its own.
+    #[cfg(target_os = "linux")]
+    fn pactl(words: &[&str]) -> String {
+        let ran = std::process::Command::new("pactl").args(words).output();
+        String::from_utf8(ran.expect("pactl runs").stdout).expect("text")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a live host audio server that plays nothing else, and pactl"]
+    fn a_pick_is_the_same_device_whichever_way_the_sound_goes() {
+        use std::time::Duration;
+
+        let names = ["selkies-pick-a", "selkies-pick-b"];
+        let modules = names.map(|name| {
+            let sink = format!("sink_name={name}");
+            pactl(&["load-module", "module-null-sink", &sink])
+        });
+        let played_on = || -> Vec<String> {
+            let sinks = pactl(&["list", "short", "sinks"]);
+            let of = |index: &str| {
+                let mut lines = sinks.lines().map(|line| line.split('\t'));
+                lines.find_map(|mut line| (line.next() == Some(index)).then(|| line.next()))
+            };
+            pactl(&["list", "short", "sink-inputs"])
+                .lines()
+                .filter_map(|line| of(line.split('\t').nth(1)?)?.map(str::to_owned))
+                .collect()
+        };
+        let left = |what: &str| std::fs::read_dir(what).expect("its own").count();
+        for goes_the_usual_way in [false, true] {
+            let mut engine = AudioEngine::new(Ear::default());
+            let mut known = AudioDevicesState::default();
+            if goes_the_usual_way {
+                engine.route.leave("the test says so");
+            }
+            let mut last = None;
+            let mut begun = None;
+            for turn in 0..24 {
+                let name = names[turn % 2];
+                known.selected_output = format!("pulseaudio:{name}");
+                let from = Instant::now();
+                loop {
+                    engine.tend(true, &mut known, Instant::now());
+                    if played_on() == [name] {
+                        break;
+                    }
+                    let waited = from.elapsed() < Duration::from_secs(10);
+                    assert!(waited, "{name} is picked and it plays on {:?}", played_on());
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                last = Some(from.elapsed());
+                if turn == 3 {
+                    begun = Some((left("/proc/self/task"), left("/proc/self/fd")));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let now = (left("/proc/self/task"), left("/proc/self/fd"));
+            let (threads, files) = begun.expect("it was counted");
+            let is_kept = now.0 <= threads + 4 && now.1 <= files + 8;
+            assert!(is_kept, "{begun:?} threads and files became {now:?}");
+            eprintln!(
+                "the usual way: {goes_the_usual_way}, open: {}, a change took {last:?}; \
+                 threads and files {begun:?}, then {now:?}",
+                engine.route.is_open()
+            );
+        }
+        for module in modules {
+            pactl(&["unload-module", module.trim()]);
+        }
     }
 }
