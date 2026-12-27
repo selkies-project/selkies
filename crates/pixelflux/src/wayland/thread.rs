@@ -1854,6 +1854,19 @@ fn scan_shm_alpha_region(
 /// program can name any number, and past this the surface is scanned whole.
 const MAX_INPUT_REGION: usize = 64;
 
+/// Whether looking at `region` one rectangle after the other reads as much as the whole surface
+/// of `size`: one covers it, or they lie over each other.
+fn region_reads_it_all(region: &[Rectangle<i32, Logical>], size: Size<i32, Logical>) -> bool {
+    let side = |at: i32, length: i32, most: i32| {
+        i64::from(at.saturating_add(length).clamp(0, most) - at.clamp(0, most)).max(0)
+    };
+    let read: i64 = region
+        .iter()
+        .map(|r| side(r.loc.x, r.size.w, size.w) * side(r.loc.y, r.size.h, size.h))
+        .sum();
+    read >= i64::from(size.w.max(0)) * i64::from(size.h.max(0))
+}
+
 /// Extracts the visible physical-pixel rectangles of a `Layer::Top` or `Layer::Overlay`
 /// surface on `output` for seamless chopping.
 ///
@@ -1905,19 +1918,9 @@ fn push_layer_chop_rects(
                 }
                 let mut add_rects = Vec::new();
                 let mut has_subtract = false;
-                let mut covers_full = false;
                 for (kind, r) in &region.rects {
                     match kind {
-                        RectangleKind::Add => {
-                            if r.loc.x <= 0
-                                && r.loc.y <= 0
-                                && r.loc.x.saturating_add(r.size.w) >= geo.size.w
-                                && r.loc.y.saturating_add(r.size.h) >= geo.size.h
-                            {
-                                covers_full = true;
-                            }
-                            add_rects.push(*r);
-                        }
+                        RectangleKind::Add => add_rects.push(*r),
                         RectangleKind::Subtract => {
                             has_subtract = true;
                         }
@@ -1925,7 +1928,10 @@ fn push_layer_chop_rects(
                 }
                 if add_rects.is_empty() {
                     LayerInput::Empty
-                } else if covers_full || has_subtract || add_rects.len() > MAX_INPUT_REGION {
+                } else if has_subtract
+                    || add_rects.len() > MAX_INPUT_REGION
+                    || region_reads_it_all(&add_rects, geo.size)
+                {
                     LayerInput::ScanBuffer(surface_wl_buffer(states))
                 } else {
                     LayerInput::Rects {
@@ -9267,6 +9273,31 @@ mod gpu_bring_up_tests {
         let up = gpu_bring_up(path, 64, 64).expect("a 64x64 target is taken");
         assert!(!up.formats.is_empty());
         assert_eq!((up.target.0.width(), up.target.0.height()), (64, 64));
+    }
+}
+
+#[cfg(test)]
+mod layer_region_tests {
+    use super::*;
+
+    #[test]
+    fn a_region_reads_no_more_than_its_surface() {
+        let whole = Size::from((100, 50));
+        let at = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
+        assert!(region_reads_it_all(&[at(-5, -5, 200, 200)], whole));
+        assert!(!region_reads_it_all(&[at(0, 0, 100, 49)], whole));
+        assert!(!region_reads_it_all(
+            &[at(90, 0, 100, 50), at(0, 40, 90, 50)],
+            whole
+        ));
+        // Each leaves a row out, and is read for itself
+        assert!(region_reads_it_all(
+            &[at(0, 0, 100, 49), at(0, 1, 100, 49)],
+            whole
+        ));
+        assert!(!region_reads_it_all(&[at(200, 0, 100, 50)], whole));
+        let far = [at(i32::MAX, i32::MIN, i32::MAX, i32::MAX); 64];
+        assert!(!region_reads_it_all(&far, whole));
     }
 }
 
