@@ -58,7 +58,7 @@
  "client.catalogFrom": "La liste des applications et leurs images viennent de {host}.",
  "client.category": "Catégorie",
  "client.connected": "Connecté",
- "client.connecting": "Connexion",
+ "client.connecting": "Connexion en cours",
  "client.copyLost": "Ce que vous avez copié n’est pas arrivé dans la session",
  "client.copyNotHere": "Ce que la session a copié n’est pas dans votre presse-papiers",
  "client.darkTheme": "Thème sombre",
