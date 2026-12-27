@@ -17,7 +17,8 @@
 //! how long to hold it: until the next effect starts or ends, or, where that is further off
 //! than [`FF_LEASE_MS`] or never (an effect without an end), for a lease at a time, renewed
 //! at half that; the Gamepad API plays at most 5 s at once, and a client that stops hearing
-//! stops shaking. A mix that did not change is not sent again until a renewal is due. The
+//! stops shaking. A mix that did not change is not sent again until a renewal is due, which one that
+//! is played again before its end has too, at half of what the client was told. The
 //! mixer is pure over the instants it is given, so the pad drives it from its own timer.
 
 use std::collections::HashMap;
@@ -141,6 +142,8 @@ pub struct FfMixer {
     gain: u32,
     /// The mix last handed on; `None` forces the next update to hand the mix on again.
     sent: Option<(u16, u16)>,
+    /// When the client was last told of the mix, and until when it holds it by that.
+    told: Option<(Instant, Instant)>,
     renew_at: Option<Instant>,
     wake: Option<Instant>,
 }
@@ -151,6 +154,7 @@ impl Default for FfMixer {
             playing: HashMap::new(),
             gain: 0xffff,
             sent: Some((0, 0)),
+            told: None,
             renew_at: None,
             wake: None,
         }
@@ -250,10 +254,19 @@ impl FfMixer {
                 _ => Duration::ZERO,
             }
         };
+        if let Some((since, until)) = self.told
+            && audible
+            && self.renew_at.is_none()
+            && now + hold > until
+        {
+            // Played again before its end, it goes on for longer than the client was told.
+            self.renew_at = Some(since + (until - since) / 2);
+        }
         let renew = self.renew_at.is_some_and(|at| now >= at);
         let mut out = None;
         if self.sent != Some(mix) || renew {
             self.sent = Some(mix);
+            self.told = Some((now, now + hold));
             self.renew_at = leased.then(|| now + lease / 2);
             out = Some(Rumble {
                 strong: f64::from(strong) / 65535.0,

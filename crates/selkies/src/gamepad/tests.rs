@@ -776,6 +776,32 @@ fn force_feedback_mix() {
     );
 }
 
+/// A game may shake a pad by the same short effect played over and over, each before the last is over.
+#[test]
+fn an_effect_played_again_before_its_end_goes_on_at_the_client() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let play = FfRecord::play(0, 0x8000, 0, 100, 0, 1);
+    let mut mixer = FfMixer::default();
+    let (mut held, mut told) = (start, 0);
+    for at in 0..1_000 {
+        let now = start + ms(at);
+        let due = mixer.next_wake().is_some_and(|wake| wake <= now);
+        let timed = due.then(|| mixer.update(now)).flatten();
+        let played = (at % 30 == 0).then(|| mixer.record(FfSource::Conn(1), play, now));
+        for rumble in timed.into_iter().chain(played.flatten()) {
+            assert_eq!((rumble.strong * 10.0).round(), 5.0, "after {at} ms");
+            held = now + ms(u64::from(rumble.hold_ms));
+            told += 1;
+        }
+        assert!(held > now, "still after {at} ms");
+    }
+    assert!(told <= 25, "and is told of it {told} times in a second");
+    let last = start + ms(990 + 100);
+    assert!(held <= last);
+    assert_eq!(levels(mixer.update(last)), Some((0.0, 0.0, 0)));
+}
+
 /// The uinput ioctls the kernel backend answers requests with, answered as the kernel does:
 /// a BEGIN fills in the request's effect (or effect id), an END records what the owner
 /// answered.
