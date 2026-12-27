@@ -21,9 +21,10 @@
 //! credential's to say as well; its address can go without them (`?screenshots=0`), and cannot ask
 //! for them where the credential has none.
 
+use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ::pelorus::tools::{Capabilities, Definition, Effect, definitions, system_prompt};
 use axum::body::{Body, to_bytes};
@@ -91,6 +92,29 @@ impl Drop for Place {
             taken.swap_remove(at);
         }
     }
+}
+
+/// How many requests a second an agent has, and how many seconds' worth at once after it was still;
+/// more are answered 429. A model makes a few a second, and each is an event of the audit trail.
+const EACH_SECOND: u32 = 20;
+const SAVED_UP: Duration = Duration::from_secs(2);
+
+/// Until when each agent's requests are spent at that pace; one that is past is as good as none.
+static SPENT: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// Whether `agent` may make a request at `now`, which is then counted.
+fn in_pace(spent: &Mutex<BTreeMap<String, Instant>>, agent: &str, now: Instant) -> bool {
+    let mut spent = spent.lock().unwrap_or_else(PoisonError::into_inner);
+    spent.retain(|_, until| *until > now);
+    let until = spent.get(agent).copied().unwrap_or(now);
+    let fits = until < now + SAVED_UP;
+    if fits {
+        spent.insert(
+            agent.to_string(),
+            until + Duration::from_secs(1) / EACH_SECOND,
+        );
+    }
+    fits
 }
 
 /// One request's view of the session: who asks, and what the session offers them.
@@ -194,6 +218,9 @@ fn declines_screenshots(query: Option<&str>) -> bool {
 
 /// `POST /api/pelorus/mcp`: one message of the protocol; any other method is answered 405.
 pub async fn handle(Extension(granted): Extension<Granted>, request: Request) -> Response {
+    if !in_pace(&SPENT, &granted.id, Instant::now()) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "too many requests a second");
+    }
     let Some(_place) = Place::take(&AT_ONCE, &granted.id) else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "too many requests at once");
     };
@@ -289,6 +316,25 @@ mod tests {
         assert_eq!(result["content"][1]["mimeType"], "image/png");
         let failed = answered(tools::Output::fail("no"));
         assert_eq!(serde_json::to_value(failed).unwrap()["isError"], true);
+    }
+
+    #[test]
+    fn an_agent_calls_no_faster_than_a_model_would() {
+        let spent = Mutex::new(BTreeMap::new());
+        let start = Instant::now();
+        let made = |agent: &str, after: Duration| {
+            let at = start + after;
+            (0..1000).filter(|_| in_pace(&spent, agent, at)).count()
+        };
+        assert_eq!(made("a", Duration::ZERO), 40);
+        assert_eq!(made("b", Duration::ZERO), 40, "each has its own");
+        assert_eq!(made("a", Duration::from_secs(1)), 20);
+        assert_eq!(
+            made("a", Duration::from_secs(60)),
+            40,
+            "and no more saved up"
+        );
+        assert_eq!(spent.lock().unwrap().len(), 1, "who is still is forgotten");
     }
 
     #[test]

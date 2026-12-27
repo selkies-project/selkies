@@ -245,7 +245,7 @@
   desktop as text, and as pictures where it was made with them, whatever its address asks for; one that may act holds what a run of the agent
   above does, the `shell` tool under `--command-enabled` alone. An agent that acts can therefore reach what the
   session user can, the file of credentials among it, which the server reads once as it starts. Requests are bounded
-  (1 MiB that arrives within a minute, 8 at once of one agent and 32 of all), no state is kept between them, and a call
+  (1 MiB that arrives within a minute, 8 at once and 20 a second of one agent, 32 at once of all), no state is kept between them, and a call
   ends as its credential is revoked, a command with all it runs. A person's
   pointer and keyboard come first, and a controller's page pauses or stops every agent (`agent,` in
   `input/authority.rs`); both are for a person who shares the desktop with an agent that means well, not a boundary

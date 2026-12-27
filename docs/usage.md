@@ -256,7 +256,7 @@ The answer holds the agent's key as `token`, once: the server keeps only its has
 
 - Without `acts` the agent only looks: it is offered no tool that does anything, and a window it reads stays where it is.
 - With `sees` it is given screenshots, which show more than the text does. An address that ends in `?screenshots=0` goes without them, and none can ask for them where the key was made without.
-- The key opens this address and nothing else on the server, and no other credential opens it. It is checked at every request.
+- The key opens this address and nothing else on the server, and no other credential opens it. It is checked at every request, of which an agent has 20 a second and 8 at once.
 - `GET /api/pelorus/agents` lists the agents, as the page does, with when each was last at work. `DELETE /api/pelorus/agents/<id>` revokes one, as the page's bin does, which ends the call it is in.
 - A key also goes with what let it in: with the session token of the controller who made it, with the master token once that changes, and with a server that is given a login or a master token it did not have. A key made under the login is not among these: **changing the login's password lets no agent out**. Look through the list then, and revoke those you do not want.
 - Each tool says whether it only reads (`readOnlyHint`) and whether it may change what cannot be had back (`destructiveHint`), for a client that asks its user before such a call.
