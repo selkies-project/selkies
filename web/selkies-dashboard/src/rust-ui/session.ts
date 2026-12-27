@@ -101,6 +101,10 @@ export function picksOf({ dashboard: d, settings: s, hideOnBlur }: Session): Rec
     use_cpu: s.useCpu,
     cpu_encode_threading: s.cpuEncodeThreading,
     audio_bitrate: s.audioBitRate,
+    audio_codec: s.audioCodec,
+    audio_target_buffer_ms: String(s.audioBufferSize),
+    // A size of up to 10 ms is the packet the display runs with.
+    audio_frame_duration_ms: String(Math.min(s.audioBufferSize, 10)),
     anti_aliasing: s.antiAliasing,
     use_browser_cursors: s.useBrowserCursors,
     raw_pointer_motion: s.rawPointerMotion,
@@ -209,6 +213,8 @@ export function applyPick(session: Session, key: string, value: unknown): boolea
     case 'use_cpu': flip(s.toggleCpu); break;
     case 'cpu_encode_threading': flip(s.toggleCpuThreading); break;
     case 'audio_bitrate': amount(s.setAudioBitRate); break;
+    case 'audio_codec': s.setAudioCodec(word); break;
+    case 'audio_target_buffer_ms': amount(s.setAudioBufferSize); break;
     case 'anti_aliasing': flip(s.toggleAntiAliasing); break;
     case 'use_browser_cursors': flip(s.toggleBrowserCursors); break;
     case 'raw_pointer_motion': flip(s.toggleRawPointerMotion); break;

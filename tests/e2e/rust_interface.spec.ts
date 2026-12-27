@@ -173,6 +173,19 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         res.check('a slider\'s pick is stored', rate > 100, rate);
         res.check('and sent', await sent(page, 'SETTINGS', `"video_bitrate":${rate}`), rate);
         await press(page, 'tab:2');
+        if (mode === 'websockets') {
+            await press(page, 'set:audio_codec:pcm');
+            res.check('the sound can be had as it is', await stored(page, 'audio_codec') === 'pcm' && await sent(page, 'SETTINGS', '"audio_codec":"pcm"'));
+            await press(page, 'set:audio_codec:opus');
+            res.check('and compressed again', await until(async () => await stored(page, 'audio_codec') === 'opus'));
+            await press(page, 'set:audio_target_buffer_ms', 0.99);
+            const reserve = await stored(page, 'audio_target_buffer_ms');
+            res.check('the size of its buffer is stored', Number(reserve) > 10, reserve);
+            const packets = '.selkies-ui-words [data-id="set:audio_target_buffer_ms"]';
+            res.check('and shown', await until(async () => (await page.locator(packets).getAttribute('aria-valuetext')) === `${reserve} ms`));
+        } else {
+            res.check('over WebRTC the sound has no other form', await shows(page, 'set:audio_volume') && !(await find(page, 'set:audio_codec:pcm')));
+        }
         if (engine === 'chromium') {
             const midi = page.locator('.selkies-ui-words [data-id="tool:stream:midi"]');
             await press(page, 'tool:stream:midi');

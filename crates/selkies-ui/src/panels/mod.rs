@@ -246,19 +246,19 @@ impl<'a> Make<'a> {
         if !self.s.shown(key) {
             return None;
         }
-        let stops = self.s.stops(key).len().max(2);
         Some(
             Node::new(
                 format!("set:{key}"),
                 self.t.name(name),
                 What::Slider {
                     at: self.s.slide(key),
-                    step: 1.0 / (stops - 1) as f32,
+                    step: self.s.step(key),
                     value: self.s.figure(key),
                 },
             )
             .acting(Act::Slide(key))
-            .disabled_if(self.s.fixed(key).is_some()),
+            .disabled_if(self.s.fixed(key).is_some())
+            .with_hint(self.s.fixed(key).map_or("", |why| self.t.t(why))),
         )
     }
 

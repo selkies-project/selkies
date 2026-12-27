@@ -12,7 +12,7 @@ use crate::contract::{SessionRole, UiCommand};
 use crate::icons::ui as icon;
 use crate::presets::QualityPreset;
 use crate::rules::RESOLUTIONS;
-use crate::tree::{Act, Node, What, clean};
+use crate::tree::{Act, Node, Prose, What, clean};
 
 /// The picture: presets, its format, and what it costs.
 pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
@@ -32,7 +32,7 @@ pub(super) fn video(make: &Make<'_>) -> Vec<Node> {
                 }
                 _ => make.t.t("transport.everybody").to_owned(),
             };
-            Node::text("transport:says", says, crate::tree::Prose::Body)
+            Node::text("transport:says", says, Prose::Body)
         }),
         make.choice("encoder", "sections.video.encoderLabel", known_as),
         make.select(
@@ -341,7 +341,22 @@ pub(super) fn audio(make: &Make<'_>) -> Vec<Node> {
         quality.extend(make.switch("audio_muted", "audio.mute", ""));
     }
     if controls {
+        let codec = |word: &str| match word {
+            "opus" => "Opus".to_owned(),
+            "pcm" => "PCM".to_owned(),
+            other => clean(other),
+        };
+        if let Some(codecs) = make.choice("audio_codec", "sections.audio.codecLabel", codec) {
+            // It is everybody's, which has to be seen before it is pressed.
+            let says = make.t.t("sections.audio.codecDetails");
+            quality.push(codecs);
+            quality.push(Node::text("audio_codec:says", says, Prose::Body));
+        }
         quality.extend(make.slider("audio_bitrate", "sections.audio.bitrateLabel"));
+        let buffer = make.slider("audio_target_buffer_ms", "sections.audio.bufferSizeLabel");
+        quality.extend(
+            buffer.map(|node| node.with_hint(make.t.t("sections.audio.bufferSizeDetails"))),
+        );
     }
     let mut out: Vec<Node> = make
         .card("quality", "settingsSections.quality", quality)
@@ -405,7 +420,7 @@ pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
         out.push(Node::text(
             "audio:no_output_choice",
             make.t.t("sections.audio.outputNotSupported"),
-            crate::tree::Prose::Body,
+            Prose::Body,
         ));
     }
     out

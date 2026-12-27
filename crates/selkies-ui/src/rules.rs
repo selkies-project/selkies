@@ -32,6 +32,16 @@ const AUDIO_RATES: &[u32] = &[
     32_000, 48_000, 64_000, 96_000, 128_000, 192_000, 256_000, 320_000, 384_000, 510_000,
 ];
 
+/// The size of the sound's buffer, in milliseconds. Up to [`PACKET_MOST`] it is the length of a packet,
+/// which everybody on the display shares, and over it what this client alone keeps in reserve.
+const BUFFER: &str = "audio_target_buffer_ms";
+/// The length of a packet of sound that the display runs with.
+const PACKET: &str = "audio_frame_duration_ms";
+/// The longest packet a size of the buffer stands for, in milliseconds.
+const PACKET_MOST: f64 = 10.0;
+/// What one channel of raw sound takes, in kbit/s: 32 bits at 48 kHz.
+const RAW_CHANNEL_KBPS: f64 = 1_536.0;
+
 /// The sizes offered for the desktop.
 pub const RESOLUTIONS: &[&str] = &[
     "1920x1080",
@@ -147,6 +157,11 @@ fn numbers(allowed: Option<&Vec<Value>>) -> Vec<u32> {
         .filter_map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter_map(|n| u32::try_from(n).ok())
         .collect()
+}
+
+/// A number a server or a user has written as one, or as a string.
+fn amount(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
 }
 
 /// The reasons a server or this device gives for not showing the session's windows as windows of
@@ -267,6 +282,7 @@ impl UiState {
                 "audio_volume" => 100.0,
                 "trackpad_speed" => 1.0,
                 "scaling_dpi" => 96.0,
+                "audio_channels" => 2.0,
                 _ => 0.0,
             })
     }
@@ -316,8 +332,13 @@ impl UiState {
             && self.on("video_lossless_still");
         let paints = (constant || self.on("use_paint_over_quality")) && video && !lossless;
         let primary = !self.is_secondary_display;
+        if key == "audio_bitrate" && self.sound_is_raw() {
+            return true;
+        }
         self.offered(key)
             && match key {
+                "audio_codec" => self.picks_sound(),
+                BUFFER => self.picks_sound() && self.buffer().0.len() > 1,
                 "transport" => self.allows("enable_dual_mode") && self.device.modes.len() > 1,
                 "webcam_encoder" => {
                     self.snapshot.transport != TransportKind::WebRtc && device.webcam
@@ -401,6 +422,63 @@ impl UiState {
             }
     }
 
+    /// Whether the form of the sound is picked here: WebRTC and WebTransport have their own, and a
+    /// further display of a page plays none.
+    fn picks_sound(&self) -> bool {
+        let carried = match &self.transport_in_use {
+            Some(now) => now.carries == "websockets",
+            None => {
+                self.snapshot.transport == TransportKind::WebSockets
+                    && self.word("transport") != "webtransport"
+            }
+        };
+        carried && !self.is_secondary_display
+    }
+
+    /// Whether the sound is asked for as it is, which takes the same bitrate always.
+    fn sound_is_raw(&self) -> bool {
+        self.picks_sound() && self.word("audio_codec") == "pcm"
+    }
+
+    /// The sizes of the sound's buffer from the smallest, and the one in force. One that is a packet
+    /// is there where the server allows packets of that length, and another client may have picked it.
+    fn buffer(&self) -> (Vec<f64>, f64) {
+        let allowed = |key| {
+            let held = self.settings.server_setting(key);
+            let all = held.and_then(|held| held.allowed.as_ref());
+            all.into_iter().flatten().filter_map(amount)
+        };
+        let packets: Vec<f64> = allowed(PACKET).collect();
+        let held = self.settings.server_setting(BUFFER);
+        let first = held.and_then(|held| amount(&held.value));
+        let first = first.unwrap_or(PACKET_MOST);
+        let mut stops: Vec<f64> = allowed(BUFFER)
+            .filter(|ms| *ms > PACKET_MOST || packets.contains(ms))
+            .collect();
+        if !stops.contains(&first) {
+            stops.push(first);
+        }
+        stops.sort_by(f64::total_cmp);
+        let own = amount(&self.value(BUFFER)).filter(|ms| stops.contains(ms));
+        let own = own.unwrap_or(first);
+        let packet = amount(&self.value(PACKET)).filter(|_| own <= PACKET_MOST);
+        let shared = packet.filter(|ms| *ms <= PACKET_MOST && stops.contains(ms));
+        (stops, shared.unwrap_or(own))
+    }
+
+    /// The sizes of the sound's buffer, or the stops of another slider.
+    fn places(&self, key: &str) -> Vec<f64> {
+        if key == BUFFER {
+            return self.buffer().0;
+        }
+        self.stops(key).into_iter().map(f64::from).collect()
+    }
+
+    /// How far a slider goes with one press of a key.
+    pub fn step(&self, key: &str) -> f32 {
+        1.0 / (self.places(key).len().max(2) - 1) as f32
+    }
+
     /// Whether the glass of this device is a trackpad.
     pub fn trackpad(&self) -> bool {
         self.device.touch && self.on("trackpad_mode")
@@ -425,6 +503,7 @@ impl UiState {
     /// Whether a setting that shows cannot be moved, with the key of the string that says why.
     pub fn fixed(&self, key: &str) -> Option<&'static str> {
         match key {
+            "audio_bitrate" if self.sound_is_raw() => Some("sections.audio.pcmBitrateDetails"),
             "hidpi" if !self.allows("enable_resize") => {
                 Some("sections.screen.hidpiDisabledNoResizeTitle")
             }
@@ -481,14 +560,20 @@ impl UiState {
         if key == "trackpad_speed" {
             return ((self.number(key) - 0.25) / 3.75).clamp(0.0, 1.0) as f32;
         }
-        let (stops, now) = (self.stops(key), self.number(key));
+        if key == "audio_bitrate" && self.sound_is_raw() {
+            return 1.0;
+        }
+        let (stops, now) = if key == BUFFER {
+            self.buffer()
+        } else {
+            (self.places(key), self.number(key))
+        };
         let nearest = stops
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b)| {
-                (f64::from(**a) - now)
-                    .abs()
-                    .total_cmp(&(f64::from(**b) - now).abs())
+                let (a, b) = ((**a - now).abs(), (**b - now).abs());
+                a.total_cmp(&b)
             })
             .map_or(0, |(at, _)| at);
         if stops.len() < 2 {
@@ -506,7 +591,12 @@ impl UiState {
             "framerate" => format!("{n:.0} fps"),
             "video_bitrate" if n >= 1_000.0 => format!("{} Mbps", n / 1_000.0),
             "video_bitrate" => format!("{n:.0} kbps"),
+            "audio_bitrate" if self.sound_is_raw() => {
+                let channels = self.number("audio_channels").max(1.0);
+                format!("{:.0} kbps", channels * RAW_CHANNEL_KBPS)
+            }
             "audio_bitrate" => format!("{:.0} kbps", n / 1_000.0),
+            BUFFER => format!("{} ms", self.buffer().1),
             "audio_volume" => format!("{n:.0}%"),
             "trackpad_speed" => format!("{n:.2}\u{d7}"),
             _ => format!("{n:.0}"),
@@ -590,6 +680,9 @@ impl UiState {
             let quarter = (f64::from(at) * 15.0).round() / 4.0;
             return self.set(key, json!(0.25 + quarter));
         }
+        if key == BUFFER {
+            return self.size_buffer(at);
+        }
         let stops = self.stops(key);
         let stop = stops[(at * (stops.len() - 1) as f32).round() as usize];
         let value = if key == "framerate" && self.device.refresh == Some(stop) {
@@ -602,6 +695,27 @@ impl UiState {
         } else {
             self.set(key, value)
         }
+    }
+
+    /// Moves the size of the sound's buffer to `at` of its track, as the server spells it.
+    fn size_buffer(&mut self, at: f32) -> Vec<UiCommand> {
+        let (stops, now) = self.buffer();
+        let size = stops[(at * (stops.len() - 1) as f32).round() as usize];
+        let spelled = |key| {
+            let held = self.settings.server_setting(key)?;
+            let mut all = held.allowed.iter().flatten();
+            all.find(|value| amount(value) == Some(size)).cloned()
+        };
+        let packet = spelled(PACKET).filter(|_| size <= PACKET_MOST);
+        let Some(pick) = spelled(BUFFER).filter(|_| size.total_cmp(&now).is_ne()) else {
+            return Vec::new();
+        };
+        let asked = self.set(BUFFER, pick);
+        // The server says it again once the display runs with it.
+        if let Some(packet) = packet.filter(|_| !asked.is_empty()) {
+            self.settings.set_client_override(PACKET, packet, true);
+        }
+        asked
     }
 
     /// The size typed by hand, where both of its sides are one a desktop can have.

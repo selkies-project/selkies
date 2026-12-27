@@ -25,7 +25,8 @@ use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     AppEntry, AppJobInfo, CertificateAsk, FileEntry, FilePrompt, HomeAsk, HubTab, LinkAsk,
-    MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, ToastLevel, Unfinished,
+    MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, ToastLevel, TransportUse,
+    Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
@@ -465,6 +466,140 @@ fn the_line_of_the_stream_ends_with_a_whole_part() {
     assert_eq!(whole_parts(line, 12.0, wide(line) - 1.0), less);
     // The first part stays, and is cut where even it has no room.
     assert_eq!(whole_parts(line, 12.0, 1.0), "WebSocket");
+}
+
+/// A page over WebSockets whose server lets the sound's form be picked, with the sound in front.
+fn with_sound(look: UiShellId, metrics: DisplayMetrics) -> SelkiesUi {
+    let sound = View::ALL.iter().position(|view| *view == View::Audio);
+    let mut ui = open_at(look, metrics, sound.expect("the view of the sound"));
+    for (key, value, allowed) in [
+        ("audio_codec", "opus", json!(["opus", "pcm"])),
+        (
+            "audio_target_buffer_ms",
+            "10",
+            json!(["2.5", "5", "10", "20", "160"]),
+        ),
+        ("audio_frame_duration_ms", "10", json!(["5", "10", "20"])),
+    ] {
+        let held = ServerSettingState {
+            value: json!(value),
+            allowed: allowed.as_array().cloned(),
+            ..ServerSettingState::default()
+        };
+        ui.state.settings.set_server_setting(key, held);
+    }
+    ui.rebuild();
+    ui
+}
+
+/// What the slider of this id says of its value.
+fn figure(ui: &SelkiesUi, id: &str) -> String {
+    let item = ui.scene().find(id).unwrap_or_else(|| panic!("{id}"));
+    match &item.node.what {
+        What::Slider { value, .. } => value.clone(),
+        other => panic!("{id} is {other:?}"),
+    }
+}
+
+#[test]
+fn the_sound_is_sent_as_it_is_picked() {
+    let bitrate = "set:audio_bitrate";
+    for look in LOOKS {
+        for preset in [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait] {
+            let mut ui = with_sound(look, preset.metrics());
+            assert!(ui.inspect().lints().is_empty(), "{look}");
+            let before = figure(&ui, bitrate);
+            let out = press(&mut ui, "set:audio_codec:pcm");
+            assert_eq!(set(&out, "audio_codec"), Some(json!("pcm")));
+            ui.rebuild();
+            // Raw sound takes what it takes.
+            assert_eq!(figure(&ui, bitrate), "3072 kbps");
+            assert!(
+                ui.scene()
+                    .find(bitrate)
+                    .is_some_and(|item| item.node.disabled)
+            );
+            assert!(ui.inspect().lints().is_empty(), "{look}");
+            let out = press(&mut ui, "set:audio_codec:opus");
+            assert_eq!(set(&out, "audio_codec"), Some(json!("opus")));
+            ui.rebuild();
+            assert_eq!(figure(&ui, bitrate), before);
+        }
+    }
+}
+
+#[test]
+fn the_buffer_of_the_sound_has_the_sizes_there_are_packets_for() {
+    let (buffer, name) = ("set:audio_target_buffer_ms", "audio_target_buffer_ms");
+    let mut ui = with_sound(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    assert_eq!(figure(&ui, buffer), "10 ms");
+    let _ = ui.handle_input(&UiInput::FocusOn {
+        id: buffer.to_owned(),
+    });
+    let mut go = |code| set(&key(&mut ui, code), name);
+    assert_eq!(go(KeyCode::ArrowLeft), Some(json!("5")));
+    // There are no packets of 2.5 ms here, though the size is allowed.
+    assert_eq!(go(KeyCode::ArrowLeft), None);
+    assert_eq!(go(KeyCode::ArrowRight), Some(json!("10")));
+    assert_eq!(go(KeyCode::ArrowRight), Some(json!("20")));
+    assert_eq!(go(KeyCode::ArrowRight), Some(json!("160")));
+    assert_eq!(go(KeyCode::ArrowRight), None);
+    // A reserve is this client's own, and a packet everybody's.
+    ui.state
+        .settings
+        .hold("audio_frame_duration_ms", json!("5"));
+    ui.rebuild();
+    assert_eq!(figure(&ui, buffer), "160 ms");
+    let _ = ui.state.set(name, json!("10"));
+    ui.rebuild();
+    assert_eq!(figure(&ui, buffer), "5 ms");
+}
+
+#[test]
+fn the_form_of_the_sound_is_picked_over_websockets_alone() {
+    let rows = |ui: &mut SelkiesUi| {
+        ui.rebuild();
+        ["set:audio_codec:pcm", "set:audio_target_buffer_ms"]
+            .map(|id| ui.scene().find(id).is_some())
+    };
+    let carried = |by: &str| {
+        Some(TransportUse {
+            picked: by.to_owned(),
+            carries: by.to_owned(),
+            fell_back: false,
+            mode: by.to_owned(),
+        })
+    };
+    let mut ui = with_sound(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    assert_eq!(rows(&mut ui), [true, true]);
+    ui.state.snapshot.role = SessionRole::Viewer;
+    assert_eq!(rows(&mut ui), [false, false], "it is not a viewer's");
+    ui.state.snapshot.role = SessionRole::Controller;
+    for (by, there) in [
+        ("webtransport", false),
+        ("webrtc", false),
+        ("websockets", true),
+    ] {
+        ui.state.transport_in_use = carried(by);
+        assert_eq!(rows(&mut ui), [there; 2], "{by}");
+    }
+    // A page is told of its transport by the setting.
+    ui.state.transport_in_use = None;
+    let _ = ui.state.set("transport", json!("webtransport"));
+    assert_eq!(rows(&mut ui), [false, false]);
+    let _ = ui.state.set("transport", json!("websockets"));
+    ui.state.is_secondary_display = true;
+    assert_eq!(rows(&mut ui), [false, false]);
+    ui.state.is_secondary_display = false;
+    let one = |value: &str| ServerSettingState {
+        value: json!(value),
+        allowed: Some(vec![json!(value)]),
+        ..ServerSettingState::default()
+    };
+    let settings = &mut ui.state.settings;
+    settings.set_server_setting("audio_codec", one("opus"));
+    settings.set_server_setting("audio_target_buffer_ms", one("10"));
+    assert_eq!(rows(&mut ui), [false, false], "there is nothing to pick");
 }
 
 #[test]
