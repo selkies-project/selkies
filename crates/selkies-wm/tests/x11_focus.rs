@@ -782,6 +782,15 @@ fn the_frame_accepts_pointer_input_in_the_grown_client_area() {
     manager.stop();
 }
 
+/// Whether this system has a cursor theme: without one no name gives a cursor.
+fn has_cursor_theme(client: &Client) -> bool {
+    let resources = x11rb::resource_manager::new_from_default(&client.conn).expect("resources");
+    let handle = x11rb::cursor::Handle::new(&client.conn, 0, &resources).expect("cursors");
+    let handle = handle.reply().expect("cursors");
+    let arrow = handle.load_cursor(&client.conn, "left_ptr");
+    arrow.is_ok_and(|cursor| cursor != x11rb::NONE)
+}
+
 /// Changing `Xcursor.size` in `RESOURCE_MANAGER` without crossing an `Xft.dpi` integer scale
 /// boundary reloads the WM cursor cache, updates the root cursor immediately (preserving any
 /// active resize cursor), and keeps the new cursor after crossing a window frame.
@@ -823,6 +832,10 @@ fn root_cursor_reloads_on_resource_manager_change_without_a_scale_change() {
 
     // 120 DPI stays at scale 1, matching a 125 DPI desktop without a scale change.
     set_resources(120, 24);
+    if !has_cursor_theme(&client) {
+        eprintln!("skipped: no cursor theme here");
+        return;
+    }
     let manager = start_manager(&display, &client);
     warp(10, 10);
     let window = client.map_unflushed("cursor-test", Some((100, 100)), 300, 200);

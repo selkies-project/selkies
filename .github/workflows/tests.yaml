@@ -242,7 +242,7 @@ jobs:
       # sinks beside it
       - name: Start the display server and audio
         run: |
-          sudo apt-get install --no-install-recommends -y xvfb pulseaudio pulseaudio-utils
+          sudo apt-get install --no-install-recommends -y xvfb dmz-cursor-theme pulseaudio pulseaudio-utils
           scripts/ci/test-stack.sh
           echo "PULSE_SERVER=unix:$(pactl info | sed -n 's/^Server String: //p')" >> "$GITHUB_ENV"
       # For the wheel selector's suite (crates/selkies-suites/tests/wheel_selection.rs):
