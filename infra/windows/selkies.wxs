@@ -66,6 +66,11 @@
   that is there is left as it is: it keeps its arguments, and so whom it answers, when the firewall
   rule is added beside it, which the dialog says.
 
+  Each program is entered with its version (DefaultVersion), which build.sh stamps into it. Before the
+  old version goes, Windows Installer decides by the versions of the files that are there which ones it
+  is going to install, and a file without one never takes the place of one that has it: the program
+  would go with the old version and not come back.
+
   A pre-release has the version of its release, whose three numbers are all that
   Windows Installer compares, so one of the same version is replaced too.
 -->
@@ -110,13 +115,13 @@
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="InstallFolder" Name="Selkies">
           <Component Id="Server" Guid="a27828bb-a006-46a9-a595-61f4fb55ebbe" Win64="yes">
-            <File Id="selkies.exe" Name="selkies.exe" Source="$(var.Files)/selkies.exe" KeyPath="yes" />
+            <File Id="selkies.exe" Name="selkies.exe" Source="$(var.Files)/selkies.exe" DefaultVersion="$(var.Version).0" KeyPath="yes" />
             <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies" Name="EventMessageFile" Type="string" Value="[#selkies.exe]" />
             <RegistryValue Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies" Name="TypesSupported" Type="integer" Value="7" />
             <ServiceControl Id="Service" Name="Selkies" Stop="both" Remove="uninstall" Wait="yes" />
           </Component>
           <Component Id="DisplayAgent" Guid="ce3b6950-3179-45f1-a314-e67081b23784" Win64="yes">
-            <File Id="agent.exe" Name="selkies-display-agent.exe" Source="$(var.Files)/selkies-display-agent.exe" KeyPath="yes" />
+            <File Id="agent.exe" Name="selkies-display-agent.exe" Source="$(var.Files)/selkies-display-agent.exe" DefaultVersion="$(var.Version).0" KeyPath="yes" />
           </Component>
           <Component Id="License" Guid="d037771b-c7d5-4c9d-b947-611dd7e6febc" Win64="yes">
             <File Id="LICENSE.txt" Name="LICENSE.txt" Source="$(var.Files)/LICENSE.txt" KeyPath="yes" />
@@ -131,7 +136,7 @@
             <RegistryValue Root="HKLM" Key="Software\Selkies\Setup" Name="Firewall" Type="integer" Value="1" KeyPath="yes" />
           </Component>
           <Component Id="Camera" Guid="0602dfb3-ae58-46f3-b435-5db312b600d3" Win64="yes">
-            <File Id="camera.dll" Name="selkies-camera.dll" Source="$(var.Files)/selkies-camera.dll" KeyPath="yes" />
+            <File Id="camera.dll" Name="selkies-camera.dll" Source="$(var.Files)/selkies-camera.dll" DefaultVersion="$(var.Version).0" KeyPath="yes" />
             <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}" Type="string" Value="Selkies Virtual Camera" />
             <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}\InprocServer32" Type="string" Value="[#camera.dll]" />
             <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}\InprocServer32" Name="ThreadingModel" Type="string" Value="Both" />

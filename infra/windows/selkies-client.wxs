@@ -44,7 +44,7 @@
           <Directory Id="InstallFolder" Name="Selkies Client">
             <Component Id="Client" Guid="6616a7f7-f5bc-4953-98ed-3ce4b828bfc1" Win64="yes">
               <RegistryValue Root="HKCU" Key="Software\Selkies\Client" Name="Program" Type="integer" Value="1" KeyPath="yes" />
-              <File Id="client.exe" Name="selkies-client.exe" Source="$(var.Files)/selkies-client.exe" />
+              <File Id="client.exe" Name="selkies-client.exe" Source="$(var.Files)/selkies-client.exe" DefaultVersion="$(var.Version).0" />
               <File Id="LICENSE.txt" Name="LICENSE.txt" Source="$(var.Files)/LICENSE.txt" />
               <File Id="NOTICES.txt" Name="THIRD-PARTY-NOTICES.txt" Source="$(var.Files)/THIRD-PARTY-NOTICES.txt" />
               <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />

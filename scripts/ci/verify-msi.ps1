@@ -128,9 +128,12 @@ Assert (-not (Test-Path $source)) 'the program takes the source of events away w
 Assert ($LASTEXITCODE -eq 0) 'the service is installed with arguments of our own'
 Assert ((Get-Item $source).GetValue('EventMessageFile') -eq "$folder\selkies.exe") 'and the program is the source of its events again'
 $path = (Get-Installed).PathName
+# As a release has it, whose programs have a version: these have none but zeros
+Copy-Item "$env:windir\System32\where.exe" "$folder\selkies-display-agent.exe" -Force
 Get-Rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'TCP' } | Set-NetFirewallRule -RemoteAddress 192.0.2.1
 Invoke-Installer "/i `"$second`""
 $service = Get-Installed
+Assert-Fields "$folder\selkies-display-agent.exe"
 Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
 Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
 Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
