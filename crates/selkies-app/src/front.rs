@@ -2418,6 +2418,16 @@ impl FrontController {
                     _ => self.answer_dialog(&id, Vec::new()),
                 }
             }
+            UiCommand::AnswerFromSession { id, at, name } => {
+                self.ui.state.file_prompts.retain(|asked| asked.id != id);
+                self.ui.rebuild();
+                self.ui.mark_dirty();
+                self.with_http(|http| async move {
+                    Some(SessionUpdate::DialogAnswered(
+                        sent::answer_from_session(&http, &id, &at, name.as_deref()).await,
+                    ))
+                });
+            }
             UiCommand::HubSaveHost {
                 host,
                 save,

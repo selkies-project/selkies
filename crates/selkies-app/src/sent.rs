@@ -195,6 +195,7 @@ pub fn asked(message: &Value) -> Option<FilePrompt> {
         directory: on("directory"),
         multiple: on("multiple"),
         name: crate::keep::local_name(word("name")),
+        ..FilePrompt::default()
     })
 }
 
@@ -228,6 +229,35 @@ pub async fn answer_open(
     if let Err(err) = sent.await {
         let _ = answer(http, id, "cancel").await;
         return Err(err);
+    }
+    Ok(())
+}
+
+/// What tells the server that an application is to have the session's own files `at`, or is to save
+/// under `name` in the folder that is.
+fn from_session(at: &[String], name: Option<&str>) -> Value {
+    match name {
+        Some(name) => {
+            let folder = at.first().map_or("", String::as_str);
+            json!({"action": "save", "session": folder, "name": name})
+        }
+        None => json!({"action": "open", "session": at}),
+    }
+}
+
+/// Answers a dialog from the session's own files; where the server does not take that, cancels it.
+pub async fn answer_from_session(
+    http: &SelkiesHttpClient,
+    id: &str,
+    at: &[String],
+    name: Option<&str>,
+) -> Result<(), String> {
+    let answered = http
+        .post_json(&route(id, "answer"), &from_session(at, name))
+        .await;
+    if let Err(err) = answered {
+        let _ = answer(http, id, "cancel").await;
+        return Err(err.to_string());
     }
     Ok(())
 }
@@ -332,6 +362,15 @@ mod tests {
         ];
         assert_eq!(sent, whole);
         std::fs::remove_dir_all(&root).expect("removed");
+    }
+
+    #[test]
+    fn an_application_is_told_of_the_sessions_files_as_its_server_takes_them() {
+        let at = ["docs/a.txt".to_owned()];
+        let open = json!({"action": "open", "session": ["docs/a.txt"]});
+        assert_eq!(from_session(&at, None), open);
+        let save = json!({"action": "save", "session": "docs", "name": "b.txt"});
+        assert_eq!(from_session(&["docs".to_owned()], Some("b.txt")), save);
     }
 
     #[test]

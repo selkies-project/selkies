@@ -1108,6 +1108,10 @@ pub struct FilePrompt {
     pub multiple: bool,
     /// The name the file would be saved under.
     pub name: String,
+    /// Whether the session's own files are shown to pick from, in place of this device's.
+    pub in_session: bool,
+    /// Which of them are picked, by their paths.
+    pub picked: Vec<String>,
 }
 
 /// The field that is written in.

@@ -525,6 +525,15 @@ pub enum UiCommand {
         /// The answer.
         answer: String,
     },
+    /// Answers it from the session's own files, which nothing brings here.
+    AnswerFromSession {
+        /// The prompt's name.
+        id: String,
+        /// The files or the folder to open, or the folder to save in.
+        at: Vec<String>,
+        /// The name to save under, where a file is saved.
+        name: Option<String>,
+    },
     /// Copies (`copy`) or saves (`download`) the stream's figures and settings as JSON.
     Diagnostics(String),
     /// Uses one of the page's own tools, by its id.
@@ -865,6 +874,11 @@ mod tests {
             },
             UiCommand::CreateFolder {
                 path: "/home/user/new-folder".to_string(),
+            },
+            UiCommand::AnswerFromSession {
+                id: "0123456789abcdef0123456789abcdef".to_string(),
+                at: vec!["docs".to_string()],
+                name: Some("letter.txt".to_string()),
             },
             UiCommand::UploadFile,
             UiCommand::UploadFileTo {

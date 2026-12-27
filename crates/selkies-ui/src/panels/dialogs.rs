@@ -315,6 +315,9 @@ fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
             answer: what.to_owned(),
         })
     };
+    if asked.in_session {
+        return session_prompt(make, asked);
+    }
     let name = clean(&asked.name);
     let (title, says, choose) = match (asked.save, asked.directory) {
         (true, _) => (
@@ -336,7 +339,7 @@ fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
     };
     Dialog {
         title: make.words(title),
-        size: [440.0, 280.0],
+        size: [520.0, 280.0],
         head: Vec::new(),
         body: vec![Node::text("prompt:says", says, Prose::Body)],
         foot: vec![
@@ -346,11 +349,154 @@ fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
                 answer("cancel"),
             )
             .sharing(100.0),
+            Node::button(
+                "prompt:session",
+                make.words("fileDialog.sessionFiles"),
+                Act::named("prompt:session"),
+            )
+            .sharing(120.0),
             Node::button("prompt:choose", make.words(choose), answer("device"))
                 .with_tone(Tone::Primary)
                 .sharing(180.0),
         ],
     }
+}
+
+/// What the application is answered with from the session's files, once enough is picked.
+pub(crate) fn from_session(state: &UiState) -> Option<UiCommand> {
+    let asked = state.file_prompts.first()?;
+    let folder = state.files.cwd.trim_matches('/');
+    let name = state.text("prompt:name").trim();
+    let (at, name) = if asked.save {
+        let is_name = !name.is_empty() && !name.contains('/');
+        (vec![folder.to_owned()], Some(is_name.then_some(name)?))
+    } else if asked.directory {
+        let folder = if folder.is_empty() { "." } else { folder };
+        (vec![folder.to_owned()], None)
+    } else {
+        (asked.picked.clone(), None)
+    };
+    let is_listed = !state.files.loading && state.files.error.is_none();
+    (is_listed && !at.is_empty()).then(|| UiCommand::AnswerFromSession {
+        id: asked.id.clone(),
+        at,
+        name: name.map(str::to_owned),
+    })
+}
+
+/// The session's own files, for an application that asks for one or for a place to save one.
+fn session_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
+    let s = make.s;
+    let name = s.text("prompt:name").trim();
+    let mut head = vec![
+        Node::text(
+            "prompt:says",
+            make.t.t("fileDialog.sessionDescription"),
+            Prose::Body,
+        ),
+        crumbs(make),
+    ];
+    let replaces = asked.save && s.files.entries.iter().any(|f| !f.is_dir && f.name == name);
+    if asked.save {
+        head.push(Node::field(
+            "prompt:name",
+            make.words("fileDialog.fileName"),
+            s.text("prompt:name"),
+            Act::named("prompt:take"),
+        ));
+    }
+    if replaces {
+        let says = make
+            .t
+            .t_fmt("fileDialog.replaceWarning", &[("name", &clean(name))]);
+        head.push(Node::text("prompt:replaces", says, Prose::Alarm));
+    }
+    let row = |file: &&FileEntry| {
+        let row = file_row(file, None, s.device.touch);
+        if file.is_dir || asked.directory {
+            return row;
+        }
+        let what = What::Chip {
+            on: asked.picked.contains(&file.path),
+            sub: about(file),
+        };
+        let mut node = Node::new(row.id, row.name, what).with_icon(icon::FILE);
+        node.act = Act::Named(format!("prompt:pick:{}", file.path));
+        node
+    };
+    let mut body: Vec<Node> = listed(s).iter().map(row).collect();
+    if body.is_empty() || s.files.error.is_some() {
+        body = vec![none_listed(make, "fileDialog.empty")];
+    }
+    let (title, take) = match (asked.save, asked.directory) {
+        (true, _) if replaces => ("fileDialog.saveTitle", "fileDialog.replace"),
+        (true, _) => ("fileDialog.saveTitle", "fileDialog.saveHere"),
+        (false, true) => ("fileDialog.openTitle", "fileDialog.useFolder"),
+        (false, false) => ("fileDialog.openTitle", "fileDialog.open"),
+    };
+    let button =
+        |id: &'static str, words: &str| Node::button(id, make.words(words), Act::named(id));
+    Dialog {
+        title: make.words(title),
+        size: [640.0, 560.0],
+        head,
+        body,
+        foot: vec![
+            Node::button(
+                "prompt:cancel",
+                make.words("fileDialog.cancel"),
+                Act::Run(UiCommand::AnswerFilePrompt {
+                    id: asked.id.clone(),
+                    answer: "cancel".to_owned(),
+                }),
+            )
+            .sharing(100.0),
+            button("prompt:device", "fileDialog.thisComputer").sharing(120.0),
+            if from_session(s).is_some() {
+                button("prompt:take", take).with_tone(Tone::Primary)
+            } else {
+                button("prompt:take", take).disabled_if(true)
+            }
+            .sharing(140.0),
+        ],
+    }
+}
+
+/// Why no file is listed: the server's error, that the list still comes, or that the folder is `empty`.
+fn none_listed(make: &Make<'_>, empty: &str) -> Node {
+    let held = &make.s.files;
+    match &held.error {
+        Some(error) => Node::text("files:error", clean(error), Prose::Alarm),
+        None if held.loading => Node::text("files:none", make.t.t("files.loading"), Prose::Body),
+        None => Node::text("files:none", make.t.t(empty), Prose::Body),
+    }
+}
+
+/// The way to the folder that is listed, each part of which leads there.
+fn crumbs(make: &Make<'_>) -> Node {
+    let cwd = &make.s.files.cwd;
+    let mut path = vec![
+        Node::button(
+            "files:up",
+            make.words("files.goBack"),
+            Act::named("files:up"),
+        )
+        .with_icon(back(make))
+        .disabled_if(cwd.trim_matches('/').is_empty())
+        .sharing(44.0),
+        Node::button(
+            "files:cd:",
+            make.words("files.rootLabel"),
+            Act::named("files:cd:"),
+        )
+        .sharing(44.0),
+    ];
+    let parts: Vec<&str> = cwd.split('/').filter(|part| !part.is_empty()).collect();
+    for (at, part) in parts.iter().enumerate().skip(parts.len().saturating_sub(3)) {
+        let to = format!("files:cd:{}", parts[..=at].join("/"));
+        path.push(Node::button(to.clone(), clean(part), Act::Named(to)).sharing(44.0));
+    }
+    Node::group("files:path", path)
 }
 
 /// The stream's figures and settings as text to hand on.
@@ -436,27 +582,6 @@ fn files(make: &Make<'_>) -> Dialog {
         Node::button(id, make.words(name), Act::named(id)).with_icon(mark)
     };
 
-    let mut path = vec![
-        named("files:up", "files.goBack", back(make))
-            .disabled_if(held.cwd.trim_matches('/').is_empty())
-            .sharing(44.0),
-        Node::button(
-            "files:cd:",
-            make.words("files.rootLabel"),
-            Act::named("files:cd:"),
-        )
-        .sharing(44.0),
-    ];
-    let parts: Vec<&str> = held
-        .cwd
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    for (at, part) in parts.iter().enumerate().skip(parts.len().saturating_sub(3)) {
-        let to = format!("files:cd:{}", parts[..=at].join("/"));
-        path.push(Node::button(to.clone(), clean(part), Act::Named(to)).sharing(44.0));
-    }
-
     let mut tools = vec![
         Node::field(
             "files:find",
@@ -487,10 +612,7 @@ fn files(make: &Make<'_>) -> Dialog {
         .with_icon(icon::EYE)
         .sharing(120.0),
     );
-    let mut head = vec![
-        Node::group("files:path", path),
-        Node::group("files:tools", tools),
-    ];
+    let mut head = vec![crumbs(make), Node::group("files:tools", tools)];
     if held.new_folder_open {
         head.push(Node::group(
             "files:new",
@@ -517,15 +639,8 @@ fn files(make: &Make<'_>) -> Dialog {
         .iter()
         .map(|file| file_row(file, get.as_deref(), s.device.touch))
         .collect();
-    if let Some(error) = &held.error {
-        body.insert(0, Node::text("files:error", clean(error), Prose::Alarm));
-    } else if body.is_empty() {
-        let key = if held.loading {
-            "files.loading"
-        } else {
-            "files.emptyFolder"
-        };
-        body.push(Node::text("files:none", make.t.t(key), Prose::Body));
+    if held.error.is_some() || body.is_empty() {
+        body.insert(0, none_listed(make, "files.emptyFolder"));
     }
     let count = entries.len().to_string();
     let counted = if entries.len() == 1 {
@@ -576,20 +691,20 @@ fn back(make: &Make<'_>) -> &'static str {
     }
 }
 
+/// A file's size and its time.
+fn about(file: &FileEntry) -> String {
+    let size = file.size.filter(|_| !file.is_dir).map(size);
+    let time = Some(&file.mtime).filter(|time| !time.is_empty());
+    let time = time.map(|time| to_the_minute(&clean(time)));
+    let about: Vec<String> = size.into_iter().chain(time).collect();
+    about.join(" \u{b7} ")
+}
+
 /// One file or folder, with a button called `download` where it may be fetched. For a `finger` it is
 /// a mark: beside a button of words there is little left of a file's name.
 fn file_row(file: &FileEntry, download: Option<&str>, finger: bool) -> Node {
-    let mut about: Vec<String> = file
-        .size
-        .filter(|_| !file.is_dir)
-        .map(size)
-        .into_iter()
-        .collect();
-    if !file.mtime.is_empty() {
-        about.push(to_the_minute(&clean(&file.mtime)));
-    }
     let what = What::Item {
-        sub: about.join(" \u{b7} "),
+        sub: about(file),
         badges: Vec::new(),
         picture: Picture::Mark(if file.is_dir {
             icon::FOLDER

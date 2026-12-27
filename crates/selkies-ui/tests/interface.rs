@@ -23,8 +23,8 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, HubTab, LinkAsk, MediaPlayerInfo,
-    ModalKind, Opening, PageNotice, PageTool, ToastLevel, Unfinished,
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, FilePrompt, HomeAsk, HubTab, LinkAsk,
+    MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, ToastLevel, Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
@@ -260,6 +260,108 @@ fn a_phone_can_give_the_session_files() {
         assert!(ui.scene().find("files:upload").is_some(), "{look}");
         assert!(ui.inspect().lints().is_empty(), "{look}");
     }
+}
+
+/// An interface in which an application asks for a file, with the session's own listed.
+fn asked_for_a_file(look: UiShellId, metrics: DisplayMetrics, asked: &FilePrompt) -> SelkiesUi {
+    let mut ui = open(look, metrics);
+    ui.state.file_prompts = vec![asked.clone()];
+    ui.rebuild();
+    let listing = press(&mut ui, "prompt:session");
+    let path = String::new();
+    assert_eq!(listing, [UiCommand::BrowseFiles { path }]);
+    let entry = |name: &str, is_dir: bool| FileEntry {
+        name: name.to_owned(),
+        path: name.to_owned(),
+        is_dir,
+        size: Some(2_000),
+        mtime: "2026-12-27T15:09:38".to_owned(),
+    };
+    ui.state.files.loading = false;
+    ui.state.files.entries = vec![
+        entry("a.txt", false),
+        entry("b.txt", false),
+        entry("c", true),
+    ];
+    ui.rebuild();
+    ui
+}
+
+#[test]
+fn an_application_can_be_given_the_sessions_own_files() {
+    let id = "0123456789abcdef0123456789abcdef".to_owned();
+    let answer = |at: &[&str], name: Option<&str>| {
+        let at = at.iter().map(|at| (*at).to_owned()).collect();
+        let (id, name) = (id.clone(), name.map(str::to_owned));
+        vec![UiCommand::AnswerFromSession { id, at, name }]
+    };
+    let mut asked = FilePrompt {
+        id: id.clone(),
+        name: "new.txt".to_owned(),
+        ..FilePrompt::default()
+    };
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            let mut ui = asked_for_a_file(look, preset.metrics(), &asked);
+            // What is behind the dialog is dimmed on purpose.
+            let own = ["'prompt:", "'file", "'modal"];
+            let mut lints = ui.inspect().lints();
+            lints.retain(|lint| own.iter().any(|own| lint.detail.contains(own)));
+            assert!(lints.is_empty(), "{look} {}: {lints:?}", preset.as_str());
+        }
+    }
+    let begin = |asked: &FilePrompt| {
+        let metrics = ViewportPreset::Desktop1080p.metrics();
+        asked_for_a_file(UiShellId::Aura, metrics, asked)
+    };
+
+    // One file, the last picked.
+    let mut ui = begin(&asked);
+    assert!(
+        press(&mut ui, "prompt:take").is_empty(),
+        "nothing is picked"
+    );
+    press(&mut ui, "file:a.txt");
+    press(&mut ui, "file:b.txt");
+    assert_eq!(press(&mut ui, "prompt:take"), answer(&["b.txt"], None));
+
+    // Several, and one of them taken back.
+    asked.multiple = true;
+    let mut ui = begin(&asked);
+    for id in ["file:a.txt", "file:b.txt"] {
+        press(&mut ui, id);
+    }
+    assert_eq!(
+        press(&mut ui, "prompt:take"),
+        answer(&["a.txt", "b.txt"], None)
+    );
+    press(&mut ui, "file:a.txt");
+    assert_eq!(press(&mut ui, "prompt:take"), answer(&["b.txt"], None));
+
+    // A folder, in which nothing is picked and which is itself the answer.
+    asked.directory = true;
+    let mut ui = begin(&asked);
+    assert_eq!(press(&mut ui, "prompt:take"), answer(&["."], None));
+    let path = "c".to_owned();
+    assert_eq!(press(&mut ui, "file:c"), [UiCommand::BrowseFiles { path }]);
+    ui.state.files.loading = false;
+    ui.rebuild();
+    assert_eq!(press(&mut ui, "prompt:take"), answer(&["c"], None));
+
+    // A place to save, where a file that is there is warned of.
+    (asked.save, asked.directory) = (true, false);
+    let mut ui = begin(&asked);
+    assert!(ui.scene().find("prompt:replaces").is_none());
+    let new = answer(&[""], Some("new.txt"));
+    assert_eq!(press(&mut ui, "prompt:take"), new);
+    press(&mut ui, "file:a.txt");
+    assert!(ui.scene().find("prompt:replaces").is_some());
+    let over = answer(&[""], Some("a.txt"));
+    assert_eq!(press(&mut ui, "prompt:take"), over);
+
+    // And back to this device's.
+    press(&mut ui, "prompt:device");
+    assert!(ui.scene().find("prompt:choose").is_some());
 }
 
 #[test]

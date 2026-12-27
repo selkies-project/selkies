@@ -185,9 +185,30 @@ fn browse(state: &mut UiState, path: &str) -> Vec<UiCommand> {
     state.files.loading = true;
     state.files.error = None;
     state.set_text("files:find", "");
+    if let Some(asked) = state.file_prompts.first_mut() {
+        asked.picked.clear();
+    }
     vec![UiCommand::BrowseFiles {
         path: path.to_owned(),
     }]
+}
+
+/// Picks a file of the session for the application that asks, or takes it back; to save, its name.
+fn pick(state: &mut UiState, path: &str) {
+    let Some(asked) = state.file_prompts.first_mut() else {
+        return;
+    };
+    if asked.save {
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        state.set_text("prompt:name", &name);
+    } else if let Some(at) = asked.picked.iter().position(|picked| picked == path) {
+        asked.picked.remove(at);
+    } else {
+        if !asked.multiple {
+            asked.picked.clear();
+        }
+        asked.picked.push(path.to_owned());
+    }
 }
 
 /// Something done with an app, or with the job `job` of one.
@@ -286,6 +307,24 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
         "files:open" => {
             state.modal = ModalKind::Files;
             return browse(state, &state.files.cwd.clone());
+        }
+        "prompt:session" => {
+            if let Some(asked) = state.file_prompts.first_mut() {
+                asked.in_session = true;
+                let name = asked.name.clone();
+                state.set_text("prompt:name", &name);
+                return browse(state, "");
+            }
+        }
+        "prompt:device" => {
+            if let Some(asked) = state.file_prompts.first_mut() {
+                asked.in_session = false;
+            }
+        }
+        "prompt:take" => {
+            return crate::panels::dialogs::from_session(state)
+                .into_iter()
+                .collect();
         }
         "files:refresh" => return browse(state, &state.files.cwd.clone()),
         "files:up" => {
@@ -495,6 +534,10 @@ fn named_with(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand>
         return vec![UiCommand::LaunchSecondDisplay {
             direction: side.to_owned(),
         }];
+    }
+    if let Some(path) = after("prompt:pick:") {
+        pick(state, path);
+        return Vec::new();
     }
     if let Some(path) = after("files:cd:") {
         return browse(state, path);
