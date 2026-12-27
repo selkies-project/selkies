@@ -4159,39 +4159,28 @@ async fn the_machines_buttons_are_the_primary_pages_alone() {
     assert_eq!(presses.try_recv(), Ok(Button::Reset));
 }
 
-/// A desktop of one window, which a test moves or takes away.
+/// A desktop of one window, where there is one.
 struct OneWindow {
-    x: Mutex<Option<i32>>,
-    asked: Mutex<Vec<(u32, pixelflux::wm::Request)>>,
+    is_there: bool,
     apart: Mutex<Vec<bool>>,
 }
 
 impl crate::seamless::Desktop for OneWindow {
     fn view(&self) -> Option<pixelflux::wm::DesktopView> {
-        use pixelflux::wm::{DesktopView, OutputInfo, Rect, WindowInfo, WindowView};
-        let x = (*self.x.lock().unwrap())?;
-        Some(DesktopView {
+        use pixelflux::wm::{DesktopView, OutputInfo, Rect, WindowView};
+        self.is_there.then(|| DesktopView {
             outputs: vec![OutputInfo {
                 rect: Rect::new(0, 0, 1280, 720),
                 scale: 1.0,
                 ..OutputInfo::default()
             }],
             windows: vec![WindowView {
-                info: WindowInfo {
-                    id: 5,
-                    ..WindowInfo::default()
-                },
-                rect: Rect::new(x, 0, 100, 100),
+                rect: Rect::new(0, 0, 100, 100),
                 mapped: true,
                 ..WindowView::default()
             }],
             ..DesktopView::default()
         })
-    }
-
-    fn request(&self, id: u32, request: pixelflux::wm::Request) -> bool {
-        self.asked.lock().unwrap().push((id, request));
-        true
     }
 
     fn apart(&self, on: bool) {
@@ -4205,8 +4194,7 @@ impl crate::seamless::Desktop for OneWindow {
 async fn masks_are_promised_only_where_the_frames_carry_them() {
     let (_, rec) = dispatcher(InputConfig::default(), None);
     let desktop = Arc::new(OneWindow {
-        x: Mutex::new(Some(0)),
-        asked: Mutex::default(),
+        is_there: true,
         apart: Mutex::default(),
     });
     let feed = crate::seamless::Feed::new(desktop.clone());
@@ -4243,28 +4231,17 @@ async fn masks_are_promised_only_where_the_frames_carry_them() {
     assert_eq!(rec.calls(), ["masks true display2", "masks false display2"]);
 }
 
-/// The session's windows go to the controller that asks, whole and then in changes, until it
-/// asks no more; a viewer is refused, and a session without the window manager says so.
+/// Seamless mode is the controller's to ask for, ends as it asks for another or goes, and is
+/// refused where Selkies' own window manager does not run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_sessions_windows_go_to_the_controller_that_asks() {
-    const SEAMLESS: &str = r#"{"action":"set_mode","data":"seamless"}"#;
-    let ask = format!("wm,{SEAMLESS}");
+async fn the_controller_alone_has_masks_and_until_it_asks_no_more() {
+    const CHOP: &str = r#"{"action":"set_mode","data":"chop"}"#;
+    let ask = format!("wm,{CHOP}");
     let (h, rec) = dispatcher(InputConfig::default(), None);
-    let told = || -> Vec<serde_json::Value> {
-        std::mem::take(&mut *rec.sent.lock().unwrap())
-            .into_iter()
-            .map(|(conn, action)| {
-                assert_eq!(conn, A, "the others are told nothing");
-                serde_json::from_str(action.strip_prefix("windows,").unwrap()).unwrap()
-            })
-            .collect()
-    };
-    let wait = || tokio::time::sleep(Duration::from_millis(150));
-
+    let told = || std::mem::take(&mut *rec.sent.lock().unwrap());
     h.on_message(&ask, "primary", A).await;
-    let answer = told();
-    assert_eq!(answer.len(), 1);
-    assert_eq!(answer[0]["reason"], "no_window_manager");
+    let none = r#"windows,{"kind":"unavailable","reason":"no_window_manager"}"#;
+    assert_eq!(told(), [(A, none.to_owned())]);
 
     rec.sender.lock().unwrap().role = Some(Role::Viewer);
     let refused = h.on_message(&ask, "primary", A).await;
@@ -4272,73 +4249,26 @@ async fn the_sessions_windows_go_to_the_controller_that_asks() {
     rec.sender.lock().unwrap().role = Some(Role::Controller);
 
     let desktop = Arc::new(OneWindow {
-        x: Mutex::new(Some(0)),
-        asked: Mutex::default(),
+        is_there: true,
         apart: Mutex::default(),
     });
+    rec.masks.store(true, std::sync::atomic::Ordering::Relaxed);
     let feed = crate::seamless::Feed::new(desktop.clone());
     let host: Arc<dyn InputHost> = rec.clone();
-    let handle = |json: &'static str, display: &'static str| feed.handle(json, display, A, &host);
-    handle(SEAMLESS, "display2").await.unwrap();
-    assert_eq!(told()[0]["reason"], "secondary_display");
-
-    handle(SEAMLESS, "primary").await.unwrap();
-    wait().await;
-    let first = told();
-    assert_eq!(
-        first.len(),
-        1,
-        "an unchanged desktop is told once: {first:?}"
-    );
-    assert_eq!(
-        (&first[0]["kind"], &first[0]["windows"][0]["id"]),
-        (&"full".into(), &5.into())
-    );
-    *desktop.x.lock().unwrap() = Some(40);
-    wait().await;
-    let moved = told();
-    assert_eq!(moved.len(), 1);
-    assert_eq!(
-        (&moved[0]["kind"], &moved[0]["frame_seq"]),
-        (&"delta".into(), &2.into())
-    );
-    assert_eq!(moved[0]["upsert"][0]["rect"]["x"], 40);
-
-    handle(r#"{"action":"close","data":5}"#, "primary")
-        .await
-        .unwrap();
-    assert_eq!(
-        *desktop.asked.lock().unwrap(),
-        [(5, pixelflux::wm::Request::Close)]
-    );
-    assert!(
-        handle(r#"{"action":"explode","data":5}"#, "primary")
-            .await
-            .is_err()
-    );
-
-    handle(SEAMLESS, "primary").await.unwrap();
-    wait().await;
-    assert_eq!(told()[0]["kind"], "full", "asking again starts over");
-    assert_eq!(desktop.apart.lock().unwrap().last(), Some(&true));
-
-    *desktop.x.lock().unwrap() = None;
-    wait().await;
+    for (json, apart) in [
+        (CHOP, true),
+        (r#"{"action":"set_mode","data":"windowed"}"#, false),
+        (CHOP, true),
+    ] {
+        feed.handle(json, "primary", A, &host).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(desktop.apart.lock().unwrap().last(), Some(&apart), "{json}");
+    }
+    let explode = r#"{"action":"explode","data":5}"#;
+    assert!(feed.handle(explode, "primary", A, &host).await.is_err());
+    feed.release(A.unwrap());
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(desktop.apart.lock().unwrap().last(), Some(&false));
-    assert_eq!(told()[0]["reason"], "no_window_manager");
-
-    *desktop.x.lock().unwrap() = Some(0);
-    handle(SEAMLESS, "primary").await.unwrap();
-    wait().await;
-    assert_eq!(told().len(), 1);
-    rec.sender.lock().unwrap().role = None;
-    wait().await;
-    *desktop.x.lock().unwrap() = Some(80);
-    wait().await;
-    assert!(
-        told().is_empty(),
-        "a connection that is gone is told nothing"
-    );
 }
 
 /// What a user typed is in no line of the log, at any level, when none of it arrives: a password
