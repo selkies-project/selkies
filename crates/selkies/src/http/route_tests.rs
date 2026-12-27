@@ -2946,6 +2946,11 @@ fn free_port_at(address: &str) -> u16 {
 async fn an_https_port_serves_tls_beside_a_plain_http_port() {
     use rustls::pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if super::testing::rerun_alone(
+        "http::route_tests::an_https_port_serves_tls_beside_a_plain_http_port",
+    ) {
+        return;
+    }
     let dir = super::testing::tempfile_dir("selkies-http-dual-");
     let https_port = free_port_at(OWN_ADDRESS);
     let config = HttpConfig {
@@ -3030,6 +3035,11 @@ async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_cli
     use rustls::pki_types::pem::PemObject;
     use rustls::{NamedGroup, ProtocolVersion};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if super::testing::rerun_alone(
+        "http::route_tests::the_https_listener_settles_on_the_hybrid_group_and_serves_classical_clients",
+    ) {
+        return;
+    }
     let classical = default_provider()
         .kx_groups
         .iter()
@@ -3144,6 +3154,11 @@ async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_cli
 async fn an_upload_over_the_servers_own_tls_lands_whole() {
     use rustls::pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if super::testing::rerun_alone(
+        "http::route_tests::an_upload_over_the_servers_own_tls_lands_whole",
+    ) {
+        return;
+    }
     let dir = super::testing::tempfile_dir("selkies-http-tls-upload-");
     let root = dir.join("files");
     std::fs::create_dir_all(&root).unwrap();
