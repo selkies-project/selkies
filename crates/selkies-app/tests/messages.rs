@@ -142,10 +142,7 @@ const HEARD: &[(&str, Arm)] = &[
     ("WEBCAM_KEYFRAME", Does),
     ("clipboard", Does),
     ("clipboard_binary", Does),
-    (
-        "clipboard_copied",
-        Needless("a copy that only comes again is told by what it says"),
-    ),
+    ("clipboard_copied", Does),
     ("clipboard_data", Does),
     ("clipboard_finish", Does),
     ("clipboard_reply", Does),

@@ -347,6 +347,8 @@ impl ClipboardReceiver {
                 self.reply_to = Some(rest.to_owned());
                 Ok(None)
             }
+            // The user made the copy that comes next just now; what is done with it is the same.
+            "clipboard_copied" => Ok(None),
             "clipboard" => self.whole(TEXT_MIME, rest).map(Some),
             "clipboard_binary" => {
                 let (mime, content) = rest.split_once(',').unwrap_or((rest, ""));
@@ -524,6 +526,7 @@ mod tests {
         let mut feed = |message: &str| receiver.feed_verb(message);
         assert_eq!(feed("clipboard_reply,cr").expect("read"), None);
         assert_eq!(feed("clipboard_secret").expect("read"), None);
+        assert_eq!(feed("clipboard_copied").expect("read"), None);
         let secret = feed("clipboard,aHVudGVyMg==")
             .expect("read")
             .expect("a copy");
