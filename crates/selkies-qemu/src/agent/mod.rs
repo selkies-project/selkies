@@ -65,6 +65,9 @@ const FILE_STALLS: Duration = Duration::from_secs(300);
 const PASTE_ASKS: Duration = Duration::from_millis(500);
 /// How long the keys wait for the agent to hear of a copy that is behind a file.
 const COPY_WAITS: Duration = Duration::from_secs(3);
+/// How long an agent takes to claim the guest's clipboard for the first copy: 70 ms were measured
+/// with Debian's, which does it at once for those after.
+const FIRST_CLAIM: Duration = Duration::from_millis(200);
 /// How long after the guest closed the port, or wrote what makes no sense, it is served again.
 const AGAIN: Duration = Duration::from_secs(1);
 const AGAIN_AFTER_ERROR: Duration = Duration::from_secs(5);
@@ -180,6 +183,8 @@ pub struct Agent {
     mouse: AtomicBool,
     /// Whether the agent has yet to hear of the host's copy.
     copying: watch::Sender<bool>,
+    /// Whether the agent has claimed the guest's clipboard for no copy yet.
+    fresh: AtomicBool,
 }
 
 impl Agent {
@@ -191,6 +196,7 @@ impl Agent {
             changed: Notify::new(),
             mouse: AtomicBool::new(false),
             copying: watch::Sender::new(false),
+            fresh: AtomicBool::new(false),
         }
     }
 
@@ -235,10 +241,14 @@ impl Agent {
     }
 
     /// Waits until the agent heard of the last copy where a file is before it, so that a key
-    /// pressed to paste does not overtake it, but not for long.
+    /// pressed to paste does not overtake it, but not for long. After the first copy an agent that
+    /// started is given its time to claim the clipboard, too.
     pub async fn heard_of_copy(&self) {
         let mut copying = self.copying.subscribe();
         let _ = tokio::time::timeout(COPY_WAITS, copying.wait_for(|copying| !*copying)).await;
+        if self.takes_mouse() && self.fresh.swap(false, Ordering::Relaxed) {
+            sleep(FIRST_CLAIM).await;
+        }
     }
 
     /// Serves the guest's agent for as long as the future runs: `open` says whether the guest has
@@ -350,6 +360,7 @@ impl Served<'_> {
             if peer.takes_mouse() != agent.mouse.swap(peer.takes_mouse(), Ordering::Relaxed)
                 && peer.takes_mouse()
             {
+                agent.fresh.store(true, Ordering::Relaxed);
                 info!(
                     target: "qemu",
                     "the guest's agent is there: files={}, clipboard={}",
@@ -772,10 +783,14 @@ mod tests {
             selection: 0,
             text: "new".into(),
         };
-        // Without a file it is not waited for.
-        bridge.agent.copied(copy());
-        let heard = bridge.agent.heard_of_copy();
-        timeout(COPY_WAITS / 2, heard).await.expect("no wait");
+        // Without a file it is not waited for, but for an agent's first.
+        for (least, most) in [(FIRST_CLAIM, COPY_WAITS / 2), (Duration::ZERO, FIRST_CLAIM)] {
+            bridge.agent.copied(copy());
+            let begun = Instant::now();
+            let heard = bridge.agent.heard_of_copy();
+            timeout(most, heard).await.expect("no wait");
+            assert!(begun.elapsed() >= least);
+        }
 
         let (files, file) = (bridge.files.clone(), upload(&[7; 1_000_000]));
         let _sent = tokio::spawn(async move {
