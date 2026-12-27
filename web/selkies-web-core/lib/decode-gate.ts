@@ -61,7 +61,7 @@ export class DecodeGate {
   private _overloadSince: number;
   private _haveKey: boolean;
   private _needKey: boolean;
-  private _given: number;
+  private _given: number | undefined;
   private _gap: boolean;
 
   constructor({ now = () => performance.now() }: DecodeGateOptions = {}) {
@@ -71,7 +71,7 @@ export class DecodeGate {
     this._overloadSince = 0;
     this._haveKey = false;
     this._needKey = false;
-    this._given = 0;
+    this._given = undefined;
     this._gap = false;
   }
 
@@ -89,11 +89,9 @@ export class DecodeGate {
   }
 
   /**
-   * Whether the frames given to the decoder since its last key frame skip an id.
-   * What is missing there was let go here or left out on its way, and the frame
-   * behind it was coded to predict past it: the decoder finds the numbers of the
-   * missing ones skipped in the stream. An id the encoder put nothing out for
-   * reads the same.
+   * Whether a picture is missing between those given to the decoder since its last
+   * key frame. It was let go here or left out on its way, and the frame behind it
+   * was coded to predict past it. False where nothing counts the pictures.
    */
   public hasGap(): boolean {
     return this._gap;
@@ -111,13 +109,15 @@ export class DecodeGate {
    * @param frameId The frame's own id.
    * @param reference The id of the frame it predicts from; its own id, or undefined, where the encoder does not say.
    * @param queueSize Frames the decoder has yet to decode.
+   * @param picture How many pictures the encoder had coded with this one (`PictureCount`), where they are counted.
    * @returns What to do with the frame.
    */
-  public decide(key: boolean, frameId: number, reference: number | undefined, queueSize: number): Decision {
+  public decide(key: boolean, frameId: number, reference: number | undefined, queueSize: number, picture?: number): Decision {
     const decision = this._decide(key, frameId, reference, queueSize);
     if (decision === 'decode' || decision === 'flush') {
-      this._gap = !key && (this._gap || ((frameId - this._given) & 0xFFFF) > 1);
-      this._given = frameId;
+      const follows = picture === undefined || this._given === undefined || picture === this._given + 1;
+      this._gap = !key && (this._gap || !follows);
+      this._given = picture;
     }
     return decision;
   }

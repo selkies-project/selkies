@@ -5,12 +5,14 @@
  */
 
 /**
- * The codec strings the page reads off a key frame: an AV1 sequence header read
- * whole, every operating point and its own bytes as they stand.
+ * What the page reads off a video frame: the codec string of an AV1 sequence
+ * header, read whole, every operating point and its own bytes as they stand, and
+ * the count of an H.264 stream's pictures by their numbers.
  * @module
  */
 
-import { parseAv1CodecFromObus } from '../../web/selkies-web-core/lib/wire-codecs.ts';
+import { PictureCount, parseAv1CodecFromObus } from '../../web/selkies-web-core/lib/wire-codecs.ts';
+import { bits, h264Frame, type SetInit } from './h264_frames.ts';
 
 let failed = 0;
 
@@ -18,25 +20,6 @@ let failed = 0;
 function check(label: string, ok: boolean, detail: unknown = ''): void {
   if (!ok) failed++;
   console.log(`${ok ? 'PASS' : 'FAIL'}  [wire-codecs] ${label}  ${String(detail)}`);
-}
-
-/** Bits written most significant first, into whole bytes. */
-function bits(): { put: (value: number, width: number) => void; bytes: () => Uint8Array } {
-  const out: number[] = [];
-  let acc = 0;
-  let n = 0;
-  const put = (value: number, width: number): void => {
-    for (let i = width - 1; i >= 0; i--) {
-      acc = (acc << 1) | (Math.floor(value / 2 ** i) & 1);
-      if (++n === 8) {
-        out.push(acc);
-        acc = 0;
-        n = 0;
-      }
-    }
-  };
-  const bytes = (): Uint8Array => Uint8Array.from(n ? [...out, acc << (8 - n)] : out);
-  return { put, bytes };
 }
 
 /** The stream an `OBU_SEQUENCE_HEADER` is written for. */
@@ -110,5 +93,38 @@ check('that header does carry the bytes 00 00 03',
   [...ticked].some((v, i, a) => i > 1 && a[i - 2] === 0 && a[i - 1] === 0 && v === 3));
 const tick = parseAv1CodecFromObus(ticked);
 check('and they are AV1 data, not H.264 emulation prevention, so they stay', tick === 'av01.0.08M.08', tick);
+
+/**
+ * How far each frame of an H.264 stream puts the count of its pictures on.
+ * @param set The stream's parameter set.
+ * @param frames Its frames, each whether it is a key frame and its `frame_num`.
+ */
+function steps(set: SetInit, frames: Array<[key: boolean, number: number]>): Array<number | undefined> {
+  const pictures = new PictureCount();
+  let last = 0;
+  return frames.map(([key, number]) => {
+    const count = pictures.next(h264Frame(key, number, set));
+    const step = count === undefined ? undefined : count - last;
+    last = count ?? last;
+    return step;
+  });
+}
+
+for (const [what, set, top] of [
+  ['Baseline, numbers of 4 bits', {}, 15],
+  ['High, of 16', { profile: 100, numberBits: 16 }, 65535],
+  ['High 4:4:4, of 16', { profile: 244, chroma: 3, numberBits: 16 }, 65535],
+] as const) {
+  const got = steps(set, [[true, 0], [false, 1], [false, 2], [false, 6], [false, top], [false, 0], [true, 0], [false, 1]]);
+  check(`${what}: each picture counts one on, over the numbers' end and a key frame, and one past others left out counts them`,
+    JSON.stringify(got) === JSON.stringify([1, 1, 1, 4, top - 6, 1, 1, 1]), got);
+}
+for (const [what, set] of [
+  ['scaling lists', { profile: 100, scaling: true }],
+  ['separate color planes', { profile: 244, chroma: 3, separate: true }],
+] as const) {
+  const got = steps(set, [[true, 0], [false, 1]]);
+  check(`${what}: the pictures are not counted`, got.every((step) => step === undefined), got);
+}
 
 process.exit(failed ? 1 : 0);
