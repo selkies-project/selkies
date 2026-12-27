@@ -13,7 +13,8 @@
 //! whose audio is off (`WsService::audio_targets`). Every socket's frame is queued before any
 //! send is awaited, each send then waiting on its own, so a socket's frames leave in order and
 //! a slow or dead socket holds neither the shared stream nor another client's audio; a socket
-//! that stops draining is dropped by `Client::send_live`'s rule. A surround capture's stereo
+//! that stops draining is dropped by `Client::send_live`'s rule, and one that drains slowly holds
+//! no more than `AUDIO_STALE_SECONDS` of audio, raw or not. A surround capture's stereo
 //! companion frames are WebRTC's and never go on this wire. A subscriber that falls behind
 //! loses the oldest frames: the channel's depth is the bound.
 //!
@@ -40,7 +41,7 @@ use crate::audio::{AudioPacket, FrameOwner, opus_capture_settings, red_step};
 use crate::ws::client::{Client, ClientId, Frame};
 
 /// The second byte's bit pcmflux sets where a sound ends, apart from the block count.
-const AUDIO_QUIET: u8 = 0x80;
+pub const AUDIO_QUIET: u8 = 0x80;
 /// The second byte's bit pcmflux sets on raw PCM, which carries no redundant blocks.
 const AUDIO_PCM: u8 = 0x40;
 

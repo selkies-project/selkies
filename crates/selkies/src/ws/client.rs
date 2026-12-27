@@ -40,7 +40,7 @@ use tokio_websockets::{CloseCode, Message};
 use crate::capture::still::StillTiles;
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
-use crate::ws::audio::RedShed;
+use crate::ws::audio::{AUDIO_QUIET, RedShed};
 use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame, opens_stream};
 use crate::ws::now;
 use crate::ws::protocol::{
@@ -358,7 +358,7 @@ pub struct Outgoing {
     pub frame: Frame,
     pub done: Option<oneshot::Sender<Result<(), SendError>>>,
     /// When the frame is worth nothing any more (`ws::now()` seconds): one still queued then
-    /// is let go when its turn comes rather than written.
+    /// is let go rather than written.
     pub stale_at: Option<f64>,
     /// A bulk frame (video, padding), which waits while a late path delivers what it was
     /// handed (`ws::flight`), with its sender's word on what waits behind it.
@@ -1502,30 +1502,121 @@ impl Pieces {
     }
 }
 
-/// Write one message, or fail with the socket's end or the abort.
+/// The frames a writer took off its outbox and has yet to write.
+#[derive(Default)]
+struct Lanes {
+    audio: VecDeque<Outgoing>,
+    rest: VecDeque<Outgoing>,
+    /// Whether the last audio let go was the end of a sound, which the page is still to be told
+    /// (`Lanes::next_audio`): it would take the silence for audio that comes late.
+    ended: bool,
+    /// The sender of a frame let go while another is being written, answered with that write: its
+    /// watch (`Client::watch_send`) sees a peer that takes nothing, though every audio frame
+    /// behind the write is let go before the watch runs out.
+    watching: Option<oneshot::Sender<Result<(), SendError>>>,
+}
+
+impl Lanes {
+    fn take(&mut self, out: Outgoing) {
+        if out.stale_at.is_some() {
+            self.audio.push_back(out);
+        } else {
+            self.rest.push_back(out);
+        }
+    }
+
+    /// Let the audio go that went stale, the oldest first. Its senders hear that it is done, but
+    /// for one of them `while_writing`.
+    fn let_go(&mut self, client: &Client, while_writing: bool) {
+        let at = now();
+        let stale = |out: &Outgoing| out.stale_at.is_some_and(|stale_at| at > stale_at);
+        while self.audio.front().is_some_and(stale)
+            && let Some(out) = self.audio.pop_front()
+        {
+            client.dequeued(&out);
+            self.ended = ends_sound(&out.frame);
+            let dropped = client.stale_audio.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped.is_power_of_two() {
+                debug!(target: "ws", "{dropped} stale audio frames let go for {}", client.remote);
+            }
+            if while_writing && self.watching.is_none() {
+                self.watching = out.done;
+            } else if let Some(done) = out.done {
+                let _ = done.send(Ok(()));
+            }
+        }
+    }
+
+    /// The audio that goes next: the word that a sound ended, where the audio that said so was
+    /// let go, and the frames in their order.
+    fn next_audio(&mut self, client: &Client) -> Option<Outgoing> {
+        if std::mem::take(&mut self.ended) {
+            let frame = Frame::Binary(Bytes::from_static(&[0x01, AUDIO_QUIET]));
+            client.queued.fetch_add(frame.len(), Ordering::Relaxed);
+            return Some(Outgoing {
+                frame,
+                done: None,
+                stale_at: Some(f64::INFINITY),
+                bulk: None,
+                path_ping: false,
+                reply: false,
+            });
+        }
+        self.audio.pop_front()
+    }
+
+    /// Whether audio waits to be written.
+    fn has_audio(&self) -> bool {
+        self.ended || !self.audio.is_empty()
+    }
+}
+
+/// Whether an audio frame is the last of its sound.
+fn ends_sound(frame: &Frame) -> bool {
+    matches!(frame, Frame::Binary(data) if matches!(data[..], [0x01, flags, ..] if flags & AUDIO_QUIET != 0))
+}
+
+/// Write one message, or fail with the socket's end or the abort. What is queued meanwhile is
+/// taken into `lanes`, where audio that goes stale is let go: a peer that takes a long frame
+/// slowly, but takes it, leaves the audio behind it no longer than any other.
 async fn write_message<S>(
     sink: &mut S,
     abort: &mut watch::Receiver<bool>,
     client: &Client,
     message: Message,
+    rx: &mut mpsc::UnboundedReceiver<Outgoing>,
+    lanes: &mut Lanes,
 ) -> Result<(), SendError>
 where
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    tokio::select! {
-        sent = sink.send(message) => sent.map_err(|e| {
-            debug!(target: "ws", "Socket write to {} failed: {e}", client.remote);
-            SendError::Closed
-        }),
-        _ = abort.changed() => Err(SendError::Closed),
+    let mut send = sink.send(message);
+    let result = loop {
+        tokio::select! {
+            sent = &mut send => break sent.map_err(|e| {
+                debug!(target: "ws", "Socket write to {} failed: {e}", client.remote);
+                SendError::Closed
+            }),
+            Some(out) = rx.recv() => {
+                lanes.take(out);
+                lanes.let_go(client, true);
+            }
+            _ = abort.changed() => break Err(SendError::Closed),
+        }
+    };
+    if let Some(done) = lanes.watching.take() {
+        let _ = done.send(result);
     }
+    result
 }
 
 /// The writer task of one socket: frames leave in outbox order, each sender told when its
 /// frame was handed to the kernel, but for audio (the frames that go stale), which leaves
 /// ahead of whatever else is waiting, in its own order: a key frame queued behind the path
-/// does not hold the audio queued after it, as WebRTC's pacer sends audio ahead of video.
+/// does not hold the audio queued after it, as WebRTC's pacer sends audio ahead of video. Audio
+/// that goes stale is let go at once, while a frame is being written too, so that what waits of
+/// it is bounded by its time, whatever its coding and however slowly the peer reads.
 /// A frame already being written stays whole. A bulk frame (video, padding) waits while a late
 /// path delivers what it was handed (`ws::flight`), and what is queued behind it waits with
 /// it, as behind a frame the kernel is slow to take; audio goes on meanwhile, and so does a
@@ -1543,34 +1634,27 @@ pub async fn run_writer<S>(
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let mut audio: VecDeque<Outgoing> = VecDeque::new();
-    let mut rest: VecDeque<Outgoing> = VecDeque::new();
+    let mut lanes = Lanes::default();
     // Since when the bulk frame at the head of the rest has been held back.
     let mut held_since: Option<f64> = None;
-    let lane = |out: Outgoing, audio: &mut VecDeque<Outgoing>, rest: &mut VecDeque<Outgoing>| {
-        if out.stale_at.is_some() {
-            audio.push_back(out);
-        } else {
-            rest.push_back(out);
-        }
-    };
     // The video frame going out in pieces, whose rest waits behind its last.
     let mut pieces: Option<Pieces> = None;
     loop {
         while let Ok(out) = rx.try_recv() {
-            lane(out, &mut audio, &mut rest);
+            lanes.take(out);
         }
+        lanes.let_go(&client, false);
         // Audio goes between pieces, and so does what is neither audio nor a bulk frame: a
         // reply, a control message, a send that is waited on.
         if let Some(cut) = pieces.as_mut()
-            && audio.is_empty()
-            && rest.front().is_none_or(|out| out.bulk.is_some())
+            && !lanes.has_audio()
+            && lanes.rest.front().is_none_or(|out| out.bulk.is_some())
         {
             let wait = cut.due - now();
             if wait > 0.0 {
                 tokio::select! {
                     out = rx.recv() => match out {
-                        Some(out) => lane(out, &mut audio, &mut rest),
+                        Some(out) => lanes.take(out),
                         None => break,
                     },
                     changed = abort.changed() => {
@@ -1583,7 +1667,7 @@ pub async fn run_writer<S>(
                 continue;
             }
             let (message, len, last) = cut.next();
-            if write_message(&mut sink, &mut abort, &client, message)
+            if write_message(&mut sink, &mut abort, &client, message, &mut rx, &mut lanes)
                 .await
                 .is_err()
             {
@@ -1608,31 +1692,33 @@ pub async fn run_writer<S>(
         // behind it with it, but never a frame a sender awaits or a reply (a bounded send
         // would run out of time, and a reply answers what the page waits on), and never
         // longer than `FLIGHT_HOLD_MAX_S`.
-        let held = rest
+        let held = lanes
+            .rest
             .front()
             .and_then(|out| out.bulk.as_ref())
             .is_some_and(|waiting| !client.bulk_clear(waiting) || !client.link.takes_bulk())
-            && !rest
+            && !lanes
+                .rest
                 .iter()
                 .skip(1)
                 .any(|out| out.bulk.is_none() && (out.done.is_some() || out.reply))
             && now() - *held_since.get_or_insert_with(now) < FLIGHT_HOLD_MAX_S;
-        let next = audio.pop_front().or_else(|| {
+        let next = lanes.next_audio(&client).or_else(|| {
             if held {
                 // A transfer's ping reads the path, not this wait.
-                let ahead = rest.iter().position(|out| out.path_ping);
-                ahead.and_then(|index| rest.remove(index))
+                let ahead = lanes.rest.iter().position(|out| out.path_ping);
+                ahead.and_then(|index| lanes.rest.remove(index))
             } else {
                 // The frame at the head goes: the next one's wait is its own. (Audio taken
                 // ahead of a frame whose wait just ran out leaves that frame its count.)
                 held_since = None;
-                rest.pop_front()
+                lanes.rest.pop_front()
             }
         });
         let Some(out) = next else {
             tokio::select! {
                 out = rx.recv() => match out {
-                    Some(out) => lane(out, &mut audio, &mut rest),
+                    Some(out) => lanes.take(out),
                     None => break,
                 },
                 changed = abort.changed() => {
@@ -1648,16 +1734,6 @@ pub async fn run_writer<S>(
             continue;
         };
         client.dequeued(&out);
-        if out.stale_at.is_some_and(|stale_at| now() > stale_at) {
-            let dropped = client.stale_audio.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped.is_power_of_two() {
-                debug!(target: "ws", "{dropped} stale audio frames let go for {}", client.remote);
-            }
-            if let Some(done) = out.done {
-                let _ = done.send(Ok(()));
-            }
-            continue;
-        }
         if pieces.is_none()
             && let Some(cut) = Pieces::cut(&client, &out)
         {
@@ -1702,7 +1778,8 @@ pub async fn run_writer<S>(
         };
         let began = now();
         let message = client.ping_message(out.frame);
-        let result = write_message(&mut sink, &mut abort, &client, message).await;
+        let result =
+            write_message(&mut sink, &mut abort, &client, message, &mut rx, &mut lanes).await;
         if result.is_ok() {
             if out.stale_at.is_some() {
                 client
@@ -1733,8 +1810,8 @@ pub async fn run_writer<S>(
     }
     client.closed.store(true, Ordering::Relaxed);
     rx.close();
-    let mut left = audio;
-    left.extend(rest);
+    let mut left = lanes.audio;
+    left.extend(lanes.rest);
     while let Some(out) = left.pop_front().or_else(|| rx.try_recv().ok()) {
         client.dequeued(&out);
         if let Some(done) = out.done {
@@ -2177,6 +2254,95 @@ mod tests {
         assert_eq!(client.stale_audio(), 10);
         assert_eq!(*written.lock(), vec![100_000, 200]);
         writer.abort();
+    }
+
+    /// A writer toward a peer that takes a frame of 100 kB or more in `slow` and any other at
+    /// once, and what it was written.
+    fn slow_peer(slow: Duration, liveness: Liveness) -> (Arc<Client>, Arc<Mutex<Vec<Bytes>>>) {
+        let perms = Perms {
+            token: None,
+            role: "controller".into(),
+            slot: Json::Null,
+            id: "00000001".into(),
+            connected_at: 0.0,
+        };
+        let remote = "127.0.0.1:1".parse().unwrap();
+        let (client, rx, abort) = Client::new(1, remote, perms, Box::new(NoLink), liveness);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let log = written.clone();
+        let sink = futures::sink::unfold((), move |(), message: Message| {
+            let log = log.clone();
+            async move {
+                let data = Bytes::copy_from_slice(message.as_payload());
+                if data.len() >= 100_000 {
+                    tokio::time::sleep(slow).await;
+                }
+                log.lock().push(data);
+                Ok::<(), std::io::Error>(())
+            }
+        });
+        tokio::spawn(run_writer(client.clone(), rx, abort, Box::pin(sink)));
+        (client, written)
+    }
+
+    /// Raw audio, 3 Mbit/s of it, goes on toward a peer that takes a long frame slowly: what
+    /// waits of it is let go as it goes stale, not once the frame is through. The page is told
+    /// that the sound ended meanwhile, and hears what comes after.
+    #[tokio::test]
+    async fn raw_audio_behind_a_slow_frame_is_bounded_by_its_time() {
+        const PCM: u8 = 0x40;
+        let slow = Duration::from_millis(1500);
+        let (client, written) = slow_peer(slow, Liveness::default());
+        let packet = |flags: u8| {
+            let mut data = vec![0u8; 2 + 480 * 2 * 4];
+            data[..2].copy_from_slice(&[0x01, PCM | flags]);
+            Frame::Binary(Bytes::from(data))
+        };
+        let size = packet(0).len();
+        client.fire(Frame::Binary(Bytes::from(vec![0u8; 100_000])));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let began = now();
+        let (mut sent, mut most) = (0u64, 0);
+        while now() - began < 1.0 {
+            let _wait = client.send_audio_later(packet(0)).unwrap();
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            most = most.max(client.queued.load(Ordering::Relaxed));
+        }
+        // A busy machine sends fewer in the same time, and no more of them in a stale time.
+        let room = (AUDIO_STALE_SECONDS / 0.010) as usize + 5;
+        assert!(sent > 2 * room as u64, "{sent} packets");
+        assert!(most <= room * size, "{} packets waited", most / size);
+        let _wait = client.send_audio_later(packet(AUDIO_QUIET)).unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let live = client.send_audio_later(packet(0)).unwrap();
+        live.await.unwrap();
+        assert_eq!(client.stale_audio(), sent + 1);
+        let heads: Vec<(usize, u8)> = written.lock().iter().map(|d| (d.len(), d[1])).collect();
+        assert_eq!(heads, [(100_000, 0), (2, AUDIO_QUIET), (size, PCM)]);
+        assert_eq!(client.queued.load(Ordering::Relaxed), 0);
+    }
+
+    /// A peer that takes nothing of a frame nobody waits on is found by the audio behind it,
+    /// though all of that is let go before the watch runs out.
+    #[tokio::test]
+    async fn a_dead_peer_is_found_by_audio_that_is_let_go() {
+        let liveness = Liveness {
+            stall_s: 1.0,
+            probe_s: 0.05,
+        };
+        let (client, _written) = slow_peer(Duration::from_secs(60), liveness);
+        client.fire(Frame::Binary(Bytes::from(vec![0u8; 100_000])));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let began = now();
+        while !client.aborted() && now() - began < 5.0 {
+            if let Ok(wait) = client.send_audio_later(Frame::Binary(Bytes::from(vec![1u8; 100]))) {
+                tokio::spawn(wait);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let took = now() - began;
+        assert!(client.aborted() && took < 3.0, "after {took:.1} s");
     }
 
     /// Audio queued behind two key frames leaves as soon as the one being written is done,
