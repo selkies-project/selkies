@@ -300,7 +300,13 @@ else
     # A phone's clipboard is within reach of the program on the screen alone, so the copy is pasted into the
     # search field of the system's settings, written on there, and copied from there
     adb shell am start -W -a android.settings.APP_SEARCH_SETTINGS
-    sleep 5
+    # On a slow emulator the field takes keys only a while after it is drawn
+    for _ in $(seq 20); do
+        adb shell uiautomator dump /sdcard/fields.xml > /dev/null || true
+        adb shell cat /sdcard/fields.xml | tr '>' '\n' | grep 'android.widget.EditText' | grep -q 'focused="true"' && break
+        sleep 1
+    done
+    sleep 1
     adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_V
     adb shell input text "${TEXT}"
     sleep 2
