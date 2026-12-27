@@ -876,6 +876,8 @@ const MOST_PROMPTS: usize = 16;
 /// The picks of the devices the sound is taken from and played on.
 const SOUND_INPUT: &str = "sound_input";
 const SOUND_OUTPUT: &str = "sound_output";
+/// Whether a controller shakes.
+const RUMBLE: &str = "gamepad_rumble";
 
 /// Gives the interface a setting the user picked in an earlier session.
 fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
@@ -888,6 +890,7 @@ fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
         }
         SOUND_INPUT => state.audio_devices.selected_input = id(),
         SOUND_OUTPUT => state.audio_devices.selected_output = id(),
+        RUMBLE => state.gamepad_rumble = value != &Value::Bool(false),
         "activator_auto_hide" => state.activator.auto_hide = value == &Value::Bool(true),
         "stats_overlay" => {
             state.stats_overlay.mode = StatsOverlayMode::from_u8(part(0) as u8);
@@ -984,7 +987,10 @@ impl FrontController {
             restore_pick(&mut ui_state, key, value);
         }
 
-        let pending_actions = sound_as_left(&ui_state);
+        let mut pending_actions = sound_as_left(&ui_state);
+        if !ui_state.gamepad_rumble {
+            pending_actions.push(WindowAction::SetGamepadRumble(false));
+        }
         let ui = SelkiesUi::new(ui_state, metrics);
         let primary_geom = DisplayGeometry::from_logical(
             PRIMARY_DISPLAY_ID,
@@ -2292,6 +2298,7 @@ impl FrontController {
             }
             UiCommand::SetGamepadRumble(enabled) => {
                 self.ui.state.gamepad_rumble = enabled;
+                self.keep_pick(RUMBLE, json!(enabled));
                 self.pending_actions
                     .push(WindowAction::SetGamepadRumble(enabled));
             }
@@ -5982,6 +5989,27 @@ mod tests {
         let held = start().ui.state.audio_devices;
         assert_eq!(held.selected_input, "usb:mic");
         assert_eq!(held.selected_output, "hdmi:0");
+    }
+
+    #[test]
+    fn a_controller_that_was_not_to_shake_does_not_after_a_restart() {
+        let dir = TempDirGuard::new("rumble");
+        let start = || {
+            let vault = ClientVault::open(&dir.0).expect("open vault");
+            let metrics = ViewportPreset::Desktop720p.metrics();
+            let native = ClientCapabilities::desktop_native();
+            FrontController::new(vault, metrics, native).expect("a front")
+        };
+        let is_still = |front: &mut FrontController| {
+            let told = front.drain_window_actions();
+            let off = |action: &_| matches!(action, WindowAction::SetGamepadRumble(false));
+            !front.ui.state.gamepad_rumble && told.iter().any(off)
+        };
+        let mut front = start();
+        assert!(!is_still(&mut front));
+        front.execute_ui_command(UiCommand::SetGamepadRumble(false));
+        drop(front);
+        assert!(is_still(&mut start()));
     }
 
     #[test]
