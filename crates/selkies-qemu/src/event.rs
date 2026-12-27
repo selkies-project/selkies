@@ -267,13 +267,19 @@ pub struct Screen {
 
 impl Screen {
     /// The size in millimetres, which tells a guest how far to scale itself; 0 by 0 where the
-    /// density is unknown.
+    /// density is unknown. In whole centimetres, as the monitor QEMU describes has them and cuts
+    /// the rest off, which makes a small screen look denser than it is: KDE scales by 1.05 for it.
+    /// A screen of 96 DPI or fewer is rounded up, as no desktop scales itself down.
     pub fn millimetres(&self) -> (u16, u16) {
         let length = |pixels: u32| {
-            let tenths = u64::from(self.dpi) * 10;
-            (u64::from(pixels) * 254 + tenths / 2)
-                .checked_div(tenths)
-                .map_or(0, |length| u16::try_from(length).unwrap_or(u16::MAX))
+            let dpi = u64::from(self.dpi) * 100;
+            let rest = match self.dpi {
+                0..=96 => dpi.saturating_sub(1),
+                _ => dpi / 2,
+            };
+            (u64::from(pixels) * 254 + rest)
+                .checked_div(dpi)
+                .map_or(0, |length| u16::try_from(length * 10).unwrap_or(u16::MAX))
         };
         (length(self.width), length(self.height))
     }
@@ -582,10 +588,10 @@ mod tests {
             dpi,
             refresh: 60_000,
         };
-        assert_eq!(screen(96).millimetres(), (1016, 572));
-        assert_eq!(screen(192).millimetres(), (508, 286));
+        assert_eq!(screen(96).millimetres(), (1020, 580));
+        assert_eq!(screen(192).millimetres(), (510, 290));
         assert_eq!(screen(0).millimetres(), (0, 0));
-        assert_eq!(screen(1).millimetres(), (u16::MAX, 54_864));
+        assert_eq!(screen(1).millimetres(), (u16::MAX, 54_870));
     }
 
     #[test]

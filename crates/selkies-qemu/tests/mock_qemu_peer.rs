@@ -1835,7 +1835,7 @@ async fn told_of_a_dense_screen(with_ui_info: bool) -> Observed {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_guest_is_told_how_large_its_screen_is_and_how_fast() {
-    let millimetres = (254, 143);
+    let millimetres = (250, 140);
     assert_eq!(
         told_of_a_dense_screen(false).await,
         Observed::Resize {
@@ -1855,9 +1855,40 @@ async fn a_guest_is_told_how_large_its_screen_is_and_how_fast() {
         assert!(found.is_some_and(|(_, v)| v.contains(value)), "{told:?}");
     };
     has("width", "1920");
-    has("width_mm", "254");
-    has("height_mm", "143");
+    has("width_mm", "250");
+    has("height_mm", "140");
     has("refresh_rate", "144000");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_is_told_of_the_size_its_screen_settles_at() {
+    let peer = MockPeer::start(&[0]);
+    let (to_wayland, _copied) = mpsc::channel(8);
+    let client = attach(&peer, to_wayland).await;
+    let (input, events) = mpsc::channel(8);
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(async move { client.run_input(events, stopped).await });
+    let told = async |width, height| {
+        let told = Observed::Resize {
+            console: 0,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            millimetres: (0, 0),
+        };
+        assert_eq!(peer.next_input().await, told);
+        Instant::now()
+    };
+
+    input.send(resize(0, 1280, 700)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    input.send(resize(0, 1000, 700)).await.unwrap();
+    let first = told(1000, 700).await;
+
+    input.send(resize(0, 1000, 600)).await.unwrap();
+    let apart = told(1000, 600).await - first;
+    assert!(apart >= Duration::from_millis(450), "{apart:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

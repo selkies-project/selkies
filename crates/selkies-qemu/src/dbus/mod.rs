@@ -32,6 +32,7 @@ use futures::StreamExt;
 use log::{debug, info, warn};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, sleep_until};
 use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{Flags, Message, Type as MessageType};
 use zbus::{Connection, DynamicType, MessageStream, OwnedVariant, Variant};
@@ -545,7 +546,13 @@ impl QemuClient {
         };
         let handled = async {
             let outcome = 'input: loop {
+                let tells = driver.tells;
                 tokio::select! {
+                    () = sleep_until(tells.unwrap_or_else(Instant::now)), if tells.is_some() => {
+                        if let Err(error) = driver.tell_of_screens().await {
+                            break Err(error);
+                        }
+                    }
                     event = input.recv() => {
                         let Some(first) = event else { break Ok(()); };
                         let batch = coalesce_input_batch(first, &mut input, 64);
@@ -970,6 +977,14 @@ where
         .map_err(|error| format!("send {interface}.{method}: {error}"))
 }
 
+/// How long a screen has to stay as it is before the guest is told of it. The compositor gives a
+/// new size one side at a time, some milliseconds apart.
+const SCREENS_SETTLE: Duration = Duration::from_millis(100);
+
+/// The least time between two of these. Linux forgets a change that comes while it still reads the
+/// one before, and its desktop keeps the size it had then.
+const SCREENS_APART: Duration = Duration::from_millis(500);
+
 struct InputDriver {
     control: Connection,
     destination: Option<String>,
@@ -986,6 +1001,10 @@ struct InputDriver {
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
     requested: [Screen; 2],
+    /// The consoles whose screen the guest is yet to be told of, and when.
+    untold: [bool; 2],
+    tells: Option<Instant>,
+    told: Option<Instant>,
     clipboard: Option<ClipboardBridge>,
     agent: Option<Arc<Agent>>,
     two_screens: bool,
@@ -1014,6 +1033,9 @@ impl InputDriver {
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
             requested: [Screen::default(); 2],
+            untold: [false; 2],
+            tells: None,
+            told: None,
             clipboard,
             agent,
             two_screens,
@@ -1204,13 +1226,11 @@ impl InputDriver {
                 }
                 if let Some(slot) = console_slot(console) {
                     self.requested[slot] = screen;
+                    self.untold[slot] = true;
                 }
-                self.send_screen(console, screen).await?;
                 // The second screen stands to the right of the first.
-                if console == 0 && self.requested[1].width > 0 {
-                    self.send_screen(1, self.requested[1]).await?;
-                }
-                self.tell_agent_of_screens();
+                self.untold[1] |= console == 0 && self.requested[1].width > 0;
+                self.tell_soon();
             }
             InputEvent::Clipboard(event) => {
                 if let Some(agent) = self.agent.as_ref() {
@@ -1226,15 +1246,36 @@ impl InputDriver {
             InputEvent::DisableOutput { console } => {
                 if let Some(slot) = console_slot(console) {
                     self.requested[slot] = Screen::default();
+                    self.untold[slot] = slot > 0;
                 }
-                if console > 0 {
-                    self.send_screen(console, Screen::default()).await?;
-                }
-                self.tell_agent_of_screens();
+                self.tell_soon();
             }
             InputEvent::ReleasePointerButtons => self.release_pointer_buttons().await,
             InputEvent::ReleaseAll => self.release_all().await,
         }
+        Ok(())
+    }
+
+    /// Sets when the guest is told of its screens: once they have settled, and not close after
+    /// the last time.
+    fn tell_soon(&mut self) {
+        let settled = Instant::now() + SCREENS_SETTLE;
+        self.tells = Some(match self.told {
+            Some(told) => settled.max(told + SCREENS_APART),
+            None => settled,
+        });
+    }
+
+    /// Tells the guest of the screens that have changed since it was last told.
+    async fn tell_of_screens(&mut self) -> Result<(), String> {
+        self.tells = None;
+        self.told = Some(Instant::now());
+        for (console, screen) in (0..).zip(self.requested) {
+            if std::mem::take(&mut self.untold[console as usize]) {
+                self.send_screen(console, screen).await?;
+            }
+        }
+        self.tell_agent_of_screens();
         Ok(())
     }
 
