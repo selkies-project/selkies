@@ -1375,6 +1375,11 @@ pub fn decide_hw_fullframe(
     requested_idr: bool,
     encoder: EncoderQuality,
 ) -> HwFrameDecision {
+    // Turbo sends every frame and waits none out, so its cleanup goes as on an encoder without one.
+    let encoder = EncoderQuality {
+        fine: encoder.fine.filter(|_| !settings.video_streaming_mode),
+        ..encoder
+    };
     let scheduled = st.scheduled_key(
         periodic_idr_due(settings, frame_counter),
         damage.is_motion(),
@@ -4899,6 +4904,54 @@ mod tests {
             still(&mut encoder, 60, size / 16);
             let sent = still(&mut encoder, 60, size / 16) > 0;
             assert_eq!(sent, turbo, "done, {at}");
+        }
+    }
+
+    /// Under Turbo the cleanup of a session that names a least rate (`EncoderQuality::fine`) is as
+    /// long, and ends on the same frames, as that of one that names none.
+    #[test]
+    fn a_turbo_cleanup_goes_as_without_a_finest_rate() {
+        for repaying in [false, true] {
+            let run = |fine: Option<FineRate>| {
+                let s = CaptureSettings {
+                    video_bitrate_kbps: 1000,
+                    video_link_kbps: 4000,
+                    video_streaming_mode: true,
+                    target_fps: 8.0,
+                    ..hw_settings()
+                };
+                let mut encoder = EncoderQuality {
+                    last: None,
+                    bytes: Some(1000),
+                    holds: false,
+                    follows_cap: true,
+                    fine,
+                    ..HOLDS
+                };
+                let mut st = StripeState::default();
+                (0..400u16)
+                    .map(|n| {
+                        let damage = match n {
+                            0 => Damage::Area(1.0),
+                            _ => Damage::None,
+                        };
+                        let d = decide_hw_fullframe(&mut st, &s, n, damage, false, false, encoder);
+                        // Refined for 40 frames, of one size within a tenth, then empty.
+                        encoder.bytes = Some(if n < 40 {
+                            8000 + usize::from(n % 2) * 800
+                        } else {
+                            93
+                        });
+                        (d.send, d.cap, st.h264_burst_frames_remaining, st.settled)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let fine = FineRate {
+                kbps: 12_000,
+                settled_kbps: repaying.then_some(4000),
+                repaying,
+            };
+            assert!(run(Some(fine)) == run(None), "repaying {repaying}");
         }
     }
 
