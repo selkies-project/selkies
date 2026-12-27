@@ -111,7 +111,7 @@ impl DesktopApp {
     }
 
     /// Writes what an input method has not finished in window `id`, and has it begin anew: the user
-    /// presses the pointer there, and the session's caret may go where that is.
+    /// presses the pointer there, and the caret may go where that is.
     ///
     /// On Windows alone: a Wayland compositor does it itself, X11 can hand the text over without its last
     /// character, and on macOS `winit` leaves the method as it is.
@@ -120,11 +120,9 @@ impl DesktopApp {
             return;
         }
         let beside = self.secondaries.get(&id);
-        let (window, text) = match (beside, &self.primary, &self.front.ui.state.unfinished) {
+        let (window, text) = match (beside, &self.primary, self.unfinished()) {
             (Some(sec), _, _) if sec.unfinished.is_some() => (&sec.window, &sec.composing),
-            (None, Some(p), Some(unfinished)) if p.window.id() == id => {
-                (&p.window, &unfinished.text)
-            }
+            (None, Some(p), Some(text)) if p.window.id() == id => (&p.window, text),
             _ => return,
         };
         let (window, written) = (Arc::clone(window), Ime::Commit(text.clone()));
@@ -135,6 +133,17 @@ impl DesktopApp {
         }
         window.set_ime_allowed(false);
         window.set_ime_allowed(true);
+    }
+
+    /// What an input method has not finished in the main window, where [`Self::input_method_wrote`]
+    /// would write it: the interface's field or the session.
+    fn unfinished(&self) -> Option<&String> {
+        let state = &self.front.ui.state;
+        if self.types_for_session() {
+            return state.unfinished.as_ref().map(|one| &one.text);
+        }
+        let field = state.editing.as_ref().map(|field| &field.composing);
+        field.filter(|text| !text.is_empty())
     }
 
     /// What an input method writes in the window of a display beside the primary.
