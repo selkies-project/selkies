@@ -10,8 +10,13 @@
 //! screen is being read shows as two halves. So a frame is drawn just before the screen's next turn,
 //! from the newest picture there is by then, and shown with it.
 //!
+//! What is left before a turn is enough for a slow frame. A picture that comes within it is drawn at
+//! once all the same where the server tells which turn each frame had: most are in time ([`Edge`]).
+//!
 //! The turns are heard over a connection of its own, which the window's thread knows nothing of.
 //! Nothing waits to hear of one: they are reckoned from the last that was heard.
+//!
+//! A screen that only exists in memory is read by nobody line by line, and has no turns to wait for.
 
 use std::time::{Duration, Instant};
 
@@ -20,9 +25,12 @@ use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::Window;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
-use x11rb::protocol::present::{ConnectionExt as _, EventMask};
+use x11rb::protocol::present::{CompleteKind, CompleteMode, ConnectionExt as _, EventMask};
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+
+use crate::gpu::waits_for_screen;
 
 /// How often it is looked whether a compositor runs.
 const LOOK: Duration = Duration::from_secs(1);
@@ -39,6 +47,9 @@ const QUICK: f64 = 8_000.0;
 const TURN: u32 = 1;
 /// How far off a turn may be heard before the screen counts as another.
 const OFF: u64 = 2_000;
+/// How close to a turn a frame is still tried for it: at first, and at the least.
+const EDGE: u64 = 1_000;
+const EDGE_LEAST: u64 = 300;
 
 /// When the screen has its turns, in microseconds of the clock that X servers tell them by.
 #[derive(Debug, Default)]
@@ -91,6 +102,33 @@ impl Turns {
     }
 }
 
+/// How close to a turn a frame may begin and be shown with it, as those before it were or not.
+#[derive(Debug)]
+struct Edge {
+    /// In microseconds. None is tried before the server told of a frame.
+    is: Option<u64>,
+    /// The turn the last frame was drawn for, and how long before it that began where it was tried.
+    drawn: Option<(u64, Option<u64>)>,
+}
+
+impl Edge {
+    /// Hears that a frame was shown with turn `number`. Returns that where it is later than the one
+    /// the last frame was tried for, whose place it took.
+    fn shown(&mut self, number: u64) -> Option<u64> {
+        let edge = self.is.get_or_insert(EDGE);
+        // One of a frame before the last says nothing of it.
+        let (due, tried) = self.drawn.take_if(|(due, _)| number >= *due)?;
+        let left = tried?;
+        if number == due {
+            *edge -= (*edge - EDGE_LEAST) / 8;
+            return None;
+        }
+        // Not further than what a slow frame has.
+        *edge = (left + EDGE_LEAST).min(SPARE).max(*edge);
+        Some(number)
+    }
+}
+
 /// The screen a window is on.
 pub struct Screen {
     to: RustConnection,
@@ -100,11 +138,34 @@ pub struct Screen {
     looked: Option<Instant>,
     is_bare: bool,
     turns: Turns,
+    edge: Edge,
     /// When a turn was asked for last.
     asked: Option<u64>,
     /// How long the drawing took lately, in microseconds, and when it began.
     cost: u64,
     begun: Option<u64>,
+}
+
+/// Whether nothing reads the screen line by line: no monitor's mode has a clock.
+fn is_in_memory(to: &RustConnection, screen: usize) -> Result<bool, Box<dyn std::error::Error>> {
+    let root = to.setup().roots[screen].root;
+    if !to.query_extension(b"RANDR")?.reply()?.present {
+        return Ok(false);
+    }
+    to.randr_query_version(1, 3)?.reply()?;
+    let all = to.randr_get_screen_resources_current(root)?.reply()?;
+    let mut shown = 0;
+    for crtc in &all.crtcs {
+        let mode = to.randr_get_crtc_info(*crtc, all.config_timestamp)?;
+        let mode = mode.reply()?.mode;
+        if let Some(mode) = all.modes.iter().find(|known| known.id == mode) {
+            if mode.dot_clock != 0 {
+                return Ok(false);
+            }
+            shown += 1;
+        }
+    }
+    Ok(shown > 0)
 }
 
 fn now() -> u64 {
@@ -133,6 +194,9 @@ impl Screen {
         if to.query_extension(b"XWAYLAND")?.reply()?.present {
             return Ok(None);
         }
+        if waits_for_screen() != Some(true) && is_in_memory(&to, screen)? {
+            return Ok(None);
+        }
         to.present_query_version(1, 0)?.reply()?;
         let name = format!("_NET_WM_CM_S{screen}");
         let compositor = to.intern_atom(false, name.as_bytes())?.reply()?.atom;
@@ -146,6 +210,10 @@ impl Screen {
             looked: None,
             is_bare: false,
             turns: Turns::default(),
+            edge: Edge {
+                is: None,
+                drawn: None,
+            },
             asked: None,
             cost: 0,
             begun: None,
@@ -177,6 +245,15 @@ impl Screen {
         let mut told = None;
         while let Ok(Some(event)) = self.to.poll_for_event() {
             if let Event::PresentCompleteNotify(turn) = event {
+                if turn.kind == CompleteKind::PIXMAP {
+                    if turn.mode != CompleteMode::SKIP
+                        && let Some(number) = self.edge.shown(turn.msc)
+                    {
+                        // The next one is for a turn that has none.
+                        self.turns.taken = self.turns.taken.max(number);
+                    }
+                    continue;
+                }
                 if turn.serial == TURN {
                     self.turns.heard(turn.ust, turn.msc);
                 }
@@ -205,12 +282,21 @@ impl Screen {
         self.is_bare
     }
 
-    /// Sleeps until a frame that is begun then is ready just before the next turn.
+    /// Sleeps until a frame that is begun then is ready just before the next turn, or not at all
+    /// where that is so close that one can only be tried.
     pub fn sleep_before(&mut self) {
         self.hear();
         let from = now();
         if let Some((turn, number)) = self.turns.next(from, self.cost + SPARE) {
+            let near = self.edge.is.and_then(|edge| self.turns.next(from, edge));
+            if let Some((turn, near)) = near.filter(|(_, near)| *near < number) {
+                self.turns.taken = near;
+                self.edge.drawn = Some((near, Some(turn.saturating_sub(from))));
+                self.begun = Some(from);
+                return;
+            }
             self.turns.taken = number;
+            self.edge.drawn = Some((number, None));
             let begin = turn.saturating_sub(self.cost + SPARE);
             std::thread::sleep(Duration::from_micros(begin.saturating_sub(from)));
         }
@@ -270,6 +356,30 @@ mod tests {
 
         turns.taken = number;
         assert_eq!(turns.next(6_002_000, 3_000), Some((6_033_333, 1_062)));
+    }
+
+    #[test]
+    fn a_frame_is_tried_as_late_as_those_before_were_in_time() {
+        let mut edge = Edge {
+            is: None,
+            drawn: Some((7, None)),
+        };
+        assert_eq!(edge.shown(7), None);
+        assert_eq!(edge.is, Some(EDGE), "the server tells");
+        for turn in 8..60 {
+            edge.drawn = Some((turn, Some(1_200)));
+            assert_eq!(edge.shown(turn - 1), None, "that was the one before");
+            assert_eq!(edge.shown(turn), None);
+        }
+        assert!(edge.is.is_some_and(|edge| edge < EDGE_LEAST + 10));
+
+        edge.drawn = Some((60, Some(500)));
+        assert_eq!(edge.shown(61), Some(61), "too late, and in another's place");
+        assert_eq!(edge.is, Some(500 + EDGE_LEAST));
+        edge.drawn = Some((70, None));
+        assert_eq!(edge.shown(71), None, "that one was not tried");
+        assert_eq!(edge.shown(72), None);
+        assert_eq!(edge.is, Some(500 + EDGE_LEAST));
     }
 
     #[test]

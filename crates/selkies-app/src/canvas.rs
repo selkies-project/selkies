@@ -492,7 +492,7 @@ impl<D: Draws + 'static> Drop for Canvas<D> {
 
 fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>>) {
     let mut shown = Shown::default();
-    let whole = waits_for_screen();
+    let whole = waits_for_screen() != Some(false);
     if whole {
         carried.0.keep_whole();
     }
