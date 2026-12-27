@@ -433,7 +433,7 @@ impl CompositorClipboard for FakeCompositor {
             return Ok(false);
         }
         match self.dc_error.lock().clone() {
-            Some(e) if e == NO_DC => Ok(false),
+            Some(e) if e.starts_with(NO_DC) => Ok(false),
             Some(e) => Err(e),
             None => Ok(true),
         }
@@ -1886,7 +1886,9 @@ async fn a_nested_compositor_without_data_control_is_polled_and_said_once() {
     record_logs();
     clear_logs();
     let (h, comp) = nested_text(controller());
-    *comp.dc_error.lock() = Some(NO_DC.into());
+    // Reads of other tests fail with the same words at the same time.
+    let failure = format!("{NO_DC}, said once");
+    *comp.dc_error.lock() = Some(failure.clone());
     assert!(h.arm_app_compositor_watch().await.is_none());
     assert!(h.arm_app_compositor_watch().await.is_none());
     assert!(
@@ -1904,7 +1906,7 @@ async fn a_nested_compositor_without_data_control_is_polled_and_said_once() {
         h.app_clipboard_read(false).await.is_none(),
         "reads return empty"
     );
-    let levels: Vec<Level> = lines_with("data-control clipboard read failed")
+    let levels: Vec<Level> = lines_with(&format!("data-control clipboard read failed: {failure}"))
         .iter()
         .map(|(l, _)| *l)
         .collect();

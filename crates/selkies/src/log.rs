@@ -469,7 +469,9 @@ mod tests {
         assert!(!enabled(&logger(true), xdg, Level::Info));
     }
 
-    /// A target that is not listed is taken for another crate's, and shows its warnings alone.
+    /// A target that is not listed is taken for another crate's, and shows its warnings alone. The
+    /// CI's Windows runs the tests without the source.
+    #[cfg(not(windows))]
     #[test]
     fn every_target_the_server_logs_under_is_its_own() {
         fn named(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
