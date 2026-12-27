@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Tastatur und Zeiger",
  "client.launch": "Öffnen",
  "client.light": "Leicht",
+ "client.loginStays": "Das ist ein anderer Server, darum geht die behaltene Anmeldung nicht mit. Geben Sie Benutzernamen und Passwort neu ein.",
  "client.lost": "Verbindung verloren. Sie wird wieder aufgebaut…",
  "client.machineAway": "Die Maschine ist nicht erreichbar. Neuer Versuch…",
  "client.machineCertificate": "Die Maschine zeigt nicht das Zertifikat, das von ihr erwartet wird.",

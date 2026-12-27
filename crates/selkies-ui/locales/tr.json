@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Klavye ve işaretçi",
  "client.launch": "Aç",
  "client.light": "Hafif",
+ "client.loginStays": "Bu başka bir sunucu, bu yüzden saklanan oturum bilgileri ona geçmez. Kullanıcı adını ve parolayı yeniden yazın.",
  "client.lost": "Bağlantı koptu. Yeniden bağlanılıyor…",
  "client.machineAway": "Makineye ulaşılamıyor. Yeniden deneniyor…",
  "client.machineCertificate": "Makine, kendisinden beklenen sertifikayı göstermiyor.",

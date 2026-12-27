@@ -914,6 +914,10 @@ impl HubTransition {
 pub struct HubState {
     /// Saved direct Selkies host entries.
     pub saved_hosts: Vec<SavedHost>,
+    /// Whether the form has a saved host with the address of another server, to which its kept login
+    /// does not go along.
+    #[serde(default)]
+    pub leaves_login: bool,
     /// Configured SealSkin workspace, when linked.
     pub sealskin: Option<SealSkinWorkspace>,
     /// Active hub navigation tab.

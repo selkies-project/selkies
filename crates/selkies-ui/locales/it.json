@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Tastiera e puntatore",
  "client.launch": "Apri",
  "client.light": "Leggera",
+ "client.loginStays": "È un altro server, quindi l'accesso salvato non lo segue. Scrivi di nuovo il nome utente e la password.",
  "client.lost": "Connessione persa. Nuova connessione in corso…",
  "client.machineAway": "La macchina non è raggiungibile. Nuovo tentativo…",
  "client.machineCertificate": "La macchina non mostra il certificato atteso.",

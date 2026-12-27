@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Bàn phím và con trỏ",
  "client.launch": "Mở",
  "client.light": "Nhẹ",
+ "client.loginStays": "Đây là máy chủ khác nên thông tin đăng nhập đã lưu không đi theo. Hãy nhập lại tên người dùng và mật khẩu.",
  "client.lost": "Mất kết nối. Đang kết nối lại…",
  "client.machineAway": "Không thể kết nối tới máy. Đang thử lại…",
  "client.machineCertificate": "Máy không đưa ra chứng chỉ được mong đợi.",

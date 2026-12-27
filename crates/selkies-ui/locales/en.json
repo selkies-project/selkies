@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Keyboard and pointer",
  "client.launch": "Open",
  "client.light": "Light",
+ "client.loginStays": "This is another server, so the kept login does not go along. Type the user name and the password again.",
  "client.lost": "Connection lost. Connecting again…",
  "client.machineAway": "The machine cannot be reached. Trying again…",
  "client.machineCertificate": "The machine does not show the certificate expected of it.",

@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Tastatur og markør",
  "client.launch": "Åbn",
  "client.light": "Let",
+ "client.loginStays": "Det er en anden server, så det gemte login følger ikke med. Skriv brugernavnet og adgangskoden igen.",
  "client.lost": "Forbindelsen gik tabt. Opretter forbindelse igen…",
  "client.machineAway": "Maskinen kan ikke nås. Prøver igen…",
  "client.machineCertificate": "Maskinen viser ikke det certifikat, der forventes af den.",

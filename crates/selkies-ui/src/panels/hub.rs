@@ -524,7 +524,7 @@ fn add(make: &Make<'_>) -> Vec<Node> {
     };
     let ready = !s.text("host:url").trim().is_empty();
     let editing = !s.text("host:id").is_empty();
-    let host = vec![
+    let mut host = vec![
         field("host:url", "client.address", "https://", false),
         field("host:name", "files.name", "", false),
         field("host:user", "client.user", "", false),
@@ -551,6 +551,10 @@ fn add(make: &Make<'_>) -> Vec<Node> {
         .disabled_if(!ready)
         .sharing(140.0),
     ];
+    if s.hub.leaves_login {
+        let says = make.t.t("client.loginStays");
+        host.insert(4, Node::text("host:says", says, Prose::Body));
+    }
     let code = s.text("pair:code");
     let pair = vec![
         Node::text("pair:says", make.t.t("client.pairSays"), Prose::Body),

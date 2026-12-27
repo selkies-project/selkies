@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "키보드와 포인터",
  "client.launch": "열기",
  "client.light": "약하게",
+ "client.loginStays": "다른 서버이므로 저장된 로그인 정보가 함께 가지 않습니다. 사용자 이름과 비밀번호를 다시 입력하세요.",
  "client.lost": "연결이 끊어졌습니다. 다시 연결하는 중…",
  "client.machineAway": "머신에 연결할 수 없습니다. 다시 시도하는 중…",
  "client.machineCertificate": "머신이 예상한 인증서를 제시하지 않습니다.",

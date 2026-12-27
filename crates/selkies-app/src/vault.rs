@@ -670,7 +670,7 @@ impl FilePinStore {
 }
 
 /// Whether two addresses are of one server: its scheme, name, and port.
-fn same_server(one: &str, other: &str) -> bool {
+pub fn same_server(one: &str, other: &str) -> bool {
     let origin = |address: &str| url::Url::parse(address).ok().map(|url| url.origin());
     one == other || origin(one).zip(origin(other)).is_some_and(|(a, b)| a == b)
 }

@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "键盘和指针",
  "client.launch": "打开",
  "client.light": "轻微",
+ "client.loginStays": "这是另一台服务器，因此不会使用已保存的登录信息。请重新输入用户名和密码。",
  "client.lost": "连接已断开，正在重新连接…",
  "client.machineAway": "无法连接到该机器。正在重试…",
  "client.machineCertificate": "该机器出示的证书不是预期的证书。",

@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Toetsenbord en aanwijzer",
  "client.launch": "Openen",
  "client.light": "Licht",
+ "client.loginStays": "Dit is een andere server, dus de bewaarde aanmelding gaat niet mee. Typ de gebruikersnaam en het wachtwoord opnieuw.",
  "client.lost": "Verbinding verbroken. Er wordt opnieuw verbonden…",
  "client.machineAway": "De machine is niet bereikbaar. Er wordt opnieuw geprobeerd…",
  "client.machineCertificate": "De machine toont niet het certificaat dat van haar wordt verwacht.",

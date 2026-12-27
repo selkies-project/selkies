@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "鍵盤與指標",
  "client.launch": "開啟",
  "client.light": "輕微",
+ "client.loginStays": "這是另一台伺服器，因此不會使用已儲存的登入資訊。請重新輸入使用者名稱和密碼。",
  "client.lost": "連線已中斷，正在重新連線…",
  "client.machineAway": "無法連線到該機器。正在重試…",
  "client.machineCertificate": "該機器出示的憑證不是預期的憑證。",

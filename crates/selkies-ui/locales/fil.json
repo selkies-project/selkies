@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Keyboard at pointer",
  "client.launch": "Buksan",
  "client.light": "Bahagya",
+ "client.loginStays": "Ibang server ito, kaya hindi sasama ang itinagong login. I-type muli ang user name at password.",
  "client.lost": "Nawala ang koneksyon. Kumokonekta muli…",
  "client.machineAway": "Hindi maabot ang machine. Sinusubukan muli…",
  "client.machineCertificate": "Hindi ipinapakita ng machine ang inaasahang certificate nito.",

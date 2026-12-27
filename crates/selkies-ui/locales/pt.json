@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Teclado e ponteiro",
  "client.launch": "Abrir",
  "client.light": "Leve",
+ "client.loginStays": "Este é outro servidor, por isso o login guardado não é usado nele. Digite de novo o usuário e a senha.",
  "client.lost": "Conexão perdida. Conectando novamente…",
  "client.machineAway": "Não é possível acessar a máquina. Tentando novamente…",
  "client.machineCertificate": "A máquina não mostra o certificado esperado dela.",

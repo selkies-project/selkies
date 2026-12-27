@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "Clavier et pointeur",
  "client.launch": "Ouvrir",
  "client.light": "Léger",
+ "client.loginStays": "C'est un autre serveur : les identifiants gardés ne le suivent pas. Saisissez à nouveau le nom d'utilisateur et le mot de passe.",
  "client.lost": "Connexion perdue. Nouvelle connexion en cours…",
  "client.machineAway": "La machine est injoignable. Nouvelle tentative…",
  "client.machineCertificate": "La machine ne présente pas le certificat attendu d'elle.",

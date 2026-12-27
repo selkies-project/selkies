@@ -117,7 +117,7 @@ use crate::taken;
 use crate::text_size::TextSize;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
-    parse_grab_shortcut,
+    parse_grab_shortcut, same_server,
 };
 use prints::Said;
 
@@ -2085,6 +2085,27 @@ impl FrontController {
         for cmd in commands {
             self.execute_ui_command(cmd);
         }
+        self.tend_host_form();
+    }
+
+    /// Has the form of a saved host say that its login does not go along to another server, for as
+    /// long as another's address is typed there and no login is.
+    fn tend_host_form(&mut self) {
+        let state = &self.ui.state;
+        let typed = typed_host(state);
+        let is_empty = |key: &str| typed[key].as_str().is_none_or(str::is_empty);
+        let leaves = !is_empty("id") && is_empty("username") && is_empty("password") && {
+            let hosts = &self.vault.prefs.saved_hosts;
+            let host = hosts.iter().find(|host| typed["id"] == host.id.as_str());
+            host.is_some_and(|host| {
+                let url = typed["url"].as_str().unwrap_or_default();
+                !same_server(&host.url, url) && self.vault.host_auth(&host.id) != AuthConfig::None
+            })
+        };
+        if self.ui.state.hub.leaves_login != leaves {
+            self.ui.state.hub.leaves_login = leaves;
+            self.ui.mark_dirty();
+        }
     }
 
     /// Takes the size of the primary window in physical pixels, and asks the session for one like it.
@@ -2897,10 +2918,12 @@ impl FrontController {
             .iter()
             .find(|host| host.id == id)
             .cloned();
-        // A host that is changed without its password typed again keeps the one it has.
+        // A host that is changed without its password typed again keeps the one it has, which is for
+        // the server it was given to and no other.
         let auth = if user.is_empty() && password.is_empty() {
             known
                 .as_ref()
+                .filter(|host| same_server(&host.url, &url))
                 .map(|host| self.vault.host_auth(&host.id))
                 .unwrap_or_default()
         } else {
@@ -3166,27 +3189,6 @@ impl FrontController {
                     self.vault.prefs.theme_dark = dark;
                     self.ui.state.theme_dark = dark;
                     let _ = self.vault.save_prefs();
-                }
-            }
-            "hub_connect_host" => {
-                if let Some(obj) = value.as_object() {
-                    let host_id = obj.get("id").and_then(Value::as_str).unwrap_or_default();
-                    let url = obj.get("url").and_then(Value::as_str).unwrap_or_default();
-                    if !url.is_empty() {
-                        let mut cfg = ClientConfig::new(url);
-                        cfg.auth = self.vault.host_auth(host_id);
-                        if let Some(saved) = self
-                            .vault
-                            .prefs
-                            .saved_hosts
-                            .iter()
-                            .find(|h| h.id == host_id)
-                        {
-                            cfg.transport = saved.transport;
-                            cfg.tls_fingerprint.clone_from(&saved.tls_fingerprint);
-                        }
-                        self.connect_direct(cfg);
-                    }
                 }
             }
             "sealskin_launch_app" => {
@@ -6769,6 +6771,79 @@ mod tests {
         assert_eq!(front.vault.prefs.saved_hosts[0].name, "Workshop");
         for field in ["host:url", "host:name", "host:user", "host:password"] {
             assert_eq!(front.ui.state.text(field), "", "{field}");
+        }
+    }
+
+    #[test]
+    fn a_kept_login_stays_with_the_server_it_was_given_to() {
+        const PLACE: &str = "https://desk.example:3001";
+        let dir = TempDirGuard::new("kept-login");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let login = |name: &str| AuthConfig::Basic {
+            username: name.to_owned(),
+            password: "pw".to_owned(),
+        };
+        let words = front
+            .ui
+            .state
+            .translator()
+            .t("client.loginStays")
+            .to_owned();
+        for (typed, user, goes) in [
+            ("https://desk.example:3001/seat", "", true),
+            ("http://desk.example:3001", "", false),
+            ("https://other.example:3001", "", false),
+            ("https://desk.example:3002", "", false),
+            ("https://other.example:3001", "ben", false),
+        ] {
+            let host = SavedHost {
+                id: "desk".to_owned(),
+                name: "Desk".to_owned(),
+                url: PLACE.to_owned(),
+                transport: TransportKind::WebSockets,
+                tls_fingerprint: Some(format!("sha256:{}", "a".repeat(64))),
+                last_connected_ms: None,
+            };
+            let kept = front.vault.upsert_host(host, Some(login("ann")));
+            kept.expect("kept");
+            front.list_hosts();
+            front.ui.state.hub.active_tab = selkies_ui::state::HubTab::DirectHosts;
+            let use_it = |front: &mut FrontController, id: &str| {
+                let id = id.to_owned();
+                front.ui.rebuild();
+                front.handle_ui_input(&UiInput::Use { id });
+            };
+            use_it(&mut front, "host:edit:desk");
+            assert_eq!(front.ui.state.text("host:url"), PLACE, "the form is open");
+            for (field, text) in [("host:url", typed), ("host:user", user)] {
+                front.ui.state.set_text(field, text);
+            }
+            if !user.is_empty() {
+                front.ui.state.set_text("host:password", "pw");
+            }
+            let id = "host:name".to_owned();
+            front.handle_ui_input(&UiInput::FocusOn { id });
+            front.ui.rebuild();
+            let parts = &front.ui.scene().parts;
+            let mut items = parts.iter().flat_map(|part| &part.items);
+            let is_said = items.any(|item| item.node.name == words);
+            assert_eq!(is_said, !goes && user.is_empty(), "{typed}");
+            use_it(&mut front, "hub:host:save");
+            let expected = match (goes, user) {
+                (true, _) => login("ann"),
+                (false, "") => AuthConfig::None,
+                (false, user) => login(user),
+            };
+            assert_eq!(front.vault.host_auth("desk"), expected, "{typed}");
+            let host = &front.vault.prefs.saved_hosts[0];
+            assert_eq!(host.url, typed);
+            assert_eq!(host.tls_fingerprint, None, "another address's");
+            assert!(!front.ui.state.hub.leaves_login);
         }
     }
 

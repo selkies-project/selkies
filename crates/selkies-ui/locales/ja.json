@@ -94,6 +94,7 @@
  "client.keyboardAndPointer": "キーボードとポインター",
  "client.launch": "開く",
  "client.light": "弱",
+ "client.loginStays": "別のサーバーなので、保存したログイン情報は引き継がれません。ユーザー名とパスワードをもう一度入力してください。",
  "client.lost": "接続が切れました。再接続しています…",
  "client.machineAway": "マシンに接続できません。再試行しています…",
  "client.machineCertificate": "マシンが想定された証明書を提示していません。",
