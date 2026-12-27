@@ -89,6 +89,7 @@ jobs:
       prerelease: ${{ steps.ver.outputs.prerelease }}
       latest: ${{ steps.ver.outputs.latest }}
       pypi: ${{ steps.ver.outputs.pypi }}
+      previous: ${{ steps.ver.outputs.previous }}
     steps:
       - id: published
         name: List the published releases
@@ -145,8 +146,15 @@ jobs:
             never) pypi=false ;;
             *) if [ "${latest}" = true ] && ! is_prerelease "${ver}"; then pypi=true; else pypi=false; fi ;;
           esac
+          # The release before this one, from which GitHub's generated notes go on: left to itself
+          # it begins at the last tag, which is a pre-release's
+          this="$(echo "${ver}" | sed -E 's/((a|b|rc)|\.dev)[0-9]+$//')"
+          previous="$( (echo "${PUBLISHED}" | tr ' ' '\n'; echo "${this}") \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$' | sort -uV \
+            | awk -v this="${this}" '$0 "" == this { exit } { print }' | tail -n 1)"
           {
             echo "version=${ver}"
+            echo "previous=${previous}"
             echo "prerelease=${prerelease}"
             echo "latest=${latest}"
             echo "pypi=${pypi}"
@@ -488,13 +496,18 @@ jobs:
         run: |
           set -eu
           printf '<!-- selkies-release: latest=%s --><!-- selkies-release: pypi=%s -->\n' "${LATEST}" "${PYPI}" > release-body.md
+          base="$(echo "${VERSION}" | sed -E 's/((a|b|rc)[0-9]+|\.post[0-9]+|\.dev[0-9]+)$//')"
           if [ "${PRERELEASE}" = true ]; then
             printf '\n%s\n' "${PRERELEASE_NOTICE}" >> release-body.md
+            # shellcheck disable=SC2016  # the backquotes are the notes' own
+            printf '\nThis is %s to try before it is released, and the notes below are those of %s. The last release stays the latest everywhere: the images of this one have the tag `%s`, and on Linux `curl -fsSL https://docs.selkies.io/install.sh | SELKIES_VERSION=%s sh` installs it. Once %s is out, install that over it.\n' \
+              "${base}" "${base}" "${VERSION}" "${VERSION}" "${base}" >> release-body.md
           fi
           notes="source/release-notes/${VERSION}.md"
-          [ -f "${notes}" ] || notes="source/release-notes/$(echo "${VERSION}" | sed -E 's/((a|b|rc)[0-9]+|\.post[0-9]+|\.dev[0-9]+)$//').md"
+          [ -f "${notes}" ] || notes="source/release-notes/${base}.md"
           if [ -f "${notes}" ]; then
-            { echo; cat "${notes}"; } >> release-body.md
+            # The pages the notes link to are this version's own, which are there from its tag on
+            { echo; sed "s|docs\.selkies\.io/${base}/|docs.selkies.io/${VERSION}/|g" "${notes}"; } >> release-body.md
           else
             echo "::warning::no release-notes/${VERSION}.md; the release carries GitHub's generated notes alone"
           fi
@@ -520,6 +533,7 @@ jobs:
           make_latest: ${{ needs.check.outputs.latest }}
           body_path: release-body.md
           generate_release_notes: true
+          previous_tag: ${{ needs.check.outputs.previous }}
           files: release/*
       - name: Start release-published.yaml on the release
         env:

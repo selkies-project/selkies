@@ -267,6 +267,23 @@ fn a_release_version_is_one_every_packager_orders() {
         unset(&out, "latest"),
     );
 
+    // The generated notes go on from the release before, not from a pre-release
+    for (tag, want) in [
+        ("2.0.0rc0", "1.10.0"),
+        ("2.0.0", "1.10.0"),
+        ("1.10.0", "1.9.0"),
+        ("1.10.0.post1", "1.10.0"),
+        ("1.9.1", "1.9.0"),
+        ("1.2.3", ""),
+    ] {
+        let (_, out) = validate(&step, tag, "auto", published, "refs/heads/main");
+        checks.check(
+            &format!("the notes of {tag} go on from {want:?}"),
+            out.get("previous").map(String::as_str) == Some(want),
+            unset(&out, "previous"),
+        );
+    }
+
     // version, what dpkg and rpm are handed, and what apk is handed
     let packages: &[(&str, &str, &str)] = &[
         ("2.0.0", "2.0.0", "2.0.0"),
@@ -392,6 +409,64 @@ const DELIVERED: &[(&str, &str)] = &[
 ];
 
 const SUMS: &str = "SHA256SUMS";
+
+/// The body the notes step writes for a release of `version`, with notes of 2.0.0 and no others.
+fn body(version: &str, prerelease: bool) -> String {
+    let step = step_script(
+        &workflow("release.yaml"),
+        "- name: Assemble the release notes",
+    )
+    .expect("the notes step");
+    let work = scratch("notes");
+    let notes = work.join("source/release-notes");
+    std::fs::create_dir_all(&notes).expect("the notes' folder");
+    std::fs::write(
+        notes.join("2.0.0.md"),
+        "[a](https://docs.selkies.io/2.0.0/usage#a) [b](https://docs.selkies.io/2.0.01/)\n",
+    )
+    .expect("the notes");
+    let ran = Command::new("bash")
+        .args(["-e", "-c", &step])
+        .current_dir(&work)
+        .env("VERSION", version)
+        .env("LATEST", (!prerelease).to_string())
+        .env("PYPI", "false")
+        .env("PRERELEASE", prerelease.to_string())
+        .env("WINDOWS", "success")
+        .env("CLIENT", "")
+        .env("CLIENT_MISSING", "")
+        .env("PRERELEASE_NOTICE", "SECURITY")
+        .env("WINDOWS_NOTICE", "WINDOWS")
+        .output()
+        .expect("bash");
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let body = std::fs::read_to_string(work.join("release-body.md")).expect("the body");
+    let _ = std::fs::remove_dir_all(&work);
+    body
+}
+
+#[test]
+fn a_pre_release_has_its_releases_notes_with_links_of_its_own() {
+    let last = body("2.0.0", false);
+    assert!(last.contains("docs.selkies.io/2.0.0/usage#a"), "{last}");
+    assert!(!last.contains("SECURITY"), "{last}");
+    let early = body("2.0.0rc1", true);
+    let seen = early
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with("<!--"));
+    assert_eq!(seen, Some("SECURITY"), "{early}");
+    assert!(early.contains("SELKIES_VERSION=2.0.0rc1 sh"), "{early}");
+    assert!(
+        early.contains("docs.selkies.io/2.0.0rc1/usage#a"),
+        "{early}"
+    );
+    assert!(!early.contains("docs.selkies.io/2.0.0/"), "{early}");
+    assert!(early.contains("docs.selkies.io/2.0.01/"), "{early}");
+}
 
 /// The file names the collect step leaves for the release, given `names`, each file holding its
 /// own name, and the SHA-256 sums it lists, by name; the step's error where it failed.
