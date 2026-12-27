@@ -9,9 +9,12 @@
 //! A decoder slower than the stream always has frames waiting, each of them delay on the screen,
 //! and lets others go ([`super::gate`]). Fewer frames do away with both. Once it has been behind
 //! for some seconds in a row, the pace is a little less than what it did in them; after a while of
-//! keeping up the pace rises again, step by step, and a step that turns out too far is taken back
-//! and the next one waits twice as long. A second without frames, a still screen's, counts for
-//! neither.
+//! keeping up the pace rises again, and a rise that turns out too far is taken back and the next
+//! one waits twice as long. A second without frames, a still screen's, counts for neither.
+//!
+//! The decoder may have been behind for another program's sake, or this one's as it opens, and the
+//! pace is far below what it can do then. So each rise doubles it until one goes too far. What the
+//! decoder did there shows what it can, and the pace goes on from that in small steps.
 
 /// The mean of the frames that wait over a second that counts as behind.
 const BEHIND_QUEUE: u32 = 4;
@@ -24,7 +27,10 @@ const SLOWEST: u32 = 10;
 const FASTEST: u32 = 240;
 /// The seconds of keeping up before the pace rises.
 const LIFT: u32 = 20;
-/// How soon after a rise falling behind takes it back, in seconds.
+/// How far a rise goes until one is taken back, and from then on, in tenths.
+const SEARCH: u32 = 20;
+const STEP: u32 = 11;
+/// How soon after a rise falling behind takes it back, in seconds with frames.
 const REGRET: u32 = 10;
 
 #[derive(Debug)]
@@ -39,9 +45,12 @@ pub(super) struct Pace {
     decoded_behind: u32,
     keeping: u32,
     wait: u32,
+    /// The seconds with frames.
     second: u32,
     /// What was asked for before the last rise, and when that was.
-    before: Option<(Option<u32>, u32)>,
+    before: Option<(u32, u32)>,
+    /// Whether no rise went too far yet.
+    searches: bool,
 }
 
 impl Default for Pace {
@@ -58,6 +67,7 @@ impl Default for Pace {
             wait: LIFT,
             second: 0,
             before: None,
+            searches: true,
         }
     }
 }
@@ -80,7 +90,6 @@ impl Pace {
 
     /// Ends a second; returns whether another pace is asked for from now on.
     pub(super) fn second(&mut self) -> bool {
-        self.second += 1;
         let (decoded, decided) = (self.decoded, self.decided);
         let behind = self.let_go || self.waiting > (BEHIND_QUEUE * decided) as usize;
         (self.decoded, self.decided) = (0, 0);
@@ -88,6 +97,7 @@ impl Pace {
         if decided == 0 {
             return false;
         }
+        self.second += 1;
         let was = self.asked;
         if behind {
             self.keeping = 0;
@@ -108,17 +118,16 @@ impl Pace {
 
     fn fall(&mut self) {
         let did = SHARE * self.decoded_behind / (100 * self.behind);
+        let pace = did.max(SLOWEST);
         (self.behind, self.decoded_behind) = (0, 0);
-        match self.before.take() {
+        self.asked = match self.before.take() {
             Some((before, at)) if self.second - at <= REGRET => {
-                self.asked = before;
                 self.wait *= 2;
+                let searched = std::mem::take(&mut self.searches);
+                Some(if searched { pace.max(before) } else { before })
             }
-            _ => {
-                let pace = did.max(SLOWEST);
-                self.asked = Some(self.asked.map_or(pace, |asked| asked.min(pace)));
-            }
-        }
+            _ => Some(self.asked.map_or(pace, |asked| asked.min(pace))),
+        };
     }
 
     fn rise(&mut self) {
@@ -126,8 +135,9 @@ impl Pace {
             return;
         };
         self.keeping = 0;
-        self.before = Some((self.asked, self.second));
-        let raised = (11 * asked).div_ceil(10);
+        self.before = Some((asked, self.second));
+        let by = if self.searches { SEARCH } else { STEP };
+        let raised = (by * asked).div_ceil(10);
         self.asked = (raised < FASTEST).then_some(raised);
     }
 }
@@ -173,12 +183,55 @@ mod tests {
     fn the_pace_rises_and_a_step_too_far_is_taken_back() {
         let mut pace = Pace::default();
         seconds(&mut pace, 3, 60, 40, 6);
-        assert_eq!(seconds(&mut pace, LIFT, 37, 37, 0), 1);
-        assert_eq!(pace.asked(), Some(41));
-        assert_eq!(seconds(&mut pace, 3, 41, 38, 6), 1);
+        assert_eq!(seconds(&mut pace, LIFT - 1, 37, 37, 0), 0);
+        assert_eq!(seconds(&mut pace, 1, 37, 37, 0), 1);
+        assert_eq!(pace.asked(), Some(74), "twice as many");
+        assert_eq!(seconds(&mut pace, 3, 74, 38, 6), 1);
         assert_eq!(pace.asked(), Some(37), "as before the step");
         assert_eq!(seconds(&mut pace, 2 * LIFT - 1, 37, 37, 0), 0);
         assert_eq!(seconds(&mut pace, 1, 37, 37, 0), 1);
+        assert_eq!(pace.asked(), Some(41), "by a tenth from now on");
+        seconds(&mut pace, REGRET + 1, 41, 41, 0);
+        assert_eq!(seconds(&mut pace, 3, 41, 30, 6), 1);
+        assert_eq!(pace.asked(), Some(27), "that was not the step's doing");
+    }
+
+    #[test]
+    fn a_moment_of_a_busy_machine_is_made_good_within_a_minute() {
+        let mut pace = Pace::default();
+        seconds(&mut pace, 3, 60, 12, 9);
+        assert_eq!(pace.asked(), Some(11));
+        for _ in 0..60 {
+            let frames = pace.asked().map_or(60, |asked| asked.min(60));
+            seconds(&mut pace, 1, frames, frames, 0);
+        }
+        assert_eq!(pace.asked(), Some(88));
+    }
+
+    #[test]
+    fn a_rise_too_far_leaves_the_pace_at_what_the_decoder_did_there() {
+        let mut pace = Pace::default();
+        seconds(&mut pace, 3, 60, 12, 9);
+        seconds(&mut pace, 2 * LIFT, 20, 20, 0);
+        assert_eq!(pace.asked(), Some(44));
+        assert_eq!(seconds(&mut pace, 3, 44, 40, 6), 1);
+        assert_eq!(pace.asked(), Some(37));
+        seconds(&mut pace, 2 * LIFT, 37, 37, 0);
+        assert_eq!(pace.asked(), Some(41));
+    }
+
+    #[test]
+    fn a_rise_is_taken_back_where_a_still_screen_came_between_too() {
+        let mut pace = Pace::default();
+        seconds(&mut pace, 3, 60, 25, 6);
+        assert_eq!(pace.asked(), Some(23));
+        seconds(&mut pace, LIFT, 23, 23, 0);
+        assert_eq!(pace.asked(), Some(46));
+        assert_eq!(seconds(&mut pace, 2 * REGRET, 0, 0, 0), 0);
+        assert_eq!(seconds(&mut pace, 3, 46, 25, 6), 1);
+        assert_eq!(pace.asked(), Some(23));
+        seconds(&mut pace, 2 * LIFT, 23, 23, 0);
+        assert_eq!(pace.asked(), Some(26));
     }
 
     #[test]
@@ -186,7 +239,7 @@ mod tests {
         let mut pace = Pace::default();
         seconds(&mut pace, 3, 300, 230, 6);
         assert_eq!(pace.asked(), Some(213));
-        seconds(&mut pace, 2 * LIFT, 200, 200, 0);
+        seconds(&mut pace, LIFT, 200, 200, 0);
         assert_eq!(pace.asked(), None);
     }
 }
