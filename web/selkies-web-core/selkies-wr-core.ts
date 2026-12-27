@@ -139,6 +139,7 @@ import { isRoleVerdict } from './lib/input.ts';
 import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
+import { createPathSilence, packetsHeard, PATH_LOOK_MS } from './lib/path-silence.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
 import { machineTroubleOf, showMachineTrouble } from './lib/machine-trouble.ts';
 import { errorName, messageOf, numberOr, stringOr } from './lib/narrow.ts';
@@ -1054,6 +1055,62 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (!pageVisibilityWanted || !webrtc) return;
 		try { webrtc.sendDataChannelMessage(document.hidden ? 'PAGE_HIDDEN' : 'PAGE_SHOWN'); } catch (_) {}
 	};
+	/** Watches the connected path for a silence that means it died (lib/path-silence.ts). */
+	let pathWatch: number | null = null;
+	/** How soon the server answers a request while the network is up. */
+	const PATH_ANSWER_MS = 1500;
+
+	/** Ends the path's watch. */
+	function clearPathWatch(): void {
+		if (pathWatch !== null) clearInterval(pathWatch);
+		pathWatch = null;
+	}
+
+	/**
+	 * Replaces the session where its path falls silent while the server answers
+	 * a request at once: the network is up and the path is not. Where the
+	 * request takes long or fails, the network is cut as well and the path may
+	 * come back with it, which `onconnectionstatechange` waits for.
+	 */
+	function watchPath(): void {
+		clearPathWatch();
+		const pc = webrtc?.peerConnection;
+		if (!pc) return;
+		const silence = createPathSilence();
+		const heard = async (): Promise<number> => {
+			try {
+				return packetsHeard(await pc.getStats());
+			} catch (_) {
+				return NaN;
+			}
+		};
+		let busy = false;
+		/** The count the network was found cut at, which is asked about once. */
+		let cutAt = NaN;
+		const watch = setInterval(async (): Promise<void> => {
+			if (busy) return;
+			if (document.hidden) {
+				silence.reset();
+				return;
+			}
+			busy = true;
+			const packets = await heard();
+			if (silence.look(packets, performance.now()) && packets !== cutAt) {
+				const asked = performance.now();
+				const tag = await entryPageTag(sessionAuthHeaders());
+				if (tag === null || performance.now() - asked > PATH_ANSWER_MS) cutAt = packets;
+				else if (await heard() === packets && pathWatch === watch && webrtc?.peerConnection === pc
+						&& webrtc.signaling.state === 'connected' && !fatalConnectionHalt && !window.__selkiesModeSwitching) {
+					clearPathWatch();
+					console.warn('[webrtc] the path fell silent while the server answers; reconnecting in place.');
+					webrtc.signaling.reconnect();
+				}
+			}
+			busy = false;
+		}, PATH_LOOK_MS);
+		pathWatch = watch;
+	}
+
 	let resumeWatchdogTimer: number | null = null;
 	let resumeWatchdogAttempts = 0;
 	const RESUME_WATCHDOG_MS = 3000;
@@ -3888,6 +3945,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					void requestWakeLock();
 					void applyOutputDevice();
 					armResumeWatchdog(healed);
+					watchPath();
 				} else if (state === "failed" || state === "disconnected") {
 					if (state === "failed") pagePings.closed();
 					if (input) input.stopRumble();
@@ -4585,6 +4643,7 @@ perms = parsed;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
 			if (metricsLoopId !== null) { clearInterval(metricsLoopId); metricsLoopId = null; }
 			clearResumeWatchdog();
+			clearPathWatch();
 			pagePings.closed();
 			webrtc = null;
 			activeWebrtcClient = null;
