@@ -99,7 +99,9 @@
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
  * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`, `streamTransport`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
- * `effectiveCursorState`, `scalingDpiFollowed`,
+ * `effectiveCursorState`, `scalingDpiFollowed`, `audioCodingUpdate` (whether raw
+ * samples or Opus arrive, which a session set to PCM sends while one of its pages
+ * plays nothing else),
  * `screenScalingChanged` (lib/screen-scaling.ts), `trackpadModeUpdate`,
  * `clipboardContentUpdate`, the clipboard preview of lib/clipboard-sync.ts,
  * `fileUpload`, `displayRefresh` (the display's measured refresh,
@@ -644,6 +646,19 @@ window.currentAudioBufferSize = 0;
 window.currentAudioUnderrunSamples = 0;
 window.currentAudioWorkletDropped = 0;
 window.currentAudioDropped = 0;
+/** Whether the sound arrives as raw samples; null until some has on this connection. */
+let audioArrivesRaw: boolean | null = null;
+
+/**
+ * Tells the dashboard how the sound arrives, once it changes.
+ * @param raw Whether as raw samples; null for a connection that brought none yet.
+ */
+function noteAudioCoding(raw: boolean | null): void {
+  if (raw === null) audioDecoderWorker?.postMessage({ type: 'forgetCoding' });
+  if (raw === audioArrivesRaw) return;
+  audioArrivesRaw = raw;
+  window.postMessage({ type: 'audioCodingUpdate', pcm: raw }, window.location.origin);
+}
 /**
  * Track-generator sink: decoded VideoFrames are presented through a `<video>`
  * element (GPU-composited, no per-frame 2D-canvas draw) by
@@ -7330,6 +7345,8 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     storeString(key, String(settings[key]));
     settingsChanged = true;
   }
+  // A quiet session sends nothing in the new coding until its next sound.
+  if (settings.audio_codec !== undefined) noteAudioCoding(null);
   if (settings.force_aligned_resolution !== undefined) {
     force_aligned_resolution = !!settings.force_aligned_resolution;
     storeBool('force_aligned_resolution', force_aligned_resolution);
@@ -8633,7 +8650,7 @@ class WorkerWebSocket {
     URL.revokeObjectURL(audioDecoderWorkerURL);
     wireDecoderToWorklet();
     wireSocketToDecoder();
-    worker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; quiet?: boolean; path?: AudioPath }>): void => {
+    worker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; pcm?: boolean; quiet?: boolean; path?: AudioPath }>): void => {
       const {
         type,
         reason,
@@ -8659,6 +8676,8 @@ class WorkerWebSocket {
       } else if (type === 'audioPath') {
         decoderSaysPath = event.data.path ?? 'wide';
         if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ path: decoderSaysPath });
+      } else if (type === 'coding') {
+        if (worker === audioDecoderWorker && event.data.pcm !== undefined) noteAudioCoding(event.data.pcm);
       } else if (type === 'audioQuiet') {
         if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ quiet: true });
       }
@@ -9762,6 +9781,7 @@ class WorkerWebSocket {
     // The first answer is the baseline; a later one that differs is a new build.
     void entryPageChanged().then((changed: boolean): void => { if (changed) location.reload(); });
     wsEverOpened = true;
+    noteAudioCoding(null);
     streamModeSettled();
     if (typeof DecompressionStream !== 'undefined') {
       try { websocket!.send('_gz,1'); } catch (e) { /* handshake is best-effort */ }
@@ -10026,7 +10046,9 @@ class WorkerWebSocket {
               audioDecoderWorker.postMessage({ type: 'quiet' });
               return;
             }
-            if (new Uint8Array(arrayBuffer, 1, 1)[0] & AUDIO_PCM) {
+            const raw = (new Uint8Array(arrayBuffer, 1, 1)[0] & AUDIO_PCM) !== 0;
+            noteAudioCoding(raw);
+            if (raw) {
               if (!isSharedMode && window.currentAudioBufferDuration >= audioRelayCeiling()) {
                 window.currentAudioDropped++;
                 return;
@@ -11911,6 +11933,13 @@ ${opusModuleSource.replace(/^export /gm, '')}
   }
 
   // Raw samples need no decoder: whole frames go to the worklet as they came.
+  // What comes straight from the socket worker, the page does not see: whether as raw samples.
+  let codingTold = null;
+  function noteCoding(raw) {
+    if (raw === codingTold) return;
+    codingTold = raw;
+    self.postMessage({ type: 'coding', pcm: raw });
+  }
   function forwardPcm(message) {
     const samples = message.slice(2);
     lastAudioTs = null;
@@ -12038,6 +12067,7 @@ ${opusModuleSource.replace(/^export /gm, '')}
         }
         break;
       case 'reinitialize': await initializeDecoderInWorker(); break;
+      case 'forgetCoding': codingTold = null; break;
       case 'pcmPort': pcmPort = event.data.port; break;
       case 'audioIn':
         const line = event.data.port;
@@ -12057,8 +12087,9 @@ ${opusModuleSource.replace(/^export /gm, '')}
           audioLineAt = performance.now();
           if (m.data.path !== undefined) notePath(m.data.path);
           const flags = m.data.buffer.byteLength < 2 ? 0 : new Uint8Array(m.data.buffer, 1, 1)[0];
-          if (flags & ${AUDIO_PCM}) { forwardPcm(m.data.buffer); return; }
           const quiet = (flags & ${AUDIO_QUIET}) !== 0;
+          if (m.data.buffer.byteLength > 2) noteCoding((flags & ${AUDIO_PCM}) !== 0);
+          if (flags & ${AUDIO_PCM}) { forwardPcm(m.data.buffer); return; }
           if (quiet && m.data.buffer.byteLength <= 2) { forwardQuiet(); return; }
           if (!decoderAudio || decoderAudio.state !== 'configured') {
             if (decoderAudio && decoderAudio.state === 'closed' && performance.now() - decoderStartedAt >= DECODER_RESTART_MS) void initializeDecoderInWorker();

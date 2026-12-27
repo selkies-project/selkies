@@ -56,7 +56,7 @@ async function opening(displayId: string): Promise<string[]> {
         status: '', loadingText: '', wsEverOpened: false, updateStatusDisplay: nothing,
         settleFullColorSupport: settled, settleTenBitSupport: settled, h264FramingReady: Promise.resolve('annexb'),
         entryPageChanged: (): Promise<boolean> => Promise.resolve(false),
-        taggedClipboardFetch: { armLegacyWindow: nothing }, flushHeldInput: nothing, metricsIntervalId: 1,
+        taggedClipboardFetch: { armLegacyWindow: nothing }, flushHeldInput: nothing, noteAudioCoding: nothing, metricsIntervalId: 1,
     });
     return sent;
 }

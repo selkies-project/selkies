@@ -51,7 +51,7 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
     KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
-    getLastEffectiveCursorState, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, storeItem, type ServerSetting, type ServerSettings } from "@/utils";
+    getLastEffectiveCursorState, getLastAudioRaw, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, storeItem, type ServerSetting, type ServerSettings } from "@/utils";
 import { t } from "@/i18n";
 import { storedChoice } from "../../../selkies-web-core/lib/held-settings.ts";
 import { numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -306,6 +306,8 @@ export function useStreamSettings() {
         return !Number.isNaN(parsed) ? parsed : DEFAULT_VIDEO_BITRATE;
     });
     const [audioBitRate, setAudioBitRate] = useState(() => Number.parseInt(readStored("audio_bitrate") ?? "", 10) || DEFAULT_AUDIO_BITRATE);
+    /** Whether the sound arrives as raw samples; null while none has. */
+    const [audioRaw, setAudioRaw] = useState(getLastAudioRaw);
     const [audioCodecChoice, setAudioCodecChoice] = useState(() => readStored("audio_codec"));
     const [audioPacketStored, setAudioPacketStored] = useState(() => readStored("audio_frame_duration_ms"));
     const [audioBufferPick, setAudioBufferPick] = useState(readAudioBufferPick);
@@ -512,6 +514,7 @@ export function useStreamSettings() {
             setWebTransportMissing(stringOr(message.reason) ?? null);
         }
         if (message.type === "effectiveCursorState" && typeof message.value === "boolean") setEffectiveCursor(message.value);
+        if (message.type === "audioCodingUpdate") setAudioRaw(typeof message.pcm === "boolean" ? message.pcm : null);
         if (message.type === "displayRefresh") {
     const rate = numberOr(message.rate);
     if (rate !== undefined) setDisplayRate(rate);
@@ -770,8 +773,11 @@ export function useStreamSettings() {
     // Derived like the webcam encoder: the server's value stands in for a missing or refused choice.
     const audioCodecChoices: string[] = serverSettings?.audio_codec?.allowed ?? [];
     const audioCodec: string = (audioCodecChoices.includes(audioCodecChoice ?? "") ? audioCodecChoice : stringOr(serverSettings?.audio_codec?.value)) ?? "opus";
-    /** What PCM takes, which nothing but the channel count sets, or null while Opus is what plays. */
-    const pcmBitrateKbps: number | null = picksAudioFormat && audioCodec === 'pcm'
+    /**
+     * What PCM takes, which nothing but the channel count sets, or null while Opus is what plays: a session
+     * set to PCM sends Opus while one of its pages plays nothing else. Before any sound the codec set counts.
+     */
+    const pcmBitrateKbps: number | null = picksAudioFormat && audioCodec === 'pcm' && audioRaw !== false
         ? PCM_CHANNEL_KBPS * (Number(serverSettings?.audio_channels?.value) || 2) : null;
     const audioPacketAllowed: string[] = serverSettings?.audio_frame_duration_ms?.allowed ?? [];
     /** The packet duration the display runs with: this page's pick or another's, held in storage, else the server's. */

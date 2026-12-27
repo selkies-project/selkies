@@ -149,6 +149,7 @@ let lastClipboardContent: ClipboardPreview | null = null;
 let lastDisplays: readonly string[] = [];
 let printJobs: PrintJob[] = [];
 let lastEffectiveCursorState: boolean | null = null;
+let lastAudioRaw: boolean | null = null;
 const lastAudioDevices: { input: string | null; output: string | null } = { input: null, output: null };
 if (typeof window !== 'undefined') {
   onCoreMessage((message) => {
@@ -164,6 +165,8 @@ if (typeof window !== 'undefined') {
         secret: message.secret === true };
     } else if (message.type === 'effectiveCursorState' && typeof message.value === 'boolean') {
       lastEffectiveCursorState = message.value;
+    } else if (message.type === 'audioCodingUpdate') {
+      lastAudioRaw = typeof message.pcm === 'boolean' ? message.pcm : null;
     } else if (message.type === 'audioDeviceSelected' && message.deviceId) {
       if (message.context === 'input') lastAudioDevices.input = String(message.deviceId);
       else if (message.context === 'output') lastAudioDevices.output = String(message.deviceId);
@@ -172,6 +175,11 @@ if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event('printJobsChanged'));
     }
   });
+}
+
+/** Whether the sound arrives as raw samples; null while none has. */
+export function getLastAudioRaw(): boolean | null {
+  return lastAudioRaw;
 }
 
 /** The documents printed so far this page; `printJobsChanged` fires on each. */

@@ -1752,6 +1752,17 @@ async function audioBlock(host: Host, dashboard: string, engine: Engine = 'chrom
         res.check('PCM goes on beside a shared viewer', log.includes(' connected (') && !log.includes('Audio coding changed'), log.slice(-600));
         await viewer.context().close();
 
+        // A client that plays no raw samples: the server sends everybody Opus while it is there.
+        const plain = new WebSocket(`${url.replace(/^http/, 'ws').replace(/\/$/, '')}/api/websockets?role=viewer`);
+        plain.onopen = (): void => { plain.send('_audio,red'); };
+        await sleep(4000);
+        s = await audioShown(page);
+        res.check("while Opus plays in PCM's place, the bitrate is Opus's, for the user to set", s.codec === 'pcm' && !s.bitrate?.includes('3072') && !s.bitrateLocked, s);
+        plain.close();
+        await sleep(4000);
+        s = await audioShown(page);
+        res.check("and PCM's again once that client has left", !!s.bitrate?.includes('3072') && s.bitrateLocked, s);
+
         await page.locator('#audioLowLatencyHintToggle').click({ timeout: 5000 });
         await sleep(3000);
         s = await audioShown(page);
