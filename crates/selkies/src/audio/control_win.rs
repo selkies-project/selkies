@@ -75,6 +75,11 @@ impl AudioControl {
         false
     }
 
+    /// Nor one that a restarted sound server would lack.
+    pub async fn restore_capture_sink(&mut self, _audio_device_name: &str) -> bool {
+        false
+    }
+
     /// No stream to route through a sound server.
     pub async fn route_pcmflux(&mut self, _targets: &[&str]) -> Option<String> {
         None

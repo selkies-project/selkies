@@ -814,6 +814,8 @@ struct Inner {
     /// a failure that lands after the start handshake returned — the retry ladder giving
     /// up, a mid-run reconnect budget spent, a worker panic — is still observable.
     last_error: Mutex<Option<String>>,
+    /// Whether a capture that ran finds its named source missing as it reconnects.
+    source_gone: AtomicBool,
     /// OS tid of the running capture thread; `0` when no worker is live.
     capture_tid: AtomicI64,
     /// OS tid of the running delivery thread (the one that calls the sink); `0` when none
@@ -840,6 +842,7 @@ impl Inner {
             started_ok: AtomicBool::new(false),
             start_state: AtomicU8::new(ST_IDLE),
             last_error: Mutex::new(None),
+            source_gone: AtomicBool::new(false),
             capture_tid: AtomicI64::new(0),
             deliver_tid: AtomicI64::new(0),
             opus_bitrate: AtomicI32::new(128000),
@@ -1022,6 +1025,7 @@ fn spawn_worker(
     join_held_worker(&mut guard, inner);
     inner.clear_stop();
     inner.clear_error();
+    inner.source_gone.store(false, Ordering::Release);
     inner.started_ok.store(false, Ordering::Release);
     inner.start_state.store(ST_STARTING, Ordering::Release);
     let t_inner = inner.clone();
@@ -2203,6 +2207,13 @@ impl AudioCapture {
     /// Why the last run failed, or `None` while no run has failed since the last start.
     pub fn last_error(&self) -> Option<String> {
         self.inner().last_error()
+    }
+
+    /// Whether the source it recorded is not on the server any more, as after a restart of the
+    /// server where a program had made it. The capture goes on trying, and finds it once somebody
+    /// has made it again.
+    pub fn source_gone(&self) -> bool {
+        self.inner().source_gone.load(Ordering::Acquire)
     }
 }
 

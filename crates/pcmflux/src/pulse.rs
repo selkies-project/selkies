@@ -177,6 +177,7 @@ fn pa_capture_session_open(
             return Err(if device_was_present {
                 // Mid-run: the server was just restarted; its sources are all
                 // gone for now, not misconfigured.
+                inner.source_gone.store(true, Ordering::Release);
                 SessionOpenError::Transient(msg)
             } else {
                 SessionOpenError::DeviceNotFound(msg)
@@ -325,6 +326,7 @@ pub(crate) fn capture_sessions(
                     session = Some(s);
                     tries = 0;
                     backoff_ms = 250;
+                    inner.source_gone.store(false, Ordering::Release);
                     if !ever_connected {
                         ever_connected = true;
                         inner.started_ok.store(true, Ordering::Release);

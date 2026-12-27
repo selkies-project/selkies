@@ -682,6 +682,14 @@ impl AudioControl {
         true
     }
 
+    /// Make the captured sink again, which a sound server that restarted comes back without. One
+    /// named as a sound card's is left to the server, which has it again with the card.
+    pub async fn restore_capture_sink(&mut self, audio_device_name: &str) -> bool {
+        let is_card = |sink: &str| sink.starts_with("alsa_") || sink.starts_with("bluez_");
+        !is_card(&capture_sink_name(Some(audio_device_name)))
+            && self.ensure_capture_sink(Some(audio_device_name)).await
+    }
+
     /// The source to capture: the configured one if it exists, else the default sink's monitor,
     /// else PipeWire's `auto_null.monitor`; `None` when no usable source exists (or the server
     /// could not be queried).

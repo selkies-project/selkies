@@ -908,6 +908,12 @@ async fn health_task(engine: Weak<AudioEngine>, shared: Arc<Shared>, capture: Ar
         if shared.silent_for(now) < HEALTH_INTERVAL {
             continue;
         }
+        if capture.source_gone() {
+            // The sink went with the sound server that restarted, and nobody else makes it.
+            let mut control = AudioControl::new("selkies-audio-capture");
+            control.restore_capture_sink(&engine.device_name).await;
+            control.close().await;
+        }
         let error = capture.last_error();
         let check = shared.health.lock().observe(run, error.as_deref(), now);
         if check.log {
@@ -1271,6 +1277,56 @@ mod tests {
         assert!(!engine.is_capturing());
         assert!(engine.stop().await, "stop is idempotent");
         drop(rx);
+    }
+
+    /// A sound server that restarts comes back without the sink the capture records.
+    #[tokio::test]
+    async fn a_sink_that_went_is_made_again_and_recorded() {
+        install_test_settings();
+        assert!(
+            sound_server_present(),
+            "a sound server is required: set PULSE_SERVER"
+        );
+        let sink = format!("selkies-gone-{}", std::process::id());
+        let mut control = AudioControl::new("selkies-test-gone");
+        let module = control
+            .load_module("module-null-sink", &format!("sink_name={sink}"))
+            .await
+            .expect("a sink");
+        let mut engine = AudioEngine::new(Framing::Headered);
+        Arc::get_mut(&mut engine).unwrap().device_name = format!("{sink}.monitor");
+        engine.client_joined(1);
+        engine.client_decodes(1, RED);
+        assert!(engine.start().await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let capture = engine.shared.capture.lock().clone().unwrap();
+        assert!(control.unload_module(module).await, "the sink goes");
+        let gone = async |is: bool, within: u64| {
+            let until = Instant::now() + Duration::from_secs(within);
+            while capture.source_gone() != is && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            capture.source_gone() == is
+        };
+        let device = format!("{sink}.monitor");
+        if gone(true, 5).await {
+            assert!(gone(false, 20).await, "the capture has it again");
+            assert!(capture.last_error().is_none(), "without a new start");
+        } else {
+            // A server with another sink moves the recording there, so nothing is gone for it.
+            assert!(control.restore_capture_sink(&device).await);
+        }
+        let again = control.sinks().await.into_iter().find(|s| s.name == sink);
+        let again = again.expect("the sink is there again");
+        assert!(control.unload_module(again.owner_module.unwrap()).await);
+        assert!(
+            !control
+                .restore_capture_sink("alsa_output.none.monitor")
+                .await,
+            "a sound card's sink is the server's to bring back"
+        );
+        assert!(engine.stop().await);
+        control.close().await;
     }
 
     #[tokio::test]
