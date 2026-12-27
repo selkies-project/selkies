@@ -73,7 +73,7 @@ export function createPathSilence(): PathSilence {
 export function packetsHeard(stats: RTCStatsReport): number {
   let transport = NaN;
   let streams = NaN;
-  stats.forEach((report): void => {
+  stats.forEach((report: Record<string, unknown>): void => {
     const add = (n: unknown): void => {
       if (typeof n === 'number') streams = (Number.isNaN(streams) ? 0 : streams) + n;
     };
