@@ -214,6 +214,8 @@ pub struct DisplayLink {
     /// it, and the least of that over the last two checks: what stood there, not a moment's.
     waiting_ms: f64,
     waiting_stood_ms: f64,
+    /// What the relay left out of a paced path over the last two checks, in bits a second.
+    left_out_bps: f64,
     /// The steer before the last cut, where the path's least round trip showed no queue, until acks
     /// tell of the path again, and when such a cut was last taken back.
     held_cut: Option<HeldCut>,
@@ -1248,8 +1250,15 @@ impl DisplayLink {
         if queue_s > 0.0 && now < steer.hold_until && steer.narrowed(delivered_bps) {
             steer.end_hold(now);
         }
-        // A stream that fills its path is cut to that, and clears a narrow one by it.
-        let quiet = delivered_bps < current * 1_000.0 * CongestionSteer::APP_LIMITED;
+        // A stream that fills its path is cut to that, and clears a narrow one by it. So is one
+        // that asks far more than comes through, by what its encoder made: sent, or left out.
+        let made_bps = self.left_out_bps
+            + if now > last_tick {
+                sent.saturating_sub(sent_then) as f64 * 8.0 / (now - last_tick)
+            } else {
+                0.0
+            };
+        let quiet = delivered_bps.max(made_bps) < current * 1_000.0 * CongestionSteer::APP_LIMITED;
         let before = (held_back && quiet).then(|| HeldCut {
             steer: steer.clone(),
             kbps: current,
@@ -1568,6 +1577,10 @@ pub trait GateEffects {
     fn left_out_frames(&self) -> usize {
         0
     }
+    /// The bytes of the frames `left_out_frames` counts, whether or not the path has room again.
+    fn left_out_bytes(&self) -> usize {
+        0
+    }
     /// What the writer's gauge reads a path it paces delivering, in bits a second
     /// (`ws::flight`); `None` on a path that is not paced.
     fn paced_bps(&self) -> Option<f64> {
@@ -1649,6 +1662,7 @@ impl DisplayLink {
     ) {
         let waited_ms = std::mem::take(&mut self.waiting_ms);
         self.waiting_stood_ms = 0.0;
+        self.left_out_bps = 0.0;
         if !input.capturing {
             if !self.backpressure_enabled {
                 debug!(target: "ws", "Backpressure LIFTED for '{display_id}' (video pipeline is not active).");
@@ -1698,6 +1712,8 @@ impl DisplayLink {
         self.waiting_ms = (effects.waiting_frames() + effects.left_out_frames()) as f64
             / client_fps.max(1.0)
             * 1000.0;
+        self.left_out_bps =
+            effects.left_out_bytes() as f64 * 8.0 / (2.0 * input.interval_s.max(f64::EPSILON));
         self.paced_bps = effects.paced_bps();
         self.path_known = effects.path_known();
         self.page_heard_at = effects.heard_at();
@@ -3383,6 +3399,61 @@ mod tests {
         s.state.path_known.holds_to_bps = None;
         s.flat(20.0, t, 30.0, Some(4000.0));
         assert!(s.current() > 2000.0, "{:?}", s.rates());
+    }
+
+    #[test]
+    fn a_quiet_streams_cut_is_taken_back_though_no_more_comes_through_after() {
+        // A still desktop's 300 kbit/s come through while the round trips rise behind a held
+        // segment. Cut to less than that, it can send no more to say the path has room.
+        let mut s = Steer::new();
+        let t = s.run(&|_| 20.0, 0.0, 10.0, plan(300.0, 300.0, 1));
+        let rises = |at: f64| 20.0 + 1500.0 * (at - t - 0.3).max(0.0);
+        let t = s.run(&rises, t, 0.5, plan(300.0, 300.0, 1));
+        let cut = s.current();
+        assert!(cut < 300.0, "{:?}", s.rates());
+        s.run(&|_| 20.0, t, 0.5, plan(cut, cut, 1));
+        assert_eq!(s.current(), 4000.0, "{:?}", s.rates());
+    }
+
+    #[test]
+    fn the_cut_of_a_stream_the_relay_leaves_out_is_not_taken_back() {
+        // The same target as below where the writer paces the path: only what it has room for is
+        // sent, and what the relay left out says what the stream asks.
+        for (left_out_bps, back) in [(7_000_000.0, false), (0.0, true)] {
+            let mut s = Steer::new();
+            s.target = 10_000.0;
+            s.state.link_kbps = Some(10_000.0);
+            let t = s.run(&|_| 20.0, 0.0, 10.0, plan(3000.0, 3000.0, 1));
+            s.state.left_out_bps = left_out_bps;
+            let rises = |at: f64| 20.0 + 1500.0 * (at - t - 0.3).max(0.0);
+            let t = s.run(&rises, t, 0.5, plan(3000.0, 3000.0, 1));
+            let cut = s.current();
+            assert!(cut < 3000.0, "{:?}", s.rates());
+            s.state.left_out_bps = 0.0;
+            s.run(&|_| 20.0, t, 0.5, plan(cut, cut, 1));
+            assert_eq!(s.current() == 10_000.0, back, "{:?}", s.rates());
+        }
+    }
+
+    #[test]
+    fn the_cut_of_a_target_far_past_a_full_path_is_not_taken_back() {
+        // A target of 10000 on a path of 3000: what comes through is little of the target, as a
+        // quiet stream's is. They rise behind it, and are at the floor once the cut is in.
+        let mut s = Steer::new();
+        s.target = 10_000.0;
+        s.state.link_kbps = Some(10_000.0);
+        let t = s.run(&|_| 20.0, 0.0, 10.0, plan(3000.0, 3000.0, 1));
+        s.state.link_kbps = Some(10_000.0);
+        let t = s.run(
+            &|at| 20.0 + 300.0 * (at - t),
+            t,
+            0.5,
+            plan(10_000.0, 3000.0, 1),
+        );
+        let cut = s.current();
+        assert!(cut < 3000.0, "{:?}", s.rates());
+        s.run(&|_| 20.0, t, 0.5, plan(cut, cut, 1));
+        assert!(s.current() < 4000.0, "{:?}", s.rates());
     }
 
     #[test]

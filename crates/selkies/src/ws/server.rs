@@ -4226,6 +4226,9 @@ impl WsService {
         let left_out = relay.as_ref().map_or(0, |relay| {
             relay.left_out_frames(2.0 * self.timings.backpressure_check_s)
         });
+        let left_out_bytes = relay.as_ref().map_or(0, |relay| {
+            relay.left_out_bytes(2.0 * self.timings.backpressure_check_s)
+        });
         let mut effects = CheckEffects {
             display: display_id,
             capture: capture.clone(),
@@ -4233,6 +4236,7 @@ impl WsService {
             client: client.clone(),
             waiting,
             left_out,
+            left_out_bytes,
             paced_bps: client.as_ref().and_then(|c| c.paced_bps()),
             path_known: client
                 .as_ref()
@@ -6007,6 +6011,7 @@ struct CheckEffects<'a> {
     /// is locked.
     waiting: usize,
     left_out: usize,
+    left_out_bytes: usize,
     paced_bps: Option<f64>,
     path_known: PathKnown,
     held_back: f64,
@@ -6070,6 +6075,10 @@ impl GateEffects for CheckEffects<'_> {
 
     fn left_out_frames(&self) -> usize {
         self.left_out
+    }
+
+    fn left_out_bytes(&self) -> usize {
+        self.left_out_bytes
     }
 
     fn paced_bps(&self) -> Option<f64> {
