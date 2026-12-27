@@ -418,18 +418,26 @@ fn typed(vk: u8, held: &[VIRTUAL_KEY], hkl: HKL) -> (i32, u16) {
     (count, text[0])
 }
 
-/// Read the current layout's keys without promising XKB behavior that Windows
-/// does not share. Only the unshifted and Shifted columns are advertised, so
-/// Ctrl+Alt combinations become Unicode input rather than accidental chords.
+/// Read a layout's keys without promising XKB behavior that Windows does not share. What AltGr adds
+/// is read only where the layout has it: Ctrl+Alt is a chord under any other.
 fn read_layout(tag: usize) -> Layout {
     let hkl = HKL(tag as *mut std::ffi::c_void);
+    let altgr = windows_keys::has_altgr(|vk| typed(vk, &[VK_CONTROL, VK_MENU], hkl));
     let mut result = Layout {
         tag,
-        altgr: windows_keys::has_altgr(|vk| typed(vk, &[VK_CONTROL, VK_MENU], hkl)),
+        altgr,
         ..Default::default()
     };
-    let characters = |vk, shift| typed(vk, &[VK_SHIFT][..usize::from(shift)], hkl);
-    for (vk, characters) in windows_keys::read_characters(characters) {
+    let characters = |vk, shift, altgr| {
+        let held: &[VIRTUAL_KEY] = match (shift, altgr) {
+            (false, false) => &[],
+            (true, false) => &[VK_SHIFT],
+            (false, true) => &[VK_CONTROL, VK_MENU],
+            (true, true) => &[VK_CONTROL, VK_MENU, VK_SHIFT],
+        };
+        typed(vk, held, hkl)
+    };
+    for (vk, characters) in windows_keys::read_characters(altgr, characters) {
         result.syms.insert(vk, characters);
         result.native.insert(vk);
     }
@@ -443,6 +451,8 @@ fn read_layout(tag: usize) -> Layout {
 struct Pressed {
     /// What releases it; `None` for a key injected whole as it was pressed.
     release: Option<Event>,
+    /// Windows makes it a Control and an Alt, and lets go of the left Control key as it goes up.
+    altgr: bool,
     /// The layout it was pressed under, and the keysyms it had there.
     tag: usize,
     symbols: Vec<u32>,
@@ -459,10 +469,16 @@ pub struct X11Link {
     /// The helper takes the input, as of the last flush.
     helped: AtomicBool,
     closed: AtomicBool,
+    /// Nothing is injected: the queue keeps it.
+    #[cfg(test)]
+    keeps: AtomicBool,
 }
 
+/// The left Control key's number.
+const LEFT_CONTROL: u8 = 0xa2;
+
 /// The Control, Alt, and Windows keys, which make a shortcut of the key pressed with them.
-const CHORD_KEYS: [u8; 6] = [0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
+const CHORD_KEYS: [u8; 6] = [LEFT_CONTROL, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
 
 impl X11Link {
     /// Start with the foreground window's layout and DPI-aware physical pixels.
@@ -475,6 +491,8 @@ impl X11Link {
             moves: AtomicU64::new(INPUT_MOVES.load(Ordering::Acquire)),
             helped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            keeps: AtomicBool::new(false),
         })
     }
 
@@ -523,6 +541,10 @@ impl X11Link {
     }
 
     fn flush_inputs(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self.keeps.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let moves = INPUT_MOVES.load(Ordering::Acquire);
         let moved = self.moves.swap(moves, Ordering::AcqRel) != moves
             || self.helped.load(Ordering::Relaxed) != client::up();
@@ -802,6 +824,11 @@ impl XLink for X11Link {
             if let Some(release) = key.release {
                 self.enqueue(release);
             }
+            // A Control the client holds goes on.
+            if key.altgr && pressed.contains_key(&LEFT_CONTROL) {
+                let layout = HKL(key.tag as *mut std::ffi::c_void);
+                self.enqueue(key_press(LEFT_CONTROL, layout));
+            }
             return;
         }
         drop(pressed);
@@ -843,6 +870,8 @@ impl XLink for X11Link {
         }
         let key = Pressed {
             release,
+            altgr: layout.altgr
+                && code.is_some_and(|code| [0xa5, windows_keys::ALTGR].contains(&code)),
             tag: layout.tag,
             symbols,
         };
@@ -1018,6 +1047,7 @@ impl XPointerReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::x11_keyboard::XTestKeyboard;
 
     #[test]
     fn absolute_motion_targets_every_native_pixel_without_a_one_pixel_bias() {
@@ -1118,6 +1148,144 @@ mod tests {
             let expected = [true, false].map(|down| (0xa5, true, down));
             let expected = if presses { &expected[..] } else { &[] };
             assert_eq!(queued_keys(&link), expected, "{keysym:#x}, AltGr {altgr}");
+        }
+    }
+
+    /// The shim over a link that keeps what it is told, whose layout has `@` with Shift on the 2 key,
+    /// or with AltGr on the Q.
+    fn shim(altgr: bool) -> XTestKeyboard<X11Link> {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        link.keeps.store(true, Ordering::Relaxed);
+        let mut layout = link.layout.lock().unwrap();
+        layout.altgr = altgr;
+        let (at, void) = (u32::from(b'@'), 0x00ff_ffff);
+        layout.syms.retain(|_, row| !row.contains(&at));
+        let rows = if altgr {
+            [(b'2', [0x32, 0x22, 0]), (b'Q', [0x71, 0x51, at])]
+        } else {
+            [(b'2', [0x32, at, void]), (b'Q', [0x71, 0x51, void])]
+        };
+        for (vk, row) in rows {
+            layout.syms.insert(vk, row.to_vec());
+            layout.native.insert(vk);
+        }
+        drop(layout);
+        XTestKeyboard::new(link)
+    }
+
+    /// What Windows is told as a page with a German keyboard types `a`, the character of `sign` with
+    /// AltGr down, and `b`.
+    fn between_a_and_b(altgr: bool, sign: u32) -> Vec<Event> {
+        const ALTGR: u32 = 0xfe03;
+        let mut keyboard = shim(altgr);
+        let altgr = keyboard.link().keysym_to_keycode(ALTGR);
+        for keysym in [u32::from(b'a'), sign, u32::from(b'b')] {
+            let level = keysym == sign;
+            if level {
+                keyboard.link().fake_key(altgr, true);
+            }
+            let held = [ALTGR];
+            keyboard
+                .press(keysym, true, &held[..usize::from(level)])
+                .unwrap();
+            keyboard.release(keysym).unwrap();
+            if level {
+                keyboard.link().fake_key(altgr, false);
+            }
+        }
+        let events = queued(keyboard.link());
+        let letter = |events: &[Event], letter| {
+            assert!(
+                matches!(events, [Event::Key { vk: a, down: true, .. }, Event::Key { vk: b, down: false, .. }]
+                    if (*a, *b) == (letter, letter)),
+                "{events:?}"
+            );
+        };
+        let (a, rest) = events.split_at(2);
+        let (sign, b) = rest.split_at(rest.len() - 2);
+        letter(a, b'A');
+        letter(b, b'B');
+        sign.to_vec()
+    }
+
+    /// `(virtual key, down)` of key events.
+    fn keys(events: &[Event]) -> Vec<(u8, bool)> {
+        events
+            .iter()
+            .map(|event| match event {
+                Event::Key { vk, down, .. } => (*vk, *down),
+                other => panic!("a key event, not {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The key that has it is pressed with what that layout wants, and no Alt goes down and up alone
+    /// before it, which would open the window's menu.
+    #[test]
+    fn a_character_typed_with_altgr_is_the_key_of_the_hosts_layout() {
+        let at = u32::from(b'@');
+        assert_eq!(
+            keys(&between_a_and_b(false, at)),
+            [(0xa0, true), (b'2', true), (b'2', false), (0xa0, false)]
+        );
+        assert_eq!(
+            keys(&between_a_and_b(true, at)),
+            [(0xa5, true), (b'Q', true), (b'Q', false), (0xa5, false)]
+        );
+    }
+
+    #[test]
+    fn a_character_typed_with_altgr_that_the_layout_lacks_is_text() {
+        // The Vietnamese dong, which neither layout has.
+        let text = [true, false].map(|down| Event::Unicode { unit: 0x20ab, down });
+        assert_eq!(between_a_and_b(false, 0x0100_20ab), text);
+        let events = between_a_and_b(true, 0x0100_20ab);
+        let lifted = events.iter().position(|event| *event == text[0]).unwrap();
+        assert_eq!(events[lifted..lifted + 2], text);
+        assert_eq!(keys(&events[..lifted]), [(0xa5, true), (0xa5, false)]);
+    }
+
+    /// The layouts Windows brings, read by its own call: a German one and a US one.
+    #[test]
+    fn what_altgr_types_is_read_from_the_layouts_of_windows() {
+        let read = |name| {
+            // SAFETY: the layout is this process's alone, and is let go of once it is read.
+            unsafe {
+                let hkl = LoadKeyboardLayoutW(name, KLF_NOTELLSHELL).expect("a layout");
+                let layout = read_layout(hkl.0 as usize);
+                let _ = UnloadKeyboardLayout(hkl);
+                layout
+            }
+        };
+        let german = read(windows::core::w!("00000407"));
+        let us = read(windows::core::w!("00000409"));
+        if german.syms.get(&0xba) == us.syms.get(&0xba) {
+            eprintln!("skipped: every layout is the same one here, as Wine has it");
+            return;
+        }
+        assert!(german.altgr);
+        for (keysym, vk) in [(0x40, b'Q'), (0x20ac, b'E'), (0x7b, b'7'), (0x5c, 0xdb)] {
+            let row = german.syms.get(&vk).expect("a key with characters");
+            assert_eq!(row[2], keysym, "{keysym:#x}: {row:x?}");
+            assert_eq!(windows_keys::key_with(&german.syms, keysym), Some(vk));
+        }
+        assert!(!us.altgr);
+        assert_eq!(us.syms[&b'Q'][..2], [0x71, 0x51]);
+        assert_eq!(windows_keys::key_with(&us.syms, 0x40), Some(b'2'));
+        assert_eq!(windows_keys::key_with(&us.syms, 0x20ac), None);
+    }
+
+    /// Windows lets go of the left Control key with AltGr.
+    #[test]
+    fn a_control_held_through_altgr_stays_down() {
+        for (altgr, again) in [(true, &[(0xa2, true)][..]), (false, &[])] {
+            let link = X11Link::connect(None).expect("Windows input connection");
+            link.layout.lock().unwrap().altgr = altgr;
+            for (key, down) in [(0xa2, true), (0xa5, true), (0xa5, false)] {
+                link.fake_key(key, down);
+            }
+            let pressed = [(0xa2, true), (0xa5, true), (0xa5, false)];
+            assert_eq!(keys(&queued(&link)), [&pressed, again].concat());
         }
     }
 

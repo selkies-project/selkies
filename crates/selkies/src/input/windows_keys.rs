@@ -226,33 +226,48 @@ pub fn on_keypad(vk: u8) -> bool {
     (0x60..=0x6f).contains(&vk)
 }
 
-/// The characters of a layout's keys, by virtual key: without and with Shift, and 0 where a key
-/// gives none by itself there. `typed` answers for a key, with Shift where true, what
-/// `ToUnicodeEx` does: how many characters, less than none for a dead key, and the first.
+/// The characters of a layout's keys, by virtual key: without and with Shift, then the two again
+/// with AltGr where the layout has it (`altgr`), and 0 where a key gives none by itself there.
+/// `typed` answers for a key, with Shift and with AltGr where true, what `ToUnicodeEx` does: how
+/// many characters, less than none for a dead key, and the first.
 ///
 /// They are the keysyms the page names the characters by, whose numbers are other ones outside
 /// Latin-1: X's Arabic heh has the number of the Hebrew qof in Unicode. [`VOID_SYMBOL`] stands
-/// behind the two, or a key with one character would look like a bind of the keyboard shim's, which
+/// behind them, or a key with one character would look like a bind of the keyboard shim's, which
 /// has its character on every level, and be bound over.
 ///
 /// A dead key keeps its place, or the character beside it would be pressed without its Shift: the
 /// Swiss German `!` is Shift and a key that is dead by itself. The keypad's characters are left
 /// out ([`on_keypad`]).
 pub fn read_characters(
-    mut typed: impl FnMut(u8, bool) -> (i32, u16),
+    altgr: bool,
+    mut typed: impl FnMut(u8, bool, bool) -> (i32, u16),
 ) -> impl Iterator<Item = (u8, Vec<u32>)> {
+    const LEVELS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+    let levels = &LEVELS[..if altgr { 4 } else { 2 }];
     (8u8..=255)
         .filter(|vk| !on_keypad(*vk))
         .filter_map(move |vk| {
-            let characters = [false, true].map(|shift| match typed(vk, shift) {
-                (1, character) => {
-                    char::from_u32(u32::from(character)).map_or(0, character_to_layout_keysym)
-                }
-                _ => 0,
-            });
-            let [plain, shifted] = characters;
-            (characters != [0, 0]).then(|| (vk, vec![plain, shifted, VOID_SYMBOL]))
+            let mut row: Vec<u32> = levels
+                .iter()
+                .map(|(shift, altgr)| match typed(vk, *shift, *altgr) {
+                    // With AltGr down a key may give the control character of its Ctrl chord.
+                    (1, character) if !altgr || !is_control(character) => {
+                        char::from_u32(u32::from(character)).map_or(0, character_to_layout_keysym)
+                    }
+                    _ => 0,
+                })
+                .collect();
+            row.iter().any(|keysym| *keysym != 0).then(|| {
+                row.push(VOID_SYMBOL);
+                (vk, row)
+            })
         })
+}
+
+/// Whether a character is none a person reads.
+fn is_control(character: u16) -> bool {
+    char::from_u32(u32::from(character)).is_some_and(char::is_control)
 }
 
 /// Whether a layout has AltGr: a key gives a character with Control and Alt, or is dead. `typed`
@@ -265,7 +280,8 @@ pub fn has_altgr(mut typed: impl FnMut(u8) -> (i32, u16)) -> bool {
     })
 }
 
-/// The key that has `keysym`, one that has it without Shift before one that needs it.
+/// The key that has `keysym`: one that has it by itself before one that needs Shift, and that before
+/// one that needs AltGr.
 pub fn key_with(symbols: &HashMap<u8, Vec<u32>>, keysym: u32) -> Option<u8> {
     symbols
         .iter()
@@ -531,6 +547,43 @@ mod tests {
         (0xe2, '<', '>'),
     ];
 
+    /// What the keys of a layout give with AltGr: virtual key, and the character without and with
+    /// Shift. A space is none.
+    const GERMAN_ALTGR: Table = &[
+        (0x32, '²', ' '),
+        (0x33, '³', ' '),
+        (0x37, '{', ' '),
+        (0x38, '[', ' '),
+        (0x39, ']', ' '),
+        (0x30, '}', ' '),
+        (b'E', '€', ' '),
+        (b'M', 'µ', ' '),
+        (b'Q', '@', ' '),
+        (0xbb, '~', ' '),
+        (0xdb, '\\', 'ẞ'),
+        (0xe2, '|', ' '),
+    ];
+
+    /// What `ToUnicodeEx` answers for a key with AltGr, one whose Ctrl chord has a control
+    /// character among them.
+    fn typed_with_altgr(table: Table, vk: u8, shift: bool) -> (i32, u16) {
+        if vk == 0x08 {
+            return (1, 0x7f);
+        }
+        let character =
+            table
+                .iter()
+                .find(|(key, ..)| *key == vk)
+                .map_or(
+                    ' ',
+                    |(_, plain, shifted)| if shift { *shifted } else { *plain },
+                );
+        match character {
+            ' ' => (0, 0),
+            character => (1, character as u16),
+        }
+    }
+
     /// What `ToUnicodeEx` answers for a key of `table`, whose letters and keypad are every
     /// layout's.
     fn typed(table: Table, vk: u8, shift: bool) -> (i32, u16) {
@@ -552,8 +605,22 @@ mod tests {
 
     /// The keyboard shim over `table`, as the link gives it the layout.
     fn keyboard(table: Table) -> XTestKeyboard<FakeLink> {
-        let mut rows: HashMap<u8, Vec<u32>> =
-            read_characters(|vk, shift| typed(table, vk, shift)).collect();
+        shim(read_characters(false, |vk, shift, _| typed(table, vk, shift)).collect())
+    }
+
+    /// The same over a German layout with its AltGr.
+    fn german_keyboard() -> XTestKeyboard<FakeLink> {
+        let rows = read_characters(true, |vk, shift, altgr| {
+            if altgr {
+                typed_with_altgr(GERMAN_ALTGR, vk, shift)
+            } else {
+                typed(GERMAN, vk, shift)
+            }
+        });
+        shim(rows.collect())
+    }
+
+    fn shim(mut rows: HashMap<u8, Vec<u32>>) -> XTestKeyboard<FakeLink> {
         for (keysym, code) in named() {
             rows.entry(code).or_insert_with(|| vec![keysym, keysym]);
         }
@@ -644,11 +711,32 @@ mod tests {
         assert!(!keyboard.layout_carries(0x05e7), "the Arabic heh");
     }
 
+    /// A character a layout has with AltGr is its key with AltGr, and one it has without is that.
+    #[test]
+    fn a_character_behind_altgr_is_pressed_with_altgr() {
+        let mut keyboard = german_keyboard();
+        let shift = 0xa0;
+        for (character, vk, mods) in [
+            ('@', b'Q', &[ALTGR][..]),
+            ('€', b'E', &[ALTGR]),
+            ('\\', 0xdb, &[ALTGR]),
+            ('ẞ', 0xdb, &[shift, ALTGR]),
+            ('q', b'Q', &[]),
+            ('?', 0xdb, &[shift]),
+        ] {
+            let keysym = character_to_layout_keysym(character);
+            let (code, pressed, _) = keyboard.resolve(keysym).unwrap();
+            assert_eq!((code, &pressed[..]), (vk, mods), "{character}");
+        }
+        let rows = keyboard.link().map.lock().unwrap();
+        assert_eq!(rows.get(&0x08), Some(&vec![0xff08, 0xff08]), "Backspace");
+    }
+
     /// A dead key by itself is no character, so what it would add is typed as text.
     #[test]
     fn a_character_of_a_dead_key_is_no_key_of_the_layout() {
         for (character, table) in [('^', GERMAN), ('´', GERMAN), ('¨', FRENCH), ('^', FRENCH)] {
-            let rows = read_characters(|vk, shift| typed(table, vk, shift)).collect();
+            let rows = read_characters(false, |vk, shift, _| typed(table, vk, shift)).collect();
             assert_eq!(key_with(&rows, u32::from(character)), None, "{character}");
         }
     }
