@@ -127,7 +127,17 @@ fn main() -> ExitCode {
     selkies::log::configure(false);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     selkies::server::configure_video_allocations();
-    let resolved = Settings::parse(&args, &|name| std::env::var(name).ok());
+    let resolve = || Settings::parse(&args, &|name| std::env::var(name).ok());
+    #[cfg(windows)]
+    let from_explorer = args.is_empty() && selkies::server::owns_console();
+    #[cfg(windows)]
+    let resolved = if from_explorer {
+        selkies::commands::service::from_explorer(resolve)
+    } else {
+        resolve()
+    };
+    #[cfg(not(windows))]
+    let resolved = resolve();
     selkies::log::configure(resolved.debug().on);
     for token in &resolved.unknown_args {
         if token.starts_with('-') {
@@ -159,6 +169,10 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             error!(target: "main", "Error in main: {e}");
+            #[cfg(windows)]
+            if from_explorer {
+                selkies::server::hold_window();
+            }
             ExitCode::FAILURE
         }
     }

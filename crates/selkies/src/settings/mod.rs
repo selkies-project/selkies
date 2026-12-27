@@ -674,6 +674,8 @@ fn default_text(def: &SettingDef, env: &dyn Fn(&str) -> Option<String>) -> Strin
         "https_cert" | "https_key" | "audio_device_name" => return String::new(),
         "rtc_config_json" => "rtc.json",
         "app_ready_file" => "appready",
+        // What `selkies service password` makes.
+        "basic_auth_password_file" => "password.txt",
         "webrtc_statistics_dir" => "statistics",
         // The switches whose networks Windows translates: Hyper-V's, WSL's, and that of containers.
         "webrtc_ignore_interfaces" => {
@@ -955,7 +957,7 @@ impl Settings {
     /// was given directly, marking it given so the credential check passes. The file's trailing
     /// newline is dropped, as an editor or `echo` leaves one; an unreadable or empty file, and
     /// one [`read_secret`] refuses, leaves the password unset and says why, naming the file and never
-    /// its content.
+    /// its content. The default's, where there is one, need not be there.
     fn read_password_file(&mut self) {
         let path = self
             .str_value("basic_auth_password_file")
@@ -974,6 +976,9 @@ impl Settings {
                 self.set_str("basic_auth_password", password);
                 self.overridden.insert("basic_auth_password");
             }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !self.overridden.contains("basic_auth_password_file") => {}
             Err(e) => {
                 error!(target: "settings", "Could not read the basic-auth password file {path}: {e}.");
             }
@@ -2470,6 +2475,23 @@ mod tests {
         );
         assert!(!missing.was_provided("basic_auth_password"));
         assert_eq!(missing.basic_auth_password(), "");
+    }
+
+    /// A server started by hand takes the password `selkies service password` keeps.
+    #[cfg(windows)]
+    #[test]
+    fn the_password_that_is_kept_for_the_user_is_the_default() {
+        let local = tempfile::tempdir().unwrap();
+        let env = [("LOCALAPPDATA", local.path().to_str().unwrap())];
+        assert!(!parse(&[], &env).was_provided("basic_auth_password"));
+        let dir = local.path().join("Selkies");
+        std::fs::create_dir(&dir).unwrap();
+        let mut file = selkies_winsec::files::create_private(&dir.join("password.txt")).unwrap();
+        std::io::Write::write_all(&mut file, b"kept").unwrap();
+        drop(file);
+        assert_eq!(parse(&[], &env).basic_auth_password(), "kept");
+        let direct = parse(&["--basic-auth-password=given"], &env);
+        assert_eq!(direct.basic_auth_password(), "given");
     }
 
     /// What a folder in Program Files passes on to a file made in it.

@@ -178,6 +178,26 @@ pub fn main(args: &[String], prog: &str) -> i32 {
     }
 }
 
+/// The settings of a server that Explorer started, resolved by `resolve`: a password is asked for
+/// where none is set, and the window says where the page is.
+pub fn from_explorer(resolve: impl Fn() -> Settings) -> Settings {
+    let mut settings = resolve();
+    if crate::http::lacks_password(&settings) {
+        match password::first() {
+            Ok(()) => settings = resolve(),
+            Err(error) => println!("\nNo password is set: {error}."),
+        }
+    }
+    if !crate::http::lacks_password(&settings) {
+        println!(
+            "Open {} in a browser on this computer and sign in as {}. Closing this window ends the server.",
+            crate::http::local_page(&settings),
+            settings.basic_auth_user()
+        );
+    }
+    settings
+}
+
 /// What `error` means to whoever asked for `what`.
 fn explain(what: &str, error: Error) -> String {
     let is = |known: WIN32_ERROR| error.code() == known.to_hresult();

@@ -1675,7 +1675,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "basic_auth_password_file",
         kind: Kind::Str,
         default: "",
-        help: "File holding the basic-authentication password, read once at startup with its trailing newline dropped, so the password is in neither the environment nor the command line (a container secret, a systemd credential, a file of the user's own mode 0600). On Windows a file another account may read is refused. A password given directly through --basic-auth-password or its variables takes precedence; a file that cannot be read leaves the password unset, so the server will not start with basic authentication enabled.",
+        help: "File holding the basic-authentication password, read once at startup with its trailing newline dropped, so the password is in neither the environment nor the command line (a container secret, a systemd credential, a file of the user's own mode 0600). On Windows a file another account may read is refused, and the default is %LOCALAPPDATA%\\Selkies\\password.txt, which `selkies service password` makes. A password given directly through --basic-auth-password or its variables takes precedence; a file that cannot be read leaves the password unset, so the server will not start with basic authentication enabled.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

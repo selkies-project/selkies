@@ -287,6 +287,11 @@ impl ConfigError {
     }
 }
 
+/// Whether the login is on and nobody has chosen its password.
+pub fn lacks_password(s: &Settings) -> bool {
+    s.enable_basic_auth().on && !s.was_provided("basic_auth_password")
+}
+
 /// Where a browser on this machine opens the page of a server with the settings `s`: on its HTTPS port
 /// where it has one, since a browser gives a page all its features there.
 pub fn local_page(s: &Settings) -> String {
@@ -309,7 +314,7 @@ pub fn local_page(s: &Settings) -> String {
 /// the server knows nothing of any image's placeholder. The refusal is logged at ERROR and
 /// returned, for the entry point to exit with.
 pub fn require_configured_credentials(s: &Settings) -> Result<(), ConfigError> {
-    if !s.enable_basic_auth().on || s.was_provided("basic_auth_password") {
+    if !lacks_password(s) {
         return Ok(());
     }
     let text = "Basic authentication is enabled but no password was set. Set one with \

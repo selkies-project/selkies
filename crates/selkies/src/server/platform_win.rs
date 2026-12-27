@@ -78,6 +78,20 @@ pub fn keep_log() {
     }
 }
 
+/// Whether the console this process writes to is its own, as where it was started from Explorer or a
+/// shortcut: its window closes with the process, whatever is still to be read in it.
+pub fn owns_console() -> bool {
+    use windows::Win32::System::Console::GetConsoleProcessList;
+    // SAFETY: the list is as long as said.
+    std::env::var_os(SUPERVISED).is_none() && unsafe { GetConsoleProcessList(&mut [0; 2]) } == 1
+}
+
+/// Leave the window of this process's own console open until somebody has read it.
+pub fn hold_window() {
+    println!("Press Enter to close this window.");
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
 /// Before the server serves: have what it starts end with it, however it ends, put back the display
 /// layout and the virtual monitor a server before it left behind, and turn to the service's helper for the secure desktop.
 pub fn prepare() {

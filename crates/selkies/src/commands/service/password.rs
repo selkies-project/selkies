@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 
 use selkies_winsec::files::{create_private, state_dir};
 use windows::Win32::System::Console::{
-    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
-    STD_INPUT_HANDLE, SetConsoleMode,
+    CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
 };
 
 use crate::http::local_page;
+use crate::server::{hold_window, owns_console};
 use crate::settings::{Settings, scan_args};
 
 /// The name of the file in the state directory.
@@ -32,21 +32,18 @@ pub(super) const FILE: &str = "password.txt";
 /// Ask for the password and keep it.
 pub(super) fn set() -> Result<String, String> {
     let done = ask().and_then(|password| {
-        let dir = state_dir().map_err(|error| format!("no folder for the password: {error}"))?;
-        let path = keep(&password, &dir)?;
+        let path = keep_own(&password)?;
         let service = super::installed_with();
         Ok(told(&path, service.as_deref(), &|name| {
             std::env::var(name).ok()
         }))
     });
-    // SAFETY: the list is as long as said.
-    if unsafe { GetConsoleProcessList(&mut [0; 2]) } == 1 {
+    if owns_console() {
         match &done {
             Ok(text) => println!("\nDone: {text}."),
             Err(error) => println!("\nNothing was changed: {error}."),
         }
-        println!("Press Enter to close this window.");
-        let _ = io::stdin().lock().read_line(&mut String::new());
+        hold_window();
     }
     done
 }
@@ -95,6 +92,18 @@ fn told(path: &Path, service: Option<&[String]>, env: &dyn Fn(&str) -> Option<St
 fn same_file(one: &Path, other: &Path) -> bool {
     one.as_os_str().to_string_lossy().to_lowercase()
         == other.as_os_str().to_string_lossy().to_lowercase()
+}
+
+/// Ask for the password of a server that was started from Explorer without one, and keep it.
+pub(super) fn first() -> Result<(), String> {
+    println!("Nobody has set a password for this server yet, and it does not start without one.");
+    ask().and_then(|password| keep_own(&password)).map(|_| ())
+}
+
+/// Keep `password` for this user's servers; the file it is in.
+fn keep_own(password: &str) -> Result<PathBuf, String> {
+    let dir = state_dir().map_err(|error| format!("no folder for the password: {error}"))?;
+    keep(password, &dir)
 }
 
 /// Write `password` to its file in `dir`, in the place of an earlier one.

@@ -90,12 +90,14 @@ The folder is fixed, because the service runs what is in it as SYSTEM. For the s
 
 A release also has the server as one file, `selkies-<version>-x86_64.exe`, which needs no installation. The commands below call it `selkies.exe`; an installed one is `"C:\Program Files\Selkies\selkies.exe"`.
 
+Open it, and it asks for a password the first time, says where the page is, and streams until you close its window. In a prompt:
+
 ```
 selkies.exe service password
-selkies.exe --port 8080 --basic-auth-password-file "%LOCALAPPDATA%\Selkies\password.txt"
+selkies.exe --port 8080
 ```
 
-The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it. The second answers browsers on the same computer; `--public --enable-https` opens it to others.
+The first asks for the password, without showing it, and keeps it where only you, SYSTEM, and the Administrators may read it: in `%LOCALAPPDATA%\Selkies\password.txt`, which the server reads unless you name another file (`--basic-auth-password-file`) or a password. The second answers browsers on the same computer; `--public --enable-https` opens it to others. A server that runs goes on with the password it started with.
 
 Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
 

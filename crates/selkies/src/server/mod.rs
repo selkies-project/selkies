@@ -32,7 +32,7 @@ pub mod stack;
 pub use platform::configure_video_allocations;
 pub use platform::shutdown_signal;
 #[cfg(windows)]
-pub use platform::{SUPERVISED, keep_log};
+pub use platform::{SUPERVISED, hold_window, keep_log, owns_console};
 
 use log::{info, warn};
 
