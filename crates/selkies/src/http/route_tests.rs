@@ -3222,6 +3222,7 @@ async fn an_upload_over_the_servers_own_tls_lands_whole() {
             );
             tls.write_all(head.as_bytes()).await.unwrap();
             tls.write_all(&body).await.unwrap();
+            tls.flush().await.unwrap();
             let mut reply = Vec::new();
             let _ = tls.read_to_end(&mut reply).await;
             String::from_utf8_lossy(&reply).into_owned()
