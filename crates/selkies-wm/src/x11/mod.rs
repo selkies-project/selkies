@@ -407,6 +407,10 @@ impl Drop for ManagerHandle {
     }
 }
 
+/// How often the server's time is read, a millisecond apart, for one later than the last focus:
+/// it counts in milliseconds.
+const FOCUS_READS: usize = 5;
+
 /// The focus transfer still awaiting confirmation from the X server.
 #[derive(Clone, Copy)]
 enum FocusHandoff {
@@ -447,6 +451,8 @@ pub struct Manager {
     deferred: VecDeque<XEvent>,
     /// The stamp of the last focus the manager set, `CurrentTime` before the first.
     focus_time: u32,
+    /// The button and the time of the press last replayed to a client, until its release.
+    replayed: Option<(u8, u32)>,
     focus: Option<WindowId>,
     focus_handoff: Option<FocusHandoff>,
     shell: Option<ShellSupervisor>,
@@ -749,6 +755,7 @@ impl Manager {
             deferred: VecDeque::new(),
             popups: Vec::new(),
             focus_time: x11rb::CURRENT_TIME,
+            replayed: None,
             focus: None,
             focus_handoff: None,
             shell: None,
@@ -2117,25 +2124,31 @@ impl Manager {
 
     /// Focus a window, or the pointer's root for none, stamped with the time of the input event
     /// that caused it or, where none did (a window mapping, an activation from elsewhere), the
-    /// server's time, and never older than the manager's last focus, which an input event
-    /// handled after a later read of the server's time would be. The server ignores a
+    /// server's time, and always later than the manager's last focus, which an input event
+    /// handled after a later read of the server's time is not. The server ignores a
     /// `SetInputFocus` stamped before its last focus change, which a client's own moves on (GTK
     /// answers `WM_TAKE_FOCUS` with one), so an older stamp leaves the input focus where it was
-    /// while `_NET_ACTIVE_WINDOW` names the new window.
+    /// while `_NET_ACTIVE_WINDOW` names the new window, and one as old lets the last window's
+    /// client, answering late, take the focus back.
     fn set_focus(&mut self, id: Option<WindowId>) {
-        let time = match self.event_time {
+        let mut time = match self.event_time {
             x11rb::CURRENT_TIME => self.server_time(),
             time => time,
         };
         // X timestamps wrap; the later of two is the one less than half the range ahead.
-        let time = if self.focus_time != x11rb::CURRENT_TIME
-            && self.focus_time.wrapping_sub(time).cast_signed() > 0
-        {
-            self.focus_time
-        } else {
-            time
-        };
-        self.focus_time = time;
+        let last = self.focus_time;
+        let later = |time: u32| last == x11rb::CURRENT_TIME || time.wrapping_sub(last).cast_signed() > 0;
+        for _ in 0..FOCUS_READS {
+            if later(time) {
+                break;
+            }
+            time = self.server_time();
+            if !later(time) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.focus_time = if later(time) { time } else { last };
+        let time = self.focus_time;
         self.focus_handoff = None;
         match id.and_then(|id| self.by_id.get(&id).copied()) {
             Some(window) => {
@@ -2521,6 +2534,24 @@ impl Manager {
     ) {
         let under = self.under_at(event, child);
         let on_client = self.clients.contains_key(&event);
+        // A press replayed to a client that takes none climbs to its frame, with its release. It
+        // was handled already, and what came between would be undone by it: the window a click had
+        // activated would lose the focus to the one clicked.
+        if !on_client
+            && let Some((button, at)) = self.replayed
+            && button == detail
+        {
+            if !pressed {
+                self.replayed = None;
+                return;
+            }
+            if at == time {
+                return;
+            }
+        }
+        if pressed {
+            self.replayed = None;
+        }
         let kind = match detail {
             1 => PointerKind::Button {
                 button: BTN_LEFT,
@@ -2574,6 +2605,9 @@ impl Manager {
                 Verdict::Consumed => xproto::Allow::ASYNC_POINTER,
             };
             let _ = self.conn.allow_events(mode, time);
+            if verdict == Verdict::Pass {
+                self.replayed = Some((detail, time));
+            }
             if verdict == Verdict::Pass
                 && let PointerKind::Button { button, .. } = kind
             {

@@ -539,6 +539,63 @@ fn a_window_made_active_holds_the_input_focus() {
     manager.stop();
 }
 
+/// A click on a window that takes no buttons, which climb to its frame, and behind it another
+/// window's activation, as a launcher sends one: the manager has read both before it answers the
+/// click, and the window activated last keeps the focus.
+#[test]
+fn a_window_activated_behind_a_click_keeps_the_focus() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let first = client.map("first", WIDTH - 40, HEIGHT - 80);
+    client.holds_focus(first, "the first window, mapped");
+    let second = client.map("second", 400, 300);
+    client.holds_focus(second, "the second window, mapped");
+    for _ in 0..5 {
+        let spot = client.uncovered(first, second);
+        client.click(spot.0, spot.1);
+        client.activate(second);
+        // Long enough for the click's replay to have climbed.
+        client.until(Duration::from_millis(300), |_| false);
+        client.holds_focus(second, "the second window, activated behind a click");
+    }
+    manager.stop();
+}
+
+/// A program slow to answer the offer of the focus answers once the focus has gone on to another
+/// program's window, by a click made before its own window was there.
+#[test]
+fn a_late_answer_takes_no_focus_back() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let slow = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let first = client.map("first", 400, 300);
+    client.holds_focus(first, "the first window, mapped");
+    let (x, y, _, _) = client.frame(first);
+    let at = ((x + 600) as i16 % 800, (y + 400) as i16 % 600);
+    for turn in 0..5 {
+        let late = slow.map_unflushed("late", Some(at), 160, 120);
+        slow.click(x + 200, y + 200);
+        let offered = slow.focus_offer(late);
+        client.holds_focus(first, "the first window, clicked behind a mapping");
+        slow.conn
+            .set_input_focus(InputFocus::PARENT, late, offered)
+            .expect("the late answer");
+        slow.conn.sync().expect("answered");
+        assert_eq!(client.active(), Some(first), "turn {turn}");
+        assert_eq!(
+            client.input_focus(),
+            first,
+            "the late answer took the focus, turn {turn}"
+        );
+        slow.conn.destroy_window(late).expect("destroy");
+        slow.conn.flush().expect("flush");
+        client.holds_focus(first, "the first window, after the other went");
+    }
+    manager.stop();
+}
+
 /// Recover the frame's position at its first map from the root's ordered events. Querying
 /// its geometry after the map would also pass if the manager moved an already visible frame.
 fn first_frame_origin(observer: &RustConnection, frame: Window) -> (i16, i16) {
