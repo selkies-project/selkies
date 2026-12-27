@@ -316,13 +316,13 @@ impl AudioEngine {
         } else {
             self.period
         };
-        let (ear, level) = (&self.ear, &self.level);
+        let (ear, level) = (self.ear.clone(), Arc::clone(&self.level));
         // One that is picked and does not open is stood in for by the system's own.
         let output = &mut self.output;
-        let tried = output.tend(&known.outputs, &known.selected_output, now, |id| {
-            let opened = output_of(id, channels, period, ear, level);
+        let tried = output.tend(&known.outputs, &known.selected_output, now, move |id| {
+            let opened = output_of(id, channels, period, &ear, &level);
             if id.is_some() {
-                opened.or_else(|_| output_of(None, channels, period, ear, level))
+                opened.or_else(|_| output_of(None, channels, period, &ear, &level))
             } else {
                 opened
             }
@@ -344,10 +344,11 @@ impl AudioEngine {
         }
         if let Some(mic) = &self.mic_tx {
             let picked = &known.selected_input;
-            let tried = self.input.tend(&known.inputs, picked, now, |id| {
+            let mic = mic.clone();
+            let tried = self.input.tend(&known.inputs, picked, now, move |id| {
                 let opened = input_of(id, mic.clone());
                 if id.is_some() {
-                    opened.or_else(|_| input_of(None, mic.clone()))
+                    opened.or_else(|_| input_of(None, mic))
                 } else {
                     opened
                 }

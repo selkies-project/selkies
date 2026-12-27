@@ -19,12 +19,16 @@ use cpal::{Device, ErrorKind};
 use parking_lot::Mutex;
 use selkies_ui::state::{AudioDeviceEntry, AudioDevicesState};
 
+use crate::sound_aside::{Aside, Making};
+
 /// How often the devices are looked for.
 const LOOK: Duration = Duration::from_secs(2);
 /// How long after a device was opened or did not open one is tried again.
 const AGAIN: Duration = Duration::from_secs(1);
 /// How long a device may take nothing before it is held to be gone: not every one says so.
 const STILL: Duration = Duration::from_secs(2);
+/// How long one may take to open before the user is told.
+const SLOW: Duration = Duration::from_secs(5);
 /// How long it may say nothing but errors: one may be as it begins, before its delay is known.
 const FAILS: Duration = Duration::from_millis(200);
 /// So many times within so long it may run dry, before more is to be asked for at a time.
@@ -111,14 +115,29 @@ impl Alive {
 }
 
 /// The device in use, `S` being what holds it open.
-pub struct InUse<S> {
+pub struct InUse<S: Send + 'static> {
     open: Option<Open<S>>,
+    opening: Option<Opening<S>>,
     /// When one is tried again.
     again: Option<Instant>,
+    aside: Aside,
 }
 
+/// A device that is being opened.
+struct Opening<S> {
+    made: Making<Opened<S>>,
+    since: Instant,
+    is_slow: bool,
+    /// Whether it is in the place of one that ran dry.
+    was_dry: bool,
+    asked: Option<String>,
+}
+
+/// What came of opening one.
+pub type Opened<S> = Result<(S, Alive), String>;
+
 struct Open<S> {
-    _stream: S,
+    stream: S,
     alive: Alive,
     /// The turns it had when that was looked at last, and since when they are as many.
     seen: (u32, Instant),
@@ -126,11 +145,13 @@ struct Open<S> {
     asked: Option<String>,
 }
 
-impl<S> Default for InUse<S> {
+impl<S: Send + 'static> Default for InUse<S> {
     fn default() -> Self {
         Self {
             open: None,
+            opening: None,
             again: None,
+            aside: Aside::default(),
         }
     }
 }
@@ -147,28 +168,62 @@ impl<S> Open<S> {
     }
 }
 
-impl<S> InUse<S> {
+impl<S: Send + 'static> InUse<S> {
     /// Lets go of the device; the next one may be opened at once.
     pub fn close(&mut self) {
-        *self = Self::default();
+        (self.opening, self.again) = (None, None);
+        if let Some(open) = self.open.take() {
+            self.aside.run(move || drop(open.stream));
+        }
     }
 
-    /// Whether the one in use is given up for running dry.
+    /// Whether the one in use is given up for running dry, until another is open.
     pub fn is_dry(&self) -> bool {
         let open = self.open.as_ref();
         open.is_some_and(|open| open.alive.dry.load(Ordering::Relaxed))
+            || self.opening.as_ref().is_some_and(|new| new.was_dry)
+    }
+
+    /// What came of the one that is being opened, or that it takes long, which is said once.
+    fn hear(&mut self, now: Instant) -> Option<Result<(), String>> {
+        let opening = self.opening.as_mut()?;
+        let outcome = match opening.made.take() {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => {
+                let is_late = now.saturating_duration_since(opening.since) > SLOW;
+                let is_news = is_late && !std::mem::replace(&mut opening.is_slow, is_late);
+                return is_news.then(|| {
+                    opening.was_dry = false;
+                    Err("the system does not answer".to_owned())
+                });
+            }
+            Err(why) => Err(why.to_owned()),
+        };
+        let asked = self.opening.take().and_then(|opening| opening.asked);
+        self.again = Some(now + AGAIN);
+        Some(outcome.map(|(stream, alive)| {
+            self.open = Some(Open {
+                stream,
+                alive,
+                seen: (0, now),
+                asked,
+            });
+        }))
     }
 
     /// Keeps the device the user `picked` open, or the system's own where that is not among those
-    /// `there`. `open` is given the one to open, or none for the system's own. Returns what it
-    /// said where it was called.
+    /// `there`. `open` is given the one to open, or none for the system's own, on a thread
+    /// of its own. Returns what came of that once it is known.
     pub fn tend(
         &mut self,
         there: &[AudioDeviceEntry],
         picked: &str,
         now: Instant,
-        open: impl FnOnce(Option<&str>) -> Result<(S, Alive), String>,
+        open: impl FnOnce(Option<&str>) -> Opened<S> + Send + 'static,
     ) -> Option<Result<(), String>> {
+        if self.opening.is_some() {
+            return self.hear(now);
+        }
         let is_there = there.iter().any(|device| device.id == picked);
         let wanted = is_there.then(|| picked.to_owned());
         let works = self.open.as_mut().is_some_and(|open| open.works(now));
@@ -180,16 +235,23 @@ impl<S> InUse<S> {
         if !works && self.again.is_some_and(|again| now < again) {
             return None;
         }
-        self.again = Some(now + AGAIN);
-        self.open = None;
-        Some(open(wanted.as_deref()).map(|(stream, alive)| {
-            self.open = Some(Open {
-                _stream: stream,
-                alive,
-                seen: (0, now),
-                asked: wanted,
-            });
-        }))
+        let was_dry = self.is_dry();
+        self.close();
+        let asked = wanted.clone();
+        self.opening = Some(Opening {
+            made: self.aside.make(move || open(wanted.as_deref())),
+            since: now,
+            is_slow: false,
+            was_dry,
+            asked,
+        });
+        None
+    }
+}
+
+impl<S: Send + 'static> Drop for InUse<S> {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -302,7 +364,7 @@ mod tests {
     #[derive(Default)]
     struct Bench {
         device: InUse<()>,
-        asked: Vec<Option<String>>,
+        asked: Arc<Mutex<Vec<Option<String>>>>,
         alive: Alive,
         fails: bool,
     }
@@ -316,20 +378,53 @@ mod tests {
                     label: String::new(),
                 })
                 .collect();
-            let (asked, alive, fails) = (&mut self.asked, &mut self.alive, self.fails);
-            self.device.tend(&there, picked, now, |id| {
-                asked.push(id.map(str::to_owned));
-                *alive = Alive::default();
+            let (asked, fails) = (Arc::clone(&self.asked), self.fails);
+            let new = Alive::default();
+            let alive = new.clone();
+            let began = self.device.opening.is_none();
+            self.device.tend(&there, picked, now, move |id| {
+                asked.lock().push(id.map(str::to_owned));
                 if fails {
                     return Err("busy".to_owned());
                 }
-                Ok(((), alive.clone()))
+                Ok(((), alive))
             });
+            if began && self.device.opening.is_some() {
+                self.alive = new;
+                opened(&mut self.device, now);
+            }
         }
 
         fn asked(&mut self) -> Vec<Option<String>> {
-            std::mem::take(&mut self.asked)
+            std::mem::take(&mut *self.asked.lock())
         }
+    }
+
+    /// Waits until what is being opened is, or is not.
+    fn opened(device: &mut InUse<()>, now: Instant) {
+        while device.opening.is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+            device.hear(now);
+        }
+    }
+
+    #[test]
+    fn a_system_that_does_not_answer_is_said_once_and_holds_up_nobody() {
+        let (go, goes) = std::sync::mpsc::channel::<()>();
+        let (mut device, now) = (InUse::default(), Instant::now());
+        let begun = device.tend(&[], "", now, move |_| {
+            let _ = goes.recv();
+            Ok(((), Alive::default()))
+        });
+        assert_eq!(begun, None);
+        let never = |_: Option<&str>| -> Opened<()> { unreachable!("one is being opened") };
+        assert_eq!(device.tend(&[], "", at(now, 4_000), never), None);
+        let said = device.tend(&[], "", at(now, 5_100), never);
+        assert!(said.is_some_and(|said| said.is_err()));
+        assert_eq!(device.tend(&[], "", at(now, 9_000), never), None, "once");
+        go.send(()).expect("it waits");
+        opened(&mut device, at(now, 9_100));
+        assert!(device.open.is_some(), "it answers after all");
     }
 
     fn at(begun: Instant, ms: u64) -> Instant {
@@ -414,14 +509,16 @@ mod tests {
         assert!(!bench.device.is_dry(), "there is no more to be had");
 
         let (mut device, alive) = (InUse::default(), Alive::of_depth(true));
-        let open = |_: Option<&str>| Ok(((), alive.clone()));
-        assert!(device.tend(&[], "", now, open).is_some());
+        let first = alive.clone();
+        device.tend(&[], "", now, move |_| Ok(((), first)));
+        opened(&mut device, now);
         runs_dry(&alive, DRY.0 - 1);
         assert!(!device.is_dry(), "now and then is nothing");
         runs_dry(&alive, DRY.0);
         assert!(device.is_dry());
-        let deeper = |_: Option<&str>| Ok(((), Alive::default()));
-        assert!(device.tend(&[], "", at(now, 1100), deeper).is_some());
+        device.tend(&[], "", at(now, 1100), |_| Ok(((), Alive::default())));
+        assert!(device.is_dry(), "until the other is open");
+        opened(&mut device, at(now, 1100));
         assert!(!device.is_dry());
     }
 }
