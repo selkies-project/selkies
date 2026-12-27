@@ -100,7 +100,7 @@ No answer at all? Look whether Windows has the network as private, as above, and
 ### Before you leave the computer
 
 - **Stay signed in.** Nobody signed in, no server: after a restart the page answers only once somebody has signed in at the computer itself, or over Remote Desktop.
-- **Do not lock it.** The page does not show the lock screen, so it cannot unlock the computer either, and stands still until somebody does. The service can be told [to show it](#the-lock-screen-and-prompts-for-administrator-rights), at a price that is told there.
+- **Do not lock it.** The page cannot unlock the computer, and shows nothing of the desktop until somebody does. The service can be told [to show the lock screen and let the page answer it](#the-lock-screen-and-prompts-for-administrator-rights), at a price that is told there.
 - **Keep it awake.** The display stays on while a page streams. Between visits the computer sleeps as the settings of Windows say, under **System**, **Power**, and no page wakes it.
 
 ### Change, upgrade, and remove
@@ -139,7 +139,7 @@ It installs no driver, no printer, no sound or display device, and no certificat
 - changes the settings of a Virtual Display Driver only from **Manage displays**, as administrator;
 - adds a camera to those of the user while a page sends its webcam, where the installer brought it ([Webcam](#webcam));
 - turns the host's monitors black and its keyboard and mouse off only with `--privacy-screen`;
-- shows the prompts for administrator rights only with `--secure-desktop`, and then sets a policy of Windows for the moment of each `Ctrl+Alt+Del` ([more](#the-lock-screen-and-prompts-for-administrator-rights)).
+- lets a page answer the prompts for administrator rights only with `--secure-desktop`, and then sets a policy of Windows for the moment of each `Ctrl+Alt+Del` ([more](#the-lock-screen-and-prompts-for-administrator-rights)).
 
 ### What it contacts
 
@@ -207,7 +207,7 @@ A file elsewhere may be read by one user beside SYSTEM and the Administrators, a
 
 The service itself opens no port. It finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
 
-Before anyone has signed in there is no server to connect to. The lock screen and the prompt for administrator rights are not shown, and the picture goes on when they are gone, unless the service is told to show them.
+Before anyone has signed in there is no server to connect to. The page shows the lock screen as far as its clock, and neither where it asks for the password nor the prompt for administrator rights, unless the service is told to show them. The picture goes on when they are gone. On Windows 10 all of it is in the picture, also of a server that was started by hand, and the page cannot answer it.
 
 ### The lock screen and prompts for administrator rights
 
@@ -235,10 +235,10 @@ It does not hide the lock screen and the prompts for administrator rights, which
 
 | Capability | On Windows |
 | --- | --- |
-| Screen | Any monitor of the host, one stream each |
+| Screen | Any monitor of the host, one stream each. Windows 10 draws a thin orange line around a monitor while it is streamed, which the page does not show. With `PIXELFLUX_WINDOWS_CAPTURE=dda` in the server's environment the screen comes from Desktop Duplication, which draws none |
 | Encoders | NVENC on NVIDIA; H.264, H.265, and AV1 through Media Foundation where the driver of an AMD, Intel, or Qualcomm GPU brings an encoder of them; the software encoders of the build elsewhere |
 | Streaming modes | [WebSockets, WebTransport, and WebRTC](components/index.md#transport-protocols) as on Linux; the firewall rule of the installer covers the UDP ports of the last two |
-| Desktop audio | What every playback device plays (before Windows 11 and with surround sound the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
+| Desktop audio | What every playback device plays (with surround sound, and where Windows [cannot leave out what the server plays](windows-drivers.md#sound), the default one alone), or the one alone that `--audio-device-name` names by its endpoint ID |
 | Microphone | Played into a virtual cable, which applications record |
 | Webcam | On Windows 11, a camera that applications find beside the others, [where the installer brought it](#webcam); not seen on a real computer yet |
 | Keyboard and pointer | `SendInput`, with Unicode input for characters the layout lacks |

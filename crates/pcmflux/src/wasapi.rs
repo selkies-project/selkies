@@ -240,8 +240,9 @@ fn enumerator() -> Result<IMMDeviceEnumerator, String> {
 }
 
 /// Whether a capture of `channels` without a `device` leaves out what this process plays. The answer
-/// is one opened stream, asked for once: Windows before build 20348 opens none, and then the default
-/// endpoint is recorded. Surround is always the endpoint's own, whose speakers it has.
+/// is one opened stream, asked for once, and not the version: build 19045 opens one, though Microsoft
+/// names 20348 as the first. Where none opens, the default endpoint is recorded. Surround is always the
+/// endpoint's own, whose speakers it has.
 fn own_sound_left_out(device: Option<&str>, channels: i32) -> bool {
     static OFFERED: OnceLock<bool> = OnceLock::new();
     device.is_none()

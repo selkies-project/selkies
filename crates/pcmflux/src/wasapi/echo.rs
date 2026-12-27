@@ -8,8 +8,8 @@
 //!
 //! Windows has no way for a program to make a microphone, so the voice is played into an endpoint,
 //! and whoever records that endpoint hears it back. Two things keep the ends apart: a recording of
-//! everything the system plays but this process ([`client`]), which Windows offers from build 20348
-//! on, and the choice of the endpoint the voice goes into ([`choose`]).
+//! everything the system plays but this process ([`client`]), which Windows 11 offers and Windows 10
+//! version 22H2 as well, and the choice of the endpoint the voice goes into ([`choose`]).
 
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{Sender, channel};

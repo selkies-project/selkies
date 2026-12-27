@@ -32,7 +32,7 @@ The server records what a playback device plays. A machine without sound hardwar
 
 The microphone of a client needs a virtual cable, since Windows gives a program no way to make a microphone. The server finds VB-CABLE and Steam's by itself. With VB-CABLE, applications record the voice from **CABLE Output** while the server plays it into **CABLE Input**. Without a cable it plays on the default playback device, where only someone at the machine hears it. `--microphone-enabled` turns the microphone on.
 
-The voice is never sent back to those who listen. From Windows build 20348 on, which every Windows 11 is, the server records all that is played except what it plays itself. On an earlier Windows, with `--audio-device-name`, and with surround sound it records one playback device, and never plays the microphone into that one: where no other is there, it turns the microphone off and says so in its log.
+The voice is never sent back to those who listen. The server records all that is played except what it plays itself, where Windows can do that: every Windows 11 can, and so can Windows 10 version 22H2, though Microsoft names a later build as the first. Elsewhere, with `--audio-device-name`, and with surround sound it records one playback device, and never plays the microphone into that one: where no other is there, it turns the microphone off and says so in its log.
 
 ## Virtual monitors
 
