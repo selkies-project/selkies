@@ -91,6 +91,7 @@
  "client.homesSay": "Erstellen Sie persistente Speicherverzeichnisse zur Verwendung über Sitzungen hinweg. Diese werden als Ihr Konfigurationsverzeichnis in Ihre Anwendungen gemountet.",
  "client.host": "Host",
  "client.hosts": "Hosts",
+ "client.idle": "inaktiv",
  "client.install": "Installieren",
  "client.installed": "Installiert",
  "client.keep": "Behalten",

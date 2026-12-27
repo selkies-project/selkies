@@ -91,6 +91,7 @@
  "client.homesSay": "Lumikha ng mga persistenteng direktoryo ng imbakan upang gamitin sa iba't ibang sesyon. Ang mga ito ay ikakabit sa iyong mga aplikasyon bilang iyong direktoryo ng konfigurasyon.",
  "client.host": "Host",
  "client.hosts": "Mga host",
+ "client.idle": "nakatigil",
  "client.install": "I-install",
  "client.installed": "Naka-install",
  "client.keep": "Panatilihin",

@@ -91,6 +91,7 @@
  "client.homesSay": "Create persistent storage directories to use across sessions. These will be mounted into your applications as your configuration directory.",
  "client.host": "Host",
  "client.hosts": "Hosts",
+ "client.idle": "idle",
  "client.install": "Install",
  "client.installed": "Installed",
  "client.keep": "Keep",

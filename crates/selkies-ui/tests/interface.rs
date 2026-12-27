@@ -19,6 +19,7 @@ use selkies_ui::input::{
 use selkies_ui::inspect::LayoutLintKind;
 use selkies_ui::layout::{Flow, Ground, Placed, lines};
 use selkies_ui::look::Look;
+use selkies_ui::paint::whole_parts;
 use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
@@ -453,6 +454,17 @@ fn a_phones_keyboard_leaves_the_field_in_sight() {
             field.rect
         );
     }
+}
+
+#[test]
+fn the_line_of_the_stream_ends_with_a_whole_part() {
+    let line = "WebSocket \u{b7} H.264 \u{b7} 60 fps \u{b7} 12.5 Mbps";
+    let wide = |words: &str| measure_text(Face::Mono, 12.0, words).0;
+    assert_eq!(whole_parts(line, 12.0, wide(line)), line);
+    let less = "WebSocket \u{b7} H.264 \u{b7} 60 fps";
+    assert_eq!(whole_parts(line, 12.0, wide(line) - 1.0), less);
+    // The first part stays, and is cut where even it has no room.
+    assert_eq!(whole_parts(line, 12.0, 1.0), "WebSocket");
 }
 
 #[test]

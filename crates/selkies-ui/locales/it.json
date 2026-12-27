@@ -91,6 +91,7 @@
  "client.homesSay": "Crea cartelle di archiviazione persistenti da utilizzare tra le sessioni. Queste verranno montate nelle tue applicazioni come cartella di configurazione.",
  "client.host": "Host",
  "client.hosts": "Host",
+ "client.idle": "inattivo",
  "client.install": "Installa",
  "client.installed": "Installate",
  "client.keep": "Conserva",

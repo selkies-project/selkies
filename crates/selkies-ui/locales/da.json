@@ -91,6 +91,7 @@
  "client.homesSay": "Opret vedvarende lagermapper til brug på tværs af sessioner. Disse vil blive monteret i dine applikationer som din konfigurationsmappe.",
  "client.host": "Vært",
  "client.hosts": "Værter",
+ "client.idle": "inaktiv",
  "client.install": "Installer",
  "client.installed": "Installeret",
  "client.keep": "Gem",

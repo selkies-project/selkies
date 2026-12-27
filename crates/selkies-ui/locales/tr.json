@@ -91,6 +91,7 @@
  "client.homesSay": "Oturumlar arasında kullanmak için kalıcı depolama dizinleri oluşturun. Bunlar, uygulamalarınıza yapılandırma dizininiz olarak bağlanacaktır.",
  "client.host": "Sunucu",
  "client.hosts": "Sunucular",
+ "client.idle": "boşta",
  "client.install": "Yükle",
  "client.installed": "Yüklü",
  "client.keep": "Sakla",

@@ -91,6 +91,7 @@
  "client.homesSay": "Maak persistente opslagmappen aan om te gebruiken in verschillende sessies. Deze worden in uw applicaties gemount als uw configuratiemap.",
  "client.host": "Host",
  "client.hosts": "Hosts",
+ "client.idle": "inactief",
  "client.install": "Installeren",
  "client.installed": "Geïnstalleerd",
  "client.keep": "Bewaren",

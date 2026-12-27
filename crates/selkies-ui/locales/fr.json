@@ -91,6 +91,7 @@
  "client.homesSay": "Créez des dossiers de stockage persistants à utiliser entre les sessions. Ils seront montés dans vos applications en tant que dossier de configuration.",
  "client.host": "Hôte",
  "client.hosts": "Hôtes",
+ "client.idle": "inactif",
  "client.install": "Installer",
  "client.installed": "Installées",
  "client.keep": "Garder",

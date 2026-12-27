@@ -91,6 +91,7 @@
  "client.homesSay": "세션 간에 사용할 영구 스토리지 디렉터리를 만드세요. 이 디렉터리는 애플리케이션에 구성 디렉터리로 마운트됩니다.",
  "client.host": "호스트",
  "client.hosts": "호스트",
+ "client.idle": "유휴",
  "client.install": "설치",
  "client.installed": "설치됨",
  "client.keep": "저장",

@@ -688,7 +688,7 @@ impl Painter<'_> {
                     Face::Mono,
                     ink,
                     TextAlign::Left,
-                    sub,
+                    whole_parts(sub, small, words[2]),
                 );
             }
             What::Field {
@@ -1495,6 +1495,18 @@ impl Painter<'_> {
             }
         }
     }
+}
+
+/// As many of a line's parts, from its first, as have room in `width`.
+pub fn whole_parts(line: &str, size: f32, width: f32) -> &str {
+    let mut shown = line;
+    while font::measure_text(Face::Mono, size, shown).0 > width {
+        let Some((before, _)) = shown.rsplit_once(" \u{b7} ") else {
+            break;
+        };
+        shown = before;
+    }
+    shown
 }
 
 /// The track of a slider that is `rect`: where a pointer's place is read against.

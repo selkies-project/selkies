@@ -91,6 +91,7 @@
  "client.homesSay": "أنشئ مجلدات تخزين دائمة لاستخدامها عبر الجلسات. سيتم تحميلها في تطبيقاتك كمجلد إعداداتك.",
  "client.host": "المضيف",
  "client.hosts": "المضيفون",
+ "client.idle": "خامل",
  "client.install": "تثبيت",
  "client.installed": "المثبّتة",
  "client.keep": "حفظ",

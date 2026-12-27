@@ -91,6 +91,7 @@
  "client.homesSay": "Crie diretórios de armazenamento persistente para usar entre sessões. Eles serão montados em seus aplicativos como seu diretório de configuração.",
  "client.host": "Host",
  "client.hosts": "Hosts",
+ "client.idle": "inativo",
  "client.install": "Instalar",
  "client.installed": "Instalados",
  "client.keep": "Guardar",

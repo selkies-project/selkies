@@ -72,6 +72,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "idle",
             session: "Session",
             setByServer: "Set by the server",
             stillPicture: "Still picture",
@@ -289,6 +290,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "inactivo",
             session: "Sesión",
             setByServer: "Fijado por el servidor",
             stillPicture: "Imagen fija",
@@ -506,6 +508,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "空闲",
             session: "会话",
             setByServer: "由服务器设定",
             stillPicture: "静止画面",
@@ -723,6 +726,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "閒置",
             session: "工作階段",
             setByServer: "由伺服器設定",
             stillPicture: "靜止畫面",
@@ -940,6 +944,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "निष्क्रिय",
             session: "सत्र",
             setByServer: "सर्वर द्वारा तय",
             stillPicture: "स्थिर चित्र",
@@ -1157,6 +1162,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "inativo",
             session: "Sessão",
             setByServer: "Definido pelo servidor",
             stillPicture: "Imagem parada",
@@ -1374,6 +1380,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "inactif",
             session: "Session",
             setByServer: "Défini par le serveur",
             stillPicture: "Image fixe",
@@ -1591,6 +1598,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "простой",
             session: "Сеанс",
             setByServer: "Задано сервером",
             stillPicture: "Неподвижная картинка",
@@ -1808,6 +1816,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "inaktiv",
             session: "Sitzung",
             setByServer: "Vom Server festgelegt",
             stillPicture: "Standbild",
@@ -2025,6 +2034,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "boşta",
             session: "Oturum",
             setByServer: "Sunucu belirliyor",
             stillPicture: "Durağan görüntü",
@@ -2242,6 +2252,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "inattivo",
             session: "Sessione",
             setByServer: "Impostato dal server",
             stillPicture: "Immagine ferma",
@@ -2459,6 +2470,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "inactief",
             session: "Sessie",
             setByServer: "Ingesteld door de server",
             stillPicture: "Stilstaand beeld",
@@ -2676,6 +2688,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "خامل",
             session: "الجلسة",
             setByServer: "يحدده الخادم",
             stillPicture: "الصورة الثابتة",
@@ -2893,6 +2906,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "유휴",
             session: "세션",
             setByServer: "서버에서 정함",
             stillPicture: "정지 화면",
@@ -3110,6 +3124,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "アイドル",
             session: "セッション",
             setByServer: "サーバーが設定",
             stillPicture: "静止画面",
@@ -3327,6 +3342,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "nhàn rỗi",
             session: "Phiên",
             setByServer: "Do máy chủ đặt",
             stillPicture: "Hình tĩnh",
@@ -3544,6 +3560,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "ว่าง",
             session: "เซสชัน",
             setByServer: "เซิร์ฟเวอร์กำหนด",
             stillPicture: "ภาพนิ่ง",
@@ -3761,6 +3778,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "nakatigil",
             session: "Session",
             setByServer: "Itinakda ng server",
             stillPicture: "Hindi gumagalaw na larawan",
@@ -3978,6 +3996,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            idle: "inaktiv",
             session: "Session",
             setByServer: "Bestemt af serveren",
             stillPicture: "Stillestående billede",

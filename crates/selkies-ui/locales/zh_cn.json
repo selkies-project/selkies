@@ -91,6 +91,7 @@
  "client.homesSay": "创建持久性存储目录以在会话之间使用。这些目录将作为您的配置目录挂载到您的应用程序中。",
  "client.host": "主机",
  "client.hosts": "主机",
+ "client.idle": "空闲",
  "client.install": "安装",
  "client.installed": "已安装",
  "client.keep": "保存",

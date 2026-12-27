@@ -887,8 +887,14 @@ pub(super) fn stats(make: &Make<'_>) -> Vec<Node> {
     add("client.graphics", info.gpu_name.clone(), None);
 
     let told = |tile: &Told| {
+        // The page's figures have this one word among their numbers.
+        let value = if tile.value == "idle" {
+            make.words("client.idle")
+        } else {
+            clean(&tile.value)
+        };
         let value = What::Figure {
-            value: clean(&tile.value),
+            value,
             bad: tile.good == Some(false),
         };
         Node::new(format!("stat:{}", tile.key), clean(&tile.name), value)

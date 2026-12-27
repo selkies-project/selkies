@@ -91,6 +91,7 @@
  "client.homesSay": "セッション間で利用できる永続ストレージディレクトリを作成します。これらは設定ディレクトリとしてアプリケーションにマウントされます。",
  "client.host": "ホスト",
  "client.hosts": "ホスト",
+ "client.idle": "アイドル",
  "client.install": "インストール",
  "client.installed": "インストール済み",
  "client.keep": "保存",
