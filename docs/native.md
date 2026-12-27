@@ -224,7 +224,7 @@ qemu-system-x86_64 -enable-kvm -machine q35 -m 4G -device virtio-vga-gl \
 selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --basic-auth-password=mypasswd
 ```
 
-[Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the devices for the agent and the webcam, libvirt, containers, and Windows guests. A machine that offers its screen over VNC alone, such as the console of a hosted one, is streamed with [`--vnc-url`](usage.md#another-machines-screen).
+[Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the devices for the agent and the webcam, libvirt, containers, and Windows guests, and [Proxmox and TrueNAS](proxmox-truenas.md) has the steps for a machine of either. A machine that offers its screen over VNC alone, such as the console of a hosted one, is streamed with [`--vnc-url`](usage.md#another-machines-screen).
 
 ## Advanced Install
 

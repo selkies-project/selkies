@@ -55,6 +55,8 @@ The [**code signing policy**](code-signing.md) says who may sign the release fil
 
 [**Jupyter, Coder, and Open OnDemand**](platforms.md)
 
+[**Proxmox and TrueNAS**](proxmox-truenas.md)
+
 [**Windows streaming**](windows.md) (experimental) and the [drivers it can use](windows-drivers.md)
 
 [**Components including Encoders and Interfaces**](components/index.md): [pixelflux](components/pixelflux.md), [pcmflux](components/pcmflux.md), the [web client and dashboards](components/web-client.md), the [Base Container](components/base-image.md), the [Desktop Container](components/desktop-image.md), the [KDE Plasma desktops](components/kde-images.md), [gamepads](components/input-interposer.md), the [webcam](components/v4l2-interposer.md), and [TURN](components/turn.md)
