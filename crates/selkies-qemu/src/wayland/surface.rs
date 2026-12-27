@@ -865,19 +865,20 @@ impl WaylandState {
             && let Some(ActiveBuffer::Inline(pair)) = display.active.as_mut()
             && pair.matches(width, height, wl_format)
         {
-            let buffer = pair.acquire_for_scanout(&shm, queue);
             blit_rows(
                 format,
                 data,
                 stride as usize,
-                buffer.mapping.as_mut_slice(),
-                buffer.stride as usize,
+                pair.writable(Some(&shm), queue, false),
+                width as usize * 4,
                 0,
                 0,
                 width as usize,
                 height as usize,
             );
-            self.commit_console(console, &[(0, 0, width as i32, height as i32)], queue);
+            if !pair.is_pending() {
+                self.commit_console(console, &[(0, 0, width as i32, height as i32)], queue);
+            }
             return;
         }
         let mut buffer = match InlineShmBuffer::allocate(&shm, width, height, wl_format, queue) {
@@ -944,19 +945,18 @@ impl WaylandState {
         let Some(source) = data.get(source_start..) else {
             return;
         };
-        let buffer = pair.acquire_for_update(shm.as_ref(), queue);
         blit_rows(
             format,
             source,
             stride as usize,
-            buffer.mapping.as_mut_slice(),
-            buffer.stride as usize,
+            pair.writable(shm.as_ref(), queue, true),
+            buf_w as usize * 4,
             x as usize,
             y as usize,
             width as usize,
             height as usize,
         );
-        if !self.deferred_damage[slot].contains(&(x, y, width, height)) {
+        if !pair.is_pending() && !self.deferred_damage[slot].contains(&(x, y, width, height)) {
             self.deferred_damage[slot].push((x, y, width, height));
         }
     }
@@ -2048,15 +2048,25 @@ impl Dispatch<WlShm, ()> for WaylandState {
 
 impl Dispatch<WlBuffer, BufferBusy> for WaylandState {
     fn event(
-        _state: &mut Self,
-        _proxy: &WlBuffer,
+        state: &mut Self,
+        buffer: &WlBuffer,
         event: wl_buffer::Event,
         busy: &BufferBusy,
         _connection: &Connection,
-        _queue: &QueueHandle<Self>,
+        queue: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_buffer::Event::Release) {
             busy.store(false, Ordering::Release);
+            for console in 0..2 {
+                if let Some(display) = state.surface_mut(console)
+                    && let Some(ActiveBuffer::Inline(pair)) = display.active.as_mut()
+                    && pair.resume_on(buffer)
+                {
+                    let (width, height) = pair.dimensions();
+                    state.commit_console(console, &[(0, 0, width as i32, height as i32)], queue);
+                    break;
+                }
+            }
         }
     }
 }

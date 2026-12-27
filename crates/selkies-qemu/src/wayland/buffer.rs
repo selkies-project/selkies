@@ -195,11 +195,17 @@ impl InlineShmBuffer {
 pub(crate) struct InlineShmPair {
     front: InlineShmBuffer,
     back: Option<InlineShmBuffer>,
+    /// One unsubmitted picture while both buffers are in use. A resize drops it with the pair.
+    pending: Vec<u8>,
 }
 
 impl InlineShmPair {
     pub(crate) fn new(front: InlineShmBuffer) -> Self {
-        Self { front, back: None }
+        Self {
+            front,
+            back: None,
+            pending: Vec::new(),
+        }
     }
 
     pub(crate) fn matches(&self, width: u32, height: u32, format: wl_shm::Format) -> bool {
@@ -214,66 +220,74 @@ impl InlineShmPair {
         (&self.front.buffer, &self.front.busy)
     }
 
-    /// Selects an idle writable buffer for a full-frame inline scanout, allocating the second slot
-    /// lazily if the front slot is still held by the compositor.
-    pub(crate) fn acquire_for_scanout(
-        &mut self,
-        shm: &WlShm,
-        queue: &QueueHandle<WaylandState>,
-    ) -> &mut InlineShmBuffer {
-        if !self.front.is_busy() {
-            return &mut self.front;
-        }
-        if self.back.is_none()
-            && let Ok(slot) = InlineShmBuffer::allocate(
-                shm,
-                self.front.width,
-                self.front.height,
-                self.front.format,
-                queue,
-            )
-        {
-            self.back = Some(slot);
-        }
-        if let Some(back) = self.back.as_mut()
-            && !back.is_busy()
-        {
-            std::mem::swap(&mut self.front, back);
-        }
-        &mut self.front
-    }
-
-    /// Selects a writable buffer for a partial damage update, preserving prior pixels when
-    /// swapping away from a busy front buffer.
-    pub(crate) fn acquire_for_update(
+    /// Draws into an idle slot, or into one private picture until a slot is released.
+    /// A partial change needs the rest of the previous picture when changing slots.
+    pub(crate) fn writable(
         &mut self,
         shm: Option<&WlShm>,
         queue: &QueueHandle<WaylandState>,
-    ) -> &mut InlineShmBuffer {
+        partial: bool,
+    ) -> &mut [u8] {
+        if self.is_pending() {
+            return &mut self.pending;
+        }
         if !self.front.is_busy() {
-            return &mut self.front;
+            return self.front.mapping.as_mut_slice();
         }
         if self.back.is_none()
             && let Some(shm) = shm
-            && let Ok(slot) = InlineShmBuffer::allocate(
+        {
+            self.back = InlineShmBuffer::allocate(
                 shm,
                 self.front.width,
                 self.front.height,
                 self.front.format,
                 queue,
             )
-        {
-            self.back = Some(slot);
+            .ok();
         }
         if let Some(back) = self.back.as_mut()
             && !back.is_busy()
         {
-            back.mapping
-                .as_mut_slice()
-                .copy_from_slice(self.front.mapping.as_slice());
+            if partial {
+                back.mapping
+                    .as_mut_slice()
+                    .copy_from_slice(self.front.mapping.as_slice());
+            }
+            std::mem::swap(&mut self.front, back);
+            return self.front.mapping.as_mut_slice();
+        }
+        if partial {
+            self.pending
+                .extend_from_slice(self.front.mapping.as_slice());
+        } else {
+            self.pending.resize(self.front.mapping.as_slice().len(), 0);
+        }
+        &mut self.pending
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The guest might never draw again. Present its last picture on the first release
+    /// from this pair, even when the compositor releases the newer buffer first.
+    pub(crate) fn resume_on(&mut self, released: &WlBuffer) -> bool {
+        if !self.is_pending() {
+            return false;
+        }
+        if &self.front.buffer != released {
+            let Some(back) = self.back.as_mut().filter(|b| &b.buffer == released) else {
+                return false;
+            };
             std::mem::swap(&mut self.front, back);
         }
-        &mut self.front
+        self.front
+            .mapping
+            .as_mut_slice()
+            .copy_from_slice(&self.pending);
+        self.pending.clear();
+        true
     }
 
     pub(crate) fn destroy(self) {

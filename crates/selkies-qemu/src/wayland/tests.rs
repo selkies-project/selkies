@@ -8,7 +8,10 @@
 //! The session against a stand-in compositor on its own thread, which answers when and as a
 //! test tells it to.
 
+use std::collections::HashMap;
+use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::mpsc as channel;
 use std::thread;
@@ -56,6 +59,11 @@ struct Stand {
     fullscreen: Vec<Option<wl_output::WlOutput>>,
     /// Commits that attached a buffer.
     frames: usize,
+    /// Keep a pool's file for each buffer made from it, even after the pool goes away.
+    files: HashMap<ObjectId, Arc<File>>,
+    shown: Option<(wl_buffer::WlBuffer, Arc<File>)>,
+    /// The toplevel index of each commit with a buffer, in order.
+    paints: Vec<usize>,
     pool_size: i32,
     outputs: Vec<wl_output::WlOutput>,
     /// The last viewport source: `(x, y, width, height)`.
@@ -380,6 +388,153 @@ async fn a_guest_flipping_faster_than_imports_finish_is_still_shown() {
     }
     let shown = rig.on_host(|stand, _| stand.frames).await;
     assert!(shown >= 10, "{shown} of 50 flips were shown");
+}
+
+/// All four files stay with the compositor while the guest draws on both screens.
+/// Return the newer buffer on the second screen first, then the older one on the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_screen_resumes_only_on_its_own_release() {
+    use crate::dbus::display::inline_scanout;
+    use crate::event::PIXMAN_X8R8G8B8;
+
+    let rig = Rig::start(2);
+    rig.until("the primary", |s| s.fullscreen.len() == 1).await;
+    rig.on_host(|_, dh| {
+        dh.create_global::<Stand, wl_output::WlOutput, _>(4, ());
+    })
+    .await;
+    rig.until("both screens", |s| s.fullscreen.len() == 2).await;
+    let draw = |screen, byte| {
+        let data = vec![byte; 64 * 64 * 4];
+        let event = inline_scanout(screen, 64, 64, 256, PIXMAN_X8R8G8B8, data).unwrap();
+        assert!(rig.display.push(event));
+    };
+    let mut held = Vec::new();
+    for byte in 1..=4 {
+        draw(u32::from(byte % 2 == 0), byte);
+        rig.until("a new buffer", move |s| s.paints.len() == usize::from(byte))
+            .await;
+        held.push(rig.on_host(|s, _| s.shown.clone().unwrap()).await);
+    }
+    for byte in 5..=204 {
+        draw(0, byte);
+        draw(1, 255 - byte);
+    }
+    let barrier = |width| {
+        assert!(rig.display.push(DisplayEvent::CursorDefine {
+            console: 0,
+            width,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            data: vec![0xff; width as usize * 4],
+        }));
+    };
+    barrier(1);
+    rig.until("the cursor after both bursts", |s| s.buffer_width == 1)
+        .await;
+    let check = |bytes: [u8; 4]| {
+        let mut pixels = [0; 64 * 64 * 4];
+        for ((_, file), byte) in held.iter().zip(bytes) {
+            file.read_exact_at(&mut pixels, 0).unwrap();
+            assert!(pixels.iter().all(|&b| b == byte), "expected {byte}");
+        }
+    };
+    check([1, 2, 3, 4]);
+    let release = |index: usize| {
+        let buffer = held[index].0.clone();
+        rig.on_host(move |_, _| buffer.release())
+    };
+    release(3).await;
+    rig.until("the second screen", |s| s.paints.len() == 5)
+        .await;
+    check([1, 2, 3, 51]);
+    release(0).await;
+    rig.until("the first screen", |s| s.paints.len() == 6).await;
+    check([204, 2, 3, 51]);
+    release(1).await;
+    release(2).await;
+    barrier(2);
+    rig.until("the cursor after the releases", |s| s.buffer_width == 2)
+        .await;
+    assert_eq!(
+        rig.on_host(|s, _| s.paints.clone()).await,
+        [0, 1, 0, 1, 1, 0]
+    );
+}
+
+/// Read from the compositor's file again, including after the client has drawn more.
+fn first_row(file: &File) -> [u8; 12] {
+    let mut row = [0; 12];
+    file.read_exact_at(&mut row, 0).unwrap();
+    row
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_pictures_stay_put_until_released() {
+    use crate::dbus::display::{inline_scanout, inline_update};
+    use crate::event::PIXMAN_X8R8G8B8;
+
+    let rig = Rig::start(1);
+    rig.until("the primary", |s| s.fullscreen.len() == 1).await;
+    let picture = |width: u32, byte| {
+        let pixels = vec![byte; width as usize * 4 * 64];
+        inline_scanout(0, width, 64, width * 4, PIXMAN_X8R8G8B8, pixels).unwrap()
+    };
+    let shown = |s: &mut Stand, _: &DisplayHandle| s.shown.clone().unwrap();
+    assert!(rig.display.push(picture(64, 1)));
+    rig.until("the first picture", |s| s.frames == 1).await;
+    let (first, one) = rig.on_host(shown).await;
+    assert!(rig.display.push(picture(64, 2)));
+    rig.until("the second picture", |s| s.frames == 2).await;
+    let (second, two) = rig.on_host(shown).await;
+    assert_ne!(first, second);
+
+    // Both buffers are still being read. The cursor proves the session took the changes.
+    assert!(rig.display.push(picture(64, 3)));
+    for (x, byte) in [(0, 4), (2, 5)] {
+        let update = inline_update(0, (x, 0, 1, 1), 4, PIXMAN_X8R8G8B8, vec![byte; 4]);
+        assert!(rig.display.push(update.unwrap()));
+    }
+    let cursor = |width: i32| DisplayEvent::CursorDefine {
+        console: 0,
+        width,
+        height: 1,
+        hot_x: 0,
+        hot_y: 0,
+        data: vec![0xff; width as usize * 4],
+    };
+    assert!(rig.display.push(cursor(1)));
+    rig.until("the cursor", |s| s.buffer_width == 1).await;
+    assert_eq!(first_row(&one), [1; 12]);
+    assert_eq!(first_row(&two), [2; 12]);
+
+    // Nothing more arrives from the guest. The first release must show all the changes.
+    rig.on_host(move |_, _| first.release()).await;
+    let expected = [4, 4, 4, 4, 3, 3, 3, 3, 5, 5, 5, 5];
+    rig.until("the updated picture", move |s| {
+        s.shown
+            .as_ref()
+            .is_some_and(|(_, f)| first_row(f) == expected)
+    })
+    .await;
+    assert_eq!(first_row(&two), [2; 12]);
+    assert_eq!(rig.on_host(|s, _| s.damage).await, Some((0, 0, 64, 64)));
+
+    // A resize supersedes a pending update without waiting for either old buffer.
+    let update = inline_update(0, (1, 0, 1, 1), 4, PIXMAN_X8R8G8B8, vec![6; 4]);
+    assert!(rig.display.push(update.unwrap()));
+    assert!(rig.display.push(cursor(2)));
+    rig.until("the new cursor", |s| s.buffer_width == 2).await;
+    assert!(rig.display.push(picture(96, 7)));
+    rig.until("the new size", |s| {
+        s.shown.as_ref().is_some_and(|(_, f)| {
+            f.metadata().unwrap().len() == 96 * 64 * 4 && first_row(f) == [7; 12]
+        })
+    })
+    .await;
+    assert_eq!(first_row(&one), expected);
+    assert_eq!(first_row(&two), [2; 12]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -869,7 +1024,6 @@ macro_rules! plain_globals {
 }
 
 ignore_requests!(
-    wl_buffer::WlBuffer,
     wl_keyboard::WlKeyboard,
     wl_output::WlOutput,
     wl_region::WlRegion,
@@ -932,7 +1086,7 @@ macro_rules! requests {
 requests!(wl_compositor::WlCompositor, |_state, _it, request, init| {
     match request {
         wl_compositor::Request::CreateSurface { id } => {
-            init.init(id, std::sync::atomic::AtomicBool::new(false));
+            init.init(id, std::sync::Mutex::new(None));
         }
         wl_compositor::Request::CreateRegion { id } => {
             init.init(id, ());
@@ -941,21 +1095,31 @@ requests!(wl_compositor::WlCompositor, |_state, _it, request, init| {
     }
 });
 
-/// The user data says whether the pending state attaches a buffer.
-impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
+/// The buffer attached on each surface becomes visible only at commit.
+type Attached = std::sync::Mutex<Option<wl_buffer::WlBuffer>>;
+impl Dispatch<wl_surface::WlSurface, Attached> for Stand {
     fn request(
         state: &mut Self,
         _: &Client,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         request: wl_surface::Request,
-        attached: &std::sync::atomic::AtomicBool,
+        attached: &Attached,
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        use std::sync::atomic::Ordering::Relaxed;
         match request {
             wl_surface::Request::Attach { buffer, .. } => {
-                attached.store(buffer.is_some(), Relaxed);
+                *attached.lock().unwrap() = buffer;
+            }
+            wl_surface::Request::Commit => {
+                let Some(b) = attached.lock().unwrap().take() else {
+                    return;
+                };
+                state.frames += 1;
+                if let Some(window) = state.windows.iter().position(|w| w == surface) {
+                    state.paints.push(window);
+                    state.shown = state.files.get(&b.id()).map(|file| (b, Arc::clone(file)));
+                }
             }
             wl_surface::Request::DamageBuffer {
                 x,
@@ -964,7 +1128,6 @@ impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
                 height,
             } => state.damage = Some((x, y, width, height)),
             wl_surface::Request::SetBufferScale { scale } => state.buffer_scale = scale,
-            wl_surface::Request::Commit if attached.swap(false, Relaxed) => state.frames += 1,
             _ => {}
         }
     }
@@ -983,9 +1146,11 @@ requests!(wl_pointer::WlPointer, |state, _it, request, _init| {
     }
 });
 requests!(wl_shm::WlShm, |state, _it, request, init| {
-    if let wl_shm::Request::CreatePool { id, size, .. } = request {
+    if let wl_shm::Request::CreatePool { id, size, fd } = request {
         state.pool_size = size;
-        init.init(id, ());
+        state
+            .files
+            .insert(init.init(id, ()).id(), Arc::new(fd.into()));
     }
 });
 requests!(wl_shm_pool::WlShmPool, |state, it, request, init| {
@@ -1004,7 +1169,15 @@ requests!(wl_shm_pool::WlShmPool, |state, it, request, init| {
         if offset > state.pool_size - stride * height {
             it.post_error(wl_shm::Error::InvalidStride, "offset is too large");
         }
-        init.init(id, ());
+        let file = Arc::clone(&state.files[&it.id()]);
+        state.files.insert(init.init(id, ()).id(), file);
+    } else if let wl_shm_pool::Request::Destroy = request {
+        state.files.remove(&it.id());
+    }
+});
+requests!(wl_buffer::WlBuffer, |state, it, request, _init| {
+    if let wl_buffer::Request::Destroy = request {
+        state.files.remove(&it.id());
     }
 });
 requests!(viewporter::WpViewporter, |_state, _it, request, init| {
