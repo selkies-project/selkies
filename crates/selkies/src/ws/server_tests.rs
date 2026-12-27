@@ -3755,6 +3755,30 @@ async fn a_monitors_size_is_the_displays() {
     );
 }
 
+/// A page resized over a monitor that keeps its size is told that size again, and the capture runs on.
+#[tokio::test]
+async fn a_resize_a_monitor_does_not_follow_leaves_its_capture_alone() {
+    let rig = monitors(1);
+    *rig.display.root.lock() = Some((1920, 1080));
+    let owner = rig.owner("a").await;
+    settle().await;
+    owner.clear().await;
+    for size in ["1600x900", "1400x800"] {
+        rig.service.handle_resize(size, PRIMARY_DISPLAY).await;
+        settle().await;
+    }
+    let laid_out = rig.layout(PRIMARY_DISPLAY).unwrap();
+    assert_eq!((laid_out.w, laid_out.h), (1920, 1080));
+    let capture = rig.primary_capture();
+    assert_eq!(capture.starts.lock().len(), 1, "{:?}", capture.calls.lock());
+    assert_eq!(capture.count("stop"), 0);
+    let told = typed(&owner.texts().await, "stream_resolution").unwrap();
+    assert_eq!(
+        (&told["width"], &told["height"]),
+        (&json!(1920), &json!(1080))
+    );
+}
+
 /// A host arranged for its clients, its monitors black among it, is put back as the transport shuts
 /// down under a page, which nothing counts as leaving any more.
 #[tokio::test]

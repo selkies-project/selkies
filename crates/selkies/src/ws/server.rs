@@ -5140,8 +5140,9 @@ impl WsService {
             }
             if self.deps.display.host_monitors() {
                 let refused: Vec<String> = requested
-                    .into_keys()
-                    .filter(|display_id| !layouts.contains_key(display_id))
+                    .keys()
+                    .filter(|display_id| !layouts.contains_key(*display_id))
+                    .cloned()
                     .collect();
                 for display_id in refused {
                     keep.remove(&display_id);
@@ -5149,7 +5150,8 @@ impl WsService {
                         .await;
                 }
                 (total_w, total_h) = crate::display::layout_extent(&layouts);
-                self.take_monitor_sizes(&layouts, &mut keep).await;
+                self.take_monitor_sizes(&requested, &layouts, &mut keep)
+                    .await;
             } else {
                 layouts = requested;
             }
@@ -5332,6 +5334,11 @@ impl WsService {
             });
             match fresh.filter(|f| structurally_same(f, &old)) {
                 Some(mut fresh) => {
+                    if self.deps.display.host_monitors() {
+                        // The layout names the size asked for; what the monitor makes of it is
+                        // `take_monitor_sizes`' to say.
+                        (fresh.width, fresh.height) = (old.width, old.height);
+                    }
                     if (fresh.width, fresh.height) != (old.width, old.height) {
                         self.settle_depth_on_resize(&did, &mut fresh);
                     }
@@ -5396,12 +5403,19 @@ impl WsService {
         }
     }
 
-    /// Give every display the size its monitor took, and stop the captures of those that took
-    /// another than asked, which the settings a kept one runs with name. A capture that is kept is
-    /// told the size, which it otherwise streams no more than it was started with.
-    async fn take_monitor_sizes(&self, layouts: &Layouts, keep: &mut HashSet<String>) {
+    /// Give every display the size its monitor took. A capture whose monitor keeps its size goes on
+    /// untouched, whatever was `asked`; one whose monitor took the size asked for is told it, which
+    /// it otherwise streams no more than it was started with; and one whose monitor took another is
+    /// stopped, to be started for that.
+    async fn take_monitor_sizes(
+        &self,
+        asked: &Layouts,
+        layouts: &Layouts,
+        keep: &mut HashSet<String>,
+    ) {
+        let size = |layout: &Layout| (layout.w, layout.h);
         for (display_id, layout) in layouts {
-            let captured = {
+            let running = {
                 let mut st = self.st.lock();
                 if let Some(d) = st.displays.get_mut(display_id) {
                     (d.width, d.height) = (layout.w, layout.h);
@@ -5411,18 +5425,30 @@ impl WsService {
                     st.seeds.display_height = layout.h;
                 }
                 let instance = st.instances.get(display_id);
-                instance.map(|i| (i.settings.width, i.settings.height))
+                instance.map(|i| i.settings.clone())
             };
-            if captured.is_some_and(|size| size != (layout.w, layout.h)) && keep.remove(display_id)
-            {
-                self.stop_capture_for_display(display_id).await;
+            let Some(mut settings) = running.filter(|_| keep.contains(display_id)) else {
+                continue;
+            };
+            if (settings.width, settings.height) == size(layout) {
+                continue;
             }
-            if keep.contains(display_id)
-                && let Some(capture) = self.capture_of(display_id)
-                && let Err(e) =
-                    capture.update_capture_region(layout.x, layout.y, layout.w, layout.h)
-            {
-                warn!(target: "ws", "Live re-target failed for '{display_id}' ({e}); restarting it.");
+            let told = if asked.get(display_id).map(size) == Some(size(layout)) {
+                (settings.width, settings.height) = size(layout);
+                self.settle_depth_on_resize(display_id, &mut settings);
+                self.track_capture(display_id, |cs| *cs = settings);
+                self.capture_of(display_id).is_none_or(|capture| {
+                    capture
+                        .update_capture_region(layout.x, layout.y, layout.w, layout.h)
+                        .inspect_err(|e| {
+                            warn!(target: "ws", "Live re-target failed for '{display_id}' ({e}); restarting it.");
+                        })
+                        .is_ok()
+                })
+            } else {
+                false
+            };
+            if !told {
                 keep.remove(display_id);
                 self.stop_capture_for_display(display_id).await;
             }

@@ -4025,6 +4025,28 @@ async fn the_last_page_puts_the_host_back() {
     assert!(!arranged(&rig), "nobody is there: {:?}", rig.steps());
 }
 
+/// A page resized over a monitor that keeps its size leaves the capture alone; a monitor that changes
+/// has it started once for its new size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capture_is_started_again_only_where_its_monitor_changed() {
+    let rig = monitors_rig().await;
+    *rig.plane.refuses.lock() = Some((1920, 1080));
+    page_comes(&rig, "c1").await;
+    let starts = || {
+        let anew = |s: &&String| *s == "restart" || s.starts_with("follow");
+        rig.steps().iter().filter(anew).count()
+    };
+    rig.log.lock().clear();
+    for size in ["1600x900", "1400x800"] {
+        rig.service.on_resize_handler(size, "primary").await;
+    }
+    assert!(rig.steps().iter().any(|s| s == "root 1920 1080"));
+    assert_eq!(starts(), 0, "{:?}", rig.steps());
+    *rig.plane.refuses.lock() = None;
+    rig.service.on_resize_handler("1500x844", "primary").await;
+    assert_eq!(starts(), 1, "{:?}", rig.steps());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_page_that_comes_back_is_sized_again() {
     let rig = monitors_rig().await;
