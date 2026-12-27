@@ -110,6 +110,9 @@ and `<target type='virtio' name='com.redhat.spice.0'/>`.
 - **Clipboard:** a copy goes as text, else as one picture, of up to 64 MiB.
   `SELKIES_ENABLE_CLIPBOARD` and `SELKIES_ENABLE_BINARY_CLIPBOARD` decide what
   crosses between the page and the guest, and `--no-clipboard` turns it off.
+  The guest can read what the page sends it at any time, without a paste, so
+  for one that is not trusted set `SELKIES_ENABLE_CLIPBOARD=out`: it is sent
+  nothing then, and what is copied in it still reaches the page.
 - **Files:** what is uploaded in the page, or dropped on it, goes to the guest's
   download folder; on Linux a dropped folder arrives as one. The page reports
   an upload as done once the guest has it, however long that takes, and says
