@@ -439,7 +439,7 @@ fn apply_panel_edge(edge: &str) {
         "bottom" => "bottom",
         _ => return,
     };
-    send_desktop_ipc(format!("panel-position {pos}\n"));
+    tell_desktop("panel-position", pos);
 }
 
 #[cfg(not(unix))]
@@ -449,21 +449,17 @@ fn apply_panel_edge(_edge: &str) {}
 /// seamless clients are connected and restores floating when seamless ends.
 #[cfg(unix)]
 fn apply_panel_seamless(on: bool) {
-    let line = if on {
-        "panel-seamless on\n"
-    } else {
-        "panel-seamless off\n"
-    };
-    send_desktop_ipc(line.to_owned());
+    tell_desktop("panel-seamless", if on { "on" } else { "off" });
 }
 
 #[cfg(not(unix))]
 fn apply_panel_seamless(_on: bool) {}
 
-/// Sends a single one-line command to the running `selkies-desktop` control socket without
-/// blocking the server's Tokio worker threads.
+/// Tells the running `selkies-desktop` through its control socket what one of its settings is to be.
+/// Returns at once.
 #[cfg(unix)]
-fn send_desktop_ipc(line: String) {
+fn tell_desktop(setting: &'static str, value: &'static str) {
+    static WISHES: std::sync::LazyLock<Arc<Wishes>> = std::sync::LazyLock::new(Arc::default);
     let Some(env) = crate::wm::session_env() else {
         return;
     };
@@ -471,13 +467,82 @@ fn send_desktop_ipc(line: String) {
     else {
         return;
     };
-    std::thread::spawn(move || {
-        use std::io::Write;
-        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-            let _ = stream.write_all(line.as_bytes());
+    WISHES.tell(path, setting, value);
+}
+
+/// How long the desktop has to take a wish, before the next one is tried.
+#[cfg(unix)]
+const WISH_TAKES: Duration = Duration::from_millis(500);
+
+/// What the desktop is still to be told. A client may ask for it as often as it likes, and a desktop
+/// that hangs takes nothing: one task tells it, for as long as there is something to tell, and of each
+/// setting the last wish alone.
+#[cfg(unix)]
+#[derive(Default)]
+struct Wishes(Mutex<Waiting>);
+
+#[cfg(unix)]
+#[derive(Default)]
+struct Waiting {
+    wishes: std::collections::BTreeMap<&'static str, (std::path::PathBuf, &'static str)>,
+    /// Whether the task runs, which takes what is put here.
+    told: bool,
+}
+
+#[cfg(unix)]
+impl Wishes {
+    fn tell(
+        self: &Arc<Self>,
+        path: std::path::PathBuf,
+        setting: &'static str,
+        value: &'static str,
+    ) {
+        let mut waiting = self.0.lock();
+        waiting.wishes.insert(setting, (path, value));
+        if waiting.told {
+            return;
         }
-    });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            waiting.told = true;
+            let wishes = Arc::clone(self);
+            runtime.spawn(async move { wishes.work().await });
+        }
+    }
+
+    async fn work(&self) {
+        loop {
+            let next = {
+                let mut waiting = self.0.lock();
+                let next = waiting.wishes.pop_first();
+                waiting.told = next.is_some();
+                next
+            };
+            let Some((setting, (path, value))) = next else {
+                return;
+            };
+            let line = format!("{setting} {value}\n");
+            let given = tokio::time::timeout(WISH_TAKES, give(&path, &line)).await;
+            if let Err(error) = given.unwrap_or_else(|late| Err(late.into())) {
+                debug!(target: "wm", "the desktop was not told {setting} {value}: {error}");
+            }
+        }
+    }
+}
+
+/// Writes `line` to the socket at `path`.
+#[cfg(unix)]
+async fn give(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut desktop = loop {
+        match tokio::net::UnixStream::connect(path).await {
+            // As many as it has room for wait for it already.
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(WISH_TAKES / 20).await;
+            }
+            answered => break answered?,
+        }
+    };
+    desktop.write_all(line.as_bytes()).await
 }
 
 fn send(host: &Arc<dyn InputHost>, conn: ConnId, message: &Message) {
@@ -492,6 +557,51 @@ mod tests {
     use pixelflux::wm::{
         Extents, MenuView, OutputInfo, PopupView, States, WindowId, WindowInfo, WindowView,
     };
+
+    /// A desktop that hangs is told by one task, and once it is back of the last wish.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desktop_that_hangs_is_told_the_last_wish_alone() {
+        use std::os::fd::AsRawFd as _;
+        use tokio::io::AsyncReadExt as _;
+        let dir = std::env::temp_dir().join(format!("selkies-wishes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop.sock");
+        let desktop = tokio::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: the socket is open; one connection fills its queue from here on.
+        assert_eq!(unsafe { libc::listen(desktop.as_raw_fd(), 0) }, 0);
+        let first = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let lost = tokio::time::timeout(WISH_TAKES, give(&path, "lost\n"));
+        assert!(lost.await.is_err());
+
+        let wishes = Arc::new(Wishes::default());
+        for _ in 0..500 {
+            wishes.tell(path.clone(), "panel-position", "top");
+            wishes.tell(path.clone(), "panel-seamless", "on");
+            tokio::task::yield_now().await;
+        }
+        wishes.tell(path.clone(), "panel-position", "bottom");
+        assert!(wishes.0.lock().wishes.len() <= 2);
+        assert_eq!(Arc::strong_count(&wishes), 2, "one task tells it");
+
+        // It is back
+        drop(first);
+        let mut heard = Vec::new();
+        while heard
+            .last()
+            .is_none_or(|line| line != "panel-position bottom\n")
+        {
+            let (mut taken, _) = tokio::time::timeout(WISH_TAKES * 10, desktop.accept())
+                .await
+                .expect("the last wish")
+                .unwrap();
+            let mut line = String::new();
+            taken.read_to_string(&mut line).await.unwrap();
+            heard.push(line);
+        }
+        assert!(heard.len() <= 4, "{heard:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn window(id: WindowId, rect: Rect) -> WindowView {
         WindowView {
