@@ -4130,7 +4130,10 @@ impl FrontController {
         }
         self.seamless.wanted = true;
         self.ui.state.snapshot.display_mode = DisplayMode::Seamless;
-        self.ask_for_masks();
+        // A connection that is only being opened asks by itself once it stands.
+        if self.transport_in_use.is_some() {
+            self.ask_for_masks();
+        }
     }
 
     fn ask_for_masks(&mut self) {
@@ -6573,6 +6576,16 @@ mod tests {
         };
 
         front.execute_ui_command(UiCommand::SetDisplayMode(DisplayMode::Seamless));
+        assert!(asked().is_empty(), "the connection is only being opened");
+        let stands = |front: &mut FrontController| {
+            front.apply_session_update(SessionUpdate::InUse(InUse {
+                wire: selkies_client_core::types::Wire::WebSocket,
+                mode: "websockets".to_owned(),
+                choice: TransportChoice::default(),
+                reason: None,
+            }));
+        };
+        stands(&mut front);
         assert_eq!(asked(), [on]);
         assert!(!front.seamless.chop_active, "not active before server ack");
         told(&mut front, r#"{"kind":"chop","available":true}"#);
@@ -6581,12 +6594,7 @@ mod tests {
         assert!(front.seamless.chop_active, "it answered");
         told(&mut front, FULL);
         assert!(front.seamless.desktop.is_some());
-        front.apply_session_update(SessionUpdate::InUse(InUse {
-            wire: selkies_client_core::types::Wire::WebSocket,
-            mode: "websockets".to_owned(),
-            choice: TransportChoice::default(),
-            reason: None,
-        }));
+        stands(&mut front);
         assert_eq!(asked(), [on]);
         told(
             &mut front,

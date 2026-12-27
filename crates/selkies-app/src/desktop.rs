@@ -2991,9 +2991,6 @@ const fn wheel_pixels(delta: MouseScrollDelta) -> (f32, f32) {
     }
 }
 
-/// Maps a stream-space [`ChopMask`] into physical window pixel rectangles using the exact
-/// Returns the vertical `[y_start, y_end)` stream crop for a seamless overlay window when a
-/// Wayland layer-shell bar strut renders the reserved bar strip separately.
 /// Maps a logical pointer position `(lx, ly)` inside a seamless overlay window to full-stream
 /// `(stream_x, stream_y)` coordinates, accounting for any split bar crop.
 #[expect(
