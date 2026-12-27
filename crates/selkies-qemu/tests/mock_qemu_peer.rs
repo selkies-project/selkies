@@ -1931,7 +1931,7 @@ async fn audio_out_and_in_listeners_deliver_pcm_without_qemu() {
 
         let audio_in = peer.state.listener("audio-in").await;
         initialize_audio(&audio_in, AUDIO_IN_PATH, AUDIO_IN_INTERFACE).await;
-        let empty = audio_in
+        let before = audio_in
             .call_method(
                 None::<()>,
                 AUDIO_IN_PATH,
@@ -1941,8 +1941,8 @@ async fn audio_out_and_in_listeners_deliver_pcm_without_qemu() {
             )
             .await
             .unwrap();
-        let (empty,): (Vec<u8>,) = empty.body().deserialize().unwrap();
-        assert!(empty.is_empty());
+        let (silence,): (Vec<u8>,) = before.body().deserialize().unwrap();
+        assert_eq!(silence, [0; 64], "nothing is captured yet");
 
         let capture = [0x11, 0x22, 0x33, 0x44];
         microphone.push(&capture);

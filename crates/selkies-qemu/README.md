@@ -172,10 +172,10 @@ continues with display and input.
 `--audio-mode` selects:
 
 - `pulse` (default): lazy-starting, self-healing playback through `pacat` and
-  optional capture through `parec`, both found on `PATH`. Guest mute and volume
-  controls are applied in-stream, and format changes or PulseAudio restarts
-  respawn the helper cleanly. The sound server itself is never started by this
-  crate.
+  optional capture through `parec`, both found on `PATH`, the latter only while
+  the guest records. Guest mute and volume controls are applied in-stream, and
+  format changes or PulseAudio restarts respawn the helper cleanly. The sound
+  server itself is never started by this crate.
 - `stdout`: raw negotiated PCM bytes on standard output (not WAV).
 - `null`: consume playback without producing sound.
 - `off`: do not register audio listeners.
@@ -197,9 +197,14 @@ pulseaudio-utils`.
    ```sh
    pactl load-module module-null-sink sink_name=output rate=48000 channels=2
    ```
-3. Point `selkies qemu` at the same `PULSE_SERVER` and pass
-   `--audio-sink output` (plus `--microphone --audio-source output.SelkiesVirtualMic`
-   if microphone forwarding is enabled).
+3. Point `selkies qemu` at the same `PULSE_SERVER` and pass `--audio-sink output`.
+
+With `--microphone` the guest records the browser's microphone, once it is
+turned on in the side menu. With `--microphone-on-start=demand` the browser is
+asked for it when a program in the guest starts to record. Until then, and
+without one, the guest records silence. The host's own microphone never reaches
+the guest unless `--audio-source` names it; with `--attach` the default is the
+sound server's default source, so name `SelkiesVirtualMic` there.
 
 ## Webcam
 

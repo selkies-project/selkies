@@ -22,8 +22,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
+use tokio::time::timeout;
 
 use crate::config::{AudioMode, Config};
 use crate::seldom::Seldom;
@@ -45,6 +46,15 @@ const STREAMS: usize = 16;
 const OUTPUT_CHUNKS: usize = 8;
 const OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_READ_BYTES: usize = 65_536;
+/// The names of the microphone Selkies makes of the browser's: PulseAudio's, and PipeWire's for the
+/// same.
+const VIRTUAL_MICROPHONES: [&str; 2] = ["SelkiesVirtualMic", "output.SelkiesVirtualMic"];
+/// How often a microphone that is not there is looked for while the guest records.
+const MICROPHONE_RETRY: Duration = Duration::from_secs(1);
+/// How long capture goes on after the guest stopped to record, for a program that starts again.
+const MICROPHONE_LINGERS: Duration = Duration::from_secs(5);
+/// How long the microphone may bring nothing before the guest is given silence.
+const MICROPHONE_LAGS: Duration = Duration::from_millis(200);
 const PULSE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// The guest's streams, in the log.
 static SAID: Seldom = Seldom::new();
@@ -633,6 +643,8 @@ struct MicrophoneState {
     bytes: VecDeque<u8>,
     frame_bytes: usize,
     format: PcmFormat,
+    /// When capture last brought anything.
+    fed: Option<Instant>,
 }
 
 /// A bounded, frame-aligned microphone ring whose reads never block QEMU.
@@ -640,21 +652,23 @@ struct MicrophoneState {
 pub struct Microphone {
     state: Mutex<MicrophoneState>,
     capacity: usize,
-    format: watch::Sender<PcmFormat>,
+    /// What the guest records, where it does.
+    wanted: watch::Sender<Option<PcmFormat>>,
 }
 
 impl Microphone {
     /// Creates an empty ring with `capacity` bytes at the default format.
     pub fn new(capacity: usize) -> Arc<Self> {
-        let (format, _) = watch::channel(PcmFormat::default());
+        let (wanted, _) = watch::channel(None);
         Arc::new(Self {
             state: Mutex::new(MicrophoneState {
                 bytes: VecDeque::with_capacity(capacity),
                 frame_bytes: 4,
                 format: PcmFormat::default(),
+                fed: None,
             }),
             capacity: capacity.max(4),
-            format,
+            wanted,
         })
     }
 
@@ -668,6 +682,7 @@ impl Microphone {
             return;
         }
         let mut state = self.lock();
+        state.fed = Some(Instant::now());
         let frame = state.frame_bytes.max(1);
         let capacity = self.capacity / frame * frame;
         state.bytes.extend(bytes.iter().copied());
@@ -692,13 +707,21 @@ impl Microphone {
         self.lock().format
     }
 
-    /// Subscribes to guest format changes for the capture process.
-    pub fn subscribe_format(&self) -> watch::Receiver<PcmFormat> {
-        self.format.subscribe()
+    /// Whether capture has brought nothing for longer than it takes between two pieces.
+    fn is_silent(&self) -> bool {
+        self.lock()
+            .fed
+            .is_none_or(|fed| fed.elapsed() > MICROPHONE_LAGS)
     }
 
-    fn set_format(&self, format: PcmFormat) {
-        {
+    /// Follows what the guest records.
+    fn wanted(&self) -> watch::Receiver<Option<PcmFormat>> {
+        self.wanted.subscribe()
+    }
+
+    /// The guest records in `format`, or no more. What was captured before is dropped.
+    fn want(&self, format: Option<PcmFormat>) {
+        if let Some(format) = format {
             let mut state = self.lock();
             state.bytes.clear();
             state.frame_bytes = usize::try_from(format.frame_bytes).unwrap_or(1).max(1);
@@ -706,7 +729,7 @@ impl Microphone {
         }
         // This updates the stored value even when `run_microphone` has not subscribed yet, and
         // restarts its capture for another format alone.
-        self.format
+        self.wanted
             .send_if_modified(|current| std::mem::replace(current, format) != format);
     }
 
@@ -759,9 +782,8 @@ impl AudioInListener {
             .filter(records)
             .or_else(|| streams.open.keys().copied().find(records));
         self.microphone.clear();
-        if let Some(stream) = streams.recording.and_then(|id| streams.open.get(&id)) {
-            self.microphone.set_format(stream.format);
-        }
+        let stream = streams.recording.and_then(|id| streams.open.get(&id));
+        self.microphone.want(stream.map(|stream| stream.format));
     }
 }
 
@@ -855,11 +877,17 @@ impl AudioInListener {
         let requested = usize::try_from(size)
             .unwrap_or(MAX_READ_BYTES)
             .min(MAX_READ_BYTES);
-        if streams.recording != Some(id) || stream.muted {
+        let mut data = Vec::new();
+        if streams.recording == Some(id) && !stream.muted {
+            data = self.microphone.read(requested);
+            if data.is_empty() && !self.microphone.is_silent() {
+                return data;
+            }
+        }
+        if data.is_empty() {
             // Without any, the guest's sound card stands still and its program fails.
             return stream.format.silence(requested);
         }
-        let mut data = self.microphone.read(requested);
         if stream.volume.iter().any(|&v| v != u8::MAX) {
             apply_volume(stream.format, &stream.volume, &mut data);
         }
@@ -1155,10 +1183,8 @@ fn stop_child(child: &SharedChild) {
     }
 }
 
-/// Captures PulseAudio PCM into `microphone`, following QEMU's negotiated format.
-///
-/// The function returns on shutdown. A missing or failing `parec` is retried without affecting
-/// display or playback; a format change restarts capture immediately rather than mixing layouts.
+/// Captures PulseAudio PCM into `microphone` while the guest records, in the format it does, until
+/// shutdown. A missing or failing `parec` is retried without affecting display or playback.
 pub async fn run_microphone(
     config: &Config,
     microphone: Arc<Microphone>,
@@ -1167,63 +1193,126 @@ pub async fn run_microphone(
     if !config.audio_mode.captures_input() {
         return;
     }
-    let mut formats = microphone.subscribe_format();
+    let start = |format| async move {
+        match source(config).await {
+            Some(source) => spawn_capture(config, source, format).map(Some),
+            None => Ok(None),
+        }
+    };
+    tokio::select! {
+        () = capture(&microphone, start) => {}
+        _ = shutdown.wait_for(|stop| *stop) => {}
+    }
+}
+
+/// Runs what `start` starts for each time the guest records: what the sound is read from, and what
+/// ends with it. `start` gives nothing while there is nothing to capture from yet.
+async fn capture<R, K, F>(microphone: &Microphone, start: impl Fn(PcmFormat) -> F)
+where
+    R: AsyncRead + Unpin,
+    F: Future<Output = Result<Option<(R, K)>, String>>,
+{
+    let mut wanted = microphone.wanted();
     let mut buffer = vec![0_u8; 8192];
-    while !*shutdown.borrow() {
-        let format = *formats.borrow_and_update();
-        let mut child = match spawn_capture(config, format) {
-            Ok(child) => child,
-            Err(error) => {
-                warn!(target: "audio", "microphone capture unavailable ({error}); retrying");
-                if wait_or_shutdown(Duration::from_secs(1), &mut shutdown).await {
-                    return;
-                }
-                continue;
+    let mut warned = false;
+    loop {
+        let Some(format) = *wanted.borrow_and_update() else {
+            if wanted.changed().await.is_err() {
+                return;
             }
-        };
-        let Some(mut output) = child.stdout.take() else {
-            let _ = child.kill().await;
             continue;
         };
-        let mut restart = false;
-        loop {
-            tokio::select! {
-                result = output.read(&mut buffer) => {
-                    match result {
-                        Ok(0) => break,
-                        Ok(count) => microphone.push(&buffer[..count]),
-                        Err(error) => {
-                            debug!(target: "audio", "microphone read failed: {error}");
-                            break;
-                        }
+        let mut failed = None;
+        match start(format).await {
+            Ok(None) => {}
+            Err(error) => failed = Some(error),
+            Ok(Some((mut output, _running))) => {
+                let mut heard = false;
+                let mut unwanted = std::pin::pin!(unwanted(wanted.clone(), format));
+                let ended = loop {
+                    tokio::select! {
+                        read = output.read(&mut buffer) => match read {
+                            Ok(count @ 1..) => {
+                                heard = true;
+                                microphone.push(&buffer[..count]);
+                            }
+                            _ => break true,
+                        },
+                        () = &mut unwanted => break false,
                     }
+                };
+                if !ended {
+                    continue;
                 }
-                changed = formats.changed() => {
-                    if changed.is_err() {
-                        let _ = child.kill().await;
-                        return;
-                    }
-                    restart = true;
-                    break;
-                }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        return;
-                    }
-                }
+                warned &= !heard;
+                failed = (!heard).then(|| "parec ended at once".to_owned());
             }
         }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        if !restart && wait_or_shutdown(Duration::from_secs(1), &mut shutdown).await {
+        if let Some(error) = failed
+            && !std::mem::replace(&mut warned, true)
+        {
+            warn!(target: "audio", "the guest's microphone stays silent ({error}); retrying");
+        }
+        tokio::time::sleep(MICROPHONE_RETRY).await;
+    }
+}
+
+/// Waits until the guest records in another format, or has not recorded for a while.
+async fn unwanted(mut wanted: watch::Receiver<Option<PcmFormat>>, format: PcmFormat) {
+    loop {
+        let now = *wanted.borrow_and_update();
+        let changed = match now {
+            Some(now) if now != format => return,
+            Some(_) => wanted.changed().await,
+            None => match timeout(MICROPHONE_LINGERS, wanted.changed()).await {
+                Ok(changed) => changed,
+                Err(_) => return,
+            },
+        };
+        if changed.is_err() {
             return;
         }
     }
 }
 
-fn spawn_capture(config: &Config, format: PcmFormat) -> Result<tokio::process::Child, String> {
+/// The source to capture from: the server's default where none is named, and Selkies' microphone
+/// under the name it has here, or nothing while it is not there. PipeWire would give another
+/// source for it then, which is the host's own microphone.
+async fn source(config: &Config) -> Option<Option<String>> {
+    let Some(named) = config.audio_source.as_deref() else {
+        return Some(None);
+    };
+    if !VIRTUAL_MICROPHONES.contains(&named) {
+        return Some(Some(named.to_owned()));
+    }
+    let mut command = tokio::process::Command::new("pactl");
+    command
+        .args(["list", "short", "sources"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(server) = config.pulse_server.as_deref() {
+        command.env("PULSE_SERVER", server);
+    }
+    let listed = timeout(Duration::from_secs(2), command.output()).await;
+    let listed = listed.ok()?.ok()?.stdout;
+    virtual_microphone(&String::from_utf8_lossy(&listed)).map(|name| Some(name.to_owned()))
+}
+
+/// Selkies' microphone among the sources `pactl list short sources` gives.
+fn virtual_microphone(sources: &str) -> Option<&'static str> {
+    VIRTUAL_MICROPHONES.into_iter().find(|name| {
+        sources
+            .lines()
+            .any(|line| line.split('\t').nth(1) == Some(name))
+    })
+}
+
+fn spawn_capture(
+    config: &Config,
+    source: Option<String>,
+    format: PcmFormat,
+) -> Result<(tokio::process::ChildStdout, tokio::process::Child), String> {
     let mut command = tokio::process::Command::new("parec");
     command.args([
         "--raw".to_owned(),
@@ -1235,26 +1324,21 @@ fn spawn_capture(config: &Config, format: PcmFormat) -> Result<tokio::process::C
         "--client-name=selkies-qemu".to_owned(),
         "--stream-name=guest-mic".to_owned(),
     ]);
-    if let Some(source) = config.audio_source.as_deref() {
+    if let Some(source) = source {
         command.arg(format!("--device={source}"));
     }
     if let Some(server) = config.pulse_server.as_deref() {
         command.env("PULSE_SERVER", server);
     }
-    command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| format!("start parec: {error}"))
-}
-
-async fn wait_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        () = tokio::time::sleep(duration) => false,
-        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
-    }
+        .map_err(|error| format!("start parec: {error}"))?;
+    let output = child.stdout.take().ok_or("parec has no output")?;
+    Ok((output, child))
 }
 
 #[cfg(test)]
@@ -1447,7 +1531,7 @@ mod tests {
         let mic = Microphone::new(64);
         mic.push(&[1, 2, 3, 4, 5, 6, 7, 8]);
         let mono = PcmFormat::new(16, true, false, 48_000, 1, 2, false).unwrap();
-        mic.set_format(mono);
+        mic.want(Some(mono));
         assert!(mic.read(8).is_empty());
         assert_eq!(mic.format(), mono);
     }
@@ -1506,9 +1590,70 @@ mod tests {
         let mic = Microphone::new(64);
         let negotiated = PcmFormat::new(16, true, false, 16_000, 1, 2, false).unwrap();
         // No subscriber exists yet (mirrors AudioInListener::init arriving during connect).
-        mic.set_format(negotiated);
-        let mut rx = mic.subscribe_format();
-        assert_eq!(*rx.borrow_and_update(), negotiated);
+        mic.want(Some(negotiated));
+        assert_eq!(*mic.wanted().borrow(), Some(negotiated));
+    }
+
+    #[test]
+    fn a_guest_that_records_what_is_not_there_hears_silence() {
+        let mic = Microphone::new(64);
+        let listener = AudioInListener::new(Arc::clone(&mic));
+        listener
+            .init(1, 16, true, false, 48_000, 1, 2, 96_000, false)
+            .unwrap();
+        assert_eq!(listener.read(1, 5), vec![0; 4], "no capture runs");
+        mic.push(&[1, 2]);
+        assert_eq!(listener.read(1, 4), vec![1, 2]);
+        assert!(listener.read(1, 4).is_empty(), "more is on its way");
+        thread::sleep(MICROPHONE_LAGS + Duration::from_millis(20));
+        assert_eq!(listener.read(1, 4), vec![0; 4]);
+    }
+
+    #[test]
+    fn selkies_microphone_is_found_under_either_name() {
+        let pulse = "0\toutput.monitor\tmodule-null-sink.c\n2\tSelkiesVirtualMic\tx\n";
+        assert_eq!(virtual_microphone(pulse), Some("SelkiesVirtualMic"));
+        let pipewire = "57\toutput.SelkiesVirtualMic\tPipeWire\ts16le 2ch 48000Hz\tIDLE\n";
+        assert_eq!(
+            virtual_microphone(pipewire),
+            Some("output.SelkiesVirtualMic")
+        );
+        assert_eq!(virtual_microphone("0\toutput.monitor\tx\n"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_microphone_is_captured_only_while_the_guest_records() {
+        let mic = Microphone::new(64);
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let (seen, captured) = (Arc::clone(&starts), Arc::clone(&mic));
+        tokio::spawn(async move {
+            let start = |format: PcmFormat| {
+                let mut starts = seen.lock().unwrap();
+                starts.push(format.rate);
+                let there = starts.len() > 1;
+                std::future::ready(Ok(there.then(|| tokio::io::duplex(64))))
+            };
+            capture(&captured, start).await;
+        });
+        let format = |rate| PcmFormat::new(16, true, false, rate, 1, 2, false);
+        let after = async |wanted: Option<PcmFormat>, wait: Duration| {
+            mic.want(wanted);
+            tokio::time::sleep(wait).await;
+            starts.lock().unwrap().clone()
+        };
+        let second = Duration::from_secs(1);
+        assert!(after(None, second * 30).await.is_empty(), "nobody records");
+        // The source is not there at first.
+        assert_eq!(after(format(48_000), second * 9).await, [48_000; 2]);
+        after(None, MICROPHONE_LINGERS / 2).await;
+        let again = after(format(48_000), second * 9).await;
+        assert_eq!(again, [48_000; 2], "a short pause ends no capture");
+        assert_eq!(
+            after(format(16_000), second).await,
+            [48_000, 48_000, 16_000]
+        );
+        after(None, MICROPHONE_LINGERS * 2).await;
+        assert_eq!(after(format(16_000), second).await.len(), 4);
     }
 
     #[test]

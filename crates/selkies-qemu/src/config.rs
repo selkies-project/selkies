@@ -43,9 +43,10 @@ Bridge options:
                             (QEMU_CONSOLES)
   --audio-mode MODE         pulse, stdout, null, or off [pulse] (QEMU_AUDIO_MODE)
   --audio-sink NAME         PulseAudio playback sink [server default] (QEMU_AUDIO_SINK)
-  --audio-source NAME       PulseAudio capture source [server default] (QEMU_AUDIO_SOURCE)
+  --audio-source NAME       PulseAudio capture source [the browser's microphone, or the server's
+                            default with --attach] (QEMU_AUDIO_SOURCE)
   --pulse-server SERVER     PulseAudio server [PULSE_SERVER]
-  --microphone              Enable QEMU AudioInListener in PulseAudio mode (QEMU_MICROPHONE)
+  --microphone              Let the guest record, in pulse mode (QEMU_MICROPHONE)
   --no-clipboard            Keep the guest's clipboard and the page's apart (QEMU_NO_CLIPBOARD)
   --webcam-socket PATH      Selkies webcam socket [XDG_RUNTIME_DIR/selkies_webcam0.sock]
                             (QEMU_WEBCAM_SOCKET)

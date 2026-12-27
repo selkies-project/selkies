@@ -711,6 +711,11 @@ fn run_integrated(
         };
 
         config.wayland_display = wayland_socket;
+        if config.microphone {
+            // The host's default source may be a microphone in its room.
+            let ours = || crate::audio::VIRTUAL_MIC_SOURCE.to_owned();
+            config.audio_source.get_or_insert_with(ours);
+        }
         if let Transport::Qmp { socket } = &config.transport
             && settings::settings().vm_controls().on
             && let Some(presses) = machine::buttons()
