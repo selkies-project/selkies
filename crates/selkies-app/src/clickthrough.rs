@@ -36,6 +36,8 @@ pub struct ClickThrough {
     applied: Option<Vec<(i32, i32, i32, i32)>>,
     /// The window's size and the parts, not yet made one, that `applied` came of.
     parts: Option<((u32, u32), Vec<PixelRect>)>,
+    #[cfg(target_os = "linux")]
+    way: Option<Way>,
     #[cfg(target_os = "macos")]
     macos_ignoring: Option<bool>,
 }
@@ -44,12 +46,7 @@ impl ClickThrough {
     /// Creates a new click-through controller starting in normal (full-window input) mode.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            applied: None,
-            parts: None,
-            #[cfg(target_os = "macos")]
-            macos_ignoring: None,
-        }
+        Self::default()
     }
 
     /// Updates the window's OS input region to `rects` (physical pixel `(x, y, w, h)` tuples), or
@@ -64,7 +61,11 @@ impl ClickThrough {
             (Some(prev), Some(next)) if prev == next => return false,
             _ => {}
         }
-        if let Err(err) = apply_platform(window, rects) {
+        #[cfg(target_os = "linux")]
+        let asked = apply_platform(window, rects, &mut self.way);
+        #[cfg(not(target_os = "linux"))]
+        let asked = apply_platform(window, rects);
+        if let Err(err) = asked {
             self.parts = None;
             log::debug!(target: "desktop", "click-through input region not updated: {err}");
             return false;
@@ -146,34 +147,93 @@ impl ClickThrough {
     }
 }
 
+/// Over what a window's region is asked for, kept as long as the window is there: a region changes
+/// with each picture while a window of the session is moved, a new connection is waited for each time,
+/// and a new registry of Wayland's stays with the compositor until the program ends.
 #[cfg(target_os = "linux")]
-fn apply_platform(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Result<(), String> {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    let handle = window
-        .window_handle()
-        .map_err(|err| err.to_string())?
-        .as_raw();
-    match handle {
-        RawWindowHandle::Xlib(h) => {
-            let xid = u32::try_from(h.window).map_err(|_| "invalid Xlib window id".to_owned())?;
-            apply_x11(None, xid, rects)
-        }
-        RawWindowHandle::Xcb(h) => apply_x11(None, h.window.get(), rects),
-        RawWindowHandle::Wayland(_) => apply_wayland(window, rects),
-        _ => Ok(()),
+enum Way {
+    X11(Box<x11rb::rust_connection::RustConnection>, u32),
+    Wayland(
+        Box<crate::compositor::Asked>,
+        wayland_client::protocol::wl_compositor::WlCompositor,
+    ),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for Way {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::X11(..) => "X11",
+            Self::Wayland(..) => "Wayland",
+        })
     }
 }
 
 #[cfg(target_os = "linux")]
-fn apply_x11(
-    server: Option<&str>,
+impl Way {
+    /// The way to `window`, or none where its system has no such regions.
+    fn to(window: &Window) -> Result<Option<Self>, String> {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        let handle = window
+            .window_handle()
+            .map_err(|err| err.to_string())?
+            .as_raw();
+        match handle {
+            RawWindowHandle::Xlib(h) => {
+                let xid = u32::try_from(h.window).map_err(|_| "invalid Xlib window id")?;
+                Self::to_x11(None, xid).map(Some)
+            }
+            RawWindowHandle::Xcb(h) => Self::to_x11(None, h.window.get()).map(Some),
+            RawWindowHandle::Wayland(_) => {
+                let asked = crate::compositor::Asked::of(window)?;
+                let compositor = asked.bind()?;
+                Ok(Some(Self::Wayland(Box::new(asked), compositor)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn to_x11(server: Option<&str>, xid: u32) -> Result<Self, String> {
+        let (connection, _) = x11rb::connect(server).map_err(|err| err.to_string())?;
+        Ok(Self::X11(Box::new(connection), xid))
+    }
+
+    fn ask(&mut self, rects: Option<&[PixelRect]>, scale: f64) -> Result<(), String> {
+        match self {
+            Self::X11(connection, xid) => ask_x11(connection, *xid, rects),
+            Self::Wayland(asked, compositor) => ask_wayland(asked, compositor, rects, scale),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_platform(
+    window: &Window,
+    rects: Option<&[PixelRect]>,
+    way: &mut Option<Way>,
+) -> Result<(), String> {
+    if way.is_none() {
+        *way = Way::to(window)?;
+    }
+    let Some(there) = way else {
+        return Ok(());
+    };
+    let asked = there.ask(rects, window.scale_factor().max(0.1));
+    if asked.is_err() {
+        *way = None;
+    }
+    asked
+}
+
+#[cfg(target_os = "linux")]
+fn ask_x11(
+    conn: &x11rb::rust_connection::RustConnection,
     xid: u32,
-    rects: Option<&[(i32, i32, i32, i32)]>,
+    rects: Option<&[PixelRect]>,
 ) -> Result<(), String> {
     use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
     use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
 
-    let (conn, _) = x11rb::connect(server).map_err(|err| err.to_string())?;
     let asked = match rects {
         None => conn.shape_mask(SO::SET, SK::INPUT, xid, 0, 0, x11rb::NONE),
         Some(slice) => {
@@ -220,10 +280,12 @@ mod wayland_input {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_wayland(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Result<(), String> {
-    use wayland_client::protocol::wl_compositor::WlCompositor;
-
-    let asked = crate::compositor::Asked::of(window)?;
+fn ask_wayland(
+    asked: &mut crate::compositor::Asked,
+    compositor: &wayland_client::protocol::wl_compositor::WlCompositor,
+    rects: Option<&[PixelRect]>,
+    scale: f64,
+) -> Result<(), String> {
     // `wl_surface.set_input_region` is double-buffered state latched by the next surface commit.
     // Never call `wl_surface.commit()` from the main thread: the Canvas draw thread owns EGL swaps
     // on this surface, and a concurrent commit races with `wp_linux_drm_syncobj_surface_v1`
@@ -233,9 +295,7 @@ fn apply_wayland(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Res
             asked.surface.set_input_region(None);
         }
         Some(slice) => {
-            let compositor: WlCompositor = asked.bind()?;
             let region = compositor.create_region(&asked.queue.handle(), ());
-            let scale = window.scale_factor().max(0.1);
             for &(x, y, w, h) in slice {
                 if w <= 0 || h <= 0 {
                     continue;
@@ -268,8 +328,7 @@ fn apply_wayland(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Res
             region.destroy();
         }
     }
-    let _ = asked.sent()?;
-    Ok(())
+    asked.flush()
 }
 
 #[cfg(windows)]
@@ -425,9 +484,10 @@ mod tests {
             .check()
             .unwrap();
         let parts = [(10, 10, 20, 20), (50, 50, 20, 20), (90, 90, 9, 9)];
+        let mut way = Way::to_x11(Some(&server.name), window).unwrap();
         for turn in 0..200 {
             let rects = (turn % 2 == 0).then_some(&parts[..]);
-            apply_x11(Some(&server.name), window, rects).unwrap();
+            way.ask(rects, 1.0).unwrap();
             let region = to.shape_get_rectangles(window, SK::INPUT).unwrap();
             let has = region.reply().unwrap().rectangles.len();
             assert_eq!(has, rects.map_or(1, <[_]>::len), "turn {turn}");

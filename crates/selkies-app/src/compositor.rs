@@ -80,6 +80,13 @@ impl Asked {
         bound.map_err(|err| err.to_string())
     }
 
+    /// Sends what was asked, and stays for more: what the compositor said meanwhile is let go.
+    pub fn flush(&mut self) -> Result<(), String> {
+        let heard = self.queue.dispatch_pending(&mut Deaf);
+        heard.map_err(|err| err.to_string())?;
+        self.connection.flush().map_err(|err| err.to_string())
+    }
+
     /// Sends what was asked, and returns the connection to take it back over.
     pub fn sent(self) -> Result<Connection, String> {
         self.connection.flush().map_err(|err| err.to_string())?;
