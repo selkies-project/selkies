@@ -321,19 +321,33 @@ else
     # A phone's clipboard is within reach of the program on the screen alone, so the copy is pasted into the
     # search field of the system's settings, written on there, and copied from there
     adb shell am start -W -a android.settings.APP_SEARCH_SETTINGS
-    # On a slow emulator the field takes keys only a while after it is drawn
-    for _ in $(seq 20); do
+    # Whether the field has the keys, and what is in it, by the system's own word. Where it has not, which
+    # a slow emulator is late with, it is tapped as a user would
+    field() {
         adb shell uiautomator dump /sdcard/fields.xml > /dev/null || true
-        adb shell cat /sdcard/fields.xml | tr '>' '\n' | grep 'android.widget.EditText' | grep -q 'focused="true"' && break
+        adb shell cat /sdcard/fields.xml | tr '>' '\n' | grep -E 'class="android\.widget\.(EditText|AutoCompleteTextView)"' | head -n 1
+    }
+    for _ in $(seq 3); do
+        for _ in $(seq 10); do
+            node="$(field)"
+            case "${node}" in *'focused="true"'*) break ;; esac
+            middle="$(echo "${node}" | sed -nE 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/p' \
+                | awk '{ print int(($1 + $3) / 2), int(($2 + $4) / 2) }')"
+            # shellcheck disable=SC2086  # two numbers
+            [ -z "${middle}" ] || tap ${middle}
+            sleep 1
+        done
         sleep 1
+        adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_A
+        adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_V
+        adb shell input text "${TEXT}"
+        sleep 2
+        node="$(field)"
+        case "${node}" in *"${TEXT}"*) break ;; esac
+        echo "the search field of the phone's settings did not take the keys: ${node:-there is none}"
     done
-    sleep 1
-    adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_V
-    adb shell input text "${TEXT}"
-    sleep 2
     want="${came}${TEXT}"
-    adb shell uiautomator dump /sdcard/fields.xml > /dev/null || true
-    got="$(adb shell cat /sdcard/fields.xml | grep -o "[^\"]*${TEXT}" | head -n 1 | sed "s/${TEXT}\$//")"
+    got="$(echo "${node}" | grep -o "[^\"]*${TEXT}" | head -n 1 | sed "s/${TEXT}\$//")"
     look "${OUT}/copies"
     adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_A
     adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_C
@@ -342,6 +356,8 @@ fi
 sleep 5
 if [ "${got}" = "${came}" ]; then
     echo "ok: a copy comes: ${got}"
+elif [ "${WHERE}" != x11 ] && [ "${node#*"${TEXT}"}" = "${node}" ]; then
+    fail copies "the phone's search field took no keys, so this says nothing of the copies"
 else
     fail copies "the desktop's copy, '${came}', came as: '${got}'"
 fi

@@ -2119,6 +2119,7 @@ mod tests {
         assert!(!larger.video_lossless_still().on);
         let payload = larger.client_payload();
         assert!(!payload.contains_key("video_png_still_max_mib"));
+        assert_eq!(payload["video_lossless_still"]["value"], json!(false));
         for (raw, expected) in [("0", 1), ("4", 4), ("6", 6), ("999", 8), ("bad", 4)] {
             let s = parse(&["--video-png-still-max-mib", raw], &env);
             assert_eq!(s.video_png_still_max_mib(), expected);

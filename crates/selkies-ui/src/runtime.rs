@@ -246,7 +246,7 @@ impl SelkiesUi {
             return format!("home_ask:{asked:?}");
         }
         if let Some(asked) = self.state.file_prompts.first() {
-            return format!("prompt:{}", asked.id);
+            return format!("prompt:{}:{}", asked.id, asked.in_session);
         }
         if self.state.screen_placement.open {
             return "sides".to_owned();

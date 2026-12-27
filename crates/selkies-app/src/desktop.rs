@@ -32,10 +32,11 @@ use selkies_client_core::input::{
     MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_PRIMARY, MOUSE_BUTTON_SCROLL_DOWN, MOUSE_BUTTON_SCROLL_UP,
     MOUSE_BUTTON_SECONDARY, ModifierMask, encoder,
 };
-use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, ViewportRect};
+use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, ViewportRect, pixel_at};
 use selkies_ui::contract::Rect as UiRect;
 use selkies_ui::contract::{DisplayMode, InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
+use selkies_ui::i18n::Translator;
 use selkies_ui::input::{
     DisplayMetrics, KeyCode as UiKeyCode, Modifiers as UiModifiers, MouseButton as UiMouseButton,
     UiInput,
@@ -484,7 +485,9 @@ impl DesktopApp {
     /// Asks the user, in the system's own dialog, for files or for a place to save one.
     fn pick(&self, wanted: Wanted) {
         let window = self.primary.as_ref().map(|p| &*p.window);
-        self.picker.ask(wanted, window, &self.front.runtime());
+        let title = picks_as(&wanted, Translator::new(self.front.ui.state.locale));
+        self.picker
+            .ask(wanted, &title, window, &self.front.runtime());
     }
 
     /// Does with what the user picked what it was picked for.
@@ -3001,6 +3004,17 @@ const fn wheel_pixels(delta: MouseScrollDelta) -> (f32, f32) {
     }
 }
 
+/// The title of the system's dialog that picks what is `wanted`.
+fn picks_as(wanted: &Wanted, words: Translator) -> String {
+    let title = match wanted {
+        Wanted::Dialog(asked) if asked.save => "fileDialog.saveTitle",
+        Wanted::Dialog(_) => "fileDialog.openTitle",
+        Wanted::Folder(_) => "sections.files.uploadButton",
+        Wanted::ToOpen => "client.openFile",
+    };
+    words.t(title).to_owned()
+}
+
 /// Maps a logical pointer position `(lx, ly)` inside a seamless overlay window to full-stream
 /// `(stream_x, stream_y)` coordinates, accounting for any split bar crop.
 #[expect(
@@ -3017,26 +3031,20 @@ fn map_overlay_pointer_to_stream(
     split: Option<(BarEdge, u32)>,
     stream_size: Option<(u32, u32)>,
 ) -> Option<(i32, i32)> {
-    let Some((sw, sh)) = stream_size else {
-        let pt = topology.map_letterboxed_window_to_stream(display_id, lx, ly, win_w, win_h)?;
-        return Some((pt.stream_x, pt.stream_y));
-    };
-    let Some((cy0, cy1)) = split_crop_y(split, sh) else {
+    // In the window's own pixels, by which it is told whether the picture fills it one to one.
+    let scale = topology.display(display_id)?.scale_factor;
+    let [lx, ly, win_w, win_h] = [lx, ly, win_w, win_h].map(|side| side * scale);
+    let crop = stream_size.and_then(|(sw, sh)| Some((sw, split_crop_y(split, sh)?)));
+    let Some((sw, (cy0, cy1))) = crop else {
         let pt = topology.map_letterboxed_window_to_stream(display_id, lx, ly, win_w, win_h)?;
         return Some((pt.stream_x, pt.stream_y));
     };
     let crop_h = cy1 - cy0;
     let vp = ViewportRect::fit_aspect(win_w.max(1.0), win_h.max(1.0), sw.max(1), crop_h.max(1));
-    let nx = ((lx - vp.origin_x) / vp.width.max(1.0)).clamp(0.0, 1.0);
-    let ny = ((ly - vp.origin_y) / vp.height.max(1.0)).clamp(0.0, 1.0);
-    let max_x = i32::try_from(sw.saturating_sub(1)).unwrap_or(0);
-    let max_y = i32::try_from(sh.saturating_sub(1)).unwrap_or(0);
-    let sx = ((nx * (sw.saturating_sub(1) as f32)).round() as i32).clamp(0, max_x);
-    let sy = i32::try_from(cy0)
-        .unwrap_or(0)
-        .saturating_add((ny * (crop_h.saturating_sub(1) as f32)).round() as i32)
-        .clamp(0, max_y);
-    Some((sx, sy))
+    let along = |at: f32, origin: f32, side: f32| f64::from((at - origin) / side.max(1.0));
+    let sx = pixel_at(along(lx, vp.origin_x, vp.width), sw);
+    let sy = pixel_at(along(ly, vp.origin_y, vp.height), crop_h);
+    Some((sx, i32::try_from(cy0).unwrap_or(0).saturating_add(sy)))
 }
 
 /// Extra logical-pixel click-through margin around remote windows so CSD invisible outer resize
@@ -3325,6 +3333,21 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_of_the_system_says_what_it_is_for() {
+        let words = Translator::new(selkies_ui::i18n::Locale::En);
+        let title = |wanted: Wanted| picks_as(&wanted, words);
+        assert_eq!(title(Wanted::Folder(String::new())), "Upload Files");
+        for (save, says) in [(true, "Save a file"), (false, "Open a file")] {
+            let asked = selkies_ui::state::FilePrompt {
+                save,
+                ..Default::default()
+            };
+            assert_eq!(title(Wanted::Dialog(asked)), says);
+        }
+        assert!(!title(Wanted::ToOpen).contains('.'));
+    }
+
+    #[test]
     fn a_window_has_the_programs_icon() {
         assert!(window_icon().is_some());
     }
@@ -3372,6 +3395,32 @@ mod tests {
             Some((2560, 1392)),
         );
         assert_eq!(full_hit, Some((500, 100)));
+    }
+
+    #[test]
+    fn a_pointer_is_over_the_pixel_it_points_at_whatever_the_scale() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            // An odd side, whose last pixel the stream has not.
+            let geom = DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, 1921, 1081, scale);
+            let mut topology = selkies_client_core::monitors::MonitorTopology::new(geom);
+            topology.update_stream_size(PRIMARY_DISPLAY_ID, 1920, 1080);
+            for x in 0..1920_u16 {
+                let y = x.min(1079);
+                let [lx, ly, w, h] = [x, y, 1921, 1081].map(|px| f32::from(px) / scale);
+                let (stream, split) = (Some((1920, 1080)), None);
+                let at = map_overlay_pointer_to_stream(
+                    &topology,
+                    PRIMARY_DISPLAY_ID,
+                    lx,
+                    ly,
+                    w,
+                    h,
+                    split,
+                    stream,
+                );
+                assert_eq!(at, Some((i32::from(x), i32::from(y))), "at {scale}");
+            }
+        }
     }
 
     #[test]

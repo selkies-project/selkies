@@ -50,7 +50,7 @@ impl Picker {
     }
 
     /// Asks the user for files, or for a place to save one.
-    pub fn ask(&self, wanted: Wanted, window: Option<&Window>, _runtime: &Runtime) {
+    pub fn ask(&self, wanted: Wanted, _title: &str, window: Option<&Window>, _runtime: &Runtime) {
         let (kind, name) = match &wanted {
             Wanted::Dialog(asked) if asked.save => (place(), asked.name.clone()),
             Wanted::Dialog(asked) if asked.directory => (None, String::new()),

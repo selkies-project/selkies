@@ -29,7 +29,9 @@ use url::Url;
 
 use super::abroad;
 use crate::tls::build_rustls_client_config;
-use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, UntrustedCertificate};
+use crate::types::{
+    AuthConfig, ClientConfig, ClientCoreError, Result, Unreached, UntrustedCertificate,
+};
 
 /// Custom token header attached for [`AuthConfig::Token`] alongside `Authorization: Bearer`.
 pub const SELKIES_TOKEN_HEADER: &str = "x-selkies-token";
@@ -798,8 +800,19 @@ impl SelkiesHttpClient {
                 || msg.contains("Handshake")
             {
                 ClientCoreError::Tls(format!("HTTPS request to {} failed: {err}", self.host_key))
+            } else if err.is_connect() {
+                log::info!(target: "http", "{} was not asked for: {msg}", url.path());
+                ClientCoreError::Unreached {
+                    why: if msg.contains("ConnectionRefused") {
+                        Unreached::Refused
+                    } else {
+                        Unreached::NoAnswer
+                    },
+                    detail: "the server was not reached".to_owned(),
+                }
             } else {
-                ClientCoreError::Http(format!("HTTP request to {url} failed: {err}"))
+                log::info!(target: "http", "the request to {} broke: {msg}", url.path());
+                ClientCoreError::Broken
             }
         })?;
 
@@ -808,6 +821,7 @@ impl SelkiesHttpClient {
             return Ok(response);
         }
         let answer = Self::collected(response, url, MAX_JSON_RESPONSE_BYTES).await?;
+        let words = said_in(&answer);
         let said = format!(
             "HTTP {} for {}: {}",
             status.as_u16(),
@@ -817,7 +831,16 @@ impl SelkiesHttpClient {
         Err(match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ClientCoreError::Auth(said),
             StatusCode::NOT_FOUND => ClientCoreError::NotFound(said),
-            _ => ClientCoreError::Http(said),
+            _ => match words {
+                Some(words) => {
+                    log::info!(target: "http", "{said}");
+                    ClientCoreError::Refused {
+                        status: status.as_u16(),
+                        said: words,
+                    }
+                }
+                None => ClientCoreError::Http(said),
+            },
         })
     }
 }
@@ -940,6 +963,15 @@ fn percent_encode_upload_path(rel: &str) -> String {
         }
     }
     out
+}
+
+/// What a server's answer says to a user, the `message` of its JSON, short enough to be shown.
+fn said_in(answer: &[u8]) -> Option<String> {
+    const SHOWN: usize = 300;
+    let answer: serde_json::Value = serde_json::from_slice(answer).ok()?;
+    let words = answer.get("message")?.as_str()?.trim();
+    let shown = words.chars().filter(|c| !c.is_control()).take(SHOWN);
+    Some(shown.collect()).filter(|words: &String| !words.is_empty())
 }
 
 /// Extracts a bounded UTF-8 diagnostic snippet from an HTTP error response body.
@@ -1325,6 +1357,18 @@ mod tests {
         assert!(matches!(refused, ClientCoreError::Untrusted(cert) if cert.changed));
 
         server.await.expect("tls server join");
+
+        // Nothing listens there any more.
+        let client4 = SelkiesHttpClient::new(&cfg).expect("client 4");
+        let gone = client4.status().await.expect_err("not reached");
+        assert!(matches!(
+            gone,
+            ClientCoreError::Unreached {
+                why: Unreached::Refused,
+                ..
+            }
+        ));
+        assert_eq!(gone.to_string(), "the server was not reached");
 
         let expected_basic = format!("Basic {}", BASE64.encode(b"abc:secret"));
         let recorded_auth = basic_seen.lock();

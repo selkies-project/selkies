@@ -127,6 +127,8 @@ mod agents;
 mod capture;
 mod coming;
 mod cover;
+#[cfg(test)]
+mod kept;
 mod paste;
 mod prints;
 
@@ -901,6 +903,10 @@ const SOUND_INPUT: &str = "sound_input";
 const SOUND_OUTPUT: &str = "sound_output";
 /// Whether a controller shakes.
 const RUMBLE: &str = "gamepad_rumble";
+/// The exact pixels of a still screen, which a server may take without naming the setting.
+const STILL: &str = "video_lossless_still";
+/// Whether the controllers here are handed to a session, which is no word for its server.
+const PADS: &str = "gamepad_enabled";
 
 /// Gives the interface a setting the user picked in an earlier session.
 fn restore_pick(state: &mut UiState, key: &str, value: &Value) {
@@ -1013,6 +1019,9 @@ impl FrontController {
         let mut pending_actions = sound_as_left(&ui_state);
         if !ui_state.gamepad_rumble {
             pending_actions.push(WindowAction::SetGamepadRumble(false));
+        }
+        if vault.prefs.picks.get(PADS) == Some(&Value::Bool(false)) {
+            pending_actions.push(WindowAction::SetGamepadEnabled(false));
         }
         let ui = SelkiesUi::new(ui_state, metrics);
         let primary_geom = DisplayGeometry::from_logical(
@@ -1212,16 +1221,24 @@ impl FrontController {
 
     /// Configures a live [`SealSkinClient`] from `config`, refreshes the catalog and running
     /// sessions asynchronously, and immediately launches `config.launch_app_id` if specified.
+    ///
+    /// Where `config` brings no key, the workspace kept for the same server is opened with its own.
     pub fn configure_sealskin(&mut self, config: SealSkinLaunchConfig) {
-        match self.build_sealskin_profile(&config) {
+        let kept = self.kept_workspace(&config);
+        let built = match &kept {
+            Some(saved) => profile_of(saved, self.vault.sealskin_secret(&saved.id))
+                .map(|profile| (profile, saved.auth_kind, None)),
+            None => self.build_sealskin_profile(&config),
+        };
+        match built {
             Ok((profile, auth_kind, secret_to_store)) => {
-                let record = SealSkinProfileRecord {
+                let record = kept.unwrap_or_else(|| SealSkinProfileRecord {
                     id: "cli-sealskin".to_owned(),
                     name: profile.name.clone(),
                     url: profile.url.clone(),
                     auth_kind,
                     tls_fingerprint: profile.tls_fingerprint.clone(),
-                };
+                });
                 let _ = self.vault.upsert_sealskin_profile(record, secret_to_store);
                 let server_url = profile.url.clone();
                 self.activate_sealskin_profile(
@@ -1238,6 +1255,18 @@ impl FrontController {
         }
         self.sealskin_launch = Some(config);
         self.ui.mark_dirty();
+    }
+
+    /// The workspace used last on the server `config` names, where that brings no key and one is
+    /// kept.
+    fn kept_workspace(&self, config: &SealSkinLaunchConfig) -> Option<SealSkinProfileRecord> {
+        if config.app_key.is_some() || config.key_file.is_some() {
+            return None;
+        }
+        let profiles = self.vault.prefs.sealskin_profiles.iter().rev();
+        let mut there = profiles.filter(|saved| same_server(&saved.url, &config.server_url));
+        let kept = there.find(|saved| self.vault.sealskin_secret(&saved.id).is_some());
+        kept.cloned()
     }
 
     /// Opens the workspace used last again, with the key kept for it.
@@ -1348,11 +1377,11 @@ impl FrontController {
                 let client = Arc::new(client);
                 self.sealskin_client = Some(Arc::clone(&client));
                 self.spawn_sealskin_refresh(Arc::clone(&client));
+                let opens = auto_open_url.map(Opens::Link);
                 if let Some(app_id) = auto_launch_app {
-                    self.spawn_sealskin_launch(
-                        client,
-                        Launch::of(app_id, auto_open_url.map(Opens::Link)),
-                    );
+                    self.spawn_sealskin_launch(client, Launch::of(app_id, opens));
+                } else if let Some(opens) = opens {
+                    self.take_in_hand(opens);
                 }
             }
             Err(err) => {
@@ -1877,16 +1906,19 @@ impl FrontController {
             }
         });
         let link = self.link_question.as_ref().and_then(|link| {
-            let (signs_in, starts) = match link {
-                Linked::Session(config) => (config.auth != AuthConfig::None, None),
-                Linked::SealSkin(config) => {
-                    (config.app_key.is_some(), config.launch_app_id.clone())
-                }
+            let (signs_in, starts, opens) = match link {
+                Linked::Session(config) => (config.auth != AuthConfig::None, None, None),
+                Linked::SealSkin(config) => (
+                    config.app_key.is_some(),
+                    config.launch_app_id.clone(),
+                    config.open_url.clone(),
+                ),
             };
             Some(LinkAsk {
                 address: link.address()?.to_string(),
                 signs_in,
                 starts,
+                opens,
             })
         });
         // What the session runs can have changed since the server refused: it is asked anew by who
@@ -2175,6 +2207,7 @@ impl FrontController {
                 .max(1.0)
         };
         (metrics.width, metrics.height) = (logical(size.0) as u32, logical(size.1) as u32);
+        self.ui.state.device.density = f64::from(metrics.scale);
         self.handle_ui_input(&UiInput::Resize(metrics));
 
         let prev_dpi = self.topology.primary().scaling_dpi;
@@ -2251,6 +2284,7 @@ impl FrontController {
                     });
                 }
                 StreamKind::Gamepad => {
+                    self.keep_pick(PADS, json!(enabled));
                     self.pending_actions
                         .push(WindowAction::SetGamepadEnabled(enabled));
                     if !enabled {
@@ -2384,6 +2418,16 @@ impl FrontController {
                     _ => self.answer_dialog(&id, Vec::new()),
                 }
             }
+            UiCommand::AnswerFromSession { id, at, name } => {
+                self.ui.state.file_prompts.retain(|asked| asked.id != id);
+                self.ui.rebuild();
+                self.ui.mark_dirty();
+                self.with_http(|http| async move {
+                    Some(SessionUpdate::DialogAnswered(
+                        sent::answer_from_session(&http, &id, &at, name.as_deref()).await,
+                    ))
+                });
+            }
             UiCommand::HubSaveHost {
                 host,
                 save,
@@ -2482,9 +2526,7 @@ impl FrontController {
             }
             UiCommand::HubLaunchApp { app_id } => {
                 if let Some(client) = self.sealskin_client.clone() {
-                    let asked = self.sealskin_launch.as_ref();
-                    let asked = asked.and_then(|cfg| cfg.open_url.clone()).map(Opens::Link);
-                    let opens = self.leave_hand().or(asked);
+                    let opens = self.leave_hand();
                     self.spawn_sealskin_launch(client, Launch::of(app_id, opens));
                 } else {
                     self.notice(ToastLevel::Warn, "client.noWorkspace", "");
@@ -3183,8 +3225,9 @@ impl FrontController {
             .picks_on_the_wire()
             .into_iter()
             .filter(|(key, value)| {
+                let unnamed = key == STILL && *value == Value::Bool(true);
                 !FORMAT_SETTINGS.contains(&key.as_str())
-                    && settings.server_setting(key).is_some_and(|held| {
+                    && settings.server_setting(key).map_or(unnamed, |held| {
                         !held.locked && held.accepts(value) && held.value != *value
                     })
             })
@@ -3366,7 +3409,7 @@ impl FrontController {
     /// Hands the server a setting of its own, as the user's pick, by which one from beside the
     /// display's owner counts; one that is this program's alone stays here.
     fn forward_single_setting(&self, key: &str, value: Value) {
-        if self.ui.state.settings.server_setting(key).is_none() {
+        if key != STILL && self.ui.state.settings.server_setting(key).is_none() {
             return;
         }
         let mut map = Map::new();
@@ -5905,6 +5948,121 @@ mod tests {
 
         front.open_link(to("file:///etc/passwd", AuthConfig::None));
         assert!(front.link_question.is_none() && front.session.is_none());
+    }
+
+    /// The address of a server that answers every request with next to nothing, and what it was asked.
+    fn asked_server() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = format!("http://{}", listener.local_addr().expect("its address"));
+        let (tell, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("a request");
+                let mut request = [0; 4096];
+                let length = stream.read(&mut request).unwrap_or(0);
+                let _ = tell.send(String::from_utf8_lossy(&request[..length]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                      content-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        (address, asked)
+    }
+
+    /// The next request for `route`.
+    fn asked_for(asked: &std::sync::mpsc::Receiver<String>, route: &str) -> String {
+        loop {
+            let request = asked.recv_timeout(Duration::from_secs(10));
+            let request = request.expect("a request");
+            if request.contains(route) {
+                return request;
+            }
+        }
+    }
+
+    #[test]
+    fn a_links_page_is_told_and_opens_in_one_application() {
+        let dir = TempDirGuard::new("link-page");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let (address, asked) = asked_server();
+        let page = "https://page.example/".to_owned();
+        front.open_link(Linked::SealSkin(SealSkinLaunchConfig {
+            server_url: address,
+            open_url: Some(page.clone()),
+            ..SealSkinLaunchConfig::default()
+        }));
+        let _ = front.poll_session_events();
+        let link = front.ui.state.link.clone().expect("a question");
+        assert_eq!((link.starts, link.opens), (None, Some(page.clone())));
+        front.handle_ui_input(&UiInput::Use {
+            id: "link:open".to_owned(),
+        });
+        // It waits for the application its user picks, and the one after is started for itself.
+        let held = front.ui.state.hub.sealskin.as_ref().expect("a workspace");
+        assert_eq!(held.opening.as_ref().map(|o| &o.name), Some(&page));
+        for route in ["/api/launch/url", "/api/launch/simple"] {
+            front.execute_ui_command(UiCommand::HubLaunchApp {
+                app_id: "firefox".to_owned(),
+            });
+            let request = asked_for(&asked, "/api/launch/");
+            assert!(request.contains(route), "{request}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_kept_workspace_opens_it_with_its_key() {
+        let dir = TempDirGuard::new("link-kept");
+        let mut vault = ClientVault::open(&dir.0).expect("open vault");
+        let (address, asked) = asked_server();
+        let saved = SealSkinProfileRecord {
+            id: "mine".to_owned(),
+            name: "Mine".to_owned(),
+            url: address.clone(),
+            auth_kind: SealSkinAuthKind::ApplicationKey,
+            tls_fingerprint: None,
+        };
+        let key = SealSkinSecret {
+            app_key: Some("ssk_mine_secret123".to_owned()),
+            key_file_path: None,
+            key_file_payload: None,
+        };
+        let kept = vault.upsert_sealskin_profile(saved.clone(), Some(key));
+        kept.expect("kept");
+        let mut front = FrontController::new(
+            vault,
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        let mut follow = |server_url: String| {
+            front.open_link(Linked::SealSkin(SealSkinLaunchConfig {
+                server_url,
+                ..SealSkinLaunchConfig::default()
+            }));
+            let _ = front.poll_session_events();
+            assert!(front.ui.state.link.is_some(), "it is asked about");
+            front.handle_ui_input(&UiInput::Use {
+                id: "link:open".to_owned(),
+            });
+            front.vault.prefs.sealskin_profiles.clone()
+        };
+        let kept = follow(address);
+        assert!(asked_for(&asked, "/api/").contains("ssk_mine_secret123"));
+        // It is still the one the next start opens.
+        assert_eq!(kept, std::slice::from_ref(&saved));
+
+        // Another server is told nothing of the key.
+        let (other, asked) = asked_server();
+        assert_eq!(follow(other).len(), 2);
+        assert!(!asked_for(&asked, "/api/").contains("ssk_"));
     }
 
     #[test]

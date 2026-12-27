@@ -1213,6 +1213,10 @@ impl EventProcessor {
 
         if self.window_exists(window) {
             let position = PhysicalPosition::new(event.event_x, event.event_y);
+            // Selkies: told as a move below, or the way back to where it left would be none
+            self.with_window(window, |window| {
+                window.shared_state_lock().cursor_pos = Some((event.event_x, event.event_y));
+            });
 
             let event =
                 Event::WindowEvent { window_id, event: WindowEvent::CursorEntered { device_id } };

@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(named[0].file_name(), file.file_name());
         assert!(device.clipboard.get_text().is_err());
         assert!(device.clipboard.get().html().is_err());
-        assert_eq!(device.read(true), Ok(None));
+        assert_eq!(device.read(true), Err(Unread::Files));
         std::fs::remove_file(file).expect("removed");
     }
 }

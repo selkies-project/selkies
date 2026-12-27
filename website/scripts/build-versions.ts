@@ -211,9 +211,11 @@ const superseded = tagged.filter((t) => t.parsed.rank < RANK.final && releaseOf(
 const tags = tagged.filter((t) => !superseded.includes(t));
 // The `latest` alias follows the release GitHub designates as the latest, which a
 // pre-release is not unless a maintainer says so, the way the floating image tags
-// do; the newest tag stands in where that cannot be asked or names no built version.
+// do; the newest release's tag stands in where that cannot be asked or names no built
+// version, and a pre-release's only where there is no other.
 const designated = await latestRelease();
-const newest = tags.find((t) => t.segment === designated) ?? tags.at(-1);
+const newest =
+  tags.find((t) => t.segment === designated) ?? tags.filter((t) => t.parsed.rank >= RANK.final).at(-1) ?? tags.at(-1);
 const index: DocsVersions = {
   default: newest ? LATEST : BRANCH,
   versions: [

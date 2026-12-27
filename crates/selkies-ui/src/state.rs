@@ -1013,6 +1013,8 @@ pub struct LinkAsk {
     pub signs_in: bool,
     /// The application it has a SealSkin server start.
     pub starts: Option<String>,
+    /// The page it has that application open, or the one its user picks where it names none.
+    pub opens: Option<String>,
 }
 
 /// Text an input method has not finished, over the session's field it is written in.
@@ -1106,6 +1108,10 @@ pub struct FilePrompt {
     pub multiple: bool,
     /// The name the file would be saved under.
     pub name: String,
+    /// Whether the session's own files are shown to pick from, in place of this device's.
+    pub in_session: bool,
+    /// Which of them are picked, by their paths.
+    pub picked: Vec<String>,
 }
 
 /// The field that is written in.

@@ -1907,7 +1907,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         max: None,
         default_value: None,
         sensitive: false,
-        client_excluded: true,
+        client_excluded: false,
     },
     SettingDef {
         name: "video_png_still_max_mib",

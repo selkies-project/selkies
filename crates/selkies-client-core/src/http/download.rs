@@ -60,7 +60,10 @@ impl Download {
             let part = tokio::time::timeout(STALLED, self.body.frame()).await;
             let part = part.map_err(|_| self.failed("nothing came any more"))?;
             let Some(part) = part else { return Ok(None) };
-            let part = part.map_err(|e| self.failed(&e.to_string()))?;
+            let part = part.map_err(|e| {
+                log::info!(target: "http", "{} broke off after {} bytes: {e}", self.route, self.came);
+                ClientCoreError::Broken
+            })?;
             let Ok(part) = part.into_data() else { continue };
             self.came = self.came.saturating_add(part.len() as u64);
             if self.came > self.most {
@@ -215,7 +218,8 @@ mod tests {
         let source = Source::Printed("a.pdf");
         let cut = b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nhello";
         let (http, _) = answered(cut, false).await;
-        assert!(whole(&http, source, 99).await.is_err());
+        let why = whole(&http, source, 99).await.expect_err("cut off");
+        assert!(matches!(why, ClientCoreError::Broken), "{why}");
         // One that says its size is refused before any of it is taken, and one that does not as
         // soon as it is over.
         let said = b"HTTP/1.1 200 OK\r\ncontent-length: 10737418240\r\n\r\nhello";
@@ -225,6 +229,11 @@ mod tests {
         let (http, _) = answered(endless, false).await;
         let why = whole(&http, source, 5).await.expect_err("too large");
         assert!(why.to_string().contains("more than the 5 bytes"), "{why}");
+        let full = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 46\r\n\r\n\
+            {\"message\":\"No space left\\n\",\"status\":\"error\"}";
+        let (http, _) = answered(full, false).await;
+        let why = http.download(source, 99).await.expect_err("full");
+        assert_eq!(why.to_string(), "the server says: No space left");
         let gone = b"HTTP/1.1 404 Not Found\r\ncontent-length: 4\r\n\r\ngone";
         let (http, _) = answered(gone, false).await;
         let why = http.download(source, 99).await.expect_err("gone");

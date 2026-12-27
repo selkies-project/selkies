@@ -10,6 +10,7 @@
 //! private folder, and what one saves comes down where the user said. Whatever fails, the dialog
 //! is cancelled, so that the application does not wait for an answer that never comes.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,26 +31,49 @@ const UPLOADS: &str = "/api/upload";
 /// A file to send, with the path it is to have there.
 type Sent = (PickedFile, String);
 
+/// The name each of `picked` gets there, or `None` where it cannot be sent. Those picked from
+/// several folders may share one, whatever the case: the later ones are numbered, or each would
+/// take the place of the one before.
+fn tops(picked: &[PickedFile]) -> Vec<Option<String>> {
+    let mut taken = HashSet::new();
+    let names = picked.iter().map(|file| {
+        let known = file
+            .path()
+            .is_none_or(|path| path.file_name().and_then(|name| name.to_str()).is_some());
+        let name = known.then(|| file.name())?;
+        let (stem, end) = match name.rfind('.') {
+            Some(at) if at > 0 => name.split_at(at),
+            _ => (&name[..], ""),
+        };
+        let numbered = (1..).map(|n| format!("{stem} ({n}){end}"));
+        let mut free = std::iter::once(name.clone()).chain(numbered);
+        free.find(|name| taken.insert(name.to_lowercase()))
+    });
+    names.collect()
+}
+
 /// The files under what was picked, each by its path from the folder that holds the pick, and why
 /// some are left out, where any are.
 fn listed(picked: &[PickedFile]) -> (Vec<Sent>, Option<String>) {
-    let opened = picked.iter().filter(|file| file.path().is_none());
-    let mut out: Vec<Sent> = opened.map(|file| (file.clone(), file.name())).collect();
+    let named: Vec<_> = picked.iter().zip(tops(picked)).collect();
+    let opened = named.iter().filter(|(file, _)| file.path().is_none());
+    let mut out: Vec<Sent> = opened
+        .filter_map(|(file, name)| Some(((*file).clone(), name.clone()?)))
+        .collect();
     let mut left_out = None;
     let mut open = Vec::new();
-    let mut take = |open: &mut Vec<_>, path: PathBuf, folder: &str, depth: usize| {
-        let Some(name) = path.file_name() else {
-            return;
-        };
-        if let Some(name) = name.to_str() {
-            open.push((path.clone(), format!("{folder}{name}"), depth));
+    let mut take = |open: &mut Vec<_>, path: PathBuf, name: Option<String>, depth: usize| {
+        if let Some(name) = name {
+            open.push((path, name, depth));
         } else {
             let why = format!("{} has a name that cannot be sent", path.display());
             left_out.get_or_insert(why);
         }
     };
-    for path in picked.iter().filter_map(PickedFile::path) {
-        take(&mut open, path.to_owned(), "", 0);
+    for (file, name) in named {
+        if let Some(path) = file.path() {
+            take(&mut open, path.to_owned(), name, 0);
+        }
     }
     let mut end = None;
     while let Some((path, name, depth)) = open.pop() {
@@ -66,7 +90,9 @@ fn listed(picked: &[PickedFile]) -> (Vec<Sent>, Option<String>) {
         } else if kind.is_dir() && depth < DEEPEST {
             let inside = std::fs::read_dir(&path).into_iter().flatten().flatten();
             for entry in inside {
-                take(&mut open, entry.path(), &format!("{name}/"), depth + 1);
+                let inner = entry.file_name();
+                let inner = inner.to_str().map(|inner| format!("{name}/{inner}"));
+                take(&mut open, entry.path(), inner, depth + 1);
             }
         } else if kind.is_dir() {
             end = Some(format!("{name} is too deep in its folder"));
@@ -93,13 +119,9 @@ async fn send_one(
         .map_err(|e| e.to_string())
 }
 
-/// The names of what was picked, without those that cannot be sent.
+/// The names what was picked has there, without what cannot be sent.
 pub fn names(picked: &[PickedFile]) -> Vec<String> {
-    let known = picked.iter().filter(|file| {
-        let path = file.path();
-        path.is_none_or(|path| path.file_name().and_then(|name| name.to_str()).is_some())
-    });
-    known.map(PickedFile::name).collect()
+    tops(picked).into_iter().flatten().collect()
 }
 
 /// How much of what was picked the session has, and how much there is.
@@ -173,6 +195,7 @@ pub fn asked(message: &Value) -> Option<FilePrompt> {
         directory: on("directory"),
         multiple: on("multiple"),
         name: crate::keep::local_name(word("name")),
+        ..FilePrompt::default()
     })
 }
 
@@ -206,6 +229,35 @@ pub async fn answer_open(
     if let Err(err) = sent.await {
         let _ = answer(http, id, "cancel").await;
         return Err(err);
+    }
+    Ok(())
+}
+
+/// What tells the server that an application is to have the session's own files `at`, or is to save
+/// under `name` in the folder that is.
+fn from_session(at: &[String], name: Option<&str>) -> Value {
+    match name {
+        Some(name) => {
+            let folder = at.first().map_or("", String::as_str);
+            json!({"action": "save", "session": folder, "name": name})
+        }
+        None => json!({"action": "open", "session": at}),
+    }
+}
+
+/// Answers a dialog from the session's own files; where the server does not take that, cancels it.
+pub async fn answer_from_session(
+    http: &SelkiesHttpClient,
+    id: &str,
+    at: &[String],
+    name: Option<&str>,
+) -> Result<(), String> {
+    let answered = http
+        .post_json(&route(id, "answer"), &from_session(at, name))
+        .await;
+    if let Err(err) = answered {
+        let _ = answer(http, id, "cancel").await;
+        return Err(err.to_string());
     }
     Ok(())
 }
@@ -267,6 +319,58 @@ mod tests {
             assert!(left_out.expect("it is said").contains("trip/men"));
         }
         std::fs::remove_dir_all(&root).expect("removed");
+    }
+
+    #[test]
+    fn files_of_one_name_from_several_folders_all_go_up() {
+        let root = std::env::temp_dir().join(format!("selkies-alike-{}", std::process::id()));
+        let mut picked: Vec<PickedFile> = Vec::new();
+        for (folder, name) in [("a", "bill.pdf"), ("b", "bill.pdf"), ("c", "Bill.pdf")] {
+            std::fs::create_dir_all(root.join(folder)).expect("made");
+            let at = root.join(folder).join(name);
+            std::fs::write(&at, folder).expect("written");
+            picked.push(at.into());
+        }
+        // A phone gives a name without a folder.
+        let open = std::fs::File::open(root.join("a/bill.pdf")).expect("opened");
+        picked.push(PickedFile::Open {
+            name: "bill.pdf".to_owned(),
+            file: Some(open.into()),
+        });
+        let all = ["bill.pdf", "bill (1).pdf", "Bill (2).pdf", "bill (3).pdf"];
+        assert_eq!(names(&picked), all, "what an application is told");
+        let (files, left_out) = listed(&picked);
+        assert_eq!(left_out, None);
+        let mut sent: Vec<_> = files
+            .iter()
+            .map(|(file, name)| {
+                let from = std::io::read_to_string(file.open().expect("open"));
+                (name.as_str(), from.expect("read"))
+            })
+            .collect();
+        sent.sort();
+        let from = |name: &str, folder: &str| (name.to_owned(), folder.to_owned());
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|(name, folder)| from(name, folder))
+            .collect();
+        let whole = [
+            from("Bill (2).pdf", "c"),
+            from("bill (1).pdf", "b"),
+            from("bill (3).pdf", "a"),
+            from("bill.pdf", "a"),
+        ];
+        assert_eq!(sent, whole);
+        std::fs::remove_dir_all(&root).expect("removed");
+    }
+
+    #[test]
+    fn an_application_is_told_of_the_sessions_files_as_its_server_takes_them() {
+        let at = ["docs/a.txt".to_owned()];
+        let open = json!({"action": "open", "session": ["docs/a.txt"]});
+        assert_eq!(from_session(&at, None), open);
+        let save = json!({"action": "save", "session": "docs", "name": "b.txt"});
+        assert_eq!(from_session(&["docs".to_owned()], Some("b.txt")), save);
     }
 
     #[test]
