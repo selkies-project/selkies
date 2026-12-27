@@ -21,5 +21,7 @@ What Selkies changed, marked `Selkies:` where a line of its own does it:
   read them, which the server does not use. It looked a target up by a number of
   the driver's without a bound, and asked again without a pause while the device
   was gone.
-- A bus of another version is closed, an interface without a path is passed over,
-  and a controller that does not become ready is unplugged.
+- The driver is not asked to say when a controller is ready. A controller that goes
+  while the driver still waits for that, as with a server that is ended, stops
+  Windows with a blue screen (`IRQL_NOT_LESS_OR_EQUAL` in `ViGEmBus.sys`).
+- A bus of another version is closed, and an interface without a path is passed over.

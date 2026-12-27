@@ -267,7 +267,6 @@ VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 {
 	VIGEM_ERROR error = VIGEM_ERROR_NO_FREE_SLOT;
 	VIGEM_PLUGIN_TARGET plugin;
-	VIGEM_WAIT_DEVICE_READY devReady;
 
 	do
 	{
@@ -329,36 +328,15 @@ VIGEM_ERROR vigem_target_add(PVIGEM_CLIENT vigem, PVIGEM_TARGET target)
 			// 
 			if (vigem_internal_request(vigem->hBusDevice, IOCTL_VIGEM_PLUGIN_TARGET, &plugin, plugin.Size) == ERROR_SUCCESS)
 			{
-				/*
-				 * This function is announced to be blocking/synchronous, a concept that
-				 * doesn't reflect the way the bus driver/PNP manager bring child devices
-				 * to life. Therefore, we send another IOCTL which will be kept pending
-				 * until the bus driver has been notified that the child device has
-				 * reached a state that is deemed operational. This request is only
-				 * supported on drivers v1.17 or higher, so gracefully cause errors
-				 * of this call as a potential success and keep the device plugged in.
-				 */
-				VIGEM_WAIT_DEVICE_READY_INIT(&devReady, plugin.SerialNo);
-
-				const DWORD waited = vigem_internal_request(
-					vigem->hBusDevice, IOCTL_VIGEM_WAIT_DEVICE_READY, &devReady, devReady.Size);
-
+				//
+				// Selkies: the driver is not asked to say when the device is ready
+				// (IOCTL_VIGEM_WAIT_DEVICE_READY). It answers from a thread, and where the
+				// controller goes before that thread has ended, by a request or with the process,
+				// it waits on the address of the thread's handle as if that were the thread, and
+				// Windows stops. A report or a notification request that comes too early is refused.
+				// 
 				target->State = VIGEM_TARGET_CONNECTED;
-
-				//
-				// Backwards compatibility with version pre-1.17, where this IOCTL doesn't exist
-				// 
-				if (waited == ERROR_SUCCESS || waited == ERROR_INVALID_PARAMETER)
-				{
-					error = VIGEM_ERROR_NONE;
-					break;
-				}
-
-				//
-				// Don't leave device connected if the wait call failed
-				// 
-				vigem_target_remove(vigem, target);
-				error = VIGEM_ERROR_TARGET_NOT_PLUGGED_IN;
+				error = VIGEM_ERROR_NONE;
 				break;
 			}
 		}
