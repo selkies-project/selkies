@@ -185,7 +185,12 @@ Invoke-Part { Assert-Repair $second }
 Invoke-Installer "/i `"$first`"" 1603
 Assert ([bool](Select-String -Quiet -SimpleMatch 'has a higher version than this one' $log)) 'an older version is refused, and the log says so'
 Assert ((Get-Installed).State -eq 'Running') 'and changes nothing'
+# Windows keeps a removed service until the last program that holds it open lets go of it
+$held = (Get-Service Selkies).ServiceHandle
 Invoke-Installer "/i `"$second`" REMOVE=Service"
+Invoke-Installer "/i `"$second`" ADDLOCAL=Service" 1603
+Assert ([bool](Select-String -Quiet -SimpleMatch 'the Event Viewer has the reason' $log)) 'a service that is still held is not taken for one that is there'
+$held.Dispose()
 Assert ($null -eq (Get-Installed)) 'the service alone is removed'
 Invoke-Installer "/i `"$second`" ADDLOCAL=Service"
 Assert ((Get-Installed).PathName -match ' --public --enable-https ') 'one made beside rules that are there answers other computers too'
