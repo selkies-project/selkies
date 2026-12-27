@@ -3,8 +3,10 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Dot-source in a normal desktop PowerShell session, then keep the returned
-# process until the session ends. The 3D helper exits when its stdin closes.
+# Dot-source in a regular 64-bit desktop PowerShell session so the example
+# can check the executable path of a running 64-bit helper. Keep the returned
+# process and call Stop-VirtioResize in a finally block to send 'q'.
+# Closing stdin alone can leave the helper running.
 <#
 .SYNOPSIS
 Start the matching vgpu3d resize helper on the signed-in desktop if missing.
