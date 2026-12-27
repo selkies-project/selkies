@@ -132,7 +132,9 @@
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
 
       <InstallUISequence>
-        <Show Dialog="ChoiceDlg" Before="ProgressDlg">NOT Installed AND NOT RESUME</Show>
+        <!-- Behind the folders' (1000) and the installed version's (25): before ProgressDlg (1299) alone, wixl
+             puts it anywhere before that, the very first included -->
+        <Show Dialog="ChoiceDlg" Sequence="1297">NOT Installed AND NOT RESUME</Show>
       </InstallUISequence>
     </UI>
     <UIRef Id="WixUI_Common" />
