@@ -148,15 +148,24 @@ fn nothing(make: &Make<'_>, says: &str) -> Vec<Node> {
 
 /// The hosts that were saved.
 fn hosts(make: &Make<'_>) -> Vec<Node> {
-    if make.s.hub.saved_hosts.is_empty() {
-        return nothing(make, "client.noHosts");
-    }
-    make.s
-        .hub
-        .saved_hosts
-        .iter()
-        .map(|host| one_host(make, host))
-        .collect()
+    let saved = &make.s.hub.saved_hosts;
+    let mut out = if saved.is_empty() {
+        nothing(make, "client.noHosts")
+    } else {
+        saved.iter().map(|host| one_host(make, host)).collect()
+    };
+    out.extend(newer(make));
+    out
+}
+
+/// The program's version, with the switch for being told of a newer one.
+fn newer(make: &Make<'_>) -> Option<Node> {
+    let mut card = make.tools("newer", "client.newerLabel")?;
+    concat!("Selkies Client ", env!("CARGO_PKG_VERSION")).clone_into(&mut card.name);
+    let what = make.t.t("client.newerTitle");
+    card.children
+        .push(Node::text("newer:what", what, Prose::Body));
+    Some(card)
 }
 
 /// One saved host.

@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod download;
+pub mod newest;
 
 pub use api::{
     BrowseEntry, BrowseResponse, RecordingStatus, SELKIES_TOKEN_HEADER, SelkiesHttpClient,

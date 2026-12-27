@@ -36,6 +36,10 @@ To see that a file is the one the project's workflow built, compare it with the 
 gh attestation verify selkies-client-* --repo selkies-project/selkies
 ```
 
+### A newer version
+
+The client does not look for updates unless you turn on *Tell me of newer versions* in its hub, at the end of the page of hosts, by the version you have. It then asks GitHub for the number of the newest release, at most once a day and in the hub alone, and a notice offers to open that release's page. It installs nothing. The request names neither you, your version, nor your system; GitHub sees the address it comes from, as of any visit. Pre-releases are not told of, and builds of `main` have no version to compare, so they neither ask nor show the switch.
+
 ### Builds of `main`
 
 The [pre-releases](https://github.com/selkies-project/selkies/releases) carry the same files, with the version `0.0.0.dev0`, where a change touched the client. The run of [the CI workflow](https://github.com/selkies-project/selkies/actions/workflows/ci.yaml?query=branch%3Amain+is%3Asuccess) that made one keeps for 14 days, for those signed in to GitHub, what no release has:

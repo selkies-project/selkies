@@ -85,6 +85,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 
 mod heard;
 mod midi;
+mod newer;
 mod palette;
 mod playing;
 mod pointer;
@@ -685,6 +686,7 @@ pub struct FrontController {
     pub seen: Seen,
     /// What the server said of itself.
     heard: heard::Heard,
+    newer: newer::Newer,
     /// The session's pointer, where this program draws it.
     pointer: pointer::Pointer,
     /// The turns a second of the primary's screen, once the system told.
@@ -823,6 +825,7 @@ const PASSING: &[&str] = &[
     capture::ANSWER,
     heard::MACHINE_AGAIN,
     heard::DEMAND,
+    newer::OPEN,
     "certificate",
     "keep_login",
     "color_scheme",
@@ -1010,6 +1013,7 @@ impl FrontController {
             pictures: 0,
             seen: Seen::default(),
             heard: heard::Heard::default(),
+            newer: newer::Newer::default(),
             pointer: pointer::Pointer::default(),
             refresh: None,
             seamless: Seamless::default(),
@@ -3174,6 +3178,7 @@ impl FrontController {
                     self.notice(ToastLevel::Info, "client.connecting", app_id);
                 }
             }
+            newer::OPEN => self.open_newer(),
             heard::DEMAND => self.grant_demand(),
             heard::MACHINE_AGAIN => self.send_control("vnc".to_owned()),
             "keep_login" => self.keep_login(value.as_str().unwrap_or_default()),

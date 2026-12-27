@@ -1261,3 +1261,49 @@ fn a_phone_has_the_keys_it_lacks_where_the_interface_opens() {
         }
     }
 }
+
+#[test]
+fn being_told_of_a_newer_version_is_a_switch_on_the_page_of_the_hosts() {
+    let sizes = [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait];
+    for (look, size) in LOOKS
+        .into_iter()
+        .flat_map(|look| sizes.map(|size| (look, size)))
+    {
+        let mut ui = hub_of(look, size.metrics());
+        ui.state.locale = Locale::De;
+        ui.rebuild();
+        let there = |ui: &SelkiesUi| ui.scene().find("tool:newer_version").is_some();
+        assert!(!there(&ui), "{look}: a build without a version has none");
+        ui.state.page_tools = vec![PageTool {
+            card: "newer".to_owned(),
+            id: "newer_version".to_owned(),
+            name: ui.state.translator().t("client.newerLabel").to_owned(),
+            on: Some(false),
+            own: false,
+        }];
+        for hosts in [ui.state.hub.saved_hosts.clone(), Vec::new()] {
+            ui.state.hub.saved_hosts = hosts;
+            ui.rebuild();
+            assert!(there(&ui), "{look}");
+            assert!(ui.scene().find("newer:what").is_some(), "{look}");
+            let lints = ui.inspect().lints();
+            assert!(lints.is_empty(), "{look} {size:?}: {lints:?}");
+        }
+        let used = press(&mut ui, "tool:newer_version");
+        let wanted = vec![UiCommand::PageTool("newer_version".to_owned())];
+        assert_eq!(used, wanted, "{look}");
+        for tab in [
+            HubTab::PairConnect,
+            HubTab::SealSkinApps,
+            HubTab::RunningSessions,
+        ] {
+            ui.state.hub.active_tab = tab;
+            ui.rebuild();
+            assert!(!there(&ui), "{look}: {tab:?}");
+        }
+        let mut session = open(look, size.metrics());
+        session.state.page_tools = ui.state.page_tools.clone();
+        session.rebuild();
+        assert!(!there(&session), "{look}: a session");
+    }
+}

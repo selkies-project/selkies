@@ -165,6 +165,12 @@ pub struct ClientPreferences {
     /// The names of the devices the user keeps from all of them.
     #[serde(default)]
     pub midi_left_out: BTreeSet<String>,
+    /// Whether the user wants to be told of a newer release.
+    #[serde(default)]
+    pub tells_newer: bool,
+    /// When the newest release was asked for last, in seconds since 1970, and which it was.
+    #[serde(default)]
+    pub newest: Option<(u64, Option<String>)>,
 }
 
 const fn default_true() -> bool {
@@ -192,6 +198,8 @@ impl Default for ClientPreferences {
             takes_prints_of: BTreeSet::new(),
             plays_midi_to: BTreeSet::new(),
             midi_left_out: BTreeSet::new(),
+            tells_newer: false,
+            newest: None,
         }
     }
 }

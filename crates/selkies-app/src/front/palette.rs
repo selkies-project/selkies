@@ -17,7 +17,7 @@ use selkies_ui::contract::SessionRole;
 use selkies_ui::state::{PageTool, ToastLevel};
 use serde_json::Value;
 
-use super::{DisplayPosition, FrontController, WindowAction, midi};
+use super::{DisplayPosition, FrontController, WindowAction, midi, newer};
 
 /// How long a chord is held, as the page holds it.
 const HELD: Duration = Duration::from_millis(50);
@@ -61,6 +61,7 @@ impl FrontController {
             self.chords(),
             self.assistants(),
             self.midi_tools(),
+            self.newer_tools(),
         ]
         .concat()
     }
@@ -162,6 +163,10 @@ impl FrontController {
         }
         if id == midi::SWITCH {
             self.turn_midi();
+            return;
+        }
+        if id == newer::SWITCH {
+            self.turn_newer();
             return;
         }
         if let Some(device) = id.strip_prefix(midi::DEVICE) {

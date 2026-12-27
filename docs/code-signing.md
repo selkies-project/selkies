@@ -18,7 +18,7 @@ GitHub requires a second factor of every member.
 
 ## Privacy
 
-Selkies has no telemetry and does not look for updates. It streams your desktop, its sound, and what you type only to the browsers that sign in to your own server, and sends nothing to the project.
+Selkies has no telemetry, and its server does not look for updates. The [native client](client.md#a-newer-version) asks GitHub for the number of the newest release, at most once a day, only after you turned that on. The request names neither you, your version, nor your system; GitHub sees the address it comes from ([GitHub's policy](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)). Selkies streams your desktop, its sound, and what you type only to the browsers that sign in to your own server, and sends nothing to the project.
 
 In the WebRTC mode, which is not the default, your server and the browser ask public STUN servers of Google and Cloudflare under which network address they are seen. These learn that address and nothing else from Selkies ([Google's policy](https://policies.google.com/privacy), [Cloudflare's policy](https://www.cloudflare.com/privacypolicy/)). Until you set a TURN server, both also use the public one of [Open Relay](https://www.metered.ca/tools/openrelay), which learns the address too, and passes the stream on, encrypted between your server and the browser, where the two find no direct path. The container images run a TURN server of their own instead, and ask a name server of Google for their public address when that mode starts. A [configuration of your own](firewall.md) names other servers in their place.
 

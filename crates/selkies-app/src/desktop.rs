@@ -2729,6 +2729,7 @@ impl ApplicationHandler for DesktopApp {
         // Refresh running SealSkin session preview screenshots periodically while in Hub mode.
         if self.front.mode == FrontMode::Hub {
             self.front.poll_hub_preview_refresh();
+            self.front.tend_newer();
         }
 
         // What the controllers say wakes this thread.
