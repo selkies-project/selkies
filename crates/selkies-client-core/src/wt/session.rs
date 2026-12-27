@@ -32,6 +32,7 @@ use super::Offer;
 use super::line::Line;
 use super::reader::Reader;
 use crate::link::{CameraWay, Link, LinkError};
+use crate::reach::Reach;
 use crate::tls::{aws_lc_provider, normalize_sha256_pin, sha256_fingerprint};
 use crate::ws::protocol::{OPCODE_MIC, OPCODE_WEBCAM};
 
@@ -252,7 +253,7 @@ impl Drop for Ends {
 
 impl Session {
     /// Connect to the server at `base` as `offer` says, and ask for the session of its ticket.
-    pub async fn open(base: &Url, offer: &Offer) -> Result<Session, LinkError> {
+    pub async fn open(base: &Url, reach: Reach, offer: &Offer) -> Result<Session, LinkError> {
         let host = base.host().ok_or_else(|| failed("no host"))?;
         let port = offer.port.or(base.port_or_known_default()).unwrap_or(443);
         let name = match &host {
@@ -260,8 +261,8 @@ impl Session {
             url::Host::Ipv4(ip) => ip.to_string(),
             url::Host::Ipv6(ip) => ip.to_string(),
         };
-        let found = tokio::net::lookup_host((name.as_str(), port)).await;
-        let addrs: Vec<SocketAddr> = found.map_err(failed)?.take(ADDRESSES).collect();
+        let mut addrs = reach.look_up(&name, port).await.map_err(failed)?;
+        addrs.truncate(ADDRESSES);
         let config = client_config(&offer.hashes)?;
         let (endpoint, conn) = connect(&addrs, &name, &config).await?;
 

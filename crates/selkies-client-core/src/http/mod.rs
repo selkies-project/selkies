@@ -6,7 +6,6 @@
 
 //! Authenticated Selkies REST API client sharing the core TOFU TLS configuration.
 
-mod abroad;
 pub mod api;
 pub mod download;
 pub mod newest;

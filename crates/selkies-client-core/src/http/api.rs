@@ -22,15 +22,14 @@ use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
-use super::abroad;
+use crate::reach::{Reach, Ways};
 use crate::tls::build_rustls_client_config;
 use crate::types::{
-    AuthConfig, ClientConfig, ClientCoreError, Result, Unreached, UntrustedCertificate,
+    AuthConfig, ClientConfig, ClientCoreError, Result, TlsPolicy, Unreached, UntrustedCertificate,
 };
 
 /// Custom token header attached for [`AuthConfig::Token`] alongside `Authorization: Bearer`.
@@ -159,10 +158,30 @@ pub struct BrowseResponse {
     pub entries: Vec<BrowseEntry>,
 }
 
+/// A client that connects where a [`Reach`] lets it.
+type Named = Client<HttpsConnector<Ways>, Full<Bytes>>;
+
+/// The client that may be sent to `url`, which the server named.
+fn client_abroad(url: &Url) -> Result<Named> {
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() != "https" || host.is_empty() {
+        let why = format!("{url} is not asked: it is no address with https");
+        return Err(ClientCoreError::InvalidUrl(why));
+    }
+    let tls = build_rustls_client_config(&TlsPolicy::SystemRoots, host)?;
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config((*tls).clone())
+        .https_only()
+        .enable_http1()
+        .wrap_connector(Reach::Abroad.connector());
+    Ok(Client::builder(TokioExecutor::new()).build(connector))
+}
+
 /// Authenticated async HTTP/HTTPS client for Selkies REST APIs.
 #[derive(Clone, Debug)]
 pub struct SelkiesHttpClient {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: Named,
+    reach: Reach,
     base_url: Url,
     base_prefix: String,
     host_key: String,
@@ -180,11 +199,12 @@ impl SelkiesHttpClient {
             .with_tls_config((*tls_config).clone())
             .https_or_http()
             .enable_http1()
-            .build();
+            .wrap_connector(config.reach.connector());
         let client = Client::builder(TokioExecutor::new()).build(connector);
 
         Ok(Self {
             client,
+            reach: config.reach,
             base_url,
             base_prefix,
             host_key,
@@ -196,6 +216,11 @@ impl SelkiesHttpClient {
     #[must_use]
     pub const fn base_url(&self) -> &Url {
         &self.base_url
+    }
+
+    /// Where the session's connections may lead.
+    pub(crate) const fn reach(&self) -> Reach {
+        self.reach
     }
 
     /// Returns the canonical `"host:port"` key used for TLS TOFU pinning.
@@ -640,7 +665,7 @@ impl SelkiesHttpClient {
     }
 
     /// Gets a document at an address the server named, without what signs in to it: from the server
-    /// itself, or from a place on the internet ([`abroad`]).
+    /// itself, or, over HTTPS, from a place on the internet ([`Reach::Abroad`]).
     async fn get_named(&self, url: &Url, max_response_bytes: usize) -> Result<Bytes> {
         let uri: http::Uri = url
             .as_str()
@@ -650,7 +675,7 @@ impl SelkiesHttpClient {
             let response = if url.origin() == self.base_url.origin() {
                 self.client.get(uri).await
             } else {
-                abroad::client_for(url)?.get(uri).await
+                client_abroad(url)?.get(uri).await
             };
             let response = response
                 .map_err(|e| ClientCoreError::Http(format!("HTTP request to {url} failed: {e}")))?;
@@ -1134,6 +1159,30 @@ mod tests {
             .with_single_cert(cert_chain, key_der)
             .expect("server cert");
         (TlsAcceptor::from(Arc::new(server_cfg)), fp)
+    }
+
+    #[test]
+    fn what_the_server_names_elsewhere_is_asked_over_https_alone() {
+        let made = |url: &str| client_abroad(&Url::parse(url).expect("a URL")).is_ok();
+        assert!(made("https://apps.example/metadata.yml"));
+        assert!(!made("http://apps.example/metadata.yml"));
+    }
+
+    #[tokio::test]
+    async fn a_catalog_and_its_icons_lead_to_nobody_at_home() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("its address").port();
+        let http = SelkiesHttpClient::new(&ClientConfig::new("https://desk.example"));
+        let http = http.expect("a client");
+        for host in ["localhost", "127.0.0.1", "2130706433", "[::ffff:7f00:1]"] {
+            let named = format!("https://{host}:{port}/metadata.yml");
+            let catalog = http.fetch_apps_catalog_yaml(Some(&named)).await;
+            let icon = http.fetch_apps_icon(Some(&named), "a.png").await;
+            assert!(catalog.is_err() && icon.is_err(), "{host}");
+            let nobody = listener.accept().expect_err("nobody came");
+            assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock, "{host}");
+        }
     }
 
     #[tokio::test]

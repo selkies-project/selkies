@@ -880,10 +880,11 @@ pub(crate) async fn open_socket_as(
 
     let failed = |err| map_ws_connect_error(err, &normalized.uri);
     let (host, port) = host_and_port(&normalized.uri)?;
-    let places: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| failed(tokio_websockets::Error::CannotResolveHost))?
-        .collect();
+    let places = config.reach.look_up(&host, port).await;
+    let places = places.map_err(|err| match err.kind() {
+        std::io::ErrorKind::PermissionDenied => ClientCoreError::Transport(err.to_string()),
+        _ => failed(tokio_websockets::Error::CannotResolveHost),
+    })?;
     let stream = TcpStream::connect(places.as_slice()).await;
     let stream = stream.map_err(|err| failed(err.into()))?;
     // A key or a motion of the pointer goes out at once, not once the server has answered the last
@@ -1658,6 +1659,21 @@ mod tests {
         };
         let (client, said) = tokio::join!(WsTransport::connect(config), server);
         (client.expect("a session"), said)
+    }
+
+    #[tokio::test]
+    async fn a_session_a_server_on_the_internet_named_is_not_opened_at_home() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let address = listener.local_addr().expect("its address");
+        let mut config = ClientConfig::new(format!("http://{address}"));
+        config.reach = crate::reach::Reach::Abroad;
+        let opened = WsTransport::connect(config);
+        let opened = tokio::time::timeout(Duration::from_secs(5), opened).await;
+        let why = opened.expect("at once").err().expect("refused");
+        assert!(why.to_string().contains("this device"), "{why}");
+        let nobody = listener.accept().expect_err("nobody came");
+        assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[tokio::test]
