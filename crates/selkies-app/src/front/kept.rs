@@ -17,7 +17,7 @@ use selkies_ui::contract::{ClientCapabilities, ConnectionStatus};
 use selkies_ui::input::{UiInput, ViewportPreset};
 use selkies_ui::panels::View;
 use selkies_ui::tree::{Act, What};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::tests::TempDirGuard;
@@ -167,6 +167,26 @@ fn what_a_user_set_is_there_at_the_next_start() {
     }
     assert!(lost.is_empty(), "{}", lost.join("\n"));
     assert!(kept > 40, "{kept} of {} were tried", all.len());
+}
+
+#[test]
+fn a_still_screens_exact_pixels_are_asked_for_named_or_not() {
+    const KEY: &str = "video_lossless_still";
+    for named in [true, false] {
+        let mut settings = settings();
+        if !named {
+            settings.remove(KEY);
+        }
+        let dir = TempDirGuard::new("kept-still");
+        let mut desk = Desk::begun(&dir.0, &settings);
+        assert!(!desk.told().contains_key(KEY));
+        let place = (0, format!("set:{KEY}"));
+        desk.change(&place, &What::Switch { on: false });
+        assert_eq!(desk.told().get(KEY), Some(&json!(true)), "{named}");
+        drop(desk);
+        let told = Desk::begun(&dir.0, &settings).told();
+        assert_eq!(told.get(KEY), Some(&json!(true)), "{named}, at the next");
+    }
 }
 
 #[test]

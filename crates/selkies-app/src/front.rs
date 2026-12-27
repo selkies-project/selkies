@@ -903,6 +903,8 @@ const SOUND_INPUT: &str = "sound_input";
 const SOUND_OUTPUT: &str = "sound_output";
 /// Whether a controller shakes.
 const RUMBLE: &str = "gamepad_rumble";
+/// The exact pixels of a still screen, which a server may take without naming the setting.
+const STILL: &str = "video_lossless_still";
 /// Whether the controllers here are handed to a session, which is no word for its server.
 const PADS: &str = "gamepad_enabled";
 
@@ -3212,8 +3214,9 @@ impl FrontController {
             .picks_on_the_wire()
             .into_iter()
             .filter(|(key, value)| {
+                let unnamed = key == STILL && *value == Value::Bool(true);
                 !FORMAT_SETTINGS.contains(&key.as_str())
-                    && settings.server_setting(key).is_some_and(|held| {
+                    && settings.server_setting(key).map_or(unnamed, |held| {
                         !held.locked && held.accepts(value) && held.value != *value
                     })
             })
@@ -3395,7 +3398,7 @@ impl FrontController {
     /// Hands the server a setting of its own, as the user's pick, by which one from beside the
     /// display's owner counts; one that is this program's alone stays here.
     fn forward_single_setting(&self, key: &str, value: Value) {
-        if self.ui.state.settings.server_setting(key).is_none() {
+        if key != STILL && self.ui.state.settings.server_setting(key).is_none() {
             return;
         }
         let mut map = Map::new();
