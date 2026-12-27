@@ -127,6 +127,9 @@ impl FileSender {
         const GONE: &str = "the virtual machine's agent went away";
         const FULL: &str = "the virtual machine has yet to take the uploads before it";
         let _place = self.places.try_acquire().map_err(|_| FULL.to_owned())?;
+        if !self.is_taken() {
+            return Err(GONE.to_owned());
+        }
         let (done, ended) = oneshot::channel();
         let file = GuestFile {
             path,
@@ -351,6 +354,9 @@ impl Agent {
                 }
                 Err(error) => Err(error),
             };
+            // Who sent those that waited was told. Kept, each would hold its place on the disk until
+            // the next agent, which a guest that was shut down never has.
+            while files.try_recv().is_ok() {}
             match ended {
                 Ok(()) => {
                     if SAID.may() {
@@ -956,6 +962,32 @@ mod tests {
             );
         let start = guest.hears(kind::FILE_START).await;
         assert!(start[4..].starts_with(b"[vdagent-file-xfer]\nname=c\n"));
+    }
+
+    #[tokio::test]
+    async fn files_that_wait_are_let_go_with_the_agent() {
+        let mut bridge = Bridge::start();
+        let mut guest = bridge.guest().await;
+        let mut held = Vec::new();
+        let mut sent = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            // A file whose other end tells when nobody has it open any more.
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            ours.set_nonblocking(true).unwrap();
+            held.push(UnixStream::from_std(ours).unwrap());
+            let file = std::fs::File::from(std::os::fd::OwnedFd::from(theirs));
+            let files = bridge.files.clone();
+            sent.spawn(async move { files.send("a".into(), file, 4, oneshot::channel().0).await });
+        }
+        guest.hears(kind::FILE_START).await;
+        bridge.open.send_replace(false);
+        while let Some(ended) = timeout(WAIT, sent.join_next()).await.unwrap() {
+            assert!(ended.unwrap().is_err());
+        }
+        for mut file in held {
+            let end = timeout(AGAIN / 2, file.read(&mut [0])).await;
+            assert_eq!(end.expect("it is let go").unwrap(), 0);
+        }
     }
 
     #[tokio::test]
