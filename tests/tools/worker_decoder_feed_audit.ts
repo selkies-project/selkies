@@ -23,14 +23,18 @@
  * The worker's decoder, fed so, tells the page every second how many frames
  * it presented, as it does for the socket worker's feed: the page's no-output
  * watchdog reads that, and without it trips on a decoder that is presenting.
- * A decoder the fallback ladder rebuilds asks for its key frame even where the
- * stream stands refused, which the requests of a decoder waiting on one do not.
+ * Of a decoder that fails past frames it was not given, as H.264's does on
+ * WebKit's Linux ports, the page is told that a key frame is all it takes, and
+ * so of no other. A decoder the fallback ladder rebuilds asks for its key frame
+ * even where the stream stands refused, which the requests of a decoder waiting
+ * on one do not.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import vm from 'node:vm';
 import { CORE, declaration, readSource, workerSource } from './core_source.ts';
+import { h264Frame } from './h264_frames.ts';
 
 let failed = 0;
 
@@ -154,8 +158,35 @@ for (const framing of ['annexb', 'avcc'] as const) {
         same(resized, ['config', 'key', 'request']), resized);
 }
 
-{
+/** The video worker over a stand-in for the engine's decoder. */
+interface Worker {
+  /** What it told the page, in order. */
+  posted: Record<string, unknown>[];
+  /** The ids of the frames its decoders were given, in order. */
+  given: number[];
+  /** Hands it a frame as the page does, for a decoder of a 720p stream built with the first. */
+  frame: (id: number, reference: number) => void;
+  /** Hands it a frame of a 720p stream as the socket's thread does, its `frame_num` being `number`. */
+  wire: (id: number, reference: number, number: number) => void;
+  /** Closes a second of its stream. */
+  second: () => void;
+}
+
+const CHROME = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36', platform: 'Linux x86_64' };
+const WEBKIT = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15', platform: 'Linux x86_64' };
+const H264 = 1;
+const H265 = 5;
+
+/**
+ * The worker as the browser runs it.
+ * @param navigator The engine it runs in.
+ * @param codec The wire id of its stream's codec.
+ * @param fails Whether the decoder fails at the frame `id`.
+ * @returns The worker.
+ */
+function videoWorker(navigator: { userAgent: string; platform: string }, codec = H264, fails: (id: number) => boolean = () => false): Worker {
   const posted: Record<string, unknown>[] = [];
+  const given: number[] = [];
   const ticks: Array<() => void> = [];
   const scope: Record<string, unknown> = {
     ArrayBuffer,
@@ -164,18 +195,25 @@ for (const framing of ['annexb', 'avcc'] as const) {
       static isConfigSupported(): Promise<{ supported: boolean }> { return Promise.resolve({ supported: true }); }
       state = 'unconfigured';
       decodeQueueSize = 0;
-      private readonly output: (frame: object) => void;
-      constructor(init: { output: (frame: object) => void }) { this.output = init.output; }
+      private readonly init: { output: (frame: object) => void; error: (e: Error) => void };
+      constructor(init: { output: (frame: object) => void; error: (e: Error) => void }) { this.init = init; }
       configure(): void { this.state = 'configured'; }
-      decode(chunk: { timestamp: number }): void {
-        this.output({ format: 'I420', timestamp: chunk.timestamp, displayWidth: 1280, displayHeight: 720, close: (): void => undefined });
+      decode({ id }: { id: number }): void {
+        given.push(id);
+        if (fails(id)) {
+          this.state = 'closed';
+          this.init.error(new Error('Decode error'));
+          return;
+        }
+        this.init.output({ format: 'I420', timestamp: id, displayWidth: 1280, displayHeight: 720, close: (): void => undefined });
       }
       reset(): void { this.state = 'unconfigured'; }
       close(): void { this.state = 'closed'; }
     },
     EncodedVideoChunk: class {
-      readonly timestamp: number;
-      constructor(init: { timestamp: number }) { this.timestamp = init.timestamp; }
+      /** The frame's last byte (`h264Frame`). */
+      readonly id: number;
+      constructor(init: { data: ArrayBuffer }) { this.id = new Uint8Array(init.data).at(-1)!; }
     },
     performance,
     setInterval: (fn: () => void): number => ticks.push(fn),
@@ -183,7 +221,7 @@ for (const framing of ['annexb', 'avcc'] as const) {
     setTimeout,
     clearTimeout,
     console,
-    navigator: { userAgent: '', platform: '' },
+    navigator,
   };
   const self: { postMessage: (m: Record<string, unknown>) => void; onmessage: ((e: { data: Record<string, unknown> }) => void) | null } = {
     postMessage: (m: Record<string, unknown>): void => { posted.push(m); },
@@ -192,14 +230,53 @@ for (const framing of ['annexb', 'avcc'] as const) {
   scope.self = self;
   vm.createContext(scope);
   new vm.Script(workerSource(readSource(CORE), 'VIDEO_WORKER_SRC'), { filename: 'video-worker.js' }).runInContext(scope);
-  self.onmessage?.({ data: { type: 'decoderConfig', codec: CODEC, codedWidth: 1280, codedHeight: 720, software: false, description: null } });
-  for (let id = 1; id <= 30; id++) {
-    self.onmessage?.({ data: { type: 'chunk', key: id === 1, data: new ArrayBuffer(8), timestamp: id, frameId: id, reference: id === 1 ? id : id - 1, at: NaN } });
-  }
-  for (const tick of ticks) tick();
-  const stats = posted.filter((m) => m.type === 'wireStats');
+  const port: { onmessage: ((e: { data: ArrayBuffer }) => void) | null; postMessage: () => void } = { onmessage: null, postMessage: (): void => undefined };
+  let built = false;
+  return {
+    posted, given,
+    frame: (id: number, reference: number): void => {
+      if (!built) self.onmessage?.({ data: { type: 'decoderConfig', codec: CODEC, codedWidth: 1280, codedHeight: 720, software: false, description: null } });
+      built = true;
+      self.onmessage?.({ data: { type: 'chunk', key: id === reference, data: Uint8Array.of(id).buffer, timestamp: id, frameId: id, reference, at: NaN } });
+    },
+    wire: (id: number, reference: number, number: number): void => {
+      if (!port.onmessage) self.onmessage?.({ data: { type: 'wireIn', port } });
+      const key = id === reference;
+      const head = Uint8Array.of(4, (codec << 4) | (key ? 1 : 0), 0, id, 0, 0, 1280 >> 8, 1280 & 0xff, 720 >> 8, 720 & 0xff, 0, reference);
+      port.onmessage?.({ data: Uint8Array.of(...head, ...h264Frame(key, number, {}, id)).buffer });
+    },
+    second: (): void => { for (const tick of ticks) tick(); },
+  };
+}
+
+{
+  const w = videoWorker({ userAgent: '', platform: '' });
+  for (let id = 1; id <= 30; id++) w.frame(id, id === 1 ? 1 : id - 1);
+  w.second();
+  const stats = w.posted.filter((m) => m.type === 'wireStats');
   check('a decoder the page feeds reports the frames it presented each second, with no socket worker wired to it',
         stats.length === 1 && stats[0].presents === 30, stats);
+}
+
+// A key frame and three behind it, then the frame 9 that the decoder fails at: the
+// frames 5 to 8 were left out on their way, or were ticks that coded nothing.
+for (const [what, engine, codec, number, cured] of [
+  ['H.264 on WebKit\'s Linux ports, failing past frames left out', WEBKIT, H264, 8, true],
+  ['the same decoder failing past ticks that coded nothing', WEBKIT, H264, 4, false],
+  ['another codec\'s there', WEBKIT, H265, 8, false],
+  ['another engine\'s', CHROME, H264, 8, false],
+] as const) {
+  const w = videoWorker(engine, codec, (id): boolean => id === 9);
+  for (let id = 1; id <= 4; id++) w.wire(id, id === 1 ? 1 : id - 1, id - 1);
+  w.wire(9, 4, number);
+  const failures = w.posted.filter((m) => m.type === 'decoderError').map((m) => m.gap);
+  check(`${what}: the page is told ${cured ? 'that a key frame is all it takes' : 'of a decoder that failed'}`,
+        failures.length === 1 && failures[0] === cured, failures);
+  w.wire(10, 9, number + 1);
+  w.wire(11, 11, 0);
+  w.wire(12, 11, 1);
+  check('and a decoder built in its place starts from the key frame, not from what comes before it',
+        same(w.given.map(String), ['1', '2', '3', '4', '9', '11', '12']), w.given);
 }
 
 {

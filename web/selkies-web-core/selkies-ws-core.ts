@@ -174,7 +174,7 @@ import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
-  avcDescription, annexbToAvcc, sameBytes, decoderColorSpace, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS,
+  avcDescription, annexbToAvcc, sameBytes, decoderColorSpace, PictureCount, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS,
 } from './lib/wire-codecs.ts';
 // The same module by source, for the video worker's own copy of it.
 import wireCodecsSource from './lib/wire-codecs.ts?raw';
@@ -449,7 +449,8 @@ type ServerMessage =
 /** What the video worker posts to the page; `ack` alone answers a chunk the page handed it. */
 type VideoWorkerMessage = { ack?: boolean } & (
   | { type?: undefined }
-  | { type: 'error' | 'presented' | 'resumedFrame' | 'decoderError' }
+  | { type: 'error' | 'presented' | 'resumedFrame' }
+  | { type: 'decoderError'; gap?: boolean }
   | { type: 'needKeyframe'; reason: string }
   | { type: 'lostFrame'; id: number }
   | { type: 'decodePace'; fps: number | null }
@@ -1678,6 +1679,8 @@ let awaitingRequestedStreamSize = false;
 const pagePace = new DecodePace();
 /** What the page's own full-frame decoder does with each frame, as the video worker's does (lib/decode-gate.ts). */
 const pageGate = new DecodeGate();
+/** The pictures of the H.264 frames that reach the page, on the engine whose decoder fails past ones left out (the video worker's `decoderFailed`). */
+const pagePictures = isSkiaWebKit(navigator.userAgent, navigator.platform) ? new PictureCount() : null;
 /** Tells the server the pace, or that there is none. */
 function sendDecodePace(): void {
   if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`DECODE_PACE ${decodePace || 0}`);
@@ -2824,6 +2827,18 @@ function closeDecoder() {
   toldFormat = undefined; toldHardware = null;
 }
 
+// Tells the page of a decoder that failed, and whether it did past pictures it was
+// not given (DecodeGate.hasGap). H.264 on WebKit's Linux ports goes through
+// GStreamer's avdec_h264 where nothing outranks it, which fails at the first frame
+// that predicts past others left out. It decodes the stream all the same, so what
+// it takes is a key frame, not another decoder. The pictures are counted for that
+// decoder alone.
+function decoderFailed() {
+  const gap = gate.hasGap();
+  closeDecoder();
+  self.postMessage({ type: 'decoderError', gap: gap });
+}
+
 function configureDecoder(codec, w, h, software, description) {
   closeDecoder();
   startWireStats();
@@ -2833,7 +2848,7 @@ function configureDecoder(codec, w, h, software, description) {
                                const at = statsOpen ? arrivalOf(f.timestamp) : NaN;
                                present(decConfig ? fitFrameToStream(f, decConfig.codedWidth, decConfig.codedHeight) : f, at);
                              },
-                             error: () => { closeDecoder(); self.postMessage({ type: 'decoderError' }); } });
+                             error: decoderFailed });
     // configure() is synchronous, so the next chunk decodes without an async gap and
     // an unsupported config surfaces via error(). The page owns the acceleration
     // preference; unset, the UA default takes a hardware decoder where there is one,
@@ -2852,10 +2867,11 @@ function configureDecoder(codec, w, h, software, description) {
 }
 
 // frameId and reference come off the wire header; a frame that names itself
-// predicts from nothing the encoder can say (DecodeGate).
-function decodeChunk(key, data, timestamp, frameId, reference, at) {
+// predicts from nothing the encoder can say (DecodeGate). picture is its count
+// (PictureCount), where the pictures are counted.
+function decodeChunk(key, data, timestamp, frameId, reference, at, picture) {
   if (!dec || dec.state !== 'configured') return;
-  const decision = gate.decide(key, frameId, reference, dec.decodeQueueSize);
+  const decision = gate.decide(key, frameId, reference, dec.decodeQueueSize, picture);
   pace.decided(dec.decodeQueueSize, decision !== 'decode');
   if (decision === 'lost') { self.postMessage({ type: 'lostFrame', id: frameId }); return; }
   if (decision === 'flush') {
@@ -2911,6 +2927,7 @@ function startWireStats() {
 // The codec helpers by source: a bundler renames the module bindings they
 // share, which a stringified function would carry in here unresolved.
 ${wireCodecsSource.replace(/^export /gm, '')}
+const pictures = isSkiaWebKit(navigator.userAgent, navigator.platform) ? new PictureCount() : null;
 
 // JPEG, the striped mode, decodes, composites, and presents in here: each
 // stripe decoded in the worker and drawn onto a persistent back-buffer so
@@ -3117,7 +3134,8 @@ function onWire(message) {
     wireCodec = codec; wireW = w; wireH = h; wireDesc = desc; wireRange = wireFullRange;
     self.postMessage({ type: 'wireDims', w: w, h: h });
   }
-  decodeChunk(key, framed ? annexbToAvcc(bytes) : payload, chunkStamp(), frameId, reference, at);
+  const picture = pictures && codec.startsWith('avc1') ? pictures.next(bytes) : undefined;
+  decodeChunk(key, framed ? annexbToAvcc(bytes) : payload, chunkStamp(), frameId, reference, at, picture);
 }
 
 const jpegCaps = {
@@ -3152,7 +3170,7 @@ self.onmessage = (e) => {
   if (m.type === 'decodeStats') { postDecodeStats(); return; }
   if (m.type === 'chunk') {
     // Not ready yet; the page will resend a keyframe.
-    decodeChunk(m.key, m.data, m.timestamp, m.frameId, m.reference, m.at);
+    decodeChunk(m.key, m.data, m.timestamp, m.frameId, m.reference, m.at, m.picture);
     return;
   }
   if (m.type === 'wireIn') {
@@ -3586,6 +3604,12 @@ function ensureVideoWorker(): boolean {
         followDecodePace(m.fps);
         return;
       }
+      if (m.type === 'decoderError' && m.gap) {
+        console.info('[VideoWorker] keyframe requested: the decoder failed past frames left out');
+        workerDecoderCodec = null; workerDecoderW = 0; workerDecoderH = 0;
+        requestKeyframe(true);
+        return;
+      }
       if (m.type === 'decoderError') {
         workerDecodeFailed = true;
         workerDecoderCodec = null; workerDecoderW = 0; workerDecoderH = 0;
@@ -3860,9 +3884,10 @@ function logWorkerDecoderConfig(codec: string, w: number, h: number): void {
  * @param frameId
  * @param reference The id of the frame it predicts from.
  * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
+ * @param picture Its count (`PictureCount`), where the pictures are counted.
  * @returns True when handled there, false to fall back to main-thread decode.
  */
-function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: number, codec: string, frameId: number, reference: number, arrival: number): boolean {
+function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: number, codec: string, frameId: number, reference: number, arrival: number, picture?: number): boolean {
   if (workerDecodeFailed) return false;
   if (!ensureVideoWorker()) return false;
   if (!activateWorkerSinkDisplay()) return false;
@@ -3879,7 +3904,7 @@ function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: n
     if (!isKey) requestKeyframe();
   }
   const data = framed ? annexbToAvcc(new Uint8Array(dataBuf)).buffer : dataBuf;
-  try { videoWorker!.postMessage({ type: 'chunk', key: isKey, data: data, timestamp: chunkStamp(), frameId: frameId, reference: reference, at: arrival }, [data]); }
+  try { videoWorker!.postMessage({ type: 'chunk', key: isKey, data: data, timestamp: chunkStamp(), frameId: frameId, reference: reference, at: arrival, picture: picture }, [data]); }
   catch (e) { return false; }
   if (!streamStarted) startStream();
   return true;
@@ -5295,11 +5320,19 @@ const STRIPE_SOFT_ERROR_WINDOW_MS = 10000;
  * for a full-frame encoder and still healthy the error is handoff noise: the
  * stripe decoder is rebuilt on the next keyframe instead of escalating into
  * the fallback ladder, which closes the socket and reloads. A burst that keeps
- * repeating within the window still reaches the ladder.
+ * repeating within the window still reaches the ladder. A decoder that failed
+ * past pictures left out, as the video worker's `decoderFailed` tells it, never
+ * does.
  * @param e The decoder error.
  * @param vncStripeYStart The stripe's row offset, which keys its decoder.
  */
 function handleStripeDecodeError(e: DOMException, vncStripeYStart: number): void {
+    if (pageGate.hasGap() && isVideoEncoder(currentEncoderMode)) {
+        console.info('[Selkies] keyframe requested: the decoder failed past frames left out');
+        dropStripeDecoder(vncStripeYStart);
+        requestKeyframe(true);
+        return;
+    }
     if (decodeInWorker && !workerDecodeFailed && isVideoEncoder(currentEncoderMode)) {
         const now = performance.now();
         const prev = stripeDecodeSoftErrors[vncStripeYStart];
@@ -5307,16 +5340,20 @@ function handleStripeDecodeError(e: DOMException, vncStripeYStart: number): void
         stripeDecodeSoftErrors[vncStripeYStart] = { count: soft, last: now };
         if (soft <= 12) {
             console.warn(`stripe decoder error on Y=${vncStripeYStart} (worker path healthy; soft ${soft}/12):`, e && e.name);
-            const info = vncStripeDecoders[vncStripeYStart];
-            if (info) {
-                try { info.decoder.close(); } catch (_) {}
-                delete vncStripeDecoders[vncStripeYStart];
-            }
+            dropStripeDecoder(vncStripeYStart);
             requestKeyframe();
             return;
         }
     }
     initiateFallback(e, `stripe_decoder_Y=${vncStripeYStart}`);
+}
+
+/** Closes a stripe's decoder; the row's next key frame builds another. */
+function dropStripeDecoder(vncStripeYStart: number): void {
+    const info = vncStripeDecoders[vncStripeYStart];
+    if (!info) return;
+    try { info.decoder.close(); } catch (_) {}
+    delete vncStripeDecoders[vncStripeYStart];
 }
 
 /**
@@ -10101,6 +10138,9 @@ class WorkerWebSocket {
             codecRefusalPending = null;
         }
 
+        const picture = wireCodecName(video_frame_type_byte) === 'h264'
+            ? pagePictures?.next(new Uint8Array(h264Payload)) : undefined;
+
         if (decodeInWorker && isVideoEncoder(currentEncoderMode) && (isSharedMode || isVideoPipelineActive)) {
             if (h264Payload.byteLength === 0) return;
             if (isKeyFrame) {
@@ -10110,7 +10150,7 @@ class WorkerWebSocket {
                 }
             }
             const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
-            if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival)) {
+            if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival, picture)) {
                 observeDecodedStreamSize(workerDecoderW, workerDecoderH);
                 return;
             }
@@ -10211,7 +10251,7 @@ class WorkerWebSocket {
                 // predicts past it; a key frame is asked for only where that cannot help,
                 // and one that finds the decoder behind takes the place of its backlog.
                 const queued = decoderInfo.decoder.decodeQueueSize;
-                const decision = pageGate.decide(chunkType === 'key', vncFrameID, referenceFrameId, queued);
+                const decision = pageGate.decide(chunkType === 'key', vncFrameID, referenceFrameId, queued, picture);
                 pagePace.decided(queued, decision === 'lost' || decision === 'overload' || decision === 'flush');
                 if (decision === 'lost') {
                     sendLostFrame(vncFrameID);

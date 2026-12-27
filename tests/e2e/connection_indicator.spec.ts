@@ -13,7 +13,10 @@
 // which a software encoder would not bring down to that rate (WebKit's page
 // streams VP8). A still screen behind that link tells it nothing either way.
 // Congestion control is off, or it would fit the stream to the link before the
-// link could hold any of it back. Over WebRTC the crate's headless client
+// link could hold any of it back. That link's relay leaves frames out all along,
+// and the page is to stream on past them: a decoder that fails at one (H.264 in
+// WebKit on Linux) is cured by a key frame and takes no step down the page's
+// fallback ladder. Over WebRTC the crate's headless client
 // (webrtc-peer) crosses a relay narrower than the stream, which the pacer meets
 // by abandoning frames, and that client is told its connection is poor over
 // its data channel; with the relay unshaped it is told nothing.
@@ -118,6 +121,8 @@ async function wsBlock(host: Host, dashboard: string, engine: Engine = 'chromium
             await page.close();
 
             page = await ctx.newPage();
+            const gaveUp: string[] = [];
+            page.on('console', (m) => { if (/\[initiateFallback\]|FATAL DECODER/.test(m.text())) gaveUp.push(m.text()); });
             await page.goto(`http://127.0.0.1:${RELAY_PORT}`, { waitUntil: 'load', timeout: 90_000 });
             res.check('a page streams over the metered link', await waitWsVideo(page, 90) !== null);
             let took = await waitFor(page, 'poor', 90);
@@ -134,6 +139,7 @@ async function wsBlock(host: Host, dashboard: string, engine: Engine = 'chromium
             await page.evaluate(() => { window.postMessage({ type: 'settings', settings: { video_bitrate: 8000 } }, location.origin); });
             const still = await watch(page, 30);
             res.check('a still screen behind the link is not judged', still.length > 0 && still.every((v) => v === 'ok'), distinct(still));
+            res.check('no frame the link left out cost the page its decoder', gaveUp.length === 0, gaveUp[0] ?? '');
         } finally {
             await closeBrowser(browser);
         }

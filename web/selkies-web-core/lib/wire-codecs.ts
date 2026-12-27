@@ -147,6 +147,81 @@ export const parseAvcCodecFromAnnexB = (bytes: Uint8Array): string | null => {
 };
 
 /**
+ * @param r
+ * @returns The next Exp-Golomb coded number.
+ */
+const expGolomb = (r: RbspReader): number => {
+  let zeros = 0;
+  while (zeros < 32 && r.u(1) === 0) zeros++;
+  return 2 ** zeros - 1 + r.u(zeros);
+};
+
+/**
+ * @param sps An H.264 SPS.
+ * @returns The bits of `frame_num` in the slices under it; 0 where what comes
+ * before it, there or in a slice, is not read here (scaling lists, separate
+ * color planes), which no encoder of ours writes, and where they are more than
+ * the 16 the standard allows, which is no SPS or one read wrongly.
+ */
+const pictureNumberBits = (sps: Uint8Array): number => {
+  const r = rbspReader(sps, 1, 64);
+  const profile = r.u(8);
+  r.skip(16);
+  expGolomb(r);
+  if ([100, 110, 122, 244, 44].includes(profile)) {
+    if (expGolomb(r) === 3 && r.u(1)) return 0;
+    expGolomb(r);
+    expGolomb(r);
+    r.skip(1);
+    if (r.u(1)) return 0;
+  }
+  const bits = expGolomb(r) + 4;
+  return bits <= 16 ? bits : 0;
+};
+
+/**
+ * Counts the pictures an H.264 encoder codes by the number it gives each
+ * (`frame_num`), which goes up by one from picture to picture. A stream that
+ * skips one is missing what was coded in between. The ids on the wire do not
+ * tell: they go by the capture's ticks, and pass over those that coded nothing.
+ */
+export class PictureCount {
+  private _bits: number;
+  private _last: number;
+  private _count: number;
+
+  constructor() {
+    this._bits = 0;
+    this._last = 0;
+    this._count = 0;
+  }
+
+  /**
+   * @param bytes The access unit that arrived next, in Annex B framing.
+   * @returns How many pictures were coded up to this one, short by any whole
+   * round of the numbers that is missing; undefined where its number is not read.
+   */
+  public next(bytes: Uint8Array): number | undefined {
+    // Whatever comes before the first slice fits in here.
+    for (const nal of annexbNals(bytes.subarray(0, 4096))) {
+      const type = nal[0] & 0x1f;
+      if (type === 7) this._bits = pictureNumberBits(nal);
+      if (type !== 1 && type !== 5) continue;
+      if (!this._bits) return undefined;
+      const r = rbspReader(nal, 1, 16);
+      // first_mb_in_slice, slice_type, pic_parameter_set_id
+      for (let i = 0; i < 3; i++) expGolomb(r);
+      const number = r.u(this._bits);
+      // A key frame starts the numbers over.
+      this._count += type === 5 ? 1 : (number - this._last) & ((1 << this._bits) - 1);
+      this._last = number;
+      return this._count;
+    }
+    return undefined;
+  }
+}
+
+/**
  * `hev1.P.C.TL.CC` from the first SPS of an H.265 Annex-B key frame: the
  * general profile, its compatibility flags as the reversed-bit hexadecimal the
  * codecs registration specifies, the tier and level, and the constraint bytes

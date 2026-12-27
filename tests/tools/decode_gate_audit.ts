@@ -146,6 +146,38 @@ function stalled({ track = true } = {}) {
 }
 
 {
+  const { gate } = makeGate();
+  gate.decide(true, 1, 1, KEEPING_UP, 7);
+  gate.decide(false, 2, 1, KEEPING_UP, 8);
+  gate.decide(false, 6, 2, KEEPING_UP, 9);
+  check('pictures given one behind the other leave no gap, over ticks that coded none too', !gate.hasGap());
+  // Pictures 10 to 12 were left out on their way, and the encoder predicted past them.
+  gate.decide(false, 10, 6, KEEPING_UP, 13);
+  check('one past others left out leaves one', gate.hasGap());
+  gate.decide(false, 11, 10, KEEPING_UP, 14);
+  check('which stands while the ones behind it are given', gate.hasGap());
+  gate.decide(true, 15, 15, KEEPING_UP, 18);
+  check('and ends with a key frame', !gate.hasGap());
+  gate.decide(false, 18, 15, KEEPING_UP, 21);
+  gate.configured();
+  check('or with the decoder', !gate.hasGap());
+  gate.decide(true, 19, 19, KEEPING_UP);
+  gate.decide(false, 25, 19, KEEPING_UP);
+  check('pictures nothing counts leave none', !gate.hasGap());
+}
+
+{
+  const { gate, tick } = makeGate();
+  gate.decide(true, 0, 0, KEEPING_UP, 1);
+  gate.decide(false, 1, 0, BACKED_UP, 2);
+  tick(OVERLOAD_HOLD_MS + 1);
+  gate.decide(false, 2, 1, BACKED_UP, 3);
+  check('a frame let go here leaves no gap before one that predicts past it is given', !gate.hasGap());
+  gate.decide(false, 3, 1, KEEPING_UP, 4);
+  check('and one from there on', gate.hasGap());
+}
+
+{
   // A decoder at 25 frames a second under a 60 fps stream whose encoder predicts past
   // every loss and sends a key frame twice a second (loss repair on a wrapping frame_num).
   const FRAME_MS = 1000 / 60, DECODE_MS = 40, KEY_EVERY = 30;
