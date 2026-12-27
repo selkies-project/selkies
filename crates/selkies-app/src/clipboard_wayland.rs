@@ -14,9 +14,10 @@
 //!
 //! One connection of the process serves all who ask ([`link`]), on a thread of its own that ends with
 //! the compositor. What is put there is handed out by that thread for as long as nobody else puts
-//! something there. A copy of this program's own is known by a type nobody else has.
+//! something there. A copy of this process' own is known by a type nobody else has, another client among
+//! them: what is copied in one of two crosses into the other like any other program's.
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +46,7 @@ use crate::clipboard_io::{Copied, Local, Unread};
 use crate::clipboard_local::shows_text;
 use crate::clipboard_x11::markup;
 use crate::picture::{self, Picture};
+use crate::vault::ClientVault;
 
 /// The types text goes by, the best first. The last two are what an X program calls it.
 const TEXT: [&str; 6] = [
@@ -63,7 +65,7 @@ const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const KDE_CUT: &str = "application/x-kde-cutselection";
 /// What a password manager marks a copy with that is not to be kept.
 const KDE_HINT: &str = "x-kde-passwordManagerHint";
-/// How the type begins that a copy of this program has beside its own, with a number after it.
+/// How the type begins that a copy of a client has beside its own ([`mark`]).
 const OWN: &str = "application/x-selkies-client-copy-";
 
 /// How long the compositor has to tell of a change of our own.
@@ -119,7 +121,7 @@ enum Control {
 struct There {
     offer: Option<Offer>,
     types: Vec<String>,
-    /// How often another program's copy took the place of what was there.
+    /// How often another's copy took the place of what was there, another client's among them.
     changes: u64,
     /// The connection is gone.
     ended: bool,
@@ -132,9 +134,19 @@ impl There {
     }
 }
 
+/// How the type begins that a copy of this process has beside its own, with the copy's number after
+/// it. Its number for the system would not do, as two in containers of their own may have the same.
+fn mark() -> &'static str {
+    static MARK: OnceLock<String> = OnceLock::new();
+    MARK.get_or_init(|| {
+        let id = ClientVault::free_id().unwrap_or_else(|_| std::process::id().to_string());
+        format!("{OWN}{id}-")
+    })
+}
+
 /// The type the copy of that number has beside its own.
 fn own(number: u64) -> String {
-    format!("{OWN}{}-{number}", std::process::id())
+    format!("{}{number}", mark())
 }
 
 /// What the connection's thread and those who ask share.
@@ -164,7 +176,7 @@ impl Serving {
         if let Some(before) = std::mem::replace(&mut there.offer, offer) {
             before.destroy();
         }
-        let ours = |kind: &String| kind.starts_with(OWN);
+        let ours = |kind: &String| kind.starts_with(mark());
         if !types.iter().any(ours) {
             there.changes += 1;
         }
@@ -426,22 +438,7 @@ impl Link {
             (*kind, from)
         };
         self.connection.flush().map_err(|e| unfit(&e))?;
-        let end = Instant::now() + ALL_PATIENCE;
-        let (mut whole, mut from) = (Vec::new(), from);
-        let mut part = vec![0; 64 * 1024];
-        loop {
-            if !ready(&from, PollFlags::IN, end) {
-                log::debug!(target: "clipboard", "the program that has the clipboard did not hand it over");
-                return Err(Unread::Occupied);
-            }
-            match from.read(&mut part).map_err(|e| unfit(&e))? {
-                0 => return Ok(Some((kind, whole))),
-                read => whole.extend_from_slice(&part[..read]),
-            }
-            if whole.len() > CLIPBOARD_MAX_BYTES {
-                return Err(unfit(&format!("it is over {CLIPBOARD_MAX_BYTES} bytes")));
-            }
-        }
+        taken(from, CLIPBOARD_MAX_BYTES).map(|whole| Some((kind, whole)))
     }
 
     /// The text that is there, whoever put it there.
@@ -453,6 +450,27 @@ impl Link {
     /// Puts text there.
     pub fn put_text(&self, text: &str) -> Result<(), String> {
         self.put(texts(text)).map(drop)
+    }
+}
+
+/// All that a program hands over, of which there may be `most` bytes: no more of it is read then, and
+/// its end of the pipe breaks.
+fn taken(mut from: impl std::io::Read + AsFd, most: usize) -> Result<Vec<u8>, Unread> {
+    let end = Instant::now() + ALL_PATIENCE;
+    let (mut whole, mut part) = (Vec::new(), vec![0; 64 * 1024]);
+    loop {
+        if !ready(&from, PollFlags::IN, end) {
+            log::debug!(target: "clipboard", "the program that has the clipboard did not hand it over");
+            return Err(Unread::Occupied);
+        }
+        let read = from.read(&mut part);
+        match read.map_err(|e| Unread::Unfit(e.to_string()))? {
+            0 => return Ok(whole),
+            read => whole.extend_from_slice(&part[..read]),
+        }
+        if whole.len() > most {
+            return Err(Unread::Unfit(format!("it is over {most} bytes")));
+        }
     }
 }
 
@@ -623,6 +641,39 @@ mod tests {
     fn text_of_either_encoding_is_read() {
         assert_eq!(plain("é".as_bytes().to_vec()), "é");
         assert_eq!(plain(vec![b'a', 0xe9]), "aé");
+    }
+
+    #[test]
+    fn a_copy_of_another_client_counts_and_one_of_this_does_not() {
+        let serving = Serving(Arc::default());
+        let changes = |kinds: &[String]| {
+            let before = serving.0.there.lock().changes;
+            serving.take(None, kinds.to_vec());
+            serving.0.there.lock().changes - before
+        };
+        let text = "text/plain".to_owned();
+        assert_eq!(changes(&[text.clone(), own(3)]), 0);
+        assert!(serving.0.there.lock().is_own(3));
+        let others = format!("{OWN}0123456789abcdef-3");
+        assert_eq!(changes(&[text.clone(), others]), 1);
+        assert!(!serving.0.there.lock().is_own(3));
+        assert_eq!(changes(&[text]), 1);
+        assert_eq!(changes(&[]), 1, "it was emptied");
+    }
+
+    #[test]
+    fn what_is_handed_over_is_read_up_to_the_most_that_crosses() {
+        let hand = |bytes: usize| {
+            let (from, mut to) = std::io::pipe().expect("a pipe");
+            let hands = std::thread::spawn(move || to.write_all(&vec![7; bytes]).is_ok());
+            let taken = taken(from, 300_000);
+            (taken, hands.join().expect("it ends"))
+        };
+        assert_eq!(hand(300_000), (Ok(vec![7; 300_000]), true));
+        let (taken, all_went) = hand(3_000_000);
+        assert_eq!(taken, Err(Unread::Unfit("it is over 300000 bytes".into())));
+        assert!(!all_went, "the rest is not taken in");
+        assert_eq!(hand(0), (Ok(Vec::new()), true));
     }
 
     #[test]
