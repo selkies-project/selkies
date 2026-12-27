@@ -73,6 +73,31 @@ fn accessibility_bus() -> Result<Bus, Unreadable> {
     Ok(connected)
 }
 
+/// Ends all that a command runs, unless it is [`over`](Self::over) before: the shell and what it
+/// started, which its own end would leave running.
+pub struct Ending(Option<nix::unistd::Pid>);
+
+impl Ending {
+    /// Of a command of [`shell`], which leads a process group of its own.
+    pub fn of(child: &tokio::process::Child) -> Ending {
+        let id = child.id().and_then(|id| i32::try_from(id).ok());
+        Ending(id.map(nix::unistd::Pid::from_raw))
+    }
+
+    /// The shell has ended by itself: what it left in the background goes on.
+    pub fn over(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
 /// What runs a command line as the session's user, in the session's environment.
 pub fn shell(command: &str) -> tokio::process::Command {
     let mut shell = match crate::wm::session_env() {
@@ -83,7 +108,7 @@ pub fn shell(command: &str) -> tokio::process::Command {
         )]
         None => tokio::process::Command::new("sh"),
     };
-    shell.args(["-c", command]);
+    shell.args(["-c", command]).process_group(0);
     shell
 }
 

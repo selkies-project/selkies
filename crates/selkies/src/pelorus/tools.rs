@@ -29,7 +29,8 @@
 //! `shell` runs a command as the session's user in the session's environment, and exists only
 //! where the server lets a controller run commands at all (`command_enabled`), the setting the
 //! hardened images turn off: Pelorus is never a way around it. Its output is cut to a bound as it
-//! is read, keeping the end, and it is ended at its timeout.
+//! is read, keeping the end, and it is ended with all it started at its timeout, at a stop, or as
+//! its caller goes. What it leaves in the background as it ends by itself goes on.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -69,6 +70,10 @@ const SHELL_OUTPUT: usize = 6000;
 
 /// The bytes of it that are held, which are as many characters at least.
 const SHELL_HELD: usize = SHELL_OUTPUT * 4;
+
+/// How long the output of a command that ended is read on, where something it left in the
+/// background holds it open.
+const LEFT_OPEN: Duration = Duration::from_millis(500);
 
 /// The default and the longest a command may run, in seconds.
 const SHELL_TIMEOUT: u64 = 30;
@@ -775,10 +780,26 @@ async fn shell(args: &Json) -> Output {
         Ok(child) => child,
         Err(e) => return Output::fail(format!("The command could not be started: {e}")),
     };
+    let ending = session::Ending::of(&child);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let run = async {
         let (mut out, mut err) = (Written::default(), Written::default());
-        let (_, _, status) = tokio::join!(out.read(stdout), err.read(stderr), child.wait());
+        let status = {
+            let reading = async { tokio::join!(out.read(stdout), err.read(stderr)) };
+            tokio::pin!(reading);
+            let mut read = false;
+            let status = loop {
+                tokio::select! {
+                    status = child.wait() => break status,
+                    _ = &mut reading, if !read => read = true,
+                }
+            };
+            ending.over();
+            if !read {
+                let _ = tokio::time::timeout(LEFT_OPEN, reading).await;
+            }
+            status
+        };
         (out, err, status)
     };
     let before = desktop().await;
@@ -1128,6 +1149,78 @@ mod tests {
         let before = 80_000 - SHELL_OUTPUT;
         assert!(written.tail().starts_with(&format!("… ({before} earlier")));
         assert!(!written.tail().contains('\u{fffd}'), "no letter is cut");
+    }
+
+    /// Has the settings of a session whose agents may run commands, in a process of its own.
+    #[cfg(target_os = "linux")]
+    fn commands() -> Capabilities {
+        use crate::http::testing::parse_settings;
+        crate::settings::install(parse_settings(&["--command-enabled=true"], &[]));
+        Capabilities {
+            shell: true,
+            ..Capabilities::default()
+        }
+    }
+
+    /// Whether a process whose command line has `words` runs.
+    #[cfg(target_os = "linux")]
+    fn runs(words: &str) -> bool {
+        let processes = std::fs::read_dir("/proc").expect("the processes").flatten();
+        processes.into_iter().any(|process| {
+            let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&line).replace('\0', " ").trim() == words
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_command_ends_with_all_it_started_and_leaves_what_it_put_in_the_background() {
+        if crate::http::testing::rerun_alone(
+            "pelorus::tools::tests::a_command_ends_with_all_it_started_and_leaves_what_it_put_in_the_background",
+        ) {
+            return;
+        }
+        let (offered, agent) = (commands(), Agent::outside("shell", "Shell"));
+        let whole = Duration::from_secs(20);
+        // Its caller goes, or a person stops it.
+        let args = json!({"command": "sleep 4711.1 & sleep 4711.2; true"});
+        let left = call("shell", &args, offered, &agent);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), left)
+                .await
+                .is_err()
+        );
+        let gone = async {
+            while runs("sleep 4711.1") || runs("sleep 4711.2") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(whole, gone).await.is_ok(),
+            "it runs on"
+        );
+
+        let args = json!({"command": "sleep 4711.3 & echo started", "timeout": 60});
+        let answered = call("shell", &args, offered, &agent);
+        let answered = tokio::time::timeout(whole, answered)
+            .await
+            .expect("an answer at once");
+        assert!(
+            answered.text.starts_with("exit code 0\nstdout:\nstarted"),
+            "{}",
+            answered.text
+        );
+        assert!(
+            runs("sleep 4711.3"),
+            "what it left in the background goes on"
+        );
+        let _ = call(
+            "shell",
+            &json!({"command": "pkill -f 'sleep 4711.3'"}),
+            offered,
+            &agent,
+        )
+        .await;
     }
 
     #[test]

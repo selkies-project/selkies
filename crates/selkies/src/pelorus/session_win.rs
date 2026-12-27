@@ -359,6 +359,17 @@ pub fn window_tree(window: &WindowView, _placement: &Placement) -> Result<Elemen
     uia_win::window_tree(window.0 as isize, TREE_BUDGET).map_err(Unreadable::Miss)
 }
 
+/// Nothing more than the command itself is ended here, which its owner sees to.
+pub struct Ending;
+
+impl Ending {
+    pub fn of(_child: &tokio::process::Child) -> Ending {
+        Ending
+    }
+
+    pub fn over(self) {}
+}
+
 /// What runs a command line as the session's user, without a console window.
 pub fn shell(command: &str) -> tokio::process::Command {
     let mut shell = crate::input::command::shell(command);
