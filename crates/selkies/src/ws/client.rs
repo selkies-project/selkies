@@ -480,6 +480,9 @@ pub struct Client {
     /// The round trip of the ping the socket opened with, in milliseconds
     /// ([`Client::ping_opening`]).
     opening_rtt_ms: Mutex<Option<f64>>,
+    /// The round trip of the last ping that went while the picture stood, in milliseconds
+    /// ([`Client::resting_rtt_ms`]).
+    resting_rtt_ms: Mutex<Option<f64>>,
     /// Whether that ping went.
     opening_ping: watch::Sender<bool>,
     tx: mpsc::UnboundedSender<Outgoing>,
@@ -578,6 +581,7 @@ impl Client {
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
             opening_rtt_ms: Mutex::new(None),
+            resting_rtt_ms: Mutex::new(None),
             opening_ping: watch::Sender::new(false),
             stale_audio: AtomicU64::new(0),
             audio_written: AtomicU64::new(0),
@@ -1296,6 +1300,25 @@ impl Client {
     /// The round trip of the socket's opening ping in milliseconds, `None` until its pong.
     pub fn opening_rtt_ms(&self) -> Option<f64> {
         *self.opening_rtt_ms.lock()
+    }
+
+    /// The round trip in milliseconds of the ping before, and another ping, for the figures of a
+    /// picture that stands: no frame is acked then, and the last ones may have stood in a queue
+    /// that is long gone. `None` until the first is answered.
+    pub fn resting_rtt_ms(&self) -> Option<f64> {
+        let last = *self.resting_rtt_ms.lock();
+        let me = self.me.clone();
+        self.ping_apart_answered(Box::new(move |rtt_s| {
+            if let Some(client) = me.upgrade() {
+                *client.resting_rtt_ms.lock() = Some(rtt_s * 1_000.0);
+            }
+        }));
+        last
+    }
+
+    /// Forget that round trip: the picture moves, and its frames tell their own.
+    pub fn forget_resting(&self) {
+        *self.resting_rtt_ms.lock() = None;
     }
 
     /// The page's own clock, in milliseconds, as it sent the ack just read, and what the ack

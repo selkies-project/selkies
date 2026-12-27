@@ -2534,6 +2534,41 @@ async fn stats_go_only_to_a_page_that_asked() {
     assert!(typed(&owner.texts().await, "stream_info").is_some());
 }
 
+/// The frames before a picture stood may have waited in a queue, and nothing else is acked until it
+/// moves again.
+#[tokio::test]
+async fn a_picture_that_stands_is_told_the_round_trip_of_the_line() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    owner.say("_stats,1").await;
+    settle().await;
+    let link = rig.service.link(PRIMARY_DISPLAY).expect("a link");
+    let acked = |ago: f64| {
+        let mut link = link.lock();
+        (link.smoothed_rtt, link.acked_at) = (4_900.0, crate::ws::now() - ago);
+    };
+    acked(0.0);
+    let pinged = pings(&owner).len();
+    owner.clear().await;
+    rig.service.send_stream_stats();
+    settle().await;
+    let told = typed(&owner.texts().await, "stream_stats").expect("figures");
+    assert_eq!(told["stats"]["rtt_ms"], json!(4_900.0));
+    assert!(pings(&owner).is_empty(), "{pinged} pings before");
+
+    acked(60.0);
+    rig.service.send_stream_stats();
+    settle().await;
+    let ping = pings(&owner).last().cloned().expect("a ping");
+    owner.client().note_pong(&ping);
+    owner.clear().await;
+    rig.service.send_stream_stats();
+    settle().await;
+    let told = typed(&owner.texts().await, "stream_stats").expect("figures");
+    let line = told["stats"]["rtt_ms"].as_f64().expect("a figure");
+    assert!(line < 4_000.0, "{line}");
+}
+
 #[tokio::test]
 async fn reconciliation_waits_for_publication_and_leaves_the_send_set_clean() {
     let rig = Rig::new();

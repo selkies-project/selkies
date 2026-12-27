@@ -114,6 +114,8 @@ pub const RETURNS_FREE: usize = 4;
 pub const RETURNS_WINDOW_S: f64 = 60.0;
 /// The reconnect debounce's tables are bounded.
 pub const MAX_RECENT_CLIENTS: usize = 1000;
+/// How long no frame was acked for a picture to count as standing, in the figures a page is sent.
+const STATS_REST_S: f64 = 1.5;
 /// How long after one `LOST_FRAME` reaches a display's encoder the display takes the next.
 const LOST_FRAME_FLOOR_S: f64 = 0.005;
 /// How long after one repair of a kind a page that does not own its display may ask another.
@@ -4721,7 +4723,8 @@ impl WsService {
     }
 
     /// Monitor tick: one `stream_stats` to every subscribed controller, with its own display's
-    /// encode figures, round trip, and throttle state.
+    /// encode figures, round trip, and throttle state. The round trip is that of the frames the
+    /// client acks, and of a ping while the picture stands.
     pub(crate) fn send_stream_stats(&self) {
         let (subscribers, display_ids) = {
             let reg = self.reg.lock();
@@ -4748,12 +4751,20 @@ impl WsService {
                 takes_peak = crate::stats::takes_peak(watch.info().as_ref());
             }
             if let Some(link) = self.link(&display_id) {
-                let link = link.lock();
-                stats.insert(
-                    "rtt_ms".into(),
-                    json!((link.smoothed_rtt * 10.0).round() / 10.0),
-                );
-                stats.insert("throttled".into(), json!(!link.backpressure_enabled));
+                let (acked, rests, throttled) = {
+                    let link = link.lock();
+                    let rests = !link.awaits_ack() && now() - link.acked_at > STATS_REST_S;
+                    (link.smoothed_rtt, rests, !link.backpressure_enabled)
+                };
+                let line = if rests {
+                    client.resting_rtt_ms()
+                } else {
+                    client.forget_resting();
+                    None
+                };
+                let rtt_ms = line.unwrap_or(acked);
+                stats.insert("rtt_ms".into(), json!((rtt_ms * 10.0).round() / 10.0));
+                stats.insert("throttled".into(), json!(throttled));
             }
             let target = self
                 .st
