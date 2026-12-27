@@ -489,13 +489,14 @@ impl QemuClient {
                 .map_err(|error| format!("size the stream to {}: {error}", port.path))?;
             Ok(stream)
         };
+        let shows = || [self.state.size(0), self.state.size(1)];
         tokio::select! {
             ended = chardev::follow(&self.control, destination, &port.path, &told) => {
                 if let Err(error) = ended {
                     debug!(target: "qemu", "the guest's agent is no longer followed: {error}");
                 }
             }
-            () = port.agent.run(open, plug, port.to_wayland.clone(), files) => {}
+            () = port.agent.run(open, plug, shows, port.to_wayland.clone(), files) => {}
         }
     }
 
@@ -1196,6 +1197,7 @@ impl InputDriver {
                 if console == 0 && self.requested[1].width > 0 {
                     self.send_screen(1, self.requested[1]).await?;
                 }
+                self.tell_agent_of_screens();
             }
             InputEvent::Clipboard(event) => {
                 if let Some(agent) = self.agent.as_ref() {
@@ -1215,11 +1217,19 @@ impl InputDriver {
                 if console > 0 {
                     self.send_screen(console, Screen::default()).await?;
                 }
+                self.tell_agent_of_screens();
             }
             InputEvent::ReleasePointerButtons => self.release_pointer_buttons().await,
             InputEvent::ReleaseAll => self.release_all().await,
         }
         Ok(())
+    }
+
+    /// Has the agent look whether the guest takes the screens it was offered.
+    fn tell_agent_of_screens(&self) {
+        if let Some(agent) = self.agent.as_ref() {
+            agent.offered(self.requested.map(|screen| (screen.width, screen.height)));
+        }
     }
 
     /// Describes a console's screen to the guest, a second one beside the first; one without a

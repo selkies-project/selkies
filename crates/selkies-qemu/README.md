@@ -93,6 +93,7 @@ device in QEMU, of one of two types:
 | Pictures (PNG, BMP, TIFF, JPEG) | yes | no |
 | Files uploaded in the page | yes | no |
 | Pointer on two screens | yes | yes |
+| Size of a Linux desktop that does not follow the page's | yes | no |
 
 ```sh
 -device virtio-serial-pci \
@@ -122,6 +123,12 @@ and `<target type='virtio' name='com.redhat.spice.0'/>`.
   (`--attach`) has no uploads to the guest.
 - **Pointer:** with `--consoles 2` it goes through the agent. Before anyone logs
   in, and with one screen, it stays with `usb-tablet`.
+- **Size:** most desktops take the page's size as they take a new monitor's. For
+  one that does not, such as XFCE on X11, the agent of a Linux guest sets it,
+  with the width cut down to a multiple of 8: ten seconds after the first change,
+  as the guest may still take it by itself, and a second after each one from then
+  on. The agent cannot do so in a Wayland session, and it deletes the
+  `~/.config/monitors.xml` of a guest it does this for.
 
 On Windows, install `virtio-win-guest-tools.exe` from the virtio-win project: it
 has the SPICE agent and the drivers for the agent's port and the display.

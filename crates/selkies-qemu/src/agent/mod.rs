@@ -5,8 +5,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The peer of the SPICE agent a guest runs: pictures and text on the clipboard, files, and the
-//! pointer on more than one screen.
+//! The peer of the SPICE agent a guest runs: pictures and text on the clipboard, files, the pointer
+//! on more than one screen, and the size of a guest that does not follow the page's ([`size`]).
 //!
 //! QEMU has a peer of its own for the agent (`-chardev qemu-vdagent`), which carries text and the
 //! pointer alone. Where the agent's port has a character device of the type `dbus` with the port's
@@ -20,6 +20,7 @@
 
 pub mod peer;
 pub mod protocol;
+pub mod size;
 
 use std::collections::VecDeque;
 use std::io;
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use log::{info, warn};
+use log::{debug, info, warn};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -37,6 +38,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 use self::peer::{Event, Peer};
 use self::protocol::{Copied, Mouse};
+use self::size::{Follow, Screens};
 use crate::event::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent};
 
 /// The name of the agent's port, and of the character device that makes the bridge its peer.
@@ -173,6 +175,7 @@ struct Waiting {
     held: u32,
     /// When it was moved last.
     moved: Option<Instant>,
+    follow: Follow,
 }
 
 /// The guest's agent as the rest of the bridge sees it.
@@ -232,6 +235,12 @@ impl Agent {
         self.changed.notify_one();
     }
 
+    /// QEMU offered the guest `screens`, which the agent sets where the guest does not take them.
+    pub fn offered(&self, screens: Screens) {
+        self.lock().follow.offer(screens, Instant::now());
+        self.changed.notify_one();
+    }
+
     /// Tells the guest what the host's clipboard has now.
     pub fn copied(&self, event: ClipboardEvent) {
         let (_, copied) = event.into_copied();
@@ -252,17 +261,20 @@ impl Agent {
     }
 
     /// Serves the guest's agent for as long as the future runs: `open` says whether the guest has
-    /// its port open, and `plug` hands QEMU the other end of a new stream for it.
-    pub async fn run<S, P, F>(
+    /// its port open, `plug` hands QEMU the other end of a new stream for it, and `shows` what the
+    /// guest's screens are.
+    pub async fn run<S, P, F, G>(
         &self,
         mut open: watch::Receiver<bool>,
         mut plug: P,
+        shows: G,
         to_wayland: Option<mpsc::Sender<ClipboardEvent>>,
         files: &mut FileReceiver,
     ) where
         S: AsyncRead + AsyncWrite,
         P: FnMut() -> F,
         F: Future<Output = Result<S, String>>,
+        G: Fn() -> Screens,
     {
         let FileReceiver { files, taken } = files;
         // What the host had last, for an agent that comes later.
@@ -276,7 +288,7 @@ impl Agent {
                 Ok(stream) => {
                     let served = Served { agent: self, taken };
                     tokio::select! {
-                        ended = served.run(stream, &mut host, to_wayland.as_ref(), files) => {
+                        ended = served.run(stream, &mut host, &shows, to_wayland.as_ref(), files) => {
                             Err(ended.to_string())
                         }
                         _ = open.wait_for(|open| !*open) => Ok(()),
@@ -338,6 +350,7 @@ impl Served<'_> {
         &self,
         stream: S,
         host: &mut Option<Copied>,
+        shows: &impl Fn() -> Screens,
         to_wayland: Option<&mpsc::Sender<ClipboardEvent>>,
         files: &mut mpsc::Receiver<GuestFile>,
     ) -> io::Error {
@@ -350,6 +363,7 @@ impl Served<'_> {
         let mut written = 0;
         let mut guests = None;
         let mut sending: Option<Sending> = None;
+        let mut sets_sizes = false;
         loop {
             if written == output.len() {
                 output.clear();
@@ -371,6 +385,12 @@ impl Served<'_> {
             taken.send_if_modified(|taken| {
                 std::mem::replace(taken, peer.takes_files()) != peer.takes_files()
             });
+            if peer.sets_sizes() != std::mem::replace(&mut sets_sizes, peer.sets_sizes())
+                && sets_sizes
+            {
+                agent.lock().follow.restart(Instant::now());
+            }
+            let look = agent.lock().follow.due().filter(|_| sets_sizes);
             let wanted = sending.is_some().then(|| peer.wants()).flatten();
             let stalled = sending
                 .as_ref()
@@ -456,6 +476,16 @@ impl Served<'_> {
                         }
                     }
                 },
+                () = sleep_until(look.unwrap_or_else(Instant::now)), if look.is_some() => {
+                    let screens = agent.lock().follow.look(shows(), Instant::now());
+                    if let Some(screens) = screens {
+                        debug!(
+                            target: "qemu",
+                            "the guest does not take the size it is offered; its agent sets {screens:?}"
+                        );
+                        peer.set_sizes(screens);
+                    }
+                }
                 () = sleep_until(stalled), if sending.is_some() => {
                     if peer.go_on() {
                         if let Some(file) = sending.as_mut() {
@@ -623,6 +653,8 @@ mod tests {
     /// The bridge's side, with the port in the test's hands.
     struct Bridge {
         agent: Arc<Agent>,
+        /// What the guest's screens are.
+        shows: Arc<Mutex<Screens>>,
         open: watch::Sender<bool>,
         streams: mpsc::Receiver<UnixStream>,
         copied: mpsc::Receiver<ClipboardEvent>,
@@ -639,6 +671,8 @@ mod tests {
             let (files, mut receiver) = files();
             let mut running = tokio::task::JoinSet::new();
             let served = Arc::clone(&agent);
+            let shows = Arc::new(Mutex::new(Screens::default()));
+            let shown = Arc::clone(&shows);
             running.spawn(async move {
                 let plug = || {
                     let (ours, theirs) = UnixStream::pair().unwrap();
@@ -646,11 +680,18 @@ mod tests {
                     std::future::ready(Ok(ours))
                 };
                 served
-                    .run(opened, plug, Some(to_wayland), &mut receiver)
+                    .run(
+                        opened,
+                        plug,
+                        || *shown.lock().unwrap(),
+                        Some(to_wayland),
+                        &mut receiver,
+                    )
                     .await;
             });
             Self {
                 agent,
+                shows,
                 open,
                 streams,
                 copied,
@@ -975,6 +1016,29 @@ mod tests {
             }
         }
         while guest.hears(kind::MOUSE_STATE).await[..4] != 99_999_u32.to_le_bytes() {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_agent_sets_a_size_the_guest_does_not_take_and_no_other() {
+        let mut bridge = Bridge::start();
+        let screens = |width| [(width, 900), (0, 0)];
+        // Offered before there is an agent, as while the guest starts.
+        bridge.agent.offered(screens(1500));
+        let mut guest = bridge.guest().await;
+        guest.patience = 3 * WAIT;
+        guest.say(kind::CAPABILITIES, &[1, CAN | 2], b"").await;
+        guest.hears(kind::CAPABILITIES).await;
+        guest.say(kind::CAPABILITIES, &[0, CAN | 2], b"").await;
+        let set = guest.hears(kind::SCREENS).await;
+        assert_eq!(set[8..16], [132, 3, 0, 0, 220, 5, 0, 0]);
+
+        // The guest takes this one by itself, and the next message is about the one after it.
+        *bridge.shows.lock().unwrap() = screens(1210);
+        bridge.agent.offered(screens(1210));
+        sleep(WAIT).await;
+        bridge.agent.offered(screens(1720));
+        let set = guest.hears(kind::SCREENS).await;
+        assert_eq!(set[12..16], 1720_u32.to_le_bytes());
     }
 
     #[test]

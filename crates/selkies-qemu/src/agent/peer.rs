@@ -30,6 +30,7 @@ use bytes::Bytes;
 use super::protocol::{
     Capabilities, Copied, FileStatus, FromGuest, Kind, MAX_COPY, Mouse, Reader, Writer, kind,
 };
+use super::size::Screens;
 
 /// The selection both sides mean by the clipboard, the others being X11's.
 const CLIPBOARD: u8 = 0;
@@ -202,6 +203,30 @@ impl Peer {
     /// Whether the agent moves the pointer.
     pub fn takes_mouse(&self) -> bool {
         self.ready() && self.guest.has(Capabilities::MOUSE_STATE)
+    }
+
+    /// Whether the agent sets the guest's screens. Windows' is left out: its display driver has a
+    /// program of its own that follows the page.
+    pub fn sets_sizes(&self) -> bool {
+        self.ready()
+            && self.guest.has(Capabilities::SCREENS)
+            && !self.guest.has(Capabilities::LINES_END_WITH_CRLF)
+    }
+
+    /// Has the agent set the guest's screens, a second one to the right of the first. One that is
+    /// off is left out, and the agent switches it off.
+    pub fn set_sizes(&mut self, screens: Screens) {
+        const DEPTH: u32 = 32;
+        let mut left = 0;
+        let mut on = Vec::new();
+        for (width, height) in screens.into_iter().filter(|screen| *screen != (0, 0)) {
+            on.push([height, width, DEPTH, left, 0]);
+            left += width;
+        }
+        let count = u32::try_from(on.len()).unwrap_or(0);
+        let fields = [count, 0].into_iter().chain(on.into_iter().flatten());
+        let fields: Vec<u8> = fields.flat_map(u32::to_le_bytes).collect();
+        self.writer.push(kind::SCREENS, &fields, Bytes::new());
     }
 
     /// Whether a file can be started, or could once the one under way ended.
@@ -1102,5 +1127,30 @@ mod tests {
         ends(WINDOWS, "short.txt", FAILED, true);
         ends(WINDOWS, &long, 4, false);
         ends(LINUX, &long, FAILED, true);
+    }
+
+    #[test]
+    fn the_agent_of_linux_sets_the_screens_that_are_on() {
+        let linux = LINUX.and(Capabilities::SCREENS);
+        let mut peer = with(linux);
+        assert!(peer.sets_sizes());
+        assert!(
+            !with(LINUX).sets_sizes() && !with(WINDOWS.and(Capabilities::SCREENS)).sets_sizes()
+        );
+
+        let mut hears = |screens| {
+            peer.set_sizes(screens);
+            let (kind, body) = heard(&mut peer).remove(0);
+            let (fields, _) = body.as_chunks();
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|field| u32::from_le_bytes(*field))
+                .collect();
+            (kind, fields)
+        };
+        let one = vec![1, 0, 900, 1500, 32, 0, 0];
+        assert_eq!(hears([(1500, 900), (0, 0)]), (kind::SCREENS, one));
+        let both = vec![2, 0, 900, 1500, 32, 0, 0, 600, 800, 32, 1500, 0];
+        assert_eq!(hears([(1500, 900), (800, 600)]), (kind::SCREENS, both));
     }
 }

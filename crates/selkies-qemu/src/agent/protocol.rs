@@ -37,6 +37,7 @@ const MAX_CHUNK: usize = 2048;
 /// The types of message the bridge reads or writes.
 pub mod kind {
     pub const MOUSE_STATE: u32 = 1;
+    pub const SCREENS: u32 = 2;
     pub const CLIPBOARD: u32 = 4;
     pub const CAPABILITIES: u32 = 6;
     pub const GRAB: u32 = 7;
@@ -54,6 +55,7 @@ pub struct Capabilities(pub u32);
 
 impl Capabilities {
     pub const MOUSE_STATE: Self = Self(1);
+    pub const SCREENS: Self = Self(1 << 1);
     pub const REPLY: Self = Self(1 << 2);
     pub const CLIPBOARD_BY_DEMAND: Self = Self(1 << 5);
     /// Clipboard messages say which selection they are about.

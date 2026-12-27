@@ -2203,6 +2203,8 @@ mod tests {
         assert_eq!(fit_rect(640, 480, 1920, 1080), (240, 0, 1440, 1080));
         assert_eq!(fit_rect(1920, 1080, 1920, 1200), (0, 60, 1920, 1080));
         assert_eq!(fit_rect(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
+        // A width the guest's agent cut to a multiple of 8 is not stretched.
+        assert_eq!(fit_rect(1496, 900, 1500, 900), (2, 0, 1496, 900));
     }
 
     #[test]
