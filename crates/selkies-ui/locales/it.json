@@ -102,6 +102,8 @@
  "client.machineRefused": "La macchina ha rifiutato la connessione.",
  "client.maximize": "Ingrandisci",
  "client.medium": "Media",
+ "client.menuLabel": "Aggiungi al menu e apri i link selkies://",
+ "client.menuTitle": "Solo per te su questo computer: una voce nel menu del desktop, se non c'è già, e i link selkies:// e i file .selkies si aprono con questo programma.",
  "client.micNotAllowed": "Il microfono è spento: questo dispositivo non lo consente al client. È possibile cambiarlo nelle impostazioni del sistema.",
  "client.micWanted": "Un programma della sessione ascolta un microfono. Vuoi dargli il tuo finché lo fa?",
  "client.microphone": "Micro",

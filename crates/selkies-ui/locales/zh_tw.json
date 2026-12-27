@@ -102,6 +102,8 @@
  "client.machineRefused": "該機器拒絕了連線。",
  "client.maximize": "最大化",
  "client.medium": "中等",
+ "client.menuLabel": "加入選單並開啟 selkies:// 連結",
+ "client.menuTitle": "僅對您在此電腦上的使用者生效：如果桌面選單中還沒有此程式，則加入一項，並以此程式開啟 selkies:// 連結和 .selkies 檔案。",
  "client.micNotAllowed": "麥克風已關閉：此裝置不允許用戶端使用它。您可以在系統設定中變更。",
  "client.micWanted": "工作階段中的一個程式正在使用麥克風。要在這段期間把您的麥克風提供給它嗎？",
  "client.microphone": "麥克風",

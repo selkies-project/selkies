@@ -102,6 +102,8 @@
  "client.machineRefused": "Makine bağlantıyı reddetti.",
  "client.maximize": "Ekranı kapla",
  "client.medium": "Orta",
+ "client.menuLabel": "Menüye ekle ve selkies:// bağlantılarını aç",
+ "client.menuTitle": "Bu bilgisayarda yalnızca sizin için: henüz yoksa masaüstü menüsüne bir öğe eklenir; selkies:// bağlantıları ve .selkies dosyaları bu programla açılır.",
  "client.micNotAllowed": "Mikrofon kapalı: bu cihaz istemciye izin vermiyor. Bunu sistem ayarlarından değiştirebilirsiniz.",
  "client.micWanted": "Oturumdaki bir program mikrofon dinliyor. Dinlediği sürece sizinki verilsin mi?",
  "client.microphone": "Mikrofon",

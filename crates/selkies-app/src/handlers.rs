@@ -34,7 +34,7 @@ use url::Url;
 mod linux;
 
 pub use linux::{
-    LINUX_DESKTOP_FILE_NAME, follow_moved_program, register_linux_handler,
+    LINUX_DESKTOP_FILE_NAME, follow_moved_program, is_registered, register_linux_handler,
     render_linux_desktop_entry, unregister_linux_handler,
 };
 

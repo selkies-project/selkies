@@ -102,6 +102,8 @@
  "client.machineRefused": "Maskinen afviste forbindelsen.",
  "client.maximize": "Maksimer",
  "client.medium": "Mellem",
+ "client.menuLabel": "Føj til menuen, og åbn selkies://-links",
+ "client.menuTitle": "Kun for dig på denne computer: et punkt i skrivebordets menu, hvor der ikke er et, og selkies://-links og .selkies-filer åbnes med dette program.",
  "client.micNotAllowed": "Mikrofonen er slået fra: Denne enhed tillader den ikke for klienten. Det kan ændres i systemets indstillinger.",
  "client.micWanted": "Et program i sessionen lytter efter en mikrofon. Skal det have din, så længe det gør?",
  "client.microphone": "Mikrofon",

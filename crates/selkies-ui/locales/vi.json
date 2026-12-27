@@ -102,6 +102,8 @@
  "client.machineRefused": "Máy đã từ chối kết nối.",
  "client.maximize": "Phóng to",
  "client.medium": "Vừa",
+ "client.menuLabel": "Thêm vào menu và mở liên kết selkies://",
+ "client.menuTitle": "Chỉ cho riêng bạn trên máy tính này: một mục trong menu của màn hình nếu chưa có, và liên kết selkies:// cùng tệp .selkies mở bằng chương trình này.",
  "client.micNotAllowed": "Micrô đang tắt: thiết bị này không cho phép máy khách dùng micrô. Bạn có thể thay đổi trong cài đặt hệ thống.",
  "client.micWanted": "Một chương trình trong phiên đang nghe micrô. Cho nó dùng micrô của bạn trong lúc đó?",
  "client.microphone": "Micrô",

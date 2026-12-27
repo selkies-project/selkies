@@ -102,6 +102,8 @@
  "client.machineRefused": "Die Maschine hat die Verbindung abgelehnt.",
  "client.maximize": "Maximieren",
  "client.medium": "Mittel",
+ "client.menuLabel": "Ins Menü aufnehmen und selkies://-Links öffnen",
+ "client.menuTitle": "Nur für Sie auf diesem Computer: ein Eintrag im Menü des Desktops, wo noch keiner ist, und selkies://-Links und .selkies-Dateien öffnen sich mit diesem Programm.",
  "client.micNotAllowed": "Das Mikrofon ist aus: Dieses Gerät erlaubt es dem Client nicht. Sie können das in den Einstellungen des Systems ändern.",
  "client.micWanted": "Ein Programm in der Sitzung wartet auf Ton von einem Mikrofon. Soll es Ihres bekommen, solange es zuhört?",
  "client.microphone": "Mikro",

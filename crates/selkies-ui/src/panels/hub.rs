@@ -158,14 +158,22 @@ fn hosts(make: &Make<'_>) -> Vec<Node> {
     out
 }
 
-/// The program's version, with the switch for being told of a newer one.
+/// The program's version, with the switches for being told of a newer one and for its place in the
+/// desktop's menu, and what each of them does.
 fn newer(make: &Make<'_>) -> Option<Node> {
     let mut card = make.tools("newer", "client.newerLabel")?;
     concat!("Selkies Client ", env!("CARGO_PKG_VERSION")).clone_into(&mut card.name);
-    let what = make.t.t("client.newerTitle");
-    card.children
-        .push(Node::text("newer:what", what, Prose::Body));
-    Some(card)
+    for (tool, what) in [
+        ("newer_version", "client.newerTitle"),
+        ("menu_entry", "client.menuTitle"),
+    ] {
+        if make.s.page_tools.iter().any(|one| one.id == tool) {
+            let id = format!("{tool}:what");
+            card.children
+                .push(Node::text(id, make.t.t(what), Prose::Body));
+        }
+    }
+    Some(card.wide(Width::Full))
 }
 
 /// One saved host.

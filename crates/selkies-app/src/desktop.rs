@@ -2762,6 +2762,7 @@ impl ApplicationHandler for DesktopApp {
         if self.front.mode == FrontMode::Hub {
             self.front.poll_hub_preview_refresh();
             self.front.tend_newer();
+            self.front.tend_menu();
         }
 
         // What the controllers say wakes this thread.

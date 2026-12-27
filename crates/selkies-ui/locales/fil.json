@@ -102,6 +102,8 @@
  "client.machineRefused": "Tinanggihan ng machine ang koneksyon.",
  "client.maximize": "I-maximize",
  "client.medium": "Katamtaman",
+ "client.menuLabel": "Idagdag sa menu at buksan ang mga link na selkies://",
+ "client.menuTitle": "Para sa iyo lang sa computer na ito: isang entry sa menu ng desktop kung wala pa, at bubukas sa programang ito ang mga link na selkies:// at mga file na .selkies.",
  "client.micNotAllowed": "Naka-off ang mikropono: hindi ito pinapayagan ng device na ito sa client. Mababago mo iyon sa mga setting ng system.",
  "client.micWanted": "May programa sa session na nakikinig sa mikropono. Ibigay ang sa iyo habang nakikinig ito?",
  "client.microphone": "Mic",

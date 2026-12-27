@@ -83,7 +83,7 @@ chmod +x selkies-client-*.AppImage
 
 Where there is no FUSE, as in most containers, it says that it cannot be mounted: put `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
 
-To have it in the menu of your desktop, keep it where it is to stay and run it once with `--register-handlers`. It then opens [links and `.selkies` files](#its-window) too, and `--unregister-handlers` takes all of it away again.
+To have it in the menu of your desktop, keep it where it is to stay and turn on *Add to the menu and open selkies:// links* in its hub, at the end of the page of hosts, or run it once with `--register-handlers`. It then opens [links and `.selkies` files](#its-window) too, and turning the switch off, or `--unregister-handlers`, takes all of it away again.
 
 The `.tar.gz` holds the same program in a folder of its own. Unpacked without that folder into `~/.local`, it gives you the command `selkies-client`, where `~/.local/bin` is on your `PATH`, and an entry in the menu of your desktop:
 

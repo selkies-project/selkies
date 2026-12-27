@@ -86,6 +86,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 mod heard;
+mod menu;
 mod midi;
 mod newer;
 mod palette;
@@ -690,6 +691,7 @@ pub struct FrontController {
     /// What the server said of itself.
     heard: heard::Heard,
     newer: newer::Newer,
+    menu: menu::Menu,
     /// The session's pointer, where this program draws it.
     pointer: pointer::Pointer,
     /// The turns a second of the primary's screen, once the system told.
@@ -1019,6 +1021,7 @@ impl FrontController {
             seen: Seen::default(),
             heard: heard::Heard::default(),
             newer: newer::Newer::default(),
+            menu: menu::Menu::default(),
             pointer: pointer::Pointer::default(),
             refresh: None,
             seamless: Seamless::default(),

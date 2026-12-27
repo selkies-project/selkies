@@ -167,6 +167,13 @@ pub fn unregister_linux_handler(options: &HandlerOptions) -> HandlerResult<Handl
     })
 }
 
+/// Whether links and files are taken by an entry of this program's.
+#[must_use]
+pub fn is_registered(options: &HandlerOptions) -> bool {
+    applications_dir(options.applications_dir.as_deref())
+        .is_ok_and(|dir| written_for(&dir.join(LINUX_DESKTOP_FILE_NAME)).is_some())
+}
+
 /// Has the entries start this program where the one they were written for is gone, as after a newer
 /// AppImage took the place of the old one. Without entries nothing is written.
 pub fn follow_moved_program(options: &HandlerOptions) -> HandlerResult<bool> {

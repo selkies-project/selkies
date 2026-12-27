@@ -102,6 +102,8 @@
  "client.machineRefused": "La máquina rechazó la conexión.",
  "client.maximize": "Maximizar",
  "client.medium": "Media",
+ "client.menuLabel": "Añadir al menú y abrir enlaces selkies://",
+ "client.menuTitle": "Solo para usted en este equipo: una entrada en el menú del escritorio, si no hay ninguna, y los enlaces selkies:// y los archivos .selkies se abren con este programa.",
  "client.micNotAllowed": "El micrófono está desactivado: este dispositivo no se lo permite al cliente. Puede cambiarlo en los ajustes del sistema.",
  "client.micWanted": "Un programa de la sesión escucha un micrófono. ¿Darle el suyo mientras lo haga?",
  "client.microphone": "Micro",

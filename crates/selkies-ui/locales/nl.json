@@ -102,6 +102,8 @@
  "client.machineRefused": "De machine heeft de verbinding geweigerd.",
  "client.maximize": "Maximaliseren",
  "client.medium": "Middel",
+ "client.menuLabel": "In het menu zetten en selkies://-links openen",
+ "client.menuTitle": "Alleen voor u op deze computer: een item in het menu van het bureaublad, als dat er nog niet is, en selkies://-links en .selkies-bestanden openen met dit programma.",
  "client.micNotAllowed": "De microfoon staat uit: dit apparaat staat hem de client niet toe. U kunt dat wijzigen in de instellingen van het systeem.",
  "client.micWanted": "Een programma in de sessie luistert naar een microfoon. Het zolang de uwe geven?",
  "client.microphone": "Mic",

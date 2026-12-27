@@ -102,6 +102,8 @@
  "client.machineRefused": "该机器拒绝了连接。",
  "client.maximize": "最大化",
  "client.medium": "中等",
+ "client.menuLabel": "添加到菜单并打开 selkies:// 链接",
+ "client.menuTitle": "仅对您在此计算机上的用户生效：如果桌面菜单中还没有此程序，则添加一项，并用此程序打开 selkies:// 链接和 .selkies 文件。",
  "client.micNotAllowed": "麦克风已关闭：此设备不允许客户端使用它。您可以在系统设置中更改。",
  "client.micWanted": "会话中的一个程序正在使用麦克风。要在此期间把您的麦克风提供给它吗？",
  "client.microphone": "麦克风",

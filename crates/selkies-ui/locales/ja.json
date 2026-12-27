@@ -102,6 +102,8 @@
  "client.machineRefused": "マシンが接続を拒否しました。",
  "client.maximize": "最大化",
  "client.medium": "中",
+ "client.menuLabel": "メニューに追加し、selkies:// リンクを開く",
+ "client.menuTitle": "このコンピューターのあなたのユーザーだけに適用されます。デスクトップのメニューに項目がなければ追加し、selkies:// リンクと .selkies ファイルをこのプログラムで開きます。",
  "client.micNotAllowed": "マイクはオフです。このデバイスはクライアントにマイクの使用を許可していません。システムの設定で変更できます。",
  "client.micWanted": "セッション内のプログラムがマイクを使用しています。使用中はこのデバイスのマイクを渡しますか？",
  "client.microphone": "マイク",

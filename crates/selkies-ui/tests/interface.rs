@@ -1344,7 +1344,7 @@ fn a_phone_has_the_keys_it_lacks_where_the_interface_opens() {
 }
 
 #[test]
-fn being_told_of_a_newer_version_is_a_switch_on_the_page_of_the_hosts() {
+fn the_programs_own_switches_are_on_the_page_of_the_hosts() {
     let sizes = [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait];
     for (look, size) in LOOKS
         .into_iter()
@@ -1355,18 +1355,25 @@ fn being_told_of_a_newer_version_is_a_switch_on_the_page_of_the_hosts() {
         ui.rebuild();
         let there = |ui: &SelkiesUi| ui.scene().find("tool:newer_version").is_some();
         assert!(!there(&ui), "{look}: a build without a version has none");
-        ui.state.page_tools = vec![PageTool {
+        let switches = [
+            ("newer_version", "client.newerLabel"),
+            ("menu_entry", "client.menuLabel"),
+        ];
+        ui.state.page_tools = Vec::from(switches.map(|(id, name)| PageTool {
             card: "newer".to_owned(),
-            id: "newer_version".to_owned(),
-            name: ui.state.translator().t("client.newerLabel").to_owned(),
+            id: id.to_owned(),
+            name: ui.state.translator().t(name).to_owned(),
             on: Some(false),
             own: false,
-        }];
+        }));
         for hosts in [ui.state.hub.saved_hosts.clone(), Vec::new()] {
             ui.state.hub.saved_hosts = hosts;
             ui.rebuild();
             assert!(there(&ui), "{look}");
-            assert!(ui.scene().find("newer:what").is_some(), "{look}");
+            for (id, _) in switches {
+                let what = format!("{id}:what");
+                assert!(ui.scene().find(&what).is_some(), "{look}: {what}");
+            }
             let lints = ui.inspect().lints();
             assert!(lints.is_empty(), "{look} {size:?}: {lints:?}");
         }
