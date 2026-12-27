@@ -52,7 +52,7 @@ const AGAIN: Duration = Duration::from_millis(50);
 /// How often it asks whether the source still stands.
 const CHECK_EVERY: Duration = Duration::from_millis(500);
 /// How long a source may take to give its first picture before the next way in is tried.
-const FIRST_PICTURE: Duration = Duration::from_secs(1);
+const FIRST_PICTURE: Duration = Duration::from_secs(2);
 
 /// A monitor to be shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
