@@ -184,6 +184,8 @@ pub fn main(args: &[String], prog: &str) -> i32 {
 /// where none is set, and the window says where the page is. None where the service serves it, or where
 /// something else has the port, which the window then says until it is closed.
 pub fn from_explorer(resolve: impl Fn() -> Settings) -> Option<Settings> {
+    // Windows keeps a folder that a program runs in, and the installer could not remove its own.
+    let _ = std::env::set_current_dir(crate::core::expand_user("~"));
     let mut settings = resolve();
     let mut set = None;
     if crate::http::lacks_password(&settings) {
