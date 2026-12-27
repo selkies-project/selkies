@@ -52,6 +52,12 @@ pub const MAX_SPANS_PER_BAND: usize = 256;
 /// Maximum total disjoint rectangles accepted in one [`ChopMask`].
 pub const MAX_TOTAL_RECTS: usize = 8192;
 
+/// The most rectangles one program's shape is read as; a finer one is taken as its bounds.
+pub const MAX_SHAPE_RECTS: usize = 1024;
+
+/// The most rectangles one frame's mask is made of.
+pub const MAX_INPUT_RECTS: usize = 4096;
+
 /// One disjoint rectangle in physical stream pixel coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ChopRect {
@@ -138,10 +144,21 @@ impl ChopMask {
     /// Empty or out-of-bounds rectangles are ignored.
     #[must_use]
     pub fn from_rects(width: u16, height: u16, rects: &[(i32, i32, i32, i32)]) -> Self {
+        Self::banded(width, height, rects, false).unwrap_or_else(|| Self::full(width, height))
+    }
+
+    /// [`Self::from_rects`]; with `fits_wire`, `None` as soon as the union is known to be past
+    /// what [`Self::encode`] takes.
+    fn banded(
+        width: u16,
+        height: u16,
+        rects: &[(i32, i32, i32, i32)],
+        fits_wire: bool,
+    ) -> Option<Self> {
         let w = width.min(MAX_DIMENSION);
         let h = height.min(MAX_DIMENSION);
         if w == 0 || h == 0 || rects.is_empty() {
-            return Self::empty(w, h);
+            return Some(Self::empty(w, h));
         }
 
         let max_x = i32::from(w);
@@ -174,69 +191,109 @@ impl ChopMask {
         }
 
         if clipped.is_empty() {
-            return Self::empty(w, h);
+            return Some(Self::empty(w, h));
         }
 
         ys.sort_unstable();
         ys.dedup();
+        clipped.sort_unstable_by_key(|r| r.1);
 
         let mut bands: Vec<ChopBand> = Vec::new();
-        let mut row_spans: Vec<ChopSpan> = Vec::new();
+        let mut total = 0usize;
+        // The rectangles that reach into the current band, and the first that has not begun.
+        let mut active: Vec<(u16, u16, u16, u16)> = Vec::new();
+        let mut next = 0usize;
         let mut merged_spans: Vec<ChopSpan> = Vec::new();
 
         for pair in ys.windows(2) {
             let (y0, y1) = (pair[0], pair[1]);
-            if y1 <= y0 {
+            active.retain(|r| r.3 > y0);
+            while let Some(r) = clipped.get(next).filter(|r| r.1 <= y0) {
+                active.push(*r);
+                next += 1;
+            }
+            if active.is_empty() {
                 continue;
             }
-            row_spans.clear();
-            for &(rx0, ry0, rx1, ry1) in &clipped {
-                if ry0 <= y0 && ry1 >= y1 {
-                    row_spans.push(ChopSpan { x0: rx0, x1: rx1 });
-                }
-            }
-            if row_spans.is_empty() {
-                continue;
-            }
-            row_spans.sort_unstable_by_key(|s| (s.x0, s.x1));
+            active.sort_unstable();
             merged_spans.clear();
-            for span in &row_spans {
-                if let Some(last) = merged_spans.last_mut()
-                    && span.x0 <= last.x1
-                {
-                    if span.x1 > last.x1 {
-                        last.x1 = span.x1;
-                    }
-                    continue;
+            for &(x0, _, x1, _) in &active {
+                match merged_spans.last_mut() {
+                    Some(last) if x0 <= last.x1 => last.x1 = last.x1.max(x1),
+                    _ => merged_spans.push(ChopSpan { x0, x1 }),
                 }
-                merged_spans.push(*span);
             }
             push_band(&mut bands, y0, y1, &merged_spans);
+            total += merged_spans.len();
+            if fits_wire
+                && (merged_spans.len() > MAX_SPANS_PER_BAND
+                    || bands.len() > MAX_BANDS
+                    || total > 2 * MAX_TOTAL_RECTS)
+            {
+                return None;
+            }
         }
 
-        Self {
+        Some(Self {
             width: w,
             height: h,
             bands,
             insets: [0; 4],
-        }
+        })
+    }
+
+    /// The wire payload of a frame made of shapes, each some of `rects`: `ends` holds for each
+    /// shape in turn the index past its last rectangle.
+    ///
+    /// A program decides how fine its shapes are, and the mask is made on the compositor's thread
+    /// for every frame. So where the shapes are too many or too fine for the wire, each is
+    /// taken as its bounds, and a frame that is too much even then is taken whole. `None` is a
+    /// frame without a size.
+    #[must_use]
+    pub fn encode_shapes(
+        (width, height): (u16, u16),
+        rects: &[(i32, i32, i32, i32)],
+        ends: &[usize],
+        insets: [u16; 4],
+    ) -> Option<Vec<u8>> {
+        let encoded = |rects: &[(i32, i32, i32, i32)]| {
+            let few = rects.len() <= MAX_INPUT_RECTS;
+            let mask = few.then(|| Self::banded(width, height, rects, true))??;
+            mask.with_insets(insets).encode()
+        };
+        encoded(rects)
+            .or_else(|| {
+                let mut from = 0;
+                let shapes = ends.iter().filter_map(|&end| {
+                    let shape = rects.get(from..end)?;
+                    from = end;
+                    bounds_of(shape)
+                });
+                encoded(&shapes.collect::<Vec<_>>())
+            })
+            .or_else(|| Self::full(width, height).with_insets(insets).encode())
     }
 
     /// Builds a pixel-exact canonical Y-X banded mask from a per-pixel predicate.
     ///
     /// Intended for arbitrary non-square or alpha-cutout shapes (for example rounded CSD corners
     /// or compositor alpha buffers). Adjacent rows with identical spans coalesce into one band.
+    ///
+    /// Returns `None` for a shape of more than [`MAX_SHAPE_RECTS`] rectangles, or with more in one
+    /// row than the wire takes, without looking at the rest of it: dithered or textured alpha has
+    /// one for nearly every pixel, and is better taken as the bounds of what it is drawn in.
     #[must_use]
     pub fn from_alpha_rows(
         width: u16,
         height: u16,
         mut opaque_at: impl FnMut(u16, u16) -> bool,
-    ) -> Self {
+    ) -> Option<Self> {
         let w = width.min(MAX_DIMENSION);
         let h = height.min(MAX_DIMENSION);
         if w == 0 || h == 0 {
-            return Self::empty(w, h);
+            return Some(Self::empty(w, h));
         }
+        let mut total = 0usize;
         let mut bands: Vec<ChopBand> = Vec::new();
         let mut spans: Vec<ChopSpan> = Vec::new();
         for y in 0..h {
@@ -249,21 +306,27 @@ impl ChopMask {
                     }
                 } else if let Some(x0) = run_start.take() {
                     spans.push(ChopSpan { x0, x1: x });
+                    if spans.len() > MAX_SPANS_PER_BAND {
+                        return None;
+                    }
                 }
             }
             if let Some(x0) = run_start {
                 spans.push(ChopSpan { x0, x1: w });
             }
-            if !spans.is_empty() {
-                push_band(&mut bands, y, y + 1, &spans);
+            if !spans.is_empty() && push_band(&mut bands, y, y + 1, &spans) {
+                total += spans.len();
+                if total > MAX_SHAPE_RECTS {
+                    return None;
+                }
             }
         }
-        Self {
+        Some(Self {
             width: w,
             height: h,
             bands,
             insets: [0; 4],
-        }
+        })
     }
 
     /// Attaches reserved panel workarea insets `[top, bottom, left, right]` in physical output
@@ -521,19 +584,32 @@ impl ChopMask {
     }
 }
 
-fn push_band(bands: &mut Vec<ChopBand>, y0: u16, y1: u16, spans: &[ChopSpan]) {
+/// The rectangle around `rects`.
+fn bounds_of(rects: &[(i32, i32, i32, i32)]) -> Option<(i32, i32, i32, i32)> {
+    let ends =
+        |r: &(i32, i32, i32, i32)| (r.0, r.1, r.0.saturating_add(r.2), r.1.saturating_add(r.3));
+    let (x0, y0, x1, y1) = rects
+        .iter()
+        .map(ends)
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+    Some((x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)))
+}
+
+/// Appends a band, or grows the last one where it has the same spans; whether it was appended.
+fn push_band(bands: &mut Vec<ChopBand>, y0: u16, y1: u16, spans: &[ChopSpan]) -> bool {
     if let Some(last) = bands.last_mut()
         && last.y1 == y0
         && last.spans.as_slice() == spans
     {
         last.y1 = y1;
-        return;
+        return false;
     }
     bands.push(ChopBand {
         y0,
         y1,
         spans: spans.to_vec(),
     });
+    true
 }
 
 #[cfg(test)]
@@ -576,7 +652,8 @@ mod tests {
             let dy = i32::from(y) - 16;
             let r2 = dx * dx + dy * dy;
             (16..=196).contains(&r2)
-        });
+        })
+        .expect("a circle is no fine shape");
         assert!(!mask.contains(16, 16), "center hole is transparent");
         assert!(mask.contains(16, 6), "ring is opaque");
         assert!(!mask.contains(0, 0), "outside circle is transparent");
@@ -601,5 +678,76 @@ mod tests {
         let mut good = ChopMask::empty(100, 100).encode().unwrap();
         good.push(0xFF);
         assert!(ChopMask::decode(&good).is_err());
+    }
+
+    /// A dithered window is a rectangle for every other pixel, a million of them on a small screen.
+    #[test]
+    fn a_shape_finer_than_a_mask_is_given_up_after_its_first_rows() {
+        let mut looked = 0u32;
+        let dithered = ChopMask::from_alpha_rows(1920, 1080, |x, y| {
+            looked += 1;
+            (x + y) % 2 == 0
+        });
+        assert_eq!(dithered, None);
+        assert!(looked <= 1920, "{looked} pixels");
+        // Coarser, so that each row passes: the rows together do not.
+        looked = 0;
+        let striped = ChopMask::from_alpha_rows(1920, 1080, |x, y| {
+            looked += 1;
+            (x / 16 + y) % 2 == 0
+        });
+        assert_eq!(striped, None);
+        assert!(looked <= 1920 * 20, "{looked} pixels");
+    }
+
+    #[test]
+    fn shapes_past_the_wire_are_taken_as_their_bounds() {
+        let speck = |n: i32| (100 + 2 * (n % 200), 100 + 2 * (n / 200), 1, 1);
+        let plain = (1000, 50, 300, 200);
+        let mut rects: Vec<_> = (0..MAX_INPUT_RECTS as i32).map(speck).collect();
+        let ends = [rects.len(), rects.len() + 1];
+        rects.push(plain);
+        let insets = [10, 0, 0, 0];
+        let wire = ChopMask::encode_shapes((1920, 1080), &rects, &ends, insets).unwrap();
+        let mask = ChopMask::decode(&wire).unwrap();
+        let bounds = [(100, 100, 399, 41), plain];
+        assert_eq!(
+            mask,
+            ChopMask::from_rects(1920, 1080, &bounds).with_insets(insets)
+        );
+        // Few enough, yet too many beside each other for one band.
+        let row: Vec<_> = (0..300).map(|n| (4 * n, 0, 2, 9)).collect();
+        let wire = ChopMask::encode_shapes((1920, 1080), &row, &[300], [0; 4]).unwrap();
+        let bounds = ChopMask::from_rects(1920, 1080, &[(0, 0, 1198, 9)]);
+        assert_eq!(ChopMask::decode(&wire).unwrap(), bounds);
+        // More shapes than rectangles are taken: the frame whole.
+        let many: Vec<_> = (0..5000)
+            .map(|n| (2 * (n % 900), 2 * (n / 900), 1, 1))
+            .collect();
+        let ends: Vec<_> = (1..=5000).collect();
+        let wire = ChopMask::encode_shapes((1920, 1080), &many, &ends, [0; 4]).unwrap();
+        assert_eq!(ChopMask::decode(&wire).unwrap(), ChopMask::full(1920, 1080));
+    }
+
+    #[test]
+    fn a_union_holds_what_its_rectangles_hold() {
+        let mut seed = 7u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) % below) as i32
+        };
+        for _ in 0..50 {
+            let rects: Vec<_> = (0..12)
+                .map(|_| (next(50) - 5, next(40) - 5, next(25), next(20)))
+                .collect();
+            let mask = ChopMask::from_rects(48, 36, &rects);
+            for (x, y) in (0..36).flat_map(|y| (0..48).map(move |x| (x, y))) {
+                let hit = rects
+                    .iter()
+                    .any(|r| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3);
+                assert_eq!(mask.contains(x, y), hit, "{x},{y} of {rects:?}");
+            }
+            assert_eq!(ChopMask::decode(&mask.encode().unwrap()).unwrap(), mask);
+        }
     }
 }

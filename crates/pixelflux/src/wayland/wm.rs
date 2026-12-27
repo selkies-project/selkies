@@ -115,6 +115,7 @@ fn alpha_mask_of(
         let py = y0 + usize::from(y);
         rgba[(py * img_w + px) * 4 + 3] >= FRAME_ALPHA_CUTOFF
     })
+    .unwrap_or_else(|| crate::chop::ChopMask::full(cw, ch))
 }
 
 /// One frame part as a render buffer.

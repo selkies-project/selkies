@@ -1725,7 +1725,7 @@ fn surface_wl_buffer(
 /// optionally restricted to surface-local logical rectangle `clip`, pushing physical-pixel
 /// rectangles where alpha >= `cutoff` into `rects`. Returns `true` when `buffer` was a valid
 /// `ARGB8888` SHM buffer (even if completely transparent), or `false` when the caller should fall
-/// back to geometric bounds (opaque `XRGB8888` or GPU dmabuf).
+/// back to geometric bounds (opaque `XRGB8888`, GPU dmabuf, or alpha too fine for a mask).
 fn scan_shm_alpha_region(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     surface_geo: Rectangle<i32, Logical>,
@@ -1738,6 +1738,9 @@ fn scan_shm_alpha_region(
 
     if surface_geo.size.w <= 0 || surface_geo.size.h <= 0 {
         return true;
+    }
+    if rects.len() >= crate::chop::MAX_INPUT_RECTS {
+        return false;
     }
     let scanned = with_buffer_contents(buffer, |ptr, len, spec| {
         if spec.format != wl_shm::Format::Argb8888
@@ -1797,7 +1800,7 @@ fn scan_shm_alpha_region(
             let py = by0 + usize::from(y);
             let px = bx0 + usize::from(x);
             rows[py * stride + px * 4 + 3] >= cutoff
-        });
+        })?;
         Some((mask, bx0 as i32, by0 as i32, spec.width, spec.height))
     })
     .ok()
@@ -1821,6 +1824,10 @@ fn scan_shm_alpha_region(
     }
     true
 }
+
+/// The most rectangles of a layer surface's input region that are looked at one by one; its
+/// program can name any number, and past this the surface is scanned whole.
+const MAX_INPUT_REGION: usize = 64;
 
 /// Extracts the visible physical-pixel rectangles of a `Layer::Top` or `Layer::Overlay`
 /// surface on `output` for seamless chopping.
@@ -1893,7 +1900,7 @@ fn push_layer_chop_rects(
                 }
                 if add_rects.is_empty() {
                     LayerInput::Empty
-                } else if covers_full || has_subtract {
+                } else if covers_full || has_subtract || add_rects.len() > MAX_INPUT_REGION {
                     LayerInput::ScanBuffer(surface_wl_buffer(states))
                 } else {
                     LayerInput::Rects {
@@ -2453,6 +2460,8 @@ fn output_chop_mask(
         return None;
     };
     let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    // Where the rectangles of each window, popup, and layer end (`ChopMask::encode_shapes`).
+    let mut ends: Vec<usize> = Vec::new();
     let push_logical =
         |rects: &mut Vec<(i32, i32, i32, i32)>, rx: i32, ry: i32, rw: i32, rh: i32| {
             if rw <= 0 || rh <= 0 {
@@ -2531,6 +2540,7 @@ fn output_chop_mask(
         } else {
             push_logical(&mut rects, loc.x, loc.y, geo.size.w, geo.size.h);
         }
+        ends.push(rects.len());
         if let Some(root) = window.wl_surface() {
             for (popup, at) in PopupManager::popups_for_surface(&root) {
                 let pgeo = popup.geometry();
@@ -2544,12 +2554,14 @@ fn output_chop_mask(
                     scale,
                     &mut rects,
                 );
+                ends.push(rects.len());
             }
         }
     }
 
     for overlay in wm.overlays.values() {
         wayland::wm::push_overlay_chop(overlay, origin, scale, &mut rects);
+        ends.push(rects.len());
     }
 
     for (&id, ghost) in &wm.ghosts {
@@ -2573,6 +2585,7 @@ fn output_chop_mask(
                 &mut rects,
             );
         }
+        ends.push(rects.len());
     }
 
     if let Some((surface, at)) = drag_icon {
@@ -2584,6 +2597,7 @@ fn output_chop_mask(
             icon_geo.size.w,
             icon_geo.size.h,
         );
+        ends.push(rects.len());
     }
 
     let layer_map = layer_map_for_output(output);
@@ -2608,13 +2622,11 @@ fn output_chop_mask(
             && let Some(geo) = layer_map.layer_geometry(surface)
         {
             push_layer_chop_rects(surface, geo, scale, &mut rects);
+            ends.push(rects.len());
         }
     }
 
-    crate::chop::ChopMask::from_rects(w, h, &rects)
-        .with_insets(insets)
-        .encode()
-        .map(Arc::from)
+    crate::chop::ChopMask::encode_shapes((w, h), &rects, &ends, insets).map(Arc::from)
 }
 
 /// The surface whose buffer is an output's frame as it stands, or why there is none.
