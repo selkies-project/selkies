@@ -4949,16 +4949,7 @@ pub fn parse_remote_cursor_update(payload: &str) -> Result<RemoteCursorUpdate, S
     }
 
     let png_bytes = decode_base64_image_str(curdata)?;
-    let (dec_w, dec_h, rgba) = decode_image_to_rgba8(&png_bytes)?;
-    if dec_w == 0
-        || dec_h == 0
-        || dec_w > MAX_REMOTE_CURSOR_DIMENSION
-        || dec_h > MAX_REMOTE_CURSOR_DIMENSION
-    {
-        return Err(format!(
-            "cursor dimensions {dec_w}x{dec_h} out of allowed 1..={MAX_REMOTE_CURSOR_DIMENSION} range"
-        ));
-    }
+    let (dec_w, dec_h, rgba) = decode_image_within(&png_bytes, MAX_REMOTE_CURSOR_DIMENSION)?;
     let width = u16::try_from(dec_w).map_err(|_| "cursor width exceeds u16".to_owned())?;
     let height = u16::try_from(dec_h).map_err(|_| "cursor height exceeds u16".to_owned())?;
 
@@ -5107,24 +5098,29 @@ fn extract_wrapped_image_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> 
 /// `{"data": ...}`) before decoding. Rejects empty, unrecognized, zero-dimension, and oversized
 /// (`> 2048px`) images before allocating buffers.
 pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_image_within(bytes, MAX_PREVIEW_IMAGE_DIMENSION)
+}
+
+/// The same for a picture of at most `most` pixels a side, which is looked at before it is decoded.
+fn decode_image_within(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.is_empty() {
         return Err("empty image payload".to_owned());
     }
 
     if bytes.starts_with(PNG_MAGIC) {
-        return decode_png_preview_rgba8(bytes);
+        return decode_png_preview_rgba8(bytes, most);
     }
 
     if bytes.starts_with(JPEG_MAGIC) {
-        return decode_jpeg_preview_rgba8(bytes);
+        return decode_jpeg_preview_rgba8(bytes, most);
     }
 
     if let Some(unwrapped) = extract_wrapped_image_bytes(bytes)? {
         if unwrapped.starts_with(PNG_MAGIC) {
-            return decode_png_preview_rgba8(&unwrapped);
+            return decode_png_preview_rgba8(&unwrapped, most);
         }
         if unwrapped.starts_with(JPEG_MAGIC) {
-            return decode_jpeg_preview_rgba8(&unwrapped);
+            return decode_jpeg_preview_rgba8(&unwrapped, most);
         }
         return Err("unsupported wrapped image format (expected PNG or JPEG)".to_owned());
     }
@@ -5132,13 +5128,13 @@ pub fn decode_image_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String
     Err("unsupported image format (expected PNG or JPEG)".to_owned())
 }
 
-fn validate_preview_dimensions(width: u32, height: u32) -> Result<usize, String> {
+fn validate_preview_dimensions(width: u32, height: u32, most: u32) -> Result<usize, String> {
     if width == 0 || height == 0 {
         return Err(format!("invalid zero image dimensions {width}x{height}"));
     }
-    if width > MAX_PREVIEW_IMAGE_DIMENSION || height > MAX_PREVIEW_IMAGE_DIMENSION {
+    if width > most || height > most {
         return Err(format!(
-            "image dimensions {width}x{height} exceed maximum {MAX_PREVIEW_IMAGE_DIMENSION}px"
+            "image dimensions {width}x{height} exceed maximum {most}px"
         ));
     }
     let pixel_count = usize::try_from(width)
@@ -5156,7 +5152,7 @@ fn validate_preview_dimensions(width: u32, height: u32) -> Result<usize, String>
     Ok(pixel_count)
 }
 
-fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_png_preview_rgba8(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let limits = PngLimits {
         bytes: MAX_PREVIEW_DECODE_MEMORY_BYTES,
     };
@@ -5167,7 +5163,7 @@ fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
         .read_info()
         .map_err(|err| format!("PNG header decode error: {err}"))?;
     let info = reader.info();
-    let _ = validate_preview_dimensions(info.width, info.height)?;
+    let _ = validate_preview_dimensions(info.width, info.height, most)?;
 
     let out_size = reader
         .output_buffer_size()
@@ -5182,7 +5178,7 @@ fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     let frame = reader
         .next_frame(&mut raw)
         .map_err(|err| format!("PNG frame decode error: {err}"))?;
-    let pixel_count = validate_preview_dimensions(frame.width, frame.height)?;
+    let pixel_count = validate_preview_dimensions(frame.width, frame.height, most)?;
     let data = &raw[..frame.buffer_size()];
     let rgba_len = pixel_count * 4;
 
@@ -5231,7 +5227,7 @@ fn decode_png_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     Ok((frame.width, frame.height, rgba))
 }
 
-fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_jpeg_preview_rgba8(bytes: &[u8], most: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let max_dim = usize::try_from(MAX_PREVIEW_IMAGE_DIMENSION)
         .map_err(|_| "preview dimension limit exceeds usize".to_owned())?;
     let options = DecoderOptions::default()
@@ -5245,7 +5241,7 @@ fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String
     if let Some((w, h)) = decoder.dimensions() {
         let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
         let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
-        let _ = validate_preview_dimensions(width, height)?;
+        let _ = validate_preview_dimensions(width, height, most)?;
     }
 
     let rgba = decoder
@@ -5256,7 +5252,7 @@ fn decode_jpeg_preview_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String
         .ok_or_else(|| "JPEG decoder returned no dimensions".to_owned())?;
     let width = u32::try_from(w).map_err(|_| "JPEG width exceeds u32".to_owned())?;
     let height = u32::try_from(h).map_err(|_| "JPEG height exceeds u32".to_owned())?;
-    let pixel_count = validate_preview_dimensions(width, height)?;
+    let pixel_count = validate_preview_dimensions(width, height, most)?;
     if rgba.len() != pixel_count * 4 {
         return Err(format!(
             "JPEG RGBA length mismatch: got {}, expected {}",
@@ -7799,6 +7795,13 @@ mod tests {
         let cursor_png =
             encode_test_png(4, 3, PngColorType::Rgba, &[255, 0, 128, 255].repeat(4 * 3));
         let b64 = BASE64_STANDARD.encode(&cursor_png);
+
+        // One that is larger than a cursor is refused by what its header says, and not decoded.
+        let mut large = encode_test_png(600, 600, PngColorType::Rgba, &[0; 600 * 600 * 4]);
+        large.truncate(60);
+        let large = json!({"curdata": BASE64_STANDARD.encode(&large)}).to_string();
+        let refused = parse_remote_cursor_update(&large).expect_err("too large");
+        assert!(refused.contains("600x600"), "{refused}");
 
         // Valid JSON with out-of-bounds positive hotspot gets clamped to (width - 1, height - 1).
         let payload = json!({
