@@ -148,12 +148,10 @@ fn numbers(allowed: Option<&Vec<Value>>) -> Vec<u32> {
 
 /// The reasons a server or this device gives for not showing the session's windows as windows of
 /// their own, each a string of the dictionary's `seamless`.
-const SEAMLESS_REASONS: [&str; 6] = [
-    "no_window_places",
+const SEAMLESS_REASONS: [&str; 4] = [
     "not_connected",
     "viewer",
     "no_window_manager",
-    "secondary_display",
     "too_many_clients",
 ];
 

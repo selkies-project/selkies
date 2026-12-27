@@ -12,7 +12,7 @@
 //!
 //! Host-to-UI state flows as [`SessionSnapshot`] values carrying connection state, telemetry,
 //! capabilities, viewer grants, and [`ShellPolicy`]. UI-to-host intent flows as typed
-//! [`UiCommand`] messages, and what the session's window manager is asked as [`WmAction`].
+//! [`UiCommand`] messages.
 
 use std::fmt;
 
@@ -454,8 +454,6 @@ pub enum UiCommand {
     SetRecording(bool),
     /// Requests an input ownership transition.
     SetInputOwnership(InputOwnership),
-    /// Sends a window management action to `selkies-wm` in Seamless mode.
-    WmAction(WmAction),
     /// Disconnects the current streaming session.
     Disconnect,
     /// Sends an MPRIS media-player control action (`play`, `pause`, `next`, `previous`, `stop`,
@@ -709,31 +707,6 @@ impl Rect {
     }
 }
 
-/// Window management action sent from a Seamless client back to `selkies-wm`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", content = "data", rename_all = "snake_case")]
-pub enum WmAction {
-    /// Notifies the server of the active display presentation mode.
-    SetMode(DisplayMode),
-    /// Focuses and raises the remote window with the given identifier.
-    Activate(u32),
-    /// Raises the remote window without necessarily changing keyboard focus.
-    Raise(u32),
-    /// Requests moving or resizing a remote window to `rect`.
-    Geometry {
-        /// Target remote window identifier.
-        id: u32,
-        /// Requested rectangle in remote desktop coordinates.
-        rect: Rect,
-    },
-    /// Minimizes the remote window with the given identifier.
-    Minimize(u32),
-    /// Toggles or applies maximize on the remote window with the given identifier.
-    Maximize(u32),
-    /// Requests closing the remote window with the given identifier.
-    Close(u32),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,10 +842,6 @@ mod tests {
             },
             UiCommand::SetRecording(true),
             UiCommand::SetInputOwnership(InputOwnership::OsdCaptured),
-            UiCommand::WmAction(WmAction::Geometry {
-                id: 7,
-                rect: Rect::new(40, 60, 1280, 720),
-            }),
             UiCommand::Disconnect,
             UiCommand::MediaControl {
                 action: "seek".to_string(),

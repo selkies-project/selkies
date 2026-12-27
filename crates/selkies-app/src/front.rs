@@ -59,7 +59,7 @@ use selkies_sealskin::{
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
     SessionSnapshot, ShellPolicy, StreamKind, TelemetrySnapshot, TransportKind, UI_ABI_VERSION,
-    UiCommand, UiShellId, ViewerGrants, WmAction,
+    UiCommand, UiShellId, ViewerGrants,
 };
 use selkies_ui::input::{DisplayMetrics, UiInput};
 use selkies_ui::rules::seamless_key;
@@ -2179,9 +2179,6 @@ impl FrontController {
                     }
                 }
             }
-            UiCommand::WmAction(action) => {
-                self.send_wm_action(action);
-            }
             UiCommand::Disconnect => {
                 self.disconnect();
             }
@@ -4197,7 +4194,7 @@ impl FrontController {
         if self.ui.state.snapshot.display_mode == DisplayMode::Seamless {
             self.ui.state.snapshot.display_mode = DisplayMode::Windowed;
         }
-        self.send_wm_action(WmAction::SetMode(DisplayMode::Windowed));
+        self.send_control(r#"wm,{"action":"set_mode","data":"windowed"}"#.to_owned());
         self.ui.mark_dirty();
     }
 
@@ -4217,13 +4214,6 @@ impl FrontController {
         }
         self.notice(ToastLevel::Warn, &seamless_key(reason), "");
         self.ui.mark_dirty();
-    }
-
-    /// Sends one request to the session's window manager.
-    pub fn send_wm_action(&self, action: WmAction) {
-        if let Ok(json) = serde_json::to_string(&action) {
-            self.send_control(format!("wm,{json}"));
-        }
     }
 
     /// Takes the server's answer to seamless mode; one that arrives after the mode has ended is
