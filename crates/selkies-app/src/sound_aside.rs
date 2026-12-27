@@ -11,6 +11,11 @@
 //! open but once.
 
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::Duration;
+
+/// How long one that is let go of is waited for, before the next is opened beside it: a sound
+/// server that dropped a stream may never say that it is closed.
+const LETS_GO: Duration = Duration::from_millis(300);
 
 type Work = Box<dyn FnOnce() + Send>;
 
@@ -32,6 +37,21 @@ impl Aside {
         if let Err(back) = to.send(Box::new(work)) {
             (back.0)();
         }
+    }
+
+    /// Lets go of `held` before what is asked for next, unless that takes long.
+    pub fn let_go(&mut self, held: impl Send + 'static) {
+        self.run(move || {
+            let (tells, told) = channel::<()>();
+            let thread = std::thread::Builder::new().name("selkies-sound-ends".to_owned());
+            let ends = thread.spawn(move || {
+                drop(held);
+                drop(tells);
+            });
+            if ends.is_ok() {
+                let _ = told.recv_timeout(LETS_GO);
+            }
+        });
     }
 
     /// Has `make` made, whose outcome comes to what is returned.
@@ -93,6 +113,24 @@ mod tests {
         });
         let outcome = outcome.take(10_000).find(|outcome| *outcome != Ok(None));
         assert_eq!(outcome, Some(Ok(Some("open"))));
+    }
+
+    #[test]
+    fn one_that_does_not_let_go_does_not_hold_up_the_next() {
+        struct Stuck(std::sync::Mutex<Receiver<()>>);
+        impl Drop for Stuck {
+            fn drop(&mut self) {
+                let _ = self.0.lock().expect("one drops it").recv();
+            }
+        }
+        let (go, goes) = channel::<()>();
+        let (done, is_done) = channel();
+        let mut aside = Aside::default();
+        aside.let_go(Stuck(std::sync::Mutex::new(goes)));
+        aside.run(move || done.send(()).expect("the test listens"));
+        let said = is_done.recv_timeout(Duration::from_secs(10));
+        assert_eq!(said, Ok(()), "the next has its turn");
+        drop(go);
     }
 
     #[test]

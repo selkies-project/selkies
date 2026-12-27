@@ -180,7 +180,7 @@ impl<S: Send + 'static> InUse<S> {
         (self.opening, self.again) = (None, None);
         self.failed = (0, 0);
         if let Some(open) = self.open.take() {
-            self.aside.run(move || drop(open.stream));
+            self.aside.let_go(open.stream);
         }
     }
 
