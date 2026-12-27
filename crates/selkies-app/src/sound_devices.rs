@@ -25,6 +25,9 @@ use crate::sound_aside::{Aside, Making};
 const LOOK: Duration = Duration::from_secs(2);
 /// How long after a device was opened or did not open one is tried again.
 const AGAIN: Duration = Duration::from_secs(1);
+/// After so many in a row that did not open, that is doubled so many times: a sound server that
+/// starts anew is back by then, and where there is none each try is for nothing.
+const RARER: (u32, u32) = (10, 3);
 /// How long a device may take nothing before it is held to be gone: not every one says so.
 const STILL: Duration = Duration::from_secs(2);
 /// How long one may take to open before the user is told.
@@ -120,6 +123,8 @@ pub struct InUse<S: Send + 'static> {
     opening: Option<Opening<S>>,
     /// When one is tried again.
     again: Option<Instant>,
+    /// How often in a row none opened, and with how many devices there.
+    failed: (u32, usize),
     aside: Aside,
 }
 
@@ -151,6 +156,7 @@ impl<S: Send + 'static> Default for InUse<S> {
             open: None,
             opening: None,
             again: None,
+            failed: (0, 0),
             aside: Aside::default(),
         }
     }
@@ -172,6 +178,7 @@ impl<S: Send + 'static> InUse<S> {
     /// Lets go of the device; the next one may be opened at once.
     pub fn close(&mut self) {
         (self.opening, self.again) = (None, None);
+        self.failed = (0, 0);
         if let Some(open) = self.open.take() {
             self.aside.run(move || drop(open.stream));
         }
@@ -200,7 +207,14 @@ impl<S: Send + 'static> InUse<S> {
             Err(why) => Err(why.to_owned()),
         };
         let asked = self.opening.take().and_then(|opening| opening.asked);
-        self.again = Some(now + AGAIN);
+        let failed = if outcome.is_ok() {
+            0
+        } else {
+            self.failed.0 + 1
+        };
+        let rarer = failed.saturating_sub(RARER.0).min(RARER.1);
+        self.failed.0 = failed;
+        self.again = Some(now + AGAIN * 2u32.pow(rarer));
         Some(outcome.map(|(stream, alive)| {
             self.open = Some(Open {
                 stream,
@@ -231,12 +245,18 @@ impl<S: Send + 'static> InUse<S> {
         if works && is_right {
             return None;
         }
+        if std::mem::replace(&mut self.failed.1, there.len()) != there.len()
+            && self.failed.0 > RARER.0
+        {
+            self.again = None;
+        }
         // One that works is changed for another at once, one that does not is not tried all the time.
         if !works && self.again.is_some_and(|again| now < again) {
             return None;
         }
-        let was_dry = self.is_dry();
+        let (was_dry, failed) = (self.is_dry(), self.failed);
         self.close();
+        self.failed = failed;
         let asked = wanted.clone();
         self.opening = Some(Opening {
             made: self.aside.make(move || open(wanted.as_deref())),
@@ -526,10 +546,16 @@ mod tests {
         bench.tend(&[], "", at(now, 8100));
         assert_eq!(bench.asked().len(), 1, "it said nothing");
         bench.fails = true;
-        for ms in (10_200..15_200).step_by(100) {
+        for ms in (10_200..20_200).step_by(100) {
             bench.tend(&[], "", at(now, ms));
         }
-        assert_eq!(bench.asked().len(), 5, "once a second");
+        assert_eq!(bench.asked().len(), 10, "once a second");
+        for ms in (20_200..60_200).step_by(100) {
+            bench.tend(&[], "", at(now, ms));
+        }
+        assert_eq!(bench.asked().len(), 7, "after 1, 2, 4, and then every 8");
+        bench.tend(&["a"], "", at(now, 60_200));
+        assert_eq!(bench.asked().len(), 1, "another device is there");
     }
 
     #[test]
