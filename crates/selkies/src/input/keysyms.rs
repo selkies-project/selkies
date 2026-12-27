@@ -79,18 +79,6 @@ pub const ACTION_MODIFIER_KEYSYMS: &[u32] = &[
 /// client-held state the injectors consult in place of a per-press server query.
 pub const LEVEL_MODIFIER_KEYSYMS: &[u32] = &[0xFFE1, 0xFFE2, 0xFE03, 0xFF7E];
 
-/// The X key names of the modifiers that make a printable key a shortcut for the xdotool path.
-pub const SHORTCUT_MODIFIER_XKEY_NAMES: &[&str] = &[
-    "Control_L",
-    "Control_R",
-    "Alt_L",
-    "Alt_R",
-    "Super_L",
-    "Super_R",
-    "Meta_L",
-    "Meta_R",
-];
-
 /// Whether `keysym` is one of `MODIFIER_KEYSYMS`.
 pub fn is_modifier(keysym: u32) -> bool {
     MODIFIER_KEYSYMS.contains(&keysym)

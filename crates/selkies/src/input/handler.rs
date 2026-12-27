@@ -251,7 +251,6 @@ pub(crate) struct State {
     /// spurious keyup; tracked to swallow it, and a fresh `kd` clears the entry.
     pub reaped_atomic_keys: HashSet<u32>,
     pub active_modifiers: HashSet<u32>,
-    pub active_shortcut_modifiers: HashSet<&'static str>,
     pub atomically_typed_keys: HashSet<u32>,
     pub translated_keys: HashSet<u32>,
     /// Keysym to its next due repeat, insertion ordered so the last entry is the newest held key.
@@ -334,7 +333,6 @@ impl State {
             pressed_keys: HashMap::new(),
             reaped_atomic_keys: HashSet::new(),
             active_modifiers: HashSet::new(),
-            active_shortcut_modifiers: HashSet::new(),
             atomically_typed_keys: HashSet::new(),
             translated_keys: HashSet::new(),
             key_repeat_state: Vec::new(),
@@ -1377,7 +1375,7 @@ impl Dispatcher {
         down: bool,
         neutralize: Option<bool>,
     ) {
-        let (keysym, neutralize, held_level_mods, shortcut_held) = {
+        let (keysym, neutralize, held_level_mods, digit_chord) = {
             let mut st = self.state.lock();
             let mut keysym = keysym;
             if down {
@@ -1399,12 +1397,8 @@ impl Dispatcher {
             if self.cfg.is_wayland {
                 self.virtual_key_wayland(&st, keysym, down);
             }
-            (
-                keysym,
-                neutralize,
-                held,
-                !st.active_shortcut_modifiers.is_empty(),
-            )
+            let digit_chord = (0x30..=0x39).contains(&keysym) && st.action_held();
+            (keysym, neutralize, held, digit_chord)
         };
 
         if self.cfg.is_wayland {
@@ -1432,44 +1426,17 @@ impl Dispatcher {
         }
 
         // X11: characters go to the shim, which sets the Shift and the AltGr of the level their key
-        // has them at, other named keys to XTEST or else xdotool.
-        let mut command: Option<String> = None;
-        let mut use_keyboard_for_printable = false;
-        let mut allow_xtest = false;
-        if is_printable(keysym) {
-            let cp = printable_codepoint(keysym);
-            match char::from_u32(cp) {
-                Some(ch) if ch.is_alphabetic() => use_keyboard_for_printable = true,
-                Some(_) => {
-                    if !shortcut_held {
-                        use_keyboard_for_printable = true;
-                    } else {
-                        command = Some(format!("U{cp:04X}"));
-                        allow_xtest = true;
-                    }
-                }
-                None => use_keyboard_for_printable = true,
-            }
-        } else if let Some(name) = xkey_name(keysym)
-            && (is_function_keysym(keysym) || keysym_to_character(keysym).is_none())
-        {
-            command = Some(name.to_string());
-            allow_xtest = true;
-            if let Some(shortcut) = keysyms::SHORTCUT_MODIFIER_XKEY_NAMES
-                .iter()
-                .find(|n| **n == name)
-            {
-                let mut st = self.state.lock();
-                if down {
-                    st.active_shortcut_modifiers.insert(shortcut);
-                } else {
-                    st.active_shortcut_modifiers.remove(shortcut);
-                }
-            }
-        }
+        // has them at, in a chord too, where a sign without them is the shortcut of another one on
+        // its key. A digit in a chord goes as its key alone, which is how a layout that has the
+        // digits with Shift (French) is used, and other named keys go to XTEST or else xdotool.
+        let command = xkey_name(keysym).filter(|_| {
+            digit_chord
+                || !is_printable(keysym)
+                    && (is_function_keysym(keysym) || keysym_to_character(keysym).is_none())
+        });
         let devices = self.devices.clone();
-        if let Some(name) = &command {
-            if allow_xtest && let Some(x) = self.x() {
+        if let Some(name) = command {
+            if let Some(x) = self.x() {
                 let held = held_level_mods.clone();
                 let devices = devices.clone();
                 let injected = x
@@ -1513,7 +1480,7 @@ impl Dispatcher {
                 None => {}
             }
         }
-        if use_keyboard_for_printable || command.is_none() {
+        if command.is_none() {
             let Some(x) = self.x() else {
                 Box::pin(self.type_keysym_fallback(keysym, down)).await;
                 return;
@@ -2348,7 +2315,6 @@ impl Dispatcher {
         });
         let mut st = self.state.lock();
         st.active_modifiers.clear();
-        st.active_shortcut_modifiers.clear();
         st.atomically_typed_keys.clear();
         st.translated_keys.clear();
         // Or the stale sweep would auto-release keys the reset just cleared.
@@ -2396,7 +2362,6 @@ impl Dispatcher {
         {
             let mut st = self.state.lock();
             st.active_modifiers.clear();
-            st.active_shortcut_modifiers.clear();
             st.atomically_typed_keys.clear();
             st.translated_keys.clear();
             st.pressed_keys.clear();

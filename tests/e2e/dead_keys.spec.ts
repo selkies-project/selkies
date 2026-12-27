@@ -42,8 +42,7 @@ const SEQUENCES: readonly [keys: string, text: string][] = [
     ['^ x', 'a^x'],
     ['^ e ^ e b', 'aêêb'],
     ['^ BackSpace b', 'ab'],
-    // A shortcut takes the key that has the character, which the session's US layout puts on 6.
-    ['+Control ^ -Control b', 'aCtrl+6b'],
+    ['+Control ^ -Control b', 'aCtrl+^b'],
 ];
 
 /** Runs xdotool on `display`. */

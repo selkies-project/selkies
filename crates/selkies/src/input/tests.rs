@@ -2619,6 +2619,80 @@ async fn a_letter_outside_latin_1_takes_the_shift_of_its_level() {
     );
 }
 
+/// A chord on a sign goes down with the Shift that its key has it at, or it would be the shortcut
+/// of the digit below. A Shift of the client's stays down, and whichever key is let go first, none
+/// stays held. A digit goes as its key alone, on a layout that has it with Shift too.
+#[tokio::test]
+async fn a_chord_on_a_sign_takes_the_shift_of_its_level() {
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_enabled = false;
+    let (ctrl, no_ctrl) = (format!("kd,{CONTROL_L}"), format!("ku,{CONTROL_L}"));
+    let (shift, no_shift) = (format!("kd,{SHIFT_L}"), format!("ku,{SHIFT_L}"));
+    let (c, s, one) = (37, 50, 10);
+    for (messages, typed) in [
+        (
+            vec![&*ctrl, "kd,33", "ku,33", &no_ctrl],
+            vec![
+                (c, true),
+                (s, true),
+                (one, true),
+                (one, false),
+                (s, false),
+                (c, false),
+            ],
+        ),
+        (
+            vec![&*ctrl, "kd,33", &no_ctrl, "ku,33"],
+            vec![
+                (c, true),
+                (s, true),
+                (one, true),
+                (c, false),
+                (one, false),
+                (s, false),
+            ],
+        ),
+        (
+            vec![&*ctrl, "kd,49", "ku,49", &no_ctrl],
+            vec![(c, true), (one, true), (one, false), (c, false)],
+        ),
+        (
+            vec![&*ctrl, &shift, "kd,33", "ku,33", &no_shift, &no_ctrl],
+            vec![
+                (c, true),
+                (s, true),
+                (one, true),
+                (one, false),
+                (s, false),
+                (c, false),
+            ],
+        ),
+    ] {
+        link.clear();
+        send(&h, &messages, A).await;
+        assert_eq!(link.presses(), typed, "{messages:?}");
+    }
+
+    let mut french = us_core_keymap();
+    french.insert(10, vec![0x26, 0x31]);
+    let link = Arc::new(FakeLink::new(french, vec![50, 62, 37, 108]));
+    let (h, _) = x11(link.clone());
+    h.state.lock().key_repeat_enabled = false;
+    for messages in [
+        [&*ctrl, "kd,49", "ku,49", &no_ctrl],
+        [&*ctrl, "kd,38", "ku,38", &no_ctrl],
+    ] {
+        link.clear();
+        send(&h, &messages, A).await;
+        assert_eq!(
+            link.presses(),
+            [(c, true), (one, true), (one, false), (c, false)],
+            "{messages:?}"
+        );
+    }
+}
+
 /// The Cyrillic chord translation, atomic keys, and the Alt+Arrow mouse buttons on X11.
 #[tokio::test]
 async fn x11_key_classification() {
