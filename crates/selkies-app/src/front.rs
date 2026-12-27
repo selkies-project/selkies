@@ -94,6 +94,7 @@ mod palette;
 mod playing;
 mod pointer;
 mod seen;
+mod sound;
 mod tells;
 
 use playing::{Asked, FORMAT_SETTINGS};
@@ -3196,6 +3197,14 @@ impl FrontController {
                 picks.insert(key.to_owned(), now);
             }
         }
+        // The size of the buffer is told as the packets it asks for.
+        picks.remove(sound::BUFFER);
+        let held = settings.server_setting(sound::PACKET);
+        if let Some(packet) = self.packet_of_buffer()
+            && held.is_some_and(|held| held.value != packet)
+        {
+            picks.insert(sound::PACKET.to_owned(), packet);
+        }
         if !picks.is_empty() {
             self.send_settings(picks);
         }
@@ -3341,6 +3350,12 @@ impl FrontController {
                     self.send_control(encoder::scaling_dpi(dpi));
                 }
                 self.forward_single_setting(key, value);
+            }
+            sound::BUFFER => {
+                self.hold_buffer();
+                if let Some(packet) = self.packet_of_buffer() {
+                    self.forward_single_setting(sound::PACKET, packet);
+                }
             }
             _ => {
                 self.forward_single_setting(key, value);
@@ -3864,6 +3879,7 @@ impl FrontController {
                 );
                 self.ui.state.snapshot.transport = carrier::kind(in_use.wire);
                 self.transport_in_use = Some(in_use);
+                self.hold_buffer();
                 // Re-request seamless chop mode and panel edge when the transport reconnects.
                 if self.seamless.wanted {
                     self.ask_for_masks();
@@ -3900,6 +3916,7 @@ impl FrontController {
                 self.ui.state.settings.apply_server_settings(parsed);
                 self.say_machine();
                 self.server_said_settings();
+                self.hold_buffer();
                 if first {
                     self.send_picks();
                 }

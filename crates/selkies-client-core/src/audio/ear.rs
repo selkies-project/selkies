@@ -31,6 +31,15 @@ const UNTOLD: u32 = 50;
 /// A picked reserve up to a packet's length is the packet's.
 const LEAST_PICK_MS: f64 = 10.0;
 
+/// A longer reserve than the packet's is the player's own to keep, 0 where it is the packet's.
+fn reserve_of(ms: f64) -> usize {
+    if ms > LEAST_PICK_MS {
+        ms.min(1000.0) as usize
+    } else {
+        0
+    }
+}
+
 /// What takes the sound of a session. A copy is the same one.
 #[derive(Clone, Default)]
 pub struct Ear(Arc<Shared>);
@@ -62,7 +71,9 @@ struct Hearing {
     due: Option<u32>,
     starved: Option<Instant>,
     narrowed: Option<Instant>,
+    /// The reserve the server has clients hold, and the one the user picked instead.
     pick: usize,
+    own: Option<usize>,
 }
 
 impl Ear {
@@ -80,14 +91,22 @@ impl Ear {
         }
         if let Some(reserve) = number("audio_target_buffer_ms") {
             // A longer reserve than the packet's is this player's own to keep.
-            hearing.pick = if reserve > LEAST_PICK_MS {
-                reserve.min(1000.0) as usize
-            } else {
-                0
-            };
-            if let Some(player) = self.0.player.lock().as_mut() {
-                player.pick(hearing.pick);
-            }
+            hearing.pick = reserve_of(reserve);
+            self.hold(&hearing);
+        }
+    }
+
+    /// Takes the reserve the user picked, in milliseconds, which goes before the server's until the
+    /// session ends; without one it is the server's again.
+    pub fn choose(&self, reserve: Option<f64>) {
+        let mut hearing = self.0.hearing.lock();
+        hearing.own = reserve.map(reserve_of);
+        self.hold(&hearing);
+    }
+
+    fn hold(&self, hearing: &Hearing) {
+        if let Some(player) = self.0.player.lock().as_mut() {
+            player.pick(hearing.own.unwrap_or(hearing.pick));
         }
     }
 
@@ -105,7 +124,7 @@ impl Ear {
             }
         };
         let mut player = Player::new(channels.into());
-        player.pick(hearing.pick);
+        player.pick(hearing.own.unwrap_or(hearing.pick));
         *self.0.player.lock() = Some(player);
         log::debug!(target: "audio", "the sound has {channels} channels");
     }
@@ -377,5 +396,21 @@ mod tests {
         held.insert("audio_target_buffer_ms".to_owned(), json!({"value": "2.5"}));
         ear.told(&held);
         assert_eq!(ear.stats().reserve, 10);
+    }
+
+    #[test]
+    fn what_the_user_picked_goes_before_the_servers() {
+        let ear = Ear::default();
+        ear.choose(Some(80.0));
+        let mut held = settings(2);
+        held.insert("audio_target_buffer_ms".to_owned(), json!({"value": "40"}));
+        ear.told(&held);
+        assert_eq!(ear.stats().reserve, 80, "picked before the sound began");
+        ear.told(&held);
+        assert_eq!(ear.stats().reserve, 80, "the server repeats its own");
+        ear.choose(Some(5.0));
+        assert_eq!(ear.stats().reserve, 10, "the packet's");
+        ear.choose(None);
+        assert_eq!(ear.stats().reserve, 40);
     }
 }
