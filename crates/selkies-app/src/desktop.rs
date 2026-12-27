@@ -70,6 +70,8 @@ use crate::bar_strut::{BarEdge, BarPointerEvent, BarReserve, BarStrut, split_cro
 use crate::canvas::{BarStripTarget, Canvas, Draws, Small};
 use crate::chrome::{ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge};
 use crate::clickthrough::ClickThrough;
+#[cfg(target_os = "linux")]
+use crate::compositor_x11::Compositor;
 use crate::front::{
     CursorImage, FrontController, FrontMode, Linked, Opens, RemoteCursorUpdate,
     SealSkinLaunchConfig, Seen, WindowAction, rate_of,
@@ -355,6 +357,9 @@ struct DesktopApp {
     keys: Keys,
     /// Where the input method was last told that the text it writes is, in logical pixels.
     writing_at: Option<[f64; 4]>,
+    /// The compositor of the X server the windows are on.
+    #[cfg(target_os = "linux")]
+    compositor: Option<Compositor>,
     /// Whether the transparent maximized click-through seamless overlay is active.
     seamless_overlay: bool,
     /// Whether the primary window was maximized before entering seamless overlay mode.
@@ -448,6 +453,8 @@ impl DesktopApp {
             awake: Awake::default(),
             keys: Keys::default(),
             writing_at: None,
+            #[cfg(target_os = "linux")]
+            compositor: None,
             seamless_overlay: false,
             pre_seamless_maximized: false,
             panel_edge_sent: None,
@@ -629,9 +636,22 @@ impl DesktopApp {
         }
     }
 
+    /// Why the primary window cannot be seen through, which seamless mode needs.
+    fn no_see_through(&self) -> Option<&'static str> {
+        if self.primary.as_ref().is_some_and(|p| !p.is_gpu()) {
+            return Some("no_graphics_card");
+        }
+        #[cfg(target_os = "linux")]
+        if self.compositor.as_ref().is_some_and(|one| !one.runs()) {
+            return Some("no_compositor");
+        }
+        None
+    }
+
     /// Opens, follows, and ends transparent click-through seamless overlay mode on the primary
     /// window and every open secondary display window.
     fn sync_seamless(&mut self, _event_loop: &ActiveEventLoop) {
+        self.front.set_seamless_host(self.no_see_through());
         let active = self.front.seamless.chop_active && self.front.mode == FrontMode::Streaming;
         if active && !self.seamless_overlay {
             if let Some(p) = self.primary.as_mut() {
@@ -1678,10 +1698,6 @@ impl DesktopApp {
             }
             WindowEvent::Focused(true) => {
                 self.follow_opened();
-                // A compositor is started and ended as its user likes.
-                if let Some(p) = &self.primary {
-                    self.front.set_seamless_host(no_see_through(p));
-                }
                 if std::mem::take(&mut self.front.ui.state.covered) {
                     self.front.ui.mark_dirty();
                 }
@@ -2602,8 +2618,11 @@ impl ApplicationHandler for DesktopApp {
             last_active_split: None,
             last_bar_strip: None,
         });
-        let refusal = self.primary.as_ref().and_then(no_see_through);
-        self.front.set_seamless_host(refusal);
+        #[cfg(target_os = "linux")]
+        if let Some(p) = &self.primary {
+            self.compositor = Compositor::of(&p.window, self.waker());
+        }
+        self.front.set_seamless_host(self.no_see_through());
     }
 
     /// Android takes the surface of a program it puts in the background; [`Self::resumed`] makes
@@ -3042,14 +3061,6 @@ fn map_chop_to_window(
         }
     }
     out
-}
-
-/// Why the window cannot be seen through, which seamless mode needs.
-fn no_see_through(primary: &PrimaryWindow) -> Option<&'static str> {
-    if !primary.is_gpu() {
-        return Some("no_graphics_card");
-    }
-    (!surface::can_see_through(&primary.window)).then_some("no_compositor")
 }
 
 /// Detects which edge (`"top"` or `"bottom"`) the remote desktop panel should sit on so it does

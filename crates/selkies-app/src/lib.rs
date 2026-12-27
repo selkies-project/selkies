@@ -45,6 +45,8 @@ mod clipboard_phone;
 mod clipboard_x11;
 #[cfg(target_os = "linux")]
 mod compositor;
+#[cfg(target_os = "linux")]
+mod compositor_x11;
 pub mod consent;
 mod copied;
 #[cfg(not(target_family = "wasm"))]
