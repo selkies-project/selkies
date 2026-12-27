@@ -207,6 +207,8 @@ pub struct DisplayLink {
     pub backpressure_enabled: bool,
     pub gate_moved_at: f64,
     pub stall_gated_at: Option<f64>,
+    /// Whether the page was taken for stalled since the gate closed: it comes back on a key frame.
+    stalled: bool,
     pub desync_gated: Option<DesyncGate>,
     pub resumed_at: f64,
     pub produced_at: f64,
@@ -621,6 +623,7 @@ impl DisplayLink {
         self.backpressure_enabled = true;
         self.unacked_since = None;
         self.stall_gated_at = None;
+        self.stalled = false;
     }
 
     /// Point the link at the page that owns the display now: acks, round trips, and the
@@ -630,6 +633,7 @@ impl DisplayLink {
         self.acked_sent_at = None;
         self.unacked_since = None;
         self.stall_gated_at = None;
+        self.stalled = false;
         self.expect_key_frame(now);
         self.sent_timestamps.clear();
         self.rtt_samples.clear();
@@ -1640,6 +1644,9 @@ impl DisplayLink {
         if enabled != prev {
             self.gate_moved_at = now;
         }
+        if enabled {
+            self.stalled = false;
+        }
         if enabled && !prev {
             if effects.relay_ungate(resync) {
                 return;
@@ -1759,6 +1766,7 @@ impl DisplayLink {
                     warn!(target: "ws", "Client stall for '{display_id}': no ACK in {unanswered_for:.1}s since the last frame sent. Forcing backpressure.");
                 }
                 self.stall_gated_at = Some(now);
+                self.stalled = true;
                 self.set_backpressure_enabled(false, false, now, effects);
             } else if gated_at.is_some_and(|at| now - at >= STALLED_CLIENT_REPROBE_SECONDS) {
                 self.gate_counts.reprobed_stall += 1;
@@ -1820,7 +1828,9 @@ impl DisplayLink {
                 self.gate_counts.lifted += 1;
                 info!(target: "ws", "Backpressure LIFTED for '{display_id}'. S:{server_id}, C:{client_id} (EffDesync:{effective_desync_frames:.1}f <= Allowed:{allowed_desync_frames:.1}f).");
             }
-            self.set_backpressure_enabled(true, true, now, effects);
+            // A frame dropped during the stall would have closed the relay's rows, and a capture
+            // that stands for the gate gives it none.
+            self.set_backpressure_enabled(true, !self.stalled, now, effects);
         }
     }
 }
@@ -1917,6 +1927,7 @@ mod tests {
         waiting: usize,
         left_out: usize,
         held_back: f64,
+        resyncs: Vec<bool>,
     }
 
     impl Fake {
@@ -1935,7 +1946,8 @@ mod tests {
         fn request_idr(&mut self, _cause: KeyFrameCause) {
             self.idrs += 1;
         }
-        fn relay_ungate(&mut self, _resync: bool) -> bool {
+        fn relay_ungate(&mut self, resync: bool) -> bool {
+            self.resyncs.push(resync);
             false
         }
         fn relay_hold_sync(&mut self) {}
@@ -2616,6 +2628,42 @@ mod tests {
             "{share}, {} key frames, {c:?}",
             p.idrs_sent
         );
+    }
+
+    #[test]
+    fn a_page_taken_for_stalled_comes_back_on_a_key_frame() {
+        // Silent for one second or five, it then acks half of what it was sent, and all.
+        for (silent, resync) in [(1.0, true), (5.0, false)] {
+            let mut link = DisplayLink::new();
+            link.note_send(100, 2000, NOW - 1.0);
+            link.note_ack(100, 0.0, NOW - 0.97);
+            for id in 101..=140 {
+                link.note_send(id, 2000, NOW - 1.0 + f64::from(id) / 1000.0);
+            }
+            link.unacked_since = Some(NOW);
+            let mut fake = Fake::default();
+            let input = TickInput {
+                capturing: true,
+                configured_fps: FPS,
+                steered: false,
+                interval_s: INTERVAL,
+                allowed_desync_ms: BACKPRESSURE_ALLOWED_DESYNC_MS,
+                primary: false,
+            };
+            let mut check = |link: &mut DisplayLink, at: f64| {
+                fake.now = at;
+                link.backpressure_tick("primary", input, at, &mut fake);
+                (link.backpressure_enabled, fake.resyncs.clone())
+            };
+            check(&mut link, NOW);
+            assert_eq!(check(&mut link, NOW + INTERVAL), (false, vec![]));
+            assert_eq!(check(&mut link, NOW + silent), (false, vec![]));
+            link.note_ack(120, 0.0, NOW + silent);
+            assert_eq!(check(&mut link, NOW + silent + 0.1), (false, vec![]));
+            link.note_ack(140, 0.0, NOW + silent + 0.2);
+            let lifted = check(&mut link, NOW + silent + 0.3);
+            assert_eq!(lifted, (true, vec![resync]), "silent for {silent} s");
+        }
     }
 
     #[test]
