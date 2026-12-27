@@ -36,6 +36,7 @@ use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, Viewpor
 use selkies_ui::contract::Rect as UiRect;
 use selkies_ui::contract::{DisplayMode, InputOwnership, UiShellId};
 use selkies_ui::draw::CpuSurface;
+use selkies_ui::i18n::Translator;
 use selkies_ui::input::{
     DisplayMetrics, KeyCode as UiKeyCode, Modifiers as UiModifiers, MouseButton as UiMouseButton,
     UiInput,
@@ -484,7 +485,9 @@ impl DesktopApp {
     /// Asks the user, in the system's own dialog, for files or for a place to save one.
     fn pick(&self, wanted: Wanted) {
         let window = self.primary.as_ref().map(|p| &*p.window);
-        self.picker.ask(wanted, window, &self.front.runtime());
+        let title = picks_as(&wanted, Translator::new(self.front.ui.state.locale));
+        self.picker
+            .ask(wanted, &title, window, &self.front.runtime());
     }
 
     /// Does with what the user picked what it was picked for.
@@ -3001,6 +3004,17 @@ const fn wheel_pixels(delta: MouseScrollDelta) -> (f32, f32) {
     }
 }
 
+/// The title of the system's dialog that picks what is `wanted`.
+fn picks_as(wanted: &Wanted, words: Translator) -> String {
+    let title = match wanted {
+        Wanted::Dialog(asked) if asked.save => "fileDialog.saveTitle",
+        Wanted::Dialog(_) => "fileDialog.openTitle",
+        Wanted::Folder(_) => "sections.files.uploadButton",
+        Wanted::ToOpen => "client.openFile",
+    };
+    words.t(title).to_owned()
+}
+
 /// Maps a logical pointer position `(lx, ly)` inside a seamless overlay window to full-stream
 /// `(stream_x, stream_y)` coordinates, accounting for any split bar crop.
 #[expect(
@@ -3316,6 +3330,21 @@ mod tests {
         for (button, bit) in bits {
             assert_eq!(winit_button_to_wire_bit(button), bit, "{button:?}");
         }
+    }
+
+    #[test]
+    fn a_dialog_of_the_system_says_what_it_is_for() {
+        let words = Translator::new(selkies_ui::i18n::Locale::En);
+        let title = |wanted: Wanted| picks_as(&wanted, words);
+        assert_eq!(title(Wanted::Folder(String::new())), "Upload Files");
+        for (save, says) in [(true, "Save a file"), (false, "Open a file")] {
+            let asked = selkies_ui::state::FilePrompt {
+                save,
+                ..Default::default()
+            };
+            assert_eq!(title(Wanted::Dialog(asked)), says);
+        }
+        assert!(!title(Wanted::ToOpen).contains('.'));
     }
 
     #[test]

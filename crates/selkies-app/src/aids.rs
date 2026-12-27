@@ -57,9 +57,9 @@ impl Picker {
         Self { tx, rx, wake }
     }
 
-    /// Asks the user for files, or for a place to save one.
-    pub fn ask(&self, wanted: Wanted, window: Option<&Window>, runtime: &Runtime) {
-        let mut dialog = rfd::AsyncFileDialog::new();
+    /// Asks the user for files, or for a place to save one, in a dialog with this title.
+    pub fn ask(&self, wanted: Wanted, title: &str, window: Option<&Window>, runtime: &Runtime) {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
         if let Some(window) = window {
             dialog = dialog.set_parent(window);
         }
