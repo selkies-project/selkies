@@ -65,6 +65,9 @@
  * settled, which Firefox also decodes sooner; Chromium settles `decode()`
  * only about a frame later. A page whose policy refuses `blob:` images still
  * draws the bitmap.
+ *
+ * Chromium can share the bitmap of consecutive small identical tiles within
+ * one refresh with `?still_reuse=true`. Each position observes its own clears.
  * @module
  */
 
@@ -73,6 +76,9 @@ const BLOCK = 16;
 
 /** Bytes ahead of a tile's or a clear's rectangles: opcode, kind, stamp, width, height. */
 const HEADER = 10;
+
+/** Covers even a 1,049-byte solid RGB strip at 4K. Bound both the comparison and its private copy. */
+const MAX_SHARED_PNG = 2048;
 
 /** What a core does with the still screen's updates. */
 export interface StillOverlay {
@@ -98,6 +104,15 @@ function decodeTile(png: Uint8Array<ArrayBuffer>, bitmap: boolean): Promise<Imag
     .finally((): void => URL.revokeObjectURL(url));
 }
 
+/** One decode, shared only by a run of consecutive equal tiles. */
+type TileDecode = Promise<ImageBitmap | HTMLImageElement>;
+
+/** Compare every byte, including the PNG metadata, against the saved prefix of the same length. */
+function samePNG(saved: Uint8Array, png: Uint8Array): boolean {
+  for (let i = 0; i < png.length; i++) if (saved[i] !== png[i]) return false;
+  return true;
+}
+
 /**
  * Creates the overlay over whichever of `sinks` is shown first: the elements a
  * core may present the stream on, topmost first.
@@ -107,6 +122,45 @@ function decodeTile(png: Uint8Array<ArrayBuffer>, bitmap: boolean): Promise<Imag
  */
 export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
   const isFirefox = navigator.userAgent.includes('Firefox/');
+  const reuse = bitmaps && typeof location !== 'undefined' && new URLSearchParams(location.search).get('still_reuse') === 'true';
+  let last: TileDecode | null = null;
+  let key: Uint8Array | undefined;
+  let length = 0;
+  let keyWidth = 0;
+  let keyHeight = 0;
+  let remaining: WeakMap<TileDecode, number> | undefined;
+  /**
+   * Only a hit needs a count. Reuse one private comparison buffer across misses.
+   * The Blob snapshots the input synchronously, so neither the caller's buffer
+   * nor the comparison key needs to live with a draw. Failed decodes have no
+   * draw to retire their count, so the count holds its key weakly.
+   */
+  const share = (png: Uint8Array<ArrayBuffer>, width: number, height: number, more: boolean): TileDecode => {
+    if (last && key && length === png.length && keyWidth === width && keyHeight === height && samePNG(key, png)) {
+      remaining ??= new WeakMap();
+      remaining.set(last, (remaining.get(last) ?? 1) + 1);
+      return last;
+    }
+    last = null;
+    const decoded = decodeTile(png, true);
+    if (more && png.length <= MAX_SHARED_PNG) {
+      key ??= new Uint8Array(MAX_SHARED_PNG);
+      key.set(png);
+      length = png.length;
+      keyWidth = width;
+      keyHeight = height;
+      last = decoded;
+    }
+    return decoded;
+  };
+  /** A shared bitmap stays open through its final draw, including positions invalidated by a clear. */
+  const lastUse = (decoded: TileDecode): boolean => {
+    const count = remaining?.get(decoded);
+    if (count === undefined) return true;
+    if (count === 2) remaining?.delete(decoded);
+    else remaining?.set(decoded, count - 1);
+    return false;
+  };
   const canvas = document.createElement('canvas');
   canvas.id = 'stillOverlay';
   canvas.width = 0;
@@ -228,6 +282,18 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     return out;
   };
 
+  /** A clear can invalidate an entire tile while it waits on the rest of its refresh. */
+  const needed = (x: number, y: number, w: number, h: number, stamp: number): boolean => {
+    const right = Math.min(cols, Math.ceil((x + w) / BLOCK));
+    const bottom = Math.min(frameHeight, y + h);
+    for (let row = Math.floor(y / BLOCK); row * BLOCK < bottom; row++) {
+      for (let col = Math.floor(x / BLOCK); col < right; col++) {
+        if (clearedAt[row * cols + col] <= stamp) return true;
+      }
+    }
+    return false;
+  };
+
   /** Marks the blocks of a tile drawn, clearing again those a clear later than its `stamp` reached. */
   const settle = (x: number, y: number, w: number, h: number, stamp: number): void => {
     for (const i of blocks(x, y, w, h)) {
@@ -252,6 +318,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
    * otherwise land over this one's.
    */
   const flush = (): void => {
+    last = null;
     const tiles = Promise.all(decoding.splice(0));
     drawn = drawn.then((): Promise<((() => void) | null)[]> => tiles).then((draws: ((() => void) | null)[]): void => {
       for (const run of draws) run?.();
@@ -270,16 +337,18 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     }
     if (stamp !== refresh) flush();
     refresh = stamp;
-    if (!blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) {
+    if (needed(x, y, w, h, stamp)) {
       const gen = generation;
-      decoding.push(decodeTile(png, bitmaps).then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
-        if (gen === generation) {
+      const decoded = reuse ? share(png, w, h, more) : decodeTile(png, bitmaps);
+      const candidate = last;
+      decoding.push(decoded.then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
+        if (gen === generation && (!reuse || needed(x, y, w, h, stamp))) {
           surface()?.drawImage(image, x, y);
           settle(x, y, w, h, stamp);
         }
-        if ('close' in image) image.close();
+        if ('close' in image && (!candidate || lastUse(candidate))) image.close();
       }, (): null => null));
-    }
+    } else last = null;
     if (!more) flush();
   };
 
