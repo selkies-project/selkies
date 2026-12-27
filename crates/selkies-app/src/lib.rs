@@ -85,6 +85,8 @@ mod screen_x11;
 pub mod sent;
 #[cfg(not(target_family = "wasm"))]
 mod soft_keys;
+#[cfg(target_os = "linux")]
+mod sound_cookie;
 #[cfg(not(target_family = "wasm"))]
 mod sound_devices;
 #[cfg(target_os = "ios")]

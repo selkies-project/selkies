@@ -215,6 +215,8 @@ impl Devices {
     /// Looks once, and then as [`Self::look`] says.
     #[must_use]
     pub fn begin() -> Self {
+        #[cfg(target_os = "linux")]
+        crate::sound_cookie::provide();
         let found = Arc::new(Found::default());
         let finds = Arc::clone(&found);
         let thread = std::thread::Builder::new()
