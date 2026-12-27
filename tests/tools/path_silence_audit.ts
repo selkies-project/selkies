@@ -43,7 +43,7 @@ let said = false;
 for (let now = 0; now < 30000; now += PATH_LOOK_MS) said ||= unknown.look(NaN, now);
 check('a browser that counts nothing hears no silence', !said);
 
-const report = (...entries: object[]): RTCStatsReport => new Map(entries.map((e, i) => [String(i), e])) as unknown as RTCStatsReport;
+const report = (...entries: object[]): RTCStatsReport => new Map(entries.map((e, i) => [String(i), e]));
 const streams = [{ type: 'inbound-rtp', packetsReceived: 5 }, { type: 'remote-outbound-rtp', reportsSent: 2 }];
 check('the transport counts where it is known', packetsHeard(report({ type: 'transport', packetsReceived: 9 }, ...streams)) === 9);
 check('the streams and their reports count elsewhere', packetsHeard(report({ type: 'transport' }, ...streams)) === 7);
