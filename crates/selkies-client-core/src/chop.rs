@@ -32,6 +32,16 @@ pub const MAX_SPANS_PER_BAND: usize = 256;
 /// Maximum total disjoint rectangles accepted in one [`ChopMask`].
 pub const MAX_TOTAL_RECTS: usize = 8192;
 
+/// The most of a side that a bar of the session takes, in percent. The client reserves that much of
+/// its user's own screen and lays the bar over every other program there, so it is no more than a
+/// bar needs, whatever the server says.
+const MOST_INSET: u32 = 15;
+
+/// The most a bar takes of a picture `side` pixels long.
+fn most_inset(side: u16) -> u16 {
+    u16::try_from(u32::from(side) * MOST_INSET / 100).unwrap_or(0)
+}
+
 /// One disjoint rectangle in physical stream pixel coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ChopRect {
@@ -204,10 +214,10 @@ impl ChopMask {
     #[must_use]
     pub fn with_insets(mut self, insets: [u16; 4]) -> Self {
         self.insets = [
-            insets[0].min(self.height),
-            insets[1].min(self.height),
-            insets[2].min(self.width),
-            insets[3].min(self.width),
+            insets[0].min(most_inset(self.height)),
+            insets[1].min(most_inset(self.height)),
+            insets[2].min(most_inset(self.width)),
+            insets[3].min(most_inset(self.width)),
         ];
         self
     }
@@ -449,10 +459,11 @@ impl ChopMask {
             if pos + 8 > bytes.len() {
                 return Err("truncated chop inset trailer".to_owned());
             }
-            let top = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]).min(height);
-            let bottom = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]).min(height);
-            let left = u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]).min(width);
-            let right = u16::from_be_bytes([bytes[pos + 6], bytes[pos + 7]]).min(width);
+            let top = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]).min(most_inset(height));
+            let bottom =
+                u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]).min(most_inset(height));
+            let left = u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]).min(most_inset(width));
+            let right = u16::from_be_bytes([bytes[pos + 6], bytes[pos + 7]]).min(most_inset(width));
             pos += 8;
             [top, bottom, left, right]
         } else {
@@ -512,5 +523,22 @@ mod tests {
         assert!(ChopMask::decode(&[0x01, 0, 0, 10]).is_err());
         assert!(ChopMask::decode(&[0x01, 0, 0, 10, 0, 10, 0, 1]).is_err());
         assert!(ChopMask::decode(&[0x99, 0, 0, 10, 0, 10, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn a_server_cannot_have_its_bar_cover_the_users_screen() {
+        // Header, no bands, and a bar as tall as the picture on each side.
+        let mut wire = vec![CHOP_WIRE_VERSION, CHOP_FLAG_INSETS, 7, 128, 4, 56, 0, 0];
+        for _ in 0..4 {
+            wire.extend_from_slice(&u16::MAX.to_be_bytes());
+        }
+        let mask = ChopMask::decode(&wire).expect("decodes");
+        assert_eq!((mask.width(), mask.height()), (1920, 1080));
+        assert_eq!(mask.insets(), [162, 162, 288, 288]);
+        let made = ChopMask::empty(1920, 1080).with_insets([1080, 0, 0, 0]);
+        assert_eq!(made.insets(), [162, 0, 0, 0]);
+        // A real one, at twice the size, is what it is.
+        let bar = ChopMask::empty(1920, 1080).with_insets([0, 96, 0, 0]);
+        assert_eq!(bar.insets(), [0, 96, 0, 0]);
     }
 }
