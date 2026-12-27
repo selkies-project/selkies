@@ -57,8 +57,9 @@ struct Lines;
 
 impl Log for Lines {
     fn enabled(&self, meta: &Metadata<'_>) -> bool {
-        // `cpal`'s PulseAudio backend logs every probe connection at INFO; keep it at WARN+.
-        !(meta.target().starts_with("pulseaudio") && meta.level() > log::Level::Warn)
+        // The PulseAudio connection calls its own end an error, and the search for devices ends one
+        // every other second. What fails there is told by who asked.
+        !meta.target().starts_with("pulseaudio")
     }
 
     fn log(&self, record: &Record<'_>) {
