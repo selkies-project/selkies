@@ -116,8 +116,11 @@ pub async fn open(
         ) => return (None, Outcome::None),
         Ok(Err(e)) => {
             log::debug!("no WebTransport offer: {e}");
-            let refused =
-                matches!(&e, crate::ClientCoreError::Http(text) if text.starts_with("HTTP 4"));
+            let refused = match &e {
+                crate::ClientCoreError::Refused { status, .. } => (400..500).contains(status),
+                crate::ClientCoreError::Http(text) => text.starts_with("HTTP 4"),
+                _ => false,
+            };
             let outcome = if refused {
                 Outcome::None
             } else {

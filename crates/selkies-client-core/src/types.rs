@@ -71,6 +71,16 @@ pub enum ClientCoreError {
     /// HTTP REST API request failed.
     #[error("HTTP API error: {0}")]
     Http(String),
+    /// The server did not do what it was asked, and says why in words of its own.
+    #[error("the server says: {said}")]
+    Refused {
+        /// The status it answered with.
+        status: u16,
+        said: String,
+    },
+    /// The connection ended in the middle of a request or of its answer.
+    #[error("the connection to the server broke")]
+    Broken,
     /// The server has nothing under the name asked for (`404`).
     #[error("nothing there: {0}")]
     NotFound(String),

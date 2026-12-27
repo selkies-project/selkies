@@ -798,8 +798,11 @@ impl SelkiesHttpClient {
                 || msg.contains("Handshake")
             {
                 ClientCoreError::Tls(format!("HTTPS request to {} failed: {err}", self.host_key))
-            } else {
+            } else if err.is_connect() {
                 ClientCoreError::Http(format!("HTTP request to {url} failed: {err}"))
+            } else {
+                log::info!(target: "http", "the request to {} broke: {msg}", url.path());
+                ClientCoreError::Broken
             }
         })?;
 
@@ -808,6 +811,7 @@ impl SelkiesHttpClient {
             return Ok(response);
         }
         let answer = Self::collected(response, url, MAX_JSON_RESPONSE_BYTES).await?;
+        let words = said_in(&answer);
         let said = format!(
             "HTTP {} for {}: {}",
             status.as_u16(),
@@ -817,7 +821,16 @@ impl SelkiesHttpClient {
         Err(match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ClientCoreError::Auth(said),
             StatusCode::NOT_FOUND => ClientCoreError::NotFound(said),
-            _ => ClientCoreError::Http(said),
+            _ => match words {
+                Some(words) => {
+                    log::info!(target: "http", "{said}");
+                    ClientCoreError::Refused {
+                        status: status.as_u16(),
+                        said: words,
+                    }
+                }
+                None => ClientCoreError::Http(said),
+            },
         })
     }
 }
@@ -940,6 +953,15 @@ fn percent_encode_upload_path(rel: &str) -> String {
         }
     }
     out
+}
+
+/// What a server's answer says to a user, the `message` of its JSON, short enough to be shown.
+fn said_in(answer: &[u8]) -> Option<String> {
+    const SHOWN: usize = 300;
+    let answer: serde_json::Value = serde_json::from_slice(answer).ok()?;
+    let words = answer.get("message")?.as_str()?.trim();
+    let shown = words.chars().filter(|c| !c.is_control()).take(SHOWN);
+    Some(shown.collect()).filter(|words: &String| !words.is_empty())
 }
 
 /// Extracts a bounded UTF-8 diagnostic snippet from an HTTP error response body.
