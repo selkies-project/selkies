@@ -129,6 +129,15 @@
   padding-inline: 1rem;
 }
 
+#nd-page details > figure.shiki {
+  margin-inline: 1rem;
+  padding: 0;
+}
+
 #nd-page details > :last-child:not(summary) {
   padding-bottom: 0.5rem;
+}
+
+#nd-page details > figure.shiki:last-child {
+  padding-bottom: 0;
 }
