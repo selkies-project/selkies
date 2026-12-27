@@ -112,6 +112,10 @@ it is the `<channel type='dbus'>` of [Mode 2](#mode-2-libvirt-or-a-dbus-daemon-m
   The guest can read what the page sends it at any time, without a paste, so
   for one that is not trusted set `SELKIES_ENABLE_CLIPBOARD=out`: it is sent
   nothing then, and what is copied in it still reaches the page.
+  In KDE's Wayland session what is copied in a Wayland program reaches the page
+  only once the window of an X11 program is active, as the agent is one and KWin
+  tells it no sooner. In Plasma's X11 session (the package `kwin-x11` on Debian)
+  and in GNOME it does at once, and a paste into the guest works in all of them.
 - **Files:** what is uploaded in the page, or dropped on it, goes to the guest's
   download folder; on Linux a dropped folder arrives as one. The page reports
   an upload as done once the guest has it, however long that takes, and says
