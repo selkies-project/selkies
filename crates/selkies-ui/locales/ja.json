@@ -55,6 +55,7 @@
  "client.camSeamless": "シームレスモードではカメラを使えません",
  "client.camWanted": "セッション内のプログラムがカメラを求めています。切断するまで、求められるたびにこのデバイスのカメラを渡しますか？",
  "client.cannotDecode": "このセッションは、このデバイスでデコードできない {format} 映像を配信しています。",
+ "client.catalogFrom": "アプリの一覧と画像は {host} から取得しています。",
  "client.category": "カテゴリー",
  "client.connected": "接続済み",
  "client.connecting": "接続中",

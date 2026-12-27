@@ -618,6 +618,17 @@ fn a_stream_of_the_pages_own_stands_among_the_streams() {
 }
 
 #[test]
+fn a_catalog_from_elsewhere_says_from_where() {
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
+    let _ = press(&mut ui, "apps:open");
+    assert!(ui.scene().find("apps:from").is_none());
+    ui.state.apps.catalog_host = "apps.example".to_owned();
+    ui.rebuild();
+    let from = &ui.scene().find("apps:from").expect("the host").node;
+    assert!(from.name.contains("apps.example"), "{}", from.name);
+}
+
+#[test]
 fn a_job_half_done_says_so() {
     let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
     let _ = press(&mut ui, "apps:open");

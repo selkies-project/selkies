@@ -55,6 +55,7 @@
  "client.camSeamless": "无缝模式下不能使用摄像头",
  "client.camWanted": "会话中的一个程序请求使用摄像头。要在断开连接之前，每当会话请求时都把您的摄像头提供给它吗？",
  "client.cannotDecode": "此会话传输 {format} 视频，此设备无法解码。",
+ "client.catalogFrom": "应用列表及其图片来自 {host}。",
  "client.category": "类别",
  "client.connected": "已连接",
  "client.connecting": "正在连接",

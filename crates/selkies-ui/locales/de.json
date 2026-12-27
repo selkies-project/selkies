@@ -55,6 +55,7 @@
  "client.camSeamless": "Im nahtlosen Modus gibt es keine Kamera",
  "client.camWanted": "Ein Programm in der Sitzung fragt nach einer Kamera. Der Sitzung Ihre geben, wann immer sie danach fragt, bis Sie die Verbindung trennen?",
  "client.cannotDecode": "Diese Sitzung überträgt {format}-Video, das dieses Gerät nicht dekodieren kann.",
+ "client.catalogFrom": "Die Liste der Apps und ihre Bilder kommen von {host}.",
  "client.category": "Kategorie",
  "client.connected": "Verbunden",
  "client.connecting": "Verbindet",

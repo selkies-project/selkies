@@ -26,6 +26,7 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
+use super::abroad;
 use crate::tls::build_rustls_client_config;
 use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, UntrustedCertificate};
 
@@ -526,9 +527,9 @@ impl SelkiesHttpClient {
         Ok(())
     }
 
-    /// Fetches the apps catalog YAML document either from a server-published remote `http(s)://`
-    /// URL (without attaching session credentials) or from the session's local
-    /// `GET /api/apps/metadata.yml` endpoint (with session auth).
+    /// Fetches the apps catalog YAML document either from the URL the server published (without
+    /// session credentials; from the server itself or a place on the internet alone) or from the
+    /// session's local `GET /api/apps/metadata.yml` endpoint (with session auth).
     pub async fn fetch_apps_catalog_yaml(
         &self,
         remote_catalog_url: Option<&str>,
@@ -540,7 +541,7 @@ impl SelkiesHttpClient {
             let url = Url::parse(remote).map_err(|e| {
                 ClientCoreError::InvalidUrl(format!("invalid apps_catalog URL {remote:?}: {e}"))
             })?;
-            Self::send_public_get(&url, MAX_JSON_RESPONSE_BYTES).await?
+            self.get_named(&url, MAX_JSON_RESPONSE_BYTES).await?
         } else {
             let url = self.api_url("/api/apps/metadata.yml")?;
             self.send_bytes(
@@ -588,7 +589,7 @@ impl SelkiesHttpClient {
             let url = base.join(&format!("img/{encoded}")).map_err(|e| {
                 ClientCoreError::InvalidUrl(format!("failed to resolve app icon URL: {e}"))
             })?;
-            Self::send_public_get(&url, MAX_JSON_RESPONSE_BYTES).await
+            self.get_named(&url, MAX_JSON_RESPONSE_BYTES).await
         } else {
             let mut url = self.api_url("/api/apps/img")?;
             url.path_segments_mut()
@@ -619,48 +620,29 @@ impl SelkiesHttpClient {
             .await
     }
 
-    /// Performs an unauthenticated `GET` against a third-party `http(s)://` URL using system root
-    /// certificates so session tokens and cookies are never sent to external catalog hosts.
-    async fn send_public_get(url: &Url, max_response_bytes: usize) -> Result<Bytes> {
-        let host = url.host_str().unwrap_or("localhost");
-        let tls_cfg = build_rustls_client_config(&crate::types::TlsPolicy::SystemRoots, host)?;
-        let mut http = HttpConnector::new();
-        http.enforce_http(false);
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config((*tls_cfg).clone())
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(http);
-        let client: Client<HttpsConnector<HttpConnector>, Full<Bytes>> =
-            Client::builder(TokioExecutor::new()).build(https);
+    /// Gets a document at an address the server named, without what signs in to it: from the server
+    /// itself, or from a place on the internet ([`abroad`]).
+    async fn get_named(&self, url: &Url, max_response_bytes: usize) -> Result<Bytes> {
         let uri: http::Uri = url
             .as_str()
             .parse()
             .map_err(|e| ClientCoreError::InvalidUrl(format!("invalid HTTP URI {url}: {e}")))?;
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(uri)
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| ClientCoreError::Http(format!("failed to construct HTTP request: {e}")))?;
-        let response = client
-            .request(request)
-            .await
-            .map_err(|e| ClientCoreError::Http(format!("HTTP request to {url} failed: {e}")))?;
-        let status = response.status();
-        let collected = Limited::new(response.into_body(), max_response_bytes)
-            .collect()
-            .await
-            .map_err(|e| {
-                ClientCoreError::Http(format!("failed to read HTTP response from {url}: {e}"))
-            })?
-            .to_bytes();
-        if !status.is_success() {
-            return Err(ClientCoreError::Http(format!(
-                "HTTP {} from {url}",
-                status.as_u16()
-            )));
-        }
-        Ok(collected)
+        let answered = async {
+            let response = if url.origin() == self.base_url.origin() {
+                self.client.get(uri).await
+            } else {
+                abroad::client_for(url)?.get(uri).await
+            };
+            let response = response
+                .map_err(|e| ClientCoreError::Http(format!("HTTP request to {url} failed: {e}")))?;
+            let status = response.status();
+            if !status.is_success() {
+                let status = status.as_u16();
+                return Err(ClientCoreError::Http(format!("HTTP {status} from {url}")));
+            }
+            Self::collected(response, url, max_response_bytes).await
+        };
+        within(patience(0), url, answered).await
     }
 
     /// Where a browser finds the assistant's page, without what this client logged in with.
@@ -705,14 +687,7 @@ impl SelkiesHttpClient {
                 .await?;
             Self::collected(response, url, max_response_bytes).await
         };
-        tokio::time::timeout(patience, answered)
-            .await
-            .unwrap_or_else(|_| {
-                let after = patience.as_secs();
-                Err(ClientCoreError::Http(format!(
-                    "no answer from {url} in {after} s"
-                )))
-            })
+        within(patience, url, answered).await
     }
 
     /// Reads a response that has at most `max_response_bytes`.
@@ -828,6 +803,22 @@ impl SelkiesHttpClient {
             _ => ClientCoreError::Http(said),
         })
     }
+}
+
+/// The answer of `url`, where it comes in time.
+async fn within(
+    patience: Duration,
+    url: &Url,
+    answered: impl Future<Output = Result<Bytes>>,
+) -> Result<Bytes> {
+    tokio::time::timeout(patience, answered)
+        .await
+        .unwrap_or_else(|_| {
+            let after = patience.as_secs();
+            Err(ClientCoreError::Http(format!(
+                "no answer from {url} in {after} s"
+            )))
+        })
 }
 
 /// Normalizes `endpoint` into `(http(s) base_url, subfolder_prefix, "host:port")`, by the last of which

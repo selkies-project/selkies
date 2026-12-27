@@ -6366,6 +6366,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-websockets",
+ "tower-service",
  "url",
  "web-transport-proto",
  "windows",

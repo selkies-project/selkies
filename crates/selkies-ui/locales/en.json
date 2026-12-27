@@ -55,6 +55,7 @@
  "client.camSeamless": "There is no camera in seamless mode",
  "client.camWanted": "A program in the session asks for a camera. Let the session have yours whenever it asks, until you disconnect?",
  "client.cannotDecode": "This session streams {format} video, which this device cannot decode.",
+ "client.catalogFrom": "The list of apps and their pictures come from {host}.",
  "client.category": "Category",
  "client.connected": "Connected",
  "client.connecting": "Connecting",

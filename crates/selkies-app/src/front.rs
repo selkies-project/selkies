@@ -34,7 +34,9 @@ use selkies_client_core::audio::Ear;
 use selkies_client_core::carrier::{self, Carrier};
 use selkies_client_core::decode::{Abilities, DecodedFrame, StillOverlayCompositor, StreamFormat};
 use selkies_client_core::display::RemoteDisplay;
-use selkies_client_core::http::{BrowseResponse, RecordingStatus, SelkiesHttpClient, Source};
+use selkies_client_core::http::{
+    BrowseResponse, RecordingStatus, SelkiesHttpClient, Source, parse_base_endpoint,
+};
 use selkies_client_core::input::copies::send_copies;
 use selkies_client_core::input::{
     Backlog, GamepadStateTracker, GrabController, RateControlMode, RumbleCommand, Waits, encoder,
@@ -4039,13 +4041,31 @@ impl FrontController {
             .map(str::to_owned)
     }
 
+    /// The host `url` leads to, where that is not the session's server.
+    fn foreign_host(&self, url: Option<&str>) -> String {
+        let read = |url: &str| url::Url::parse(url).ok();
+        let Some(url) = url.and_then(read) else {
+            return String::new();
+        };
+        let ours = self
+            .session
+            .as_ref()
+            .map(|session| &session.config.endpoint);
+        let ours = ours.and_then(|ours| parse_base_endpoint(ours).ok());
+        if ours.is_some_and(|(ours, ..)| ours.origin() == url.origin()) {
+            return String::new();
+        }
+        url.host_str().unwrap_or_default().to_owned()
+    }
+
     /// Sends one JSON-encoded `apps,<json>` operation to the Selkies server and refreshes the
     /// remote apps catalog YAML on `refresh` / `list`.
     fn handle_apps_action(&mut self, op: &str, app: Option<&str>, job_id: Option<&str>) {
         if op == "refresh" || op == "list" {
             self.send_control(r#"apps,{"op":"list"}"#.to_owned());
+            let catalog_url = self.apps_catalog_url();
+            self.ui.state.apps.catalog_host = self.foreign_host(catalog_url.as_deref());
             if let Some(session) = &self.session {
-                let catalog_url = self.apps_catalog_url();
                 let _ = session
                     .cmd_tx
                     .try_send(SessionCommand::FetchAppsCatalog { catalog_url });
@@ -7391,6 +7411,27 @@ mod tests {
 
         // Invalid JSON image wrapper fails cleanly.
         assert!(decode_image_to_rgba8(br#"{"other":"value"}"#).is_err());
+    }
+
+    #[test]
+    fn the_host_of_a_catalog_elsewhere_is_known() {
+        let dir = TempDirGuard::new("catalog");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let metrics = ViewportPreset::Desktop720p.metrics();
+        let mut front = FrontController::new(vault, metrics, ClientCapabilities::desktop_native())
+            .expect("create front controller");
+        front.connect_direct(ClientConfig::new("https://127.0.0.1:9/seat"));
+        let mut host_of = |address: &str| {
+            let said = json!({"apps_catalog": {"value": address}});
+            let said = said.as_object().expect("settings").clone();
+            front.apply_session_update(SessionUpdate::ServerSettings(said.into()));
+            front.handle_apps_action("refresh", None, None);
+            front.ui.state.apps.catalog_host.clone()
+        };
+        assert_eq!(host_of("https://apps.example/m.yml"), "apps.example");
+        assert_eq!(host_of("https://127.0.0.1:9/m.yml"), "");
+        assert_eq!(host_of("https://127.0.0.1:8/m.yml"), "127.0.0.1");
+        assert_eq!(host_of(""), "", "the server serves it");
     }
 
     #[test]

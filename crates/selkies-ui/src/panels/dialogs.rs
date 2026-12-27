@@ -729,6 +729,11 @@ fn apps(make: &Make<'_>) -> Dialog {
     if let Some(error) = &held.error {
         body.push(Node::text("apps:error", clean(error), Prose::Alarm));
     }
+    if !held.catalog_host.is_empty() {
+        let host = clean(&held.catalog_host);
+        let says = make.t.t_fmt("client.catalogFrom", &[("host", &host)]);
+        body.push(Node::text("apps:from", says, Prose::Body));
+    }
     body.extend(held.jobs.iter().map(|job| {
         let what = What::Item {
             sub: job_words(make, job),

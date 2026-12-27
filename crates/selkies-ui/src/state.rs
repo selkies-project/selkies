@@ -1658,6 +1658,9 @@ pub struct AppsState {
     pub jobs: Vec<AppJobInfo>,
     /// `true` while an application list refresh is in flight.
     pub loading: bool,
+    /// The host the catalog and its icons are read from, where it is not the session's server.
+    #[serde(default)]
+    pub catalog_host: String,
     /// Last catalog fetch or protocol error message, if any.
     #[serde(default)]
     pub error: Option<String>,

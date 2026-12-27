@@ -55,6 +55,7 @@
  "client.camSeamless": "Der er intet kamera i sømløs tilstand",
  "client.camWanted": "Et program i sessionen beder om et kamera. Skal sessionen have dit, hver gang den beder om det, indtil du afbryder forbindelsen?",
  "client.cannotDecode": "Denne session streamer {format}-video, som denne enhed ikke kan afkode.",
+ "client.catalogFrom": "Listen over apps og deres billeder kommer fra {host}.",
  "client.category": "Kategori",
  "client.connected": "Forbundet",
  "client.connecting": "Forbinder",

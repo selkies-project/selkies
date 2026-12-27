@@ -55,6 +55,7 @@
  "client.camSeamless": "Kesintisiz modda kamera kullanılamaz",
  "client.camWanted": "Oturumdaki bir program kamera istiyor. Bağlantıyı kesene kadar, oturum her istediğinde kameranız verilsin mi?",
  "client.cannotDecode": "Bu oturum, bu cihazın çözemediği {format} video yayınlıyor.",
+ "client.catalogFrom": "Uygulama listesi ve resimleri {host} adresinden geliyor.",
  "client.category": "Kategori",
  "client.connected": "Bağlı",
  "client.connecting": "Bağlanıyor",

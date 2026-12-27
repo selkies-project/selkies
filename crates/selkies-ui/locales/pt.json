@@ -55,6 +55,7 @@
  "client.camSeamless": "Não há câmera no modo integrado",
  "client.camWanted": "Um programa da sessão pede uma câmera. Dar a sua à sessão sempre que ela pedir, até você se desconectar?",
  "client.cannotDecode": "Esta sessão transmite vídeo {format}, que este dispositivo não consegue decodificar.",
+ "client.catalogFrom": "A lista de aplicativos e as imagens deles vêm de {host}.",
  "client.category": "Categoria",
  "client.connected": "Conectado",
  "client.connecting": "Conectando",

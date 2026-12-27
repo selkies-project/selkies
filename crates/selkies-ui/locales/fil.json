@@ -55,6 +55,7 @@
  "client.camSeamless": "Walang kamera sa seamless mode",
  "client.camWanted": "Humihingi ng kamera ang isang programa sa session. Ibigay ang sa iyo tuwing hihingi ang session, hanggang magdiskonekta ka?",
  "client.cannotDecode": "Nag-i-stream ang session na ito ng {format} video na hindi kayang i-decode ng device na ito.",
+ "client.catalogFrom": "Galing sa {host} ang listahan ng mga app at ang mga larawan nito.",
  "client.category": "Kategorya",
  "client.connected": "Nakakonekta",
  "client.connecting": "Kumokonekta",

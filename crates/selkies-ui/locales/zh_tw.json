@@ -55,6 +55,7 @@
  "client.camSeamless": "無縫模式下不能使用攝影機",
  "client.camWanted": "工作階段中的一個程式要求使用攝影機。要在中斷連線之前，每當工作階段要求時都把您的攝影機提供給它嗎？",
  "client.cannotDecode": "此工作階段傳輸 {format} 視訊，此裝置無法解碼。",
+ "client.catalogFrom": "應用程式清單及其圖片來自 {host}。",
  "client.category": "類別",
  "client.connected": "已連線",
  "client.connecting": "正在連線",

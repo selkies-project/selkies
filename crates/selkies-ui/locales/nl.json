@@ -55,6 +55,7 @@
  "client.camSeamless": "In de naadloze modus is er geen camera",
  "client.camWanted": "Een programma in de sessie vraagt om een camera. De sessie de uwe geven wanneer ze erom vraagt, tot u de verbinding verbreekt?",
  "client.cannotDecode": "Deze sessie streamt {format}-video, die dit apparaat niet kan decoderen.",
+ "client.catalogFrom": "De lijst met apps en hun afbeeldingen komen van {host}.",
  "client.category": "Categorie",
  "client.connected": "Verbonden",
  "client.connecting": "Verbinden",

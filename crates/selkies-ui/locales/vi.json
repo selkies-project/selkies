@@ -55,6 +55,7 @@
  "client.camSeamless": "Không có camera trong chế độ liền mạch",
  "client.camWanted": "Một chương trình trong phiên yêu cầu camera. Cho phiên dùng camera của bạn mỗi khi phiên yêu cầu, cho đến khi bạn ngắt kết nối?",
  "client.cannotDecode": "Phiên này truyền video {format} mà thiết bị này không giải mã được.",
+ "client.catalogFrom": "Danh sách ứng dụng và hình ảnh của chúng lấy từ {host}.",
  "client.category": "Danh mục",
  "client.connected": "Đã kết nối",
  "client.connecting": "Đang kết nối",

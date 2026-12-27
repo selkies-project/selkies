@@ -55,6 +55,7 @@
  "client.camSeamless": "لا تتوفر الكاميرا في الوضع السلس",
  "client.camWanted": "يطلب برنامج في الجلسة كاميرا. هل تريد منح الجلسة كاميرتك كلما طلبتها حتى تقطع الاتصال؟",
  "client.cannotDecode": "تبث هذه الجلسة فيديو {format} الذي لا يستطيع هذا الجهاز فك ترميزه.",
+ "client.catalogFrom": "تأتي قائمة التطبيقات وصورها من {host}.",
  "client.category": "الفئة",
  "client.connected": "متصل",
  "client.connecting": "جارٍ الاتصال",

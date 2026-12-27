@@ -55,6 +55,7 @@
  "client.camSeamless": "सीमलेस मोड में कैमरा उपलब्ध नहीं है",
  "client.camWanted": "सत्र का एक प्रोग्राम कैमरा माँग रहा है। डिस्कनेक्ट होने तक, जब भी सत्र माँगे, उसे अपना कैमरा दें?",
  "client.cannotDecode": "यह सत्र {format} वीडियो भेजता है, जिसे यह डिवाइस डिकोड नहीं कर सकता।",
+ "client.catalogFrom": "ऐप की सूची और उनके चित्र {host} से आते हैं।",
  "client.category": "श्रेणी",
  "client.connected": "जुड़ा हुआ",
  "client.connecting": "जुड़ रहा है",
