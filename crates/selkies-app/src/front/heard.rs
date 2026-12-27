@@ -20,7 +20,7 @@
 use selkies_client_core::decode::DecoderBackend;
 use selkies_ui::contract::{ConnectionStatus, SessionRole, StreamKind, UiCommand};
 use selkies_ui::i18n::{Locale, Translator};
-use selkies_ui::settings::is_per_display_setting;
+use selkies_ui::settings::{SettingsStore, is_per_display_setting};
 use selkies_ui::state::{ModalKind, StatsOverlayMode, TelemetrySample, ToastLevel};
 use serde_json::{Value, json};
 
@@ -132,6 +132,24 @@ impl FrontController {
             enabled: on,
         });
         self.heard.demand = demand;
+    }
+
+    /// Closes the microphone where the server takes none any more, and has the interface show its switch
+    /// as it is: one the server locks or hides would leave it open out of its user's sight.
+    pub(super) fn tend_microphone(&mut self) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        let is_on = |settings: &SettingsStore| {
+            let own = settings.client_override(consent::MICROPHONE.switch());
+            own == Some(&Value::Bool(true))
+        };
+        let settings = &self.ui.state.settings;
+        if is_on(settings) && !consent::MICROPHONE.allowed(settings) {
+            self.turn_microphone(false);
+        }
+        let on = is_on(&self.ui.state.settings);
+        self.show_switch(consent::MICROPHONE, on)
     }
 
     /// Asks the server for its figures while they are on the screen, and no longer. The head of the

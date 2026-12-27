@@ -164,6 +164,64 @@ fn a_display_is_told_of_and_no_switch_of_this_devices() {
 }
 
 #[test]
+fn a_microphone_that_is_open_shows_and_can_be_closed() {
+    for (said, open) in [
+        (
+            json!({"microphone_enabled": {"value": true, "locked": true}}),
+            true,
+        ),
+        (
+            json!({"microphone_enabled": {"value": false, "locked": true}}),
+            false,
+        ),
+        (
+            json!({"microphone_enabled": {"value": false, "allowed": [false]}}),
+            false,
+        ),
+        (json!({"enable_mic": {"value": false}}), false),
+        (json!({"microphone_enabled": {"value": false}}), true),
+        (json!({"ui_show_core_buttons": {"value": false}}), true),
+    ] {
+        let mut desk = Desk::new("open-microphone");
+        desk.front.turn_microphone(true);
+        desk.microphone();
+        let Value::Object(settings) = said.clone() else {
+            panic!("settings");
+        };
+        let settings = SessionUpdate::ServerSettings(settings.into());
+        desk.front.apply_session_update(settings);
+        desk.front.poll_session_events();
+        let turned = desk.microphone();
+        assert_eq!(turned, if open { vec![] } else { vec![false] }, "{said}");
+        assert_eq!(desk.on("microphone_enabled"), open, "{said}");
+        let buttons = selkies_ui::panels::quick::streams(&desk.front.ui.state);
+        let button = buttons.iter().find(|node| node.id == "stream:microphone");
+        let usable = button.is_some_and(|button| !button.disabled);
+        assert!(usable || !open, "{said}");
+    }
+    // Who only looks on may speak where the server lets them, and has the button while they do.
+    let mut desk = Desk::new("viewers-microphone");
+    let buttons = |desk: &Desk| {
+        let nodes = selkies_ui::panels::quick::streams(&desk.front.ui.state);
+        nodes.into_iter().map(|node| node.id).collect::<Vec<_>>()
+    };
+    let viewer = SessionUpdate::RoleChanged(SessionRole::Viewer);
+    desk.front.apply_session_update(viewer);
+    assert!(buttons(&desk).is_empty());
+    desk.front.turn_microphone(true);
+    desk.front.poll_session_events();
+    assert_eq!(buttons(&desk), ["stream:microphone"]);
+    // One that nobody turned on is off, whatever the server begins with.
+    let mut desk = Desk::new("closed-microphone");
+    let settings = json!({"microphone_enabled": {"value": true}});
+    let settings = settings.as_object().expect("settings").clone();
+    desk.front
+        .apply_session_update(SessionUpdate::ServerSettings(settings.into()));
+    desk.front.poll_session_events();
+    assert!(!desk.on("microphone_enabled") && desk.microphone().is_empty());
+}
+
+#[test]
 fn the_figures_are_asked_for_while_they_show() {
     let mut desk = Desk::new("figures");
     desk.front.ask_figures();

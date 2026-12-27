@@ -425,7 +425,7 @@ impl FrontController {
             }
         }
         self.end_question();
-        seen |= self.show_switch();
+        seen |= self.show_switch(consent::CAMERA, self.capture.webcam.on);
 
         // A phone takes the camera from a program that is put away.
         let shown =
@@ -459,20 +459,20 @@ impl FrontController {
         seen
     }
 
-    /// Has the interface show the switch as it is; whether that is another look than before.
+    /// Has the interface show the switch of a device as it is; whether that is another look than before.
     ///
     /// Of a switch the server locked the interface shows the server's value. That is off where the
-    /// server forbids the camera, and else is brought to what is so, for its user to change.
-    fn show_switch(&mut self) -> bool {
+    /// server forbids the device, and else is brought to what is so, for its user to change.
+    pub(super) fn show_switch(&mut self, device: consent::Own, on: bool) -> bool {
         let mut seen = false;
-        let value = Value::Bool(self.capture.webcam.on);
+        let (key, value) = (device.switch(), Value::Bool(on));
         let settings = &mut self.ui.state.settings;
-        if settings.client_override(SETTING) != Some(&value) {
-            settings.set_client_override(SETTING, value.clone(), true);
+        if settings.client_override(key) != Some(&value) {
+            settings.set_client_override(key, value.clone(), true);
             seen = true;
         }
-        if let Some(said) = settings.server_setting(SETTING)
-            && consent::CAMERA.allowed(settings)
+        if let Some(said) = settings.server_setting(key)
+            && device.allowed(settings)
             && (said.locked || said.allowed.is_some())
         {
             let said = ServerSettingState {
@@ -481,7 +481,7 @@ impl FrontController {
                 allowed: None,
                 ..said.clone()
             };
-            settings.set_server_setting(SETTING, said);
+            settings.set_server_setting(key, said);
             seen = true;
         }
         if seen {

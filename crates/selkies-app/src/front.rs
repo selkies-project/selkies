@@ -3504,6 +3504,7 @@ impl FrontController {
         self.ask_figures();
         self.tend_pointer(Instant::now());
         needs_redraw |= self.tend_capture();
+        needs_redraw |= self.tend_microphone();
         self.tend_midi();
         self.tend_text_size();
         self.tend_cover();

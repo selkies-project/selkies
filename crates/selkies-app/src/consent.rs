@@ -58,13 +58,13 @@ pub const PRINTS: Own = Own {
 /// The camera, whose user turns it on anew in each session.
 pub const CAMERA: Own = Own {
     switch: "webcam_enabled",
-    policies: &[],
+    policies: &["enable_webcam"],
     begins: false,
 };
 /// The microphone, whose user turns it on anew in each session.
 pub const MICROPHONE: Own = Own {
     switch: "microphone_enabled",
-    policies: &[],
+    policies: &["enable_mic"],
     begins: false,
 };
 /// The MIDI devices, which a server's word never turns on: only their user's switch does.
@@ -81,6 +81,12 @@ fn leaves_on(state: &ServerSettingState) -> bool {
 }
 
 impl Own {
+    /// The user's switch for it.
+    #[must_use]
+    pub const fn switch(self) -> &'static str {
+        self.switch
+    }
+
     /// Whether the server allows it.
     #[must_use]
     pub fn allowed(self, settings: &SettingsStore) -> bool {

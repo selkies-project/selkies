@@ -411,14 +411,18 @@ pub(super) fn devices(make: &Make<'_>) -> Vec<Node> {
     out
 }
 
-/// The streams as buttons that stay down while they run.
+/// The streams as buttons that stay down while they run. Who only looks on has none, and a server may
+/// have none shown, but for what the session has of this device: only the button closes that.
 pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     use crate::contract::StreamKind::{Audio, Gamepad, Microphone, Video};
     let r = make.s.renderable();
-    if !r.core_buttons || make.s.is_secondary_display {
+    if make.s.is_secondary_display {
         return Vec::new();
     }
+    let all = r.core_buttons && make.s.snapshot.role != SessionRole::Viewer;
+    let native = make.s.snapshot.capabilities.is_native;
     let on = |key: &str| make.s.on(key);
+    let taken = |key: &str| native && on(key);
     let mut out = Vec::new();
     let mut add = |shown: bool, id: &str, name: &str, on: bool, mark: &'static str, act: Act| {
         if shown {
@@ -436,7 +440,7 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     };
     let video = on("video_enabled");
     add(
-        r.video_toggle,
+        all && r.video_toggle,
         "stream:video",
         "settingsTabs.video",
         video,
@@ -445,7 +449,7 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     );
     let audio = on("audio_enabled");
     add(
-        r.audio_toggle,
+        all && r.audio_toggle,
         "stream:audio",
         "settingsTabs.audio",
         audio,
@@ -454,16 +458,16 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     );
     let mic = on("microphone_enabled");
     add(
-        r.microphone_toggle,
+        (all && r.microphone_toggle) || taken("microphone_enabled"),
         "stream:microphone",
         "client.microphone",
         mic,
         icon::MIC,
         Act::Stream(Microphone, !mic),
     );
-    let webcam = r.webcam_toggle && make.s.device.webcam;
+    let webcam = all && r.webcam_toggle && make.s.device.webcam;
     add(
-        webcam,
+        webcam || taken("webcam_enabled"),
         "stream:webcam",
         "topMenu.webcam",
         on("webcam_enabled"),
@@ -472,7 +476,7 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     );
     let pad = on("gamepad_enabled");
     add(
-        r.gamepad_toggle,
+        all && r.gamepad_toggle,
         "stream:gamepad",
         "client.gamepad",
         pad,
@@ -481,7 +485,9 @@ pub(super) fn streams(make: &Make<'_>) -> Vec<Node> {
     );
     // What a page alone can hand the session.
     let own = make.s.page_tools.iter();
-    out.extend(own.filter(|tool| tool.card == "streams").map(|tool| {
+    let own = own.filter(|tool| tool.card == "streams");
+    let own = own.filter(|tool| all || (native && tool.on == Some(true)));
+    out.extend(own.map(|tool| {
         let act = Act::Run(UiCommand::PageTool(tool.id.clone()));
         let on = tool.on == Some(true);
         Node::chip(format!("tool:{}", tool.id), clean(&tool.name), on, act).sharing(76.0)

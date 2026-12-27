@@ -14,11 +14,7 @@ use crate::tree::{Act, Node, Tone, What, Width, clean};
 
 /// The streams' switches as buttons.
 pub fn streams(state: &UiState) -> Vec<Node> {
-    if state.snapshot.role == SessionRole::Viewer {
-        Vec::new()
-    } else {
-        stream::streams(&Make::new(state))
-    }
+    stream::streams(&Make::new(state))
 }
 
 /// The dialogs and modes a press away.
