@@ -141,6 +141,11 @@ impl Player {
         self.channels
     }
 
+    /// The samples per channel of a packet, 0 before the first.
+    pub fn packet(&self) -> usize {
+        self.packet
+    }
+
     #[must_use]
     pub fn stats(&self) -> PlayerStats {
         PlayerStats {
