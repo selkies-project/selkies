@@ -153,6 +153,11 @@ pub(crate) fn list() -> Vec<Monitor> {
     monitors
 }
 
+/// The names of all displays, in that order.
+pub(super) fn names() -> Vec<String> {
+    list().into_iter().map(|m| m.device).collect()
+}
+
 /// The monitor `id` names.
 pub(crate) fn at(id: u32) -> Option<Monitor> {
     list().into_iter().nth(id as usize)

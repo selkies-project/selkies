@@ -28,6 +28,7 @@ use super::urgency::Urgency;
 use super::{Apartment, Physical, monitors};
 use crate::capturer::cadence::{Cadence, Recovery, Step};
 use crate::capturer::fit::Size;
+use crate::capturer::follow::Follow;
 use crate::capturer::{Changed, Lost};
 use crate::encoders::FrameSource;
 use crate::encoders::reference::ReferenceReport;
@@ -513,6 +514,7 @@ pub(super) fn run(
     recovery.up(Instant::now());
     let _ = started.send(Ok(()));
     let mut checked = Instant::now();
+    let mut follow = Follow::new(id);
     while !controls.stopped() {
         let now = Instant::now();
         if run.source.is_some() && run.secure != secure().is_some() {
@@ -534,14 +536,8 @@ pub(super) fn run(
                 thread::sleep(left.min(LONGEST_WAIT));
                 continue;
             }
-            // The primary may be another monitor by now, and the one it was still be there: Windows
-            // arranges them anew as one comes or goes, the host's own for a moment where the page's
-            // is exchanged for one of another size.
-            if id == 0
-                && let Some(primary) = monitors::at(id)
-                && primary.device != device
-            {
-                device = primary.device;
+            if let Some(other) = follow.moved(&device, &monitors::names(), now) {
+                device.clone_from(other);
                 _claim = monitors::Claim::new(&device);
             }
             run.open(&device).map_err(Lost::source).inspect(|()| {
@@ -558,7 +554,10 @@ pub(super) fn run(
                     "[Windows] {device}: {:.2} frames a second",
                     f64::from(std::mem::take(&mut run.count)) / since.as_secs_f64()
                 );
-                run.source.as_mut().map_or(Ok(()), Source::check)
+                match follow.moved(&device, &monitors::names(), Instant::now()) {
+                    Some(_) => Err(Lost::source("another monitor has its place")),
+                    None => run.source.as_mut().map_or(Ok(()), Source::check),
+                }
             } else {
                 turned
             }
