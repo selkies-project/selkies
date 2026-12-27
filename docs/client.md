@@ -36,6 +36,12 @@ To see that a file is the one the project's workflow built, compare it with the 
 gh attestation verify selkies-client-* --repo selkies-project/selkies
 ```
 
+On Windows one line in PowerShell finds the newest installer, checks it, and opens it. It needs no administrator:
+
+```powershell
+$env:SELKIES_CLIENT = '1'; irm https://docs.selkies.io/install.ps1 | iex
+```
+
 ### A newer version
 
 The client does not look for updates unless you turn on *Tell me of newer versions* in its hub, at the end of the page of hosts, by the version you have. It then asks GitHub for the number of the newest release, at most once a day and in the hub alone, and a notice offers to open that release's page. It installs nothing. The request names neither you, your version, nor your system; GitHub sees the address it comes from, as of any visit. Pre-releases are not told of, and builds of `main` have no version to compare, so they neither ask nor show the switch.

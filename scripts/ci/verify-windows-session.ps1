@@ -9,6 +9,7 @@
 #
 #   - The ordinary user starts the downloaded program from Explorer, types a
 #     password, and has the page until they close the window.
+#   - The one line of the docs, in Windows PowerShell, opens the installer.
 #   - The installer's service serves the desktop over HTTPS, and the program
 #     started from Explorer beside it says so and starts nothing.
 #   - The ordinary user installs the native client from its installer and
@@ -247,6 +248,22 @@ Assert (Test-Path "$env:LOCALAPPDATA\Selkies\password.txt") 'closing the window 
 '@) 180
         Save-Picture "$room\screen.bmp" 'double-click'
     }
+}
+
+# --- the one line of the docs ---
+
+Invoke-Part 'The line for PowerShell opens the installer' {
+    $line = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install-from-folder.ps1`" `"$installer`""
+    $shell = Start-Process powershell.exe $line -PassThru
+    $dialog = Wait-For 'the installer shows its window' 60 {
+        Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle -eq 'Selkies Setup' | Select-Object -First 1
+    }
+    # The window is there before what is in it
+    Start-Sleep 3
+    Save-Screen 'one-line'
+    "ok: the installer shows its window"
+    $dialog | Stop-Process -Force
+    Wait-For 'the line ends with it' 30 { $shell.HasExited } | Out-Null
 }
 
 # --- the service ---

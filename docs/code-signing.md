@@ -5,7 +5,7 @@ description: Who may sign the release files of Selkies, with whose certificate, 
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
 
-Releases use the SignPath Foundation for code signing, on every platform whose format SignPath signs. The project is applying for it, and files are **not signed until it is accepted**; a release says which of its files are. Until then, [check where a file comes from](windows.md#download-and-install) with `gh attestation verify`.
+Releases use the SignPath Foundation for code signing, on every platform whose format SignPath signs. The project is applying for it, and files are **not signed until it is accepted**; a release says which of its files are. Until then, [check where a file comes from](windows.md#by-hand) with `gh attestation verify`.
 
 The files are built from the tagged source by the project's public [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml). Each release is then approved for signing by hand.
 

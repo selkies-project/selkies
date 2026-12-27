@@ -8,7 +8,7 @@
 # firewall rule, and is removed; puts them in with both, repairs them, is
 # upgraded with the arguments of the service kept, and is removed with nothing
 # left behind but the user's own files. The programs state one product, version,
-# and publisher.
+# and publisher. Last, the one line of the docs (scripts/install.ps1) installs it.
 #
 # Usage: verify-msi.ps1 <folder of the program and the installer> <folder of a later installer>
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
@@ -205,4 +205,33 @@ Assert-Gone
 Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyContinue).Count -eq 0) 'nor the rule Windows made'
 Assert (-not (Test-Path "$kept\password.txt")) 'the password is gone'
 Assert (Test-Path "$kept\rtc.json") "the user's own file stays"
+
+# The one line, in the PowerShell that every Windows has and in the newer one
+$env:SELKIES_SILENT = '1'
+function Invoke-Line([string]$shell, [int]$expected, [string]$features, [string[]]$more = @()) {
+    $env:SELKIES_FEATURES = $features
+    $said = & $shell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install-from-folder.ps1" $first @more 2>&1 | Out-String
+    Assert ($LASTEXITCODE -eq $expected) "$shell runs the line, which ends with ${LASTEXITCODE}:`n$said"
+    # A long message is broken by the width of the window, in the middle of a word too
+    $script:said = $said -replace '\s'
+}
+Invoke-Part {
+    try {
+        Invoke-Line powershell.exe 1 '' -Exchange
+        Assert ($said.Contains('isnotthefilethereleaselists')) 'a file exchanged after it was checked is refused'
+        Assert-Gone
+        Invoke-Line powershell.exe 0 'Service, Firewall'
+        Assert ((Get-Installed).State -eq 'Running' -and (Get-Rules).Count -eq 4) 'the service and the rules are there'
+        Assert (-not (Test-Path $camera)) 'and the camera nobody asked for is not'
+        $left = @(Get-ChildItem "$env:windir\Temp\selkies-*", "$([IO.Path]::GetTempPath())selkies-*" -Directory | Where-Object Name -Match '^selkies-[0-9a-f]{8}-')
+        Assert ($left.Count -eq 0) "nothing of the download is left: $left"
+        Invoke-Line pwsh.exe 0 ''
+        Assert ((Get-Installed).State -eq 'Running') 'the line in the newer PowerShell leaves the service that is there'
+        $code = (Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Selkies').PSChildName
+        $run = Start-Process msiexec.exe "/i $code ADDLOCAL=Camera /qn /l*v `"$log`"" -Wait -PassThru
+        if ($run.ExitCode -eq 0 -and (Test-Path $camera)) { Write-Host "ok: Windows' settings add a choice, though the file it came from is gone" }
+        else { Write-Host "::warning::Windows' settings add no choice once the file is gone: msiexec ends with $($run.ExitCode)" }
+    } finally { Start-Process msiexec.exe "/x `"$first`" /qn" -Wait }
+    Assert-Gone
+}
 if ($failed) { throw "$($failed.Count) parts failed: $($failed -join '; ')" }

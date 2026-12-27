@@ -32,7 +32,13 @@ curl -fsSL https://docs.selkies.io/install.sh | sh
 
 It gives you a desktop of your own at <https://localhost:8080>, for this machine alone until you open it to others. Running it again upgrades. The [packages, the AppImage, and `pip install selkies`](https://docs.selkies.io/native) can be had by hand too.
 
-**Windows** 10 and 11 (experimental): open `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases), of the newest release that has one or else of the newest pre-release, and follow it. Windows warns of it, since nobody signed it yet. The [Windows guide](https://docs.selkies.io/main/windows) has the rest.
+**Windows** 10 and 11 (experimental), in PowerShell:
+
+```powershell
+irm https://docs.selkies.io/install.ps1 | iex
+```
+
+It finds the newest installer, checks it, and opens it; follow it from there. The [Windows guide](https://docs.selkies.io/main/windows) has the rest.
 
 **A container**, with nothing to install:
 

@@ -128,7 +128,13 @@ curl -fsSL https://docs.selkies.io/install.sh | sh
 
 [Native Install](native.md) covers the native packages, the AppImage, and the single file, how to attach Selkies to a display and audio server you already run, and the full session script for a standalone machine. `selkies qemu`, [there as well](native.md#a-virtual-machine), streams a virtual machine.
 
-On Windows 10 and 11 (experimental), the installer of [Windows streaming](windows.md) streams the desktop of the signed-in user.
+On Windows 10 and 11 (experimental), one line in PowerShell opens the installer, whose server streams the desktop of the signed-in user:
+
+```powershell
+irm https://docs.selkies.io/install.ps1 | iex
+```
+
+[Windows streaming](windows.md) has what it asks, and the rest.
 
 ## Next
 

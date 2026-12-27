@@ -1,0 +1,30 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Run scripts/install.ps1 as the line in the docs does, over a release that is a
+# folder here: its installer, and the SHA256SUMS this makes. With -Exchange the
+# file becomes another one once it was checked, as Windows asks for the
+# administrator.
+#
+# Usage: install-from-folder.ps1 <installer> [-Exchange]
+param([Parameter(Mandatory)][string]$Installer, [switch]$Exchange)
+$ErrorActionPreference = 'Stop'
+
+# A function goes before a command of PowerShell of the same name
+function Invoke-RestMethod([string]$Uri, [switch]$UseBasicParsing) {
+    if ($Uri -notlike '*/releases/download/here/SHA256SUMS') { throw "nobody serves $Uri" }
+    "$((Get-FileHash $Installer -Algorithm SHA256).Hash.ToLower())  $(Split-Path -Leaf $Installer)`n"
+}
+function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing) {
+    if ($Uri -notlike "*/releases/download/here/$(Split-Path -Leaf $Installer)") { throw "nobody serves $Uri" }
+    Copy-Item $Installer $OutFile
+}
+if ($Exchange) {
+    function Start-Process {
+        Get-ChildItem "$([IO.Path]::GetTempPath())selkies-*\selkies-*.msi" | ForEach-Object { [IO.File]::AppendAllText($_.FullName, 'x') }
+        Microsoft.PowerShell.Management\Start-Process @args
+    }
+}
+$env:SELKIES_VERSION = 'here'
+Get-Content -Raw "$PSScriptRoot\..\install.ps1" | Invoke-Expression

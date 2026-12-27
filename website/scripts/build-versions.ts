@@ -174,17 +174,15 @@ async function writeRedirects(staging: string, dir: string, target: string): Pro
 }
 
 /**
- * Writes the site root: the version index, the install script, the default version's 404 page,
+ * Writes the site root: the version index, the install scripts, the default version's 404 page,
  * and a redirect into the default version for the root and for every page of
  * it, so an address from before the site was versioned still resolves.
  */
 async function writeRoot(staging: string, index: DocsVersions): Promise<void> {
   await writeFile(join(staging, 'versions.json'), `${JSON.stringify(index, null, 2)}\n`);
   await writeFile(join(staging, '.nojekyll'), '');
-  // docs.selkies.io/install.sh, for `curl | sh`, which follows no redirect page.
-  await cp(join(repoRoot, 'scripts/install.sh'), join(staging, 'install.sh'));
-  // docs.selkies.io/install.ps1, for `irm | iex`, which follows no redirect page.
-  await cp(join(repoRoot, 'infra/windows/install.ps1'), join(staging, 'install.ps1'));
+  // docs.selkies.io/install.sh for `curl | sh`, and install.ps1 for `irm | iex`, which follow no redirect page.
+  for (const script of ['install.sh', 'install.ps1']) await cp(join(repoRoot, 'scripts', script), join(staging, script));
   await cp(join(staging, index.default, '404.html'), join(staging, '404.html'));
   await writeRedirects(staging, '', index.default);
 }

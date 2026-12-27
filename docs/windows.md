@@ -17,17 +17,25 @@ On Windows the server streams the desktop of the signed-in user through Win32. A
 
 Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
 
-## Download and install
+## Install
 
-Install from PowerShell:
+Open **Windows PowerShell** from the Start menu, paste this line, and press Enter:
 
 ```powershell
 irm https://docs.selkies.io/install.ps1 | iex
 ```
 
-The script downloads `selkies-<version>-x86_64.msi` from the latest release that carries Windows files, verifies its SHA-256 against the release's `SHA256SUMS`, and starts Windows Installer elevated. Set `SELKIES_VERSION` to pin a release tag, `SELKIES_CHANNEL` to `stable` or `prerelease`, or `SELKIES_SILENT=1` with `SELKIES_FEATURES=Selkies,Service,Firewall,Camera` for an unattended install. To read it first, open [the script](https://docs.selkies.io/install.ps1).
+It takes the installer of the newest release that has one, or else of the newest pre-release, and says which. It checks the file against the release's `SHA256SUMS` and opens it. Windows asks once whether Windows PowerShell may make changes, which takes an administrator of the computer; without one, [run the server by hand](#run-by-hand). What the installer asks then is [below](#what-it-asks). The same line upgrades.
 
-Or download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
+`SELKIES_VERSION` names another release by its tag, such as a pre-release by its hash:
+
+```powershell
+$env:SELKIES_VERSION = '<tag>'; irm https://docs.selkies.io/install.ps1 | iex
+```
+
+### By hand
+
+Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
 
 The installer is not signed yet, so you are asked more than once:
 
@@ -35,7 +43,7 @@ The installer is not signed yet, so you are asked more than once:
 2. **Windows protected your PC** has no button to go on until you press **More info**. Then it has **Run anyway**.
 3. Once you press **Install**, Windows asks whether an app from an unknown publisher may make changes. That takes an administrator of the computer; without one, [run the server by hand](#run-by-hand).
 
-On some computers with Windows 11 **Smart App Control** blocks the file, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)), so Selkies does not run there while it is on.
+On some computers with Windows 11 **Smart App Control** blocks the file, however it came there, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)), so Selkies does not run there while it is on.
 
 The files of a release are built from the tagged source by the project's [release workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/release.yaml), those of a pre-release from its commit by the [CI workflow](https://github.com/selkies-project/selkies/blob/main/.github/workflows/ci.yaml); see the [code signing policy](code-signing.md). Check that the file is the one the project built:
 
@@ -119,7 +127,13 @@ The server has no telemetry and looks for no updates. It answers the browsers th
 
 ### Without a dialog
 
-In a prompt started as administrator, `Service`, `Firewall`, and `Camera` name the choices:
+`Service`, `Firewall`, and `Camera` name the choices. In PowerShell, where Windows still asks for the administrator unless you started it as one:
+
+```powershell
+$env:SELKIES_SILENT = '1'; $env:SELKIES_FEATURES = 'Service,Firewall'; irm https://docs.selkies.io/install.ps1 | iex
+```
+
+With a file you downloaded, in a prompt started as administrator:
 
 ```
 msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall,Camera /qn
