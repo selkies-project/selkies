@@ -152,10 +152,11 @@ impl Pen {
     /// End what the pen does in the session, for another reason than the pen.
     pub fn cancel(&mut self, out: &mut Vec<String>) {
         self.leave(out);
-        self.whose = if self.pressed {
-            Whose::Spent
-        } else {
-            Whose::Nobody
+        self.whose = match self.whose {
+            _ if !self.pressed => Whose::Nobody,
+            // It has to hear that the pen lets go of what it holds there.
+            Whose::Interface => Whose::Interface,
+            _ => Whose::Spent,
         };
     }
 
@@ -338,6 +339,20 @@ mod tests {
         hand.at(1, HOVER);
         assert_eq!(hand.canceled(), [gone], "one that hovers leaves");
         assert_eq!(hand.at(1, down(0.5)).1.len(), 1, "and may press");
+    }
+
+    #[test]
+    fn what_is_held_in_the_interface_is_let_go_of_there_whatever_is_canceled() {
+        let mut hand = Hand {
+            covered: true,
+            ..Hand::default()
+        };
+        hand.at(1, down(0.5));
+        assert!(hand.canceled().is_empty(), "the session never had it");
+        hand.covered = false;
+        assert_eq!(hand.at(1, down(0.5)), said(false, &[]));
+        assert_eq!(hand.at(1, HOVER), said(false, &[]), "it hears the pen lift");
+        assert!(hand.at(1, HOVER).0);
     }
 
     #[test]
