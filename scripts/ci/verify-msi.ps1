@@ -48,7 +48,7 @@ function Invoke-Part([scriptblock]$part) {
     }
 }
 
-function Get-Rules { @(Get-NetFirewallRule -DisplayName Selkies -ErrorAction SilentlyContinue) }
+function Get-Rules { @(Get-NetFirewallRule -DisplayName Selkies, 'Selkies in public networks' -ErrorAction SilentlyContinue) }
 function Get-Installed { Get-CimInstance Win32_Service -Filter "Name='Selkies'" }
 
 function Assert-Gone {
@@ -119,12 +119,13 @@ Assert ($made -eq $true) 'COM makes the camera out of it'
 $entries = @(pwsh -NoProfile -Command { Get-WinEvent -LogName Application -MaxEvents 50 | Where-Object ProviderName -eq 'Selkies' | ForEach-Object Message })
 Assert (@($entries -like 'The service was not installed: *').Count -gt 0) "the Event Viewer has the text of an entry: $($entries -join ' | ')"
 $rules = Get-Rules
-Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
+Assert ($rules.Count -eq 4) 'there are four rules, TCP and UDP for private and for public networks'
 Assert ($service.PathName -match ' --public --enable-https ') 'the service beside them answers other computers, over HTTPS'
 foreach ($rule in $rules) {
     $program = ($rule | Get-NetFirewallApplicationFilter).Program
-    Assert ($rule.Profile -eq 'Private' -and $rule.Direction -eq 'Inbound' -and $program -eq "$folder\selkies.exe") `
-        "a rule is for $program in private networks alone"
+    $does = if ($rule.DisplayName -eq 'Selkies') { 'Allow Private' } else { 'Block Public' }
+    Assert ("$($rule.Action) $($rule.Profile)" -eq $does -and $rule.Direction -eq 'Inbound' -and $program -eq "$folder\selkies.exe") `
+        "a rule is for $program alone, and what it does is $does"
 }
 $changes = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
 $others = (Get-Acl $folder).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
@@ -176,7 +177,7 @@ $service = Get-Installed
 Assert-Fields "$folder\selkies-display-agent.exe"
 Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
 Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
-Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
+Assert ((Get-Rules).Count -eq 4) 'the rules are there once after the upgrade'
 Assert (Test-Path $camera) 'and the camera'
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
 # These programs have a version, by which Windows Installer goes and not by the hash
