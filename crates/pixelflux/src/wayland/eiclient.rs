@@ -19,11 +19,12 @@
 //! All socket I/O runs on one thread: it completes the handshake, binds the
 //! seat's capabilities, tracks the devices the server creates, and emits queued
 //! events, waking from a pipe the moment an event is queued so injection does
-//! not wait on a poll tick. Keyboard keys arrive as xkb keycodes under selkies'
-//! managed keymap; the compositor's own keymap (delivered over EIS) is
-//! read-only here, so a key's base keysym is resolved against it and the
-//! modifiers its level needs are synthesized, with a raw-keycode fallback for a
-//! keysym that keymap does not carry.
+//! not wait on a poll tick. The compositor reads every key through its own keymap, which
+//! arrives over EIS with each keyboard, so a key is placed in that keymap once, by the caller,
+//! and sent here as it is: the worker publishes the keymap and the active layout
+//! ([`EiInjector::keymap`], [`crate::wayland::keymap::host_keymap_generation`]) and adds no
+//! modifier of its own. Placed a second time here, a key the caller had already put on its level
+//! would be read at the level of the key it landed on.
 //!
 //! Text is typed as keys too. A character the active layout has goes on its own key; one no
 //! layout has goes on a spare key bound to it in a copy of the compositor's keymap
@@ -38,7 +39,7 @@
 //! clients ahead of the keys sent before it.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::rc::Rc;
@@ -53,7 +54,7 @@ use reis::handshake::ei_handshake_blocking;
 use smithay::input::keyboard::xkb;
 
 use crate::wayland::eikeymap::TextKeymap;
-use crate::wayland::keymap::{KeymapPolicy, compile_keymap, keysym_for_char};
+use crate::wayland::keymap::{compile_keymap, host_keymap_changed, keysym_for_char};
 use crate::wayland::wlclient::wake_pipe;
 
 /// evdev keycodes carry an 8-count offset from xkb keycodes.
@@ -75,6 +76,11 @@ const IDLE_RESET: Duration = Duration::from_secs(60);
 /// How long after a keymap change failed none is asked for, the characters it would bind not
 /// typed meanwhile, so a compositor that refuses does not hold every text for its timeout.
 const KEYMAP_RETRY: Duration = Duration::from_secs(30);
+
+/// The pause before a dead key, after it, and after the key it composes with: some clients put
+/// a dead key and letter sent back to back before the key typed ahead of them. The keys behind
+/// wait it out; the worker and the pointer do not.
+const DEAD_KEY_GAP: Duration = Duration::from_millis(10);
 
 /// The worker's one-shot readiness report to `spawn`: ready once a device bound, else the reason
 /// the session yielded no injector.
@@ -106,11 +112,9 @@ enum Cmd {
         x: i32,
         y: i32,
     },
-    /// A key by xkb keycode, with the base keysym selkies resolved for it (used to place the
-    /// key in the compositor's own keymap), or `None` for a key without one.
+    /// A key by xkb keycode, already placed in the compositor's own keymap by the caller.
     Key {
         xkb_keycode: u32,
-        keysym: Option<u32>,
         pressed: bool,
     },
     /// Text typed as keys, binding what the layout lacks.
@@ -136,7 +140,14 @@ pub(crate) struct EiInjector {
     warned: Arc<AtomicBool>,
     /// Set by the worker once it has ended, its keymap given back.
     finished: Arc<(Mutex<bool>, Condvar)>,
+    /// The compositor's keymap and active layout, as the worker last saw them.
+    keymap: HostKeymap,
 }
+
+/// The keymap of the keyboard that takes the keys and its active layout, which the worker
+/// publishes for whoever places keys before they reach it: the compositor's own, never one
+/// carrying binds of ours where the own one is known.
+type HostKeymap = Arc<Mutex<Option<(String, u32)>>>;
 
 impl EiInjector {
     /// Bring up an injector over an EIS socket (from the portal's `ConnectToEIS`), returning it
@@ -160,9 +171,10 @@ impl EiInjector {
         retry: Duration,
     ) -> Result<Self, String> {
         let texts = setter.is_some();
-        let link = setter.map(KeymapLink::spawn).transpose()?;
         let warned = Arc::new(AtomicBool::new(false));
+        let link = setter.map(KeymapLink::spawn).transpose()?;
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let keymap = HostKeymap::default();
         let stream = std::os::unix::net::UnixStream::from(fd);
         let context = ei::Context::new(stream).map_err(|e| format!("EIS context: {e}"))?;
         let (wake_rd, wake_wr) = wake_pipe()?;
@@ -181,6 +193,7 @@ impl EiInjector {
             retry,
             warned: warned.clone(),
             finished: finished.clone(),
+            keymap: keymap.clone(),
         };
         std::thread::Builder::new()
             .name("pf-host-eis".into())
@@ -200,7 +213,15 @@ impl EiInjector {
             texts,
             warned,
             finished,
+            keymap,
         })
+    }
+
+    /// The compositor's own keymap and active layout, once a keyboard has brought it: what a key
+    /// is placed in before [`Self::key`] sends it, since the compositor reads every keycode
+    /// through it.
+    pub(crate) fn keymap(&self) -> Option<(String, u32)> {
+        self.keymap.lock().unwrap().clone()
     }
 
     pub(crate) fn alive(&self) -> bool {
@@ -283,10 +304,11 @@ impl EiInjector {
         );
     }
 
-    pub(crate) fn key(&self, xkb_keycode: u32, keysym: Option<u32>, pressed: bool) {
+    /// Press or release a key (xkb keycode) as it is: the caller placed it in the compositor's
+    /// keymap ([`Self::keymap`]), so nothing here places it again.
+    pub(crate) fn key(&self, xkb_keycode: u32, pressed: bool) {
         self.push(Cmd::Key {
             xkb_keycode,
-            keysym,
             pressed,
         });
     }
@@ -300,6 +322,14 @@ impl Drop for EiInjector {
         let (lock, cvar) = &*self.finished;
         let done = lock.lock().unwrap();
         let _ = cvar.wait_timeout_while(done, Duration::from_secs(1), |done| !*done);
+    }
+}
+
+/// Withdraw the compositor's keymap once no keyboard of the session takes keys, so that keys
+/// are placed in the seat's keymap again, as the route they take then reads them.
+fn withdraw_keymap(keymap: &HostKeymap) {
+    if keymap.lock().unwrap().take().is_some() {
+        host_keymap_changed();
     }
 }
 
@@ -402,6 +432,7 @@ struct Ends {
     retry: Duration,
     warned: Arc<AtomicBool>,
     finished: Arc<(Mutex<bool>, Condvar)>,
+    keymap: HostKeymap,
 }
 
 /// A keymap change of ours, from the moment it is due until the replacement keyboard is
@@ -448,7 +479,8 @@ struct Device {
     button: Option<ei::Button>,
     scroll: Option<ei::Scroll>,
     keyboard: Option<ei::Keyboard>,
-    keymap: Option<KeymapPolicy>,
+    /// The keymap a keyboard reads its keys through.
+    keymap: Option<String>,
     /// Whether it is the keyboard the keymap change waited for asked for.
     ours: bool,
     /// Whether it has been resumed before: the keys the user holds are pressed on a keyboard
@@ -510,12 +542,11 @@ struct Worker {
     converter: EiEventConverter,
     devices: Vec<Device>,
     last_serial: u32,
-    /// Held modifier evdev keycodes and their press count, so a key that synthesized a modifier
-    /// releases exactly what it added.
-    mod_refs: HashMap<u32, u32>,
-    /// Per xkb keycode, the evdev key and synthesized modifiers its press emitted, replayed on
-    /// release so a mid-stream keymap read cannot desync it.
-    pressed: HashMap<u32, (u32, Vec<u32>)>,
+    /// The evdev keys pressed through here and not yet released.
+    pressed: HashSet<u32>,
+    /// Those released while no keyboard took keys, which the next one releases: Mutter goes on
+    /// counting the keys of a keyboard it removed as down.
+    owed: HashSet<u32>,
     /// Commands taken from the queue, waiting behind a keymap change.
     pending: VecDeque<Cmd>,
     /// The keymap setter's thread, where the compositor's keymap can be set.
@@ -534,6 +565,12 @@ struct Worker {
     /// When each spare key was last pressed.
     sent: HashMap<u32, Instant>,
     warned: Arc<AtomicBool>,
+    /// When the last key that is no modifier went down or up, and how many of the next ones a
+    /// dead key has wait for it.
+    last_tap: Option<Instant>,
+    composing: u8,
+    /// Until when the key at the head of `pending` waits, a [`DEAD_KEY_GAP`].
+    gap_until: Option<Instant>,
     /// Whether the compositor holds a keymap with binds of ours.
     standing: bool,
     /// When the last key or text was taken.
@@ -552,6 +589,9 @@ struct Worker {
     /// The text keymap the desktop holds, binds and all, as of the last keyboard taken: what
     /// [`Worker::text`] goes back to when a change is refused.
     applied: Option<TextKeymap>,
+    /// Where the compositor's own keymap and active layout are published
+    /// ([`EiInjector::keymap`]).
+    keymap: HostKeymap,
 }
 
 impl Worker {
@@ -570,6 +610,7 @@ impl Worker {
             retry,
             warned,
             finished,
+            keymap,
         } = ends;
         let resp = match ei_handshake_blocking(
             &context,
@@ -588,8 +629,8 @@ impl Worker {
             converter: EiEventConverter::new(&context, resp),
             context,
             devices: Vec::new(),
-            mod_refs: HashMap::new(),
-            pressed: HashMap::new(),
+            pressed: HashSet::new(),
+            owed: HashSet::new(),
             pending: VecDeque::new(),
             link,
             text: None,
@@ -599,6 +640,9 @@ impl Worker {
             reported: (0, 0, 0, 0),
             sent: HashMap::new(),
             warned,
+            last_tap: None,
+            composing: 0,
+            gap_until: None,
             standing: false,
             last_key: Instant::now(),
             idle,
@@ -607,6 +651,7 @@ impl Worker {
             retry,
             lifted: None,
             applied: None,
+            keymap,
         };
         let _ = worker.context.flush();
 
@@ -644,6 +689,7 @@ impl Worker {
             }
         }
         alive.store(false, Ordering::Relaxed);
+        withdraw_keymap(&worker.keymap);
         if !reported {
             Self::signal(&ready, Err("EIS session closed before it was ready".into()));
         }
@@ -664,6 +710,10 @@ impl Worker {
                 .map(|(_, at)| *at)
                 .or(c.deadline),
             None => self.standing.then_some(self.last_key + self.idle),
+        };
+        let next = match (next, self.gap_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         next.map_or(-1, |at| {
             let left = at.saturating_duration_since(Instant::now());
@@ -771,19 +821,15 @@ impl Worker {
             EiEvent::DeviceAdded(evt) => {
                 let device = evt.device;
                 let keyboard = device.interface::<ei::Keyboard>().is_some();
-                let keymap = device.keymap().and_then(keymap_policy).filter(|_| keyboard);
-                let ours = keyboard
-                    && device
-                        .keymap()
-                        .and_then(keymap_text)
-                        .is_some_and(|text| self.keyboard_added(text));
+                let text = device.keymap().and_then(keymap_text).filter(|_| keyboard);
+                let ours = text.clone().is_some_and(|text| self.keyboard_added(text));
                 self.devices.push(Device {
                     pointer: device.interface(),
                     pointer_abs: device.interface(),
                     button: device.interface(),
                     scroll: device.interface(),
                     keyboard: device.interface(),
-                    keymap,
+                    keymap: text,
                     regions: device
                         .regions()
                         .iter()
@@ -799,12 +845,17 @@ impl Worker {
             }
             EiEvent::DeviceRemoved(evt) => {
                 self.devices.retain(|d| d.device != *evt.device.device());
+                if !self.has(|d| d.keyboard.is_some()) && !self.changing_keymap() {
+                    withdraw_keymap(&self.keymap);
+                }
+                self.publish_keymap();
             }
             EiEvent::DevicePaused(evt) => {
                 if let Some(d) = self.find_mut(&evt.device) {
                     d.resumed = false;
                     d.emulating = false;
                 }
+                self.publish_keymap();
             }
             EiEvent::DeviceResumed(evt) => {
                 self.last_serial = evt.serial;
@@ -824,12 +875,17 @@ impl Worker {
                     d.ours = false;
                     self.keyboard_resumed();
                 }
+                self.publish_keymap();
+                if keyboard {
+                    self.release_owed(i);
+                }
                 if first && keyboard {
                     self.press_held(i);
                 }
             }
             EiEvent::KeyboardModifiers(evt) => {
                 self.last_serial = evt.serial;
+                self.publish_layout(evt.group);
                 self.layout = evt.group;
                 self.reported = (evt.depressed, evt.latched, evt.locked, evt.group);
                 if let Some(state) = self.mirror.as_mut() {
@@ -858,13 +914,102 @@ impl Worker {
             self.last_key = Instant::now();
         }
         self.pending.extend(taken);
-        while self.cycle.is_none() {
-            let Some(cmd) = self.pending.pop_front() else {
+        self.gap_until = None;
+        while self.cycle.is_none()
+            && let Some(cmd) = self.pending.front()
+        {
+            if let Some(at) = self.due(cmd).filter(|at| Instant::now() < *at) {
+                self.gap_until = Some(at);
+                self.move_past_keys();
                 break;
-            };
+            }
+            let cmd = self.pending.pop_front().expect("the head just seen");
             self.emit(cmd);
         }
         let _ = self.context.flush();
+    }
+
+    /// When `cmd` may go: a dead key, the key it composes with, and the one after that each a
+    /// [`DEAD_KEY_GAP`] after the key before, any other at once. A modifier around them neither
+    /// waits nor counts.
+    fn due(&self, cmd: &Cmd) -> Option<Instant> {
+        let waits = match cmd {
+            Cmd::Key {
+                xkb_keycode,
+                pressed: true,
+            } => {
+                let sym = self.keysym(*xkb_keycode);
+                !is_modifier(sym) && (self.composing > 0 || is_dead(sym))
+            }
+            Cmd::Text(_) => self.composing > 0,
+            _ => false,
+        };
+        self.last_tap.filter(|_| waits).map(|at| at + DEAD_KEY_GAP)
+    }
+
+    /// Move the pointer as asked behind keys that wait out a gap, up to the next button or
+    /// scroll, which belong where the pointer is by then: typing never holds up a game's aim.
+    fn move_past_keys(&mut self) {
+        let mut at = 0;
+        while let Some(cmd) = self.pending.get(at) {
+            match cmd {
+                Cmd::MotionAbsolute { .. } | Cmd::MotionRelative { .. } => {
+                    let motion = self.pending.remove(at).expect("the command just seen");
+                    self.emit(motion);
+                }
+                Cmd::Key { .. } | Cmd::Text(_) => at += 1,
+                Cmd::Button { .. } | Cmd::Scroll { .. } | Cmd::ScrollDiscrete { .. } => break,
+            }
+        }
+    }
+
+    /// The keysym the host's keyboard gives xkb keycode `code` in its present state, 0 without
+    /// a keymap.
+    fn keysym(&self, code: u32) -> u32 {
+        self.mirror.as_ref().map_or(0, |state| {
+            state.key_get_one_sym(xkb::Keycode::new(code)).raw()
+        })
+    }
+
+    /// Whether a keymap change of ours is asked for and not yet answered: the compositor
+    /// removes the keyboard it replaces before it adds the new one, and the keymap it carries
+    /// stays the user's, binds of ours only adding to it, so that gap withdraws nothing.
+    fn changing_keymap(&self) -> bool {
+        self.cycle.as_ref().is_some_and(|c| c.deadline.is_some())
+    }
+
+    /// Publish the keymap of the keyboard keys go to ([`EiInjector::keymap`]). One carrying binds
+    /// of ours only adds to the user's own, so that stays where it is known; where a session that
+    /// died left its binds and the user's own has yet to come, it is what the keys are read
+    /// through all the same.
+    fn publish_keymap(&self) {
+        let Some(text) = self
+            .ready_index(|d| d.keyboard.is_some())
+            .and_then(|i| self.devices[i].keymap.as_deref())
+        else {
+            return;
+        };
+        let mut keymap = self.keymap.lock().unwrap();
+        if keymap.is_some() && crate::wayland::eikeymap::marked(text) {
+            return;
+        }
+        if keymap.as_ref().is_some_and(|(old, _)| old == text) {
+            return;
+        }
+        *keymap = Some((text.to_string(), self.layout));
+        drop(keymap);
+        host_keymap_changed();
+    }
+
+    /// Publish `layout` as the compositor's active one, once it has a keymap.
+    fn publish_layout(&self, layout: u32) {
+        let mut keymap = self.keymap.lock().unwrap();
+        match keymap.as_mut() {
+            Some((_, active)) if *active != layout => *active = layout,
+            _ => return,
+        }
+        drop(keymap);
+        host_keymap_changed();
     }
 
     /// A keyboard with keymap `text` was added; whether it is the one the keymap change waited
@@ -876,15 +1021,15 @@ impl Worker {
     /// other is the user's own, a layout switch among them, and the binds are made again over
     /// it.
     fn keyboard_added(&mut self, text: String) -> bool {
-        if self.link.is_none() {
-            return false;
-        }
         self.mirror = compile_keymap(&text).map(|keymap| {
             let mut state = xkb::State::new(&keymap);
             let (dep, lat, lock, group) = self.reported;
             state.update_mask(dep, lat, lock, 0, 0, group);
             state
         });
+        if self.link.is_none() {
+            return false;
+        }
         let marked = crate::wayland::eikeymap::marked(&text);
         if let Some(cycle) = self.cycle.as_ref().filter(|c| c.deadline.is_some()) {
             if cycle.want.is_empty() && !marked {
@@ -946,14 +1091,8 @@ impl Worker {
         let Some(i) = self.ready_index(|d| d.keyboard.is_some()) else {
             return;
         };
-        let mut keys: Vec<u32> = self
-            .mod_refs
-            .keys()
-            .copied()
-            .chain(self.pressed.values().map(|(evdev, _)| *evdev))
-            .collect();
+        let mut keys: Vec<u32> = self.pressed.iter().copied().collect();
         keys.sort_unstable();
-        keys.dedup();
         if keys.is_empty() {
             return;
         }
@@ -974,24 +1113,9 @@ impl Worker {
                 )
             })
         };
-        let dropped: Vec<u32> = self
-            .pressed
-            .iter()
-            .filter(|(_, (evdev, _))| !modifier(*evdev))
-            .map(|(code, _)| *code)
-            .collect();
-        for code in dropped {
-            let (_, mods) = self.pressed.remove(&code).unwrap();
-            for m in mods {
-                match self.mod_refs.get(&m).copied().unwrap_or(0) {
-                    0 | 1 => {
-                        self.mod_refs.remove(&m);
-                    }
-                    n => {
-                        self.mod_refs.insert(m, n - 1);
-                    }
-                }
-            }
+        let dropped: Vec<u32> = keys.into_iter().filter(|&evdev| !modifier(evdev)).collect();
+        for evdev in dropped {
+            self.pressed.remove(&evdev);
         }
     }
 
@@ -1031,6 +1155,21 @@ impl Worker {
         self.frame(index);
     }
 
+    /// Release on keyboard `index`, just resumed, the keys the user let go while none was there.
+    fn release_owed(&mut self, index: usize) {
+        if self.owed.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.owed);
+        self.start(index);
+        let kbd = self.devices[index].keyboard.clone().unwrap();
+        for key in keys {
+            kbd.key(key, key_state(false));
+            self.mirror_key(key, false);
+        }
+        self.frame(index);
+    }
+
     /// The evdev keys the user holds that act while held, Shift, Control, Alt, Super, and
     /// AltGr, read through the mirror's keymap; none without one.
     fn held_modifiers(&self) -> Vec<u32> {
@@ -1038,10 +1177,9 @@ impl Worker {
             return Vec::new();
         };
         let mut keys: Vec<u32> = self
-            .mod_refs
-            .keys()
+            .pressed
+            .iter()
             .copied()
-            .chain(self.pressed.values().map(|(evdev, _)| *evdev))
             .filter(|&evdev| {
                 acts_while_held(
                     state
@@ -1308,7 +1446,6 @@ impl Worker {
         let added: Vec<u32> = mods
             .iter()
             .map(|m| m.saturating_sub(EVDEV_OFFSET))
-            .filter(|m| !self.mod_refs.contains_key(m))
             .collect();
         let evdev = code.saturating_sub(EVDEV_OFFSET);
         let steps = added
@@ -1327,6 +1464,7 @@ impl Worker {
     fn emit(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Text(text) => {
+                self.composing = 0;
                 if let Some(rest) = self.emit_text(&text) {
                     self.pending.push_front(Cmd::Text(rest));
                 }
@@ -1404,76 +1542,43 @@ impl Worker {
             }
             Cmd::Key {
                 xkb_keycode,
-                keysym,
                 pressed,
-            } => self.emit_key(xkb_keycode, keysym, pressed),
+            } => self.emit_key(xkb_keycode, pressed),
         }
     }
 
-    fn emit_key(&mut self, xkb_keycode: u32, keysym: Option<u32>, pressed: bool) {
+    /// Send a key as it is, a release only for a key pressed through here: one
+    /// [`Worker::lift_held`] released already stays released. With no keyboard to send it on a
+    /// press is lost, and a release is owed to the next.
+    fn emit_key(&mut self, xkb_keycode: u32, pressed: bool) {
+        let evdev = xkb_keycode.saturating_sub(EVDEV_OFFSET);
         let Some(i) = self.ready_index(|d| d.keyboard.is_some()) else {
+            if !pressed && self.pressed.remove(&evdev) {
+                self.owed.insert(evdev);
+            }
             return;
         };
-        self.start(i);
-        let mut sent = Vec::new();
         if pressed {
-            let (evdev, mods) = self.resolve_key(i, xkb_keycode, keysym);
-            for &m in &mods {
-                if *self.mod_refs.entry(m).or_insert(0) == 0 {
-                    sent.push((m, true));
-                }
-                *self.mod_refs.get_mut(&m).unwrap() += 1;
-            }
-            sent.push((evdev, true));
-            self.pressed.insert(xkb_keycode, (evdev, mods));
-        } else if let Some((evdev, mods)) = self.pressed.remove(&xkb_keycode) {
-            sent.push((evdev, false));
-            for m in mods.into_iter().rev() {
-                let count = self
-                    .mod_refs
-                    .get(&m)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(1);
-                if count == 0 {
-                    self.mod_refs.remove(&m);
-                    sent.push((m, false));
+            self.pressed.insert(evdev);
+        } else if !self.pressed.remove(&evdev) {
+            return;
+        }
+        let sym = self.keysym(xkb_keycode);
+        if !is_modifier(sym) {
+            self.last_tap = Some(Instant::now());
+            if pressed {
+                self.composing = if is_dead(sym) {
+                    2
                 } else {
-                    self.mod_refs.insert(m, count);
-                }
+                    self.composing.saturating_sub(1)
+                };
             }
         }
+        self.start(i);
         let kbd = self.devices[i].keyboard.clone().unwrap();
-        for (key, down) in sent {
-            kbd.key(key, key_state(down));
-            self.mirror_key(key, down);
-        }
+        kbd.key(evdev, key_state(pressed));
+        self.mirror_key(evdev, pressed);
         self.frame(i);
-    }
-
-    /// The evdev keycode and modifier evdev keycodes to press this key with: its base keysym
-    /// placed in the compositor's own keymap where that keymap carries it, else the raw keycode.
-    fn resolve_key(&self, index: usize, xkb_keycode: u32, keysym: Option<u32>) -> (u32, Vec<u32>) {
-        let raw = xkb_keycode.saturating_sub(EVDEV_OFFSET);
-        let (Some(sym), Some(policy)) = (keysym, self.devices[index].keymap.as_ref()) else {
-            return (raw, Vec::new());
-        };
-        match policy.resolve(sym) {
-            Some((kc, level)) => {
-                let mut mods = Vec::new();
-                if level & 1 != 0 {
-                    mods.push(policy_shift(policy));
-                }
-                if level & 2 != 0 {
-                    mods.push(policy_altgr(policy));
-                }
-                (
-                    kc.saturating_sub(EVDEV_OFFSET),
-                    mods.into_iter().flatten().collect(),
-                )
-            }
-            None => (raw, Vec::new()),
-        }
     }
 
     /// The lowest-indexed resumed device matching `want`.
@@ -1497,20 +1602,6 @@ impl Worker {
     }
 }
 
-/// The Shift keycode of a keymap, as an evdev code, if it carries one.
-fn policy_shift(policy: &KeymapPolicy) -> Option<u32> {
-    policy
-        .resolve(0xffe1)
-        .map(|(kc, _)| kc.saturating_sub(EVDEV_OFFSET))
-}
-
-/// The ISO_Level3_Shift (AltGr) keycode of a keymap, as an evdev code, if it carries one.
-fn policy_altgr(policy: &KeymapPolicy) -> Option<u32> {
-    policy
-        .resolve(0xfe03)
-        .map(|(kc, _)| kc.saturating_sub(EVDEV_OFFSET))
-}
-
 /// The compositor's keymap as text. The mmap is read once, and the text ends at its first NUL
 /// or at the size EIS gives, whichever comes first: a server may count a terminating NUL in that
 /// size or send none, as Mutter does.
@@ -1523,19 +1614,6 @@ fn keymap_text(keymap: &reis::event::Keymap) -> Option<String> {
     };
     let end = map.iter().position(|&b| b == 0).unwrap_or(map.len());
     std::str::from_utf8(&map[..end]).ok().map(str::to_string)
-}
-
-/// Compile the compositor's keymap ([`keymap_text`]) into a resolver over its base layout; a
-/// keymap that does not compile leaves keys to the raw-keycode path.
-fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
-    policy_from_text(&keymap_text(keymap)?)
-}
-
-/// A base-layout resolver over keymap text, or `None` when it does not compile.
-fn policy_from_text(text: &str) -> Option<KeymapPolicy> {
-    compile_keymap(text)?;
-    let mut policy = KeymapPolicy::empty();
-    policy.rebuild_base(text.to_string()).then_some(policy)
 }
 
 fn now_micros() -> u64 {
@@ -1558,6 +1636,16 @@ fn button_state(pressed: bool) -> ei::button::ButtonState {
 /// latch keys, which a second press would toggle.
 fn acts_while_held(sym: u32) -> bool {
     matches!(sym, 0xffe1..=0xffe4 | 0xffe7..=0xffee | 0xfe03 | 0xfe11 | 0xff7e)
+}
+
+/// Whether keysym `sym` is a modifier key, a lock or latch one among them.
+fn is_modifier(sym: u32) -> bool {
+    acts_while_held(sym) || matches!(sym, 0xffe5 | 0xffe6 | 0xff7f | 0xfe01..=0xfe13)
+}
+
+/// Whether keysym `sym` is a dead key, which types with the key after it.
+fn is_dead(sym: u32) -> bool {
+    matches!(sym, 0xfe50..=0xfe93)
 }
 
 fn key_state(pressed: bool) -> ei::keyboard::KeyState {
@@ -1621,36 +1709,11 @@ mod tests {
         assert!(!holds(&far, 0.0, 0.0));
     }
 
-    /// A base keysym present in the compositor keymap resolves to that keymap's keycode with the
-    /// modifiers its level needs; a Shift-level glyph carries the keymap's own Shift keycode, and
-    /// a keysym the keymap lacks leaves the raw keycode untouched.
-    #[test]
-    fn keyboard_resolves_against_the_host_keymap() {
-        let text = compile_rmlvo("", "", "us", "", "").expect("us keymap");
-        let policy = policy_from_text(&text).expect("policy");
-        // 'a' sits at level 0 on AD01's neighbor; take it from the keymap itself.
-        let (a_kc, a_level) = policy.resolve(0x61).expect("a resolves");
-        assert_eq!(a_level, 0, "lowercase is unshifted");
-        // 'A' is the same key one level up, so it needs Shift.
-        let (upper_kc, upper_level) = policy.resolve(0x41).expect("A resolves");
-        assert_eq!(upper_kc, a_kc, "same physical key");
-        assert_eq!(upper_level & 1, 1, "uppercase needs Shift");
-        // The keymap carries a Shift keycode, returned as an evdev code (xkb - 8).
-        let shift = policy_shift(&policy).expect("shift keycode");
-        assert!(shift >= 1, "a real evdev keycode");
-        // A keysym US cannot type has no base hit.
-        assert_eq!(
-            policy.resolve(0x0439),
-            None,
-            "Cyrillic short-i absent from us"
-        );
-    }
-
     /// The keymap as EIS hands it over: a fd and a size. Mutter 50.1 sends exactly the keymap
     /// text, with no terminating NUL in `size` bytes, and a server may also count one in. Both
-    /// must give a policy.
+    /// must give the keymap.
     #[test]
-    fn keymap_policy_reads_the_eis_keymap_with_or_without_a_nul() {
+    fn the_eis_keymap_is_read_with_or_without_a_nul() {
         let text = compile_rmlvo("", "", "us", "", "").expect("us keymap");
         let mut terminated = text.clone().into_bytes();
         terminated.push(0);
@@ -1661,9 +1724,11 @@ mod tests {
                 type_: ei::keyboard::KeymapType::Xkb,
             };
             let nul = bytes.last() == Some(&0);
-            let policy = keymap_policy(&keymap)
-                .unwrap_or_else(|| panic!("no policy from a keymap with NUL = {nul}"));
-            assert!(policy.resolve(0x61).is_some(), "'a' resolves (NUL = {nul})");
+            assert_eq!(
+                keymap_text(&keymap).as_deref(),
+                Some(text.as_str()),
+                "NUL = {nul}"
+            );
         }
     }
 
@@ -1778,6 +1843,14 @@ mod tests {
     #[derive(Default)]
     struct Mutter {
         typed: String,
+        /// The keysym of each key pressed, as the keyboard's keymap reads it at its layout: a
+        /// dead key types no text, so only this shows it.
+        syms: Vec<u32>,
+        /// When each of those came.
+        at: Vec<Instant>,
+        /// Each pointer event, how far right it moved or 0 for a button, and how many keys had
+        /// been pressed by then.
+        pointer: Vec<(f32, usize)>,
         sets: Vec<(Option<String>, u32)>,
         /// How many keymap changes have been carried out, the keyboard asked for added.
         carried: usize,
@@ -1794,6 +1867,10 @@ mod tests {
     enum Ctl {
         Set(Option<String>, u32, mpsc::Sender<Result<(), String>>),
         Switch(String, u32, mpsc::Sender<()>),
+        /// The keyboard removed, and none in its place until a switch.
+        Unplug(mpsc::Sender<()>),
+        /// Another keyboard beside the one there is.
+        Beside(String, mpsc::Sender<()>),
         /// The EIS connection closed, as when the session ends.
         Close,
     }
@@ -1857,11 +1934,21 @@ mod tests {
 
     impl FakeMutter {
         fn start(keymap: &str, layout: u32) -> Self {
+            Self::started(keymap, layout, true)
+        }
+
+        /// Mutter 46 to 49 as 46.2 behaves (measured): no `SetKeymap`, and no modifiers or
+        /// layout reported to an EIS client.
+        fn start_46(keymap: &str) -> Self {
+            Self::started(keymap, 0, false)
+        }
+
+        fn started(keymap: &str, layout: u32, reports: bool) -> Self {
             let (server, client) = UnixStream::pair().unwrap();
             let seen = Arc::new(Mutex::new(Mutter::default()));
             let (ctl, rx) = mpsc::channel();
             let (base, out) = (keymap.to_string(), seen.clone());
-            std::thread::spawn(move || fake_mutter(server, base, layout, out, rx));
+            std::thread::spawn(move || fake_mutter(server, base, layout, reports, out, rx));
             Self {
                 seen,
                 ctl,
@@ -1903,6 +1990,13 @@ mod tests {
                 .expect("injector binds the keyboard")
         }
 
+        /// An injector with no `SetKeymap` to call, as on Mutter 46 to 49.
+        fn injector_without_setter(&mut self) -> EiInjector {
+            let fd = self.client.take().unwrap();
+            EiInjector::spawn_tuned(fd, None, IDLE_RESET, PATIENCE, KEYMAP_RETRY)
+                .expect("injector binds the keyboard")
+        }
+
         /// Switch the keyboard to `keymap` on `layout`, as a user switching layouts does, and
         /// return once the new keyboard is on the socket: the worker reads it before whatever
         /// it is sent next.
@@ -1931,6 +2025,16 @@ mod tests {
             self.seen.lock().unwrap().typed.clone()
         }
 
+        /// Wait for the keyboards to have pressed `want`, keysym by keysym; what they pressed.
+        fn wait_syms(&self, want: &[u32]) -> Vec<u32> {
+            let deadline = std::time::Instant::now() + PATIENCE;
+            let syms = || self.seen.lock().unwrap().syms.clone();
+            while syms() != want && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            syms()
+        }
+
         fn sets(&self) -> Vec<(Option<String>, u32)> {
             self.seen.lock().unwrap().sets.clone()
         }
@@ -1950,6 +2054,7 @@ mod tests {
         sock: UnixStream,
         mut base: String,
         mut layout: u32,
+        reports: bool,
         seen: Arc<Mutex<Mutter>>,
         ctl: mpsc::Receiver<Ctl>,
     ) {
@@ -1969,7 +2074,10 @@ mod tests {
         };
         let mut converter = EisRequestConverter::new(&ctx, resp, 1);
         let handle = converter.handle().clone();
-        let seat = handle.add_seat(Some("test"), DeviceCapability::Keyboard.into());
+        let seat = handle.add_seat(
+            Some("test"),
+            DeviceCapability::Keyboard | DeviceCapability::Pointer | DeviceCapability::Button,
+        );
         let _ = handle.flush();
         let add = |text: &str, layout: u32| {
             let written = compile_keymap(text)
@@ -1991,7 +2099,7 @@ mod tests {
                 },
             );
             device.resumed();
-            if let Some(kbd) = device.interface::<eis::Keyboard>() {
+            if let Some(kbd) = device.interface::<eis::Keyboard>().filter(|_| reports) {
                 handle.with_next_serial(|serial| kbd.modifiers(serial, 0, 0, 0, layout));
             }
             let _ = handle.flush();
@@ -2000,6 +2108,8 @@ mod tests {
             (device, state)
         };
         let mut keyboard: Option<(reis::request::Device, xkb::State)> = None;
+        let mut beside = Vec::new();
+        let mut mice = Vec::new();
         let mut seat_down: HashMap<u32, u32> = HashMap::new();
         loop {
             match ctl.recv_timeout(Duration::from_millis(5)) {
@@ -2041,6 +2151,17 @@ mod tests {
                     base = text;
                     let _ = done.send(());
                 }
+                Ok(Ctl::Unplug(done)) => {
+                    if let Some((device, _)) = keyboard.take() {
+                        device.remove();
+                        let _ = handle.flush();
+                    }
+                    let _ = done.send(());
+                }
+                Ok(Ctl::Beside(text, done)) => {
+                    beside.push(add(&text, 0));
+                    let _ = done.send(());
+                }
                 Ok(Ctl::Close) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -2064,7 +2185,25 @@ mod tests {
             while let Some(req) = converter.next_request() {
                 match req {
                     EisRequest::Bind(_) if keyboard.is_none() => {
+                        let mouse = seat.add_device(
+                            Some("virtual pointer"),
+                            eis::device::DeviceType::Virtual,
+                            DeviceCapability::Pointer | DeviceCapability::Button,
+                            |_| {},
+                        );
+                        mouse.resumed();
+                        mice.push(mouse);
                         keyboard = Some(add(&base, layout));
+                    }
+                    EisRequest::PointerMotion(m) => {
+                        let mut out = seen.lock().unwrap();
+                        let keys = out.syms.len();
+                        out.pointer.push((m.dx, keys));
+                    }
+                    EisRequest::Button(_) => {
+                        let mut out = seen.lock().unwrap();
+                        let keys = out.syms.len();
+                        out.pointer.push((0.0, keys));
                     }
                     EisRequest::KeyboardKey(k) => {
                         let mut out = seen.lock().unwrap();
@@ -2087,6 +2226,8 @@ mod tests {
                             continue;
                         }
                         let changed = if press {
+                            out.syms.push(state.key_get_one_sym(code).raw());
+                            out.at.push(Instant::now());
                             let text = state.key_get_utf8(code);
                             if !text.chars().any(char::is_control) {
                                 out.typed.push_str(&text);
@@ -2096,6 +2237,7 @@ mod tests {
                             state.update_key(code, xkb::KeyDirection::Up)
                         };
                         if changed != 0
+                            && reports
                             && let Some(kbd) = device.interface::<eis::Keyboard>()
                         {
                             let mods = |c| state.serialize_mods(c);
@@ -2130,11 +2272,11 @@ mod tests {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
         let injector = mutter.injector();
         assert!(injector.types_text());
-        injector.key(53, None, true);
-        injector.key(53, None, false);
+        injector.key(53, true);
+        injector.key(53, false);
         injector.type_text("aé🤷\u{200d}♂\u{fe0f}b");
-        injector.key(29, None, true);
-        injector.key(29, None, false);
+        injector.key(29, true);
+        injector.key(29, false);
         assert_eq!(
             mutter.wait_typed("xaé🤷\u{200d}♂\u{fe0f}by"),
             "xaé🤷\u{200d}♂\u{fe0f}by"
@@ -2203,8 +2345,8 @@ mod tests {
         let sets = mutter.wait_reset();
         assert_eq!(sets.len(), 2);
         assert_eq!(sets[1], (None, 0));
-        injector.key(53, None, true);
-        injector.key(53, None, false);
+        injector.key(53, true);
+        injector.key(53, false);
         assert_eq!(mutter.wait_typed("éx"), "éx");
     }
 
@@ -2238,8 +2380,8 @@ mod tests {
         mutter.refuse.store(true, Ordering::Relaxed);
         let injector = mutter.injector();
         injector.type_text("aéb");
-        injector.key(53, None, true);
-        injector.key(53, None, false);
+        injector.key(53, true);
+        injector.key(53, false);
         assert_eq!(mutter.wait_typed("abx"), "abx");
         injector.type_text("éc");
         assert_eq!(mutter.wait_typed("abxc"), "abxc");
@@ -2261,8 +2403,8 @@ mod tests {
         mutter.seen.lock().unwrap().delay_ms = 0;
         // The worker reads the socket before it sends a key: once the key is typed, it has
         // seen the keyboard the late change added.
-        injector.key(53, None, true);
-        injector.key(53, None, false);
+        injector.key(53, true);
+        injector.key(53, false);
         assert!(mutter.wait_typed("x").ends_with('x'));
         drop(injector);
         assert_eq!(mutter.wait_reset().last(), Some(&(None, 0)));
@@ -2292,21 +2434,227 @@ mod tests {
         assert_eq!(mutter.wait_typed("a b"), "a b");
     }
 
+    /// The keycodes that spell é on a German keyboard, its acute and its e, tapped `times`
+    /// times.
+    fn german_e_acute(injector: &EiInjector, times: usize) {
+        for _ in 0..times {
+            for code in [21, 26] {
+                injector.key(code, true);
+                injector.key(code, false);
+            }
+        }
+    }
+
+    /// A dead key, the letter it composes with, and the key after them go out each a gap after
+    /// the key before, whoever placed them, and with no modifier reported by the desktop: some
+    /// clients put a pair sent back to back before the key typed ahead of it. Other keys go at
+    /// once.
+    #[test]
+    fn a_dead_key_and_its_letter_keep_a_gap_and_other_keys_do_not() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        let tap = |code| {
+            injector.key(code, true);
+            injector.key(code, false);
+        };
+        tap(33);
+        german_e_acute(&injector, 1);
+        injector.key(50, true);
+        tap(33);
+        injector.key(50, false);
+        tap(33);
+        tap(33);
+        let want = [0x70, 0xfe51, 0x65, 0xffe1, 0x50, 0x70, 0x70];
+        assert_eq!(mutter.wait_syms(&want), want);
+        let at = mutter.seen.lock().unwrap().at.clone();
+        let gap = |a: usize, b: usize| at[b] - at[a];
+        for (a, b) in [(0, 1), (1, 2), (2, 4)] {
+            assert!(
+                gap(a, b) >= Duration::from_millis(5),
+                "{a} to {b}: {:?}",
+                gap(a, b)
+            );
+        }
+        assert!(gap(4, 6) < DEAD_KEY_GAP * 2, "{:?}", gap(4, 6));
+    }
+
+    /// The gaps of a long run of accented letters hold the keys behind, not the pointer: motion
+    /// sent after it arrives while it is still being typed, and the click after the run comes
+    /// after its last key.
+    #[test]
+    fn typing_dead_keys_does_not_hold_up_the_pointer() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        german_e_acute(&injector, 30);
+        injector.pointer_motion(3.0, 0.0);
+        injector.pointer_button(0x110, true);
+        injector.pointer_motion(4.0, 0.0);
+        let seen = || mutter.seen.lock().unwrap().pointer.clone();
+        until(|| seen().len() == 3);
+        let seen = seen();
+        let [(moved, by_then), (clicked, keys), (after, _)] = seen.as_slice() else {
+            panic!("{seen:?}");
+        };
+        assert_eq!((*moved, *clicked, *after), (3.0, 0.0, 4.0));
+        assert!(*by_then < 10, "moved after {by_then} of the keys");
+        assert_eq!(*keys, 60, "the click after the keys before it");
+    }
+
+    /// The gaps hold the keys, not the worker: a session that ends in the middle of a long run
+    /// of dead pairs has its worker finished by the time the injector is dropped, well inside
+    /// the second the drop waits for it.
+    #[test]
+    fn a_session_ends_in_the_middle_of_dead_pairs() {
+        let mut mutter = FakeMutter::start_46(&rmlvo("de"));
+        let injector = mutter.injector_without_setter();
+        german_e_acute(&injector, 60);
+        until(|| mutter.seen.lock().unwrap().syms.len() >= 2);
+        assert_eq!(mutter.seen.lock().unwrap().syms[..2], [0xfe51, 0x65]);
+        let finished = injector.finished.clone();
+        drop(injector);
+        assert!(
+            *finished.0.lock().unwrap(),
+            "the worker was still typing when the session ended"
+        );
+    }
+
     /// Text comes out as sent whatever the user has locked or holds: Caps Lock does not raise
     /// it, and a held Shift does not either.
     #[test]
     fn locked_and_held_modifiers_leave_text_as_sent() {
         let mut mutter = FakeMutter::start(&rmlvo("de"), 0);
         let injector = mutter.injector();
-        injector.key(66, None, true);
-        injector.key(66, None, false);
+        injector.key(66, true);
+        injector.key(66, false);
         injector.type_text("äÖ");
-        injector.key(66, None, true);
-        injector.key(66, None, false);
-        injector.key(50, None, true);
+        injector.key(66, true);
+        injector.key(66, false);
+        injector.key(50, true);
         injector.type_text("äÖ");
-        injector.key(50, None, false);
+        injector.key(50, false);
         assert_eq!(mutter.wait_typed("äÖäÖ"), "äÖäÖ");
+    }
+
+    /// A key goes to the compositor as it is sent, read through the compositor's own keymap with
+    /// no modifier added: AE09 is ç on a French keyboard, and with AltGr held ^.
+    #[test]
+    fn a_key_reaches_the_compositor_on_its_own_keycode_with_nothing_added() {
+        let mut mutter = FakeMutter::start(&rmlvo("fr"), 0);
+        let injector = mutter.injector();
+        injector.key(18, true);
+        injector.key(18, false);
+        injector.key(108, true);
+        injector.key(18, true);
+        injector.key(18, false);
+        injector.key(108, false);
+        assert_eq!(mutter.wait_typed("ç^"), "ç^");
+    }
+
+    /// Wait, five seconds at most, for `done` to hold.
+    fn until(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The compositor's keymap and layout are published for whoever places keys, and each
+    /// change of either moves the generation: a keymap carrying binds of ours is not the
+    /// user's and is never published.
+    #[test]
+    fn the_users_keymap_and_layout_are_published_and_binds_of_ours_are_not() {
+        let mut mutter = FakeMutter::start(&rmlvo("fr"), 0);
+        let injector = mutter.injector();
+        let (text, layout) = injector.keymap().expect("the keymap of the first keyboard");
+        assert_eq!(layout, 0);
+        assert!(!crate::wayland::eikeymap::marked(&text));
+        let before = crate::wayland::keymap::host_keymap_generation();
+        injector.type_text("€日");
+        assert_eq!(mutter.wait_typed("€日"), "€日");
+        assert_eq!(injector.keymap().map(|(t, _)| t), Some(text.clone()));
+        mutter.switch(&rmlvo("us,fr"), 1);
+        until(|| injector.keymap().is_some_and(|(t, l)| t != text && l == 1));
+        let (switched, layout) = injector.keymap().expect("the switched keymap");
+        assert_eq!(layout, 1);
+        assert_ne!(switched, text);
+        assert!(crate::wayland::keymap::host_keymap_generation() > before);
+    }
+
+    /// The keymap published is the one of the keyboard the keys go to, whichever others come.
+    #[test]
+    fn a_second_keyboard_does_not_change_where_keys_are_placed() {
+        let mut mutter = FakeMutter::start(&rmlvo("fr"), 0);
+        let injector = mutter.injector();
+        let first = injector.keymap().expect("the keymap of the first keyboard");
+        let (done, added) = mpsc::channel();
+        mutter.ctl.send(Ctl::Beside(rmlvo("us"), done)).unwrap();
+        added.recv_timeout(PATIENCE).unwrap();
+        injector.key(18, true);
+        injector.key(18, false);
+        assert_eq!(mutter.wait_typed("ç"), "ç");
+        assert_eq!(injector.keymap(), Some(first));
+    }
+
+    /// A session that starts on the binds of one that died places its first keys through them,
+    /// and in the user's own keymap once that is back.
+    #[test]
+    fn binds_left_by_a_session_that_died_are_what_keys_are_read_through_until_they_go() {
+        let mut left = TextKeymap::new(rmlvo("fr")).unwrap();
+        left.bind(&[0x0100_65e5]);
+        let mut mutter = FakeMutter::start(&left.text(), 0);
+        let injector = mutter.injector();
+        assert!(injector.keymap().is_some());
+        mutter.switch(&rmlvo("fr"), 0);
+        let own = || {
+            injector
+                .keymap()
+                .is_some_and(|(text, _)| !crate::wayland::eikeymap::marked(&text))
+        };
+        until(own);
+        assert!(own());
+    }
+
+    /// A key let go while the desktop has no keyboard of ours is let go on the next one, where
+    /// Mutter still counts it as down, and is not pressed there again.
+    #[test]
+    fn a_shift_let_go_while_no_keyboard_is_there_does_not_stay_down() {
+        let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
+        let injector = mutter.injector();
+        let tap = |code| {
+            injector.key(code, true);
+            injector.key(code, false);
+        };
+        injector.key(50, true);
+        tap(53);
+        assert_eq!(mutter.wait_typed("X"), "X");
+        let (done, gone) = mpsc::channel();
+        mutter.ctl.send(Ctl::Unplug(done)).unwrap();
+        gone.recv_timeout(PATIENCE).unwrap();
+        until(|| injector.keymap().is_none());
+        injector.key(50, false);
+        std::thread::sleep(Duration::from_millis(50));
+        mutter.switch(&rmlvo("us"), 0);
+        until(|| injector.keymap().is_some());
+        tap(53);
+        injector.key(50, true);
+        tap(29);
+        injector.key(50, false);
+        assert_eq!(mutter.wait_typed("XxY"), "XxY");
+    }
+
+    /// Once the session that took keys ends, its keymap is withdrawn and the generation moves,
+    /// so keys are placed in the seat's keymap again.
+    #[test]
+    fn the_keymap_is_withdrawn_once_the_session_ends() {
+        let mut mutter = FakeMutter::start(&rmlvo("fr"), 0);
+        let injector = mutter.injector();
+        let keymap = injector.keymap.clone();
+        assert!(keymap.lock().unwrap().is_some());
+        let before = crate::wayland::keymap::host_keymap_generation();
+        mutter.ctl.send(Ctl::Close).unwrap();
+        until(|| keymap.lock().unwrap().is_none());
+        assert!(keymap.lock().unwrap().is_none(), "the keymap is withdrawn");
+        assert!(crate::wayland::keymap::host_keymap_generation() > before);
     }
 
     /// A key the user holds when a keymap change replaces the keyboard is still held on the new
@@ -2317,17 +2665,17 @@ mod tests {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
         let injector = mutter.injector();
         let tap = |code| {
-            injector.key(code, None, true);
-            injector.key(code, None, false);
+            injector.key(code, true);
+            injector.key(code, false);
         };
-        injector.key(50, None, true);
+        injector.key(50, true);
         injector.type_text("é");
         tap(53);
-        injector.key(50, None, false);
+        injector.key(50, false);
         tap(29);
-        injector.key(50, None, true);
+        injector.key(50, true);
         tap(53);
-        injector.key(50, None, false);
+        injector.key(50, false);
         assert_eq!(mutter.wait_typed("éXyX"), "éXyX");
     }
 
@@ -2337,11 +2685,11 @@ mod tests {
     fn a_letter_held_across_a_keymap_change_is_typed_once() {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
         let injector = mutter.injector();
-        injector.key(38, None, true);
+        injector.key(38, true);
         injector.type_text("é");
-        injector.key(38, None, false);
-        injector.key(29, None, true);
-        injector.key(29, None, false);
+        injector.key(38, false);
+        injector.key(29, true);
+        injector.key(29, false);
         assert_eq!(mutter.wait_typed("aéy"), "aéy");
     }
 
@@ -2365,13 +2713,13 @@ mod tests {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
         mutter.refuse.store(true, Ordering::Relaxed);
         let injector = mutter.injector();
-        injector.key(50, None, true);
+        injector.key(50, true);
         injector.type_text("é");
-        injector.key(53, None, true);
-        injector.key(53, None, false);
-        injector.key(50, None, false);
-        injector.key(29, None, true);
-        injector.key(29, None, false);
+        injector.key(53, true);
+        injector.key(53, false);
+        injector.key(50, false);
+        injector.key(29, true);
+        injector.key(29, false);
         assert_eq!(mutter.wait_typed("Xy"), "Xy");
     }
 
@@ -2381,10 +2729,10 @@ mod tests {
     fn text_after_a_shift_is_pressed_again_comes_out_as_sent() {
         let mut mutter = FakeMutter::start(&rmlvo("us"), 0);
         let injector = mutter.injector();
-        injector.key(50, None, true);
+        injector.key(50, true);
         injector.type_text("é");
         injector.type_text("ab");
-        injector.key(50, None, false);
+        injector.key(50, false);
         assert_eq!(mutter.wait_typed("éab"), "éab");
     }
 
@@ -2442,8 +2790,8 @@ mod tests {
         injector.type_text("é");
         std::thread::sleep(Duration::from_millis(200));
         injector.type_text("éa");
-        injector.key(53, None, true);
-        injector.key(53, None, false);
+        injector.key(53, true);
+        injector.key(53, false);
         assert_eq!(mutter.wait_typed("ax"), "ax");
     }
 
@@ -2495,8 +2843,8 @@ mod tests {
         injector.pointer_motion_abs(1440.0, 672.0, Some((0.75, 0.75)));
         injector.pointer_button(0x110, true);
         injector.pointer_button(0x110, false);
-        injector.key(38, None, true);
-        injector.key(38, None, false);
+        injector.key(38, true);
+        injector.key(38, false);
         injector.pointer_axis_discrete(0, 1);
         std::thread::sleep(Duration::from_millis(400));
         drop(injector);

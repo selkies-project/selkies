@@ -1443,6 +1443,12 @@ impl WaylandSeat for Compositor {
     fn get_xkb_keymap_string(&self) -> Result<String, Error> {
         Ok(String::new())
     }
+    fn get_seat_keymap(&self) -> Result<pixelflux::wayland::keymap::SeatKeymap, Error> {
+        Ok(Default::default())
+    }
+    fn keymap_generation(&self) -> u64 {
+        0
+    }
     fn set_xkb_layout(
         &self,
         _l: String,
@@ -2895,6 +2901,304 @@ async fn text_a_host_types_through_its_keymap_goes_there_before_the_other_ways()
     h.disconnect().await;
 }
 
+/// The keys pressed on the seat, by keycode, since the last look.
+fn seat_presses(seat: &FakeSeat) -> Vec<u32> {
+    let keys = seat
+        .injected()
+        .into_iter()
+        .filter(|(_, state)| *state == 1)
+        .map(|(kc, _)| kc)
+        .collect();
+    seat.clear();
+    keys
+}
+
+/// On a host that keys pass to, what its layout has a key for goes on that key, what it has
+/// none for goes as text, and a chord on such a character is left out rather than typed
+/// without its modifier.
+#[tokio::test]
+async fn on_a_host_a_character_its_layout_lacks_goes_as_text_and_a_chord_on_one_is_left_out() {
+    let seat = Arc::new(FakeSeat::host("de"));
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    send(&h, &["kd,64", "ku,64"], A).await;
+    assert_eq!(
+        seat_presses(&seat),
+        [108, 24],
+        "@ is AltGr on the right Alt key and Q on a German host"
+    );
+    send(&h, &["kd,16803301", "ku,16803301"], A).await;
+    send(&h, &["kd,97", "ku,97"], A).await;
+    until(|| {
+        seat.host_text
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    })
+    .await;
+    assert_eq!(
+        *seat.host_text.lock().unwrap(),
+        Some(vec!["日".to_string()])
+    );
+    assert_eq!(seat_presses(&seat), [38], "the a after it, on its key");
+    send(
+        &h,
+        &[
+            &format!("kd,{CONTROL_L}"),
+            "kd,16803301",
+            "ku,16803301",
+            &format!("ku,{CONTROL_L}"),
+        ],
+        A,
+    )
+    .await;
+    assert_eq!(seat_presses(&seat), [37], "Ctrl alone");
+    assert_eq!(
+        *seat.host_text.lock().unwrap(),
+        Some(vec!["日".to_string()])
+    );
+    h.disconnect().await;
+}
+
+/// A chord on a letter the host's active layout lacks goes on the key another of its layouts
+/// has it on: Ctrl+C on a Russian layout beside a US one is Ctrl and the US C key, whether the
+/// client sends c or the Cyrillic letter on that key. A chord is never spelled with a dead key.
+#[tokio::test]
+async fn on_a_host_a_chord_takes_a_key_of_any_of_its_layouts_and_never_a_dead_key() {
+    let seat = Arc::new(FakeSeat::host("us,ru"));
+    seat.switch_host(&keymap_text("us,ru"), 1);
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    let ctrl = |key: &str| {
+        [
+            format!("kd,{CONTROL_L}"),
+            format!("kd,{key}"),
+            format!("ku,{key}"),
+            format!("ku,{CONTROL_L}"),
+        ]
+    };
+    let chord = ctrl("99");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the US C key");
+    let chord = ctrl("1747");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(
+        seat_presses(&seat),
+        [37, 54],
+        "Ctrl and the key of the Cyrillic es"
+    );
+    seat.switch_host(&keymap_text("de"), 0);
+    let chord = ctrl("94");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37], "Ctrl alone, no dead circumflex");
+    h.disconnect().await;
+}
+
+/// On a host none of whose layouts has Latin letters, a chord on a letter goes on the key a US
+/// keyboard has it on, where the user of a Russian keyboard presses it: Ctrl+C is Ctrl and the
+/// C key, whether the client sends c or the Cyrillic letter on that key.
+#[tokio::test]
+async fn on_a_host_with_no_latin_layout_a_chord_on_a_letter_takes_its_us_key() {
+    let seat = Arc::new(FakeSeat::host("ru"));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    let ctrl = |key: &str| {
+        [
+            format!("kd,{CONTROL_L}"),
+            format!("kd,{key}"),
+            format!("ku,{key}"),
+            format!("ku,{CONTROL_L}"),
+        ]
+    };
+    let chord = ctrl("99");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the C key");
+    let chord = ctrl("1747");
+    send(&h, &chord.each_ref().map(String::as_str), A).await;
+    assert_eq!(seat_presses(&seat), [37, 54], "Ctrl and the key of the es");
+    h.disconnect().await;
+}
+
+/// A key held while the host switches layouts goes up on the key it went down on, and the
+/// next one is placed on the layout switched to.
+#[tokio::test]
+async fn a_key_held_across_a_host_layout_switch_is_released_where_it_was_pressed() {
+    let seat = Arc::new(FakeSeat::host("fr"));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    send(&h, &["kd,33"], A).await;
+    assert_eq!(seat_presses(&seat), [61]);
+    seat.switch_host(&keymap_text("us"), 0);
+    send(&h, &["ku,33"], A).await;
+    assert_eq!(seat.injected(), [(61, 0)]);
+    seat.clear();
+    send(&h, &["kd,33", "ku,33"], A).await;
+    assert_eq!(seat_presses(&seat), [50, 10]);
+    h.disconnect().await;
+}
+
+/// A letter past ASCII that the host's layout has goes down and up on its key, as a letter of
+/// ASCII does, also where the programs run under a compositor of their own, which a captured
+/// host is.
+#[tokio::test]
+async fn on_a_host_an_accented_letters_key_goes_up_again() {
+    for separate in [false, true] {
+        let seat = Arc::new(FakeSeat::host("fr"));
+        let (h, _) = wayland(seat.clone(), separate);
+        h.start_tasks();
+        send(&h, &["kd,233", "ku,233"], A).await;
+        assert_eq!(seat.injected(), [(11, 1), (11, 0)], "separate: {separate}");
+        h.disconnect().await;
+    }
+}
+
+/// The accent a dead key shows before its letter is typed on a host as that dead key twice, so
+/// the BackSpace the client sends next takes the accent and not the letter before it, and the
+/// letter after it is spelled with the same dead key.
+#[tokio::test]
+async fn on_a_host_the_preview_of_a_dead_key_is_typed_and_taken_back() {
+    let seat = Arc::new(FakeSeat::host("de"));
+    let (h, _) = wayland(seat.clone(), true);
+    h.start_tasks();
+    for message in [
+        "kd,180", "ku,180", "kd,65288", "ku,65288", "kd,233", "ku,233",
+    ] {
+        send(&h, &[message], A).await;
+    }
+    assert_eq!(
+        seat_presses(&seat),
+        [21, 21, 22, 21, 26],
+        "the acute twice, BackSpace, the acute and e"
+    );
+    h.disconnect().await;
+}
+
+/// Text for a host that neither has its keymap set nor takes keysyms is typed on its layout's
+/// keys where they spell all of it, a held Shift lifted around it, and goes on to the ways
+/// after that where they do not or a Ctrl is held.
+#[tokio::test]
+async fn text_a_hosts_layout_spells_is_typed_on_its_keys_where_nothing_else_takes_it() {
+    let seat = Arc::new(FakeSeat::host("de"));
+    *seat.typer_unavailable.lock().unwrap() = true;
+    let (h, _) = wayland(seat.clone(), true);
+    h.start_tasks();
+    let send_text = |text: &'static str| {
+        let (h, seat) = (h.clone(), seat.clone());
+        async move {
+            seat.clear();
+            send(&h, &[&format!("co,end,{text}")], A).await;
+        }
+    };
+    let typed = |text: &'static str, events: usize| {
+        let (sent, seat) = (send_text(text), seat.clone());
+        async move {
+            sent.await;
+            until(|| seat.injected().len() >= events).await;
+            seat_presses(&seat)
+        }
+    };
+    let left = |text: &'static str| {
+        let (sent, seat) = (send_text(text), seat.clone());
+        async move {
+            sent.await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            seat_presses(&seat)
+        }
+    };
+    assert_eq!(typed("aé", 6).await, [38, 21, 26]);
+    send(&h, &[&format!("kd,{SHIFT_L}")], A).await;
+    assert_eq!(
+        typed("a", 4).await,
+        [38, 50],
+        "Shift lifted, and pressed again"
+    );
+    send(&h, &[&format!("ku,{SHIFT_L}")], A).await;
+    assert_eq!(left("a無").await, [0u32; 0], "all of a text or none of it");
+    *seat.fake_input.lock().unwrap() = Some(Vec::new());
+    assert_eq!(left("aé").await, [0u32; 0], "the fake input takes it");
+    h.disconnect().await;
+}
+
+/// With physical keys on, a host gets nothing but its layout's keys, in a program's own
+/// compositor or not: a letter its layout lacks on the key a US keyboard has it on, a Hangul
+/// syllable as the keys it is made of, text the same way, and what has no key left out.
+#[tokio::test]
+async fn with_physical_keys_a_host_gets_keys_and_nothing_else() {
+    for separate in [false, true] {
+        let seat = Arc::new(FakeSeat::host("fr"));
+        *seat.host_text.lock().unwrap() = Some(Vec::new());
+        *seat.fake_input.lock().unwrap() = Some(Vec::new());
+        let cfg = InputConfig {
+            is_wayland: true,
+            physical_keys: true,
+            ..Default::default()
+        };
+        let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+        set_topology(&h, separate);
+        h.start_tasks();
+        // 가, then ê, 無, and a.
+        send(&h, &["kd,16821248", "ku,16821248", "kd,234", "ku,234"], A).await;
+        send(&h, &["kd,16807169", "ku,16807169", "kd,97", "ku,97"], A).await;
+        assert_eq!(
+            seat_presses(&seat),
+            [27, 45, 34, 26, 24],
+            "r and k, the circumflex and e, a; separate: {separate}"
+        );
+        send(&h, &["co,end,가無a"], A).await;
+        until(|| seat.injected().len() == 6).await;
+        assert_eq!(seat_presses(&seat), [27, 45, 24], "separate: {separate}");
+        assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
+        assert_eq!(*seat.fake_input.lock().unwrap(), Some(Vec::new()));
+        h.disconnect().await;
+    }
+}
+
+/// With physical keys on, keys passing to a host are placed in the host's own keymap, with
+/// nothing bound there: `!` is the French key left of the right Shift, never Shift and the key
+/// that has it on the seat's US keymap.
+#[tokio::test]
+async fn with_physical_keys_a_hosts_keys_are_placed_in_the_hosts_keymap() {
+    let seat = Arc::new(FakeSeat::host("fr"));
+    seat.set_text(&keymap_text("us"));
+    let cfg = InputConfig {
+        is_wayland: true,
+        physical_keys: true,
+        ..Default::default()
+    };
+    let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+    set_topology(&h, false);
+    h.start_tasks();
+    send(&h, &["kd,33", "ku,33"], A).await;
+    assert_eq!(seat_presses(&seat), [61]);
+    h.disconnect().await;
+}
+
+/// With physical keys on, a character the host's layout has no key for is typed on the keys
+/// that make it on a keyboard, never as text: a Hangul syllable on the keys it is composed of,
+/// a Cyrillic letter on the key it shares with a Latin one.
+#[tokio::test]
+async fn with_physical_keys_a_character_a_hosts_layout_lacks_goes_on_the_keys_that_make_it() {
+    let seat = Arc::new(FakeSeat::host("fr"));
+    seat.set_text(&keymap_text("us"));
+    *seat.host_text.lock().unwrap() = Some(Vec::new());
+    let cfg = InputConfig {
+        is_wayland: true,
+        physical_keys: true,
+        ..Default::default()
+    };
+    let (h, _) = dispatcher(cfg, Some(seat.clone() as Arc<dyn WaylandSeat>));
+    set_topology(&h, false);
+    h.start_tasks();
+    send(&h, &["kd,16831836", "ku,16831836"], A).await;
+    assert_eq!(seat_presses(&seat), [42, 45, 39], "한 is G, K and S");
+    send(&h, &["kd,1734", "ku,1734"], A).await;
+    assert_eq!(seat_presses(&seat), [24], "ф is the French A key");
+    assert_eq!(*seat.host_text.lock().unwrap(), Some(Vec::new()));
+    h.disconnect().await;
+}
+
 /// With physical keys on, the host's keymap is left as the user set it: text goes the other
 /// ways, never to the host's keymap.
 #[tokio::test]
@@ -3033,6 +3337,25 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
         "a character the keymap has a dead key for is typed with it"
     );
     assert_eq!(*pasted.lock().unwrap(), [("漢".to_string(), 9)]);
+    pasted.lock().unwrap().clear();
+
+    send(&h, &["co,end,´"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        seat.fake_input.lock().unwrap().as_ref().map(Vec::len),
+        Some(9),
+        "a spacing accent the keymap has only as a dead key goes through no fake input"
+    );
+    assert_eq!(
+        pasted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["´"],
+        "it is pasted"
+    );
     pasted.lock().unwrap().clear();
 
     let shift = seat.pressed();
@@ -3963,4 +4286,119 @@ async fn the_sessions_windows_go_to_the_controller_that_asks() {
         told().is_empty(),
         "a connection that is gone is told nothing"
     );
+}
+
+/// What a user typed is in no line of the log, at any level, when none of it arrives: a password
+/// is typed like any other text, and its keys fail with the rest. Every way a key takes fails
+/// here, on Wayland, on a captured host, and on X11, and so do messages no page of ours sends;
+/// the log says what failed and names a key by its kind.
+#[test]
+fn the_log_names_nothing_typed_when_every_injection_fails() {
+    const TYPED: &str = "huntÉ無Q";
+    if crate::http::testing::rerun_alone(
+        "input::tests::the_log_names_nothing_typed_when_every_injection_fails",
+    ) {
+        return;
+    }
+    let tools = tempfile::tempdir().unwrap();
+    let xdotool = tools.path().join("xdotool");
+    std::fs::write(&xdotool, "#!/bin/sh\nexit 1\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&xdotool, mode).unwrap();
+    // SAFETY: the test has a process of its own, which has started no other thread yet.
+    unsafe { std::env::set_var("PATH", tools.path()) };
+    let log = crate::http::testing::Capture::install();
+    log::set_max_level(log::LevelFilter::Trace);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let refusing = |seat: FakeSeat| {
+            seat.refuses
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(seat)
+        };
+        let full = (8u8..=255).map(|kc| (kc, vec![0xFFBE])).collect();
+        let unwilling = FakeLink {
+            refuses: true,
+            ..FakeLink::new(HashMap::new(), Vec::new())
+        };
+        let sessions = [
+            wayland(refusing(FakeSeat::new(&keymap_text("us"))), false),
+            wayland(refusing(FakeSeat::new(&keymap_text("us"))), true),
+            wayland(refusing(FakeSeat::host("de")), true),
+            x11(Arc::new(FakeLink::new(full, Vec::new()))),
+            x11(Arc::new(unwilling)),
+        ];
+        for (h, _) in &sessions {
+            h.start_tasks();
+            for ch in TYPED.chars() {
+                for keysym in [
+                    keysyms::character_to_layout_keysym(ch),
+                    keysyms::universal_text_keysym(ch).unwrap(),
+                ] {
+                    let (down, up) = (format!("kd,{keysym}"), format!("ku,{keysym}"));
+                    send(h, &[&down, &up], A).await;
+                }
+            }
+            let (text, bad) = (format!("co,end,{TYPED}"), format!("kd,{TYPED}"));
+            send(h, &[&text, &bad, TYPED, &format!("{TYPED},1")], A).await;
+            h.dispatch(&format!("{TYPED},1"), "primary", A).await;
+            // Held, with no heartbeat after it, until the server lets go of it.
+            send(h, &["kd,65027", "ku,65027", "kd,104"], A).await;
+        }
+        for refused in [
+            super::authority::Admission::UnauthorizedViewer,
+            super::authority::Admission::UnauthorizedSecure,
+        ] {
+            refused.log_refusal("input", "a viewer", "kd,104");
+        }
+        tokio::time::sleep(super::handler::KEY_STALE_WINDOW * 2).await;
+        for (h, _) in &sessions {
+            h.disconnect().await;
+        }
+    });
+
+    let lines = log.lines_for("input");
+    let mut names = vec![TYPED.to_string()];
+    for ch in TYPED.chars() {
+        for keysym in [
+            keysyms::character_to_layout_keysym(ch),
+            keysyms::universal_text_keysym(ch).unwrap(),
+        ] {
+            names.extend([
+                keysym.to_string(),
+                format!("{keysym:#x}"),
+                format!("{keysym:X}"),
+            ]);
+        }
+    }
+    for line in &lines {
+        let words: Vec<&str> = line
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for name in &names {
+            assert!(!words.contains(&name.as_str()), "{name} is named: {line}");
+        }
+        assert!(!line.contains(TYPED), "{line}");
+    }
+    for failed in [
+        "Wayland keymap injection failed for a character",
+        "XTEST inject failed for a character",
+        "xdotool keydown failed for a ",
+        "overlay bind of a character failed",
+        "Malformed client message (kd, ",
+        "Unknown data channel message (no known verb, ",
+        "Dropping unknown message",
+        "DENIED unauthorized message",
+        "Auto-releasing a character",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(failed)),
+            "no line says {failed}: {lines:#?}"
+        );
+    }
 }

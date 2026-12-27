@@ -14,6 +14,9 @@
 //! SEALSKIN_LIVE_APP_KEY=ssk_... \
 //! cargo test --offline -p selkies-sealskin --test live_sealskin_integration -- --ignored --nocapture
 //! ```
+//!
+//! The test of home directories and files takes `SEALSKIN_LIVE_KEY_FILE` instead, the key file of a
+//! user with storage, and two applications: `web`, which opens links, and `office`, which opens files.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +25,10 @@ use selkies_client_core::decode::{AutoVideoDecoder, VideoDecoder as _};
 use selkies_client_core::transport::NativeTransport as _;
 use selkies_client_core::ws::WsTransport;
 use selkies_client_core::{MemoryPinStore, TlsPinStore as _, TlsPolicy, TransportEvent};
+use selkies_sealskin::homes::{Home, own_home};
 use selkies_sealskin::{
-    ApplicationKey, LaunchRequest, LaunchSimpleRequest, SealSkinClient, ServerProfile,
+    ApplicationKey, LaunchFileRequest, LaunchRequest, LaunchSimpleRequest, ParsedKeyFile,
+    SealSkinClient, SealSkinError, ServerProfile,
 };
 
 #[tokio::test]
@@ -236,4 +241,113 @@ async fn live_sealskin_app_key_catalog_launch_handoff_and_stream_decode() {
         Ok(Err(err)) => panic!("live SealSkin stream error: {err}"),
         Err(_) => panic!("timed out waiting for live SealSkin video frame"),
     }
+}
+
+/// What the server takes and answers for home directories, links, and files, as it is.
+#[tokio::test]
+#[ignore = "needs live SealSkin server (SEALSKIN_LIVE_KEY_FILE)"]
+async fn live_sealskin_homes_links_and_files() {
+    let path = std::env::var("SEALSKIN_LIVE_KEY_FILE").expect("SEALSKIN_LIVE_KEY_FILE env var");
+    let raw = std::fs::read_to_string(path).expect("the key file");
+    let ParsedKeyFile::KeyFile(key) = ParsedKeyFile::parse(&raw).expect("a key file") else {
+        panic!("not the key file of a user");
+    };
+    let mut profile = ServerProfile::from_key_file("LiveSealSkin", *key);
+    profile.tls_policy = TlsPolicy::Tofu {
+        store: Arc::new(MemoryPinStore::new()),
+    };
+    let client = SealSkinClient::new(profile.clone()).expect("create SealSkinClient");
+    let status = client.status().await;
+    let client = match status.as_ref().err().and_then(SealSkinError::untrusted) {
+        // The user trusts the one it shows.
+        Some(shown) => {
+            profile.tls_policy = TlsPolicy::PinnedSha256(shown.fingerprint.clone());
+            SealSkinClient::new(profile).expect("create SealSkinClient")
+        }
+        None => client,
+    };
+    println!("status: {:?}", client.status().await.expect("status"));
+
+    let home = "live-test-home";
+    let _ = client.delete_homedir(home).await;
+    let before = client.list_homedirs().await.expect("the homes");
+    client.create_homedir(home).await.expect("a home");
+    assert!(client.create_homedir(home).await.is_err(), "it is there");
+    assert!(client.create_homedir("no blanks").await.is_err());
+    let homes = client.list_homedirs().await.expect("the homes");
+    assert!(homes.contains(&home.to_owned()), "{homes:?}");
+
+    let wait = (Duration::from_millis(200), Duration::from_secs(60));
+    let mut sessions = Vec::new();
+    let simple = LaunchRequest::Simple(LaunchSimpleRequest {
+        app_id: "web".to_owned(),
+        homedir: Some(home.to_owned()),
+        ..Default::default()
+    });
+    let web = client.launch_and_poll(&simple, wait.0, wait.1).await;
+    sessions.push(web.expect("a session with the home").session_id);
+    let there = client.list_sessions().await.expect("the sessions");
+    let held = there.iter().find(|held| held.session_id == sessions[0]);
+    let held = held.expect("the session");
+    assert_eq!(held.homedir.as_deref(), Some(home), "{held:?}");
+    println!(
+        "open_url: {:?}",
+        client
+            .open_url_in_session(&sessions[0], "https://selkies.io")
+            .await
+    );
+
+    // What a launch is given: the picked one, the application's own, a temporary one, or none.
+    let settled = async |app: &str, pick: &str, shares| {
+        client.home_for(app, pick, shares).await.expect("settled")
+    };
+    let Home::InUse(session) = settled("web", home, false).await else {
+        panic!("a session has it");
+    };
+    assert_eq!(session.session_id, sessions[0]);
+    let named = |home: &str| Home::Named(home.to_owned());
+    assert_eq!(settled("web", home, true).await, named(home));
+    assert_eq!(settled("web", "cleanroom", false).await, named("cleanroom"));
+    assert_eq!(settled("plain", "auto", false).await, Home::Unkept);
+    let own = own_home("Office", &[]);
+    assert_eq!(settled("office", "gone", false).await, named(&own));
+    let homes = client.kept_homes().await.expect("the homes");
+    assert!(
+        homes.expect("an account with storage").contains(&own),
+        "it was made"
+    );
+    client.delete_homedir(&own).await.expect("deleted");
+
+    for size in [0, 5, 2_500_000u32] {
+        let file: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
+        let name = format!("보고서 #{size}.txt");
+        let upload = || client.upload(&name, size.into(), &file[..], |_| {});
+        let sent = upload().await.expect("uploaded");
+        println!("{size} bytes: {sent:?}");
+        let taken = client.send_file_to_session(&sessions[0], &sent).await;
+        taken.expect("the session takes it");
+    }
+    let file = client.upload("report.txt", 5, &b"hello"[..], |_| {});
+    let launch = LaunchRequest::File(LaunchFileRequest {
+        app_id: "office".to_owned(),
+        file: file.await.expect("uploaded"),
+        open_file_on_launch: true,
+        ..Default::default()
+    });
+    let office = client.launch_and_poll(&launch, wait.0, wait.1).await;
+    sessions.push(office.expect("a session with the file").session_id);
+    let short = client.upload("report.txt", 9, &b"short"[..], |_| {}).await;
+    assert!(
+        matches!(short, Err(SealSkinError::Protocol(_))),
+        "{short:?}"
+    );
+
+    for session in &sessions {
+        client.stop_session(session).await.expect("stopped");
+    }
+    client.delete_homedir(home).await.expect("deleted");
+    let mut after = client.list_homedirs().await.expect("the homes");
+    // The server makes this one itself, for what is shared between the user's sessions.
+    after.retain(|home| before.contains(home) || home != "_sealskin_shared_files");
+    assert_eq!(after, before);
 }

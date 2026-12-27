@@ -19,8 +19,8 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, CertificateAsk, FileEntry, LinkAsk, ModalKind, PageNotice, PageTool,
-    Unfinished,
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, LinkAsk, ModalKind, PageNotice,
+    PageTool, Unfinished,
 };
 use selkies_ui::tree::What;
 use serde_json::{Value, json};
@@ -762,6 +762,45 @@ fn a_link_is_asked_about_whole_on_every_device_and_left_by_default() {
             }
             assert_eq!(answers(&press(&mut ui, "modal:close")), [json!("cancel")]);
             assert_eq!(answers(&press(&mut ui, "link:open")), [json!("open")]);
+        }
+    }
+}
+
+#[test]
+fn a_home_folder_is_neither_deleted_nor_shared_by_default() {
+    let answers =
+        |commands: &[UiCommand]| -> Vec<Value> { set(commands, "home_ask").into_iter().collect() };
+    let home = "a-home-folder-with-quite-a-long-name_2".to_owned();
+    let delete = HomeAsk::Delete { home: home.clone() };
+    let shared = HomeAsk::InUse {
+        home: home.clone(),
+        app: "LibreOffice Calc".to_owned(),
+    };
+    for look in LOOKS {
+        for preset in ViewportPreset::ALL {
+            for (asked, words) in [(&delete, &["delete"][..]), (&shared, &["launch", "open"])] {
+                let place = format!("{look} {} {asked:?}", preset.as_str());
+                let mut ui = open(look, preset.metrics());
+                ui.state.home_ask = Some(asked.clone());
+                ui.rebuild();
+                let shown = ui.scene().find("home_ask:name");
+                let shown = shown.map(|item| item.node.name.clone());
+                assert_eq!(shown.as_ref(), Some(&home), "{place}");
+                let cut = [LayoutLintKind::FocusOccluded];
+                let found = ui.inspect().lints();
+                let found = found.iter().find(|lint| !cut.contains(&lint.kind));
+                assert!(found.is_none(), "{place}: {found:?}");
+
+                assert_eq!(ui.focused_id.as_deref(), Some("home_ask:cancel"), "{place}");
+                for leave in [KeyCode::Enter, KeyCode::Space, KeyCode::Escape] {
+                    assert_eq!(answers(&key(&mut ui, leave)), [json!("cancel")], "{place}");
+                }
+                assert_eq!(answers(&press(&mut ui, "modal:close")), [json!("cancel")]);
+                for word in words {
+                    let id = format!("home_ask:{word}");
+                    assert_eq!(answers(&press(&mut ui, &id)), [json!(word)], "{place}");
+                }
+            }
         }
     }
 }

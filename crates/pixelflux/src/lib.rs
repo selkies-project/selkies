@@ -98,6 +98,8 @@ mod python;
 
 /// The Anthropic Computer Use actions for AI agent desktop control.
 pub mod computer_use;
+/// The dead keys that spell accented letters on a layout without a key for them.
+pub mod dead_keys;
 /// The rectangles damage is measured in.
 pub mod geometry;
 /// Per-block stillness and cleanliness of a region, for refining blocks while others move.
@@ -418,9 +420,9 @@ pub struct CaptureSettings {
 /// tick, so they retune a running capture: x264, x265, and libvpx reconfigure, NVENC and
 /// VA-API retarget their constant quantizer, kvazaar and SVT-AV1 re-open, JPEG is stateless.
 /// A changed reference depth (`video_reference_frames`) re-opens an x264 session, on a key
-/// frame; a hardware session keeps the depth it opened with. Applied on the thread that owns
-/// the settings copy. Structural switches (encoder, chroma, RC mode, device) still need a
-/// capture restart.
+/// frame, and a deeper one a VA-API session of H.264 or H.265; NVENC keeps the depth it opened
+/// with. Applied on the thread that owns the settings copy. Structural switches (encoder, chroma,
+/// RC mode, device) still need a capture restart.
 #[derive(Clone, Copy, Debug)]
 pub struct LiveTunables {
     pub jpeg_quality: i32,

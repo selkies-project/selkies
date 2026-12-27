@@ -647,6 +647,9 @@ pub struct SealSkinAppCard {
     /// Whether the application supports DRI3 hardware rendering.
     #[serde(default)]
     pub dri3_support: bool,
+    /// Whether a session of it can keep its files in a home folder.
+    #[serde(default)]
+    pub keeps_home: bool,
 }
 
 /// Active SealSkin session that can be monitored or reattached from the Session Hub.
@@ -694,6 +697,38 @@ pub struct SealSkinWorkspace {
     pub running: Vec<RunningSessionCard>,
     /// Active application launch progress, if any.
     pub active_launch: Option<LaunchProgress>,
+    /// The account's home folders, or `None` where it keeps none.
+    #[serde(default)]
+    pub homes: Option<Homes>,
+}
+
+/// The folders in which a workspace keeps what its applications write.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Homes {
+    /// Those the user named.
+    pub names: Vec<String>,
+    /// The one the next launch takes: `auto` for the application's own, `cleanroom` for one that goes
+    /// with the session, or a name.
+    pub picked: String,
+}
+
+/// A question about a home folder. The host takes it out again with the answer, the setting
+/// `home_ask`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum HomeAsk {
+    /// A launch would share it with a session that runs: `open` that, `launch` all the same, or
+    /// `cancel`.
+    InUse {
+        /// The folder.
+        home: String,
+        /// The application that has it.
+        app: String,
+    },
+    /// Whether to `delete` it and all it holds, or `cancel`.
+    Delete {
+        /// The folder.
+        home: String,
+    },
 }
 
 /// Active section tab inside the native Session Hub.
@@ -908,6 +943,9 @@ pub struct Toast {
     /// What can be done about it: the key of the button's name, and what it does.
     #[serde(default)]
     pub offer: Option<(String, UiCommand)>,
+    /// What it stands for as long as that is so ([`UiState::say_while`]), else nothing.
+    #[serde(default)]
+    pub about: String,
 }
 
 /// The dialog that is open over the interface.
@@ -1012,7 +1050,8 @@ pub struct PageNotice {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PageTool {
-    /// The card it belongs to: `streams`, `displays`, `clipboard`, `printing`, `keys`, `pelorus`, or `about`.
+    /// The card it belongs to: `streams`, `displays`, `midi`, `clipboard`, `printing`, `keys`,
+    /// `pelorus`, or `about`.
     pub card: String,
     /// Its id, by which it is used.
     pub id: String,
@@ -2000,6 +2039,8 @@ pub struct UiState {
     /// The link the user is asked about.
     #[serde(skip)]
     pub link: Option<LinkAsk>,
+    /// A question about a home folder of the workspace.
+    pub home_ask: Option<HomeAsk>,
     /// Why the session's windows cannot be windows of their own now, as the last part of a key of
     /// the dictionary's `seamless`, or `None` where they can.
     #[serde(skip)]
@@ -2166,6 +2207,7 @@ impl UiState {
             device: Device::default(),
             certificate: None,
             link: None,
+            home_ask: None,
             seamless_refusal: None,
             transport_in_use: None,
             prints_always: None,
@@ -2817,10 +2859,16 @@ impl UiState {
             message: message.into(),
             ttl_ms,
             offer: None,
+            about: String::new(),
         });
-        // A server that sends notices without end shows the last few.
-        let over = self.toasts.len().saturating_sub(MOST_TOASTS);
-        self.toasts.drain(..over);
+        // A server that sends notices without end shows the last few, beside what is so.
+        let passing = |toast: &Toast| toast.about.is_empty();
+        let mut over = self.toasts.len().saturating_sub(MOST_TOASTS);
+        self.toasts.retain(|toast| {
+            let goes = over > 0 && passing(toast) && toast.id != next_id;
+            over -= usize::from(goes);
+            !goes
+        });
         next_id
     }
 
@@ -2835,34 +2883,53 @@ impl UiState {
     /// Says over the picture that the connection is lost and opened again, for as long as that is
     /// so: the last picture stands meanwhile.
     pub fn say_lost(&mut self, lost: bool) {
-        let words = self.translator().t("client.lost").to_owned();
-        self.toasts.retain(|toast| toast.ttl_ms <= STAYS / 2);
-        if lost {
-            self.push_toast(ToastLevel::Warn, words, STAYS);
+        self.say_while("lost", lost.then_some("client.lost"), None);
+    }
+
+    /// Says the string `key` for as long as what it is `about` is so, which ends with none, and
+    /// what can be done: the key of the button's name, and what it does.
+    pub fn say_while(&mut self, about: &str, key: Option<&str>, offer: Option<(&str, UiCommand)>) {
+        let words = key.map(|key| self.translator().t(key).to_owned());
+        self.toasts.retain(|toast| toast.about != about);
+        if let Some(words) = words {
+            self.stand(about, ToastLevel::Warn, words, offer);
         }
     }
 
-    /// Says that WebRTC cannot reach the server from this network, until a session is there again:
-    /// with a button that has the server stream over WebSockets where this client may have it, and
-    /// who can help where it may not.
+    /// Puts up the one notice there is `about` something, which stays until that is over.
+    fn stand(
+        &mut self,
+        about: &str,
+        level: ToastLevel,
+        words: String,
+        offer: Option<(&str, UiCommand)>,
+    ) {
+        self.toasts.retain(|toast| toast.about != about);
+        let id = self.push_toast(level, words, STAYS);
+        if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
+            about.clone_into(&mut toast.about);
+            toast.offer = offer.map(|(name, command)| (name.to_owned(), command));
+        }
+    }
+
+    /// Says that WebRTC cannot reach the server from this network, until a session is there again
+    /// ([`Self::say_lost`]): with a button that has the server stream over WebSockets where this
+    /// client may have it, and who can help where it may not.
     pub fn say_blocked(&mut self, leave: bool) {
         let translator = self.translator();
         let title = translator.t("notifications.webrtcFailedTitle");
-        if !leave {
+        let (words, offer) = if leave {
+            let command = UiCommand::SetSetting {
+                key: "leave_webrtc".to_owned(),
+                value: Value::Bool(true),
+            };
+            let button = "notifications.switchToWebsockets";
+            (title.to_owned(), Some((button, command)))
+        } else {
             let help = translator.t("notifications.webrtcFailedNoSwitch");
-            let words = format!("{title}. {help}");
-            self.push_toast(ToastLevel::Error, words, STAYS);
-            return;
-        }
-        let words = title.to_owned();
-        let command = UiCommand::SetSetting {
-            key: "leave_webrtc".to_owned(),
-            value: Value::Bool(true),
+            (format!("{title}. {help}"), None)
         };
-        self.push_offer(words, "notifications.switchToWebsockets", command);
-        if let Some(toast) = self.toasts.last_mut() {
-            (toast.level, toast.ttl_ms) = (ToastLevel::Error, STAYS);
-        }
+        self.stand("lost", ToastLevel::Error, words, offer);
     }
 
     /// Advances toast lifetimes by `delta_ms` and removes expired entries.

@@ -98,6 +98,7 @@ pub(super) fn input(make: &Make<'_>) -> Vec<Node> {
     }
     out.extend(make.card("gamepads", "sections.gamepads.title", pads));
 
+    out.extend(make.tools("midi", "topMenu.midi"));
     out.extend(make.tools("keys", "keyPalette.title"));
     let mut touch = Vec::new();
     if r.trackpad {

@@ -613,6 +613,22 @@ pub enum UiCommand {
         /// Unique SealSkin session identifier to stop.
         session_id: String,
     },
+    /// Has the next launches of the workspace keep their files in `home`: `auto`, `cleanroom`, or
+    /// the name of a home folder.
+    HubPickHome {
+        /// The pick.
+        home: String,
+    },
+    /// Makes a home folder in the workspace.
+    HubCreateHome {
+        /// Its name.
+        name: String,
+    },
+    /// Asks whether to delete a home folder of the workspace.
+    HubDeleteHome {
+        /// Its name.
+        name: String,
+    },
     /// Requests pairing or connecting to a SealSkin workspace or QR pairing target.
     HubPairSealSkin {
         /// SealSkin server URL or pairing URI target.

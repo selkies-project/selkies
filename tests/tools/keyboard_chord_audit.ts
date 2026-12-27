@@ -720,6 +720,24 @@ for (const [text, steps] of [
     check(`gecko-win: dead keys write ${text}`, typed(sent) === text, `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
 }
 
+// Dead keys in Blink on Linux, as Chrome 159 delivered a German keyboard's on X11.
+// The letter's keydown names the letter and its keypress what the two make. A
+// letter that does not combine arrives with the accent as a text input, and Enter
+// is taken for the accent alone, which is then its keypress.
+const circumflex: ComposeStep[] = [['keydown', { key: 'Dead', code: 'Backquote' }], ['keyup', { key: 'Dead', code: 'Backquote' }]];
+const after = (key: string, code: string, ...writes: ComposeStep[]): ComposeStep[] => [
+    ...circumflex, ['keydown', { key, code, keyCode: key === 'Process' ? 229 : 0 }], ...writes, ['keyup', { key, code }]];
+for (const [text, name, steps] of [
+    ['ê', 'E', after('e', 'KeyE', ['keypress', { key: 'ê', code: 'KeyE' }])],
+    ['^', 'the space bar', after(' ', 'Space', ['keypress', { key: '^', code: 'Space' }])],
+    ['^', 'itself', after('Dead', 'Backquote', ['keypress', { key: '^', code: 'Backquote' }])],
+    ['^x', 'X', after('Process', 'KeyX', ['textInput', '^x'])],
+    ['^', 'Enter', after('Process', 'Enter', ['keypress', { key: '^', code: 'Enter' }])],
+] satisfies [string, string, ComposeStep[]][]) {
+    const sent = await compose('blink-pc', steps);
+    check(`blink-pc: a dead key, then ${name} writes ${text}`, typed(sent) === text, `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
+}
+
 // The key after a dead one is still a key: held, it is held in the session too,
 // which a game asks for, and what it writes before its own character is typed.
 const named = (key: string): ComposeStep[] => [['keydown', { key, code: key }], ['keyup', { key, code: key }]];
@@ -729,6 +747,7 @@ for (const [name, engineName, key, before, writes] of [
     ['ArrowRight, then W,', 'gecko-win', "'w", named('ArrowRight'), "'w"],
     ["' again", 'gecko-win', "''", [], "''"],
     ['E', 'legacy-pc', 'é', [], 'é'],
+    ['ArrowRight, then W,', 'blink-pc', 'w', named('ArrowRight'), 'w'],
 ] satisfies [string, string, string, ComposeStep[], string][]) {
     const code = { w: 'KeyW', "'": 'Quote', 'é': 'KeyE' }[writes.at(-1)!]!;
     const down: ComposeStep[] = [...quote, ...before, ['keydown', { key, code }], ...[...writes].map((char): ComposeStep => ['keypress', { key: char, code }])];

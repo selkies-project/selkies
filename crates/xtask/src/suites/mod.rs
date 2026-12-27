@@ -668,3 +668,34 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     }
     Ok(failures.is_empty() && skips.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::SUITES;
+
+    /// A spec or an audit the table does not name is run by nobody: neither a tier nor CI has it.
+    #[test]
+    fn every_spec_and_audit_is_in_the_table() {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
+        let mut missing = Vec::new();
+        for (folder, end) in [
+            ("integration", ".spec.ts"),
+            ("e2e", ".spec.ts"),
+            ("perf", ".spec.ts"),
+            ("image", ".spec.ts"),
+            ("tools", "_audit.ts"),
+        ] {
+            for entry in std::fs::read_dir(tests.join(folder)).expect("a folder of suites") {
+                let name = entry.expect("an entry").file_name();
+                let path = format!("{folder}/{}", name.to_string_lossy());
+                if path.ends_with(end) && !SUITES.iter().any(|suite| suite.path == path) {
+                    missing.push(path);
+                }
+            }
+        }
+        missing.sort();
+        assert!(missing.is_empty(), "not in suites/table.rs: {missing:?}");
+    }
+}

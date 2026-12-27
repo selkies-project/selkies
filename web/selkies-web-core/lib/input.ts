@@ -2070,7 +2070,7 @@ export class Input {
     _compositionBox!: HTMLElement | null;
     _suppressDeadComposition!: boolean;
     _suppressDeadCompositionArmedAt!: number;
-    /** Whether a Windows dead key waits for the character key after it (`_writesByKeypress`). */
+    /** Whether a dead key waits for the character key after it (`_writesByKeypress`). */
     _afterDeadKey!: boolean;
     /** The keydown last seen, where it left its text to the keypress events after it (`_handleKeyPress`), else null. */
     _writingKey!: { key: string; code: string } | null;
@@ -3270,6 +3270,15 @@ export class Input {
             this._releaseLostKey(keycode);
         }
         if (this.isComposing || event.isComposing || event.keyCode === 229) {
+            // Blink on Linux writes a dead key's accent alone at a key that types nothing,
+            // Enter for one: it takes the key, and the accent is this keydown's keypress.
+            if (this._afterDeadKey && event.key === 'Process' && !browser.isWindows() &&
+                !(event.ctrlKey || event.altKey || event.metaKey)) {
+                this._afterDeadKey = false;
+                this._writingKey = { key: 'Dead', code: keycode };
+                event.stopPropagation();
+                return;
+            }
             const armedCtrl = this._altGrArmed;
             // A dead key composes with the key after it: macOS Option+E is the
             // acute accent's, never Alt+E, unless mac_option_as_alt is on, which
@@ -3479,13 +3488,20 @@ export class Input {
     }
 
     /**
-     * Whether a keydown leaves its text to the keypress events after it: on
-     * Windows, a dead key and the character key that follows it. Where the two
-     * do not combine (`'` then S on a US-International layout, `^` twice) the
-     * second key writes both characters, which its keydown cannot say: Blink
-     * names the key's own character alone, Gecko both in one `key`. Windows
-     * sends one character message for each character and both engines make each
-     * a keypress, unless the keydown was canceled.
+     * Whether a keydown leaves its text to the keypress events after it: a
+     * dead key and the character key that follows it, on Windows and in Blink
+     * on a Linux desktop.
+     *
+     * On Windows, where the two do not combine (`'` then S on a
+     * US-International layout, `^` twice) the second key writes both
+     * characters, which its keydown cannot say: Blink names the key's own
+     * character alone, Gecko both in one `key`. Windows sends one character
+     * message for each character and both engines make each a keypress, unless
+     * the keydown was canceled.
+     *
+     * On Linux Blink's keydown names the key's own character as well (`e` for
+     * the ê of `^` then E, Chrome 159), and the keypress the one they make. Two
+     * that do not combine arrive as a text input (`_handleTextInput`).
      *
      * A named key between the two (Shift, an arrow) leaves the wait standing,
      * and a key that writes one character after all is typed all the same. A
@@ -3495,7 +3511,8 @@ export class Input {
      * @returns
      */
     _writesByKeypress(event: KeyboardEvent): boolean {
-        if (!browser.isWindows() || event.isTrusted === false) return false;
+        const linux = this._isLinuxBlink() && !/CrOS/.test(navigator.userAgent);
+        if (!(browser.isWindows() || linux) || event.isTrusted === false) return false;
         const dead = event.key === 'Dead';
         if (!dead && /^[A-Z][A-Za-z0-9]+$/.test(event.key)) return false;
         const writes = dead || this._afterDeadKey;

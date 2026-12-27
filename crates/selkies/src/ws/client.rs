@@ -217,6 +217,17 @@ impl std::fmt::Display for SendError {
     }
 }
 
+/// What a link that controls its own sending knows of its path, for the display's steer: a socket
+/// of the kernel's knows none of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PathKnown {
+    /// The rate of messages, in bits a second, it holds itself to where it found what the path
+    /// carries.
+    pub holds_to_bps: Option<f64>,
+    /// How long a queue of another flow's stands on the path, in ms.
+    pub others_ms: f64,
+}
+
 /// The kernel's view of one socket, for the liveness watch and the bulk admission.
 pub trait SocketLink: Send + Sync {
     /// Bytes the socket has accepted but not yet sent (`SIOCOUTQNSD`), or `None` where
@@ -243,6 +254,11 @@ pub trait SocketLink: Send + Sync {
     /// Whether the link takes another bulk frame now; the writer holds one back until it does.
     fn takes_bulk(&self) -> bool {
         true
+    }
+
+    /// What a link that controls its own sending knows of its path.
+    fn path_known(&self) -> PathKnown {
+        PathKnown::default()
     }
 
     /// Resolves as the link may take a bulk frame again, for one that ever does not.
@@ -888,6 +904,11 @@ impl Client {
         self.flight.lock().paced_rate(now()).map(|rate| rate * 8.0)
     }
 
+    /// What the link knows of its path ([`SocketLink::path_known`]).
+    pub fn path_known(&self) -> PathKnown {
+        self.link.path_known()
+    }
+
     /// The steer of the display this page owns holds its video at `kbps`, or at its ceiling
     /// (`None`), as of its tick at `at`.
     pub fn set_steered(&self, kbps: Option<f64>, at: f64) {
@@ -1309,7 +1330,9 @@ impl Client {
         let mut flight = self.flight.lock();
         let at = now();
         let was = flight.paced();
-        let clear = flight.clear(at, FLIGHT_LATE_S, more);
+        // Behind another flow's queue a frame on its way for longer is not late.
+        let late = FLIGHT_LATE_S + self.link.path_known().others_ms / 1_000.0;
+        let clear = flight.clear(at, late, more);
         if flight.paced() != was {
             debug!(target: "ws", "Path of {} {}: {} KiB in flight, {:.0} kbit/s delivered, least round trip {:.0} ms, {:.0} ms allowed its unevenness.",
                 self.remote,
@@ -2056,6 +2079,19 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::ws::flight::FLIGHT_DISTRUST_S;
+
+    /// A WebSocket's link knows nothing of its path, so the steer's tick has no ceiling from it and
+    /// no queue to take off.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_link_of_a_websocket_leaves_the_steer_alone() {
+        let nothing = PathKnown {
+            holds_to_bps: None,
+            others_ms: 0.0,
+        };
+        assert_eq!(TcpLink::new(-1).path_known(), nothing);
+        assert_eq!(NoLink.path_known(), nothing);
+    }
 
     /// Audio queued behind a frame the path takes a second to carry is stale by its turn and
     /// let go unwritten, each sender told it is done; audio queued once the path is clear is

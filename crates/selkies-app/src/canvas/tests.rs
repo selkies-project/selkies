@@ -26,6 +26,8 @@ struct Seen {
     /// Whether the still picture was new in each frame that had one.
     stills: Mutex<Vec<bool>>,
     commands: AtomicUsize,
+    /// How wide the interface was that the processor drew, and where the pointer over it.
+    sheets: Mutex<Vec<(u32, Option<f32>)>>,
     /// How many of its calls are under way, and whether it is held in the middle of a frame.
     drawing: AtomicBool,
     held: AtomicBool,
@@ -77,6 +79,10 @@ unsafe impl Draws for Fake {
         if let Some(still) = frame.still_overlay {
             let new = matches!(still, StillSource::New(_));
             self.0.stills.lock().push(new);
+        }
+        if let Some(sheet) = frame.sheet {
+            let pointer = sheet.pointer.map(|(_, place)| place[0]);
+            self.0.sheets.lock().push((sheet.interface.width, pointer));
         }
         let commands = frame.ui_frame.map_or(0, |ui| ui.commands.len());
         self.0.commands.store(commands, Ordering::SeqCst);
@@ -211,6 +217,29 @@ fn a_pointer_goes_where_it_is_told_to_and_leaves_the_interface_as_it_was() {
     canvas.hand(Scene::default(), None);
     seen.until(|seen| seen.frames.lock().len() == 3);
     assert_eq!(seen.commands.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn the_interface_the_processor_drew_stays_as_pictures_come() {
+    let (mut canvas, seen) = begin(LONG);
+    let (slot, show) = (LatestPicture::default(), canvas.shower());
+    let image = CursorImage {
+        width: 1,
+        height: 1,
+        hot: (0, 0),
+        pixels: vec![255; 4],
+    };
+    let scene = Scene {
+        sheet: Some(Arc::new(CpuSurface::new(8, 4))),
+        pointer: Some((Arc::new(image), [3.0, 0.0, 1.0, 1.0])),
+        ..showing(&slot)
+    };
+    canvas.hand(scene, None);
+    seen.until(|seen| seen.drew(None));
+    *slot.lock() = Some(picture(1));
+    show();
+    seen.until(|seen| seen.drew(Some(1)));
+    assert_eq!(*seen.sheets.lock(), [(8, Some(3.0)); 2]);
 }
 
 #[test]

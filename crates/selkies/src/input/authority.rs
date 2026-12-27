@@ -207,11 +207,18 @@ pub enum Admission {
     UnknownVerb,
 }
 
+/// What the log calls a client's message: its verb, where [`VERBS`] has it, and its length. The
+/// rest may be what the user typed or copied, and so may be a word no verb is.
+pub fn message_kind(msg: &str) -> String {
+    let name = verb_of(msg).map_or("no known verb", |v| v.name);
+    format!("{name}, {} bytes", msg.len())
+}
+
 impl Admission {
     /// Log a refusal under `target`: a refused viewer and an unknown verb at WARN, a secure-mode
     /// refusal, which every move of a page whose token lacks input authority meets, at DEBUG.
     pub fn log_refusal(self, target: &str, from: &str, msg: &str) {
-        let head: String = msg.chars().take(32).collect();
+        let head = message_kind(msg);
         match self {
             Admission::Allowed | Admission::DroppedSilently => {}
             Admission::UnauthorizedViewer => {

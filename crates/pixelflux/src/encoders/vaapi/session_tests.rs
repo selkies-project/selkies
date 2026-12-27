@@ -857,6 +857,91 @@ fn a_session_keeps_the_reference_frames_it_is_given() {
     assert_eq!(enc.negotiated.dpb, 1, "sps_max_dec_pic_buffering_minus1");
 }
 
+/// A session opened with one reference frame takes its own depth in place: another opens on the
+/// same device, starts on a key frame, and predicts past a frame that was lost. Nothing opens for
+/// the depth it has, or for a shallower one.
+#[test]
+fn a_session_takes_a_deeper_reference_buffer_in_place() {
+    let contexts = || mock::with(|d| d.contexts.len());
+    for codec in [Codec::H264, Codec::H265] {
+        mock::reset(Driver::generous());
+        let deep = settings(codec, false);
+        let one = CaptureSettings {
+            video_reference_frames: 1,
+            ..deep.clone()
+        };
+        let mut enc = open(codec, &one).unwrap();
+        let session = contexts();
+        encode(&mut enc, 0, true);
+        encode(&mut enc, 1, false);
+        enc.deepen_references(&one);
+        assert_eq!(contexts(), session, "{codec:?}: the depth it has");
+
+        enc.deepen_references(&deep);
+        assert_eq!(contexts(), 2 * session, "{codec:?}: a deeper one");
+        assert!(enc.negotiated.dpb > 1);
+        for t in 2..6u64 {
+            let out = encode(&mut enc, t, false);
+            assert_eq!(
+                parse_video_type(out[1]),
+                Some((codec, if t == 2 { FRAME_KEY } else { FRAME_DELTA })),
+                "{codec:?} frame {t}"
+            );
+        }
+        assert!(enc.invalidate_reference(5));
+        let past = encode(&mut enc, 6, false);
+        assert_eq!(parse_video_type(past[1]), Some((codec, FRAME_DELTA)));
+        assert_eq!(enc.last_reference(), Reference::Frame(4));
+
+        enc.deepen_references(&one);
+        assert_eq!(contexts(), 2 * session, "{codec:?}: a shallower one");
+    }
+}
+
+/// A session goes on as it is where a deeper buffer does it no good or does not open: for a codec
+/// whose buffer `video_reference_frames` does not bound, on a driver that writes the slice headers
+/// itself, and on one that opens no other session.
+#[test]
+fn a_session_no_deeper_one_can_replace_goes_on() {
+    let mut own_slices = Driver::generous();
+    own_slices
+        .attributes
+        .retain(|a| a.0 != VAConfigAttribEncPackedHeaders);
+    own_slices.attributes.push((
+        VAConfigAttribEncPackedHeaders,
+        VA_ENC_PACKED_HEADER_SEQUENCE,
+    ));
+    for (codec, driver, refuses) in [
+        (Codec::Vp9, Driver::generous(), false),
+        (Codec::Av1, Driver::generous(), false),
+        (Codec::H264, own_slices, false),
+        (Codec::H264, Driver::generous(), true),
+    ] {
+        mock::reset(driver);
+        let deep = settings(codec, false);
+        let one = CaptureSettings {
+            video_reference_frames: 1,
+            ..deep.clone()
+        };
+        let mut enc = open(codec, &one).unwrap();
+        encode(&mut enc, 0, true);
+        let opened = mock::with(|d| {
+            if refuses {
+                d.profiles.clear();
+            }
+            d.contexts.len()
+        });
+        enc.deepen_references(&deep);
+        assert_eq!(mock::with(|d| d.contexts.len()), opened, "{codec:?}");
+        let out = encode(&mut enc, 1, false);
+        assert_eq!(
+            parse_video_type(out[1]),
+            Some((codec, FRAME_DELTA)),
+            "{codec:?}, {refuses}"
+        );
+    }
+}
+
 /// HEVC lists the frames the decoder keeps in every slice header's reference picture set,
 /// the one it predicts from marked as used, and drops a lost frame from the set.
 #[test]

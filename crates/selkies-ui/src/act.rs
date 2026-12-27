@@ -101,6 +101,14 @@ pub fn refuse_link() -> UiCommand {
     }
 }
 
+/// The answer that leaves the home folder the user is asked about as it is.
+pub fn leave_home() -> UiCommand {
+    UiCommand::SetSetting {
+        key: "home_ask".to_owned(),
+        value: json!("cancel"),
+    }
+}
+
 /// Moves the slider `node` to `at` of its track.
 pub fn slide(node: &Node, at: f32, state: &mut UiState) -> Vec<UiCommand> {
     match &node.act {
@@ -264,6 +272,7 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
         }
         "modal:close" if state.certificate.is_some() => return vec![refuse_certificate()],
         "modal:close" if state.link.is_some() => return vec![refuse_link()],
+        "modal:close" if state.home_ask.is_some() => return vec![leave_home()],
         "modal:close" => {
             let asked = state.file_prompts.first().map(|asked| asked.id.clone());
             close_all(state);
@@ -359,6 +368,14 @@ pub fn named(name: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> 
             return vec![UiCommand::Disconnect];
         }
         "hub:refresh" => return vec![UiCommand::HubRefresh],
+        "hub:home_create" => {
+            let name = state.text("home:name").trim().to_owned();
+            if !is_home_name(&name) {
+                return Vec::new();
+            }
+            state.set_text("home:name", "");
+            return vec![UiCommand::HubCreateHome { name }];
+        }
         "hub:win_min" => return vec![UiCommand::WindowMinimize],
         "hub:win_max" => return vec![UiCommand::WindowToggleMaximize],
         "hub:win_close" => return vec![UiCommand::WindowClose],
@@ -585,6 +602,12 @@ fn set_word(key: &str, word: &str, state: &mut UiState) -> Vec<UiCommand> {
 }
 
 /// Does something with a host, an app, or a session of the hub.
+/// Whether a home folder can have the name.
+pub fn is_home_name(name: &str) -> bool {
+    let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    !name.is_empty() && name.chars().all(fits) && !name.starts_with("auto-") && name != "cleanroom"
+}
+
 fn on_hub(rest: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
     let Some((what, id)) = rest.split_once(':') else {
         return Vec::new();
@@ -637,6 +660,15 @@ fn on_hub(rest: &str, rect: [f32; 4], state: &mut UiState) -> Vec<UiCommand> {
             state.hub.active_tab = HubTab::PairConnect;
             Vec::new()
         }
+        "home" => {
+            state.open_list.clear();
+            vec![UiCommand::HubPickHome {
+                home: id.to_owned(),
+            }]
+        }
+        "home_delete" => vec![UiCommand::HubDeleteHome {
+            name: id.to_owned(),
+        }],
         "launch" => {
             let Some(workspace) = state.hub.sealskin.as_mut() else {
                 return Vec::new();

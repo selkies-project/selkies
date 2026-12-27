@@ -27,7 +27,7 @@ and desktop Seamless mode), and `crates/selkies-client` (the thin native executa
 macOS, Android, and iOS).
 
 Server binary isolation is a hard rule: GUI, windowing, mobile, audio-playback, gamepad, and native-client crates
-(`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, and the six client/UI crates above) must never enter `crates/selkies`'s
+(`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `midir`, and the six client/UI crates above) must never enter `crates/selkies`'s
 dependency graph. `crates/selkies` may embed compiled static web assets (including the opt-in WASM bundle from
 `crates/selkies-ui-wasm`) without linking any client GUI or platform-windowing runtime into the server binary.
 
@@ -410,7 +410,7 @@ native client surfaces obey these rules:
   with downgrade pinning, application catalog, session launch, and open-URL handoff). SealSkin administrative UI stays
   in the SealSkin web application and is not duplicated in `selkies-sealskin` or the native client.
 - **Server binary isolation**: Keep the server dependency graph free of GUI, windowing, mobile, audio-playback,
-  gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `selkies-ui`, `selkies-ui-wasm`,
+  gamepad, and native-client crates (`winit`, `objc2`, `ndk`, `cpal`, `gilrs`, `midir`, `selkies-ui`, `selkies-ui-wasm`,
   `selkies-client-core`, `selkies-sealskin`, `selkies-app`, `selkies-client`). `cargo xtask licenses` fails where a
   program of the server links one.
 - **One tree, no control twice**: a control is described once, in `crates/selkies-ui/src/panels`, with its id, name,
@@ -532,8 +532,8 @@ Each is documented in full where named; read that before changing the subsystem.
   predicted past. A WebSockets stream that one page streams keeps one reference frame (`video_reference_frames`, the
   WebSockets server's `capture_settings`) on every encoder but NVENC: every client decodes against the whole buffer on
   every frame, and TCP loses nothing, so there x264 and VA-API's H.264 and H.265 answer a drop with the key frame.
-  Once two pages or more stream the display, the encoder takes its own depth (`deepen_references`: x264 reopens in
-  place on the key frame the joining page starts from, a hardware session restarts its capture) and keeps it until its
+  Once two pages or more stream the display, the encoder takes its own depth (`deepen_references`: x264 and VA-API
+  reopen in place on the key frame the joining page starts from) and keeps it until its
   capture next starts, or x264's next resize, so a page beside the owner that its link leaves frames is predicted
   past, as NVENC and the encoders that keep a buffer of their own (libvpx, SVT-AV1 at a constant rate from 4.2,
   VA-API's VP8 and VP9, and its AV1 where the driver takes the session's picture headers) predict past it. x264 also

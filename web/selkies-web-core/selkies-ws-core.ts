@@ -880,8 +880,9 @@ const VISIBLE_FRAME_PROBE_MS = 2500;
  * without notification (the controller's tab-hide stops the broadcast
  * encoder) after the one-shot START_VIDEO watchdog is already cleared. While
  * visible, ready, and unpaused, a gap in video chunks resends START_VIDEO (the
- * server both resyncs a live capture and restarts a dead one), with
- * exponential backoff so a static stream is not spammed.
+ * server restarts a dead capture and gives a page that lacks a frame its key
+ * frame; one that lacks none, on a still screen, gets no answer and costs none),
+ * at growing intervals up to the shortest the server takes.
  */
 let sharedStallWatchdogId: number | null = null;
 let sharedDecoderUnavailableNoticed = false;
@@ -889,7 +890,7 @@ let lastSharedVideoChunkTime = 0;
 let sharedStallRecoveryAttempts = 0;
 let sharedStallNextRecoveryTime = 0;
 const SHARED_STALL_TIMEOUT_MS = 3000;
-const SHARED_STALL_MAX_BACKOFF_MS = 30000;
+const SHARED_STALL_MAX_BACKOFF_MS = 6000;
 const METRICS_INTERVAL_MS = 500;
 /**
  * Worklet depth past which the page's own audio relay drops packets: the

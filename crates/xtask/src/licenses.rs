@@ -98,7 +98,7 @@ const SHIPPED: [&str; 2] = ["selkies", "selkies-turn-rest"];
 /// [`CLIENT`].
 const SERVER: [&str; 3] = ["selkies", "selkies-desktop", "selkies-display-agent"];
 /// The native client's crates and what only a client has: windows, sound, and gamepads to play.
-const CLIENT: [&str; 12] = [
+const CLIENT: [&str; 13] = [
     "selkies-ui",
     "selkies-ui-wasm",
     "selkies-client-core",
@@ -110,6 +110,7 @@ const CLIENT: [&str; 12] = [
     "softbuffer",
     "cpal",
     "gilrs",
+    "midir",
     "arboard",
 ];
 

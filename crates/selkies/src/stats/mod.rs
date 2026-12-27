@@ -162,9 +162,9 @@ pub fn hardware_expected(
 }
 
 /// Complete a stream description that holds `gpu_present` with whether its session should be
-/// encoding on a GPU (`hardware_expected`). Where the node the operator named is not there
-/// (`absent`, `Settings::absent_encode_dri`), the reason says so whatever encodes: the session is
-/// on a GPU nobody named or on none, and what the probe of that node found speaks for no other.
+/// encoding on a GPU (`hardware_expected`). Where it should and the node the operator named is not
+/// there (`absent`, `Settings::absent_encode_dri`), the reason says so whatever encodes: the session
+/// is on a GPU nobody named or on none, and what the probe of that node found speaks for no other.
 fn expect_hardware(
     info: &mut Map<String, Json>,
     encoder: &str,

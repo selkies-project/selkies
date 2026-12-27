@@ -217,9 +217,15 @@ impl WebRtcService {
         }
         // A monitor is captured whole, whatever size it took, and so is another machine's screen,
         // whose capture follows it.
-        let monitors = self.deps.display.host_monitors();
-        let whole = monitors || self.deps.display.remote();
-        let (stream_w, stream_h) = if !whole
+        let (stream_w, stream_h) = if self.deps.display.host_monitors() {
+            let (width, height, _) = pipeline.geometry();
+            pipeline.set_geometry(realized_w, realized_h, None);
+            // One that keeps its size keeps its capture.
+            if (width, height) != (realized_w, realized_h) {
+                pipeline.restart_screen().await;
+            }
+            (realized_w, realized_h)
+        } else if !self.deps.display.remote()
             && (realized_w, realized_h) != (target_w, target_h)
             && realized_w >= target_w
             && realized_h >= target_h
@@ -234,9 +240,6 @@ impl WebRtcService {
         };
         let (_, _, region) = pipeline.geometry();
         pipeline.set_geometry(stream_w, stream_h, region);
-        if monitors {
-            pipeline.restart_screen().await;
-        }
         let mut st = self.st.lock();
         st.last_resize_success = true;
         st.last_resize_request = Some((target_w, target_h));

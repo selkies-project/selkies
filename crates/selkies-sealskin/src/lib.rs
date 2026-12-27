@@ -23,6 +23,7 @@ pub mod auth;
 pub mod client;
 pub mod e2ee;
 pub mod error;
+pub mod homes;
 pub mod qr;
 pub mod session_origin;
 
@@ -32,10 +33,9 @@ pub use auth::{
     sign_rs256_jwt,
 };
 pub use client::{
-    AdminStatus, Application, HomeDir, IDEMPOTENCY_KEY_HEADER, LaunchFileRequest, LaunchProgress,
+    AdminStatus, Application, IDEMPOTENCY_KEY_HEADER, LaunchFileRequest, LaunchProgress,
     LaunchRequest, LaunchResponse, LaunchResult, LaunchSimpleRequest, LaunchUrlRequest,
-    SESSION_ID_HEADER, SealSkinClient, SendFileRequest, SendFileResponse, SessionInfo,
-    UploadResult,
+    SESSION_ID_HEADER, SealSkinClient, SessionInfo, Uploaded,
 };
 pub use e2ee::{
     CONFIRM_KEY_INFO, E2eeSession, E2eeV2PinStore, Envelope, HandshakeExchangeRequest,
@@ -79,7 +79,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
-    use crate::auth::{encode_pem, hex_encode_lower};
+    use crate::auth::encode_pem;
 
     #[test]
     fn server_profile_round_trips_through_json() {
@@ -200,6 +200,7 @@ mod tests {
         opened_urls: Vec<(String, String)>,
         uploads: HashMap<String, Vec<Vec<u8>>>,
         homedirs: Vec<String>,
+        sent_files: Vec<serde_json::Value>,
         pending: HashMap<String, PendingServerHandshake>,
         sessions: HashMap<String, [u8; 32]>,
     }
@@ -228,6 +229,7 @@ mod tests {
                 opened_urls: Vec::new(),
                 uploads: HashMap::new(),
                 homedirs: vec!["default".to_owned()],
+                sent_files: Vec::new(),
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
             }
@@ -324,7 +326,7 @@ mod tests {
                         &mut sig,
                     )
                     .expect("rsa-pss sign");
-                let hs_id_str = hex_encode_lower(&hs_id);
+                let hs_id_str = BASE64.encode(hs_id);
                 self.pending.insert(
                     hs_id_str.clone(),
                     PendingServerHandshake {
@@ -458,7 +460,7 @@ mod tests {
                 self.dispatch_api(&req.method, &req.target, &req.headers, &plaintext_req);
             if let Some(key) = e2ee_key
                 && is_json
-                && status == "200 OK"
+                && status.starts_with('2')
             {
                 let env = seal_envelope(&key, &plain_resp).expect("seal resp");
                 return (
@@ -597,12 +599,17 @@ mod tests {
                         true,
                     )
                 }
-                ("POST", "/api/sessions/sess-launched-77/send_file") => (
-                    "200 OK",
-                    "application/json",
-                    br#"{"status":"ok","path":"/uploads/report.txt"}"#.to_vec(),
-                    true,
-                ),
+                ("POST", "/api/sessions/sess-launched-77/send_file") => {
+                    self.sent_files
+                        .push(serde_json::from_slice(body).expect("send_file json"));
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"status":"success","message":"File 'report.txt' sent to session."}"#
+                            .to_vec(),
+                        true,
+                    )
+                }
                 ("GET", "/api/sessions/sess-launched-77/screenshot") => (
                     "200 OK",
                     "image/png",
@@ -610,26 +617,23 @@ mod tests {
                     false,
                 ),
                 ("GET", "/api/homedirs") => {
-                    let list: Vec<_> = self
-                        .homedirs
-                        .iter()
-                        .map(|n| serde_json::json!({"name": n}))
-                        .collect();
+                    let answer = serde_json::json!({ "home_dirs": self.homedirs });
                     (
                         "200 OK",
                         "application/json",
-                        serde_json::to_vec(&serde_json::json!({ "homedirs": list })).expect("json"),
+                        serde_json::to_vec(&answer).expect("json"),
                         true,
                     )
                 }
                 ("POST", "/api/homedirs") => {
                     let v: serde_json::Value = serde_json::from_slice(body).expect("homedir json");
-                    let name = v["name"].as_str().expect("name").to_owned();
+                    let name = v["home_name"].as_str().expect("home_name").to_owned();
                     self.homedirs.push(name.clone());
+                    let answer = serde_json::json!({ "status": "success", "home_name": name });
                     (
-                        "200 OK",
+                        "201 Created",
                         "application/json",
-                        serde_json::to_vec(&serde_json::json!({ "name": name })).expect("json"),
+                        serde_json::to_vec(&answer).expect("json"),
                         true,
                     )
                 }
@@ -658,14 +662,24 @@ mod tests {
                     let bytes = BASE64
                         .decode(v["chunk_data_b64"].as_str().expect("chunk_data_b64"))
                         .expect("chunk b64");
-                    self.uploads.entry(id).or_default().push(bytes);
+                    let held = self.uploads.entry(id).or_default();
+                    assert_eq!(v["chunk_index"], held.len(), "in their order");
+                    held.push(bytes);
+                    let answer =
+                        serde_json::json!({ "status": "ok", "chunk_index": held.len() - 1 });
                     (
                         "200 OK",
                         "application/json",
-                        serde_json::to_vec(&serde_json::json!({
-                            "file_path": "/uploads/report.txt"
-                        }))
-                        .expect("json"),
+                        serde_json::to_vec(&answer).expect("json"),
+                        true,
+                    )
+                }
+                ("DELETE", "/api/upload/up-55") => {
+                    self.uploads.remove("up-55");
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"status":"success"}"#.to_vec(),
                         true,
                     )
                 }
@@ -786,35 +800,32 @@ mod tests {
             .await
             .expect("stop session");
 
-        let created_dir = kf_client
+        kf_client
             .create_homedir("work")
             .await
             .expect("create homedir");
-        assert_eq!(created_dir.name, "work");
         let dirs = kf_client.list_homedirs().await.expect("list homedirs");
-        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs, ["default", "work"]);
         kf_client
             .delete_homedir("work")
             .await
             .expect("delete homedir");
 
+        // One that ends before its size is given up, and one of more than two chunks arrives whole.
+        let short = kf_client.upload("report.txt", 9, &b"short"[..], |_| {});
+        assert!(short.await.is_err());
+        assert!(!state.lock().uploads.contains_key("up-55"));
+        let report: Vec<u8> = (0..2_500_000u32).map(|at| (at % 251) as u8).collect();
+        let mut sent = Vec::new();
         let upload = kf_client
-            .upload_in_chunks("report.txt", b"hello-sealskin-chunked-upload", 10)
+            .upload("report.txt", report.len() as u64, &report[..], |bytes| {
+                sent.push(bytes);
+            })
             .await
             .expect("chunked upload");
-        assert_eq!(upload.upload_id, "up-55");
-        assert_eq!(upload.chunks_uploaded, 3);
-        assert_eq!(upload.file_path.as_deref(), Some("/uploads/report.txt"));
-        let assembled: Vec<u8> = state
-            .lock()
-            .uploads
-            .get("up-55")
-            .expect("uploaded chunks")
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
-        assert_eq!(assembled, b"hello-sealskin-chunked-upload");
+        assert_eq!(sent, [1_048_576, 2_097_152, 2_500_000]);
+        assert_eq!((&upload.upload_id[..], upload.total_chunks), ("up-55", 3));
+        assert!(state.lock().uploads["up-55"].concat() == report);
 
         // 3. Gateway-resilient launch_and_poll (survives initial 503 with same X-Idempotency-Key),
         //    open_url_in_session, send_file_to_session, screenshot, and SessionHandoff!
@@ -863,19 +874,27 @@ mod tests {
             )]
         );
 
-        let sent_file = ak_client
-            .send_file_to_session(
-                "sess-launched-77",
-                &SendFileRequest {
-                    filename: "report.txt".to_owned(),
-                    file_path: upload.file_path.clone(),
-                    upload_id: Some(upload.upload_id),
-                    data_base64: None,
-                },
-            )
+        ak_client
+            .send_file_to_session("sess-launched-77", &upload)
             .await
             .expect("send_file_to_session");
-        assert_eq!(sent_file.status, "ok");
+        // What the server has to have, by these names.
+        let taken = serde_json::json!({
+            "filename": "report.txt", "upload_id": "up-55", "total_chunks": 3
+        });
+        assert_eq!(state.lock().sent_files, [taken]);
+        let request = LaunchFileRequest {
+            app_id: "firefox".to_owned(),
+            file: upload,
+            open_file_on_launch: true,
+            homedir: Some("default".to_owned()),
+            ..Default::default()
+        };
+        let asked = serde_json::json!({
+            "application_id": "firefox", "filename": "report.txt", "upload_id": "up-55",
+            "total_chunks": 3, "open_file_on_launch": true, "home_name": "default"
+        });
+        assert_eq!(serde_json::to_value(&request).expect("json"), asked);
 
         let shot = ak_client
             .session_screenshot("sess-launched-77")

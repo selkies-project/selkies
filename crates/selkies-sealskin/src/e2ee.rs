@@ -452,20 +452,17 @@ impl PendingHandshake {
                 SealSkinError::Handshake("server RSA-PSS SHA-256 nonce signature failed".to_owned())
             })?;
 
-        let handshake_id = match &resp.handshake_id {
-            Some(id) => {
-                let decoded_id = decode_handshake_id_16(id).ok_or_else(|| {
-                    SealSkinError::Handshake(format!("malformed handshake_id `{id}`"))
-                })?;
-                verify_slices_are_equal(&decoded_id, &parts.handshake_id).map_err(|_| {
-                    SealSkinError::Handshake(
-                        "response handshake_id does not match signed nonce".to_owned(),
-                    )
-                })?;
-                id.clone()
-            }
-            None => hex_encode_lower(&parts.handshake_id),
-        };
+        // The server knows the handshake by this name, which stands in what it signed.
+        let handshake_id = BASE64.encode(parts.handshake_id);
+        if resp
+            .handshake_id
+            .as_ref()
+            .is_some_and(|id| *id != handshake_id)
+        {
+            return Err(SealSkinError::Handshake(
+                "response handshake_id does not match signed nonce".to_owned(),
+            ));
+        }
 
         let (kem_pub_bytes, kem_ct_bytes, kem_ss_bytes) = match parts.selected {
             0 => (Vec::new(), Vec::new(), Vec::new()),
@@ -618,21 +615,6 @@ pub fn open_envelope(key: &[u8; 32], envelope: &Envelope) -> Result<Vec<u8>> {
     Ok(plaintext.to_vec())
 }
 
-/// Decodes a 16-byte handshake identifier formatted as 32 hex chars (with optional UUID hyphens).
-fn decode_handshake_id_16(raw: &str) -> Option<[u8; 16]> {
-    let hex: String = raw.chars().filter(|&c| c != '-').collect();
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-    for (slot, chunk) in out.iter_mut().zip(pairs) {
-        let s = std::str::from_utf8(chunk).ok()?;
-        *slot = u8::from_str_radix(s, 16).ok()?;
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use aws_lc_rs::encoding::AsDer;
@@ -736,7 +718,7 @@ mod tests {
             version: Some(VERSION),
             nonce: BASE64.encode(nonce_bytes),
             signature: BASE64.encode(&sig),
-            handshake_id: Some(hex_encode_lower(&nonce_parts.handshake_id)),
+            handshake_id: Some(BASE64.encode(nonce_parts.handshake_id)),
             kem: Some(ML_KEM_768.to_owned()),
             kem_public_key: Some(BASE64.encode(kem_pub_bytes.as_ref())),
         };

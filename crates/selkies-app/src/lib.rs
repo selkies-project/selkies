@@ -64,6 +64,7 @@ mod hold;
 pub mod keep;
 #[cfg(not(target_family = "wasm"))]
 pub mod keys;
+pub mod midi_io;
 pub mod mobile;
 #[cfg(target_os = "linux")]
 mod motion_x11;
@@ -77,6 +78,8 @@ pub mod picture;
 #[cfg(not(target_family = "wasm"))]
 pub mod place;
 pub mod printing;
+#[cfg(not(target_family = "wasm"))]
+mod processor;
 #[cfg(not(target_family = "wasm"))]
 pub mod seamless;
 pub mod sent;

@@ -341,6 +341,20 @@ pub trait RelayHost: Send + Sync {
     ) -> Option<Arc<Mutex<DisplayLink>>>;
 }
 
+/// What a page that asks for its stream again (`START_VIDEO`) holds of it
+/// (`VideoRelay::page_holds`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageHolds {
+    /// Every frame sent since its last key frame, and none was left out: a page that hears nothing
+    /// looks at a still screen, or at a queue on its path, and a key frame would add nothing.
+    All,
+    /// All but a run left out from this frame on, which nothing told the encoder of: the frame that
+    /// would have is one the still screen never sent.
+    AllBut(u16),
+    /// Nothing it can go on from, or something it said it lost: it needs a key frame.
+    Nothing,
+}
+
 /// What a relay answers the encoder before a frame of a still screen's cleanup
 /// (`VideoRelay::cleanup_room`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +444,12 @@ struct Inner {
     tracked: bool,
     gated: bool,
     lost_gated: bool,
+    /// The page was told to start its decoders over, or asked for a key frame, since the last key
+    /// frame it was sent.
+    wants_key: bool,
+    /// The oldest frame the page said it lost (`LOST_FRAME`) since the last frame it was sent that
+    /// decodes without it.
+    page_lost: Option<u16>,
     /// The padding the display's steer asks of this relay, until `pad_until`; when the next
     /// chunk is due, and when one last had a ping behind it.
     pad_bps: f64,
@@ -607,6 +627,8 @@ impl VideoRelay {
                 tracked: false,
                 gated: false,
                 lost_gated: false,
+                wants_key: false,
+                page_lost: None,
                 pad_bps: 0.0,
                 pad_until: 0.0,
                 pad_next: 0.0,
@@ -1006,6 +1028,60 @@ impl VideoRelay {
         }
     }
 
+    /// The page starts its decoders over, or asked for a key frame: until one is sent it has
+    /// nothing to go on from (`page_holds`).
+    pub fn note_wants_key(&self) {
+        self.inner.lock().wants_key = true;
+    }
+
+    /// The page let `frame_id` go undecoded, whether or not the encoder is told; whether it lacked
+    /// nothing until then.
+    pub fn note_page_lost(&self, frame_id: u16) -> bool {
+        let mut inner = self.inner.lock();
+        let first = inner.page_lost.is_none();
+        if inner
+            .page_lost
+            .is_none_or(|lost| frame_id.wrapping_sub(lost) >= 0x8000)
+        {
+            inner.page_lost = Some(frame_id);
+        }
+        first
+    }
+
+    /// Whether the page lost a frame nothing it was sent since goes past.
+    pub fn page_lacks(&self) -> bool {
+        self.inner.lock().page_lost.is_some()
+    }
+
+    /// What the page holds of its stream, as it asks for it again. A run named here
+    /// (`PageHolds::AllBut`) counts as told: a page that asks again with nothing having come of it
+    /// needs a key frame.
+    pub fn page_holds(&self) -> PageHolds {
+        let mut inner = self.inner.lock();
+        if inner.stopped
+            || inner.gated
+            || inner.wants_key
+            || inner.page_lost.is_some()
+            || inner.live_rows.is_empty()
+        {
+            return PageHolds::Nothing;
+        }
+        let Some(first) = inner.lost_first else {
+            return PageHolds::All;
+        };
+        if inner.lost_told {
+            return if now() - inner.lost_since > VIDEO_RELAY_LOST_RECOVERY_SECONDS {
+                PageHolds::Nothing
+            } else {
+                PageHolds::All
+            };
+        }
+        inner.lost_told = true;
+        inner.lost_since = now();
+        self.count(RunEvent::Reported);
+        PageHolds::AllBut(first)
+    }
+
     /// Whether this client's path takes a frame of `len` bytes of a still screen's cleanup now,
     /// asked before the encoder codes it (`CaptureSettings::cleanup_room`). A `gated` owner is
     /// sent nothing, so it has none. The frame coded on this word goes whatever it came to
@@ -1183,6 +1259,8 @@ impl VideoRelay {
                 inner.tracked = h.reference != h.frame_id;
             }
             if h.key {
+                inner.wants_key = false;
+                inner.page_lost = None;
                 inner.since_key = 0;
                 inner.numbered = h.codec == WIRE_H264;
                 inner.anchored = false;
@@ -1201,6 +1279,12 @@ impl VideoRelay {
                 inner.anchored = inner.anchored || h.anchor;
                 let forward = self.forward(&mut inner, h.frame_id, h.reference, h.anchor, pacing);
                 deliver = forward == Some(true);
+                if deliver
+                    && let Some(lost) = inner.page_lost
+                    && h.reference.wrapping_sub(lost) >= 0x8000
+                {
+                    inner.page_lost = None;
+                }
                 if forward.is_none() {
                     inner.live_rows.clear();
                     self.end_run(&mut inner, RunEvent::TimedOut);
@@ -2223,6 +2307,26 @@ mod tests {
         assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Reached);
         advance(VIDEO_RELAY_LOST_RECOVERY_SECONDS + 0.1);
         assert_eq!(r.relay.cleanup_room(400, true), CleanupWord::Full);
+    }
+
+    /// A page whose last frames were left out, with none after them to say so, names them as it asks
+    /// for its stream; asking again once nothing came of that, it needs a key frame.
+    #[tokio::test]
+    async fn a_page_left_out_of_the_last_frames_names_them_once() {
+        reset_clock();
+        let r = rig(false, true, 100_000, None);
+        assert_eq!(r.relay.page_holds(), PageHolds::Nothing);
+        r.relay.offer(key(1));
+        assert_eq!(r.relay.page_holds(), PageHolds::All);
+        for n in 2..2 + ROOM as u16 + 1 {
+            r.relay.offer(delta(n, n - 1));
+        }
+        let first = r.relay.lost_first().expect("a run without room");
+        assert!(r.server.reports().is_empty());
+        assert_eq!(r.relay.page_holds(), PageHolds::AllBut(first));
+        assert_eq!(r.relay.page_holds(), PageHolds::All, "its frame is coming");
+        advance(VIDEO_RELAY_LOST_RECOVERY_SECONDS + 0.1);
+        assert_eq!(r.relay.page_holds(), PageHolds::Nothing);
     }
 
     #[test]

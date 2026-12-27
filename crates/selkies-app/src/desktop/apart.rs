@@ -15,72 +15,80 @@ impl DesktopApp {
         let primary = self.primary.as_ref().map(|p| &p.renderer);
         let others = self.secondaries.values().map(|sec| &sec.renderer);
         for renderer in primary.into_iter().chain(others) {
-            if let WindowRenderer::Canvas(canvas) = renderer {
-                canvas.rest(rests);
-            }
+            renderer.canvas.rest(rests);
         }
     }
 
     /// Turns the camera off where the window cannot show that it is on.
     pub(super) fn guard_camera(&mut self, now: Instant) {
-        let Some(WindowRenderer::Canvas(canvas)) = self.primary.as_ref().map(|p| &p.renderer)
-        else {
+        let Some(renderer) = self.primary.as_ref().map(|p| &p.renderer) else {
             return;
         };
-        if self.front.has_camera() && canvas.stands(now) {
+        if self.front.has_camera() && renderer.canvas.stands(now) {
             log::warn!(target: "desktop", "the camera goes off, as the window cannot show it");
             self.front.turn_camera(false);
         }
     }
 }
 
-/// Hands `canvas` what the window of `size` shows, with its `bar` and as far as it has `zoom`ed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "packs window scene state for the dedicated draw thread"
-)]
-pub(super) fn hand(
-    canvas: &mut Canvas<Presenter>,
-    front: &mut FrontController,
-    size: PhysicalSize<u32>,
-    zoom: Option<VideoZoomState>,
-    bar: Option<Small>,
-    chop: bool,
-    bar_crop: Option<(BarEdge, u32)>,
-    bar_strip: Option<BarStripTarget>,
-) {
-    let interface = (front.ui.changed() || !canvas.has_interface()).then(|| front.ui.draw_gpu());
-    let streaming = front.mode == FrontMode::Streaming;
-    let pictures = front.pictures().filter(|_| streaming || zoom.is_some());
-    let live = pictures.as_ref().is_some_and(|slot| slot.lock().is_some());
-    let shows_still = front.still_overlay.has_active_overlay() && (streaming || live);
-    let hub = &front.ui.state;
-    let preview = (zoom.is_some() && !live)
-        .then(|| hub.hub_session_preview(&hub.hub.transition.session_id_or_app_id))
-        .flatten()
-        .map(|(_, preview)| Small {
-            pixels: preview.rgba.clone(),
-            width: preview.width,
-            height: preview.height,
-        });
-    let scene = Scene {
-        size: size.into(),
-        logical: (front.ui.metrics.width, front.ui.metrics.height),
-        pictures,
-        preview,
-        still: shows_still.then(|| Arc::clone(&front.still_overlay)),
-        bar,
-        pointer: front.pointer_drawn(),
-        zoom,
-        chop: chop && streaming,
-        bar_crop: if chop && streaming { bar_crop } else { None },
-        bar_strip: if chop && streaming { bar_strip } else { None },
-    };
-    canvas.hand(scene, interface);
+impl PrimaryWindow {
+    /// Hands what the window of `size` shows to the thread that draws it, with its `bar` and as far as
+    /// it has `zoom`ed, which the graphics card alone does.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "packs window scene state for the dedicated draw thread"
+    )]
+    pub(super) fn hand(
+        &mut self,
+        front: &mut FrontController,
+        size: PhysicalSize<u32>,
+        zoom: Option<VideoZoomState>,
+        bar: Option<Small>,
+        chop: bool,
+        bar_crop: Option<(BarEdge, u32)>,
+        bar_strip: Option<BarStripTarget>,
+    ) {
+        let Renderer { canvas, is_gpu } = &mut self.renderer;
+        let zoom = zoom.filter(|_| *is_gpu);
+        let changed = front.ui.changed();
+        let interface =
+            (*is_gpu && (changed || !canvas.has_interface())).then(|| front.ui.draw_gpu());
+        if !*is_gpu && (changed || self.ui_surface.is_none()) {
+            self.ui_surface = Some(Arc::new(front.ui.draw_cpu()));
+        }
+        let streaming = front.mode == FrontMode::Streaming;
+        let pictures = front.pictures().filter(|_| streaming || zoom.is_some());
+        let live = pictures.as_ref().is_some_and(|slot| slot.lock().is_some());
+        let shows_still = front.still_overlay.has_active_overlay() && (streaming || live);
+        let hub = &front.ui.state;
+        let preview = (zoom.is_some() && !live)
+            .then(|| hub.hub_session_preview(&hub.hub.transition.session_id_or_app_id))
+            .flatten()
+            .map(|(_, preview)| Small {
+                pixels: preview.rgba.clone(),
+                width: preview.width,
+                height: preview.height,
+            });
+        let scene = Scene {
+            size: size.into(),
+            logical: (front.ui.metrics.width, front.ui.metrics.height),
+            pictures,
+            preview,
+            still: shows_still.then(|| Arc::clone(&front.still_overlay)),
+            sheet: self.ui_surface.clone(),
+            bar,
+            pointer: front.pointer_drawn(),
+            zoom,
+            chop: chop && streaming,
+            bar_crop: if chop && streaming { bar_crop } else { None },
+            bar_strip: if chop && streaming { bar_strip } else { None },
+        };
+        canvas.hand(scene, interface);
+    }
 }
 
 impl SecondaryWindow {
-    /// Hands what the window of `size` shows to the thread that draws it, if one does, with its `bar`.
+    /// Hands what the window of `size` shows to the thread that draws it, with its `bar`.
     pub(super) fn hand(
         &mut self,
         size: PhysicalSize<u32>,
@@ -89,9 +97,6 @@ impl SecondaryWindow {
         bar_crop: Option<(BarEdge, u32)>,
         bar_strip: Option<BarStripTarget>,
     ) {
-        let WindowRenderer::Canvas(canvas) = &mut self.renderer else {
-            return;
-        };
         let still = &self.still_overlay;
         let scene = Scene {
             size: size.into(),
@@ -104,6 +109,6 @@ impl SecondaryWindow {
             bar_strip: if chop { bar_strip } else { None },
             ..Scene::default()
         };
-        canvas.hand(scene, None);
+        self.renderer.canvas.hand(scene, None);
     }
 }

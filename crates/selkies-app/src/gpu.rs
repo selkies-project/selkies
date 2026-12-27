@@ -12,13 +12,16 @@
 //! OpenGL, or with Metal on Apple's systems.
 
 use std::mem::size_of;
+use std::sync::Arc;
 
 use selkies_client_core::chop::ChopMask;
 use selkies_client_core::decode::color::{Colors, Depth, PlaneLayout};
 use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
 use selkies_ui::batch::{UiCmd, UiFrame, UiGrad, UiInstance, UiTextureId};
+use selkies_ui::draw::CpuSurface;
 
 use crate::chrome::RgbaImageRef;
+use crate::front::CursorImage;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub use crate::gpu_gl::GlPresenter as Presenter;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -470,9 +473,17 @@ pub enum VideoSource<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum StillSource<'a> {
     /// As it is now, which goes to the graphics card where it changed.
-    New(&'a StillOverlayCompositor),
+    New(&'a Arc<StillOverlayCompositor>),
     /// The one that is on the graphics card.
     Kept,
+}
+
+/// The interface as the processor drew it.
+#[derive(Clone, Copy, Debug)]
+pub struct Sheet<'a> {
+    pub interface: &'a CpuSurface,
+    /// The session's pointer where this program draws it, and its place in points.
+    pub pointer: Option<(&'a CursorImage, [f32; 4])>,
 }
 
 /// All inputs submitted to [`Presenter`] for one hardware-accelerated composition pass.
@@ -490,6 +501,8 @@ pub struct PresentFrame<'a> {
     pub video: Option<VideoSource<'a>>,
     /// Optional lossless PNG still-screen overlay compositor.
     pub still_overlay: Option<StillSource<'a>>,
+    /// What the processor drew of the interface, for a window that it draws.
+    pub sheet: Option<Sheet<'a>>,
     /// Optional GPU UI display list produced by `SelkiesUi::draw_gpu()`.
     pub ui_frame: Option<&'a UiFrame>,
     /// Optional straight-RGBA8 top-edge hover chrome bar drawn at physical `(0, 0)`.

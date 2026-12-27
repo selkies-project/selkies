@@ -56,6 +56,26 @@ impl WaylandKeymapOwner {
         false
     }
 
+    /// No keymap was built, so no keysym has keys to press.
+    pub fn presses(&self, _keysym: u32) -> bool {
+        false
+    }
+
+    /// No keymap was built, so no chord has a key.
+    pub fn resolves_chord(&self, _keysym: u32) -> bool {
+        false
+    }
+
+    /// No keymap was built, so nothing is spelled with its keys.
+    pub fn spells(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// No keymap was built, so no keys pass through one to a host.
+    pub fn on_host(&self) -> bool {
+        false
+    }
+
     /// No keymap was built, so no keysym has a base keycode.
     pub fn base_keycode(&self, _keysym: u32) -> Option<u32> {
         None
@@ -69,6 +89,11 @@ impl WaylandKeymapOwner {
     /// Nothing was pressed through an owner that never built.
     pub fn held_count(&self) -> usize {
         0
+    }
+
+    /// Nothing was pressed through an owner that never built.
+    pub fn held_keycode(&self, _keysym: u32) -> Option<u32> {
+        None
     }
 
     /// No keymap was built, so text is not typed here; the caller falls back per character.

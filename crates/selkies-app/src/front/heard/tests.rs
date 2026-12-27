@@ -205,3 +205,53 @@ fn a_server_gets_the_microphone_from_its_user_alone() {
     assert!(desk.microphone().is_empty());
     assert!(desk.front.vault.prefs.picks.is_empty());
 }
+
+#[test]
+fn the_decoder_stands_beside_the_encoder() {
+    use selkies_client_core::decode::DecoderBackend;
+    let mut desk = Desk::new("decoder");
+    desk.hear(r#"{"type":"stream_info","info":{"encoder":"NVENC","hardware":true}}"#);
+    desk.front.note_decoder(DecoderBackend::HardwareNvdec);
+    let shown = &desk.front.ui.state.stream_info;
+    assert_eq!(shown.encoder_name, "NVENC");
+    assert!(shown.decoder_name == "NVDEC" && shown.hardware_decode);
+    // A decoder that gave up hands over to another one.
+    desk.front.note_decoder(DecoderBackend::SoftwareOpenH264);
+    let shown = &desk.front.ui.state.stream_info;
+    assert!(shown.decoder_name == "OpenH264" && !shown.hardware_decode);
+}
+
+#[test]
+fn a_machine_whose_screen_is_away_is_said_until_it_is_back() {
+    let mut desk = Desk::new("machine");
+    let says = |desk: &mut Desk, trouble: Option<&str>| {
+        let mut said = serde_json::Map::new();
+        if let Some(trouble) = trouble {
+            said.insert("machine_trouble".to_owned(), json!({"value": trouble}));
+        }
+        desk.front
+            .apply_session_update(SessionUpdate::ServerSettings(said));
+        let toasts = &desk.front.ui.state.toasts;
+        toasts
+            .iter()
+            .map(|toast| toast.offer.is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(says(&mut desk, Some("away")), [false], "it is asked anyway");
+    assert_eq!(says(&mut desk, Some("login")), [true], "one, and a button");
+    desk.told();
+    desk.front.execute_ui_command(UiCommand::SetSetting {
+        key: MACHINE_AGAIN.to_owned(),
+        value: json!(true),
+    });
+    assert_eq!(desk.told(), ["vnc"]);
+    assert!(desk.front.vault.prefs.picks.is_empty());
+    assert!(says(&mut desk, None).is_empty());
+    // A viewer sees why, and has nothing to press.
+    desk.front.ui.state.snapshot.role = SessionRole::Viewer;
+    assert_eq!(says(&mut desk, Some("refused")), [false]);
+    let lost = SessionUpdate::ConnectionChanged(ConnectionStatus::Reconnecting);
+    desk.front.apply_session_update(lost);
+    let toasts = &desk.front.ui.state.toasts;
+    assert!(toasts.iter().all(|toast| toast.about == "lost"));
+}

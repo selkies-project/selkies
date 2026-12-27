@@ -1157,6 +1157,7 @@ mod tests {
             logical_height: SIZE.1,
             video: None,
             still_overlay: None,
+            sheet: None,
             ui_frame: None,
             chrome_rgba: None,
             video_zoom: None,

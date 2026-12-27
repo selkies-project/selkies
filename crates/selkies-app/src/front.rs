@@ -54,7 +54,7 @@ use selkies_client_core::{
 use selkies_sealskin::{
     Application, ApplicationKey, LaunchRequest, LaunchSimpleRequest, LaunchUrlRequest,
     PairingPayload, ParsedKeyFile, SealSkinClient, SealSkinError, ServerProfile, SessionInfo,
-    parse_pairing_payload,
+    homes, homes::Home, parse_pairing_payload,
 };
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, DisplayMode, InputOwnership, SessionRole,
@@ -66,7 +66,7 @@ use selkies_ui::rules::seamless_key;
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt,
+    AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt, HomeAsk, Homes,
     HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo, ModalKind,
     RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind, SealSkinWorkspace,
     StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
@@ -82,6 +82,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 mod heard;
+mod midi;
 mod palette;
 mod playing;
 mod pointer;
@@ -359,10 +360,22 @@ impl HubPicture {
 enum Waiting {
     Session(Box<ClientConfig>),
     SealSkinWorkspace,
-    SealSkinLaunch {
-        app_id: String,
-        open_url: Option<String>,
-    },
+    SealSkinLaunch(Launch),
+}
+
+/// An application to start at a SealSkin server.
+#[derive(Clone, Debug)]
+struct Launch {
+    app_id: String,
+    open_url: Option<String>,
+    /// Whether it takes its home folder though a running session has it.
+    shares_home: bool,
+}
+
+/// What waits for the answer to a [`HomeAsk`].
+enum HomeQuestion {
+    InUse { launch: Launch, session_id: String },
+    Delete(String),
 }
 
 /// Where a link leads that another program opened.
@@ -370,6 +383,16 @@ enum Waiting {
 pub enum Linked {
     Session(Box<ClientConfig>),
     SealSkin(SealSkinLaunchConfig),
+}
+
+impl Launch {
+    const fn of(app_id: String, open_url: Option<String>) -> Self {
+        Self {
+            app_id,
+            open_url,
+            shares_home: false,
+        }
+    }
 }
 
 impl Linked {
@@ -515,6 +538,14 @@ enum SealSkinUpdate {
     WorkspaceRefreshed {
         apps: Vec<Application>,
         sessions: Vec<SessionInfo>,
+        homes: Option<Vec<String>>,
+    },
+    /// The home folders after one was made or deleted, or why that failed.
+    Homes(std::result::Result<Vec<String>, String>),
+    /// A running session has the home folder of a launch.
+    HomeInUse {
+        launch: Launch,
+        session: Box<SessionInfo>,
     },
     WorkspaceError(String),
     UntrustedCertificate(CertificateQuestion),
@@ -606,6 +637,8 @@ pub struct FrontController {
     pub certificate_question: Option<CertificateQuestion>,
     /// The link its user is asked about.
     link_question: Option<Linked>,
+    /// What waits for a word about a home folder.
+    home_question: Option<HomeQuestion>,
     /// What carries the session, beside what the user chose, for the interface to show.
     pub transport_in_use: Option<InUse>,
     /// The session WebRTC found no path for, to be opened over WebSockets if its user says so.
@@ -627,6 +660,7 @@ pub struct FrontController {
     assistant: Option<String>,
     /// The places of the modifiers the palette holds.
     pub(crate) soft_held: Vec<&'static str>,
+    midi: midi::Devices,
     /// When the chord of the palette that is held is let go of, and by what.
     chord_end: Option<(Instant, Vec<String>)>,
     /// Whether a window of the session has the focus.
@@ -722,6 +756,7 @@ fn caret_of(told: &str) -> Option<(String, [f32; 4])> {
 /// What passes with the session, or is kept elsewhere, and so is not a setting to keep.
 const PASSING: &[&str] = &[
     capture::ANSWER,
+    heard::MACHINE_AGAIN,
     heard::DEMAND,
     "certificate",
     "keep_login",
@@ -729,6 +764,7 @@ const PASSING: &[&str] = &[
     "copied_files",
     "gaming_mode",
     "grab_shortcut",
+    "home_ask",
     "link",
     "print_always",
     "print_document",
@@ -829,6 +865,7 @@ impl FrontController {
                 apps: Vec::new(),
                 running: Vec::new(),
                 active_launch: None,
+                homes: None,
             });
         }
         ui_state.snapshot = SessionSnapshot {
@@ -905,6 +942,7 @@ impl FrontController {
             sealskin_launch: None,
             certificate_question: None,
             link_question: None,
+            home_question: None,
             transport_in_use: None,
             blocked: None,
             session_caret: None,
@@ -912,6 +950,7 @@ impl FrontController {
             interface_open: false,
             chord_end: None,
             soft_held: Vec::new(),
+            midi: midi::Devices::default(),
             assistant: None,
             focused: false,
             held_keys: Mutex::default(),
@@ -1157,7 +1196,9 @@ impl FrontController {
             apps: Vec::new(),
             running: Vec::new(),
             active_launch: None,
+            homes: None,
         });
+        self.home_question = None;
         self.ui.state.hub.active_tab = selkies_ui::state::HubTab::SealSkinApps;
 
         match SealSkinClient::new(profile) {
@@ -1166,7 +1207,7 @@ impl FrontController {
                 self.sealskin_client = Some(Arc::clone(&client));
                 self.spawn_sealskin_refresh(Arc::clone(&client));
                 if let Some(app_id) = auto_launch_app {
-                    self.spawn_sealskin_launch(client, app_id, auto_open_url);
+                    self.spawn_sealskin_launch(client, Launch::of(app_id, auto_open_url));
                 }
             }
             Err(err) => {
@@ -1180,13 +1221,17 @@ impl FrontController {
         self.runtime.spawn(async move {
             let apps = client.list_applications().await;
             let sessions = client.list_sessions().await;
-            match (apps, sessions) {
-                (Ok(apps), Ok(sessions)) => {
-                    let _ = tx
-                        .send(SealSkinUpdate::WorkspaceRefreshed { apps, sessions })
-                        .await;
+            let homes = client.kept_homes().await;
+            match (apps, sessions, homes) {
+                (Ok(apps), Ok(sessions), Ok(homes)) => {
+                    let refreshed = SealSkinUpdate::WorkspaceRefreshed {
+                        apps,
+                        sessions,
+                        homes,
+                    };
+                    let _ = tx.send(refreshed).await;
                 }
-                (Err(err), _) | (_, Err(err)) => {
+                (Err(err), ..) | (_, Err(err), _) | (.., Err(err)) => {
                     if let Some(certificate) = err.untrusted().cloned() {
                         let question = CertificateQuestion {
                             certificate,
@@ -1363,12 +1408,79 @@ impl FrontController {
             .update_stream_size(PRIMARY_DISPLAY_ID, width, height);
     }
 
-    fn spawn_sealskin_launch(
-        &mut self,
-        client: Arc<SealSkinClient>,
-        app_id: String,
-        open_url: Option<String>,
-    ) {
+    /// Where the workspace's launches keep their files.
+    fn home_pick(&self) -> String {
+        let workspace = self.ui.state.hub.sealskin.as_ref();
+        let picked = workspace.and_then(|ws| self.vault.prefs.sealskin_homes.get(&ws.server_url));
+        picked.map_or(homes::AUTO, String::as_str).to_owned()
+    }
+
+    /// Shows the home folders there are now, with the pick where it is one of them.
+    fn show_homes(&mut self, homes: Option<&[String]>) {
+        let picked = self.home_pick();
+        let Some(ws) = self.ui.state.hub.sealskin.as_mut() else {
+            return;
+        };
+        ws.homes = homes.map(|homes| {
+            let names = homes::pickable(homes);
+            let is_there = picked == homes::TEMPORARY || names.contains(&picked);
+            Homes {
+                picked: if is_there {
+                    picked
+                } else {
+                    homes::AUTO.to_owned()
+                },
+                names,
+            }
+        });
+        self.ui.mark_dirty();
+    }
+
+    /// Has `change` make or delete a home folder, and shows what is there after it.
+    fn change_homes<F>(&self, change: impl FnOnce(Arc<SealSkinClient>) -> F + Send + 'static)
+    where
+        F: Future<Output = selkies_sealskin::Result<()>> + Send,
+    {
+        let Some(client) = self.sealskin_client.clone() else {
+            return;
+        };
+        let tx = self.sealskin_tx.clone();
+        self.runtime.spawn(async move {
+            let homes = match change(Arc::clone(&client)).await {
+                Ok(()) => client.list_homedirs().await,
+                Err(err) => Err(err),
+            };
+            let homes = homes.map_err(|err| err.to_string());
+            let _ = tx.send(SealSkinUpdate::Homes(homes)).await;
+        });
+    }
+
+    /// Takes the user's word about a home folder.
+    fn answer_home(&mut self, word: &str) {
+        self.ui.state.home_ask = None;
+        self.ui.mark_dirty();
+        match (self.home_question.take(), word) {
+            (Some(HomeQuestion::Delete(name)), "delete") => {
+                self.change_homes(async move |client| client.delete_homedir(&name).await);
+            }
+            (Some(HomeQuestion::InUse { session_id, .. }), "open") => {
+                self.execute_ui_command(UiCommand::HubAttachSession { session_id });
+            }
+            (Some(HomeQuestion::InUse { mut launch, .. }), "launch") => {
+                launch.shares_home = true;
+                if let Some(client) = self.sealskin_client.clone() {
+                    self.spawn_sealskin_launch(client, launch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_sealskin_launch(&mut self, client: Arc<SealSkinClient>, launch: Launch) {
+        let Launch {
+            app_id, open_url, ..
+        } = launch.clone();
+        let pick = self.home_pick();
         if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
             ws.active_launch = Some(UiLaunchProgress {
                 launch_id: "pending".to_owned(),
@@ -1381,10 +1493,7 @@ impl FrontController {
         self.ui.mark_dirty();
 
         let tx = self.sealskin_tx.clone();
-        let waits = Waiting::SealSkinLaunch {
-            app_id: app_id.clone(),
-            open_url: open_url.clone(),
-        };
+        let waits = Waiting::SealSkinLaunch(launch.clone());
         // Which of the launch's requests met the certificate makes no difference to its user.
         let failed = move |app_id: String, err: &SealSkinError| match err.untrusted().cloned() {
             Some(certificate) => {
@@ -1395,21 +1504,34 @@ impl FrontController {
                 error: err.to_string(),
             },
         };
-        let req = match open_url {
-            Some(url) => LaunchRequest::Url(LaunchUrlRequest {
-                app_id: app_id.clone(),
-                url,
-                homedir: None,
-                extra: Map::new(),
-            }),
-            None => LaunchRequest::Simple(LaunchSimpleRequest {
-                app_id: app_id.clone(),
-                homedir: None,
-                resolution: None,
-                extra: Map::new(),
-            }),
-        };
         self.runtime.spawn(async move {
+            // Without a word on it the server deletes what is saved along with the session.
+            let homedir = match client.home_for(&app_id, &pick, launch.shares_home).await {
+                Ok(Home::Named(home)) => Some(home),
+                Ok(Home::Unkept) => None,
+                Ok(Home::InUse(session)) => {
+                    let _ = tx.send(SealSkinUpdate::HomeInUse { launch, session }).await;
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx.send(failed(app_id, &err)).await;
+                    return;
+                }
+            };
+            let req = match open_url {
+                Some(url) => LaunchRequest::Url(LaunchUrlRequest {
+                    app_id: app_id.clone(),
+                    url,
+                    homedir,
+                    extra: Map::new(),
+                }),
+                None => LaunchRequest::Simple(LaunchSimpleRequest {
+                    app_id: app_id.clone(),
+                    homedir,
+                    resolution: None,
+                    extra: Map::new(),
+                }),
+            };
             match client
                 .launch_and_poll(&req, Duration::from_millis(500), Duration::from_secs(90))
                 .await
@@ -1649,8 +1771,8 @@ impl FrontController {
         match (waits, self.sealskin_client.clone()) {
             (Waiting::Session(config), _) => self.connect_direct(*config),
             (Waiting::SealSkinWorkspace, Some(client)) => self.spawn_sealskin_refresh(client),
-            (Waiting::SealSkinLaunch { app_id, open_url }, Some(client)) => {
-                self.spawn_sealskin_launch(client, app_id, open_url);
+            (Waiting::SealSkinLaunch(launch), Some(client)) => {
+                self.spawn_sealskin_launch(client, launch);
             }
             (_, None) => {}
         }
@@ -1699,6 +1821,7 @@ impl FrontController {
             mic_tx: None,
         });
         self.end_capture();
+        self.end_midi();
         self.pending_actions
             .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
     }
@@ -2114,10 +2237,30 @@ impl FrontController {
                         .sealskin_launch
                         .as_ref()
                         .and_then(|cfg| cfg.open_url.clone());
-                    self.spawn_sealskin_launch(client, app_id, open_url);
+                    self.spawn_sealskin_launch(client, Launch::of(app_id, open_url));
                 } else {
                     self.notice(ToastLevel::Warn, "client.noWorkspace", "");
                 }
+            }
+            UiCommand::HubPickHome { home } => {
+                let server = self.ui.state.hub.sealskin.as_ref();
+                if let Some(server) = server.map(|ws| ws.server_url.clone()) {
+                    self.vault.prefs.sealskin_homes.insert(server, home.clone());
+                    let _ = self.vault.save_prefs();
+                }
+                let held = self.ui.state.hub.sealskin.as_mut();
+                if let Some(homes) = held.and_then(|ws| ws.homes.as_mut()) {
+                    homes.picked = home;
+                }
+                self.ui.mark_dirty();
+            }
+            UiCommand::HubCreateHome { name } => {
+                self.change_homes(async move |client| client.create_homedir(&name).await);
+            }
+            UiCommand::HubDeleteHome { name } => {
+                self.ui.state.home_ask = Some(HomeAsk::Delete { home: name.clone() });
+                self.home_question = Some(HomeQuestion::Delete(name));
+                self.ui.mark_dirty();
             }
             UiCommand::HubAttachSession { session_id } => {
                 if self.has_active_session()
@@ -2665,6 +2808,7 @@ impl FrontController {
 
     /// Takes back what a session offered, which is gone: to keep its login, or the microphone.
     fn drop_offers(&mut self) {
+        self.ui.state.say_while("machine", None, None);
         self.ui.state.toasts.retain(|toast| {
             !matches!(&toast.offer, Some((_, UiCommand::SetSetting { key, .. }))
                 if key == "keep_login" || key == heard::DEMAND)
@@ -2819,6 +2963,7 @@ impl FrontController {
                 }
             }
             heard::DEMAND => self.grant_demand(),
+            heard::MACHINE_AGAIN => self.send_control("vnc".to_owned()),
             "keep_login" => self.keep_login(value.as_str().unwrap_or_default()),
             "copied_files" => self.answer_copied_files(&value),
             "print_document" => self.answer_prints(&value),
@@ -2835,6 +2980,7 @@ impl FrontController {
                 _ => {}
             },
             "link" => self.answer_link(value == "open"),
+            "home_ask" => self.answer_home(value.as_str().unwrap_or_default()),
             "transport" => {
                 if let Some(choice) = value.as_str().and_then(TransportChoice::parse) {
                     self.vault.prefs.transport_choice = choice;
@@ -2951,6 +3097,7 @@ impl FrontController {
             self.counted = frame.serial();
             self.sync_primary_stream_size(frame.width, frame.height);
             self.stream_shows();
+            self.note_decoder(frame.backend);
             self.pictures = self.pictures.wrapping_add(1);
             needs_redraw |= takes;
         }
@@ -2981,6 +3128,7 @@ impl FrontController {
         self.ask_figures();
         self.tend_pointer(Instant::now());
         needs_redraw |= self.tend_capture();
+        self.tend_midi();
         let awaits = self.settling.is_some() || self.seen.has_stopped();
         self.painter.await_picture(awaits);
         // After all that was heard, as the loop may sleep from here on.
@@ -2990,7 +3138,40 @@ impl FrontController {
 
     fn apply_sealskin_update(&mut self, update: SealSkinUpdate) -> bool {
         match update {
-            SealSkinUpdate::WorkspaceRefreshed { apps, sessions } => {
+            SealSkinUpdate::Homes(homes) => {
+                match homes {
+                    Ok(homes) => self.show_homes(Some(&homes)),
+                    Err(err) => self.notice(ToastLevel::Error, "client.failed", &err),
+                }
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::HomeInUse { launch, session } => {
+                if let Some(ws) = self.ui.state.hub.sealskin.as_mut() {
+                    ws.active_launch = None;
+                }
+                let app = session.app_name.clone().or_else(|| session.app_id.clone());
+                self.ui.state.home_ask = Some(HomeAsk::InUse {
+                    home: session.homedir.clone().unwrap_or_default(),
+                    app: app.unwrap_or_default(),
+                });
+                let session_id = session.session_id.clone();
+                if !self
+                    .sealskin_sessions
+                    .iter()
+                    .any(|held| held.session_id == session_id)
+                {
+                    self.sealskin_sessions.push(*session);
+                }
+                self.home_question = Some(HomeQuestion::InUse { launch, session_id });
+                self.ui.mark_dirty();
+                true
+            }
+            SealSkinUpdate::WorkspaceRefreshed {
+                apps,
+                sessions,
+                homes,
+            } => {
                 let mut counts: BTreeMap<String, u32> = BTreeMap::new();
                 for sess in &sessions {
                     if let Some(app_id) = &sess.app_id {
@@ -3014,6 +3195,7 @@ impl FrontController {
                             nvidia_support: app.nvidia_support,
                             url_support: app.supports_url,
                             dri3_support: app.dri3_support,
+                            keeps_home: app.home_directories || app.is_meta_app,
                         }
                     })
                     .collect();
@@ -3056,6 +3238,7 @@ impl FrontController {
                     ws.apps = app_cards;
                     ws.running = running_cards;
                 }
+                self.show_homes(homes.as_deref());
                 self.ui.mark_dirty();
                 true
             }
@@ -3193,6 +3376,7 @@ impl FrontController {
 
     fn apply_session_update(&mut self, update: SessionUpdate) -> bool {
         self.capture_hears(&update);
+        self.midi_hears(&update);
         match update {
             SessionUpdate::Carried(_) => false,
             SessionUpdate::Assistant(page) => {
@@ -3301,6 +3485,10 @@ impl FrontController {
                 self.ui
                     .state
                     .say_lost(status == ConnectionStatus::Reconnecting);
+                if status != ConnectionStatus::Connected {
+                    // Whoever answers next says it anew.
+                    self.ui.state.say_while("machine", None, None);
+                }
                 match status {
                     ConnectionStatus::Connected => {
                         self.met_anew();
@@ -3356,6 +3544,7 @@ impl FrontController {
             }
             SessionUpdate::RoleChanged(role) => {
                 self.ui.state.snapshot.role = role;
+                self.say_machine();
                 if role != SessionRole::Controller && self.seamless.wanted {
                     self.refuse_seamless("viewer");
                 }
@@ -3375,6 +3564,7 @@ impl FrontController {
                     self.displays_max = most.unwrap_or(DISPLAYS);
                 }
                 self.ui.state.settings.apply_server_settings(parsed);
+                self.say_machine();
                 self.server_said_settings();
                 if first {
                     self.send_picks();
@@ -3716,6 +3906,10 @@ impl FrontController {
         }
         if let Some(mime) = action.strip_prefix("video_declined,") {
             self.video_declined(mime);
+            return true;
+        }
+        if action == "midi_unavailable" {
+            self.midi_unavailable();
             return true;
         }
         if let Some(payload) = action.strip_prefix("windows,") {
@@ -5063,6 +5257,84 @@ mod tests {
                 .map(|p| p.edge.as_str()),
             Some("left")
         );
+    }
+
+    #[test]
+    fn a_launch_keeps_its_files_where_the_user_picked_and_no_home_goes_unasked() {
+        let dir = TempDirGuard::new("homes");
+        let mut front = FrontController::new(
+            ClientVault::open(&dir.0).expect("open vault"),
+            ViewportPreset::Desktop720p.metrics(),
+            ClientCapabilities::desktop_native(),
+        )
+        .expect("create front controller");
+        front.ui.state.hub.sealskin = Some(SealSkinWorkspace {
+            server_url: "https://seal.example".to_owned(),
+            ..Default::default()
+        });
+        let refreshed = |homes: Option<&[&str]>| SealSkinUpdate::WorkspaceRefreshed {
+            apps: Vec::new(),
+            sessions: Vec::new(),
+            homes: homes.map(|homes| homes.iter().map(|&home| home.to_owned()).collect()),
+        };
+        let shown = |front: &FrontController| {
+            let held = front.ui.state.hub.sealskin.as_ref().expect("a workspace");
+            held.homes.clone()
+        };
+        let homes = |names: &[&str], picked: &str| {
+            Some(Homes {
+                names: names.iter().map(|&name| name.to_owned()).collect(),
+                picked: picked.to_owned(),
+            })
+        };
+        front.apply_sealskin_update(refreshed(None));
+        assert_eq!(shown(&front), None, "the account keeps none");
+        let there = ["_sealskin_shared_files", "auto-firefox", "work"];
+        front.apply_sealskin_update(refreshed(Some(&there)));
+        assert_eq!(shown(&front), homes(&["work"], "auto"));
+        let use_it = |front: &mut FrontController, id: &str| {
+            front.ui.rebuild();
+            front.handle_ui_input(&UiInput::Use { id: id.to_owned() });
+        };
+        front.execute_ui_command(UiCommand::HubPickHome {
+            home: "work".to_owned(),
+        });
+        assert_eq!(shown(&front), homes(&["work"], "work"));
+        assert_eq!(front.home_pick(), "work");
+        let kept = ClientVault::open(&dir.0).expect("open vault").prefs;
+        assert_eq!(kept.sealskin_homes["https://seal.example"], "work");
+        front.apply_sealskin_update(refreshed(Some(&["auto-firefox"])));
+        assert_eq!(shown(&front), homes(&[], "auto"), "it is gone");
+
+        front.apply_sealskin_update(refreshed(Some(&there)));
+        front.execute_ui_command(UiCommand::HubDeleteHome {
+            name: "work".to_owned(),
+        });
+        let asked = HomeAsk::Delete {
+            home: "work".to_owned(),
+        };
+        assert_eq!(front.ui.state.home_ask, Some(asked));
+        assert!(front.home_question.is_some());
+        use_it(&mut front, "home_ask:cancel");
+        assert!(front.ui.state.home_ask.is_none() && front.home_question.is_none());
+
+        front.apply_sealskin_update(SealSkinUpdate::HomeInUse {
+            launch: Launch::of("firefox".to_owned(), None),
+            session: Box::new(SessionInfo {
+                session_id: "s1".to_owned(),
+                app_name: Some("Firefox".to_owned()),
+                homedir: Some("auto-firefox".to_owned()),
+                ..Default::default()
+            }),
+        });
+        let asked = HomeAsk::InUse {
+            home: "auto-firefox".to_owned(),
+            app: "Firefox".to_owned(),
+        };
+        assert_eq!(front.ui.state.home_ask, Some(asked));
+        use_it(&mut front, "home_ask:cancel");
+        assert!(front.home_question.is_none());
+        assert!(!front.vault.prefs.picks.contains_key("home_ask"));
     }
 
     #[test]

@@ -67,6 +67,12 @@ pub const MICROPHONE: Own = Own {
     policies: &[],
     begins: false,
 };
+/// The MIDI devices, which a server's word never turns on: only their user's switch does.
+pub const MIDI: Own = Own {
+    switch: "midi_enabled",
+    policies: &[],
+    begins: false,
+};
 
 /// Whether a server that says `state` of a switch leaves its user the choice to have it on.
 fn leaves_on(state: &ServerSettingState) -> bool {

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 
 use super::ConnId;
-use super::authority::{Admission, Sender, admit};
+use super::authority::{Admission, Sender, admit, message_kind};
 use super::handler::{Dispatcher, KeyItem, MAX_PRESSED_KEYS, xdotool_type_args};
 use super::keysyms::{
     KEYSYM_ALT_L, KEYSYM_LEFT_ARROW, KEYSYM_RIGHT_ARROW, is_modifier, is_printable,
@@ -212,7 +212,7 @@ impl Dispatcher {
         conn: Option<ConnId>,
     ) {
         if let Err(e) = self.dispatch_message(msg, display_id, conn).await {
-            warn!(target: "input", "Malformed client message {:?}: {e}", msg.chars().take(64).collect::<String>());
+            warn!(target: "input", "Malformed client message ({}): {e}", message_kind(msg));
         }
     }
 
@@ -701,7 +701,7 @@ impl Dispatcher {
             "REQUEST_KEYFRAME" => self.host.request_keyframe(&display).await,
             "vnc" => self.host.connect_machine_again().await,
             _ => {
-                warn!(target: "input", "Unknown data channel message: {}", msg.chars().take(100).collect::<String>())
+                warn!(target: "input", "Unknown data channel message ({})", message_kind(msg))
             }
         }
         Ok(())

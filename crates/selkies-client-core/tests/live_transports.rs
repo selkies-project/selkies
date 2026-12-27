@@ -1141,11 +1141,11 @@ async fn a_network_that_carries_no_webrtc_is_left_for_the_websocket() {
 /// A link with a token behind its `#` opens a session in secure mode, that of a viewer to look on
 /// alone, and one the server does not know opens none.
 async fn a_link_with_a_token(mode: &str, wire: Wire) {
-    use std::os::unix::fs::PermissionsExt as _;
     let table = std::env::temp_dir().join(format!("live-tokens-{mode}-{}", std::process::id()));
     let tokens = r#"{"drives+it": {"role": "controller"}, "looks-on": {"role": "viewer"}}"#;
     std::fs::write(&table, tokens).unwrap();
-    std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&table, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let file = format!("--tokens-file={}", table.display());
     let settings = ["--master-token=nobody-has-it", &file];
     let mut desk = match wire {

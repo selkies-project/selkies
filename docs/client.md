@@ -44,7 +44,7 @@ selkies-client --connect https://192.168.0.10:8080 --username ubuntu --password 
 
 `selkies-client --help` lists the rest. A certificate that no authority vouches for is refused until you trust it: the program shows its fingerprint, which you compare with the server's, as `openssl x509 -noout -fingerprint -sha256 -in <certificate>` prints it there, and nothing is sent before you agree. One that takes the place of a certificate you trusted is a warning, and takes a second step to trust. `--fingerprint` trusts one from the command line. It takes the transport the server asks for, WebRTC, WebSockets, or WebTransport, unless `--transport` names one. The passwords and keys it saves are encrypted with a key that lies beside them, in your profile or in the folder `--data-dir` names, so keep that folder to yourself. It holds the log too, `client.log`.
 
-The window opens where you left it, whole on a screen that is there. It has no title bar: the hub's header moves it and has the buttons to minimize, maximize, and close, and while you are in a desktop a bar with the same buttons comes down as the pointer touches the upper edge.
+The window opens where you left it, whole on a screen that is there. It has no title bar: the hub's header moves it and has the buttons to minimize, maximize, and close, and while you are in a desktop a bar with the same buttons comes down as the pointer touches the upper edge. On Windows 11 that bar's Maximize button offers the snap layouts.
 
 On a computer it takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. A link, or a `.selkies` file, says where it leads and connects only once you agree, unless it leads to a server you have saved. The Android and iOS packages take both without being asked to. The macOS application cannot take them yet.
 
@@ -63,6 +63,7 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 | Pen, with its pressure | tested ³ | built | built | missing | missing |
 | Files | tested | tested | built | missing | missing |
 | Camera | tested | built | built | missing | missing |
+| MIDI devices | tested ⁸ | built | built | missing | missing |
 | Printing ⁴ | tested | built | built | missing | missing |
 | Several displays | tested ⁵ | built | built | missing | missing |
 | Windows of the session as your own | tested ⁶ | built | built | missing | missing |
@@ -74,6 +75,7 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 5. Two displays. No more were tried.
 6. On an X11 desktop under KWin. Wayland desktops and other window managers were not tried.
 7. On an Android emulator and in the iPhone simulator. Neither was tried on a device.
+8. With devices that a program made, not with a real one.
 
 ## What it can do
 
@@ -81,6 +83,8 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 - **Sound**, stereo or in 5.1 or 7.1 as the server's `--audio-channels` says, on the speakers the device has, and the **microphone**, on the devices you pick. Android asks you before the client hears the microphone for the first time. The lists follow what is plugged in, and a device that goes is left for the system's own until it is back.
 - **Camera**, on a computer: it opens once you turn it on. If a program in the session asks for one, a notice offers to turn it on, and the session then has it whenever it asks, until you disconnect; without your yes it is not asked again. Every opening is told, and as long as the session has your camera, a red badge at the top of the window says so and turns it off when pressed. It is closed while you are in the hub, and there is none in seamless mode. If the first camera is in use by another program, the next one is taken; the notice names it.
 - **Keyboard, mouse, and gamepads**, on any layout, and with your system's input method: what it has not finished shows at the desktop's text caret where the server knows it, and else where you last clicked. Ctrl+Alt+G gives the desktop the pointer and your system's own shortcuts too, such as Alt+Tab and the Windows key, and takes both back, as opening the controls does. On macOS only switching programs stops, and what no program may have stays your system's: Ctrl+Alt+Del and Windows+L.
+- **MIDI devices**, on a computer: the **MIDI Devices** button of the interface has the session play the keyboards and controllers of this machine, as [the browser does](usage.md#midi-devices). They stay yours until you turn it on, whatever the server says, and the choice is kept for that server alone. Each device then has a button of its own on the **Input** page, which leaves it out for another program; Windows gives a device to one program at a time.
+- **SealSkin applications** keep their files: each has a home folder of its own on the server, the one SealSkin's own launchers use as well, unless you pick another above the applications, or none, which is deleted with the session. Below them you make and remove folders. If a running session has the folder already, the client asks before a second one shares it.
 - **Gaming mode** (the interface's button, or Ctrl+Shift+X): the whole screen, with every key and the mouse the desktop's, so that a game's view goes on turning past the edge. The same chord ends it, and so do three quick presses of Escape. Ctrl+Shift+click locks the mouse alone, until you press Escape.
 - **Chords of its own**: Ctrl+Shift+M opens and closes the controls, and Ctrl+Shift+F fills the screen and gives it back. *Shortcuts active* turns them off, with gaming mode's, and the desktop gets them; then the handle at the window's edge opens the controls.
 - **The assistant**, where the server has it on: *Session* opens its page in your browser, which asks for the password itself. With a session token there is no such button, since the client hands none to another program.
@@ -98,5 +102,5 @@ On a computer it takes no links from other programs unless you ask: `selkies-cli
 ## What is missing
 
 - Trial elsewhere than on Linux: media keys and screen readers were tried there alone so far, and the rest as the table says.
-- The camera on phones, and in seamless mode. A pen on a phone counts as a finger, without its pressure.
+- The camera on phones, and in seamless mode. MIDI devices on phones. A pen on a phone counts as a finger, without its pressure.
 - Trial of the graphics card's decoders on real devices: on Windows they were tried under Wine alone so far, and through VA-API on NVIDIA's cards alone.

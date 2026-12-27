@@ -63,7 +63,8 @@ use crate::stats::{StreamWatch, described_size};
 use crate::webcam::demand::DemandTransport;
 use crate::ws::audio::AudioTargets;
 use crate::ws::client::{
-    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, Liveness, SendError, broadcast as broadcast_text,
+    BOUNDED_SEND_SECONDS, Client, ClientId, Frame, Liveness, PathKnown, SendError,
+    broadcast as broadcast_text,
 };
 use crate::ws::host::{CaptureHandle, DroppedDisplay, Input, KeyFrameCause, WsDeps};
 use crate::ws::link::{
@@ -75,8 +76,8 @@ use crate::ws::protocol::{
     still_message,
 };
 use crate::ws::relay::{
-    RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES, VIDEO_RELAY_BUDGET_SECONDS,
-    VideoRelay, cleanup_goes,
+    PageHolds, RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES,
+    VIDEO_RELAY_BUDGET_SECONDS, VIDEO_RELAY_LOST_RECOVERY_SECONDS, VideoRelay, cleanup_goes,
 };
 use crate::ws::state::{
     CaptureInstance, DisplayState, Registry, ServerState, json_f64, json_i64, sanitize,
@@ -430,6 +431,10 @@ impl WsService {
     /// back to back; so this asks only where the relay has not, and the relay waits for it.
     pub(crate) fn schedule_idr_for_page(&self, client: ClientId, display_id: &str) {
         self.deepen_references(display_id, false);
+        // Every page told to start its decoders over is given its key frame here.
+        if let Some(relay) = self.relay_of(client, display_id) {
+            relay.note_wants_key();
+        }
         let (relay, still) = {
             let reg = self.reg.lock();
             (
@@ -450,6 +455,51 @@ impl WsService {
         self.schedule_idr(display_id, KeyFrameCause::Page);
         if let Some(relay) = relay {
             relay.hold_sync();
+        }
+    }
+
+    /// The relay that sends `client` the frames of `display_id`, once a frame came since the page did.
+    fn relay_of(&self, client: ClientId, display_id: &str) -> Option<Arc<VideoRelay>> {
+        self.reg
+            .lock()
+            .relays
+            .get(display_id)?
+            .get(&client)
+            .cloned()
+    }
+
+    /// `client` let a frame of `display_id` go undecoded. The encoder is not told of a viewer's
+    /// (`input::authority`), and behind the last frame before the screen stood still nothing comes
+    /// that would show the page what it lacks: it is given a key frame where nothing it was sent
+    /// in `VIDEO_RELAY_LOST_RECOVERY_SECONDS` goes past the lost one.
+    pub(crate) fn note_page_lost(&self, client: &Arc<Client>, display_id: &str, frame_id: i64) {
+        let Some(relay) = self.relay_of(client.id, display_id) else {
+            return;
+        };
+        if !relay.note_page_lost((frame_id & 0xFFFF) as u16) || !client.is_viewer() {
+            return;
+        }
+        let (service, client) = (self.arc(), client.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(VIDEO_RELAY_LOST_RECOVERY_SECONDS)).await;
+            if !relay.stopped() && relay.page_lacks() {
+                service.request_keyframe(&client, Some(&relay.display_id));
+            }
+        });
+    }
+
+    /// Whether a page that asks for the running stream of `display_id` again goes without a key
+    /// frame, which would throw every page's refined picture away: it holds every frame it was
+    /// sent, on a still screen, or all but a run the encoder is told of here and codes past
+    /// (`VideoRelay::page_holds`).
+    pub(crate) fn page_goes_on(&self, client: ClientId, display_id: &str) -> bool {
+        match self.relay_of(client, display_id).map(|r| r.page_holds()) {
+            Some(PageHolds::All) => true,
+            Some(PageHolds::AllBut(first)) => {
+                self.schedule_invalidation(display_id, i64::from(first), true);
+                true
+            }
+            Some(PageHolds::Nothing) | None => false,
         }
     }
 
@@ -478,12 +528,13 @@ impl WsService {
     /// costs a key frame, which at its coarsest takes the path longer than the next run lasts
     /// (62 KB, 100 ms through 5 Mbit/s at 2560x1600), so the stream would be key frames alone,
     /// at the rate they cross. x264 reopens on its next frame, which the key frame the
-    /// page joins on shares, or which ends the run; whether it reopens is returned. A hardware
-    /// session restarts its capture for pages (`reconcile_reference_frames`); for a paced path
-    /// only x264 deepens. A depth taken for pages stays when the display is down to one page
-    /// again, until its capture next starts or an x264 session next resizes
-    /// (`settle_depth_on_resize`); one taken for a paced path goes back once the path stays on
-    /// time (`settle_paced_depth`).
+    /// page joins on shares, or which ends the run; whether the encoder took the setting is
+    /// returned. VA-API's H.264 and H.265 reopen so for pages, where the capture goes on beside
+    /// them; for a paced path only x264 deepens. No other hardware session is held to the setting
+    /// (`pixelflux::encoders::FrameEncoder::deepen_references`). A depth taken for pages stays when
+    /// the display is down to one page again, until its capture next starts or an x264 session
+    /// next resizes (`settle_depth_on_resize`); one taken for a paced path goes back once the path
+    /// stays on time (`settle_paced_depth`).
     fn deepen_references(&self, display_id: &str, paced: bool) -> bool {
         if !paced && self.pages_streaming(display_id) < 2 {
             return false;
@@ -493,7 +544,7 @@ impl WsService {
         if paced && !self.encodes_with(display_id, "x264") {
             return false;
         }
-        let software = {
+        let settings = {
             let mut st = self.st.lock();
             let Some(instance) = st.instances.get_mut(display_id) else {
                 return false;
@@ -501,33 +552,20 @@ impl WsService {
             if instance.settings.video_reference_frames != 1 {
                 return false;
             }
-            let settings = &mut instance.settings;
-            let software = settings.use_cpu || settings.encode_node_index == -1;
-            if software {
-                settings.video_reference_frames = 0;
-            }
+            instance.settings.video_reference_frames = 0;
+            let settings = instance.settings.clone();
             if let Some(d) = st.displays.get_mut(display_id) {
                 d.deepened = true;
                 d.deepened_for_path = paced.then(now);
             }
-            software
+            settings
         };
         if paced {
             info!(target: "ws", "Display '{display_id}' was left frames on its page's paced path; its encoder keeps its own reference depth.");
         } else {
             info!(target: "ws", "Display '{display_id}' streams to two pages or more; its encoder keeps its own reference depth.");
         }
-        if !software {
-            self.schedule_reference_reconcile(display_id);
-            return false;
-        }
-        let settings = self
-            .st
-            .lock()
-            .instances
-            .get(display_id)
-            .map(|i| i.settings.clone());
-        let (Some(capture), Some(settings)) = (self.capture_of(display_id), settings) else {
+        let Some(capture) = self.capture_of(display_id) else {
             return false;
         };
         match capture.update_tunables(&settings) {
@@ -723,6 +761,9 @@ impl WsService {
     /// page's next request is taken.
     pub(crate) fn request_keyframe(&self, client: &Client, display_id: Option<&str>) {
         let target = display_id.unwrap_or(PRIMARY_DISPLAY);
+        if let Some(relay) = self.relay_of(client.id, target) {
+            relay.note_wants_key();
+        }
         if !self.repair_taken(client.id, target, "keyframe") {
             return;
         }
@@ -3622,20 +3663,32 @@ impl WsService {
         let Some(layout) = layout else {
             return;
         };
-        info!(
-            target: "ws",
-            "Display '{display_id}' actually encodes with {} (hardware: {}); restarting with {} reference frame(s) and {} backend routing.",
-            actual.info.encoder,
-            actual.info.hardware,
-            wanted.reference_frames,
-            if wanted.software { "software" } else { "hardware" },
-        );
-        self.stop_capture_locked(display_id).await;
-        if self
-            .start_capture_locked(display_id, layout, Some(wanted))
-            .await
-        {
-            self.start_backpressure_task(display_id);
+        // A capture on Windows finds its encoder as it opens: one that came to software runs as
+        // wanted already where the depth is, and is only noted.
+        let noted = self.deps.display.host_monitors()
+            && software
+            && current.is_some_and(|c| c.reference_frames == wanted.reference_frames);
+        if noted {
+            self.track_capture(display_id, |cs| {
+                cs.encode_node_index = -1;
+                cs.encode_node_path.clear();
+            });
+        } else {
+            info!(
+                target: "ws",
+                "Display '{display_id}' actually encodes with {} (hardware: {}); restarting with {} reference frame(s) and {} backend routing.",
+                actual.info.encoder,
+                actual.info.hardware,
+                wanted.reference_frames,
+                if wanted.software { "software" } else { "hardware" },
+            );
+            self.stop_capture_locked(display_id).await;
+            if self
+                .start_capture_locked(display_id, layout, Some(wanted))
+                .await
+            {
+                self.start_backpressure_task(display_id);
+            }
         }
         if let Some(d) = self.st.lock().displays.get_mut(display_id) {
             d.deepened = !nvenc && wanted.reference_frames == 0;
@@ -4218,6 +4271,9 @@ impl WsService {
             waiting,
             left_out,
             paced_bps: client.as_ref().and_then(|c| c.paced_bps()),
+            path_known: client
+                .as_ref()
+                .map_or_else(PathKnown::default, |c| c.path_known()),
             held_back: client.as_ref().map_or(0.0, |c| c.held_back()),
             metrics: self.deps.metrics.clone(),
         };
@@ -5121,8 +5177,9 @@ impl WsService {
             }
             if self.deps.display.host_monitors() {
                 let refused: Vec<String> = requested
-                    .into_keys()
-                    .filter(|display_id| !layouts.contains_key(display_id))
+                    .keys()
+                    .filter(|display_id| !layouts.contains_key(*display_id))
+                    .cloned()
                     .collect();
                 for display_id in refused {
                     keep.remove(&display_id);
@@ -5130,7 +5187,8 @@ impl WsService {
                         .await;
                 }
                 (total_w, total_h) = crate::display::layout_extent(&layouts);
-                self.take_monitor_sizes(&layouts, &mut keep).await;
+                self.take_monitor_sizes(&requested, &layouts, &mut keep)
+                    .await;
             } else {
                 layouts = requested;
             }
@@ -5313,6 +5371,11 @@ impl WsService {
             });
             match fresh.filter(|f| structurally_same(f, &old)) {
                 Some(mut fresh) => {
+                    if self.deps.display.host_monitors() {
+                        // The layout names the size asked for; what the monitor makes of it is
+                        // `take_monitor_sizes`' to say.
+                        (fresh.width, fresh.height) = (old.width, old.height);
+                    }
                     if (fresh.width, fresh.height) != (old.width, old.height) {
                         self.settle_depth_on_resize(&did, &mut fresh);
                     }
@@ -5377,12 +5440,19 @@ impl WsService {
         }
     }
 
-    /// Give every display the size its monitor took, and stop the captures of those that took
-    /// another than asked, which the settings a kept one runs with name. A capture that is kept is
-    /// told the size, which it otherwise streams no more than it was started with.
-    async fn take_monitor_sizes(&self, layouts: &Layouts, keep: &mut HashSet<String>) {
+    /// Give every display the size its monitor took. A capture whose monitor keeps its size goes on
+    /// untouched, whatever was `asked`; one whose monitor took the size asked for is told it, which
+    /// it otherwise streams no more than it was started with; and one whose monitor took another is
+    /// stopped, to be started for that.
+    async fn take_monitor_sizes(
+        &self,
+        asked: &Layouts,
+        layouts: &Layouts,
+        keep: &mut HashSet<String>,
+    ) {
+        let size = |layout: &Layout| (layout.w, layout.h);
         for (display_id, layout) in layouts {
-            let captured = {
+            let running = {
                 let mut st = self.st.lock();
                 if let Some(d) = st.displays.get_mut(display_id) {
                     (d.width, d.height) = (layout.w, layout.h);
@@ -5392,18 +5462,30 @@ impl WsService {
                     st.seeds.display_height = layout.h;
                 }
                 let instance = st.instances.get(display_id);
-                instance.map(|i| (i.settings.width, i.settings.height))
+                instance.map(|i| i.settings.clone())
             };
-            if captured.is_some_and(|size| size != (layout.w, layout.h)) && keep.remove(display_id)
-            {
-                self.stop_capture_for_display(display_id).await;
+            let Some(mut settings) = running.filter(|_| keep.contains(display_id)) else {
+                continue;
+            };
+            if (settings.width, settings.height) == size(layout) {
+                continue;
             }
-            if keep.contains(display_id)
-                && let Some(capture) = self.capture_of(display_id)
-                && let Err(e) =
-                    capture.update_capture_region(layout.x, layout.y, layout.w, layout.h)
-            {
-                warn!(target: "ws", "Live re-target failed for '{display_id}' ({e}); restarting it.");
+            let told = if asked.get(display_id).map(size) == Some(size(layout)) {
+                (settings.width, settings.height) = size(layout);
+                self.settle_depth_on_resize(display_id, &mut settings);
+                self.track_capture(display_id, |cs| *cs = settings);
+                self.capture_of(display_id).is_none_or(|capture| {
+                    capture
+                        .update_capture_region(layout.x, layout.y, layout.w, layout.h)
+                        .inspect_err(|e| {
+                            warn!(target: "ws", "Live re-target failed for '{display_id}' ({e}); restarting it.");
+                        })
+                        .is_ok()
+                })
+            } else {
+                false
+            };
+            if !told {
                 keep.remove(display_id);
                 self.stop_capture_for_display(display_id).await;
             }
@@ -5989,6 +6071,7 @@ struct CheckEffects<'a> {
     waiting: usize,
     left_out: usize,
     paced_bps: Option<f64>,
+    path_known: PathKnown,
     held_back: f64,
     metrics: Option<Arc<dyn crate::ws::host::Metrics>>,
 }
@@ -6054,6 +6137,10 @@ impl GateEffects for CheckEffects<'_> {
 
     fn paced_bps(&self) -> Option<f64> {
         self.paced_bps
+    }
+
+    fn path_known(&self) -> PathKnown {
+        self.path_known
     }
 
     fn held_back(&self) -> f64 {

@@ -183,7 +183,8 @@ pub enum ThreadCommand {
     },
     /// Resolve keysyms to `(keycode, level)` against the seat keymap, overlay-binding every
     /// keysym the base cannot produce — ONE keymap swap for the whole batch, and a keycode that
-    /// is currently pressed is never recycled. `(0, 0)` marks an unbindable keysym. Serves
+    /// is currently pressed is never recycled. `(0, 0)` marks an unbindable keysym. On a host
+    /// whose keymap reads the keys ([`Self::GetSeatKeymap`]) they are placed there, none bound. Serves
     /// computer-use only; selkies resolves its own keysyms and injects plain keycodes.
     BindKeysyms {
         keysyms: Vec<u32>,
@@ -217,6 +218,11 @@ pub enum ThreadCommand {
     /// consumer (selkies) can build its reverse keysym map from the IDENTICAL keymap.
     GetXkbKeymap {
         reply: std::sync::mpsc::Sender<String>,
+    },
+    /// Reply with the keymap keys are placed in before they reach the seat
+    /// ([`crate::wayland::keymap::SeatKeymap`]).
+    GetSeatKeymap {
+        reply: std::sync::mpsc::Sender<crate::wayland::keymap::SeatKeymap>,
     },
     /// Ack once every previously queued command has been fully processed (the channel is
     /// FIFO). The atexit sweep sends StopCapture + Barrier and waits, so the interpreter never
@@ -808,6 +814,18 @@ impl Compositor {
             Ok(s) => Ok(s),
             Err(_) => Ok(String::new()),
         }
+    }
+
+    /// The keymap keys are placed in before they reach the seat: a host's own over EIS, else
+    /// the seat's (`get_xkb_keymap_string`). Bounded like that call; an empty keymap when the
+    /// compositor does not answer in time.
+    pub fn get_seat_keymap(&self) -> Result<crate::wayland::keymap::SeatKeymap, Error> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.send(ThreadCommand::GetSeatKeymap { reply: reply_tx })
+            .map_err(|e| Error::Compositor(format!("Failed to request keymap: {e}")))?;
+        Ok(reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default())
     }
 
     /// Move the pointer to a point in physical union-layout coordinates. Returns the

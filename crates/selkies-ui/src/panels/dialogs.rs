@@ -11,7 +11,9 @@ use serde_json::json;
 use super::{Make, View};
 use crate::contract::UiCommand;
 use crate::icons::ui as icon;
-use crate::state::{AppEntry, AppJobInfo, CertificateAsk, FileEntry, LinkAsk, ModalKind, UiState};
+use crate::state::{
+    AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, LinkAsk, ModalKind, UiState,
+};
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
 
 /// What is open over the interface.
@@ -36,6 +38,9 @@ pub fn dialog(state: &UiState) -> Option<Dialog> {
     }
     if let Some(asked) = &state.link {
         return Some(link(&make, asked));
+    }
+    if let Some(asked) = &state.home_ask {
+        return Some(home(&make, asked));
     }
     if state.screen_placement.open {
         return Some(sides(&make));
@@ -244,6 +249,54 @@ fn link(make: &Make<'_>, asked: &LinkAsk) -> Dialog {
             .sharing(120.0),
             Node::button("link:open", make.words("hub.connect"), answer("open")).sharing(180.0),
         ],
+    }
+}
+
+/// Whether to delete a home folder, or what to do about one that a session has already.
+fn home(make: &Make<'_>, asked: &HomeAsk) -> Dialog {
+    let answer = |word: &str, name: &str| {
+        let act = Act::Run(UiCommand::SetSetting {
+            key: "home_ask".to_owned(),
+            value: json!(word),
+        });
+        Node::button(format!("home_ask:{word}"), make.words(name), act).sharing(150.0)
+    };
+    let cancel = answer("cancel", "fileDialog.cancel");
+    let (title, name, says, foot) = match asked {
+        HomeAsk::Delete { home } => (
+            "client.homeDeleteTitle",
+            home,
+            make.t
+                .t("client.homeDeleteSays")
+                .replace("{home}", &clean(home)),
+            vec![
+                cancel.with_tone(Tone::Primary),
+                answer("delete", "client.remove").with_tone(Tone::Danger),
+            ],
+        ),
+        HomeAsk::InUse { home, app } => (
+            "client.homeUsedTitle",
+            home,
+            make.t
+                .t("client.homeUsedSays")
+                .replace("{app}", &clean(app))
+                .replace("{home}", &clean(home)),
+            vec![
+                cancel,
+                answer("launch", "client.homeShare"),
+                answer("open", "client.homeOpen").with_tone(Tone::Primary),
+            ],
+        ),
+    };
+    Dialog {
+        title: make.words(title),
+        size: [480.0, 380.0],
+        head: Vec::new(),
+        body: vec![
+            Node::text("home_ask:name", clean(name), Prose::Heading),
+            Node::text("home_ask:says", says, Prose::Body),
+        ],
+        foot,
     }
 }
 

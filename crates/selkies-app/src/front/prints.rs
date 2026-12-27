@@ -88,7 +88,7 @@ impl FrontController {
     }
 
     /// The server of this session, where a word of the user's can stand for it.
-    fn server(&self) -> Option<Server> {
+    pub(super) fn server(&self) -> Option<Server> {
         Server::of(&self.session.as_ref()?.config)
     }
 

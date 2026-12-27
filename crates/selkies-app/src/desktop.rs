@@ -19,7 +19,6 @@
 //! grab-hotkey badge, and window controls.
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -68,15 +67,12 @@ use crate::aids::{MediaKeys, Picker, Voice, Wanted, Wishes};
 use crate::audio_io::AudioEngine;
 use crate::awake::Awake;
 use crate::bar_strut::{BarEdge, BarPointerEvent, BarReserve, BarStrut, split_crop_y};
-use crate::canvas::{BarStripTarget, Canvas, Small};
-use crate::chrome::{
-    ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge, RgbaImageRef,
-    composite_frame,
-};
+use crate::canvas::{BarStripTarget, Canvas, Draws, Small};
+use crate::chrome::{ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge};
 use crate::clickthrough::ClickThrough;
 use crate::front::{
     FrontController, FrontMode, Linked, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
-    WindowAction, draw_over, rate_of,
+    WindowAction, rate_of,
 };
 use crate::gamepad_io::Gamepads;
 use crate::gpu::{Presenter, VideoZoomState};
@@ -84,6 +80,7 @@ use crate::hold::Hold;
 use crate::keys::{Does, Keys};
 use crate::painter::{LatestPicture, Painter, Steps};
 use crate::place::{self, WindowPlace};
+use crate::processor::Processor;
 use crate::seamless::SeamlessHost;
 use crate::soft_keys::{self, Typed};
 use crate::surface;
@@ -96,6 +93,8 @@ mod due;
 mod gaming;
 pub(crate) mod hands;
 mod pens;
+#[cfg(windows)]
+mod snaps;
 
 /// Default logical width of the primary desktop window.
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
@@ -148,12 +147,11 @@ pub struct DesktopLaunchConfig {
     pub seamless: bool,
 }
 
-/// Active presentation backend for the primary desktop window.
-enum WindowRenderer {
-    /// The graphics card, on a thread of its own.
-    Canvas(Canvas<Presenter>),
-    /// Pure-CPU `softbuffer` presentation fallback.
-    Softbuffer(softbuffer::Surface<Arc<Window>, Arc<Window>>),
+/// What draws a window, on a thread of its own.
+struct Renderer {
+    canvas: Canvas<Box<dyn Draws>>,
+    /// Whether that is the graphics card.
+    is_gpu: bool,
 }
 
 /// Deduplication identity for a custom remote cursor bitmap applied to a window.
@@ -189,16 +187,15 @@ enum AppliedCursor {
     RemoteCustom(RemoteCursorKey),
 }
 
-/// Primary window state wrapping `winit::Window`, [`WindowRenderer`], and borderless chrome.
+/// Primary window state wrapping `winit::Window`, [`Renderer`], and borderless chrome.
 struct PrimaryWindow {
     window: Arc<Window>,
-    renderer: WindowRenderer,
+    renderer: Renderer,
     /// Whether other windows cover it.
     covered: bool,
     chrome: ChromeState,
-    ui_surface: Option<CpuSurface>,
-    chrome_rgba: Vec<u8>,
-    still_scratch: Vec<u8>,
+    /// The interface as the processor drew it last, where that draws the window.
+    ui_surface: Option<Arc<CpuSurface>>,
     pointer_logical: (f32, f32),
     /// Where a button last went down.
     pressed_at: (f32, f32),
@@ -216,9 +213,9 @@ struct PrimaryWindow {
 }
 
 impl PrimaryWindow {
-    /// Returns `true` when this window is driven by the hardware OpenGL presenter.
+    /// Whether the graphics card draws the window.
     const fn is_gpu(&self) -> bool {
-        !matches!(self.renderer, WindowRenderer::Softbuffer(_))
+        self.renderer.is_gpu
     }
 
     fn apply_icon_cursor(&mut self, icon: CursorIcon) {
@@ -278,7 +275,7 @@ struct SecondaryWindow {
     id: String,
     display: RemoteDisplay,
     window: Arc<Window>,
-    renderer: WindowRenderer,
+    renderer: Renderer,
     chrome: ChromeState,
     /// Shared with the thread that draws, as the primary's.
     still_overlay: Arc<StillOverlayCompositor>,
@@ -292,8 +289,6 @@ struct SecondaryWindow {
     seen: Seen,
     /// Whether other windows cover it.
     covered: bool,
-    chrome_rgba: Vec<u8>,
-    still_scratch: Vec<u8>,
     pointer_logical: (f32, f32),
     mouse_buttons: u32,
     modifiers: ModifiersState,
@@ -320,7 +315,6 @@ struct DesktopApp {
     front: FrontController,
     audio: AudioEngine,
     gamepads: Gamepads,
-    softbuffer_ctx: Option<softbuffer::Context<Arc<Window>>>,
     /// Whether the system has put the program away, as a phone does.
     away: bool,
     /// When the windows were last asked whether they can be seen.
@@ -428,7 +422,6 @@ impl DesktopApp {
             front,
             audio,
             gamepads,
-            softbuffer_ctx: None,
             away: false,
             looked: None,
             primary: None,
@@ -1376,14 +1369,17 @@ impl DesktopApp {
         }
     }
 
-    /// Creates a window and what draws it, the graphics card where it can.
+    /// Creates a window and what draws it, the graphics card where it can. `painter` is the window's side
+    /// that its decoder sees.
     fn create_window_and_renderer(
-        &mut self,
         event_loop: &ActiveEventLoop,
         attrs: WindowAttributes,
         painter: &Painter,
-    ) -> Option<(Arc<Window>, WindowRenderer)> {
-        match Presenter::new(event_loop, attrs.clone()) {
+    ) -> Option<(Arc<Window>, Renderer)> {
+        let failed = |what: &str, why: &dyn std::fmt::Display| {
+            log::error!(target: "desktop", "{what}: {why}");
+        };
+        let made: (_, Box<dyn Draws>, _) = match Presenter::new(event_loop, attrs.clone()) {
             Ok((window, card)) => {
                 log::info!(
                     target: "desktop",
@@ -1391,37 +1387,26 @@ impl DesktopApp {
                     card.renderer_name(),
                     card.version_string(),
                 );
-                let canvas = Canvas::begin(card)
-                    .inspect_err(|error| {
-                        log::error!(target: "desktop", "there is no thread to draw with: {error}");
-                    })
-                    .ok()?;
-                painter.drawn_by(Some(Box::new(canvas.shower())));
-                return Some((window, WindowRenderer::Canvas(canvas)));
+                (window, Box::new(card), true)
             }
-            Err(err) => {
-                log::info!(
-                    target: "desktop",
-                    "the processor draws: {err}",
-                );
+            Err(why) => {
+                log::info!(target: "desktop", "the processor draws: {why}");
+                let window = event_loop
+                    .create_window(attrs)
+                    .inspect_err(|err| failed("there is no window", err));
+                let window = Arc::new(window.ok()?);
+                let drawer = Processor::new(&window)
+                    .inspect_err(|err| failed("nothing draws the window", err));
+                (window, Box::new(drawer.ok()?), false)
             }
-        }
-
-        let Ok(raw_win) = event_loop.create_window(attrs) else {
-            log::error!(target: "desktop", "failed to create a borderless window");
-            return None;
         };
-        let window = Arc::new(raw_win);
-        let Ok(ctx) = softbuffer::Context::new(Arc::clone(&window)) else {
-            log::error!(target: "desktop", "failed to initialize softbuffer context");
-            return None;
-        };
-        let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&window)) else {
-            log::error!(target: "desktop", "failed to initialize softbuffer surface");
-            return None;
-        };
-        self.softbuffer_ctx = Some(ctx);
-        Some((window, WindowRenderer::Softbuffer(surface)))
+        let (window, drawer, is_gpu) = made;
+        let canvas =
+            Canvas::begin(drawer).inspect_err(|err| failed("there is no thread to draw with", err));
+        let canvas = canvas.ok()?;
+        painter.drawn_by(Some(Box::new(canvas.shower())));
+        painter.draw_from_memory(!is_gpu);
+        Some((window, Renderer { canvas, is_gpu }))
     }
 
     /// Lets go of the primary window and of all that draws to it.
@@ -1459,7 +1444,8 @@ impl DesktopApp {
         let attrs = self.beside_the_primary(event_loop, attrs, side);
         let painter = Arc::<Painter>::default();
         painter.wake_by(self.waker());
-        let Some((window, renderer)) = self.create_window_and_renderer(event_loop, attrs, &painter)
+        let Some((window, renderer)) =
+            Self::create_window_and_renderer(event_loop, attrs, &painter)
         else {
             log::warn!(target: "desktop", "nothing draws the window of {id}");
             return;
@@ -1471,7 +1457,6 @@ impl DesktopApp {
         (config.initial_width, config.initial_height) = geom.aligned_stream_size();
         config.display_scale = scale;
         self.front.topology.attach(geom);
-        painter.draw_from_memory(matches!(renderer, WindowRenderer::Softbuffer(_)));
         let runtime = self.front.runtime().handle().clone();
         let newest = LatestPicture::default();
         let (taker, slot) = (Arc::clone(&painter), Arc::clone(&newest));
@@ -1510,8 +1495,6 @@ impl DesktopApp {
                 pictures: 0,
                 seen: Seen::default(),
                 covered: false,
-                chrome_rgba: Vec::new(),
-                still_scratch: Vec::new(),
                 pointer_logical: (0.0, 0.0),
                 mouse_buttons: 0,
                 modifiers: ModifiersState::empty(),
@@ -1613,16 +1596,16 @@ impl DesktopApp {
         }
         let scale = primary.window.scale_factor() as f32;
 
-        let (cw, ch) = primary
+        let mut pixels = Vec::new();
+        let (width, height) = primary
             .chrome
-            .render_bar_rgba(size.width, scale, &mut primary.chrome_rgba);
-
-        let chrome_ref = (cw > 0 && ch > 0).then_some(RgbaImageRef {
-            pixels: &primary.chrome_rgba,
-            width: cw,
-            height: ch,
-        });
-
+            .render_bar_rgba(size.width, scale, &mut pixels);
+        let bar = Small {
+            pixels,
+            width,
+            height,
+        };
+        let bar = (width > 0 && height > 0).then_some(bar);
         let bar_crop = primary.bar_strut.active_split();
         let bar_strip = primary
             .bar_strut
@@ -1635,74 +1618,15 @@ impl DesktopApp {
                     sink,
                 })
             });
-
-        match &mut primary.renderer {
-            WindowRenderer::Canvas(canvas) => {
-                let bar = chrome_ref.is_some().then(|| Small {
-                    pixels: std::mem::take(&mut primary.chrome_rgba),
-                    width: cw,
-                    height: ch,
-                });
-                apart::hand(
-                    canvas,
-                    &mut self.front,
-                    size,
-                    video_zoom,
-                    bar,
-                    self.seamless_overlay,
-                    bar_crop,
-                    bar_strip,
-                );
-            }
-            WindowRenderer::Softbuffer(surface) => {
-                let (Some(nw), Some(nh)) =
-                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-                else {
-                    return;
-                };
-                if surface.resize(nw, nh).is_err() {
-                    return;
-                }
-                if self.front.ui.changed() || primary.ui_surface.is_none() {
-                    primary.ui_surface = Some(self.front.ui.draw_cpu());
-                }
-                let ui_ref = primary.ui_surface.as_ref().map(|surf| RgbaImageRef {
-                    pixels: &surf.pixels,
-                    width: surf.width,
-                    height: surf.height,
-                });
-                let video_ref = (self.front.mode == FrontMode::Streaming)
-                    .then(|| {
-                        self.front.latest_video.as_ref().map(|frame| RgbaImageRef {
-                            pixels: frame.pixels(),
-                            width: frame.width,
-                            height: frame.height,
-                        })
-                    })
-                    .flatten();
-                let still_ref =
-                    (self.front.mode == FrontMode::Streaming).then_some(&*self.front.still_overlay);
-                let Ok(mut buffer) = surface.buffer_mut() else {
-                    return;
-                };
-                composite_frame(
-                    video_ref,
-                    still_ref,
-                    ui_ref,
-                    chrome_ref,
-                    size.width,
-                    size.height,
-                    &mut buffer,
-                    &mut primary.still_scratch,
-                );
-                if let Some((image, place)) = self.front.pointer_drawn() {
-                    let place = place.map(|part| part * scale);
-                    draw_over(&mut buffer, size.width as usize, &image, place);
-                }
-                primary.window.pre_present_notify();
-                let _ = buffer.present();
-            }
-        }
+        primary.hand(
+            &mut self.front,
+            size,
+            video_zoom,
+            bar,
+            self.seamless_overlay,
+            bar_crop,
+            bar_strip,
+        );
     }
 
     fn render_secondary(&mut self, win_id: WindowId) {
@@ -1710,67 +1634,31 @@ impl DesktopApp {
             return;
         };
         let size = sec.window.inner_size();
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
+        if size.width == 0 || size.height == 0 {
             return;
-        };
+        }
         let scale = sec.window.scale_factor() as f32;
-        let (cw, ch) = sec
-            .chrome
-            .render_bar_rgba(size.width, scale, &mut sec.chrome_rgba);
-        let chrome_ref = (cw > 0 && ch > 0).then_some(RgbaImageRef {
-            pixels: &sec.chrome_rgba,
-            width: cw,
-            height: ch,
-        });
-        if matches!(sec.renderer, WindowRenderer::Canvas(_)) {
-            let bar = chrome_ref.is_some().then(|| Small {
-                pixels: std::mem::take(&mut sec.chrome_rgba),
-                width: cw,
-                height: ch,
+        let mut pixels = Vec::new();
+        let (width, height) = sec.chrome.render_bar_rgba(size.width, scale, &mut pixels);
+        let bar = Small {
+            pixels,
+            width,
+            height,
+        };
+        let bar = (width > 0 && height > 0).then_some(bar);
+        let bar_crop = sec.bar_strut.active_split();
+        let bar_strip = sec
+            .bar_strut
+            .wants_bar_strip()
+            .and_then(|(edge, thickness_px)| {
+                sec.bar_strut.strip_sink().map(|sink| BarStripTarget {
+                    edge,
+                    thickness_px,
+                    scale_factor: sec.window.scale_factor(),
+                    sink,
+                })
             });
-            let bar_crop = sec.bar_strut.active_split();
-            let bar_strip = sec
-                .bar_strut
-                .wants_bar_strip()
-                .and_then(|(edge, thickness_px)| {
-                    sec.bar_strut.strip_sink().map(|sink| BarStripTarget {
-                        edge,
-                        thickness_px,
-                        scale_factor: sec.window.scale_factor(),
-                        sink,
-                    })
-                });
-            sec.hand(size, bar, self.seamless_overlay, bar_crop, bar_strip);
-            return;
-        }
-        let newest = sec.newest.lock().clone();
-        let surface = match &mut sec.renderer {
-            WindowRenderer::Canvas(_) => return,
-            WindowRenderer::Softbuffer(surface) => surface,
-        };
-        if surface.resize(nw, nh).is_err() {
-            return;
-        }
-        let video_ref = newest.as_ref().map(|frame| RgbaImageRef {
-            pixels: frame.pixels(),
-            width: frame.width,
-            height: frame.height,
-        });
-        let Ok(mut buffer) = surface.buffer_mut() else {
-            return;
-        };
-        composite_frame(
-            video_ref,
-            Some(&sec.still_overlay),
-            None,
-            chrome_ref,
-            size.width,
-            size.height,
-            &mut buffer,
-            &mut sec.still_scratch,
-        );
-        let _ = buffer.present();
+        sec.hand(size, bar, self.seamless_overlay, bar_crop, bar_strip);
     }
 
     fn handle_primary_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -1784,9 +1672,7 @@ impl DesktopApp {
             WindowEvent::Occluded(covered) => {
                 if let Some(p) = self.primary.as_mut() {
                     p.covered = covered;
-                    if let WindowRenderer::Canvas(canvas) = &p.renderer {
-                        canvas.cover(covered);
-                    }
+                    p.renderer.canvas.cover(covered);
                 }
                 self.looked = None;
                 if covered && cfg!(target_os = "ios") {
@@ -2455,9 +2341,7 @@ impl DesktopApp {
             }
             WindowEvent::Occluded(covered) => {
                 sec.covered = covered;
-                if let WindowRenderer::Canvas(canvas) = &sec.renderer {
-                    canvas.cover(covered);
-                }
+                sec.renderer.canvas.cover(covered);
                 self.looked = None;
             }
             WindowEvent::ModifiersChanged(mods) => sec.modifiers = mods.state(),
@@ -2709,7 +2593,8 @@ impl ApplicationHandler for DesktopApp {
         let attrs = opened_at(attrs, place::first(kept.as_ref(), &areas)).with_maximized(maximized);
 
         let painter = Arc::clone(&self.front.painter);
-        let Some((window, renderer)) = self.create_window_and_renderer(event_loop, attrs, &painter)
+        let Some((window, renderer)) =
+            Self::create_window_and_renderer(event_loop, attrs, &painter)
         else {
             self.windowless = true;
             event_loop.exit();
@@ -2758,8 +2643,6 @@ impl ApplicationHandler for DesktopApp {
             covered: false,
             chrome,
             ui_surface: None,
-            chrome_rgba: Vec::new(),
-            still_scratch: Vec::new(),
             pointer_logical: (0.0, 0.0),
             pressed_at: (0.0, 0.0),
             mouse_buttons: 0,
@@ -2786,7 +2669,6 @@ impl ApplicationHandler for DesktopApp {
         }
         self.put_away();
         self.leave_primary();
-        self.softbuffer_ctx = None;
     }
 
     fn window_event(
@@ -2891,6 +2773,8 @@ impl ApplicationHandler for DesktopApp {
         let is_gpu = self.primary.as_ref().is_some_and(PrimaryWindow::is_gpu);
         let painter = &self.front.painter;
         painter.draw_from_memory(!is_gpu);
+        // The session's own windows are cut out of the picture here.
+        painter.want_pictures(self.seamless.is_some());
         let mut primary_dirty = self.front.poll_session_events();
         let moved = self.front.ui.tick(dt_ms, is_gpu);
 
@@ -2982,6 +2866,8 @@ impl ApplicationHandler for DesktopApp {
         }
         self.tick_hands(event_loop, now);
         self.tick_game();
+        #[cfg(windows)]
+        self.tell_snaps();
 
         event_loop.set_control_flow(self.next_turn(now, steps));
     }

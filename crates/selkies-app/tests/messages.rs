@@ -91,7 +91,7 @@ const SAID: &[(&str, Arm)] = &[
     ("m", Does),
     ("m2", Does),
     ("media", Does),
-    ("midi", Missing("the MIDI devices of this machine")),
+    ("midi", Does),
     ("p", Does),
     ("pn", Does),
     ("pong", Does),
@@ -102,10 +102,7 @@ const SAID: &[(&str, Arm)] = &[
     ("tc", Does),
     ("vb", Does),
     ("vm", Does),
-    (
-        "vnc",
-        Missing("the word that a machine's screen is away, and the button that asks for it again"),
-    ),
+    ("vnc", Does),
     (
         "vp",
         Needless("a drag crosses the program's windows by their places on the desktop"),

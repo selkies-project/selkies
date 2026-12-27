@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay::input::keyboard::xkb;
 
@@ -80,6 +81,35 @@ pub struct KeymapPolicy {
 pub fn keysym_for_char(c: char) -> u32 {
     let c = if c == '\n' { '\r' } else { c };
     xkb::utf32_to_keysym(c as u32).raw()
+}
+
+/// The keymap a consumer places keysyms in before it sends their keys to the seat.
+///
+/// On a host capture whose keys reach the host over EIS, this is the host's own keymap and
+/// active layout: the host reads each keycode through that keymap, so a keysym placed anywhere
+/// else is placed twice. Nothing can be bound there, so a keysym it lacks goes as text. Everywhere
+/// else it is the compositor seat's keymap on its first layout, where binds are spliced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeatKeymap {
+    /// The keymap as XKB_KEYMAP_FORMAT_TEXT_V1, empty where none could be read.
+    pub text: String,
+    /// The layout keys are typed on.
+    pub layout: u32,
+    /// Whether it is a host's keymap, which keys pass through to and which takes no binds.
+    pub host: bool,
+}
+
+static HOST_KEYMAP_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// A count that moves whenever a host's keymap or active layout changes, read without waiting
+/// on the compositor, so a consumer holding a [`SeatKeymap`] knows when to read it again.
+pub fn host_keymap_generation() -> u64 {
+    HOST_KEYMAP_GENERATION.load(Ordering::Acquire)
+}
+
+/// Move [`host_keymap_generation`].
+pub(crate) fn host_keymap_changed() {
+    HOST_KEYMAP_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Compile an XKB_KEYMAP_FORMAT_TEXT_V1 string, or `None` when it does not compile.

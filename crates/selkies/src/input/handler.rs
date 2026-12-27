@@ -290,6 +290,9 @@ pub(crate) struct State {
     pub wl_motion: Option<u64>,
     pub wl_keymap_owner: Option<WaylandKeymapOwner>,
     pub wl_keymap_stale: bool,
+    /// The seat's [`WaylandSeat::keymap_generation`] the owner was built at: a host whose
+    /// keymap or layout moved since makes the owner stale.
+    pub wl_keymap_generation: u64,
     pub wl_keymap_retry_at: Option<Instant>,
     pub wl_typer_retry_at: Option<Instant>,
     /// Last client `keyboardLayout` hint seen on either transport.
@@ -354,6 +357,7 @@ impl State {
             wl_motion: None,
             wl_keymap_owner: None,
             wl_keymap_stale: false,
+            wl_keymap_generation: 0,
             wl_keymap_retry_at: None,
             wl_typer_retry_at: None,
             client_kb_layout: None,
@@ -904,7 +908,10 @@ impl Dispatcher {
     /// consulted for them. A modifier-held Unicode
     /// keysym normally goes through the seat so the app sees the chord, but under a nested app
     /// compositor, which never resolves seat-overlay keysyms, the text is typed plain rather
-    /// than vanishing.
+    /// than vanishing. Keys that pass to a host which reads them through its own keymap
+    /// ([`WaylandKeymapOwner::on_host`]) are placed in that keymap alone; a character it has
+    /// no key for goes to the buffer whatever the topology, and a chord on one is left out,
+    /// since typed as text it would lose its modifiers.
     async fn keyboard_worker_step(self: &Arc<Self>) {
         let mut buffer = String::new();
         loop {
@@ -950,15 +957,22 @@ impl Dispatcher {
     /// paste. Never through the keymap overlay. On a host capture whose host lets its
     /// keymap be set (Mutter's `SetKeymap`), the batch goes to the host whole after the
     /// virtual keyboard, typed as keys over its own keymap with spare keys bound to what its
-    /// layout lacks ([`Self::host_type_text`]).
+    /// layout lacks ([`Self::host_type_text`]); one without it gets a
+    /// batch its layout spells all of on those keys ([`Self::type_with_host_keys`]).
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
         }
         let text = std::mem::take(buffer);
+        if self.cfg.physical_keys && self.type_with_host_keys(&text).await {
+            return;
+        }
         match self.wl_type_text(&text).await {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
+        }
+        if !self.cfg.physical_keys && self.type_with_host_keys(&text).await {
+            return;
         }
         match self.host_type_text(&text).await {
             Ok(()) => return,
@@ -1027,10 +1041,12 @@ impl Dispatcher {
                     (0xA0..=0xFF).contains(&keysym) || keysym == 0x20AC || is_unicode_plane(keysym);
                 let native = self.native_inject();
                 let separate = self.has_separate_app_compositor();
+                let on_host = !is_modifier(keysym) && self.keys_on_host().await;
                 {
                     let mut st = self.state.lock();
                     if unicode_fallback
                         && !native
+                        && !on_host
                         && (st.active_modifiers.is_empty() || separate)
                         && let Some(ch) = char::from_u32(printable_codepoint(keysym))
                     {
@@ -1044,17 +1060,24 @@ impl Dispatcher {
                     buffer.pop();
                     return;
                 }
-                if !unicode_fallback && !native && !is_modifier(keysym) {
-                    let chorded_cyrillic =
-                        { self.state.lock().action_held() } && cyrillic_to_qwerty(keysym).is_some();
+                if (on_host || (!unicode_fallback && !native)) && !is_modifier(keysym) {
+                    let chorded = self.state.lock().action_held();
+                    let chorded_cyrillic = chorded && cyrillic_to_qwerty(keysym).is_some();
                     if !chorded_cyrillic && let Some(ch) = keysym_to_character(keysym) {
                         let resolves = self.ensure_wayland_keymap_owner().await
-                            && self
-                                .state
-                                .lock()
-                                .wl_keymap_owner
-                                .as_ref()
-                                .is_some_and(|o| o.resolves(keysym));
+                            && self.state.lock().wl_keymap_owner.as_ref().is_some_and(|o| {
+                                if on_host && chorded {
+                                    o.resolves_chord(keysym)
+                                } else if on_host {
+                                    o.presses(keysym)
+                                } else {
+                                    o.resolves(keysym)
+                                }
+                            });
+                        if !resolves && on_host && chorded {
+                            debug!(target: "input", "no layout of the host has a key for a chord; left out");
+                            return;
+                        }
                         if !resolves {
                             buffer.push(ch);
                             Self::route_key_as_text(&mut self.state.lock(), keysym);
@@ -1079,7 +1102,13 @@ impl Dispatcher {
                         // Its kd became text, whatever the topology is by now.
                         st.wl_text_routed.remove(i);
                         false
-                    } else if unicode_fallback && !native {
+                    } else if unicode_fallback
+                        && !native
+                        && st
+                            .wl_keymap_owner
+                            .as_ref()
+                            .is_none_or(|o| o.held_keycode(keysym).is_none())
+                    {
                         // Buffered text was typed atomically; no held key.
                         false
                     } else {
@@ -1133,7 +1162,7 @@ impl Dispatcher {
                 }
             }
             KeyItem::CoEnd(text) => {
-                if self.native_inject() {
+                if self.native_inject() && !self.keys_on_host().await {
                     // One keymap swap binds every missing keysym; per-character is the fallback.
                     let mut typed = false;
                     if self.ensure_wayland_keymap_owner().await {
@@ -1393,7 +1422,7 @@ impl Dispatcher {
                 match result {
                     Some(Ok(())) => return,
                     Some(Err(e)) => {
-                        warn!(target: "input", "Wayland keymap injection failed for keysym {keysym}; falling back: {e}")
+                        warn!(target: "input", "Wayland keymap injection failed for {}; falling back: {e}", keysyms::kind(keysym))
                     }
                     None => {}
                 }
@@ -1467,7 +1496,7 @@ impl Dispatcher {
                 match injected {
                     Some(Ok(())) => return,
                     Some(Err(e)) => {
-                        debug!(target: "input", "XTEST inject failed for keysym {keysym}; falling back to xdotool: {e}")
+                        debug!(target: "input", "XTEST inject failed for {}; falling back to xdotool: {e}", keysyms::kind(keysym))
                     }
                     None => self.reconnect_x(),
                 }
@@ -1479,7 +1508,7 @@ impl Dispatcher {
             {
                 Some(true) => return,
                 Some(false) => {
-                    warn!(target: "input", "xdotool {action} failed for keysym {keysym}")
+                    warn!(target: "input", "xdotool {action} failed for {}", keysyms::kind(keysym))
                 }
                 None => {}
             }
@@ -1503,7 +1532,7 @@ impl Dispatcher {
             match injected {
                 Some(Ok(())) => {}
                 Some(Err(e)) => {
-                    debug!(target: "input", "XTEST inject failed for keysym {keysym}: {e}");
+                    debug!(target: "input", "XTEST inject failed for {}: {e}", keysyms::kind(keysym));
                     Box::pin(self.type_keysym_fallback(keysym, down)).await;
                 }
                 None => {
@@ -1607,19 +1636,37 @@ impl Dispatcher {
         }
     }
 
-    /// Get or build the keymap owner; a stale one (base layout changed) is rebuilt the same
-    /// way, adopting the keys it holds down and the overlay binds the compositor keeps spliced
-    /// on the new base. Reading the compositor keymap blocks and compiling
-    /// it costs milliseconds, so both run off the runtime; after that, press and release are
+    /// Whether keys pass to a host that reads them through its own keymap
+    /// ([`WaylandKeymapOwner::on_host`]): there a character its layout lacks goes as text, since
+    /// no key of it can be bound.
+    async fn keys_on_host(&self) -> bool {
+        self.ensure_wayland_keymap_owner().await
+            && self
+                .state
+                .lock()
+                .wl_keymap_owner
+                .as_ref()
+                .is_some_and(WaylandKeymapOwner::on_host)
+    }
+
+    /// Get or build the keymap owner; a stale one (base layout changed, or the host's keymap or
+    /// layout, [`WaylandSeat::keymap_generation`]) is rebuilt the same way, adopting the keys it
+    /// holds down and the overlay binds the compositor keeps spliced on the new base. Reading the
+    /// compositor keymap blocks and compiling it costs milliseconds, so both run off the
+    /// runtime; after that, press and release are
     /// dictionary work plus channel sends. False while a failed build backs off (callers fall
     /// to the next injection rung) or there is no seat.
     pub(crate) async fn ensure_wayland_keymap_owner(&self) -> bool {
         let Some(seat) = self.seat.clone() else {
             return false;
         };
+        let generation = seat.keymap_generation();
         {
             let st = self.state.lock();
-            if st.wl_keymap_owner.is_some() && !st.wl_keymap_stale {
+            if st.wl_keymap_owner.is_some()
+                && !st.wl_keymap_stale
+                && st.wl_keymap_generation == generation
+            {
                 return true;
             }
             if st.wl_keymap_retry_at.is_some_and(|at| Instant::now() < at) {
@@ -1629,7 +1676,10 @@ impl Dispatcher {
         let _guard = self.wl_keymap_owner_lock.lock().await;
         let carried = {
             let st = self.state.lock();
-            if st.wl_keymap_owner.is_some() && !st.wl_keymap_stale {
+            if st.wl_keymap_owner.is_some()
+                && !st.wl_keymap_stale
+                && st.wl_keymap_generation == generation
+            {
                 return true;
             }
             st.wl_keymap_owner
@@ -1641,8 +1691,16 @@ impl Dispatcher {
             let seat = seat.clone();
             let physical = self.cfg.physical_keys;
             move || {
-                let text = seat.get_xkb_keymap_string().map_err(|e| e.to_string())?;
-                let owner = WaylandKeymapOwner::with_overlay(seat, &text, &carried);
+                #[cfg(target_os = "linux")]
+                let owner = {
+                    let keymap = seat.get_seat_keymap().map_err(|e| e.to_string())?;
+                    WaylandKeymapOwner::for_seat(seat, &keymap, &carried)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let owner = {
+                    let text = seat.get_xkb_keymap_string().map_err(|e| e.to_string())?;
+                    WaylandKeymapOwner::with_overlay(seat, &text, &carried)
+                };
                 if physical {
                     owner.map(WaylandKeymapOwner::physical)
                 } else {
@@ -1662,6 +1720,7 @@ impl Dispatcher {
                     carried.map(|n| format!(", {n} held keys carried")).unwrap_or_default());
                 st.wl_keymap_owner = Some(owner);
                 st.wl_keymap_stale = false;
+                st.wl_keymap_generation = generation;
                 true
             }
             Ok(Err(e)) => {
@@ -1937,6 +1996,37 @@ impl Dispatcher {
             }
         }
         stretches
+    }
+
+    /// Type `text` with the keys and dead keys of the host's own layout, all of it or none;
+    /// whether it was. For a host that neither has its keymap set nor takes keysyms of text
+    /// (Mutter before 50, a portal's session), and none under a held Ctrl, Alt or Super, which
+    /// would make shortcuts of it; with [`InputConfig::physical_keys`] for every host, what has
+    /// no key left out.
+    async fn type_with_host_keys(&self, text: &str) -> bool {
+        if !self.keys_on_host().await {
+            return false;
+        }
+        if !self.cfg.physical_keys {
+            let spelled = {
+                let st = self.state.lock();
+                !st.action_held() && st.wl_keymap_owner.as_ref().is_some_and(|o| o.spells(text))
+            };
+            if !spelled || self.host_type_text("").await.is_ok() || self.fake_input_ready().await {
+                return false;
+            }
+        }
+        let mut st = self.state.lock();
+        let neutralize = !st.action_held();
+        st.wl_keymap_owner
+            .as_mut()
+            .is_some_and(|owner| match owner.type_text(text, neutralize) {
+                Ok(typed) => typed,
+                Err(e) => {
+                    debug!(target: "input", "text not typed with the host's keys: {e}");
+                    false
+                }
+            })
     }
 
     /// Whether KWin's fake input types keysyms right now: an empty batch through it, which
@@ -2364,7 +2454,7 @@ impl Dispatcher {
                 let was_atomic = st.atomically_typed_keys.contains(&keysym);
                 st.pressed_keys.remove(&keysym);
                 st.disarm_repeat(keysym);
-                warn!(target: "input", "Auto-releasing key {keysym} (heartbeat lost).");
+                warn!(target: "input", "Auto-releasing {} (heartbeat lost).", keysyms::kind(keysym));
                 if st.key_suspended.remove(&keysym).is_some() {
                     continue;
                 }
@@ -2513,7 +2603,7 @@ impl Dispatcher {
                 {
                     Some(Ok(())) => injected = true,
                     Some(Err(e)) => {
-                        debug!(target: "input", "XTEST atomic repeat failed for keysym {keysym}; falling back: {e}")
+                        debug!(target: "input", "XTEST atomic repeat failed for {}; falling back: {e}", keysyms::kind(keysym))
                     }
                     None => self.reconnect_x(),
                 }

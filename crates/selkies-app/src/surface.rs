@@ -14,6 +14,7 @@
 //! [`DisplayMetrics::insets`]: selkies_ui::input::DisplayMetrics::insets
 
 use parking_lot::Mutex;
+use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::dpi::PhysicalSize;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::window::Fullscreen;
@@ -28,6 +29,18 @@ pub fn size(window: &Window) -> PhysicalSize<u32> {
     } else {
         window.inner_size()
     }
+}
+
+/// [`size`], where any thread may ask for it at no cost. X11's server is asked, whose answer wakes the
+/// window's thread besides; Android's program may be locked, and the main thread of Apple's systems
+/// wait, while that thread waits for the one that asks.
+#[must_use]
+pub fn known_size(window: &Window) -> Option<(u32, u32)> {
+    let is_wayland = || {
+        let handle = window.window_handle();
+        handle.is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+    };
+    (cfg!(windows) || is_wayland()).then(|| size(window).into())
 }
 
 /// How far the system covers the window from the top, the right, the bottom, and the left, in

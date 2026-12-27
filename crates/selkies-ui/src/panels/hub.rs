@@ -11,7 +11,7 @@ use serde_json::json;
 use super::Make;
 use crate::contract::{ConnectionStatus, UiCommand};
 use crate::icons::ui as icon;
-use crate::state::{HubTab, SavedHost, SealSkinWorkspace, UiState};
+use crate::state::{Homes, HubTab, SavedHost, SealSkinWorkspace, UiState};
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
 
 /// The tabs of the hub, each with how many things it holds.
@@ -255,6 +255,12 @@ fn apps(make: &Make<'_>) -> Vec<Node> {
         )
         .saying_while_empty(make.t.t("client.search")),
     ];
+    if let Some(homes) = &held.homes {
+        out.push(Node {
+            width: Width::Full,
+            ..home_pick(make, homes)
+        });
+    }
     for app in held.apps.iter().filter(|a| {
         a.name.to_lowercase().contains(&words) || a.category.to_lowercase().contains(&words)
     }) {
@@ -283,7 +289,79 @@ fn apps(make: &Make<'_>) -> Vec<Node> {
                 .sharing(180.0),
         );
     }
+    if let Some(homes) = &held.homes {
+        out.extend(home_folders(make, homes).map(|card| Node {
+            width: Width::Full,
+            ..card
+        }));
+    }
     out
+}
+
+/// Where the next launch keeps its files.
+fn home_pick(make: &Make<'_>, homes: &Homes) -> Node {
+    let label = |pick: &str| match pick {
+        "auto" => make.words("client.homeAuto"),
+        "cleanroom" => make.words("client.homeNone"),
+        name => clean(name),
+    };
+    let picks = ["auto", "cleanroom"].into_iter();
+    let picks = picks.chain(homes.names.iter().map(String::as_str));
+    let picks = picks
+        .map(|pick| {
+            make.pick(
+                format!("hub:home:{pick}"),
+                label(pick),
+                pick == homes.picked,
+            )
+        })
+        .collect();
+    make.list(
+        "list:home",
+        make.words("client.home"),
+        label(&homes.picked),
+        picks,
+    )
+}
+
+/// The home folders the user named, and the way to another.
+fn home_folders(make: &Make<'_>, homes: &Homes) -> Option<Node> {
+    let name = make.s.text("home:name");
+    let mut inside = vec![
+        Node::text("homes:say", make.t.t("client.homesSay"), Prose::Body),
+        Node::field(
+            "home:name",
+            make.words("client.homeName"),
+            name,
+            Act::named("hub:home_create"),
+        )
+        .with_hint(make.t.t("client.homeNameHint"))
+        .sharing(220.0),
+        Node::button(
+            "hub:home_create",
+            make.words("client.homeCreate"),
+            Act::named("hub:home_create"),
+        )
+        .with_icon(icon::CHECK)
+        .disabled_if(!crate::act::is_home_name(name.trim()))
+        .sharing(140.0),
+    ];
+    for home in &homes.names {
+        inside.push(Node {
+            children: vec![
+                Node::text(format!("home:{home}"), clean(home), Prose::Body).sharing(220.0),
+                Node::button(
+                    format!("hub:home_delete:{home}"),
+                    make.words("client.remove"),
+                    Act::Named(format!("hub:home_delete:{home}")),
+                )
+                .with_tone(Tone::Danger)
+                .sharing(90.0),
+            ],
+            ..Node::new(format!("home:line:{home}"), "", What::Bar)
+        });
+    }
+    make.card("homes", "client.homes", inside)
 }
 
 /// The sessions that run in the workspace.

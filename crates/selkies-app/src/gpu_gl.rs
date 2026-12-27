@@ -55,7 +55,6 @@ use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{ApiPreference, DisplayBuilder};
 use raw_window_handle::HasWindowHandle;
-use raw_window_handle::RawWindowHandle;
 use selkies_client_core::chop::ChopMask;
 use selkies_client_core::monitors::ViewportRect;
 use selkies_ui::batch::{UiFrame, UiInstance, UiTextureFormat, UiTextureId, UiTextureUpload};
@@ -1655,15 +1654,7 @@ impl GlPresenter {
 // Windows is taken back by the thread that got it, which `canvas` sees to.
 unsafe impl Draws for GlPresenter {
     fn size(&self) -> Option<(u32, u32)> {
-        // X11's server is asked, whose answer wakes the window's thread besides, and Android's
-        // program, which may be locked while that thread waits for this one.
-        let asks = self.window.window_handle().is_ok_and(|window| {
-            matches!(
-                window.as_raw(),
-                RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) | RawWindowHandle::AndroidNdk(_)
-            )
-        });
-        (!asks).then(|| crate::surface::size(&self.window).into())
+        crate::surface::known_size(&self.window)
     }
 
     fn take_textures(&mut self, interface: &UiFrame) -> Result<(), String> {

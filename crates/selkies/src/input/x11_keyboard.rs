@@ -28,7 +28,7 @@ use log::debug;
 
 use super::keysyms::{
     KEYSYM_ISO_LEVEL3_SHIFT, KEYSYM_LEFT_ARROW, KEYSYM_MODE_SWITCH, KEYSYM_SHIFT_L, KEYSYM_SHIFT_R,
-    is_unicode_plane, keysym_to_character, overlay_bind_keysym,
+    is_unicode_plane, keysym_to_character, kind, overlay_bind_keysym,
 };
 use super::wayland_keymap::TEXT_SPARES;
 use super::x11_link::{XLink, XkbPlacement};
@@ -345,7 +345,7 @@ impl<L: XLink> XTestKeyboard<L> {
         // Bound at levels 0 and 1 so an accidental Shift cannot change it.
         let value = overlay_bind_keysym(keysym);
         if let Err(e) = self.link.change_keyboard_mapping(kc, &[vec![value, value]]) {
-            debug!(target: "input", "overlay bind of keysym {keysym:#x} failed: {e}");
+            debug!(target: "input", "overlay bind of {} failed: {e}", kind(keysym));
         }
         let _ = self.link.sync();
         self.settle_until = Some(Instant::now() + BIND_SETTLE);
@@ -497,7 +497,7 @@ impl<L: XLink> XTestKeyboard<L> {
                 if refreshed && self.bindings_intact(first_keycode, count) {
                     return;
                 }
-                debug!(target: "input", "Foreign keymap change detected (keycodes {first_keycode}+{count}): invalidating XTEST overlay state.");
+                debug!(target: "input", "Foreign keymap change detected ({count} keycodes): invalidating XTEST overlay state.");
                 self.invalidate_mapping();
             }
         }
@@ -611,7 +611,7 @@ impl<L: XLink> XTestKeyboard<L> {
         if kc == 0 {
             let kc = self
                 .overlay_keycode(keysym)
-                .ok_or_else(|| format!("no keycode for keysym {keysym:#x}"))?;
+                .ok_or_else(|| format!("no keycode for {}", kind(keysym)))?;
             let mods = self.bound_capital(keysym).then_some(self.shift_kc);
             return Ok((kc, mods.into_iter().collect(), None));
         }
@@ -773,7 +773,7 @@ impl<L: XLink> XTestKeyboard<L> {
     /// modifier and drops it.
     pub fn release(&mut self, keysym: u32) -> Result<(), String> {
         if self.refused.remove(&keysym) {
-            return Err(format!("no keycode took the press of keysym {keysym:#x}"));
+            return Err(format!("no keycode took the press of {}", kind(keysym)));
         }
         let kc = match self.pressed_kc.remove(&keysym) {
             Some(kc) => kc,
@@ -1080,6 +1080,8 @@ pub(crate) mod testing {
         pub pointer_only: AtomicBool,
         /// The events the server reports, until the sender is gone.
         pub events: Mutex<Option<std::sync::mpsc::Receiver<LinkEvent>>>,
+        /// Whether the server refuses every change of its keymap.
+        pub refuses: bool,
     }
 
     impl FakeLink {
@@ -1102,6 +1104,7 @@ pub(crate) mod testing {
                 switched_off: AtomicBool::new(false),
                 pointer_only: AtomicBool::new(false),
                 events: Mutex::new(None),
+                refuses: false,
             }
         }
 
@@ -1173,6 +1176,9 @@ pub(crate) mod testing {
         }
 
         fn change_keyboard_mapping(&self, first: u8, rows: &[Vec<u32>]) -> Result<(), String> {
+            if self.refuses {
+                return Err("refused".into());
+            }
             self.recorded
                 .lock()
                 .unwrap()

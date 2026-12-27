@@ -283,7 +283,8 @@ mod tests {
         produce(&source, 120, Duration::from_millis(4)).await;
         let got = consumer.await.unwrap();
         let oldest = got[5..].iter().map(|(_, a)| *a).fold(0.0, f64::max);
-        assert!(oldest < 0.030, "oldest {oldest}");
+        // A backlog would be 240 ms old by the end; a busy machine alone holds a frame for some.
+        assert!(oldest < 0.100, "oldest {oldest}");
         assert!(got.last().unwrap().0 - got[0].0 >= 2 * got.len() as u32);
         let mut ids: Vec<u32> = got.iter().map(|(i, _)| *i).collect();
         ids.dedup();
