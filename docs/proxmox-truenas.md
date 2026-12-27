@@ -150,12 +150,8 @@ qm shutdown "$VMID" && qm start "$VMID"
 - The QMP socket is one of its own, beside the one Proxmox uses, and only root
   can open it.
 
-**2. Install Selkies** with [its package](native.md#packages), and PulseAudio
-for the sound:
-
-```bash
-apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
-```
+**2. Install Selkies** with [its package](native.md#packages), which brings all
+it takes for the sound.
 
 **3. Add the user, the relay, and a password:**
 
@@ -210,8 +206,7 @@ Environment=SELKIES_PUBLIC=true SELKIES_HTTPS_PORT=8443
 Environment=SELKIES_HTTPS_CERT=%S/selkies-vm/%i/tls.pem SELKIES_HTTPS_KEY=%S/selkies-vm/%i/tls.key
 Environment=SELKIES_BASIC_AUTH_USER=admin SELKIES_BASIC_AUTH_PASSWORD_FILE=%d/password
 EnvironmentFile=-/etc/selkies-vm/%i.env
-ExecStartPre=/bin/sh -c 'until [ -S /run/selkies-relay-%i/vm.sock ]; do sleep 0.1; done'
-ExecStart=/bin/sh -c 'pulseaudio -n --daemonize=yes --exit-idle-time=-1 -L module-native-protocol-unix -L "module-null-sink sink_name=output rate=48000 channels=2"; exec selkies qemu --qmp /run/selkies-relay-%i/vm.sock --wait --reconnect --audio-sink output'
+ExecStart=/usr/bin/selkies qemu --qmp /run/selkies-relay-%i/vm.sock --wait --reconnect
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes
@@ -274,7 +269,7 @@ FROM debian:trixie-slim
 ARG SELKIES_VERSION
 ADD https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-amd64.deb /tmp/selkies.deb
 RUN apt-get update \
- && apt-get install -y --no-install-recommends /tmp/selkies.deb pulseaudio pulseaudio-utils python3 python3-libvirt xkb-data \
+ && apt-get install -y --no-install-recommends /tmp/selkies.deb python3 python3-libvirt xkb-data \
  && rm -rf /var/lib/apt/lists/* /tmp/selkies.deb \
  && useradd --system --uid 64802 --user-group --create-home selkies-vm
 COPY qmp-relay.py /
@@ -308,15 +303,8 @@ services:
     image: selkies-vm
     pull_policy: never
     depends_on: [relay]
-    command:
-      - sh
-      - -c
-      - |
-        mkdir -p -m 700 "$$XDG_RUNTIME_DIR"
-        pulseaudio -n --daemonize=yes --exit-idle-time=-1 -L module-native-protocol-unix -L "module-null-sink sink_name=output rate=48000 channels=2"
-        exec selkies qemu --qmp /run/relay/vm.sock --wait --reconnect --audio-sink output
+    command: selkies qemu --runtime-dir /tmp/selkies-vm --qmp /run/relay/vm.sock --wait --reconnect
     environment:
-      XDG_RUNTIME_DIR: /tmp/selkies-vm
       SELKIES_PUBLIC: "true"
       SELKIES_HTTPS_PORT: "8443"
       SELKIES_BASIC_AUTH_USER: admin
@@ -365,9 +353,10 @@ in the file. Docker starts both again with TrueNAS.
 
 - **First start:** `--reconnect` alone does not cover a machine that is still off
   when Selkies starts; `--wait` does.
-- **No clipboard in Windows:** its SPICE agent can end when Windows signs in while
-  Selkies is not running. `Restart-Service spice-agent`, in a PowerShell of an
-  administrator, brings it back.
+- **No clipboard in Windows:** its SPICE agent ends while nobody answers it on
+  the host, and its service gives up after ten tries, about half a minute. So
+  have Selkies run before Windows starts. `Restart-Service spice-agent`, in a
+  PowerShell of an administrator, brings the agent back.
 - **Text alone:** without the two `-set` options on Proxmox, or with a
   `qemu-vdagent` device on TrueNAS, QEMU itself speaks to the guest's agent, and
   the clipboard carries text and nothing else, and XFCE does not follow the
@@ -535,9 +524,9 @@ printf 'admin:%s' "$(cat password)" | base64 -w0 > selkies-auth
 ```
 
 Selkies refuses a connection whose origin is not the name it was asked for, and
-the `Host` line gives it that name. Without oauth2-proxy, leave out `forward_auth` and the `Authorization` line, and
-the page asks for Selkies' own login. Whoever reaches `HOST:8443` directly is
-asked for it either way.
+the `Host` line gives it that name. Without oauth2-proxy, leave out
+`forward_auth` and the `Authorization` line, and the page asks for Selkies' own
+login. Whoever reaches `HOST:8443` directly is asked for it either way.
 
 ## The short way on Proxmox
 
@@ -550,5 +539,4 @@ selkies qemu --qmp /run/qemu-server/100-selkies.qmp --wait --reconnect \
 ```
 
 Selkies then controls all of that QEMU and is root on the host, so keep this to a
-trial on a network you trust. It has no sound, which needs a sound server beside
-it.
+trial on a network you trust.
