@@ -31,7 +31,7 @@ public final class Writing extends View {
 
     private final InputMethodManager keyboards;
     private boolean secret;
-    private String composing = "";
+    private String unfinished = "";
 
     private Writing(Context context) {
         super(context);
@@ -81,7 +81,7 @@ public final class Writing extends View {
         // What is typed into a session is nothing for the keyboard to learn from
         editor.imeOptions = EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
-        composing = "";
+        unfinished = "";
         return new Connection(this);
     }
 
@@ -99,14 +99,14 @@ public final class Writing extends View {
 
         @Override
         public boolean setComposingText(CharSequence text, int caret) {
-            view.composing = text.toString();
-            wrote(COMPOSING, view.composing);
+            view.unfinished = text.toString();
+            wrote(COMPOSING, view.unfinished);
             return true;
         }
 
         @Override
         public boolean commitText(CharSequence text, int caret) {
-            view.composing = "";
+            view.unfinished = "";
             if ("\n".contentEquals(text)) {
                 wrote(COMPOSING, "");
                 return key(KeyEvent.KEYCODE_ENTER);
@@ -117,9 +117,9 @@ public final class Writing extends View {
 
         @Override
         public boolean finishComposingText() {
-            if (!view.composing.isEmpty()) {
-                wrote(TEXT, view.composing);
-                view.composing = "";
+            if (!view.unfinished.isEmpty()) {
+                wrote(TEXT, view.unfinished);
+                view.unfinished = "";
             }
             return true;
         }
