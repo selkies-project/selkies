@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -1616,9 +1616,12 @@ async fn the_guests_agent_has_the_pointer_of_two_screens() {
         input.send(at(0, 5.0)).await.unwrap();
         assert_eq!(peer.next_input().await, absolute(5));
 
-        // The bridge waits for the guest to open the port.
+        // The bridge has the port before the guest opens it, and says nothing there until then.
+        let mut stream = opened.recv().await.unwrap();
+        stream.set_nonblocking(true).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(opened.try_recv().is_err());
+        let early = stream.read(&mut [0]).unwrap_err();
+        assert_eq!(early.kind(), std::io::ErrorKind::WouldBlock);
         let control = peer.state.control.get().unwrap();
         let port = control
             .object_server()
@@ -1628,7 +1631,6 @@ async fn the_guests_agent_has_the_pointer_of_two_screens() {
         port.get_mut().await.open = true;
         let emitter = port.signal_emitter();
         port.get().await.f_e_opened_changed(emitter).await.unwrap();
-        let mut stream = opened.recv().await.unwrap();
         stream.set_nonblocking(false).unwrap();
         let can = Capabilities::MOUSE_STATE.0.to_le_bytes();
         let mut hello = Writer::default();

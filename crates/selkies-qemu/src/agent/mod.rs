@@ -312,6 +312,10 @@ impl Agent {
     /// Serves the guest's agent for as long as the future runs: `open` says whether the guest has
     /// its port open, `plug` hands QEMU the other end of a new stream for it, and `shows` what the
     /// guest's screens are.
+    ///
+    /// The port is taken before the guest opens it, and again as soon as an agent has left: the one
+    /// of Windows writes as it starts, ends where nobody holds the other end, and is started ten
+    /// times at most. Nothing is said there until the guest listens.
     pub async fn run<S, P, F, G>(
         &self,
         mut open: watch::Receiver<bool>,
@@ -335,10 +339,19 @@ impl Agent {
         let mut host = None;
         let mut told = String::new();
         loop {
-            if open.wait_for(|open| *open).await.is_err() {
+            let mut plugged = plug().await;
+            if plugged.is_err() && !*open.borrow() {
+                // It matters once there is an agent.
+                if open.wait_for(|open| *open).await.is_err() {
+                    return;
+                }
+                plugged = plug().await;
+            }
+            if plugged.is_ok() && open.wait_for(|open| *open).await.is_err() {
                 return;
             }
-            let ended = match plug().await {
+            let begun = Instant::now();
+            let ended = match plugged {
                 Ok(stream) => {
                     let served = Served {
                         agent: self,
@@ -363,7 +376,8 @@ impl Agent {
                         info!(target: "qemu", "the guest's agent went away");
                     }
                     told.clear();
-                    sleep(AGAIN).await;
+                    // One that comes and goes is not followed faster than this.
+                    sleep_until(begun + AGAIN).await;
                 }
                 Err(error) => {
                     if error != told {
@@ -1105,6 +1119,25 @@ mod tests {
         drop(bridge.guest().await);
         bridge.running.shutdown().await;
         assert!(!presence.is_missing());
+    }
+
+    #[tokio::test]
+    async fn the_port_is_taken_before_the_guest_opens_it() {
+        let mut bridge = Bridge::start();
+        for _ in 0..3 {
+            let mut early = timeout(WAIT, bridge.streams.recv()).await.unwrap().unwrap();
+            // An agent that writes as it starts has somebody to take it, who is silent until then.
+            let heard = timeout(Duration::from_millis(50), early.read_u8()).await;
+            assert!(heard.is_err(), "nobody listens yet");
+            bridge.open.send_replace(true);
+            timeout(WAIT, early.read_u8()).await.unwrap().unwrap();
+            bridge.open.send_replace(false);
+            let mut left = Vec::new();
+            timeout(WAIT, early.read_to_end(&mut left))
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test]
