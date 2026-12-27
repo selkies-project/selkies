@@ -166,6 +166,11 @@ impl ChopMask {
 
         ys.sort_unstable();
         ys.dedup();
+        clipped.sort_unstable_by_key(|&(_, y0, ..)| y0);
+        let mut below = clipped.into_iter().peekable();
+        // Those the band lies in. Going through all of them for each would take a mask as large as one
+        // may be a frame's time.
+        let mut across: Vec<(ChopSpan, u16)> = Vec::new();
 
         let mut bands: Vec<ChopBand> = Vec::new();
         let mut row_spans: Vec<ChopSpan> = Vec::new();
@@ -176,12 +181,12 @@ impl ChopMask {
             if y1 <= y0 {
                 continue;
             }
-            row_spans.clear();
-            for &(rx0, ry0, rx1, ry1) in &clipped {
-                if ry0 <= y0 && ry1 >= y1 {
-                    row_spans.push(ChopSpan { x0: rx0, x1: rx1 });
-                }
+            across.retain(|&(_, end)| end > y0);
+            while let Some((x0, _, x1, end)) = below.next_if(|&(_, begin, ..)| begin <= y0) {
+                across.push((ChopSpan { x0, x1 }, end));
             }
+            row_spans.clear();
+            row_spans.extend(across.iter().map(|(span, _)| *span));
             if row_spans.is_empty() {
                 continue;
             }
@@ -501,6 +506,27 @@ fn push_band(bands: &mut Vec<ChopBand>, y0: u16, y1: u16, spans: &[ChopSpan]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mask_is_all_its_rects_cover_and_nothing_else() {
+        let mut state = 7_u32;
+        let mut next = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            i32::try_from((state >> 16) % below).expect("small")
+        };
+        for _ in 0..50 {
+            let rects: Vec<_> = (0..next(12))
+                .map(|_| (next(48) - 4, next(48) - 4, next(20) - 2, next(20) - 2))
+                .collect();
+            let mask = ChopMask::from_rects(40, 40, &rects);
+            for (x, y) in (0..40).flat_map(|x| (0..40).map(move |y| (x, y))) {
+                let covered = rects
+                    .iter()
+                    .any(|&(rx, ry, w, h)| x >= rx && x < rx + w && y >= ry && y < ry + h);
+                assert_eq!(mask.contains(x, y), covered, "{x},{y} of {rects:?}");
+            }
+        }
+    }
 
     #[test]
     fn round_trip_and_union_with_hud_rects() {
