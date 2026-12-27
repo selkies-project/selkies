@@ -104,8 +104,7 @@ device in QEMU, of one of two types:
 The bridge finds the device by its name and takes the agent's stream over the
 D-Bus connection it already has, so there is no socket to protect: whoever may
 connect to QEMU's display may speak to the agent, and nobody else. With libvirt
-it is a `<channel type='dbus'>` with `<source channel='com.redhat.spice.0'/>`
-and `<target type='virtio' name='com.redhat.spice.0'/>`.
+it is the `<channel type='dbus'>` of [Mode 2](#mode-2-libvirt-or-a-dbus-daemon-message-bus---dbus-addr).
 
 - **Clipboard:** a copy goes as text, else as one picture, of up to 64 MiB.
   `SELKIES_ENABLE_CLIPBOARD` and `SELKIES_ENABLE_BINARY_CLIPBOARD` decide what
@@ -161,7 +160,7 @@ over the same `org.qemu.Display1` connection without extra network sockets:
 
 ```sh
 -audiodev dbus,id=guest-audio \
--display dbus,p2p=yes,gl=on,audiodev=guest-audio \
+-display dbus,p2p=yes,audiodev=guest-audio \
 -device intel-hda -device hda-duplex,audiodev=guest-audio
 ```
 
@@ -186,6 +185,10 @@ continues with display and input.
 Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
 `output` (default `--audio-device-name output.monitor`) and optionally creates
 `output.SelkiesVirtualMic` for browser microphone uplink.
+
+The host needs `pactl`, `pacat`, and `parec` and a sound server, which a server
+installation has not: on Debian and Ubuntu, `sudo apt-get install pulseaudio
+pulseaudio-utils`.
 
 1. Run a session PulseAudio daemon (`pulseaudio --start --exit-idle-time=-1`)
    or headless PipeWire stack (`pipewire`, `wireplumber`, and `pipewire-pulse`
@@ -274,15 +277,22 @@ Use `--env-format shell` (default, `export KEY='VALUE'` for `eval`) or
 
 ### Mode 1: Standalone QEMU without a `dbus-daemon` (`--qmp`)
 
+QEMU has to have the D-Bus display (`qemu-system-x86_64 -display help` lists
+`dbus`), and you the use of `/dev/kvm`, which on Debian and Ubuntu the group
+`kvm` has: `sudo usermod -aG kvm $USER`, and log in again.
+
 Start QEMU with `-display dbus,p2p=yes`, QMP, audio, and the port of the
-[guest's agent](#guest-agent):
+[guest's agent](#guest-agent). `guest.qcow2` is the guest's disk. To install a
+system, make one (`qemu-img create -f qcow2 guest.qcow2 32G`) and add `-cdrom`
+with the installer's image:
 
 ```sh
 qemu-system-x86_64 \
   -enable-kvm -machine q35 -m 4G -smp 4 \
-  -device virtio-vga-gl \
+  -drive file=guest.qcow2,if=virtio \
+  -device virtio-vga \
   -audiodev dbus,id=guest-audio \
-  -display dbus,p2p=yes,gl=on,audiodev=guest-audio \
+  -display dbus,p2p=yes,audiodev=guest-audio \
   -qmp unix:/run/user/$UID/qemu-qmp.sock,server=on,wait=off \
   -device intel-hda -device hda-duplex,audiodev=guest-audio \
   -device qemu-xhci -device usb-tablet -device usb-kbd \
@@ -291,6 +301,11 @@ qemu-system-x86_64 \
   -device virtserialport,chardev=vdagent,name=com.redhat.spice.0
 ```
 
+On a host with a GPU, `-device virtio-vga-gl` with
+`-display dbus,p2p=yes,gl=on,audiodev=guest-audio` gives the guest 3D graphics
+and hands its pictures on without a copy. Without one, QEMU ends over `gl=on`
+with `egl: no drm render node available`.
+
 Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +
 automatic capability-pruned dashboard profile):
 
@@ -298,6 +313,13 @@ automatic capability-pruned dashboard profile):
 selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output \
   --basic-auth-password=mypasswd
 ```
+
+Open `http://localhost:8080` and sign in with your user name on the host and
+that password. The address answers on the host alone; for browsers on other
+machines add `--public --enable-https=true`. The guest's sound needs a sound
+server on the host, whose sink `--audio-sink` names: see
+[Wiring audio into Selkies](#wiring-audio-into-selkies). Without one the rest
+works, and the log says that the sound is not played.
 
 The server asks for a login by default and does not start without a password.
 Pass any Selkies server flags right alongside (or after `--`), for example:
@@ -313,13 +335,51 @@ or installer running at `1920x1080`), add `--fixed-resolution 1920x1080` (and
 
 ### Mode 2: libvirt or a `dbus-daemon` message bus (`--dbus-addr`)
 
-With libvirt `<graphics type='dbus'/>` (which runs a private per-VM
-`dbus-daemon`) or standalone QEMU `-display dbus,addr=unix:path=...`:
+libvirt runs a `dbus-daemon` for each VM with a `dbus` display. In the domain's
+XML, under `<devices>`, with sound and the port of the
+[guest's agent](#guest-agent):
+
+```xml
+<graphics type='dbus'><audio id='1'/></graphics>
+<audio id='1' type='dbus'/>
+<sound model='ich9'/>
+<video><model type='virtio'/></video>
+<input type='tablet' bus='usb'/>
+<controller type='virtio-serial'/>
+<channel type='dbus'>
+  <source channel='com.redhat.spice.0'/>
+  <target type='virtio' name='com.redhat.spice.0'/>
+</channel>
+```
+
+The bus lets in root and the user QEMU runs as, whatever the socket's
+permissions say. For a VM of your own (`virsh -c qemu:///session`) that is you:
 
 ```sh
-selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --audio-sink output \
-  --basic-auth-password=mypasswd
+selkies qemu --basic-auth-password=mypasswd --audio-sink output --dbus-addr \
+  "unix:path=$(ls $XDG_RUNTIME_DIR/libvirt/qemu/run/dbus/*-my-vm-dbus.sock)"
 ```
+
+For one of the system (`qemu:///system`) it is root:
+
+```sh
+sudo sh -c 'selkies qemu --basic-auth-password=mypasswd --audio-mode off \
+  --runtime-dir /run/selkies-vm --dbus-addr \
+  "unix:path=$(ls /run/libvirt/qemu/dbus/*-my-vm-dbus.sock)"'
+```
+
+On Debian, AppArmor keeps a VM of the system from starting its bus (`cannot
+execute binary /usr/bin/dbus-daemon`). These lines in
+`/etc/apparmor.d/local/abstractions/libvirt-qemu`, in effect after
+`sudo systemctl restart apparmor libvirtd`, allow it:
+
+```
+/usr/bin/dbus-daemon rmix,
+/run/libvirt/qemu/dbus/** rwk,
+```
+
+QEMU without libvirt connects to a bus with `-display dbus,addr=unix:path=...`
+in place of `p2p=yes`, and `--dbus-addr` names the same address.
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
 for a direct P2P listener address, or `--dbus-fd N` when a launcher (such as
@@ -348,6 +408,14 @@ desktop is the desktop's own. A server that ended leaves its socket's file
 behind, which would end the wait for the next one too early.
 
 Run `selkies qemu --help` for every option and environment variable.
+
+### Two screens
+
+Give the guest's display device a second output, `-device virtio-vga,max_outputs=2`
+(with libvirt `<model type='virtio' heads='2'/>`), and pass `--consoles 2` to
+`selkies qemu`. The second screen is in a browser window of its own, at
+`http://localhost:8080/#display2`, and the guest's desktop has it while that
+window is open. The guest needs [its agent](#guest-agent) for the pointer.
 
 ### Which user may connect
 
