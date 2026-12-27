@@ -17,7 +17,9 @@ This section is intended for starters and self-hosting users. You may require a 
 
 ### Self-Hosted Instances
 
-For standalone self-hosted instances, **open UDP and TCP ports 49152–65535 in your host server network**.
+For standalone self-hosted instances, **open one UDP port in your host server network and have every session use it**, as [below](#restricting-the-ports-port-range-udp-mux-tcp-mux-and-ice-lite): `--webrtc-udp-mux-port=59000`.
+
+Without such a setting each session takes a UDP port from the range the system hands out, and that whole range has to be open: 32768–60999 on Linux, unless `/proc/sys/net/ipv4/ip_local_port_range` says otherwise, and 49152–65535 on Windows.
 
 A configuration in your internet router called `Full Cone NAT` (otherwise called peer-to-peer/P2P mode or game mode) or (if not available) `(Address-)Restricted Cone NAT` is another alternative.
 
@@ -29,7 +31,7 @@ For an easy fix for containers, add the option `--network=host` to your Docker®
 
 This exposes your container to the host network, which disables container network isolation.
 
-**UDP and TCP ports 49152–65535 in your host server network should still be open** or be under `Full Cone NAT` as in [Self-Hosted Instances](#self-hosted-instances).
+**The UDP ports in your host server network should still be open** or be under `Full Cone NAT`, as in [Self-Hosted Instances](#self-hosted-instances).
 
 If this does not fix the connection issue (normally when the server is behind another additional firewall), you cannot use the above fixes for security or technical reasons, or when deploying multiple desktop containers in one host, **move on to the next section**.
 
