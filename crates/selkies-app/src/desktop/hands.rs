@@ -139,14 +139,34 @@ impl DesktopApp {
         if let Some(on) = self.crossed(id, view, at) {
             return Some(on);
         }
-        let display = match self.secondaries.get(&id) {
-            Some(sec) => &sec.id,
-            None => PRIMARY_DISPLAY_ID,
+        let (display, split, stream_size) = match self.secondaries.get(&id) {
+            Some(sec) => (
+                sec.id.as_str(),
+                sec.bar_strut.active_split(),
+                sec.newest.lock().as_ref().map(|f| (f.width, f.height)),
+            ),
+            None => (
+                PRIMARY_DISPLAY_ID,
+                self.primary
+                    .as_ref()
+                    .and_then(|p| p.bar_strut.active_split()),
+                self.front
+                    .latest_video
+                    .as_ref()
+                    .map(|f| (f.width, f.height)),
+            ),
         };
         let (width, height) = view.size;
-        let topology = &self.front.topology;
-        let on = topology.map_letterboxed_window_to_stream(display, at.0, at.1, width, height)?;
-        Some((on.stream_x, on.stream_y))
+        map_overlay_pointer_to_stream(
+            &self.front.topology,
+            display,
+            at.0,
+            at.1,
+            width,
+            height,
+            split,
+            stream_size,
+        )
     }
 
     /// How many pixels of its display a point of window `id` stands for.

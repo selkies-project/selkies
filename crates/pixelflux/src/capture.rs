@@ -1370,6 +1370,7 @@ impl ScreenCapture {
                 }
                 match delivery {
                     Delivery::Frame(frame) => cb.frames(frame),
+                    Delivery::ChoppedFrame(frame, chop) => cb.frames_with_chop(frame, Some(chop)),
                     Delivery::Still(updates) => cb.still(updates),
                 }
             }

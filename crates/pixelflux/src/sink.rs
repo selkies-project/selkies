@@ -22,12 +22,19 @@
 pub use crate::encoders::reference::Reference;
 pub use crate::encoders::software::{EncodedStripe as Frame, FrameTiming};
 pub use crate::still::StillUpdate;
+use std::sync::Arc;
 
 /// A consumer of the frames a capture encodes.
 pub trait FrameSink: Send + Sync + 'static {
     /// Every stripe of one encoded frame, in capture order, each sharing the encoder's
     /// buffer.
     fn frames(&self, frames: Vec<Frame>);
+
+    /// Every stripe of one encoded frame together with its optional Y-X banded chop mask
+    /// ([`crate::chop::ChopMask`]) captured at the same compositor instant.
+    fn frames_with_chop(&self, frames: Vec<Frame>, _chop: Option<Arc<[u8]>>) {
+        self.frames(frames);
+    }
 
     /// The exact pixels of the still screen and where they went stale
     /// (`CaptureSettings::still_lossless`), handed over before the stripes of the frame they
@@ -41,6 +48,7 @@ pub trait FrameSink: Send + Sync + 'static {
 /// What a capture's deliver thread hands its sink, in capture order.
 pub enum Delivery {
     Frame(Vec<Frame>),
+    ChoppedFrame(Vec<Frame>, Arc<[u8]>),
     Still(Vec<StillUpdate>),
 }
 

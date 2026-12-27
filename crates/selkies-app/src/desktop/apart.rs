@@ -7,7 +7,7 @@
 //! What the window's thread hands to those that draw the windows.
 
 use super::*;
-use crate::canvas::Scene;
+use crate::canvas::{BarStripTarget, Scene};
 
 impl DesktopApp {
     /// Has nothing drawn while the program is put away. Returns once that is so.
@@ -34,12 +34,19 @@ impl DesktopApp {
 impl PrimaryWindow {
     /// Hands what the window of `size` shows to the thread that draws it, with its `bar` and as far as
     /// it has `zoom`ed, which the graphics card alone does.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "packs window scene state for the dedicated draw thread"
+    )]
     pub(super) fn hand(
         &mut self,
         front: &mut FrontController,
         size: PhysicalSize<u32>,
         zoom: Option<VideoZoomState>,
         bar: Option<Small>,
+        chop: bool,
+        bar_crop: Option<(BarEdge, u32)>,
+        bar_strip: Option<BarStripTarget>,
     ) {
         let Renderer { canvas, is_gpu } = &mut self.renderer;
         let zoom = zoom.filter(|_| *is_gpu);
@@ -72,6 +79,9 @@ impl PrimaryWindow {
             bar,
             pointer: front.pointer_drawn(),
             zoom,
+            chop: chop && streaming,
+            bar_crop: if chop && streaming { bar_crop } else { None },
+            bar_strip: if chop && streaming { bar_strip } else { None },
         };
         canvas.hand(scene, interface);
     }
@@ -79,7 +89,14 @@ impl PrimaryWindow {
 
 impl SecondaryWindow {
     /// Hands what the window of `size` shows to the thread that draws it, with its `bar`.
-    pub(super) fn hand(&mut self, size: PhysicalSize<u32>, bar: Option<Small>) {
+    pub(super) fn hand(
+        &mut self,
+        size: PhysicalSize<u32>,
+        bar: Option<Small>,
+        chop: bool,
+        bar_crop: Option<(BarEdge, u32)>,
+        bar_strip: Option<BarStripTarget>,
+    ) {
         let still = &self.still_overlay;
         let scene = Scene {
             size: size.into(),
@@ -87,6 +104,9 @@ impl SecondaryWindow {
             pictures: Some(Arc::clone(&self.newest)),
             still: still.has_active_overlay().then(|| Arc::clone(still)),
             bar,
+            chop,
+            bar_crop: if chop { bar_crop } else { None },
+            bar_strip: if chop { bar_strip } else { None },
             ..Scene::default()
         };
         self.renderer.canvas.hand(scene, None);

@@ -374,6 +374,7 @@ impl VideoDecoder for AutoVideoDecoder {
                 frame_id: frame.frame_id,
                 stripe_y: frame.stripe_y,
                 payload: frame.payload.clone(),
+                chop: frame.chop.clone(),
             };
             self.draw_jpeg_stripe(&stripe)?;
             return self.jpeg_picture().map(Some);
@@ -524,6 +525,7 @@ mod tests {
                 height,
                 reference_frame_id: 0,
                 payload: payload.clone(),
+                chop: None,
             };
             if let Some(decoded) = decoder.decode_video(&frame).expect("decode h264 sequence") {
                 return decoded;
@@ -578,6 +580,7 @@ mod tests {
                     height: *height,
                     reference_frame_id: id,
                     payload: payloads[0].clone(),
+                    chop: None,
                 };
                 let shown = match decoder.decode_video(&first) {
                     Ok(shown) => shown,
@@ -660,6 +663,7 @@ mod tests {
                 height: 64,
                 reference_frame_id: 1,
                 payload: streams[1].0.clone(),
+                chop: None,
             });
             assert_eq!(*count.lock(), follows, "{rung:?}");
         }
@@ -686,6 +690,7 @@ mod tests {
                 height: 16,
                 reference_frame_id: 0,
                 payload: jpeg_top,
+                chop: None,
             })
             .expect("decode jpeg")
             .expect("jpeg output");
@@ -713,6 +718,7 @@ mod tests {
             height: 64,
             reference_frame_id: 0,
             payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x00, 0xFF]),
+            chop: None,
         };
         let _ = decoder.decode_video(&corrupt);
 
@@ -742,6 +748,7 @@ mod tests {
             payload: Bytes::from_static(
                 ability::sample(StreamFormat::plain(VideoCodec::Av1)).expect("a sample"),
             ),
+            chop: None,
         };
         assert!(matches!(
             sw.decode_video(&av1),
@@ -800,6 +807,7 @@ mod tests {
             height: 0,
             reference_frame_id: 0,
             payload: Bytes::from_static(sample),
+            chop: None,
         }
     }
 

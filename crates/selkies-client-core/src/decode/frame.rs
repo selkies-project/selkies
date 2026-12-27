@@ -11,9 +11,10 @@
 //! out-of-memory allocations.
 
 use std::fmt;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use crate::chop::ChopMask;
 use crate::decode::color::{Colors, Planes};
 use crate::decode::hardware::CardPicture;
 use crate::types::{ClientCoreError, Result};
@@ -138,6 +139,8 @@ pub struct DecodedFrame {
     picture: Picture,
     /// The picture in memory, once somebody asked.
     pixels: OnceLock<Vec<u8>>,
+    /// Optional Y-X banded chop mask paired atomically with this frame (`FRAME_CHOP`).
+    pub chop: Option<Arc<ChopMask>>,
 }
 
 impl fmt::Debug for DecodedFrame {
@@ -187,6 +190,7 @@ impl DecodedFrame {
             colors: Colors::default(),
             picture,
             pixels: OnceLock::new(),
+            chop: None,
         })
     }
 

@@ -27,6 +27,7 @@
 //! malformed frames return [`ClientCoreError::Protocol`] and never panic.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::Compression;
@@ -35,6 +36,7 @@ use flate2::write::GzEncoder;
 use selkies_ui::contract::SessionRole;
 use serde_json::{Map, Value};
 
+use crate::chop::ChopMask;
 use crate::types::{
     AudioPacket, ClientCoreError, EncodedJpegStripe, EncodedVideoFrame, PathPacingHint, Result,
     StillTileUpdate, VideoCodec,
@@ -71,6 +73,9 @@ pub const FRAME_DELTA: u8 = 0x00;
 pub const FRAME_KEY: u8 = 0x01;
 /// Video frame kind in the low nibble of `0x04` byte 1: non-IDR intra frame.
 pub const FRAME_INTRA: u8 = 0x02;
+/// Flag bit ORed into the low nibble of `0x04`/`0x03` byte 1 when a `[len_be16, chop...]`
+/// seamless chop mask immediately follows the fixed header.
+pub const FRAME_CHOP: u8 = 0x04;
 /// Flag bit ORed into the low nibble of `0x04` byte 1 for long-term reference anchor frames.
 pub const FRAME_ANCHOR: u8 = 0x08;
 
@@ -433,13 +438,43 @@ pub fn parse_jpeg_stripe(frame: &Bytes) -> Result<EncodedJpegStripe> {
             frame[0]
         )));
     }
+    let has_chop = (frame[1] & FRAME_CHOP) != 0;
     let frame_id = u16::from_be_bytes([frame[2], frame[3]]);
     let stripe_y = u16::from_be_bytes([frame[4], frame[5]]);
+    let (chop, payload_offset) = if has_chop {
+        parse_embedded_chop(frame, JPEG_HEADER_LEN)?
+    } else {
+        (None, JPEG_HEADER_LEN)
+    };
     Ok(EncodedJpegStripe {
         frame_id,
         stripe_y,
-        payload: frame.slice(JPEG_HEADER_LEN..),
+        payload: frame.slice(payload_offset..),
+        chop,
     })
+}
+
+fn parse_embedded_chop(frame: &Bytes, header_len: usize) -> Result<(Option<Arc<ChopMask>>, usize)> {
+    if frame.len() <= header_len + 2 {
+        return Err(ClientCoreError::Protocol(
+            "truncated frame-attached chop mask length".to_owned(),
+        ));
+    }
+    let chop_len = usize::from(u16::from_be_bytes([
+        frame[header_len],
+        frame[header_len + 1],
+    ]));
+    let start = header_len + 2;
+    let end = start.saturating_add(chop_len);
+    if end >= frame.len() {
+        return Err(ClientCoreError::Protocol(format!(
+            "frame-attached chop length {chop_len} leaves no media payload (frame len {})",
+            frame.len()
+        )));
+    }
+    let mask = ChopMask::decode(&frame[start..end])
+        .map_err(|err| ClientCoreError::Protocol(format!("invalid frame-attached chop: {err}")))?;
+    Ok((Some(Arc::new(mask)), end))
 }
 
 /// Builds a `0x03` 6-byte JPEG stripe wire frame.
@@ -476,8 +511,14 @@ pub fn parse_video_frame(frame: &Bytes) -> Result<EncodedVideoFrame> {
         ))
     })?;
     let is_anchor = (type_byte & FRAME_ANCHOR) != 0;
-    let frame_kind = type_byte & 0x0F & !FRAME_ANCHOR;
+    let has_chop = (type_byte & FRAME_CHOP) != 0;
+    let frame_kind = type_byte & 0x03;
     let is_keyframe = frame_kind == FRAME_KEY;
+    let (chop, payload_offset) = if has_chop {
+        parse_embedded_chop(frame, VIDEO_HEADER_LEN)?
+    } else {
+        (None, VIDEO_HEADER_LEN)
+    };
 
     Ok(EncodedVideoFrame {
         codec,
@@ -488,7 +529,8 @@ pub fn parse_video_frame(frame: &Bytes) -> Result<EncodedVideoFrame> {
         width: u16::from_be_bytes([frame[6], frame[7]]),
         height: u16::from_be_bytes([frame[8], frame[9]]),
         reference_frame_id: u16::from_be_bytes([frame[10], frame[11]]),
-        payload: frame.slice(VIDEO_HEADER_LEN..),
+        payload: frame.slice(payload_offset..),
+        chop,
     })
 }
 
@@ -507,15 +549,31 @@ pub fn encode_video_frame(frame: &EncodedVideoFrame) -> Result<Bytes> {
             "cannot encode 0x04 video frame with empty payload".to_owned(),
         ));
     }
+    let encoded_chop = frame
+        .chop
+        .as_deref()
+        .map(|mask| {
+            mask.encode().ok_or_else(|| {
+                ClientCoreError::Protocol("chop mask exceeds wire bounds".to_owned())
+            })
+        })
+        .transpose()?;
     let kind = if frame.is_keyframe {
         FRAME_KEY
     } else {
         FRAME_DELTA
     };
-    let flags = kind | if frame.is_anchor { FRAME_ANCHOR } else { 0 };
+    let flags = kind
+        | if frame.is_anchor { FRAME_ANCHOR } else { 0 }
+        | if encoded_chop.is_some() {
+            FRAME_CHOP
+        } else {
+            0
+        };
     let type_byte = (codec_to_wire_nibble(frame.codec) << 4) | (flags & 0x0F);
 
-    let mut buf = BytesMut::with_capacity(VIDEO_HEADER_LEN + frame.payload.len());
+    let extra = encoded_chop.as_ref().map_or(0, |c| 2 + c.len());
+    let mut buf = BytesMut::with_capacity(VIDEO_HEADER_LEN + extra + frame.payload.len());
     buf.put_u8(OPCODE_VIDEO);
     buf.put_u8(type_byte);
     buf.put_u16(frame.frame_id);
@@ -523,6 +581,12 @@ pub fn encode_video_frame(frame: &EncodedVideoFrame) -> Result<Bytes> {
     buf.put_u16(frame.width);
     buf.put_u16(frame.height);
     buf.put_u16(frame.reference_frame_id);
+    if let Some(chop_bytes) = encoded_chop {
+        let len = u16::try_from(chop_bytes.len())
+            .map_err(|_| ClientCoreError::Protocol("chop payload exceeds u16".to_owned()))?;
+        buf.put_u16(len);
+        buf.extend_from_slice(&chop_bytes);
+    }
     buf.extend_from_slice(&frame.payload);
     Ok(buf.freeze())
 }
@@ -1472,6 +1536,7 @@ mod tests {
                 height: 1080,
                 reference_frame_id: 0xABCC,
                 payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65]),
+                chop: None,
             };
             let wire = encode_video_frame(&expected).expect("encode video");
             assert_eq!(wire[0], OPCODE_VIDEO);
@@ -1479,6 +1544,29 @@ mod tests {
             let parsed = parse_video_frame(&wire).expect("parse video");
             assert_eq!(parsed, expected);
         }
+
+        // 0x04 Video frame with frame-attached Y-X banded chop mask
+        let mask = Arc::new(ChopMask::from_rects(
+            1920,
+            1080,
+            &[(100, 100, 600, 400), (500, 300, 400, 300)],
+        ));
+        let chopped = EncodedVideoFrame {
+            codec: VideoCodec::H264,
+            is_keyframe: true,
+            is_anchor: false,
+            frame_id: 0x0042,
+            stripe_y: 0,
+            width: 1920,
+            height: 1080,
+            reference_frame_id: 0x0042,
+            payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65]),
+            chop: Some(Arc::clone(&mask)),
+        };
+        let chopped_wire = encode_video_frame(&chopped).expect("encode chopped video");
+        assert_ne!(chopped_wire[1] & FRAME_CHOP, 0);
+        let parsed_chopped = parse_video_frame(&chopped_wire).expect("parse chopped video");
+        assert_eq!(parsed_chopped, chopped);
 
         // 0x06 Webcam uplink
         let webcam_wire = encode_webcam_frame(1, 0x03, b"h264-cam");
@@ -1602,6 +1690,7 @@ mod tests {
             height: 720,
             reference_frame_id: 99,
             payload: Bytes::from(vec![0xAB; 500]),
+            chop: None,
         })
         .expect("encode video");
 

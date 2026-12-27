@@ -435,6 +435,8 @@ fn run() -> i32 {
                     }
                     ipc::Command::NewFolder => desktop.new_desktop_folder(),
                     ipc::Command::BarsAttached(edges) => desktop.set_bars_attached(&edges),
+                    ipc::Command::PanelPosition(pos) => desktop.set_panel_position(pos),
+                    ipc::Command::PanelSeamless(on) => desktop.set_seamless_no_float(on),
                     ipc::Command::Describe => {
                         let description =
                             describe::describe(&mut desktop, |surface| backend.surface_origin(surface));

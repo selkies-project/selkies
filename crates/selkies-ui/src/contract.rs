@@ -30,47 +30,47 @@ pub const UI_ABI_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UiShellId {
-    /// Physical, high-contrast control deck shell.
+    /// Minimalist, gaming-oriented quick-action shell.
     #[default]
+    Pulse,
+    /// Physical, high-contrast control deck shell.
     Tactile,
-    /// Translucent, ambient floating overlay shell.
-    Aura,
     /// Technical, dense telemetry and vector grid shell.
     Vector01,
-    /// Minimalist, gaming-oriented quick-action shell.
-    Pulse,
+    /// Translucent, ambient floating overlay shell.
+    Aura,
 }
 
 impl UiShellId {
     /// Every built-in Rust UI shell in canonical display order.
     pub const ALL: [UiShellId; 4] = [
-        UiShellId::Tactile,
-        UiShellId::Aura,
-        UiShellId::Vector01,
         UiShellId::Pulse,
+        UiShellId::Tactile,
+        UiShellId::Vector01,
+        UiShellId::Aura,
     ];
 
     /// Canonical lowercase identifier used in configuration and wire messages.
     pub const fn as_str(self) -> &'static str {
         match self {
-            UiShellId::Tactile => "tactile",
-            UiShellId::Aura => "aura",
-            UiShellId::Vector01 => "vector01",
             UiShellId::Pulse => "pulse",
+            UiShellId::Tactile => "tactile",
+            UiShellId::Vector01 => "vector01",
+            UiShellId::Aura => "aura",
         }
     }
 
     /// Parses a shell identifier case-insensitively after trimming surrounding ASCII whitespace.
     pub fn parse(value: &str) -> Option<Self> {
         let trimmed = value.trim();
-        if trimmed.eq_ignore_ascii_case("tactile") {
+        if trimmed.eq_ignore_ascii_case("pulse") {
+            Some(UiShellId::Pulse)
+        } else if trimmed.eq_ignore_ascii_case("tactile") {
             Some(UiShellId::Tactile)
-        } else if trimmed.eq_ignore_ascii_case("aura") {
-            Some(UiShellId::Aura)
         } else if trimmed.eq_ignore_ascii_case("vector01") {
             Some(UiShellId::Vector01)
-        } else if trimmed.eq_ignore_ascii_case("pulse") {
-            Some(UiShellId::Pulse)
+        } else if trimmed.eq_ignore_ascii_case("aura") {
+            Some(UiShellId::Aura)
         } else {
             None
         }

@@ -957,6 +957,7 @@ mod tests {
                 height: 48,
                 reference_frame_id: 0,
                 payload: Bytes::from(bs),
+                chop: None,
             };
             if let Some(out) = decoder.decode_video(&frame).expect("ffmpeg decode") {
                 decoded = Some(out);

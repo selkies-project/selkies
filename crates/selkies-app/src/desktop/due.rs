@@ -22,6 +22,7 @@ impl DesktopApp {
     /// Whether something counts on turns a few milliseconds apart.
     fn is_hurried(&self) -> bool {
         self.seamless.is_some()
+            || self.seamless_overlay
             || self.front.is_hurried()
             || self
                 .secondaries

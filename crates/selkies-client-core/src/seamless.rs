@@ -89,6 +89,9 @@ enum Message {
         remove: Vec<u32>,
         drag: Option<Drag>,
     },
+    Chop {
+        available: bool,
+    },
     Unavailable {
         reason: String,
     },
@@ -99,6 +102,8 @@ enum Message {
 pub enum Applied {
     /// The list stands as the server has it.
     Current,
+    /// Frame-attached chop mode was confirmed by the server.
+    Chop(bool),
     /// A change is missing: the whole list has to be asked for again.
     Lost,
     /// The session's windows are not to be had; the server's key for why.
@@ -170,6 +175,9 @@ impl RemoteDesktop {
                     .extend(upsert.into_iter().map(|w| (w.id, tame(w))));
                 self.drag = drag;
                 self.seq = frame_seq;
+            }
+            Message::Chop { available } => {
+                return Ok(Applied::Chop(available));
             }
             Message::Unavailable { reason } => {
                 *self = Self::default();

@@ -72,6 +72,52 @@ pub struct FrameBuffers {
     pub parts: Vec<PartBuffer>,
 }
 
+/// Minimum alpha byte (0..255) for a server-side frame or WM overlay pixel to be kept in the
+/// seamless chop mask, trimming outer drop shadows and dark-blended anti-aliased corner fringes.
+const FRAME_ALPHA_CUTOFF: u8 = 160;
+
+/// Extracts a Y-X banded alpha mask over `src` (logical pixels, or the full image when `None`)
+/// from premultiplied RGBA pixel data of `width x height` at `scale`.
+fn alpha_mask_of(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    scale: i32,
+    src: Option<Rectangle<f64, Logical>>,
+) -> crate::chop::ChopMask {
+    let img_w = width as usize;
+    let img_h = height as usize;
+    if img_w == 0 || img_h == 0 || rgba.len() < img_w.saturating_mul(img_h).saturating_mul(4) {
+        return crate::chop::ChopMask::empty(0, 0);
+    }
+    let scale = f64::from(scale.max(1));
+    let (x0, y0, x1, y1) = match src {
+        Some(r) => {
+            let x0 = (r.loc.x * scale).floor().max(0.0) as usize;
+            let y0 = (r.loc.y * scale).floor().max(0.0) as usize;
+            let x1 = ((r.loc.x + r.size.w) * scale).ceil().max(0.0) as usize;
+            let y1 = ((r.loc.y + r.size.h) * scale).ceil().max(0.0) as usize;
+            (x0.min(img_w), y0.min(img_h), x1.min(img_w), y1.min(img_h))
+        }
+        None => (0, 0, img_w, img_h),
+    };
+    let (Ok(cw), Ok(ch)) = (
+        u16::try_from(x1.saturating_sub(x0)),
+        u16::try_from(y1.saturating_sub(y0)),
+    ) else {
+        return crate::chop::ChopMask::empty(0, 0);
+    };
+    if cw == 0 || ch == 0 {
+        return crate::chop::ChopMask::empty(0, 0);
+    }
+    crate::chop::ChopMask::from_alpha_rows(cw, ch, |x, y| {
+        let px = x0 + usize::from(x);
+        let py = y0 + usize::from(y);
+        rgba[(py * img_w + px) * 4 + 3] >= FRAME_ALPHA_CUTOFF
+    })
+    .unwrap_or_else(|| crate::chop::ChopMask::full(cw, ch))
+}
+
 /// One frame part as a render buffer.
 #[derive(Clone)]
 pub struct PartBuffer {
@@ -82,6 +128,8 @@ pub struct PartBuffer {
     pub buffer: MemoryRenderBuffer,
     /// The pixels the buffer was made from: a frame handing the same ones keeps the buffer.
     pixels: Arc<[u8]>,
+    /// Precomputed alpha-trimmed mask for seamless chopping (in cropped buffer pixels).
+    pub(crate) alpha_mask: crate::chop::ChopMask,
 }
 
 /// An overlay as render buffers at a layout rectangle: the whole picture, or the pieces its
@@ -111,6 +159,8 @@ pub struct OverlayPiece {
     pub row: Band,
     /// The part of the buffer presented, in its logical pixels.
     pub src: Rectangle<f64, Logical>,
+    /// Precomputed alpha-trimmed mask for seamless chopping (in cropped piece pixels).
+    pub(crate) alpha_mask: crate::chop::ChopMask,
 }
 
 /// The extent and source span of each band of one axis: a border at its size, and the
@@ -152,14 +202,16 @@ fn overlay_pieces(image: &Image, slice: Extents) -> Vec<OverlayPiece> {
     let scale = image.scale.max(1);
     let (logical_w, logical_h) = (image.width as i32 / scale, image.height as i32 / scale);
     if slice == Extents::default() || logical_w <= 0 || logical_h <= 0 {
+        let src = Rectangle::new(
+            (0.0, 0.0).into(),
+            (f64::from(logical_w.max(1)), f64::from(logical_h.max(1))).into(),
+        );
         return vec![OverlayPiece {
             buffer: buffer_of(image),
             column: Band::Middle,
             row: Band::Middle,
-            src: Rectangle::new(
-                (0.0, 0.0).into(),
-                (f64::from(logical_w.max(1)), f64::from(logical_h.max(1))).into(),
-            ),
+            src,
+            alpha_mask: alpha_mask_of(&image.rgba, image.width, image.height, scale, None),
         }];
     }
     let stride = image.width as usize * 4;
@@ -172,6 +224,8 @@ fn overlay_pieces(image: &Image, slice: Extents) -> Vec<OverlayPiece> {
             for line in image.rgba[py * stride..(py + ph) * stride].chunks_exact(stride) {
                 rgba.extend_from_slice(&line[px * 4..(px + pw) * 4]);
             }
+            let src = Rectangle::new((src_x, src_y).into(), (src_w, src_h).into());
+            let alpha_mask = alpha_mask_of(&rgba, pw as u32, ph as u32, scale, Some(src));
             pieces.push(OverlayPiece {
                 buffer: MemoryRenderBuffer::from_slice(
                     &rgba,
@@ -183,7 +237,8 @@ fn overlay_pieces(image: &Image, slice: Extents) -> Vec<OverlayPiece> {
                 ),
                 column,
                 row,
-                src: Rectangle::new((src_x, src_y).into(), (src_w, src_h).into()),
+                src,
+                alpha_mask,
             });
         }
     }
@@ -321,6 +376,8 @@ pub struct WmState {
     pub focus: Option<WindowId>,
     /// Something the policy presents changed since the last render.
     pub dirty: bool,
+    /// Whether any connected client shows the session in seamless click-through mode.
+    pub shown_apart: bool,
 }
 
 impl WmState {
@@ -348,6 +405,7 @@ impl WmState {
             outputs: Vec::new(),
             focus: None,
             dirty: false,
+            shown_apart: false,
         }
     }
 }
@@ -1069,6 +1127,15 @@ pub fn desktop_mode(state: &mut AppState, on: bool) -> bool {
 pub fn shown_apart(state: &mut AppState, on: bool) -> bool {
     if !active(state) {
         return false;
+    }
+    if let Some(wm) = state.wm.as_mut() {
+        wm.shown_apart = on;
+        wm.dirty = true;
+    }
+    for node in &mut state.output_nodes {
+        if let Some(cap) = node.capture.as_mut() {
+            cap.needs_full_render = true;
+        }
     }
     dispatch(state, Event::ShownApart(on));
     true
@@ -1836,20 +1903,45 @@ fn set_frame(state: &mut AppState, id: WindowId, frame: Option<Frame>) {
                 .parts
                 .iter()
                 .map(|part| {
+                    let source = part.source.map(|r| {
+                        Rectangle::new(
+                            (f64::from(r.x), f64::from(r.y)).into(),
+                            (f64::from(r.w), f64::from(r.h)).into(),
+                        )
+                    });
                     let kept = previous
                         .iter()
                         .position(|p| Arc::ptr_eq(&p.pixels, &part.image.rgba))
-                        .map(|i| previous.swap_remove(i).buffer);
+                        .map(|i| previous.swap_remove(i));
+                    let (buffer, alpha_mask) = match kept {
+                        Some(prev) if prev.source == source => (prev.buffer, prev.alpha_mask),
+                        Some(prev) => (
+                            prev.buffer,
+                            alpha_mask_of(
+                                &part.image.rgba,
+                                part.image.width,
+                                part.image.height,
+                                part.image.scale,
+                                source,
+                            ),
+                        ),
+                        None => (
+                            buffer_of(&part.image),
+                            alpha_mask_of(
+                                &part.image.rgba,
+                                part.image.width,
+                                part.image.height,
+                                part.image.scale,
+                                source,
+                            ),
+                        ),
+                    };
                     PartBuffer {
                         rect: part.rect,
-                        source: part.source.map(|r| {
-                            Rectangle::new(
-                                (f64::from(r.x), f64::from(r.y)).into(),
-                                (f64::from(r.w), f64::from(r.h)).into(),
-                            )
-                        }),
-                        buffer: kept.unwrap_or_else(|| buffer_of(&part.image)),
+                        source,
+                        buffer,
                         pixels: part.image.rgba.clone(),
+                        alpha_mask,
                     }
                 })
                 .collect();
@@ -2195,6 +2287,95 @@ where
         }
     }
     elements
+}
+
+/// Pushes the precomputed alpha-trimmed physical-pixel rectangles of `frame`'s parts onto
+/// `rects`, scaled by `factor` `(sx, sy)` around `client` `(x, y)` on the output at `origin` and
+/// `scale`.
+pub(crate) fn push_frame_chop(
+    frame: &FrameBuffers,
+    client: (f64, f64),
+    factor: (f64, f64),
+    origin: Point<i32, Logical>,
+    scale: f64,
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    let (client_x, client_y) = client;
+    let (sx, sy) = factor;
+    for part in &frame.parts {
+        if part.alpha_mask.is_empty()
+            || part.alpha_mask.width() == 0
+            || part.alpha_mask.height() == 0
+            || part.rect.w <= 0
+            || part.rect.h <= 0
+        {
+            continue;
+        }
+        let dst_x = (client_x + f64::from(part.rect.x) * sx - f64::from(origin.x)) * scale;
+        let dst_y = (client_y + f64::from(part.rect.y) * sy - f64::from(origin.y)) * scale;
+        let dst_w = f64::from(part.rect.w) * sx * scale;
+        let dst_h = f64::from(part.rect.h) * sy * scale;
+        let mx = dst_w / f64::from(part.alpha_mask.width());
+        let my = dst_h / f64::from(part.alpha_mask.height());
+        for r in part.alpha_mask.iter_rects() {
+            let px0 = (dst_x + f64::from(r.x) * mx).floor() as i32;
+            let py0 = (dst_y + f64::from(r.y) * my).floor() as i32;
+            let px1 = (dst_x + f64::from(r.x + r.w) * mx).ceil() as i32;
+            let py1 = (dst_y + f64::from(r.y + r.h) * my).ceil() as i32;
+            if px1 > px0 && py1 > py0 {
+                rects.push((px0, py0, px1 - px0, py1 - py0));
+            }
+        }
+    }
+}
+
+/// Pushes the precomputed alpha-trimmed physical-pixel rectangles of `overlay`'s 9-sliced pieces
+/// onto `rects` for the output at `origin` and `scale`.
+pub(crate) fn push_overlay_chop(
+    overlay: &Overlay,
+    origin: Point<i32, Logical>,
+    scale: f64,
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    let slice = overlay.slice;
+    for piece in &overlay.pieces {
+        if piece.alpha_mask.is_empty()
+            || piece.alpha_mask.width() == 0
+            || piece.alpha_mask.height() == 0
+        {
+            continue;
+        }
+        let (x, w) = band_span(
+            piece.column,
+            overlay.rect.x,
+            overlay.rect.w,
+            slice.left,
+            slice.right,
+        );
+        let (y, h) = band_span(
+            piece.row,
+            overlay.rect.y,
+            overlay.rect.h,
+            slice.top,
+            slice.bottom,
+        );
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let dst_x = f64::from(x - origin.x) * scale;
+        let dst_y = f64::from(y - origin.y) * scale;
+        let mx = (f64::from(w) * scale) / f64::from(piece.alpha_mask.width());
+        let my = (f64::from(h) * scale) / f64::from(piece.alpha_mask.height());
+        for r in piece.alpha_mask.iter_rects() {
+            let px0 = (dst_x + f64::from(r.x) * mx).floor() as i32;
+            let py0 = (dst_y + f64::from(r.y) * my).floor() as i32;
+            let px1 = (dst_x + f64::from(r.x + r.w) * mx).ceil() as i32;
+            let py1 = (dst_y + f64::from(r.y + r.h) * my).ceil() as i32;
+            if px1 > px0 && py1 > py0 {
+                rects.push((px0, py0, px1 - px0, py1 - py0));
+            }
+        }
+    }
 }
 
 /// The frame's extents around a window, zero without one.

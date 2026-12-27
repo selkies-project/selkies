@@ -14,13 +14,14 @@
 mod gate;
 mod pace;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::mpsc;
 
+use crate::chop::ChopMask;
 use crate::decode::{AutoVideoDecoder, DecodedFrame, StreamFormat, VideoDecoder as _};
 use crate::input::encoder;
 use crate::types::{ClientCoreError, EncodedJpegStripe, EncodedVideoFrame};
@@ -90,6 +91,37 @@ struct Queue {
     stopped: bool,
     /// When a key frame was last asked for.
     asked: Option<Instant>,
+    /// The mask of a frame or a stripe that was let go. The server sends each once, so the next
+    /// one that is decoded brings it.
+    mask: Option<Arc<ChopMask>>,
+}
+
+impl Queue {
+    /// Notes the newest mask that is let go.
+    fn keep_mask(&mut self, mask: Option<&Arc<ChopMask>>) {
+        if let Some(mask) = mask {
+            self.mask = Some(Arc::clone(mask));
+        }
+    }
+
+    /// Gives a frame or a stripe that is to be decoded the mask it lacks.
+    fn give_mask(&mut self, mask: &mut Option<Arc<ChopMask>>) {
+        let kept = self.mask.take();
+        *mask = mask.take().or(kept);
+    }
+
+    /// Lets the frames that wait go. A mask that is kept already is newer than theirs, since one
+    /// that came to wait after it would have taken it.
+    fn flush(&mut self) {
+        let kept = self.mask.take();
+        for job in std::mem::take(&mut self.waiting) {
+            match job {
+                Job::Frame(frame) => self.keep_mask(frame.chop.as_ref()),
+                stripe @ Job::Stripe(_) => self.waiting.push_back(stripe),
+            }
+        }
+        self.keep_mask(kept.as_ref());
+    }
 }
 
 impl Drop for Pictures {
@@ -127,7 +159,7 @@ impl Pictures {
     }
 
     /// Takes a frame, or lets it go where the decoder is behind.
-    pub fn frame(&self, frame: EncodedVideoFrame) {
+    pub fn frame(&self, mut frame: EncodedVideoFrame) {
         let mut queue = self.0.queue.lock();
         let now = Instant::now();
         self.0.count(&mut queue, now);
@@ -144,17 +176,20 @@ impl Pictures {
         }
         match decision {
             Decision::Decode => {}
-            Decision::Flush => queue.waiting.retain(|job| !is_frame(&job)),
+            Decision::Flush => queue.flush(),
             Decision::Lost => {
                 log::debug!(target: "decode", "the decoder is behind; frame {id} is let go");
+                queue.keep_mask(frame.chop.as_ref());
                 let _ = self.0.tell.try_send(Told::Lost(id));
                 return;
             }
             Decision::KeyFrame => {
+                queue.keep_mask(frame.chop.as_ref());
                 self.0.ask(&mut queue);
                 return;
             }
         }
+        queue.give_mask(&mut frame.chop);
         queue.waiting.push_back(Job::Frame(frame));
         self.0.work.notify_one();
     }
@@ -168,12 +203,14 @@ impl Pictures {
     }
 
     /// Takes a stripe of a JPEG, or leaves it out where too many wait.
-    pub fn stripe(&self, stripe: EncodedJpegStripe) {
+    pub fn stripe(&self, mut stripe: EncodedJpegStripe) {
         let mut queue = self.0.queue.lock();
         if queue.waiting.len() >= WAITING_STRIPES {
             log::debug!(target: "decode", "the decoder is behind; a stripe is left out");
+            queue.keep_mask(stripe.chop.as_ref());
             return;
         }
+        queue.give_mask(&mut stripe.chop);
         queue.waiting.push_back(Job::Stripe(stripe));
         self.0.work.notify_one();
     }
@@ -222,11 +259,33 @@ impl Shared {
         let mut decoder = AutoVideoDecoder::new();
         // The format last told as one nothing shows, and when: it is told again while it comes.
         let mut said: Option<(StreamFormat, Instant)> = None;
+        let mut active_chop: Option<Arc<ChopMask>> = None;
+        let mut chop_by_frame: HashMap<u16, Arc<ChopMask>> = HashMap::new();
         while let Some(job) = self.next() {
             let begun = Instant::now();
             let (frame_id, decoded) = match job {
-                Job::Frame(frame) => (frame.frame_id, decoder.decode_video(&frame)),
+                Job::Frame(frame) => {
+                    if let Some(chop) = frame.chop.as_ref() {
+                        active_chop = Some(Arc::clone(chop));
+                    }
+                    if let Some(chop) = active_chop.as_ref() {
+                        if chop_by_frame.len() >= 32 {
+                            chop_by_frame.clear();
+                        }
+                        chop_by_frame.insert(frame.frame_id, Arc::clone(chop));
+                    }
+                    (frame.frame_id, decoder.decode_video(&frame))
+                }
                 Job::Stripe(stripe) => {
+                    if let Some(chop) = stripe.chop.as_ref() {
+                        active_chop = Some(Arc::clone(chop));
+                    }
+                    if let Some(chop) = active_chop.as_ref() {
+                        if chop_by_frame.len() >= 32 {
+                            chop_by_frame.clear();
+                        }
+                        chop_by_frame.insert(stripe.frame_id, Arc::clone(chop));
+                    }
                     let drawn = decoder.draw_jpeg_stripe(&stripe);
                     // The stripes that came with it are shown with it.
                     let picture = drawn.and_then(|()| {
@@ -238,9 +297,12 @@ impl Shared {
                 }
             };
             match decoded {
-                Ok(Some(picture)) => {
+                Ok(Some(mut picture)) => {
                     let decode_ms = begun.elapsed().as_secs_f32() * 1000.0;
                     said = None;
+                    picture.chop = chop_by_frame
+                        .remove(&picture.frame_id)
+                        .or_else(|| active_chop.clone());
                     self.queue.lock().pace.decoded();
                     show(picture);
                     let _ = self.tell.try_send(Told::Decoded {
@@ -287,6 +349,7 @@ mod tests {
             height: 0,
             reference_frame_id: 0,
             payload: Bytes::from_static(sample(format).expect("a sample")),
+            chop: None,
         }
     }
 
@@ -297,6 +360,67 @@ mod tests {
             Job::Stripe(stripe) => stripe.frame_id,
         });
         ids.collect()
+    }
+
+    /// The masks of what waits to be decoded, by their widths.
+    fn masks(pictures: &Pictures) -> Vec<Option<u16>> {
+        let queue = pictures.0.queue.lock();
+        let masks = queue.waiting.iter().map(|job| match job {
+            Job::Frame(frame) => frame.chop.as_ref(),
+            Job::Stripe(stripe) => stripe.chop.as_ref(),
+        });
+        masks.map(|mask| mask.map(|mask| mask.width())).collect()
+    }
+
+    /// The server sends a mask once, with the first frame it changed in.
+    #[test]
+    fn a_frame_that_is_let_go_leaves_its_mask_to_the_next() {
+        let plain = StreamFormat::plain(VideoCodec::H264);
+        let with = |id: u16, key: bool, width: Option<u16>| EncodedVideoFrame {
+            reference_frame_id: id.wrapping_sub(1),
+            chop: width.map(|width| Arc::new(ChopMask::full(width, 9))),
+            ..frame(id, key, plain)
+        };
+        let (pictures, _told) = Pictures::idle();
+        pictures.frame(with(1, false, Some(1)));
+        assert!(masks(&pictures).is_empty(), "there is no key frame");
+        pictures.frame(with(2, true, None));
+        assert_eq!(masks(&pictures), [Some(1)]);
+        // The decoder falls behind until frames are let go; only one of those has a mask.
+        let mut id = 3;
+        while waiting(&pictures).last() == Some(&(id - 1)) {
+            pictures.frame(with(id, false, None));
+            id += 1;
+        }
+        pictures.frame(with(id, false, Some(7)));
+        let stuck = masks(&pictures);
+        assert!(stuck[1..].iter().all(Option::is_none), "{stuck:?}");
+        // A key frame flushes what waits, and takes the newest mask over.
+        pictures.frame(with(id + 1, true, None));
+        assert_eq!(masks(&pictures), [Some(7)]);
+        pictures.frame(with(id + 2, true, Some(8)));
+        assert_eq!(masks(&pictures).last(), Some(&Some(8)));
+        assert!(pictures.0.queue.lock().mask.is_none());
+    }
+
+    #[test]
+    fn a_stripe_that_is_left_out_leaves_its_mask_to_the_next() {
+        let stripe = |id: u16, width: Option<u16>| EncodedJpegStripe {
+            frame_id: id,
+            stripe_y: 0,
+            payload: Bytes::new(),
+            chop: width.map(|width| Arc::new(ChopMask::full(width, 9))),
+        };
+        let (pictures, _told) = Pictures::idle();
+        for id in 0..WAITING_STRIPES {
+            pictures.stripe(stripe(u16::try_from(id).unwrap(), None));
+        }
+        pictures.stripe(stripe(900, Some(3)));
+        pictures.stripe(stripe(901, None));
+        assert!(masks(&pictures).iter().all(Option::is_none));
+        pictures.0.queue.lock().waiting.pop_front();
+        pictures.stripe(stripe(902, None));
+        assert_eq!(masks(&pictures).last(), Some(&Some(3)));
     }
 
     #[test]

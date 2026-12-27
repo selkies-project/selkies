@@ -287,6 +287,7 @@ impl VideoDecoder for JpegStripeAssembler {
             frame_id: frame.frame_id,
             stripe_y: frame.stripe_y,
             payload: frame.payload.clone(),
+            chop: frame.chop.clone(),
         };
         self.draw_stripe(&stripe)?;
         self.picture().map(Some)
@@ -491,6 +492,7 @@ mod tests {
             height: u16::try_from(h).expect("h"),
             reference_frame_id: 0,
             payload: Bytes::from(bs0),
+            chop: None,
         };
         let decoded0 = decoder
             .decode_video(&frame0)
@@ -514,6 +516,7 @@ mod tests {
             height: u16::try_from(h).expect("h"),
             reference_frame_id: 1,
             payload: Bytes::from(bs1),
+            chop: None,
         };
         let decoded1 = decoder
             .decode_video(&frame1)
@@ -535,6 +538,7 @@ mod tests {
                 frame_id: 10,
                 stripe_y: 0,
                 payload: top_jpeg,
+                chop: None,
             })
             .expect("decode top stripe");
         let first = assembler.picture().expect("a picture");
@@ -549,6 +553,7 @@ mod tests {
                 frame_id: 10,
                 stripe_y: 16,
                 payload: bottom_jpeg,
+                chop: None,
             })
             .expect("decode bottom stripe");
         let full = assembler.picture().expect("a picture");
@@ -588,6 +593,7 @@ mod tests {
                 height: 64,
                 reference_frame_id: 0,
                 payload,
+                chop: None,
             };
             // Must return Ok(None) or Err, never panic.
             let _ = h264.decode_video(&frame);
@@ -604,6 +610,7 @@ mod tests {
             height: 16384,
             reference_frame_id: 0,
             payload: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65]),
+            chop: None,
         };
         assert!(h264.decode_video(&oversized).is_err());
 
@@ -613,6 +620,7 @@ mod tests {
                 frame_id: 1,
                 stripe_y: 0,
                 payload: Bytes::new(),
+                chop: None,
             })
             .is_err()
         );
@@ -621,6 +629,7 @@ mod tests {
                 frame_id: 1,
                 stripe_y: 0,
                 payload: Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00]),
+                chop: None,
             })
             .is_err()
         );
@@ -632,6 +641,7 @@ mod tests {
                 frame_id: 2,
                 stripe_y: u16::try_from(MAX_DECODED_DIMENSION).expect("max dim"),
                 payload: valid_stripe,
+                chop: None,
             })
             .is_err()
         );
@@ -646,6 +656,7 @@ mod tests {
                 frame_id: 1,
                 stripe_y: 0,
                 payload: wide,
+                chop: None,
             })
             .expect("wide stripe");
         let d1 = assembler.picture().expect("a picture");
@@ -657,6 +668,7 @@ mod tests {
                 frame_id: 2,
                 stripe_y: 0,
                 payload: narrow,
+                chop: None,
             })
             .expect("narrow stripe");
         let d2 = assembler.picture().expect("a picture");
@@ -689,6 +701,7 @@ mod tests {
                 height: 48,
                 reference_frame_id: 0,
                 payload: Bytes::copy_from_slice(nal),
+                chop: None,
             };
             if let Some(decoded) = decoder.decode_video(&frame).expect("decode nal") {
                 produced = Some(decoded);

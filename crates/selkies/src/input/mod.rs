@@ -187,6 +187,11 @@ pub trait InputHost: Send + Sync {
     /// What the backend takes of a page's input changed (`Dispatcher::pen_available`,
     /// `touch_available`): the pages are sent the display config again.
     async fn input_capabilities_changed(&self);
+    /// Enables or disables frame-attached seamless chop masks (`FRAME_CHOP`) for `conn` on
+    /// `display_id`; false where the connection's frames carry none, so that nothing is promised.
+    fn set_chop(&self, _conn: Option<ConnId>, _display_id: &str, _on: bool) -> bool {
+        false
+    }
 }
 
 /// Where a trackpad page's pointer echoes go.

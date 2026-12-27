@@ -19,6 +19,7 @@ mod address;
 pub mod audio;
 pub mod camera;
 pub mod carrier;
+pub mod chop;
 pub mod decode;
 pub mod display;
 pub mod http;

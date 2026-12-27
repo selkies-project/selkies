@@ -20,7 +20,15 @@ const GAP: f32 = 6.0;
 impl ChromeState {
     /// Whether there is a badge to show, with the bar or without.
     pub(super) const fn shows_camera(&self) -> bool {
-        self.enabled && self.camera
+        (self.enabled || self.overlay) && self.camera
+    }
+
+    /// Where the badge is in a window `win_w` wide, as its left and top edge, its width, and its
+    /// height in logical pixels. In seamless mode the window takes no clicks but where it is told
+    /// to, which this is part of.
+    pub fn camera_rect(&self, win_w: f32) -> Option<[f32; 4]> {
+        let badge = [Self::badge(win_w), (BAR_H - HEIGHT) / 2.0, WIDTH, HEIGHT];
+        self.shows_camera().then_some(badge)
     }
 
     /// The width the badge takes, in logical pixels.
@@ -117,6 +125,29 @@ mod tests {
         assert!(chrome.is_bar_shown());
         let hit = chrome.hit_test(x, BAR_H / 2.0, W, 720.0);
         assert_eq!(hit, ChromeHit::Button(ChromeButton::CameraOff));
+    }
+
+    #[test]
+    fn in_seamless_mode_the_badge_is_all_there_is_of_the_bar() {
+        let mut chrome = chrome(true);
+        chrome.set_in_session(false);
+        chrome.overlay = true;
+        let [x, y, w, h] = chrome.camera_rect(W).expect("a badge");
+        let seen = drawn(&chrome, 1.0);
+        assert!(!seen.is_empty() && seen.iter().all(|at| (x..x + w).contains(at)));
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        assert!(chrome.on_pointer_move(x, y, W, 720.0));
+        assert_eq!(chrome.hovered_button, Some(ChromeButton::CameraOff));
+        assert!(!chrome.is_bar_shown());
+        assert_eq!(
+            chrome.on_left_press(x, y, W, 720.0, Instant::now()),
+            ChromeClickAction::Button(ChromeButton::CameraOff)
+        );
+        chrome.on_pointer_move(x, 1.0, W, 720.0);
+        assert!(!chrome.is_bar_shown(), "the bar stays away");
+        chrome.camera = false;
+        assert_eq!(chrome.camera_rect(W), None);
+        assert_eq!(drawn(&chrome, 1.0), [0.0; 0]);
     }
 
     #[test]

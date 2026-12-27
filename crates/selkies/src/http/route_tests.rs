@@ -1601,8 +1601,8 @@ async fn operator_routes() {
             "ui_layout": "default",
             "ui_layout_allowed": ["default"],
             "ui_rust": false,
-            "ui_rust_shell": "aura",
-            "ui_rust_shell_allowed": ["tactile", "aura", "vector01", "pulse"],
+            "ui_rust_shell": "pulse",
+            "ui_rust_shell_allowed": ["pulse", "tactile", "vector01", "aura"],
             "pelorus": false,
         }),
         "the status names the mode, the layouts, the pure-Rust UI shell flags, and whether Pelorus is served"
@@ -4568,10 +4568,10 @@ async fn diagnostics_route_enforces_controller_access_and_gates_server_log_in_se
 async fn status_reports_rust_ui_defaults_and_single_shell_lock() {
     let default_settings = crate::settings::Settings::parse(&[], &|_| None);
     assert!(!default_settings.ui_rust().on);
-    assert_eq!(default_settings.ui_rust_shell(), "aura");
+    assert_eq!(default_settings.ui_rust_shell(), "pulse");
     assert_eq!(
         default_settings.enum_allowed("ui_rust_shell"),
-        vec!["tactile", "aura", "vector01", "pulse"]
+        vec!["pulse", "tactile", "vector01", "aura"]
     );
     assert_eq!(default_settings.ui_presets_file(), "");
     assert!(
@@ -4590,10 +4590,10 @@ async fn status_reports_rust_ui_defaults_and_single_shell_lock() {
     assert_eq!(r.status, 200);
     let body = r.json();
     assert_eq!(body["ui_rust"], json!(false));
-    assert_eq!(body["ui_rust_shell"], json!("aura"));
+    assert_eq!(body["ui_rust_shell"], json!("pulse"));
     assert_eq!(
         body["ui_rust_shell_allowed"],
-        json!(["tactile", "aura", "vector01", "pulse"])
+        json!(["pulse", "tactile", "vector01", "aura"])
     );
     default_app.stop().await;
 

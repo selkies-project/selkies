@@ -209,6 +209,7 @@ impl Plane {
         self.runtime.block_on(async {
             self.relay.offer(RelayItem {
                 data: frame_bytes(frame),
+                chop: None,
                 frame_id: (frame.frame_id & 0xFFFF) as u16,
                 capture_ns: frame.timing.capture_ns,
                 encode_start_ns: frame.timing.encode_start_ns,

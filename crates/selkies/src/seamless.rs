@@ -87,6 +87,7 @@ impl Desktop for SessionDesktop {
 
     fn apart(&self, on: bool) {
         crate::wm::shown_apart(on);
+        apply_panel_seamless(on);
     }
 }
 
@@ -108,6 +109,9 @@ pub enum WmAction {
     /// Maximize a window, or restore a maximized one.
     Maximize(WindowId),
     Close(WindowId),
+    /// Ask the desktop shell to place its panel on `"top"` or `"bottom"` (opposite the host OS
+    /// taskbar in seamless mode).
+    PanelEdge(String),
 }
 
 /// A rectangle in pixels of the primary display's stream.
@@ -176,6 +180,8 @@ pub enum Message {
         remove: Vec<u32>,
         drag: Option<Drag>,
     },
+    /// Frame-attached chop mode is active on this display's stream.
+    Chop { available: bool },
     /// The session's windows are not to be had; `reason` is a key for the client to explain.
     Unavailable { reason: &'static str },
 }
@@ -186,6 +192,9 @@ const NO_WINDOW_MANAGER: &str = "no_window_manager";
 const SECONDARY_DISPLAY: &str = "secondary_display";
 /// [`SUBSCRIBER_LIMIT`] connections are told already.
 const TOO_MANY: &str = "too_many_clients";
+/// The connection's transport carries no mask with its frames (WebRTC), without which a client would
+/// lay an opaque picture over its user's desktop and take every click on it.
+const NO_MASKS: &str = "no_frame_masks";
 
 /// The desktop as a subscriber sees it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -440,11 +449,40 @@ impl Drop for Held {
     }
 }
 
+/// One active seamless subscription on a connection.
+enum Subscription {
+    /// Legacy JSON window-list polling task.
+    List(tokio::task::JoinHandle<()>),
+    /// Frame-attached Y-X banded chop mask subscription (zero polling, multi-monitor).
+    Chop {
+        _held: Held,
+        display_id: String,
+        host: Arc<dyn InputHost>,
+        conn: ConnId,
+    },
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        match self {
+            Subscription::List(task) => task.abort(),
+            Subscription::Chop {
+                display_id,
+                host,
+                conn,
+                ..
+            } => {
+                host.set_chop(Some(*conn), display_id, false);
+            }
+        }
+    }
+}
+
 /// The subscribed connections and the window manager they are told of.
 pub struct Feed {
     desktop: Arc<dyn Desktop>,
     apart: Arc<Mutex<Apart>>,
-    subscribers: Mutex<HashMap<ConnId, tokio::task::JoinHandle<()>>>,
+    subscribers: Mutex<HashMap<ConnId, Subscription>>,
 }
 
 impl Feed {
@@ -472,11 +510,17 @@ impl Feed {
         debug!(target: "wm", "connection {conn} asks: {action:?}");
         let (id, request) = match action {
             WmAction::SetMode(mode) => {
-                if mode == "seamless" {
+                if mode == "chop" {
+                    self.subscribe_chop(conn, display_id, host).await;
+                } else if mode == "seamless" {
                     self.subscribe(conn, display_id, host).await;
                 } else {
                     self.release(conn);
                 }
+                return Ok(());
+            }
+            WmAction::PanelEdge(edge) => {
+                apply_panel_edge(&edge);
                 return Ok(());
             }
             WmAction::Activate(id) => (id, Request::Activate),
@@ -519,9 +563,45 @@ impl Feed {
 
     /// End what `conn` is told, as it goes or asks for the whole picture again.
     pub fn release(&self, conn: ConnId) {
-        if let Some(task) = self.subscribers.lock().remove(&conn) {
-            task.abort();
+        let _ = self.subscribers.lock().remove(&conn);
+    }
+
+    /// Subscribe `conn` on any display to frame-attached Y-X banded chop masks.
+    async fn subscribe_chop(&self, conn: ConnId, display_id: &str, host: &Arc<dyn InputHost>) {
+        let held = Held::new(self.desktop.clone(), self.apart.clone());
+        self.release(conn);
+        let has_wm = self.view().await.as_ref().and_then(Frame::of).is_some();
+        let mut subscribers = self.subscribers.lock();
+        subscribers.retain(|_, sub| match sub {
+            Subscription::List(task) => !task.is_finished(),
+            Subscription::Chop { .. } => true,
+        });
+        let refused = if !has_wm {
+            Some(NO_WINDOW_MANAGER)
+        } else if subscribers.len() >= SUBSCRIBER_LIMIT {
+            Some(TOO_MANY)
+        } else if !host.set_chop(Some(conn), display_id, true) {
+            Some(NO_MASKS)
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            info!(target: "wm", "connection {conn} ({display_id}) cannot use seamless chop: {reason}");
+            send(host, conn, &Message::Unavailable { reason });
+            return;
         }
+        info!(target: "wm", "connection {conn} ({display_id}) streams with frame-attached seamless chop");
+        apply_panel_seamless(true);
+        send(host, conn, &Message::Chop { available: true });
+        subscribers.insert(
+            conn,
+            Subscription::Chop {
+                _held: held,
+                display_id: display_id.to_owned(),
+                host: host.clone(),
+                conn,
+            },
+        );
     }
 
     async fn view(&self) -> Option<DesktopView> {
@@ -545,7 +625,10 @@ impl Feed {
             None
         };
         let mut subscribers = self.subscribers.lock();
-        subscribers.retain(|_, task| !task.is_finished());
+        subscribers.retain(|_, sub| match sub {
+            Subscription::List(task) => !task.is_finished(),
+            Subscription::Chop { .. } => true,
+        });
         let full = (subscribers.len() >= SUBSCRIBER_LIMIT).then_some(TOO_MANY);
         if let Some(reason) = refused.or(full) {
             info!(target: "wm", "connection {conn} cannot have the session's windows: {reason}");
@@ -554,18 +637,153 @@ impl Feed {
         }
         info!(target: "wm", "connection {conn} shows the session's windows as its own");
         let task = tokio::spawn(tell(held, conn, host.clone()));
-        if let Some(replaced) = subscribers.insert(conn, task) {
-            replaced.abort();
-        }
+        subscribers.insert(conn, Subscription::List(task));
     }
 }
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        for task in self.subscribers.get_mut().values() {
-            task.abort();
+        self.subscribers.get_mut().clear();
+    }
+}
+
+/// How long a frame waits for its mask from the window manager.
+const MASK_WAIT: Duration = Duration::from_millis(4);
+
+/// The masks of a capture that attaches none, asked of the window manager one at a time.
+///
+/// It answers within a fraction of a millisecond, and in two seconds at worst, while the frames
+/// of everybody who watches the display stand behind the one that waits. So a frame waits only
+/// [`MASK_WAIT`] and then goes without, by which a client keeps the mask it has, and the answer
+/// goes with the next frame after it.
+#[derive(Default)]
+pub(crate) struct AskedMasks(Option<tokio::task::JoinHandle<Option<bytes::Bytes>>>);
+
+impl AskedMasks {
+    /// The mask for the next frame. `ask` blocks; it is called unless an answer is still due.
+    pub(crate) async fn next(
+        &mut self,
+        ask: impl FnOnce() -> Option<bytes::Bytes> + Send + 'static,
+    ) -> Option<bytes::Bytes> {
+        let asked = self
+            .0
+            .get_or_insert_with(|| tokio::task::spawn_blocking(ask));
+        let mask = tokio::time::timeout(MASK_WAIT, asked).await.ok()?;
+        self.0 = None;
+        mask.ok().flatten()
+    }
+}
+
+/// Computes a fallback Y-X banded chop mask for `display_id` from [`crate::wm::desktop_view`]
+/// when the capture backend (such as X11) does not attach one atomically inside `pixelflux`.
+pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
+    let view = crate::wm::desktop_view()?;
+    let output_index = display_id
+        .strip_prefix("display")
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .unwrap_or(0);
+    let output = if display_id == PRIMARY_DISPLAY {
+        view.outputs
+            .iter()
+            .find(|o| o.primary)
+            .or_else(|| view.outputs.first())?
+    } else {
+        view.outputs.get(output_index)?
+    };
+    let scale = if output.scale.is_finite() && output.scale > 0.0 {
+        output.scale
+    } else {
+        1.0
+    };
+    let frame = Frame {
+        rect: output.rect,
+        scale,
+    };
+    let size = frame.pixels(frame.rect);
+    let (Ok(w), Ok(h)) = (u16::try_from(size.w), u16::try_from(size.h)) else {
+        return None;
+    };
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut push = |r: Rect| {
+        if r.intersection(&frame.rect).is_empty() {
+            return;
+        }
+        let px = frame.pixels(r);
+        if px.w > 0 && px.h > 0 {
+            rects.push((px.x, px.y, px.w, px.h));
+        }
+    };
+    for win in &view.windows {
+        if win.mapped
+            && !win.states.hidden
+            && !win.states.minimized
+            && !matches!(win.info.window_type, WindowType::Desktop)
+        {
+            push(win.rect.grown(win.frame));
         }
     }
+    for popup in &view.popups {
+        if !matches!(popup.window_type, WindowType::Desktop) {
+            push(popup.rect);
+        }
+    }
+    for menu in &view.menus {
+        push(menu.rect);
+    }
+    pixelflux::chop::ChopMask::from_rects(w, h, &rects)
+        .encode()
+        .map(bytes::Bytes::from)
+}
+
+/// Moves the `selkies-desktop` panel to `"top"` or `"bottom"` when requested by a seamless client
+/// so the remote bar sits opposite the host OS taskbar.
+#[cfg(unix)]
+fn apply_panel_edge(edge: &str) {
+    let pos = match edge {
+        "top" => "top",
+        "bottom" => "bottom",
+        _ => return,
+    };
+    send_desktop_ipc(format!("panel-position {pos}\n"));
+}
+
+#[cfg(not(unix))]
+fn apply_panel_edge(_edge: &str) {}
+
+/// Tells `selkies-desktop` whether seamless mode is active so it forces the panel flush while
+/// seamless clients are connected and restores floating when seamless ends.
+#[cfg(unix)]
+fn apply_panel_seamless(on: bool) {
+    let line = if on {
+        "panel-seamless on\n"
+    } else {
+        "panel-seamless off\n"
+    };
+    send_desktop_ipc(line.to_owned());
+}
+
+#[cfg(not(unix))]
+fn apply_panel_seamless(_on: bool) {}
+
+/// Sends a single one-line command to the running `selkies-desktop` control socket without
+/// blocking the server's Tokio worker threads.
+#[cfg(unix)]
+fn send_desktop_ipc(line: String) {
+    let Some(env) = crate::wm::session_env() else {
+        return;
+    };
+    let Ok(path) = selkies_draw::style::desktop_socket(|name| env.get(name).map(str::to_string))
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = stream.write_all(line.as_bytes());
+        }
+    });
 }
 
 /// The window and the request a client's action comes to where that depends on how the window
@@ -674,6 +892,43 @@ mod tests {
         let mut windows: Vec<_> = scene.windows.values().collect();
         windows.sort_by_key(|w| w.z_order);
         windows.iter().map(|w| w.id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_window_manager_that_is_slow_holds_up_no_frame() {
+        let mask = bytes::Bytes::from_static(b"mask");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let mut masks = AskedMasks::default();
+        let slow = {
+            let mask = mask.clone();
+            move || {
+                wait.recv().ok()?;
+                Some(mask)
+            }
+        };
+        let begun = std::time::Instant::now();
+        assert_eq!(masks.next(slow).await, None);
+        for _ in 0..20 {
+            let again = masks.next(|| unreachable!("one question at a time"));
+            assert_eq!(again.await, None);
+        }
+        assert!(begun.elapsed() < Duration::from_secs(1));
+        go.send(()).unwrap();
+        let mut late = None;
+        while late.is_none() {
+            late = masks.next(|| None).await;
+        }
+        assert_eq!(late, Some(mask.clone()));
+        let now = {
+            let mask = mask.clone();
+            move || Some(mask)
+        };
+        let mut masks = AskedMasks::default();
+        let mut at_once = masks.next(now).await;
+        while at_once.is_none() {
+            at_once = masks.next(|| None).await;
+        }
+        assert_eq!(at_once, Some(mask));
     }
 
     #[test]

@@ -19,6 +19,8 @@ use libfuzzer_sys::fuzz_target;
 use selkies_rtc::rtp::ReceivedFrame;
 use selkies_rtc::rtp::codecs::Codec;
 
+#[path = "../../src/chop.rs"]
+mod chop;
 #[path = "../../src/rtc/messages.rs"]
 mod messages;
 #[path = "../../src/ws/protocol.rs"]

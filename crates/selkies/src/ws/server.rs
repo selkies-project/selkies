@@ -41,7 +41,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
 
 use crate::capture::still::StillWindow;
-use crate::capture::{FrameBatch, frame_bytes};
+use crate::capture::{FrameBatch, frame_bytes, shared_bytes};
 use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::display::capture::{CommonFrames, DisplayCapture as CaptureParams, FIRST_FRAME_WAIT_S};
@@ -707,6 +707,9 @@ impl WsService {
     /// report told: most such reports name frames encoded before the page's last report reached
     /// the encoder, which it covers, and telling one would hold the floor a second longer.
     pub(crate) fn lost_frame(&self, client: ClientId, display_id: &str, frame_id: i64) {
+        if let Some(client) = self.client(client) {
+            client.lose_chop();
+        }
         self.tell_lost_frames(client, display_id, Some((frame_id & 0xFFFF) as u16));
     }
 
@@ -1711,13 +1714,18 @@ impl WsService {
             .await;
     }
 
-    /// The cursor size a DPI change implies, where the operator configured a base size.
+    /// The cursor size a DPI change implies, using the Wayland default (24 pt) when unset so
+    /// compositor-rendered named cursors stay at the same physical scale as HiDPI surface cursors.
     async fn apply_cursor_size_for_dpi(&self, dpi: f64, display_id: &str, wayland: bool) {
-        let base = settings().cursor_size();
-        if base <= 0 {
+        let configured = settings().cursor_size();
+        let base = if configured > 0 {
+            configured as i32
+        } else if wayland {
+            24
+        } else {
             return;
-        }
-        let size = cursor_size_for_dpi(dpi, base as i32);
+        };
+        let size = cursor_size_for_dpi(dpi, base);
         if wayland {
             if display_id == PRIMARY_DISPLAY
                 && !self.deps.display.wayland_set_cursor_size(size).await
@@ -3891,6 +3899,7 @@ impl WsService {
         display_id: String,
         mut rx: broadcast::Receiver<Arc<FrameBatch>>,
     ) {
+        let mut masks = crate::seamless::AskedMasks::default();
         loop {
             let batch = match rx.recv().await {
                 Ok(batch) => batch,
@@ -3924,6 +3933,22 @@ impl WsService {
                 continue;
             }
             self.reg.lock().framed.insert(display_id.clone());
+            let wants_chop = || {
+                let reg = self.reg.lock();
+                reg.streams_to(&display_id)
+                    .into_iter()
+                    .filter_map(|id| reg.clients.get(&id))
+                    .any(|c| c.wants_chop())
+            };
+            let batch_chop = match &batch.chop {
+                Some(chop) => Some(shared_bytes(chop.clone())),
+                None if wants_chop() => {
+                    let display = display_id.clone();
+                    let ask = move || crate::seamless::display_chop(&display);
+                    masks.next(ask).await
+                }
+                None => None,
+            };
             for frame in &batch.frames {
                 if frame.data.is_empty() {
                     continue;
@@ -3937,6 +3962,8 @@ impl WsService {
                     &display_id,
                     RelayItem {
                         data: frame_bytes(frame),
+                        // On each stripe: a relay sends it with the first that goes out.
+                        chop: batch_chop.clone(),
                         frame_id: (frame.frame_id & 0xFFFF) as u16,
                         capture_ns: frame.timing.capture_ns,
                         encode_start_ns: frame.timing.encode_start_ns,

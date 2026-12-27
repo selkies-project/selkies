@@ -32,6 +32,10 @@ pub enum Command {
     /// whether each display's floating bar attaches to the edge, each display named by where
     /// its top-left corner sits.
     BarsAttached(Vec<((i32, i32), bool)>),
+    /// Move the panel to the top or bottom edge (used by seamless clients opposite the host bar).
+    PanelPosition(crate::config::PanelPosition),
+    /// Temporarily force the panel flush (no floating margin) while a seamless client is active.
+    PanelSeamless(bool),
     /// Describe every control the desktop shows, answered on the connection.
     Describe,
     /// Exit the desktop.
@@ -60,6 +64,16 @@ impl Command {
             "settings" => Some(Command::Settings((!rest.is_empty()).then(|| rest.to_string()))),
             "new-folder" => Some(Command::NewFolder),
             "bar-attached" => Some(Command::BarsAttached(parse_bar_edges(rest))),
+            "panel-position" => match rest.to_ascii_lowercase().as_str() {
+                "top" => Some(Command::PanelPosition(crate::config::PanelPosition::Top)),
+                "bottom" => Some(Command::PanelPosition(crate::config::PanelPosition::Bottom)),
+                _ => None,
+            },
+            "panel-seamless" => match rest.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" => Some(Command::PanelSeamless(true)),
+                "off" | "0" | "false" => Some(Command::PanelSeamless(false)),
+                _ => None,
+            },
             pelorus::shell::DESCRIBE => Some(Command::Describe),
             "quit" | "exit" => Some(Command::Quit),
             _ => None,
@@ -84,6 +98,17 @@ impl Command {
                     .map(|((x, y), attached)| format!("{x},{y}:{}", u8::from(*attached)))
                     .collect();
                 format!("bar-attached {}", list.join(" "))
+            }
+            Command::PanelPosition(pos) => match pos {
+                crate::config::PanelPosition::Top => "panel-position top".to_string(),
+                crate::config::PanelPosition::Bottom => "panel-position bottom".to_string(),
+            },
+            Command::PanelSeamless(on) => {
+                if *on {
+                    "panel-seamless on".to_string()
+                } else {
+                    "panel-seamless off".to_string()
+                }
             }
             Command::Describe => pelorus::shell::DESCRIBE.to_string(),
             Command::Quit => "quit".to_string(),
@@ -240,6 +265,26 @@ mod tests {
     fn parses_commands() {
         assert_eq!(Command::parse("--toggle-menu"), Some(Command::ToggleMenu));
         assert_eq!(Command::parse("reload\n"), Some(Command::Reload));
+        assert_eq!(
+            Command::parse("panel-position top"),
+            Some(Command::PanelPosition(crate::config::PanelPosition::Top))
+        );
+        assert_eq!(
+            Command::parse("panel-position bottom"),
+            Some(Command::PanelPosition(crate::config::PanelPosition::Bottom))
+        );
+        assert_eq!(Command::parse("panel-position left"), None);
+        assert_eq!(
+            Command::parse("panel-seamless on"),
+            Some(Command::PanelSeamless(true))
+        );
+        assert_eq!(
+            Command::parse("panel-seamless off"),
+            Some(Command::PanelSeamless(false))
+        );
+        assert_eq!(Command::PanelSeamless(true).line(), "panel-seamless on");
+        assert_eq!(Command::PanelSeamless(false).line(), "panel-seamless off");
+        assert_eq!(Command::parse("panel-seamless maybe"), None);
         assert_eq!(Command::parse("--launcher"), Some(Command::Launcher));
         assert_eq!(Command::Launcher.line(), "launcher");
         assert_eq!(Command::parse("show-desktop"), Some(Command::ShowDesktop));

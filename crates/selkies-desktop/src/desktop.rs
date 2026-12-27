@@ -527,6 +527,13 @@ pub struct Desktop {
     start_icon: Option<(String, u32, Option<Arc<Pixmap>>)>,
     /// Whether an auto-hiding bar is tucked away.
     panel_hidden: bool,
+    /// Runtime override disabling panel float while a seamless client is active (preserves
+    /// `config.panel_float` so floating resumes when seamless mode ends).
+    seamless_no_float: bool,
+    /// Runtime override keeping the panel on the edge opposite the host OS taskbar while seamless
+    /// mode is active so config reloads (such as newly launched apps updating desktop entries)
+    /// cannot snap the bar back to its on-disk default.
+    seamless_panel_position: Option<crate::config::PanelPosition>,
     /// Whether the window manager said a window reaches the bar's edge, which attaches a
     /// floating bar to it.
     bar_attached: bool,
@@ -727,6 +734,8 @@ impl Desktop {
             files: files::Manager::new(),
             start_icon: None,
             panel_hidden: false,
+            seamless_no_float: false,
+            seamless_panel_position: None,
             bar_attached: false,
             bar_attach: 0.0,
             bar_attach_anim: None,
@@ -766,9 +775,9 @@ impl Desktop {
     }
 
     /// The margin a floating bar keeps from the screen edges: none when the
-    /// bar does not float.
+    /// bar does not float or while seamless mode holds it flush.
     pub fn float_margin(&self) -> i32 {
-        if self.config.panel_float {
+        if self.config.panel_float && !self.seamless_no_float {
             self.config.panel_margin
         } else {
             0
@@ -1131,6 +1140,44 @@ impl Desktop {
             });
         self.start_icon = Some((key, px, icon.clone()));
         icon
+    }
+
+    /// Moves the panel to `position` at runtime (for example opposite a seamless host taskbar)
+    /// without mutating the user's saved config or being overwritten by config reloads.
+    pub fn set_panel_position(&mut self, position: crate::config::PanelPosition) {
+        if self.seamless_panel_position == Some(position) {
+            return;
+        }
+        let was_top = self.panel_top();
+        let was_height = self.reserved_height();
+        let was_autohide = self.config.panel_autohide;
+        self.seamless_panel_position = Some(position);
+        self.sync_panel(was_top, was_height, was_autohide);
+        self.mark_bars_dirty();
+    }
+
+    /// Forces the panel flush against the screen edge while seamless mode is active without
+    /// mutating the user's saved `panel_float` preference, transitioning back to floating and the
+    /// saved panel edge when seamless mode ends.
+    pub fn set_seamless_no_float(&mut self, on: bool) {
+        if self.seamless_no_float == on && (on || self.seamless_panel_position.is_none()) {
+            return;
+        }
+        let was_top = self.panel_top();
+        let was_height = self.reserved_height();
+        let was_autohide = self.config.panel_autohide;
+        self.seamless_no_float = on;
+        if !on {
+            self.seamless_panel_position = None;
+        }
+        self.bar_attach_anim = None;
+        self.bar_attach = if on || self.bar_attached { 1.0 } else { 0.0 };
+        for bar in &mut self.bars {
+            bar.attach_anim = None;
+            bar.attach = if on || bar.attached { 1.0 } else { 0.0 };
+        }
+        self.sync_panel(was_top, was_height, was_autohide);
+        self.mark_bars_dirty();
     }
 
     /// Tells the backend where the bar goes when the edge, reserved height
@@ -1609,7 +1656,8 @@ impl Desktop {
 
     /// Whether the bar sits along the top edge.
     pub fn panel_top(&self) -> bool {
-        self.config.panel_position == crate::config::PanelPosition::Top
+        self.seamless_panel_position.unwrap_or(self.config.panel_position)
+            == crate::config::PanelPosition::Top
     }
 
     /// The rectangle of the bar's items in panel surface coordinates: its

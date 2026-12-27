@@ -248,6 +248,7 @@ struct FrameKey {
     active: bool,
     maximized: bool,
     shaded: bool,
+    shadow: bool,
     hover: Option<Context>,
     pressed: Option<Context>,
     width: i32,
@@ -1484,20 +1485,29 @@ impl Engine {
 
     /// Take note that a client shows each window apart, or no longer does: the windows that were
     /// maximized to fill the application's screen are laid out over one another at sizes of their
-    /// own, and fill it again once they are all behind one screen.
+    /// own, and fill it again once they are all behind one screen. Server-side frame shadows are
+    /// dropped while shown apart so curved corners composite cleanly against the transparent
+    /// seamless mask instead of blending dark shadow pixels into the video background.
     fn set_apart(&mut self, on: bool) {
-        if self.apart == on || self.session.keep_maximized {
+        if self.apart == on {
             return;
         }
-        // Asked as it stands without a client that shows them apart.
-        self.apart = false;
-        let fill: Vec<WindowId> = self
-            .windows
-            .iter()
-            .filter(|(_, w)| w.shown() && w.maximized == on && self.application_fills(&w.info))
-            .map(|(&id, _)| id)
-            .collect();
+        let fill: Vec<WindowId> = if !self.session.keep_maximized {
+            // Asked as it stands without a client that shows them apart.
+            self.apart = false;
+            self.windows
+                .iter()
+                .filter(|(_, w)| w.shown() && w.maximized == on && self.application_fills(&w.info))
+                .map(|(&id, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.apart = on;
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.render_frame(id);
+        }
         if fill.is_empty() {
             return;
         }
@@ -2783,11 +2793,13 @@ impl Engine {
         }
         let scale = self.scale_of(win.output);
         let active = self.focus == Some(id);
+        let shadow = self.backend == Backend::Wayland && !win.maximized && !self.apart;
         let key = FrameKey {
             title: win.info.title.clone(),
             active,
             maximized: win.maximized,
             shaded: win.shaded,
+            shadow,
             hover: win.hover,
             pressed: win.pressed,
             width: win.rect.w,
@@ -2824,7 +2836,7 @@ impl Engine {
             hover,
             pressed,
             scale,
-            shadow: self.backend == Backend::Wayland && !maximized,
+            shadow,
             buttons: self.buttons_of(id),
             sliced: self.backend == Backend::Wayland,
         };

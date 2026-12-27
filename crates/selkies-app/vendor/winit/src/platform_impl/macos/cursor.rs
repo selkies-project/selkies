@@ -1,6 +1,6 @@
 use std::ffi::c_uchar;
 use std::slice;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
@@ -14,23 +14,37 @@ use objc2_foundation::{
 use crate::cursor::{CursorImage, OnlyCursorImageSource};
 use crate::window::CursorIcon;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CustomCursor(pub(crate) Retained<NSCursor>);
+#[derive(Clone, Debug)]
+pub struct CustomCursor(pub(crate) Arc<CursorImage>);
 
-// SAFETY: NSCursor is immutable and thread-safe
-// TODO(madsmtm): Put this logic in objc2-app-kit itself
-unsafe impl Send for CustomCursor {}
-unsafe impl Sync for CustomCursor {}
-
-impl CustomCursor {
-    pub(crate) fn new(cursor: OnlyCursorImageSource) -> CustomCursor {
-        Self(cursor_from_image(&cursor.0))
+impl PartialEq for CustomCursor {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-pub(crate) fn cursor_from_image(cursor: &CursorImage) -> Retained<NSCursor> {
+impl Eq for CustomCursor {}
+
+impl std::hash::Hash for CustomCursor {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl CustomCursor {
+    pub(crate) fn new(cursor: OnlyCursorImageSource) -> CustomCursor {
+        Self(Arc::new(cursor.0))
+    }
+}
+
+pub(crate) fn cursor_from_image(cursor: &CursorImage, scale_factor: f64) -> Retained<NSCursor> {
     let width = cursor.width;
     let height = cursor.height;
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
 
     let bitmap = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
@@ -50,12 +64,20 @@ pub(crate) fn cursor_from_image(cursor: &CursorImage) -> Retained<NSCursor> {
     let bitmap_data = unsafe { slice::from_raw_parts_mut(bitmap.bitmapData(), cursor.rgba.len()) };
     bitmap_data.copy_from_slice(&cursor.rgba);
 
+    // Keep full physical bitmap resolution while sizing the NSImage and hotspot in logical points
+    // so Retina (2x) physical cursor bitmaps render sharp at their true logical size.
     let image = unsafe {
-        NSImage::initWithSize(NSImage::alloc(), NSSize::new(width.into(), height.into()))
+        NSImage::initWithSize(
+            NSImage::alloc(),
+            NSSize::new(f64::from(width) / scale, f64::from(height) / scale),
+        )
     };
     unsafe { image.addRepresentation(&bitmap) };
 
-    let hotspot = NSPoint::new(cursor.hotspot_x as f64, cursor.hotspot_y as f64);
+    let hotspot = NSPoint::new(
+        f64::from(cursor.hotspot_x) / scale,
+        f64::from(cursor.hotspot_y) / scale,
+    );
 
     NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
 }
@@ -182,9 +204,14 @@ pub(crate) fn invisible_cursor() -> Retained<NSCursor> {
         NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
     }
 
+    struct InvisibleCursor(Retained<NSCursor>);
+    // SAFETY: NSCursor is immutable and thread-safe.
+    unsafe impl Send for InvisibleCursor {}
+    unsafe impl Sync for InvisibleCursor {}
+
     // Cache this for efficiency
-    static CURSOR: OnceLock<CustomCursor> = OnceLock::new();
-    CURSOR.get_or_init(|| CustomCursor(new_invisible())).0.clone()
+    static CURSOR: OnceLock<InvisibleCursor> = OnceLock::new();
+    CURSOR.get_or_init(|| InvisibleCursor(new_invisible())).0.clone()
 }
 
 pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {

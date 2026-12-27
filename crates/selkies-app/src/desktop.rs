@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use selkies_client_core::ClientConfig;
+use selkies_client_core::chop::ChopMask;
 use selkies_client_core::decode::{Abilities, StillOverlayCompositor};
 use selkies_client_core::display::{DisplayEvent, RemoteDisplay};
 use selkies_client_core::input::keyboard::Habits;
@@ -65,10 +66,12 @@ use winit::window::{
 use crate::aids::{MediaKeys, Picker, Voice, Wanted, Wishes};
 use crate::audio_io::AudioEngine;
 use crate::awake::Awake;
-use crate::canvas::{Canvas, Draws, Small};
+use crate::bar_strut::{BarEdge, BarPointerEvent, BarReserve, BarStrut, split_crop_y};
+use crate::canvas::{BarStripTarget, Canvas, Draws, Small};
 use crate::chrome::{ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge};
+use crate::clickthrough::ClickThrough;
 use crate::front::{
-    FrontController, FrontMode, Linked, NO_PLACES, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
+    FrontController, FrontMode, Linked, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
     WindowAction, rate_of,
 };
 use crate::gamepad_io::Gamepads;
@@ -203,6 +206,10 @@ struct PrimaryWindow {
     remote_cursor_cache: HashMap<u64, CustomCursor>,
     applied_cursor: Option<AppliedCursor>,
     next_custom_cursor_id: u64,
+    click_through: ClickThrough,
+    bar_strut: BarStrut,
+    last_active_split: Option<(BarEdge, u32)>,
+    last_bar_strip: Option<(BarEdge, u32)>,
 }
 
 impl PrimaryWindow {
@@ -287,6 +294,10 @@ struct SecondaryWindow {
     modifiers: ModifiersState,
     cursor_grabbed: bool,
     applied_cursor: Option<AppliedCursor>,
+    click_through: ClickThrough,
+    bar_strut: BarStrut,
+    last_active_split: Option<(BarEdge, u32)>,
+    last_bar_strip: Option<(BarEdge, u32)>,
 }
 
 impl SecondaryWindow {
@@ -339,10 +350,14 @@ struct DesktopApp {
     writing_at: Option<[f64; 4]>,
     /// The session's windows as local ones, while seamless mode is on.
     seamless: Option<SeamlessHost>,
+    /// Whether the transparent maximized click-through seamless overlay is active.
+    seamless_overlay: bool,
+    /// Whether the primary window was maximized before entering seamless overlay mode.
+    pre_seamless_maximized: bool,
+    /// Last remote panel edge (`"top"` or `"bottom"`) sent opposite the host OS taskbar.
+    panel_edge_sent: Option<&'static str>,
     /// When the interface's animations are drawn next.
     steps: Steps,
-    /// Whether the controls were open, which in seamless mode brings this window back.
-    controls_open: bool,
     /// Whether the program ends because no window could be made.
     windowless: bool,
     hands: hands::Hands,
@@ -428,8 +443,10 @@ impl DesktopApp {
             keys: Keys::default(),
             writing_at: None,
             seamless: None,
+            seamless_overlay: false,
+            pre_seamless_maximized: false,
+            panel_edge_sent: None,
             steps: Steps::default(),
-            controls_open: false,
             windowless: false,
             hands: hands::Hands::default(),
             gaming: gaming::Gaming::default(),
@@ -708,56 +725,481 @@ impl DesktopApp {
         }
     }
 
-    /// Opens, follows, and ends the session's own windows as the controller has them.
-    fn sync_seamless(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(primary) = self.primary.as_ref() else {
-            return;
-        };
-        let window = Arc::clone(&primary.window);
-        if self.front.seamless.desktop.is_none() {
-            if let Some(host) = self.seamless.take() {
-                host.end(&window);
-                let size = surface::size(&window);
-                self.handle_primary_event(event_loop, WindowEvent::Resized(size));
-            }
-            return;
-        }
-        if self.seamless.is_none() {
-            match SeamlessHost::new(&window, &self.front) {
-                Ok(host) => self.seamless = Some(host),
-                Err(error) => {
-                    log::warn!(target: "desktop", "seamless mode has nothing to draw with: {error}");
-                    self.front.end_seamless();
-                    return;
+    /// Opens, follows, and ends transparent click-through seamless overlay mode on the primary
+    /// window and every open secondary display window.
+    fn sync_seamless(&mut self, _event_loop: &ActiveEventLoop) {
+        let active = self.front.seamless.chop_active && self.front.mode == FrontMode::Streaming;
+        if active && !self.seamless_overlay {
+            if let Some(p) = self.primary.as_mut() {
+                self.pre_seamless_maximized = p.window.is_maximized();
+                surface::see_through(&p.window, true);
+                p.chrome.set_in_session(false);
+                p.chrome.overlay = true;
+                p.last_active_split = None;
+                p.last_bar_strip = None;
+                #[cfg(target_os = "macos")]
+                crate::clickthrough::fit_macos_visible_frame(&p.window);
+                #[cfg(not(target_os = "macos"))]
+                if !self.pre_seamless_maximized {
+                    p.window.set_maximized(true);
                 }
+                p.window.request_redraw();
+            }
+            for sec in self.secondaries.values_mut() {
+                surface::see_through(&sec.window, true);
+                sec.chrome.set_in_session(false);
+                sec.last_active_split = None;
+                sec.last_bar_strip = None;
+                #[cfg(target_os = "macos")]
+                crate::clickthrough::fit_macos_visible_frame(&sec.window);
+                #[cfg(not(target_os = "macos"))]
+                if !sec.window.is_maximized() {
+                    sec.window.set_maximized(true);
+                }
+                sec.display
+                    .say(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
+                sec.window.request_redraw();
+            }
+            self.seamless_overlay = true;
+            self.panel_edge_sent = None;
+        } else if !active && self.seamless_overlay {
+            let streaming = self.front.mode == FrontMode::Streaming;
+            if let Some(p) = self.primary.as_mut() {
+                p.click_through.clear(&p.window);
+                p.bar_strut.clear(&p.window);
+                surface::see_through(&p.window, false);
+                p.last_active_split = None;
+                p.last_bar_strip = None;
+                p.chrome.overlay = false;
+                p.chrome.set_in_session(streaming);
+                if !self.pre_seamless_maximized && p.window.is_maximized() {
+                    p.window.set_maximized(false);
+                }
+                p.window.request_redraw();
+            }
+            for sec in self.secondaries.values_mut() {
+                sec.click_through.clear(&sec.window);
+                sec.bar_strut.clear(&sec.window);
+                surface::see_through(&sec.window, false);
+                sec.last_active_split = None;
+                sec.last_bar_strip = None;
+                sec.chrome.set_in_session(true);
+                sec.display
+                    .say(r#"wm,{"action":"set_mode","data":"windowed"}"#.to_owned());
+                sec.window.request_redraw();
+            }
+            self.seamless_overlay = false;
+            self.panel_edge_sent = None;
+            return;
+        }
+
+        if !self.seamless_overlay {
+            return;
+        }
+
+        // Detect which edge the host OS taskbar occupies once on entering seamless mode so the
+        // remote desktop panel sits on the opposite edge (and does not re-flip against our own
+        // dynamic host strut).
+        if self.panel_edge_sent.is_none()
+            && let Some(p) = self.primary.as_ref()
+            && let Some(edge) = detect_opposite_panel_edge(&p.window)
+        {
+            self.front.send_panel_edge(edge);
+            self.panel_edge_sent = Some(edge);
+        }
+
+        // Mirror the remote panel's dynamic reserved workarea insets into the host OS strut; the
+        // Canvas draw thread reads back and pushes fresh masked bar strips right after video
+        // upload/present so the Layer::Top taskbar stays live even when host windows cover ours.
+        if let Some(p) = self.primary.as_mut() {
+            let reserve = self
+                .front
+                .latest_video
+                .as_ref()
+                .and_then(|f| f.chop.as_deref())
+                .map_or(BarReserve::default(), |m| {
+                    BarReserve::from_insets(m.insets())
+                });
+            p.bar_strut.sync(&p.window, reserve);
+            let cur_split = p.bar_strut.active_split();
+            let cur_strip = p.bar_strut.wants_bar_strip();
+            if cur_split != p.last_active_split || cur_strip != p.last_bar_strip {
+                p.last_active_split = cur_split;
+                p.last_bar_strip = cur_strip;
+                p.window.request_redraw();
             }
         }
-        if let Some(host) = self.seamless.as_mut() {
-            host.update(event_loop, &mut self.front);
+        for sec in self.secondaries.values_mut() {
+            let latest = sec.newest.lock().clone();
+            let reserve = latest
+                .as_deref()
+                .and_then(|f| f.chop.as_deref())
+                .map_or(BarReserve::default(), |m| {
+                    BarReserve::from_insets(m.insets())
+                });
+            sec.bar_strut.sync(&sec.window, reserve);
+            let cur_split = sec.bar_strut.active_split();
+            let cur_strip = sec.bar_strut.wants_bar_strip();
+            if cur_split != sec.last_active_split || cur_strip != sec.last_bar_strip {
+                sec.last_active_split = cur_split;
+                sec.last_bar_strip = cur_strip;
+                sec.window.request_redraw();
+            }
         }
-        self.sync_seamless_cursor();
-        let open = self.front.ui.state.dashboard_open;
-        if open && !self.controls_open {
-            window.set_minimized(false);
-            window.focus_window();
-        }
-        self.controls_open = open;
+
+        self.sync_click_through();
     }
 
-    /// Gives the session's pointer to its own windows that do not have it yet.
-    fn sync_seamless_cursor(&mut self) {
-        if let (Some(host), Some(primary)) = (self.seamless.as_mut(), self.primary.as_ref()) {
-            host.set_cursor(|window| match &primary.active_remote_cursor {
-                ActiveRemoteCursor::Hidden => window.set_cursor_visible(false),
-                ActiveRemoteCursor::Default => {
-                    window.set_cursor_visible(true);
-                    window.set_cursor(CursorIcon::Default);
+    /// Updates OS click-through hit-test regions on the primary and every secondary window from
+    /// each display's active frame-attached [`ChopMask`] plus any interactive local HUD/chrome.
+    fn sync_click_through(&mut self) {
+        if let Some(p) = self.primary.as_mut() {
+            let ui_modal_open = self.front.ui.state.dashboard_open
+                || self.front.ui.state.modal != ModalKind::None
+                || self.front.mode != FrontMode::Streaming;
+            if ui_modal_open {
+                if p.click_through.clear(&p.window) {
+                    p.window.request_redraw();
                 }
-                ActiveRemoteCursor::Custom { cursor, .. } => {
-                    window.set_cursor_visible(true);
-                    window.set_cursor(cursor.clone());
+            } else if let Some(frame) = self.front.latest_video.as_ref()
+                && let Some(mask) = frame.chop.as_deref()
+            {
+                let size = surface::size(&p.window);
+                let scale = p.window.scale_factor().max(0.1);
+                let crop_y = split_crop_y(p.bar_strut.active_split(), frame.height);
+                let mut rects = map_chop_to_window(
+                    mask,
+                    frame.width,
+                    frame.height,
+                    size.width,
+                    size.height,
+                    crop_y,
+                );
+                // Inflate OS click-through regions slightly around visible remote windows so
+                // CSD outer resize borders and corners remain grabbable over the host desktop
+                // while keeping the rendered video mask pixel-tight.
+                let slop_px = (SEAMLESS_RESIZE_SLOP_LOGICAL * scale).ceil() as i32;
+                inflate_click_rects(&mut rects, slop_px, size.width, size.height);
+                // Keep every visible selkies-ui part (HUD pill/beacon/ticker/toast) clickable,
+                // never letting a full-page container swallow background click-through.
+                for part in &self.front.ui.scene().parts {
+                    if matches!(part.ground, selkies_ui::layout::Ground::Page) {
+                        continue;
+                    }
+                    let [x, y, w, h] = part.rect;
+                    if w <= 0.0 || h <= 0.0 {
+                        continue;
+                    }
+                    let pad = 10.0;
+                    let px = ((f64::from(x) - pad).max(0.0) * scale).floor() as i32;
+                    let py = ((f64::from(y) - pad).max(0.0) * scale).floor() as i32;
+                    let pw = ((f64::from(w) + pad * 2.0) * scale).ceil() as i32;
+                    let ph = ((f64::from(h) + pad * 2.0) * scale).ceil() as i32;
+                    rects.push((px, py, pw, ph));
                 }
-            });
+                if let Some([x, y, w, h]) =
+                    p.chrome.camera_rect((f64::from(size.width) / scale) as f32)
+                {
+                    let px = |logical: f32| (f64::from(logical) * scale).round() as i32;
+                    rects.push((px(x), px(y), px(w), px(h)));
+                }
+                // Keep the top hover chrome trigger/bar clickable only when chrome is enabled.
+                if p.chrome.enabled {
+                    let chrome_h = if p.chrome.visible {
+                        (36.0 * scale).ceil() as i32
+                    } else {
+                        (4.0 * scale).ceil() as i32
+                    };
+                    if let Ok(fw) = i32::try_from(size.width)
+                        && fw > 0
+                    {
+                        rects.push((0, 0, fw, chrome_h));
+                    }
+                }
+                let merged = ChopMask::from_rects(
+                    u16::try_from(size.width.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
+                    u16::try_from(size.height.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
+                    &rects,
+                );
+                let final_rects: Vec<(i32, i32, i32, i32)> = merged
+                    .iter_rects()
+                    .map(|r| {
+                        (
+                            i32::from(r.x),
+                            i32::from(r.y),
+                            i32::from(r.w),
+                            i32::from(r.h),
+                        )
+                    })
+                    .collect();
+                if p.click_through.apply(&p.window, Some(&final_rects)) {
+                    p.window.request_redraw();
+                }
+            }
+            p.click_through
+                .sync_pointer_passthrough(&p.window, p.mouse_buttons != 0);
+        }
+
+        for sec in self.secondaries.values_mut() {
+            let latest = sec.newest.lock().clone();
+            if let Some(frame) = latest.as_deref()
+                && let Some(mask) = frame.chop.as_deref()
+            {
+                let size = surface::size(&sec.window);
+                let scale = sec.window.scale_factor().max(0.1);
+                let crop_y = split_crop_y(sec.bar_strut.active_split(), frame.height);
+                let mut rects = map_chop_to_window(
+                    mask,
+                    frame.width,
+                    frame.height,
+                    size.width,
+                    size.height,
+                    crop_y,
+                );
+                let slop_px = (SEAMLESS_RESIZE_SLOP_LOGICAL * scale).ceil() as i32;
+                inflate_click_rects(&mut rects, slop_px, size.width, size.height);
+                if sec.chrome.enabled {
+                    let chrome_h = if sec.chrome.visible {
+                        (36.0 * scale).ceil() as i32
+                    } else {
+                        (4.0 * scale).ceil() as i32
+                    };
+                    if let Ok(fw) = i32::try_from(size.width)
+                        && fw > 0
+                    {
+                        rects.push((0, 0, fw, chrome_h));
+                    }
+                }
+                let merged = ChopMask::from_rects(
+                    u16::try_from(size.width.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
+                    u16::try_from(size.height.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
+                    &rects,
+                );
+                let final_rects: Vec<(i32, i32, i32, i32)> = merged
+                    .iter_rects()
+                    .map(|r| {
+                        (
+                            i32::from(r.x),
+                            i32::from(r.y),
+                            i32::from(r.w),
+                            i32::from(r.h),
+                        )
+                    })
+                    .collect();
+                if sec.click_through.apply(&sec.window, Some(&final_rects)) {
+                    sec.window.request_redraw();
+                }
+            }
+            sec.click_through
+                .sync_pointer_passthrough(&sec.window, sec.mouse_buttons != 0);
+        }
+    }
+
+    /// Forwards pointer events received on Wayland layer-shell bar surfaces directly to the
+    /// remote session in full-stream coordinates.
+    fn drain_bar_pointer_events(&mut self) {
+        if self.front.mode != FrontMode::Streaming {
+            return;
+        }
+        if let Some(p) = self.primary.as_mut() {
+            let events = p.bar_strut.drain_pointer_events();
+            if !events.is_empty()
+                && let (Some((edge, thickness_px)), Some(frame)) = (
+                    p.bar_strut.wants_bar_strip(),
+                    self.front.latest_video.as_ref(),
+                )
+            {
+                let scale = p.window.scale_factor().max(0.5) as f32;
+                let bar_w = p.bar_strut.configured_logical_width();
+                let max_x = i32::try_from(frame.width.saturating_sub(1)).unwrap_or(0);
+                let max_y = i32::try_from(frame.height.saturating_sub(1)).unwrap_or(0);
+                let y_off = match edge {
+                    BarEdge::Top => 0i32,
+                    BarEdge::Bottom => {
+                        i32::try_from(frame.height.saturating_sub(thickness_px)).unwrap_or(0)
+                    }
+                };
+                let map_x = |x: f32| -> i32 {
+                    if bar_w > 0 && frame.width > 1 {
+                        let nx = (x / (bar_w as f32)).clamp(0.0, 1.0);
+                        ((nx * (frame.width.saturating_sub(1) as f32)).round() as i32)
+                            .clamp(0, max_x)
+                    } else {
+                        ((x * scale).round() as i32).clamp(0, max_x)
+                    }
+                };
+                for ev in events {
+                    match ev {
+                        BarPointerEvent::Activate(token) => {
+                            crate::bar_strut::activate_window(&p.window, &token);
+                        }
+                        BarPointerEvent::Motion { x, y } => {
+                            let sx = map_x(x);
+                            let sy = y_off
+                                .saturating_add((y * scale).round() as i32)
+                                .clamp(0, max_y);
+                            self.front.send_control(encoder::mouse_absolute(
+                                sx,
+                                sy,
+                                p.mouse_buttons,
+                                0,
+                            ));
+                        }
+                        BarPointerEvent::Button {
+                            x,
+                            y,
+                            button,
+                            pressed,
+                        } => {
+                            if pressed && self.front.ui.wants_keyboard_capture() {
+                                self.front.ui.release_keyboard_capture();
+                                p.window.request_redraw();
+                            }
+                            let bit = match button {
+                                1 => MOUSE_BUTTON_PRIMARY,
+                                2 => MOUSE_BUTTON_MIDDLE,
+                                3 => MOUSE_BUTTON_SECONDARY,
+                                _ => 0,
+                            };
+                            if pressed {
+                                p.mouse_buttons |= bit;
+                            } else {
+                                p.mouse_buttons &= !bit;
+                            }
+                            let sx = map_x(x);
+                            let sy = y_off
+                                .saturating_add((y * scale).round() as i32)
+                                .clamp(0, max_y);
+                            self.front.send_control(encoder::mouse_absolute(
+                                sx,
+                                sy,
+                                p.mouse_buttons,
+                                0,
+                            ));
+                        }
+                        BarPointerEvent::Scroll { x, y, dy, .. } => {
+                            let sx = map_x(x);
+                            let sy = y_off
+                                .saturating_add((y * scale).round() as i32)
+                                .clamp(0, max_y);
+                            let bit = if dy > 0.0 {
+                                MOUSE_BUTTON_SCROLL_UP
+                            } else if dy < 0.0 {
+                                MOUSE_BUTTON_SCROLL_DOWN
+                            } else {
+                                0
+                            };
+                            if bit != 0 {
+                                self.front.send_control(encoder::mouse_absolute(
+                                    sx,
+                                    sy,
+                                    p.mouse_buttons | bit,
+                                    10,
+                                ));
+                                self.front.send_control(encoder::mouse_absolute(
+                                    sx,
+                                    sy,
+                                    p.mouse_buttons,
+                                    0,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sec_ids: Vec<WindowId> = self.secondaries.keys().copied().collect();
+        for win_id in sec_ids {
+            let Some(sec) = self.secondaries.get_mut(&win_id) else {
+                continue;
+            };
+            let events = sec.bar_strut.drain_pointer_events();
+            if events.is_empty() {
+                continue;
+            }
+            let latest = sec.newest.lock().clone();
+            let (Some((edge, thickness_px)), Some(frame)) =
+                (sec.bar_strut.wants_bar_strip(), latest.as_deref())
+            else {
+                continue;
+            };
+            let scale = sec.window.scale_factor().max(0.5) as f32;
+            let bar_w = sec.bar_strut.configured_logical_width();
+            let max_x = i32::try_from(frame.width.saturating_sub(1)).unwrap_or(0);
+            let max_y = i32::try_from(frame.height.saturating_sub(1)).unwrap_or(0);
+            let y_off = match edge {
+                BarEdge::Top => 0i32,
+                BarEdge::Bottom => {
+                    i32::try_from(frame.height.saturating_sub(thickness_px)).unwrap_or(0)
+                }
+            };
+            let map_x = |x: f32| -> i32 {
+                if bar_w > 0 && frame.width > 1 {
+                    let nx = (x / (bar_w as f32)).clamp(0.0, 1.0);
+                    ((nx * (frame.width.saturating_sub(1) as f32)).round() as i32).clamp(0, max_x)
+                } else {
+                    ((x * scale).round() as i32).clamp(0, max_x)
+                }
+            };
+            for ev in events {
+                match ev {
+                    BarPointerEvent::Activate(token) => {
+                        crate::bar_strut::activate_window(&sec.window, &token);
+                    }
+                    BarPointerEvent::Motion { x, y } => {
+                        let sx = map_x(x);
+                        let sy = y_off
+                            .saturating_add((y * scale).round() as i32)
+                            .clamp(0, max_y);
+                        let verb = encoder::mouse_absolute(sx, sy, sec.mouse_buttons, 0);
+                        self.front.tell(&sec.id, &sec.display, verb);
+                    }
+                    BarPointerEvent::Button {
+                        x,
+                        y,
+                        button,
+                        pressed,
+                    } => {
+                        let bit = match button {
+                            1 => MOUSE_BUTTON_PRIMARY,
+                            2 => MOUSE_BUTTON_MIDDLE,
+                            3 => MOUSE_BUTTON_SECONDARY,
+                            _ => 0,
+                        };
+                        if pressed {
+                            sec.mouse_buttons |= bit;
+                        } else {
+                            sec.mouse_buttons &= !bit;
+                        }
+                        let sx = map_x(x);
+                        let sy = y_off
+                            .saturating_add((y * scale).round() as i32)
+                            .clamp(0, max_y);
+                        let verb = encoder::mouse_absolute(sx, sy, sec.mouse_buttons, 0);
+                        self.front.tell(&sec.id, &sec.display, verb);
+                    }
+                    BarPointerEvent::Scroll { x, y, dy, .. } => {
+                        let sx = map_x(x);
+                        let sy = y_off
+                            .saturating_add((y * scale).round() as i32)
+                            .clamp(0, max_y);
+                        let bit = if dy > 0.0 {
+                            MOUSE_BUTTON_SCROLL_UP
+                        } else if dy < 0.0 {
+                            MOUSE_BUTTON_SCROLL_DOWN
+                        } else {
+                            0
+                        };
+                        if bit != 0 {
+                            let down = encoder::mouse_absolute(sx, sy, sec.mouse_buttons | bit, 10);
+                            let up = encoder::mouse_absolute(sx, sy, sec.mouse_buttons, 0);
+                            self.front.tell(&sec.id, &sec.display, down);
+                            self.front.tell(&sec.id, &sec.display, up);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -957,12 +1399,14 @@ impl DesktopApp {
                     card.renderer_name(),
                     card.version_string(),
                 );
+                surface::see_through(&window, false);
                 (window, Box::new(card), true)
             }
             Err(why) => {
                 log::info!(target: "desktop", "the processor draws: {why}");
+                // What the processor draws has no alpha: a window with a channel for it would be clear.
                 let window = event_loop
-                    .create_window(attrs)
+                    .create_window(attrs.with_transparent(false))
                     .inspect_err(|err| failed("there is no window", err));
                 let window = Arc::new(window.ok()?);
                 let drawer = Processor::new(&window)
@@ -1007,6 +1451,7 @@ impl DesktopApp {
         let attrs = window_identity(Window::default_attributes())
             .with_title(&title)
             .with_decorations(false)
+            .with_transparent(!cfg!(any(target_os = "android", target_os = "ios")))
             .with_resizable(true)
             .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
         let side = config.display_position.unwrap_or_default();
@@ -1031,10 +1476,20 @@ impl DesktopApp {
         let (taker, slot) = (Arc::clone(&painter), Arc::clone(&newest));
         let show = move |picture| taker.take(&slot, picture);
         let display = RemoteDisplay::open(&runtime, config, show, self.waker());
+        if self.seamless_overlay {
+            surface::see_through(&window, true);
+            #[cfg(target_os = "macos")]
+            crate::clickthrough::fit_macos_visible_frame(&window);
+            #[cfg(not(target_os = "macos"))]
+            if !window.is_maximized() {
+                window.set_maximized(true);
+            }
+            display.say(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
+        }
 
         let mut chrome = ChromeState::new(&title, self.front.grab.shortcut().display_label());
         chrome.show_hub_button = false;
-        chrome.set_in_session(true);
+        chrome.set_in_session(!self.seamless_overlay);
         chrome.fullscreen = window.fullscreen().is_some();
 
         let win_id = window.id();
@@ -1060,6 +1515,10 @@ impl DesktopApp {
                 modifiers: ModifiersState::empty(),
                 cursor_grabbed: false,
                 applied_cursor: None,
+                click_through: ClickThrough::new(),
+                bar_strut: BarStrut::new(),
+                last_active_split: None,
+                last_bar_strip: None,
             },
         );
     }
@@ -1121,7 +1580,24 @@ impl DesktopApp {
         };
         #[cfg(target_os = "android")]
         surface::ask(&primary.window);
-        let insets = surface::insets(&primary.window);
+        let mut insets = surface::insets(&primary.window);
+        if self.seamless_overlay
+            && primary.bar_strut.active_split().is_none()
+            && let Some(mask) = self
+                .front
+                .latest_video
+                .as_ref()
+                .and_then(|f| f.chop.as_deref())
+        {
+            let scale_f = primary.window.scale_factor().max(0.5);
+            let bar = mask.insets();
+            if bar[0] > 0 {
+                insets[0] += (f64::from(bar[0]) / scale_f).ceil() as f32;
+            }
+            if bar[1] > 0 {
+                insets[2] += (f64::from(bar[1]) / scale_f).ceil() as f32;
+            }
+        }
         if insets != self.front.ui.metrics.insets {
             let metrics = DisplayMetrics {
                 insets,
@@ -1145,7 +1621,27 @@ impl DesktopApp {
             height,
         };
         let bar = (width > 0 && height > 0).then_some(bar);
-        primary.hand(&mut self.front, size, video_zoom, bar);
+        let bar_crop = primary.bar_strut.active_split();
+        let bar_strip = primary
+            .bar_strut
+            .wants_bar_strip()
+            .and_then(|(edge, thickness_px)| {
+                primary.bar_strut.strip_sink().map(|sink| BarStripTarget {
+                    edge,
+                    thickness_px,
+                    scale_factor: primary.window.scale_factor(),
+                    sink,
+                })
+            });
+        primary.hand(
+            &mut self.front,
+            size,
+            video_zoom,
+            bar,
+            self.seamless_overlay,
+            bar_crop,
+            bar_strip,
+        );
     }
 
     fn render_secondary(&mut self, win_id: WindowId) {
@@ -1164,7 +1660,20 @@ impl DesktopApp {
             width,
             height,
         };
-        sec.hand(size, (width > 0 && height > 0).then_some(bar));
+        let bar = (width > 0 && height > 0).then_some(bar);
+        let bar_crop = sec.bar_strut.active_split();
+        let bar_strip = sec
+            .bar_strut
+            .wants_bar_strip()
+            .and_then(|(edge, thickness_px)| {
+                sec.bar_strut.strip_sink().map(|sink| BarStripTarget {
+                    edge,
+                    thickness_px,
+                    scale_factor: sec.window.scale_factor(),
+                    sink,
+                })
+            });
+        sec.hand(size, bar, self.seamless_overlay, bar_crop, bar_strip);
     }
 
     fn handle_primary_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -1207,7 +1716,11 @@ impl DesktopApp {
                         };
                     }
                     self.front.ui.metrics.insets = surface::insets(&p.window);
-                    self.front.on_window_resized(lw, lh, scale);
+                    let extra_h = p.bar_strut.active_split().map_or(0, |(_, px)| {
+                        (f64::from(px) / f64::from(scale.max(0.1))).round().max(0.0) as u32
+                    });
+                    self.front
+                        .on_window_resized_with_bar(lw, lh, extra_h, scale);
                     p.window.request_redraw();
                 }
             }
@@ -1222,7 +1735,11 @@ impl DesktopApp {
                         .round()
                         .max(1.0) as u32;
                     self.front.ui.metrics.insets = surface::insets(&p.window);
-                    self.front.on_window_resized(lw, lh, scale);
+                    let extra_h = p.bar_strut.active_split().map_or(0, |(_, px)| {
+                        (f64::from(px) / f64::from(scale.max(0.1))).round().max(0.0) as u32
+                    });
+                    self.front
+                        .on_window_resized_with_bar(lw, lh, extra_h, scale);
                     p.window.request_redraw();
                 }
             }
@@ -1303,20 +1820,24 @@ impl DesktopApp {
                     self.front
                         .handle_ui_input(&UiInput::PointerMove { x: lx, y: ly });
                 } else if hit == ChromeHit::None
-                    && let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
+                    && let Some((sx, sy)) = map_overlay_pointer_to_stream(
+                        &self.front.topology,
                         PRIMARY_DISPLAY_ID,
                         lx,
                         ly,
                         win_w,
                         win_h,
+                        self.primary
+                            .as_ref()
+                            .and_then(|p| p.bar_strut.active_split()),
+                        self.front
+                            .latest_video
+                            .as_ref()
+                            .map(|f| (f.width, f.height)),
                     )
                 {
-                    self.front.send_control(encoder::mouse_absolute(
-                        pt.stream_x,
-                        pt.stream_y,
-                        btn_mask,
-                        0,
-                    ));
+                    self.front
+                        .send_control(encoder::mouse_absolute(sx, sy, btn_mask, 0));
                 }
 
                 self.sync_primary_cursor();
@@ -1346,6 +1867,11 @@ impl DesktopApp {
                     && let Some(p) = self.primary.as_mut()
                 {
                     p.pressed_at = (lx, ly);
+                    if self.seamless_overlay && !p.window.has_focus() {
+                        // Raise immediately on button press rather than waiting for release so
+                        // dragging a remote window brings it above host native windows at once.
+                        p.window.focus_window();
+                    }
                 }
 
                 // 1. Borderless chrome buttons, resize edges, title drag, and double-click maximize.
@@ -1391,6 +1917,14 @@ impl DesktopApp {
                     }
                     return;
                 }
+                if state == ElementState::Pressed && self.front.ui.wants_keyboard_capture() {
+                    // Clicking into the live stream while a floating dashboard (Pulse/Vector01)
+                    // is open returns keyboard focus to the session without closing the panel.
+                    self.front.ui.release_keyboard_capture();
+                    if let Some(p) = self.primary.as_ref() {
+                        p.window.request_redraw();
+                    }
+                }
 
                 // 3. Forward pointer button transitions to remote Selkies session.
                 let bit = winit_button_to_wire_bit(button);
@@ -1404,19 +1938,23 @@ impl DesktopApp {
                 } else {
                     0
                 };
-                if let Some(pt) = self.front.topology.map_letterboxed_window_to_stream(
+                if let Some((sx, sy)) = map_overlay_pointer_to_stream(
+                    &self.front.topology,
                     PRIMARY_DISPLAY_ID,
                     lx,
                     ly,
                     win_w,
                     win_h,
+                    self.primary
+                        .as_ref()
+                        .and_then(|p| p.bar_strut.active_split()),
+                    self.front
+                        .latest_video
+                        .as_ref()
+                        .map(|f| (f.width, f.height)),
                 ) {
-                    self.front.send_control(encoder::mouse_absolute(
-                        pt.stream_x,
-                        pt.stream_y,
-                        btn_mask,
-                        0,
-                    ));
+                    self.front
+                        .send_control(encoder::mouse_absolute(sx, sy, btn_mask, 0));
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1720,8 +2258,9 @@ impl DesktopApp {
         let sees = |window: &Window, covered: bool| {
             !away && !covered && window.is_minimized() != Some(true)
         };
-        // The session's own windows show it where the primary does not.
-        let apart = self.seamless.is_some();
+        // The session's own windows or layer-shell bar show it even while host windows cover the
+        // primary overlay window.
+        let apart = self.seamless.is_some() || self.seamless_overlay;
         let seen = self
             .primary
             .as_ref()
@@ -1734,7 +2273,7 @@ impl DesktopApp {
         let refresh = monitor.and_then(|monitor| monitor.refresh_rate_millihertz());
         self.front.look(seen, refresh.map(rate_of), now);
         for sec in self.secondaries.values_mut() {
-            let seen = sees(&sec.window, sec.covered);
+            let seen = (self.seamless_overlay && !away) || sees(&sec.window, sec.covered);
             for verb in sec.seen.look(seen, true, sec.pictures, now) {
                 sec.display.say(verb.to_owned());
             }
@@ -1798,10 +2337,13 @@ impl DesktopApp {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let (width, height, scale) = sec.size();
                 let (width, height) = (width.round().max(1.0), height.round().max(1.0));
+                let extra_h = sec.bar_strut.active_split().map_or(0, |(_, px)| {
+                    (f64::from(px) / f64::from(scale.max(0.1))).round().max(0.0) as u32
+                });
                 self.front.topology.update_display_size(
                     &sec.id,
                     width as u32,
-                    height as u32,
+                    (height as u32).saturating_add(extra_h),
                     scale,
                 );
                 if let Some(geom) = self.front.topology.display(&sec.id) {
@@ -1856,6 +2398,17 @@ impl DesktopApp {
                 self.sync_secondary_cursor(win_id);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    if self.seamless_overlay && !sec.window.has_focus() {
+                        sec.window.focus_window();
+                    }
+                    if self.front.ui.wants_keyboard_capture() {
+                        self.front.ui.release_keyboard_capture();
+                        if let Some(p) = self.primary.as_ref() {
+                            p.window.request_redraw();
+                        }
+                    }
+                }
                 let (win_w, win_h, _) = sec.size();
                 let (lx, ly) = sec.pointer_logical;
                 if button == WinitMouseButton::Left {
@@ -1918,11 +2471,18 @@ impl DesktopApp {
         };
         let (win_w, win_h, _) = sec.size();
         let (lx, ly) = sec.pointer_logical;
-        let topology = &self.front.topology;
-        let point = topology.map_letterboxed_window_to_stream(&sec.id, lx, ly, win_w, win_h);
-        if let Some(at) = point {
+        if let Some((sx, sy)) = map_overlay_pointer_to_stream(
+            &self.front.topology,
+            &sec.id,
+            lx,
+            ly,
+            win_w,
+            win_h,
+            sec.bar_strut.active_split(),
+            sec.newest.lock().as_ref().map(|f| (f.width, f.height)),
+        ) {
             let buttons = sec.mouse_buttons;
-            let verb = encoder::mouse_absolute(at.stream_x, at.stream_y, buttons, 0);
+            let verb = encoder::mouse_absolute(sx, sy, buttons, 0);
             self.front.tell(&sec.id, &sec.display, verb);
         }
     }
@@ -2031,12 +2591,10 @@ impl ApplicationHandler for DesktopApp {
             p.window.request_redraw();
             return;
         }
-        if !places_windows(event_loop) {
-            self.front.seamless.host_refusal = Some(NO_PLACES);
-        }
         let attrs = window_identity(Window::default_attributes())
             .with_title(self.front.stream_title())
             .with_decorations(false)
+            .with_transparent(!cfg!(any(target_os = "android", target_os = "ios")))
             .with_resizable(true)
             // It is shown once a screen reader can be told of it.
             .with_visible(false)
@@ -2057,6 +2615,10 @@ impl ApplicationHandler for DesktopApp {
             event_loop.exit();
             return;
         };
+        if !renderer.is_gpu {
+            // It would be an opaque picture over the whole desktop.
+            self.front.seamless.host_refusal = Some("no_graphics_card");
+        }
         self.voice = Some(Voice::new(event_loop, &window, &self.wake));
         window.set_visible(true);
         // A window manager of X11 does not hear it of a window that is not shown.
@@ -2109,6 +2671,10 @@ impl ApplicationHandler for DesktopApp {
             remote_cursor_cache: HashMap::new(),
             applied_cursor: None,
             next_custom_cursor_id: 1,
+            click_through: ClickThrough::new(),
+            bar_strut: BarStrut::new(),
+            last_active_split: None,
+            last_bar_strip: None,
         });
     }
 
@@ -2189,7 +2755,9 @@ impl ApplicationHandler for DesktopApp {
         if self.front.has_camera() {
             self.front.turn_camera(false);
         }
-        // While the system's connection stands, over which the windows are drawn.
+        // Release Wayland idle-inhibit proxies and windows while the event loop's display
+        // connection is still alive.
+        self.awake.follow(None, self.front.runtime().handle());
         self.secondaries.clear();
         self.leave_primary();
     }
@@ -2223,10 +2791,9 @@ impl ApplicationHandler for DesktopApp {
         }
         let is_gpu = self.primary.as_ref().is_some_and(PrimaryWindow::is_gpu);
         let painter = &self.front.painter;
+        painter.draw_from_memory(!is_gpu);
         // The session's own windows are cut out of the picture here.
-        let apart = self.seamless.is_some();
-        painter.draw_from_memory(!is_gpu || apart);
-        painter.want_pictures(apart);
+        painter.want_pictures(self.seamless.is_some());
         let mut primary_dirty = self.front.poll_session_events();
         let moved = self.front.ui.tick(dt_ms, is_gpu);
 
@@ -2237,7 +2804,7 @@ impl ApplicationHandler for DesktopApp {
             let streaming = self.front.mode == FrontMode::Streaming;
             if let Some(p) = self.primary.as_mut() {
                 p.chrome.show_hub_button = true;
-                p.chrome.set_in_session(streaming);
+                p.chrome.set_in_session(streaming && !self.seamless_overlay);
                 if streaming {
                     let shortcut = self.front.grab.shortcut();
                     let fs = self.front.grab.is_fullscreen();
@@ -2279,10 +2846,15 @@ impl ApplicationHandler for DesktopApp {
         }
         if let Some(pads) = pads {
             self.front.ui.state.replace_gamepads(pads);
+            if self.front.ui.state.dashboard_open || self.front.ui.state.touch_gamepad_open {
+                self.front.ui.rebuild();
+                self.front.ui.mark_dirty();
+            }
         }
         self.tend_clipboard(now);
 
         self.process_window_actions(event_loop);
+        self.poll_displays();
         self.guard_camera(now);
         if let Some(p) = &mut self.primary
             && p.chrome.camera != self.front.has_camera()
@@ -2291,6 +2863,7 @@ impl ApplicationHandler for DesktopApp {
             p.window.request_redraw();
         }
         self.sync_seamless(event_loop);
+        self.drain_bar_pointer_events();
 
         if primary_dirty || moved || self.front.ui.changed() {
             self.sync_primary_cursor();
@@ -2305,7 +2878,6 @@ impl ApplicationHandler for DesktopApp {
             p.window.request_redraw();
         }
 
-        self.poll_displays();
         self.look_at_windows(now);
         self.tend_sound(now);
         if let Some(why) = self.audio.take_unheard() {
@@ -2322,10 +2894,7 @@ impl ApplicationHandler for DesktopApp {
 
 /// Launches the native borderless multi-window desktop Selkies client.
 pub fn run_desktop_app(config: DesktopLaunchConfig) -> Result<(), DesktopError> {
-    let mut builder = EventLoop::builder();
-    if config.seamless {
-        prefer_places(&mut builder);
-    }
+    let builder = EventLoop::builder();
     run(builder, config).map(|_| ())
 }
 
@@ -2378,9 +2947,13 @@ fn run(
         .build()
         .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
     let mut app = DesktopApp::new(config, event_loop.create_proxy())?;
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| DesktopError::EventLoop(e.to_string()))?;
+    let run_result = event_loop.run_app(&mut app);
+    // Drop foreign Wayland proxies (idle inhibitor) and windows before `event_loop` disconnects
+    // its display on return, even if `run_app` exited with a protocol error without `exiting()`.
+    app.awake.follow(None, app.front.runtime().handle());
+    app.secondaries.clear();
+    app.leave_primary();
+    run_result.map_err(|e| DesktopError::EventLoop(e.to_string()))?;
     if app.windowless {
         return Err(DesktopError::EventLoop(
             "the system made no window; the log says why".to_owned(),
@@ -2437,32 +3010,160 @@ const fn wheel_pixels(delta: MouseScrollDelta) -> (f32, f32) {
     }
 }
 
-/// Whether a program may say where on the desktop its windows stand, which seamless mode needs:
-/// everywhere but in a Wayland client.
-#[cfg(target_os = "linux")]
-fn places_windows(event_loop: &ActiveEventLoop) -> bool {
-    use winit::platform::x11::ActiveEventLoopExtX11;
-    event_loop.is_x11()
+/// Maps a stream-space [`ChopMask`] into physical window pixel rectangles using the exact
+/// Returns the vertical `[y_start, y_end)` stream crop for a seamless overlay window when a
+/// Wayland layer-shell bar strut renders the reserved bar strip separately.
+/// Maps a logical pointer position `(lx, ly)` inside a seamless overlay window to full-stream
+/// `(stream_x, stream_y)` coordinates, accounting for any split bar crop.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure coordinate transform grouping window, split, and stream bounds"
+)]
+fn map_overlay_pointer_to_stream(
+    topology: &selkies_client_core::monitors::MonitorTopology,
+    display_id: &str,
+    lx: f32,
+    ly: f32,
+    win_w: f32,
+    win_h: f32,
+    split: Option<(BarEdge, u32)>,
+    stream_size: Option<(u32, u32)>,
+) -> Option<(i32, i32)> {
+    let Some((sw, sh)) = stream_size else {
+        let pt = topology.map_letterboxed_window_to_stream(display_id, lx, ly, win_w, win_h)?;
+        return Some((pt.stream_x, pt.stream_y));
+    };
+    let Some((cy0, cy1)) = split_crop_y(split, sh) else {
+        let pt = topology.map_letterboxed_window_to_stream(display_id, lx, ly, win_w, win_h)?;
+        return Some((pt.stream_x, pt.stream_y));
+    };
+    let crop_h = cy1 - cy0;
+    let vp = ViewportRect::fit_aspect(win_w.max(1.0), win_h.max(1.0), sw.max(1), crop_h.max(1));
+    let nx = ((lx - vp.origin_x) / vp.width.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((ly - vp.origin_y) / vp.height.max(1.0)).clamp(0.0, 1.0);
+    let max_x = i32::try_from(sw.saturating_sub(1)).unwrap_or(0);
+    let max_y = i32::try_from(sh.saturating_sub(1)).unwrap_or(0);
+    let sx = ((nx * (sw.saturating_sub(1) as f32)).round() as i32).clamp(0, max_x);
+    let sy = i32::try_from(cy0)
+        .unwrap_or(0)
+        .saturating_add((ny * (crop_h.saturating_sub(1) as f32)).round() as i32)
+        .clamp(0, max_y);
+    Some((sx, sy))
 }
 
-/// See the Linux form.
-#[cfg(not(target_os = "linux"))]
-fn places_windows(_event_loop: &ActiveEventLoop) -> bool {
-    true
-}
+/// Extra logical-pixel click-through margin around remote windows so CSD invisible outer resize
+/// borders and corners stay grabbable over the host desktop without changing the visual chop mask.
+const SEAMLESS_RESIZE_SLOP_LOGICAL: f64 = 10.0;
 
-/// On a Wayland desktop with an X server beside it, takes the X server, where windows have places.
-#[cfg(target_os = "linux")]
-fn prefer_places(builder: &mut EventLoopBuilder<()>) {
-    use winit::platform::x11::EventLoopBuilderExtX11;
-    if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
-        builder.with_x11();
+/// Expands each `(x, y, w, h)` physical click-through rectangle outward by `slop_px`, clamped to
+/// `[0..fb_w, 0..fb_h]`.
+fn inflate_click_rects(rects: &mut [(i32, i32, i32, i32)], slop_px: i32, fb_w: u32, fb_h: u32) {
+    if slop_px <= 0 {
+        return;
+    }
+    let max_w = i32::try_from(fb_w).unwrap_or(i32::MAX);
+    let max_h = i32::try_from(fb_h).unwrap_or(i32::MAX);
+    for (x, y, w, h) in rects.iter_mut() {
+        if *w <= 0 || *h <= 0 {
+            continue;
+        }
+        let x0 = x.saturating_sub(slop_px).clamp(0, max_w);
+        let y0 = y.saturating_sub(slop_px).clamp(0, max_h);
+        let x1 = x.saturating_add(*w).saturating_add(slop_px).clamp(0, max_w);
+        let y1 = y.saturating_add(*h).saturating_add(slop_px).clamp(0, max_h);
+        *x = x0;
+        *y = y0;
+        *w = x1.saturating_sub(x0);
+        *h = y1.saturating_sub(y0);
     }
 }
 
-/// See the Linux form.
-#[cfg(not(target_os = "linux"))]
-fn prefer_places(_builder: &mut EventLoopBuilder<()>) {}
+/// Projects physical stream [`ChopMask`] rectangles into physical window pixels using the same
+/// letterbox viewport transform used by the GPU presenter (respecting any vertical `crop_y`).
+fn map_chop_to_window(
+    mask: &ChopMask,
+    stream_w: u32,
+    stream_h: u32,
+    fb_w: u32,
+    fb_h: u32,
+    crop_y: Option<(u32, u32)>,
+) -> Vec<(i32, i32, i32, i32)> {
+    let crop = crop_y
+        .filter(|&(y0, y1)| y1 > y0 && y0 < stream_h)
+        .map(|(y0, y1)| (y0, y1.min(stream_h)));
+    let eff_h = crop.map_or(stream_h, |(y0, y1)| y1 - y0).max(1);
+    let vp = ViewportRect::fit_aspect(fb_w as f32, fb_h as f32, stream_w.max(1), eff_h);
+    let mw = f32::from(mask.width().max(1));
+    let mh = f32::from(mask.height().max(1));
+    let (cy0, cy1) = crop.map_or((0.0, mh), |(y0, y1)| {
+        let sy = mh / (stream_h.max(1) as f32);
+        ((y0 as f32) * sy, (y1 as f32) * sy)
+    });
+    let crop_span = (cy1 - cy0).max(1.0);
+    let mut out = Vec::with_capacity(mask.rect_count());
+    for rect in mask.iter_rects() {
+        let ry0 = f32::from(rect.y).max(cy0);
+        let ry1 = f32::from(rect.y.saturating_add(rect.h)).min(cy1);
+        if ry1 <= ry0 {
+            continue;
+        }
+        let u0 = f32::from(rect.x) / mw;
+        let u1 = f32::from(rect.x.saturating_add(rect.w)) / mw;
+        let dy0 = (ry0 - cy0) / crop_span;
+        let dy1 = (ry1 - cy0) / crop_span;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "window pixel coordinates fit cleanly inside i32"
+        )]
+        let x0 = (vp.origin_x + u0 * vp.width).floor() as i32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "window pixel coordinates fit cleanly inside i32"
+        )]
+        let y0 = (vp.origin_y + dy0 * vp.height).floor() as i32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "window pixel coordinates fit cleanly inside i32"
+        )]
+        let x1 = (vp.origin_x + u1 * vp.width).ceil() as i32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "window pixel coordinates fit cleanly inside i32"
+        )]
+        let y1 = (vp.origin_y + dy1 * vp.height).ceil() as i32;
+        if x1 > x0 && y1 > y0 {
+            out.push((x0, y0, x1 - x0, y1 - y0));
+        }
+    }
+    out
+}
+
+/// Detects which edge (`"top"` or `"bottom"`) the remote desktop panel should sit on so it does
+/// not overlap the host OS taskbar, inferred from the maximized overlay window's position within
+/// its monitor.
+fn detect_opposite_panel_edge(window: &Window) -> Option<&'static str> {
+    let monitor = window.current_monitor()?;
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let win_size = window.inner_size();
+    if let Ok(win_pos) = window.outer_position() {
+        let top_gap = win_pos.y.saturating_sub(mon_pos.y);
+        let win_bottom = win_pos
+            .y
+            .saturating_add(i32::try_from(win_size.height).unwrap_or(0));
+        let mon_bottom = mon_pos
+            .y
+            .saturating_add(i32::try_from(mon_size.height).unwrap_or(0));
+        let bottom_gap = mon_bottom.saturating_sub(win_bottom);
+        if top_gap > 8 && top_gap >= bottom_gap {
+            return Some("bottom");
+        }
+        if bottom_gap > 8 {
+            return Some("top");
+        }
+    }
+    Some("top")
+}
 
 fn apply_cursor_grab(window: &Window, grabbed: bool, current: &mut bool) {
     if grabbed == *current {
@@ -2638,5 +3339,57 @@ mod tests {
     #[test]
     fn a_window_has_the_programs_icon() {
         assert!(window_icon().is_some());
+    }
+
+    #[test]
+    fn overlay_pointer_mapping_offsets_top_and_bottom_split_bars_accurately() {
+        let geom = DisplayGeometry::from_physical(PRIMARY_DISPLAY_ID, 2560, 1392, 1.0);
+        let topology = selkies_client_core::monitors::MonitorTopology::new(geom);
+
+        // Top 44px bar split: window sits at y = 44..1392 (height 1348).
+        let top_hit = map_overlay_pointer_to_stream(
+            &topology,
+            PRIMARY_DISPLAY_ID,
+            500.0,
+            100.0,
+            2560.0,
+            1348.0,
+            Some((BarEdge::Top, 44)),
+            Some((2560, 1392)),
+        );
+        assert_eq!(top_hit, Some((500, 144)));
+
+        // Bottom 44px bar split: window sits at y = 0..1348 (height 1348).
+        let bottom_hit = map_overlay_pointer_to_stream(
+            &topology,
+            PRIMARY_DISPLAY_ID,
+            500.0,
+            100.0,
+            2560.0,
+            1348.0,
+            Some((BarEdge::Bottom, 44)),
+            Some((2560, 1392)),
+        );
+        assert_eq!(bottom_hit, Some((500, 100)));
+
+        // No split: full stream 2560x1392 maps 1:1.
+        let full_hit = map_overlay_pointer_to_stream(
+            &topology,
+            PRIMARY_DISPLAY_ID,
+            500.0,
+            100.0,
+            2560.0,
+            1392.0,
+            None,
+            Some((2560, 1392)),
+        );
+        assert_eq!(full_hit, Some((500, 100)));
+    }
+
+    #[test]
+    fn inflate_click_rects_adds_clamped_resize_slop() {
+        let mut rects = vec![(100, 200, 400, 300), (4, 3, 50, 40)];
+        inflate_click_rects(&mut rects, 10, 1000, 800);
+        assert_eq!(rects, vec![(90, 190, 420, 320), (0, 0, 64, 53)]);
     }
 }

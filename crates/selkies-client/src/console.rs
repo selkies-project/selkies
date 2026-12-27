@@ -56,11 +56,15 @@ fn open_file(folder: &Path) -> std::io::Result<File> {
 struct Lines;
 
 impl Log for Lines {
-    fn enabled(&self, _: &Metadata<'_>) -> bool {
-        true
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        // `cpal`'s PulseAudio backend logs every probe connection at INFO; keep it at WARN+.
+        !(meta.target().starts_with("pulseaudio") && meta.level() > log::Level::Warn)
     }
 
     fn log(&self, record: &Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         write_line(&format!(
             "{:<5} {}: {}",
             record.level(),

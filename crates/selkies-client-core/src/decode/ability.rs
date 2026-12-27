@@ -185,6 +185,7 @@ fn try_on(rung: Tier, format: StreamFormat) -> std::result::Result<Shown, String
         height: 0,
         reference_frame_id: 0,
         payload: Bytes::from_static(sample),
+        chop: None,
     });
     let first = begun.elapsed();
     let why = match picture {

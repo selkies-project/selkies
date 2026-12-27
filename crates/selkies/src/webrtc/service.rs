@@ -1721,12 +1721,15 @@ impl WebRtcService {
         if wayland {
             self.st.lock().last_applied_dpi = Some(dpi);
             self.realize_wayland_dpi(dpi, None).await;
-            if configured > 0 {
-                self.deps
-                    .display
-                    .wayland_set_cursor_size(cursor_size_for_dpi(f64::from(dpi), configured as i32))
-                    .await;
-            }
+            let base = if configured > 0 {
+                configured as i32
+            } else {
+                24
+            };
+            self.deps
+                .display
+                .wayland_set_cursor_size(cursor_size_for_dpi(f64::from(dpi), base))
+                .await;
             return;
         }
         if configured > 0

@@ -193,7 +193,7 @@ pub fn frame_id(data: &[u8]) -> Option<u16> {
 /// Whether a binary message is a video key frame: the wire header's frame type
 /// (`ws::relay` reads the same byte).
 pub fn key_frame(data: &[u8]) -> bool {
-    data.len() > 10 && data[0] == 0x04 && data[1] & 0x0F == 0x01
+    data.len() > 10 && data[0] == 0x04 && data[1] & 0x03 == 0x01
 }
 
 /// Whether a binary message is a frame a restarted encoder may open with: a key frame, or any

@@ -43,6 +43,85 @@ pub fn known_size(window: &Window) -> Option<(u32, u32)> {
     (cfg!(windows) || is_wayland()).then(|| size(window).into())
 }
 
+/// Whether what is behind the window is seen through it where nothing is drawn, as in seamless mode.
+///
+/// Each window is made so that it can be. Any other time the system is told that it is not: it
+/// then need not draw what is behind, and can show the picture of a window that fills the screen
+/// without a copy of its own.
+pub fn see_through(window: &Window, on: bool) {
+    // Windows' form of it changes nothing.
+    #[cfg(not(windows))]
+    window.set_transparent(on);
+    #[cfg(windows)]
+    windows_see_through(window, on);
+    #[cfg(target_os = "linux")]
+    if let Err(err) = x11_see_through(window, on) {
+        log::debug!(target: "desktop", "the window's opaque part is not told: {err}");
+    }
+}
+
+/// Windows draws what is behind a window whose blur is on, though over no part of it.
+#[cfg(windows)]
+fn windows_see_through(window: &Window, on: bool) {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    // SAFETY: the window lives through the call, and the region, which is given back, too.
+    unsafe {
+        let nothing = CreateRectRgn(0, 0, -1, -1);
+        let blur = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: i32::from(on),
+            hRgnBlur: nothing,
+            fTransitionOnMaximized: 0,
+        };
+        let result = DwmEnableBlurBehindWindow(handle.hwnd.get() as _, &raw const blur);
+        if result < 0 {
+            log::debug!(target: "desktop", "the window's blur is not set: 0x{result:08x}");
+        }
+        DeleteObject(nothing);
+    }
+}
+
+/// On X11 a window's depth is for good, and with an alpha channel counts as one that is seen
+/// through but for the part that a property names.
+#[cfg(target_os = "linux")]
+fn x11_see_through(window: &Window, on: bool) -> Result<(), String> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+    let handle = window.window_handle().map_err(|err| err.to_string())?;
+    let id = match handle.as_raw() {
+        RawWindowHandle::Xlib(handle) => {
+            u32::try_from(handle.window).map_err(|err| err.to_string())?
+        }
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => return Ok(()),
+    };
+    let told = || -> Result<(), Box<dyn std::error::Error>> {
+        let (conn, _) = x11rb::connect(None)?;
+        let opaque = conn.intern_atom(false, b"_NET_WM_OPAQUE_REGION")?;
+        let opaque = opaque.reply()?.atom;
+        if on {
+            conn.delete_property(id, opaque)?.check()?;
+        } else {
+            // Any size the window comes to; what is outside of it does not count.
+            let all = [0, 0, u32::from(u16::MAX), u32::from(u16::MAX)];
+            let how = PropMode::REPLACE;
+            conn.change_property32(how, id, opaque, AtomEnum::CARDINAL, &all)?
+                .check()?;
+        }
+        Ok(())
+    };
+    told().map_err(|err| err.to_string())
+}
+
 /// How far the system covers the window from the top, the right, the bottom, and the left, in
 /// points.
 #[must_use]

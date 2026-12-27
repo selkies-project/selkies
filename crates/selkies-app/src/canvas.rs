@@ -48,6 +48,7 @@ use selkies_client_core::decode::{DecodedFrame, StillOverlayCompositor};
 use selkies_ui::batch::{UiFrame, UiTextureFormat, UiTextureUpload};
 use selkies_ui::draw::CpuSurface;
 
+use crate::bar_strut::{BarEdge, BarStripSink, build_masked_bar_strip, split_crop_y};
 use crate::chrome::RgbaImageRef;
 use crate::front::CursorImage;
 use crate::gpu::{PresentFrame, Sheet, StillSource, VideoSource, VideoZoomState};
@@ -85,6 +86,16 @@ pub unsafe trait Draws {
     /// # Errors
     /// What the graphics card's driver says.
     fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String>;
+    /// Reads back a horizontal RGBA8 strip `[y_start, y_start + strip_height)` from the last
+    /// uploaded video texture for Wayland `Layer::Top` bar-strut surfaces.
+    fn read_video_strip_rgba(
+        &mut self,
+        _y_start: u32,
+        _strip_height: u32,
+        _out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        None
+    }
     /// Waits until the graphics card is done with what it was given.
     fn finish(&mut self);
     /// Leaves the calling thread, so that another may use it.
@@ -109,6 +120,15 @@ impl Small {
     }
 }
 
+/// Target for pushing a masked top/bottom bar strip directly from the draw thread to a Wayland
+/// `Layer::Top` host workarea surface.
+pub struct BarStripTarget {
+    pub edge: BarEdge,
+    pub thickness_px: u32,
+    pub scale_factor: f64,
+    pub sink: BarStripSink,
+}
+
 /// What a window shows beside the interface.
 #[derive(Default)]
 pub struct Scene {
@@ -129,6 +149,13 @@ pub struct Scene {
     /// The session's pointer where this program draws it, and its place in points.
     pub pointer: Option<(Arc<CursorImage>, [f32; 4])>,
     pub zoom: Option<VideoZoomState>,
+    /// Whether transparent click-through seamless chop compositing is active on this window.
+    pub chop: bool,
+    /// Optional host workarea split `(edge, thickness_px)` cropping the bar strip out of the main
+    /// seamless overlay window while the layer-shell bar surface renders it directly.
+    pub bar_crop: Option<(BarEdge, u32)>,
+    /// Optional Wayland `Layer::Top` bar strip target updated right after video present.
+    pub bar_strip: Option<BarStripTarget>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -247,6 +274,15 @@ unsafe impl Draws for Box<dyn Draws> {
 
     fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String> {
         (**self).present(frame)
+    }
+
+    fn read_video_strip_rgba(
+        &mut self,
+        y_start: u32,
+        strip_height: u32,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        (**self).read_video_strip_rgba(y_start, strip_height, out_rgba)
     }
 
     fn finish(&mut self) {
@@ -404,6 +440,9 @@ struct Shown {
     pointer: Option<Arc<CursorImage>>,
     /// Whether the still picture is on the graphics card and to be seen.
     still: bool,
+    bar_strip_rgba: Vec<u8>,
+    bar_presented_serial: Option<u64>,
+    bar_presented_split: Option<(BarEdge, u32)>,
 }
 
 impl Shown {
@@ -437,6 +476,15 @@ impl Shown {
         let live = self.picture.as_deref().map(VideoSource::Frame);
         let preview = self.scene.preview.as_ref().map(Small::lent);
         let still = self.scene.still.take();
+        let chop_mask = self
+            .scene
+            .chop
+            .then(|| self.picture.as_deref().and_then(|f| f.chop.as_deref()))
+            .flatten();
+        let chop_crop_y = self
+            .picture
+            .as_deref()
+            .and_then(|f| split_crop_y(self.scene.bar_crop, f.height));
         let drawn = draws.present(PresentFrame {
             fb_width: width,
             fb_height: height,
@@ -458,7 +506,49 @@ impl Shown {
             ui_frame: self.interface.as_ref(),
             chrome_rgba: self.scene.bar.as_ref().map(Small::lent),
             video_zoom: self.scene.zoom,
+            chop_mask,
+            chop_crop_y,
         });
+        if drawn.is_ok()
+            && let (Some(target), Some(frame), Some(mask)) =
+                (&self.scene.bar_strip, self.picture.as_deref(), chop_mask)
+        {
+            let split = (target.edge, target.thickness_px);
+            if self.bar_presented_serial != Some(frame.serial())
+                || self.bar_presented_split != Some(split)
+            {
+                let strip_y = match target.edge {
+                    BarEdge::Top => 0,
+                    BarEdge::Bottom => frame.height.saturating_sub(target.thickness_px),
+                };
+                if let Some((sw, sh)) = draws.read_video_strip_rgba(
+                    strip_y,
+                    target.thickness_px,
+                    &mut self.bar_strip_rgba,
+                ) {
+                    let scale_f = target.scale_factor.max(0.5);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "display scale factor fits cleanly in i32"
+                    )]
+                    let scale_i = scale_f.round().max(1.0) as i32;
+                    let (bgra, input_rects) = build_masked_bar_strip(
+                        &self.bar_strip_rgba,
+                        sw,
+                        sh,
+                        strip_y,
+                        mask,
+                        scale_f,
+                    );
+                    target.sink.present(sw, sh, scale_i, bgra, input_rects);
+                    self.bar_presented_serial = Some(frame.serial());
+                    self.bar_presented_split = Some(split);
+                }
+            }
+        } else if self.scene.bar_strip.is_none() {
+            self.bar_presented_serial = None;
+            self.bar_presented_split = None;
+        }
         if let Some(interface) = self.interface.as_mut().filter(|_| pointed) {
             interface.commands.remove(0);
         }

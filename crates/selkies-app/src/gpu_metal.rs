@@ -33,6 +33,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable as _, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+use selkies_client_core::chop::ChopMask;
 use selkies_client_core::decode::color::{Depth, PlaneLayout, Planes};
 use selkies_client_core::decode::hardware::CardPicture;
 use selkies_client_core::decode::{DecodedFrame, Picture};
@@ -196,9 +197,10 @@ impl Drawing {
                 MTLBlendFactor::SourceAlpha
             });
             to.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-            // The window stays opaque.
-            to.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
-            to.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+            // Accumulate alpha so `selkies-ui` and overlays remain visible over transparent
+            // seamless Metal surfaces (identical to `gpu_gl.rs`).
+            to.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            to.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
             device
                 .newRenderPipelineStateWithDescriptor_error(&made)
                 .map_err(failed(fragment))
@@ -691,12 +693,60 @@ impl Drawing {
     }
 
     /// Draws the picture where it fits, with the still one over it.
-    fn picture(&self, encoder: &Encoder, still: bool, size: (u32, u32)) {
+    fn picture(
+        &self,
+        encoder: &Encoder,
+        still: bool,
+        chop_mask: Option<&ChopMask>,
+        size: (u32, u32),
+    ) {
         let Some(video) = &self.video else {
             return;
         };
         let (width, height) = video.size;
         let fit = ViewportRect::fit_aspect(size.0 as f32, size.1 as f32, width, height);
+        if let Some(mask) = chop_mask {
+            let mw = f32::from(mask.width().max(1));
+            let mh = f32::from(mask.height().max(1));
+            for rect in mask.iter_rects() {
+                let u0 = f32::from(rect.x) / mw;
+                let v0 = f32::from(rect.y) / mh;
+                let u1 = f32::from(rect.x.saturating_add(rect.w)) / mw;
+                let v1 = f32::from(rect.y.saturating_add(rect.h)) / mh;
+                let sub_place = [
+                    fit.origin_x + u0 * fit.width,
+                    fit.origin_y + v0 * fit.height,
+                    (u1 - u0) * fit.width,
+                    (v1 - v0) * fit.height,
+                ];
+                let style = QuadDrawStyle {
+                    uv_rect: [u0, v0, u1, v1],
+                    force_opaque: true,
+                    ..QuadDrawStyle::default()
+                };
+                self.quad(encoder, Some(&video.texture), sub_place, size, false, style);
+            }
+            if let Some(still) = self.still.as_ref().filter(|_| still) {
+                for rect in mask.iter_rects() {
+                    let u0 = f32::from(rect.x) / mw;
+                    let v0 = f32::from(rect.y) / mh;
+                    let u1 = f32::from(rect.x.saturating_add(rect.w)) / mw;
+                    let v1 = f32::from(rect.y.saturating_add(rect.h)) / mh;
+                    let sub_place = [
+                        fit.origin_x + u0 * fit.width,
+                        fit.origin_y + v0 * fit.height,
+                        (u1 - u0) * fit.width,
+                        (v1 - v0) * fit.height,
+                    ];
+                    let style = QuadDrawStyle {
+                        uv_rect: [u0, v0, u1, v1],
+                        ..QuadDrawStyle::default()
+                    };
+                    self.quad(encoder, Some(&still.texture), sub_place, size, true, style);
+                }
+            }
+            return;
+        }
         let place = [fit.origin_x, fit.origin_y, fit.width, fit.height];
         let style = QuadDrawStyle {
             force_opaque: true,
@@ -785,7 +835,12 @@ impl Drawing {
 
         let size = (frame.fb_width, frame.fb_height);
         let logical = (frame.logical_width, frame.logical_height);
-        let pass = pass_onto(onto, Some(CANVAS_CLEAR_RGBA));
+        let clear = if frame.chop_mask.is_some() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            CANVAS_CLEAR_RGBA
+        };
+        let pass = pass_onto(onto, Some(clear));
         let encoder = commands
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("Metal: no pass to draw in")?;
@@ -805,7 +860,7 @@ impl Drawing {
             self.card(&encoder, zoom, (video, still), logical, size);
         } else {
             if video {
-                self.picture(&encoder, still, size);
+                self.picture(&encoder, still, frame.chop_mask, size);
             }
             if let Some(interface) = frame.ui_frame {
                 self.interface(&encoder, interface, logical, size);
@@ -967,6 +1022,24 @@ impl MetalPresenter {
         "Metal"
     }
 
+    /// No-op on Apple platforms (macOS has no public workarea-reservation API for split bars).
+    pub fn ensure_video_uploaded(
+        &mut self,
+        _frame: &selkies_client_core::decode::DecodedFrame,
+    ) -> bool {
+        false
+    }
+
+    /// No-op on Apple platforms (macOS has no public workarea-reservation API for split bars).
+    pub fn read_video_strip_rgba(
+        &mut self,
+        _y_start: u32,
+        _strip_height: u32,
+        _out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Fits the layer to the window, in pixels.
     pub fn resize(&mut self, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));
@@ -989,6 +1062,7 @@ impl MetalPresenter {
             return Ok(());
         }
         self.resize(frame.fb_width, frame.fb_height);
+        self.layer.setOpaque(frame.chop_mask.is_none());
         autoreleasepool(|_| {
             let drawable = self
                 .layer
@@ -1087,6 +1161,8 @@ mod tests {
             ui_frame: None,
             chrome_rgba: None,
             video_zoom: None,
+            chop_mask: None,
+            chop_crop_y: None,
         }
     }
 

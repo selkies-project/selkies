@@ -374,11 +374,31 @@ fn output_of(
     level: &Arc<Level>,
 ) -> Result<(Stream, Alive), String> {
     let host = cpal::default_host();
-    let device = asked.and_then(|id| find_device(&host, id));
-    let device = device.or_else(|| host.default_output_device());
-    let device = device.ok_or("the system has no device for it")?;
+    let candidates = output_candidates(&host, asked);
+    let mut last_err = None;
+    for device in candidates {
+        match open_output_device(&host, device, channels, period, ear, level) {
+            Ok(opened) => return Ok(opened),
+            Err(err) => {
+                log::debug!(target: "audio", "audio output candidate failed: {err}");
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "the system has no device for it".to_owned()))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn open_output_device(
+    host: &cpal::Host,
+    device: Device,
+    channels: usize,
+    period: u32,
+    ear: &Ear,
+    level: &Arc<Level>,
+) -> Result<(Stream, Alive), String> {
     let config =
-        output_config(&host, &device, channels).map_err(|err| format!("{device}: {err}"))?;
+        output_config(host, &device, channels).map_err(|err| format!("{device}: {err}"))?;
     let format = config.sample_format();
     let (rate, count) = (config.sample_rate(), config.channels());
     let alive = Alive::of_depth(cfg!(target_os = "linux") && period < LINUX_PERIOD_MAX);
@@ -497,9 +517,25 @@ fn input_of(
     mic: tokio::sync::mpsc::Sender<Bytes>,
 ) -> Result<(Stream, Alive), String> {
     let host = cpal::default_host();
-    let device = asked.and_then(|id| find_device(&host, id));
-    let device = device.or_else(|| host.default_input_device());
-    let device = device.ok_or("the system has none")?;
+    let candidates = input_candidates(&host, asked);
+    let mut last_err = None;
+    for device in candidates {
+        match open_input_device(device, mic.clone()) {
+            Ok(opened) => return Ok(opened),
+            Err(err) => {
+                log::debug!(target: "audio", "microphone candidate failed: {err}");
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "the system has none".to_owned()))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn open_input_device(
+    device: Device,
+    mic: tokio::sync::mpsc::Sender<Bytes>,
+) -> Result<(Stream, Alive), String> {
     let named = |err: &dyn std::fmt::Display| format!("{device}: {err}");
     let config = device.default_input_config().map_err(|err| named(&err))?;
     let encoder =
@@ -530,6 +566,59 @@ fn input_of(
     let stream = stream.map_err(|err| format!("{device} ({format}): {err}"))?;
     log::info!(target: "audio", "the microphone is {device}");
     Ok((stream, alive))
+}
+
+/// Returns the ordered list of playback devices to try for `preferred_id`.
+///
+/// On Linux desktops running PipeWire or PulseAudio without an ALSA `default` alias
+/// (`99-pipewire-default.conf` / `99-pulseaudio-default.conf`), ALSA's `default` PCM opens raw
+/// hardware `dmix` and fails with `unable to open slave` while the sound server holds the card.
+/// Preferring ALSA's `pipewire` and `pulse` PCMs ahead of `default` routes playback through the
+/// active desktop sound server while still falling back to `default` on ALSA-only hosts.
+#[cfg(not(target_family = "wasm"))]
+fn output_candidates(host: &cpal::Host, preferred_id: Option<&str>) -> Vec<Device> {
+    if let Some(id) = preferred_id
+        && let Some(dev) = find_device(host, id)
+    {
+        return vec![dev];
+    }
+    let mut out = Vec::new();
+    #[cfg(target_os = "linux")]
+    if host.id() == cpal::HostId::Alsa {
+        for pcm in ["pipewire", "pulse"] {
+            if let Some(dev) = host.device_by_id(&cpal::DeviceId::new(host.id(), pcm)) {
+                out.push(dev);
+            }
+        }
+    }
+    if let Some(dev) = host.default_output_device() {
+        out.push(dev);
+    }
+    out
+}
+
+/// Returns the ordered list of microphone devices to try for `preferred_id`, preferring Linux
+/// `pipewire` / `pulse` ALSA PCMs ahead of `default` for the same reason as [`output_candidates`].
+#[cfg(not(target_family = "wasm"))]
+fn input_candidates(host: &cpal::Host, preferred_id: Option<&str>) -> Vec<Device> {
+    if let Some(id) = preferred_id
+        && let Some(dev) = find_device(host, id)
+    {
+        return vec![dev];
+    }
+    let mut out = Vec::new();
+    #[cfg(target_os = "linux")]
+    if host.id() == cpal::HostId::Alsa {
+        for pcm in ["pipewire", "pulse"] {
+            if let Some(dev) = host.device_by_id(&cpal::DeviceId::new(host.id(), pcm)) {
+                out.push(dev);
+            }
+        }
+    }
+    if let Some(dev) = host.default_input_device() {
+        out.push(dev);
+    }
+    out
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -694,5 +783,34 @@ mod tests {
             count += 1;
         }
         assert!((49..=50).contains(&count), "a second is {count} packets");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires a live host audio server"]
+    fn opens_default_sound_server_output() {
+        let host = cpal::default_host();
+        let outputs: Vec<String> = host
+            .output_devices()
+            .map(|iter| iter.map(|d| d.to_string()).collect())
+            .unwrap_or_default();
+        let inputs: Vec<String> = host
+            .input_devices()
+            .map(|iter| iter.map(|d| d.to_string()).collect())
+            .unwrap_or_default();
+        eprintln!(
+            "host={:?} outputs({})={outputs:?} inputs({})={inputs:?}",
+            host.id(),
+            outputs.len(),
+            inputs.len()
+        );
+        let level = Arc::new(Level(AtomicU32::new(0.0f32.to_bits())));
+        let (_stream, alive) = output_of(None, 2, LINUX_PERIOD_MAX, &Ear::default(), &level)
+            .expect("default audio output should open on PipeWire/PulseAudio/ALSA");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            alive.turns() > 0,
+            "audio callback should be actively running"
+        );
     }
 }

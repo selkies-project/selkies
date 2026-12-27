@@ -455,6 +455,18 @@ impl WindowState {
         Ok(())
     }
 
+    /// Returns the seat and latest pointer button serial received on this window, if any.
+    pub fn latest_pointer_seat_serial(&self) -> Option<(WlSeat, u32)> {
+        let mut found = None;
+        self.apply_on_pointer(|_, data| {
+            let serial = data.latest_button_serial();
+            if serial != 0 {
+                found = Some((data.seat().clone(), serial));
+            }
+        });
+        found
+    }
+
     /// Tells whether the window should be closed.
     #[allow(clippy::too_many_arguments)]
     pub fn frame_click(
