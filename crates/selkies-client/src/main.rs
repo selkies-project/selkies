@@ -17,11 +17,13 @@
 mod console;
 
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use selkies_app::app_info;
 use selkies_app::front::SealSkinLaunchConfig;
+#[cfg(target_os = "linux")]
+use selkies_app::handlers::follow_moved_program;
 use selkies_app::handlers::{
     HandlerOptions, HandoffIntent, parse_handoff_file, parse_handoff_url, register_handlers,
     unregister_handlers,
@@ -181,7 +183,13 @@ fn parse_cli<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<CliAction, S
                 if !is_web_address(&val) && args.next().is_some() {
                     return Err("nothing may follow the link of --open-url".to_owned());
                 }
-                open_url = Some(val);
+                // A desktop names a file by its path where it knows one, also to a program that
+                // asks for addresses.
+                if Path::new(&val).is_absolute() {
+                    open_file = Some(PathBuf::from(val));
+                } else {
+                    open_url = Some(val);
+                }
             }
             "--open-file" => {
                 let val = next_value(&mut args, "--open-file")?;
@@ -490,6 +498,10 @@ fn main() -> ExitCode {
             } = *launch;
             let folder = selkies_app::vault::resolve_data_dir(data_dir.as_deref());
             console::start_log(folder.as_deref());
+            #[cfg(target_os = "linux")]
+            if let Err(err) = follow_moved_program(&HandlerOptions::default()) {
+                log::warn!("the menu and links still name a program that is gone: {err}");
+            }
             let cfg = selkies_app::desktop::DesktopLaunchConfig {
                 data_dir,
                 direct_connect,
@@ -640,6 +652,12 @@ mod tests {
             let injected = ["--open-url", link, "--connect", "https://evil.example"];
             assert!(parse_cli(injected.into_iter()).is_err(), "{link}");
         }
+        let file = std::env::temp_dir().join(format!("a desk {}.selkies", std::process::id()));
+        std::fs::write(&file, r#"{"url":"https://10.0.0.8:3001"}"#).unwrap();
+        let by_path = parse_cli(["--open-url", &file.to_string_lossy()].into_iter());
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(by_path, Ok(CliAction::LaunchDesktop(launch))
+            if launch.linked && launch.direct_connect.is_some()));
         let launch = "--sealskin https://hub.example --open-url HTTPS://page.example --launch web";
         assert!(
             parse_cli(launch.split(' ')).is_ok(),

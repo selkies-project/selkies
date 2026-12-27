@@ -15,15 +15,13 @@ Releases from 2.4.0 on carry its programs beside the server's, and so do the [pr
 
 | System | File in the newest release | To start it | To update it |
 | --- | --- | --- | --- |
-| Linux, x86_64 and aarch64 | [`selkies-client-<version>-<arch>.AppImage`](https://github.com/selkies-project/selkies/releases/latest) | Make it executable and run it | Take the newer file in place of the old one |
+| Linux, x86_64 and aarch64 | [`selkies-client-<version>-<arch>.AppImage`](https://github.com/selkies-project/selkies/releases/latest) | Make it executable and run it, [as below](#on-linux) | Take the newer file in place of the old one, and start it once |
 | Linux, to unpack | [`selkies-client-<version>-<arch>-linux-gnu.tar.gz`](https://github.com/selkies-project/selkies/releases/latest) | Unpack it, [into `~/.local`](#on-linux) for the command and a menu entry | Unpack the newer one in the same place |
 | Windows 10 and 11, x86_64 | [`selkies-client-<version>-x86_64.msi`](https://github.com/selkies-project/selkies/releases/latest) | Run the installer. It is for you alone and asks for no administrator | Run the newer installer, which replaces the old version |
 | Windows, without installing | [`selkies-client-<version>-x86_64.exe`](https://github.com/selkies-project/selkies/releases/latest) | Run it | Take the newer file |
 | macOS 11 and later, Apple silicon and Intel | [`selkies-client-<version>-macos.dmg`](https://github.com/selkies-project/selkies/releases/latest) | Open it and drag the application to your applications | Do the same with the newer one |
 | Android 9 and later | In no release yet | See below | |
 | iPhone and iPad | There is none for a device yet | | |
-
-Where there is no FUSE, as in most containers, the AppImage says that it cannot be mounted: set `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
 
 What you saved, your desktops and settings, stays in your profile when you update. A release says in its notes for which systems it has the client.
 
@@ -58,7 +56,9 @@ chmod +x selkies-client-*.AppImage
 ./selkies-client-*.AppImage
 ```
 
-Where there is no FUSE, it says that it cannot be mounted: put `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
+Where there is no FUSE, as in most containers, it says that it cannot be mounted: put `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
+
+To have it in the menu of your desktop, keep it where it is to stay and run it once with `--register-handlers`. It then opens [links and `.selkies` files](#its-window) too, and `--unregister-handlers` takes all of it away again.
 
 The `.tar.gz` holds the same program in a folder of its own. Unpacked without that folder into `~/.local`, it gives you the command `selkies-client`, where `~/.local/bin` is on your `PATH`, and an entry in the menu of your desktop:
 
@@ -113,7 +113,7 @@ It asks for a password you leave out. `--password` gives it one, which your shel
 
 The window opens where you left it, whole on a screen that is there. It has no title bar: the hub's header moves it and has the buttons to minimize, maximize, and close, as the bar at the upper edge does while you are in a desktop. On Windows 11 that bar's Maximize button offers the snap layouts.
 
-On a computer it takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. A link, or a `.selkies` file, says where it leads and connects only once you agree, unless it leads to a server you have saved. The Android and iOS packages take both without being asked to. The macOS application cannot take them yet.
+On a computer it takes no links from other programs unless you ask: `selkies-client --register-handlers` has your system open `selkies://` links with it, as the box in the Windows installer does, and `--unregister-handlers` undoes that. On Linux it has `.selkies` files opened with it too, and gives the program an entry with its icon in your menu where it has none, as an AppImage has not. Both are for you alone, under `~/.local/share`, and start the file you ran it with. Once that file is gone, the next one you start takes its place. A link, or a `.selkies` file, says where it leads and connects only once you agree, unless it leads to a server you have saved. The Android and iOS packages take both without being asked to. The macOS application cannot take them yet.
 
 ## What works where
 

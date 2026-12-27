@@ -52,6 +52,16 @@ echo "what this machine decodes:"
 "${PROGRAM}" --decoders | tee /dev/stderr | grep '^H.264  *[A-Za-z]' > /dev/null
 echo '{"cmd":"hello"}' | "${PROGRAM}" --agent | head -c 200 | grep '^{'
 echo "ok: the program starts and answers"
+
+# Its place in the menu, and what it takes away again
+export HOME="${WORK}/home" XDG_DATA_HOME="${WORK}/home/share"
+mkdir -p "${HOME}/.config"
+"${PROGRAM}" --register-handlers
+grep -h '^Exec=' "${XDG_DATA_HOME}/applications/selkies-client.desktop" \
+    "${XDG_DATA_HOME}/applications/selkies-client-handler.desktop"
+"${PROGRAM}" --unregister-handlers
+[ -z "$(find "${XDG_DATA_HOME}" -name 'selkies-client*')" ] || { echo "::error::the program left files in the menu"; exit 1; }
+echo "ok: the program goes into the menu and out of it"
 command -v Xvfb > /dev/null || exit 0
 
 export DISPLAY=:99

@@ -11,9 +11,9 @@
 //! `--unregister-handlers` or activates an explicit opt-in UI control.
 //!
 //! - **Linux**: writes or removes `selkies-client-handler.desktop` under
-//!   `~/.local/share/applications` (or an injected directory for tests) with
-//!   `MimeType=x-scheme-handler/selkies;application/x-selkies-session;` and invokes `xdg-mime`
-//!   unless `dry_run` is enabled.
+//!   `~/.local/share/applications` (or an injected directory for tests), the type of the files it
+//!   takes, and a menu entry with an icon where no package has one, and invokes `xdg-mime` unless
+//!   `dry_run` is enabled ([`linux`]).
 //! - **Windows**: generates an `HKCU\Software\Classes\selkies` registration plan and applies or
 //!   removes it via `reg.exe` when running on Windows with `!dry_run`.
 //! - **macOS**: generates a LaunchServices `Info.plist` URL scheme (`selkies://`) and exported
@@ -31,14 +31,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+mod linux;
+
+pub use linux::{
+    LINUX_DESKTOP_FILE_NAME, follow_moved_program, register_linux_handler,
+    render_linux_desktop_entry, unregister_linux_handler,
+};
+
 /// Registered custom URI scheme for Selkies native client handoff.
 pub const SELKIES_URL_SCHEME: &str = "selkies";
 
 /// Custom MIME type registered for `.selkies` and `.sealskin` launch descriptor files.
 pub const SELKIES_SESSION_MIME: &str = "application/x-selkies-session";
-
-/// Freedesktop `.desktop` filename written on Linux.
-pub const LINUX_DESKTOP_FILE_NAME: &str = "selkies-client-handler.desktop";
 
 /// Errors returned by handler registration or handoff parsing.
 #[derive(Debug, Error)]
@@ -165,24 +169,6 @@ pub fn resolve_executable_path(override_exe: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Generates a Freedesktop `.desktop` file registering `x-scheme-handler/selkies` and
-/// `application/x-selkies-session`.
-#[must_use]
-pub fn render_linux_desktop_entry(executable: &Path) -> String {
-    let exe_escaped = escape_desktop_exec(&executable.to_string_lossy());
-    format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=Selkies Client\n\
-         Comment=Native Selkies remote desktop and SealSkin client\n\
-         Exec={exe_escaped} --open-url %u\n\
-         Terminal=false\n\
-         NoDisplay=true\n\
-         Categories=Network;RemoteAccess;\n\
-         MimeType=x-scheme-handler/{SELKIES_URL_SCHEME};{SELKIES_SESSION_MIME};\n"
-    )
-}
-
 /// Generates the Windows `HKCU\Software\Classes\selkies` registry entries and `.reg` text.
 #[must_use]
 pub fn build_windows_registry_entries(executable: &Path) -> (Vec<WindowsRegEntry>, String) {
@@ -260,64 +246,6 @@ pub fn render_macos_info_plist_fragment(bundle_id: &str) -> String {
          </dict>\n\
          </plist>\n"
     )
-}
-
-/// Registers the Linux desktop entry in `applications_dir` (defaulting to
-/// `~/.local/share/applications`) and optionally runs `xdg-mime`.
-pub fn register_linux_handler(options: &HandlerOptions) -> HandlerResult<HandlerReport> {
-    let apps_dir = resolve_linux_apps_dir(options.applications_dir.as_deref())?;
-    let exe = resolve_executable_path(options.executable.as_deref());
-    let desktop_content = render_linux_desktop_entry(&exe);
-    let desktop_path = apps_dir.join(LINUX_DESKTOP_FILE_NAME);
-
-    fs::create_dir_all(&apps_dir)?;
-    fs::write(&desktop_path, &desktop_content)?;
-
-    let summary = if options.dry_run {
-        format!(
-            "wrote {} (dry-run; skipped xdg-mime)",
-            desktop_path.display()
-        )
-    } else {
-        match run_xdg_mime_default(LINUX_DESKTOP_FILE_NAME) {
-            Ok(()) => format!(
-                "registered {} via xdg-mime for {SELKIES_URL_SCHEME}://",
-                desktop_path.display()
-            ),
-            Err(err) => format!(
-                "wrote {} (xdg-mime unavailable or failed: {err})",
-                desktop_path.display()
-            ),
-        }
-    };
-
-    Ok(HandlerReport {
-        platform: "linux",
-        descriptor_path: Some(desktop_path),
-        descriptor_content: desktop_content,
-        summary,
-    })
-}
-
-/// Removes the Linux desktop entry from `applications_dir`.
-pub fn unregister_linux_handler(options: &HandlerOptions) -> HandlerResult<HandlerReport> {
-    let apps_dir = resolve_linux_apps_dir(options.applications_dir.as_deref())?;
-    let desktop_path = apps_dir.join(LINUX_DESKTOP_FILE_NAME);
-    let existed = desktop_path.exists();
-    if existed {
-        fs::remove_file(&desktop_path)?;
-    }
-    let summary = if existed {
-        format!("removed {}", desktop_path.display())
-    } else {
-        format!("{} was not registered", desktop_path.display())
-    };
-    Ok(HandlerReport {
-        platform: "linux",
-        descriptor_path: Some(desktop_path),
-        descriptor_content: String::new(),
-        summary,
-    })
 }
 
 /// Registers the OS URL/MIME handler on the current platform (strictly opt-in).
@@ -643,36 +571,6 @@ fn pin_dropped() {
     log::warn!(target: "front", "the certificate pin of a link or file is not used");
 }
 
-fn resolve_linux_apps_dir(override_dir: Option<&Path>) -> HandlerResult<PathBuf> {
-    if let Some(dir) = override_dir {
-        return Ok(dir.to_path_buf());
-    }
-    if let Some(data_dir) = dirs::data_local_dir() {
-        return Ok(data_dir.join("applications"));
-    }
-    Err(HandlerError::InvalidIntent(
-        "could not locate user applications directory".to_owned(),
-    ))
-}
-
-fn run_xdg_mime_default(desktop_file: &str) -> HandlerResult<()> {
-    let status = std::process::Command::new("xdg-mime")
-        .args([
-            "default",
-            desktop_file,
-            &format!("x-scheme-handler/{SELKIES_URL_SCHEME}"),
-            SELKIES_SESSION_MIME,
-        ])
-        .status()
-        .map_err(|e| HandlerError::CommandFailed(format!("failed to invoke xdg-mime: {e}")))?;
-    if !status.success() {
-        return Err(HandlerError::CommandFailed(format!(
-            "xdg-mime exited with status {status}"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(target_os = "windows")]
 fn apply_windows_registry_entries(entries: &[WindowsRegEntry]) -> HandlerResult<()> {
     for entry in entries {
@@ -716,17 +614,6 @@ fn delete_windows_registry_key() -> HandlerResult<()> {
 }
 
 /// Quotes an executable path for a Freedesktop `Exec=` line when it contains whitespace or quotes.
-fn escape_desktop_exec(path: &str) -> String {
-    // One alone would begin what stands for the link.
-    let path = path.replace('%', "%%");
-    if path.contains([' ', '\t', '"', '\\']) {
-        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
-        path
-    }
-}
-
 fn escape_xml(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -743,10 +630,10 @@ mod tests {
 
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
 
-    struct TempDirGuard(PathBuf);
+    pub(super) struct TempDirGuard(pub(super) PathBuf);
 
     impl TempDirGuard {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let n = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
                 "selkies-app-handler-test-{label}-{}-{n}",
@@ -762,29 +649,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn linux_desktop_registration_and_deregistration_work_in_isolated_dir() {
-        let dir = TempDirGuard::new("linux");
-        let opts = HandlerOptions {
-            applications_dir: Some(dir.0.clone()),
-            executable: Some(PathBuf::from("/usr/local/bin/selkies-client")),
-            dry_run: true,
-        };
-
-        let report = register_linux_handler(&opts).expect("register linux handler");
-        let path = report.descriptor_path.expect("desktop path");
-        assert!(path.exists());
-        let body = fs::read_to_string(&path).expect("read desktop file");
-        assert!(body.contains("Exec=/usr/local/bin/selkies-client --open-url %u"));
-        assert!(body.contains("MimeType=x-scheme-handler/selkies;application/x-selkies-session;"));
-
-        assert_eq!(escape_desktop_exec("/opt/100%u/a b"), "\"/opt/100%%u/a b\"");
-
-        let removed = unregister_linux_handler(&opts).expect("unregister linux handler");
-        assert!(!path.exists());
-        assert!(removed.summary.contains("removed"));
     }
 
     #[test]
