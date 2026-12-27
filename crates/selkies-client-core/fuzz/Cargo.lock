@@ -1375,6 +1375,7 @@ dependencies = [
  "rustls",
  "selkies-rtc",
  "selkies-ui",
+ "selkies-wt",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1432,6 +1433,14 @@ name = "selkies-winsec"
 version = "0.0.0"
 dependencies = [
  "windows",
+]
+
+[[package]]
+name = "selkies-wt"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
