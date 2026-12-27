@@ -59,7 +59,7 @@ for pair in aarch64:arm64-v8a x86_64:x86_64; do
     # The C++ library, which the software decoder links
     install -Dm755 "${LLVM}/sysroot/usr/lib/${target}/libc++_shared.so" "${library}/libc++_shared.so"
     if llvm-readelf -d "${library}/libselkies_client.so" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' \
-        | grep -vE '^lib(c|m|dl|log|android|EGL|GLESv2|aaudio|OpenSLES|nativewindow|mediandk|c\+\+_shared)\.so$'; then
+        | grep -vE '^lib(c|m|dl|log|android|EGL|GLESv2|aaudio|OpenSLES|nativewindow|mediandk|camera2ndk|c\+\+_shared)\.so$'; then
         echo "android.sh: the library needs those above, which a device may not have" >&2
         exit 1
     fi
