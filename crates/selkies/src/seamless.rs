@@ -354,13 +354,12 @@ pub(crate) fn late_mask(after: u16, mask: &[u8]) -> String {
 /// Computes a fallback Y-X banded chop mask for `display_id` from [`crate::wm::desktop_view`]
 /// when the capture backend (such as X11) does not attach one atomically inside `pixelflux`.
 pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
-    let mask = view_chop(&crate::wm::desktop_view()?, display_id)?;
-    mask.encode().map(bytes::Bytes::from)
+    view_chop(&crate::wm::desktop_view()?, display_id).map(bytes::Bytes::from)
 }
 
 /// The mask of what `view` has on `display_id`: each window with its frame, one that cut itself
-/// to a shape as that, and the popups and menus.
-fn view_chop(view: &DesktopView, display_id: &str) -> Option<pixelflux::chop::ChopMask> {
+/// to a shape as that, the popups and menus, and the room the panel has for itself.
+fn view_chop(view: &DesktopView, display_id: &str) -> Option<Vec<u8>> {
     let output_index = display_id
         .strip_prefix("display")
         .and_then(|s| s.parse::<usize>().ok())
@@ -388,7 +387,8 @@ fn view_chop(view: &DesktopView, display_id: &str) -> Option<pixelflux::chop::Ch
         return None;
     };
     let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
-    let mut push = |r: Rect| {
+    let mut ends = Vec::new();
+    let push = |rects: &mut Vec<_>, r: Rect| {
         if r.intersection(&frame.rect).is_empty() {
             return;
         }
@@ -404,23 +404,35 @@ fn view_chop(view: &DesktopView, display_id: &str) -> Option<pixelflux::chop::Ch
             && !matches!(win.info.window_type, WindowType::Desktop)
         {
             match &win.shape {
-                None => push(win.rect.grown(win.frame)),
+                None => push(&mut rects, win.rect.grown(win.frame)),
                 Some(parts) => {
-                    parts.iter().copied().for_each(&mut push);
-                    sides(win.rect, win.frame).into_iter().for_each(&mut push);
+                    let sides = sides(win.rect, win.frame);
+                    for part in parts.iter().copied().chain(sides) {
+                        push(&mut rects, part);
+                    }
                 }
             }
+            ends.push(rects.len());
         }
     }
     for popup in &view.popups {
         if !matches!(popup.window_type, WindowType::Desktop) {
-            push(popup.rect);
+            push(&mut rects, popup.rect);
+            ends.push(rects.len());
         }
     }
     for menu in &view.menus {
-        push(menu.rect);
+        push(&mut rects, menu.rect);
+        ends.push(rects.len());
     }
-    Some(pixelflux::chop::ChopMask::from_rects(w, h, &rects))
+    let (x, y, area_w, area_h) = frame.pixels(output.workarea);
+    let insets = if area_w > 0 && area_h > 0 {
+        [y, size.3 - y - area_h, x, size.2 - x - area_w]
+            .map(|room| u16::try_from(room.max(0)).unwrap_or(u16::MAX))
+    } else {
+        [0; 4]
+    };
+    pixelflux::chop::ChopMask::encode_shapes((w, h), &rects, &ends, insets)
 }
 
 /// The four sides of a frame around `client`, of which one without a width is empty.
@@ -532,6 +544,11 @@ mod tests {
         }
     }
 
+    fn mask_of(view: &DesktopView) -> pixelflux::chop::ChopMask {
+        let wire = view_chop(view, PRIMARY_DISPLAY).expect("a mask");
+        pixelflux::chop::ChopMask::decode(&wire).expect("a whole mask")
+    }
+
     /// The panel's window covers the screen, and is cut to its bar and an open menu.
     #[test]
     fn a_window_cut_to_a_shape_masks_no_more_than_that() {
@@ -541,7 +558,7 @@ mod tests {
         panel.shape = Some(vec![Rect::new(0, 0, 1280, 44), Rect::new(0, 44, 200, 300)]);
         let mut dialog = window(2, Rect::new(500, 300, 100, 80));
         dialog.shape = Some(vec![Rect::new(510, 300, 80, 80)]);
-        let mask = view_chop(&desktop(vec![panel, dialog]), PRIMARY_DISPLAY).expect("a mask");
+        let mask = mask_of(&desktop(vec![panel, dialog]));
         let is_in = |x: u16, y: u16| {
             let mut all = mask.iter_rects();
             all.any(|r| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y))
@@ -667,7 +684,9 @@ mod tests {
             rect: Rect::new(600, 200, 90, 50),
             ..MenuView::default()
         }];
-        let mask = view_chop(&view, PRIMARY_DISPLAY).expect("a mask");
+        view.outputs[0].workarea = Rect::new(100, 22, 640, 338);
+        let mask = mask_of(&view);
+        assert_eq!(mask.insets(), [44, 0, 0, 0], "the panel's room");
         assert_eq!((mask.width(), mask.height()), (1280, 720));
         let mut seen: Vec<_> = mask.iter_rects().map(|r| (r.x, r.y, r.w, r.h)).collect();
         seen.sort_unstable();
