@@ -857,6 +857,8 @@ fn sound_as_left(state: &UiState) -> Vec<WindowAction> {
 
 /// How many names of a server's list of applications are taken.
 const MOST_APPS: usize = 4_096;
+/// How many media players to pick from are, of which a session has a few.
+const MOST_PLAYERS: usize = 64;
 /// How many of its jobs are, the newest where there are more.
 const MOST_JOBS: usize = 256;
 /// How many pictures of a SealSkin server are fetched at once, and how many of a list at most.
@@ -2756,6 +2758,7 @@ impl FrontController {
                             label: word("name")?.to_owned(),
                         })
                     })
+                    .take(MOST_PLAYERS)
                     .collect();
                 true
             }
@@ -6071,6 +6074,12 @@ mod tests {
         let prompts = &front.ui.state.file_prompts;
         assert_eq!(prompts.len(), MOST_PROMPTS);
         assert_ne!(prompts[0].id, prompts[1].id, "each asks once");
+
+        let players: Vec<Value> = (0..50_000)
+            .map(|n| json!({"id": format!("p{n}"), "name": "Player"}))
+            .collect();
+        front.hear(&json!({"type": "media_player", "players": players}));
+        assert_eq!(front.ui.state.media_players.len(), MOST_PLAYERS);
 
         for round in 0..3 {
             let names: Vec<String> = (0..50_000).map(|n| format!("app{round}-{n}")).collect();

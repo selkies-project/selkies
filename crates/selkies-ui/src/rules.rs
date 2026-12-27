@@ -49,6 +49,9 @@ pub const RESOLUTIONS: &[&str] = &[
 /// The longest side a desktop is set to by hand, in pixels.
 const LARGEST_SIDE: u32 = 16_384;
 
+/// How many words of a server's list a setting is picked from, several times what any has.
+const MOST_CHOICES: usize = 64;
+
 /// The codecs a webcam is sent in.
 const WEBCAM_ENCODERS: &[&str] = &["auto", "h264", "h265", "vp8", "vp9", "av1", "mjpeg"];
 
@@ -529,6 +532,7 @@ impl UiState {
                     .map(str::to_owned)
                     .or_else(|| v.as_u64().map(|n| n.to_string()))
             })
+            .take(MOST_CHOICES)
             .collect();
         if !words.is_empty() {
             return words;

@@ -775,6 +775,19 @@ fn an_address_longer_than_a_line_is_asked_about_to_its_end() {
 }
 
 #[test]
+fn a_servers_words_for_a_setting_have_an_end() {
+    let mut ui = open(UiShellId::Aura, ViewportPreset::Desktop720p.metrics());
+    let words = (0..50_000).map(|n| json!(format!("coder{n}"))).collect();
+    let held = ServerSettingState {
+        value: json!("coder0"),
+        allowed: Some(words),
+        ..Default::default()
+    };
+    ui.state.settings.set_server_setting("encoder", held);
+    assert_eq!(ui.state.choices("encoder").len(), 64);
+}
+
+#[test]
 fn a_question_takes_the_place_of_an_open_list() {
     let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop720p.metrics());
     ui.state.modal = ModalKind::Apps;
