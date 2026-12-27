@@ -472,13 +472,15 @@ fn expire_save(id: &str) {
 }
 
 /// How much longer a save's folder is kept: [`ANSWER_TIMEOUT`] from the last write to a file in it,
-/// so that a download may take as long as it does. No longer where nothing is there.
+/// so that a download may take as long as it does. No longer where nothing is there. A time ahead of
+/// the clock counts as one as far behind it: a file may bring a date of its own.
 fn kept(folder: &Path) -> Duration {
     let files = folder.read_dir().into_iter().flatten().flatten();
     let written = files.filter_map(|file| file.metadata().ok()?.modified().ok());
-    written.max().map_or(Duration::ZERO, |last| {
-        ANSWER_TIMEOUT.saturating_sub(last.elapsed().unwrap_or_default())
-    })
+    let since = written.map(|at| at.elapsed().unwrap_or_else(|ahead| ahead.duration()));
+    since
+        .min()
+        .map_or(Duration::ZERO, |since| ANSWER_TIMEOUT.saturating_sub(since))
 }
 
 /// Announce a dialog: its id, the receiver its answer arrives on, and the runtime that waits for
@@ -989,19 +991,23 @@ mod tests {
         let folder = dir.path();
         assert_eq!(kept(folder), Duration::ZERO, "nothing was written");
         let minutes = |n: u64| Duration::from_secs(n * 60);
-        let write = |name: &str, ago: Duration| {
+        let write = |name: &str, when: std::time::SystemTime| {
             let file = std::fs::File::create(folder.join(name)).unwrap();
-            let when = std::time::SystemTime::now() - ago;
             file.set_modified(when).unwrap();
         };
-        write("film.mkv", minutes(20));
+        let now = std::time::SystemTime::now();
+        write("film.mkv", now - minutes(20));
         assert_eq!(kept(folder), Duration::ZERO, "nor in the last minutes");
-        write("film.mkv.part", minutes(5));
-        let left = kept(folder);
-        assert!(
-            left <= minutes(10) && left > minutes(9),
-            "a download goes on beside the empty file: {left:?}"
-        );
+        write("film.mkv", now + minutes(20));
+        assert_eq!(kept(folder), Duration::ZERO, "its date is its own");
+        for (part, when) in [("behind", now - minutes(5)), ("ahead", now + minutes(5))] {
+            write("film.mkv.part", when);
+            let left = kept(folder);
+            assert!(
+                left <= minutes(11) && left > minutes(9),
+                "a download goes on beside the empty file, its clock {part}: {left:?}"
+            );
+        }
         assert_eq!(kept(&folder.join("taken")), Duration::ZERO);
     }
 
