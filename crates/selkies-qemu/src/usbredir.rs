@@ -853,4 +853,47 @@ mod tests {
         assert_eq!(qemu.read(&mut [0; 8]).await.unwrap(), 0);
         camera.abort();
     }
+
+    /// Packets of every type with any body, as a guest's USB driver can have QEMU send.
+    #[test]
+    fn no_packets_of_a_guest_panic_or_have_the_answers_grow() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % below
+        };
+        const KINDS: [u32; 10] = [
+            RESET,
+            SET_CONFIGURATION,
+            GET_CONFIGURATION,
+            SET_ALT_SETTING,
+            GET_ALT_SETTING,
+            CANCEL_DATA_PACKET,
+            CONTROL_PACKET,
+            BULK_PACKET,
+            CONTROL_PACKET,
+            99,
+        ];
+        for _ in 0..500 {
+            let mut camera = Camera::new(FORMAT);
+            camera.receive(&hello(u32::MAX)).unwrap();
+            for _ in 0..200 {
+                let mut body = vec![0; random(48)];
+                for byte in &mut body {
+                    *byte = [0, 1, 2, 0x21, 0x80, 0x81, 0xA1, 0xFF][random(8)];
+                }
+                let kind = KINDS[random(KINDS.len())];
+                let packet = packet(kind, random(4) as u64, &body);
+                camera.output.clear();
+                assert_eq!(camera.receive(&packet), Ok(packet.len()));
+                if random(4) == 0 {
+                    camera.show(vec![7; random(60_000)]);
+                }
+                assert!(camera.pending.len() <= MAX_PENDING);
+                assert!(camera.output.len() <= 256 * 1024);
+            }
+        }
+    }
 }

@@ -1153,4 +1153,65 @@ mod tests {
         let both = vec![2, 0, 900, 1500, 32, 0, 0, 600, 800, 32, 1500, 0];
         assert_eq!(hears([(1500, 900), (800, 600)]), (kind::SCREENS, both));
     }
+
+    /// A guest that writes anything at all: messages of the types an agent has, with damage.
+    #[test]
+    fn no_stream_of_a_guest_panics_or_has_much_kept_for_it() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % below
+        };
+        const NUMBERS: [u32; 9] = [
+            0,
+            1,
+            2,
+            3,
+            5,
+            0x7fff_ffff,
+            0x8000_0000,
+            u32::MAX,
+            0x0001_0100,
+        ];
+        for round in 0..3000 {
+            let guest = [LINUX, WINDOWS, Capabilities(u32::MAX), Capabilities(0)][round % 4];
+            let mut peer = with(guest);
+            peer.copied(Some(text("the host's\r\n")));
+            let _ = peer.start_file("dir/file", 100);
+            let mut stream = Vec::new();
+            for _ in 0..random(12) {
+                let kind = u32::try_from(random(16)).unwrap();
+                let fields: Vec<u8> = (0..random(6))
+                    .flat_map(|_| NUMBERS[random(NUMBERS.len())].to_le_bytes())
+                    .collect();
+                let mut writer = Writer::default();
+                writer.push(kind, &fields, Bytes::from(vec![0xC3; random(40)]));
+                writer.write(&mut stream, usize::MAX);
+            }
+            for _ in 0..random(4) {
+                let at = random(stream.len().max(1));
+                if let Some(byte) = stream.get_mut(at) {
+                    *byte = u8::try_from(random(256)).unwrap();
+                }
+            }
+            let mut input = stream.as_slice();
+            while !input.is_empty() {
+                let (piece, rest) = input.split_at((1 + random(64)).min(input.len()));
+                input = rest;
+                let Ok(events) = peer.receive(piece) else {
+                    break;
+                };
+                assert!(events.len() <= 64);
+                if let Some(wanted) = peer.wants() {
+                    let some = usize::try_from(wanted).unwrap().min(7);
+                    peer.file_data(vec![1; some].into());
+                }
+            }
+            assert!(peer.reader.held() <= stream.len());
+            assert!(peer.writer.len() <= 64, "{} messages", peer.writer.len());
+            heard(&mut peer);
+        }
+    }
 }
