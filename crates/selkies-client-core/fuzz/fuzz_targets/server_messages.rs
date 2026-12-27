@@ -48,6 +48,13 @@ mod decode {
     #[error("a format")]
     pub struct StreamFormat;
 }
+mod reach {
+    #[derive(Clone, Copy, Debug, Default)]
+    pub enum Reach {
+        #[default]
+        Anywhere,
+    }
+}
 mod ws {
     pub(crate) use super::protocol;
 }
