@@ -13,8 +13,8 @@
 //! free to be drawn into and no frame waits behind an older one; the newest is held until the
 //! next replaces it, and the areas the ones between changed are kept with it.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -43,6 +43,10 @@ use crate::capturer::{Area, Capturer, Facts, Lost, Payload, Picture};
 
 /// Textures of the pool: the one the encoder reads, the one on its way, and one to draw into.
 const FRAMES: i32 = 3;
+
+/// The monitor's item made last, kept until there is another one: the system's capture service ends
+/// with the last of all, and may answer who asks for one at that moment only after two minutes.
+static KEPT: Mutex<Option<GraphicsCaptureItem>> = Mutex::new(None);
 
 /// How long the system may take to say whether a capture goes without its yellow border.
 const BORDER_ANSWER: Duration = Duration::from_millis(500);
@@ -146,6 +150,11 @@ impl Wgc {
                 // SAFETY: a handle no monitor has any more is refused.
                 .and_then(|interop| unsafe { interop.CreateForMonitor(monitor.handle) })
                 .map_err(said("the monitor's capture item"))?;
+        let before = KEPT.lock().unwrap().replace(item.clone());
+        if before.is_none() {
+            // SAFETY: COM stays up for the life of the process, as the item kept needs it.
+            let _ = unsafe { CoIncrementMTAUsage() };
+        }
         let size = item.Size().map_err(said("the monitor's size"))?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
