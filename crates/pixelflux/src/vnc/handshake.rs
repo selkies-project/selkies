@@ -12,13 +12,14 @@
 //! certificate is taken first where the server offers it, since it is the one type that protects
 //! what follows: TLS, whose server proves who it is, and within it no authentication, a user name
 //! and its password, or VNC authentication. VeNCrypt without a certificate encrypts for whoever
-//! answers, so it is not taken; such a server is asked for its other types on a connection of
-//! their own ([`Failure::Anonymous`]). Those are no authentication, or VNC authentication with the
-//! password of the settings, which encrypts a challenge with DES under the password's first eight
-//! bytes and protects neither the password from a patient listener nor anything sent after it: it
-//! is what servers have, and a connection that leaves the machine belongs in a tunnel. Each time
-//! the password is answered so the operator is told ([`Stream::exposes`]). Tight's security type is
-//! a list of these two under other numbers, taken from a server that has them nowhere else.
+//! answers, so it is not taken; such a server is asked for its other types, on the same connection
+//! where VeNCrypt's list has them too, and otherwise on one of their own ([`Failure::Anonymous`]).
+//! Those are no authentication, or VNC authentication with the password of the settings, which
+//! encrypts a challenge with DES under the password's first eight bytes and protects neither the
+//! password from a patient listener nor anything sent after it: it is what servers have, and a
+//! connection that leaves the machine belongs in a tunnel. Each time the password is answered so
+//! the operator is told ([`Stream::exposes`]). Tight's security type is a list of these two under
+//! other numbers, taken from a server that has them nowhere else.
 //!
 //! What a server offers is said in the clear, so whoever sits between can leave VeNCrypt out of it.
 //! Where the settings or an earlier session show that the server encrypts, only an encrypted
@@ -79,6 +80,9 @@ pub trait Stream: Read + Write {
     fn encrypted(&self) -> bool {
         false
     }
+
+    /// The server's VeNCrypt shows no certificate, and a type without encryption is taken instead.
+    fn stays_clear(&self) {}
 
     /// The password is answered next as `how`, and the connection is not encrypted.
     fn exposes(&self, _how: Proof) {}
@@ -387,6 +391,13 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
         return Err(no_password());
     } else if has(X509_PLAIN) {
         return Err(no_login());
+    } else if with.encrypted.is_none()
+        && let Some((kind, proof)) = in_the_clear(&kinds, with)
+    {
+        stream.stays_clear();
+        // It starts at once, without a word on its encryption.
+        send(stream, &kind.to_be_bytes())?;
+        return Ok(proof);
     } else {
         return Err(Failure::Anonymous);
     };
@@ -398,6 +409,19 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     }
     stream.encrypt()?;
     Ok(proof)
+}
+
+/// The type without encryption a server lists among VeNCrypt's own, as TigerVNC lists all it has.
+/// Taken there it spares a second connection, which that server counts as another failed login.
+fn in_the_clear(kinds: &[u32], with: &Credentials) -> Option<(u32, Proof)> {
+    let has = |kind: u8| kinds.contains(&kind.into());
+    if has(NONE) {
+        Some((NONE.into(), Proof::None))
+    } else if has(VNC_AUTHENTICATION) && !with.password.is_empty() {
+        Some((VNC_AUTHENTICATION.into(), Proof::Challenge))
+    } else {
+        None
+    }
 }
 
 /// Settle Tight's tunnel, of which there is none, and its way to prove who the client is.
@@ -542,11 +566,17 @@ mod tests {
         clear: Option<usize>,
         /// How often the password was about to be answered in the clear.
         exposed: std::cell::Cell<usize>,
+        /// How often VeNCrypt was left for a type without encryption.
+        stayed_clear: std::cell::Cell<usize>,
     }
 
     impl Stream for Script<'_> {
         fn encrypted(&self) -> bool {
             self.clear.is_some()
+        }
+
+        fn stays_clear(&self) {
+            self.stayed_clear.set(self.stayed_clear.get() + 1);
         }
 
         fn exposes(&self, _: Proof) {
@@ -675,6 +705,33 @@ mod tests {
         assert_eq!(heard.len(), 12, "the version alone");
     }
 
+    #[test]
+    fn a_login_without_encryption_is_taken_where_vencrypt_lists_it() {
+        let init = init();
+        let picked = |kind: u32| [&[VENCRYPT, 0, 2][..], &kind.to_be_bytes()].concat();
+        let password = with("", "pw");
+        let (opened, heard, clear) =
+            shake_encrypted(&[258, 2], &[&CHALLENGE, OK, &init], &password);
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!((&heard[..7], clear), (&picked(2)[..], None));
+        assert_eq!(heard[7..23], response("pw", CHALLENGE));
+
+        let (opened, heard, _) = shake_encrypted(&[257, 1], &[OK, &init], &password);
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!(heard, [picked(1), vec![1]].concat());
+
+        // Not where the connection has to be encrypted, and not without a password for it.
+        let demanding = Credentials {
+            encrypted: Some(Demand::Certificate),
+            ..password
+        };
+        for credentials in [demanding, with("", "")] {
+            let (opened, heard, _) = shake_encrypted(&[258, 2], &[], &credentials);
+            assert_eq!(opened, Err(Failure::Anonymous));
+            assert_eq!(heard, [VENCRYPT, 0, 2]);
+        }
+    }
+
     /// A server that has VeNCrypt, and someone between who leaves it out of the list, or says it is of
     /// a version without certificates.
     #[test]
@@ -732,6 +789,26 @@ mod tests {
         };
         assert!(open(&mut script, &with("", "pw")).is_ok());
         assert_eq!(script.exposed.get(), 0);
+    }
+
+    #[test]
+    fn a_connection_left_in_the_clear_is_told_with_and_without_a_password() {
+        let shake = |kinds: [u8; 5], rest: &[&[u8]]| {
+            let says = [b"RFB 003.008\n\x01\x13\0\x02\0", &kinds[..], &rest.concat()].concat();
+            let mut script = Script {
+                says: &says,
+                tls: true,
+                ..Script::default()
+            };
+            assert!(open(&mut script, &with("", "pw")).is_ok());
+            (script.stayed_clear.get(), script.exposed.get())
+        };
+        let init = init();
+        assert_eq!(shake([1, 0, 0, 0, NONE], &[OK, &init]), (1, 0));
+        let answered = [&CHALLENGE[..], OK, &init];
+        assert_eq!(shake([1, 0, 0, 0, VNC_AUTHENTICATION], &answered), (1, 1));
+        let encrypted = [&[1u8][..], &CHALLENGE, OK, &init];
+        assert_eq!(shake([1, 0, 0, 1, 5], &encrypted), (0, 0));
     }
 
     #[test]
