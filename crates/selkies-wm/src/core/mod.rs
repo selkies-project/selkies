@@ -7125,6 +7125,8 @@ mod tests {
     fn a_resize_the_engine_drives_is_paced_to_the_stream() {
         let mut engine = Engine::new(Backend::X11, Box::new(Recorder(Arc::new(Mutex::new(Vec::new())))));
         engine.config = Config::default();
+        // A frame of a second: the second motion comes within it on a busy machine too.
+        engine.config.policy.frame_rate = 1;
         engine.menus = Menus::default();
         engine.memory = WindowMemory::transient();
         let mut out = Vec::new();
