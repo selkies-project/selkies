@@ -16,5 +16,5 @@ Adapt `form.yml` to the site: the cluster, and in `selkies_command` how the node
 finds Selkies (`selkies session`, from Selkies 2.1.0, out of a native package or
 a module, `<AppImage> session`, or `apptainer exec --nv <image> selkies
 session`); `submit.yml.erb` takes what the scheduler needs beyond the hours and
-the queue. The node needs a desktop, Xvfb for the X11 backend, and `curl`; the
-portal's `host_regex` has to admit it, as for every interactive app.
+the queue. The node needs a desktop and `curl`; the native package and the AppImage bring
+their own Xvfb for the X11 backend. The portal's `host_regex` has to admit it, as for every interactive app.

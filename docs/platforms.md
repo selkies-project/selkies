@@ -136,8 +136,8 @@ their own desktop. The environment the server starts in chooses the rest:
 `XDG_CURRENT_DESKTOP` the desktop, `SELKIES_WAYLAND` the backend. The host
 brings what the wheel leaves to it, the desktop: the wheel is the release
 bundle repackaged, so it carries its own X servers, `xkbcomp`, PulseAudio and
-dbus-daemon, and the `selkies` executable needs only the host's C and C++
-runtimes, opening libgbm and the GPU's own libraries where the host has them.
+dbus-daemon, and the `selkies` executable needs only the host's C library and
+`libgcc`, opening libgbm and the GPU's own libraries where the host has them.
 
 ## Coder
 
