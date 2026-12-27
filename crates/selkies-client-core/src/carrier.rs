@@ -215,7 +215,7 @@ struct Current {
 /// What is opened beside the connection in use.
 enum Beside {
     /// A session whose path has shown that it holds, or none.
-    Trial(Option<wt::Session>),
+    Trial(Option<Box<wt::Session>>),
     Opened(Option<Open>),
 }
 
@@ -319,7 +319,7 @@ impl Opener {
         let Some(http) = &self.http else {
             return (None, Outcome::None);
         };
-        let (session, outcome) = wt::open(http, &self.config.endpoint, false).await;
+        let (session, outcome) = wt::open(http, &self.config, false).await;
         let Some(session) = session else {
             return (None, outcome);
         };
@@ -355,7 +355,7 @@ impl Opener {
         if outcome == Outcome::Unreached
             && let Some(http) = &self.http
         {
-            let (session, why) = wt::open(http, &self.config.endpoint, false).await;
+            let (session, why) = wt::open(http, &self.config, false).await;
             if let Some(session) = session {
                 return self.over(session).await;
             }
@@ -772,7 +772,7 @@ impl Supervisor {
             beside = opened(&mut self.beside) => {
                 self.beside = None;
                 match beside {
-                    Beside::Trial(Some(session)) => self.take(session).await,
+                    Beside::Trial(Some(session)) => self.take(*session).await,
                     Beside::Opened(Some(open)) => self.go_over(open).await,
                     Beside::Trial(None) => self.plan_trial(),
                     Beside::Opened(None) => {
@@ -791,7 +791,7 @@ impl Supervisor {
                     let Some(http) = &opener.http else {
                         return Beside::Trial(None);
                     };
-                    Beside::Trial(wt::open(http, &opener.config.endpoint, true).await.0)
+                    Beside::Trial(wt::open(http, &opener.config, true).await.0.map(Box::new))
                 }));
             }
             () = at(self.leaving.as_ref().map(|(_, until)| *until)) => {

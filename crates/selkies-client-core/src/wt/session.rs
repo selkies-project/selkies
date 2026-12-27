@@ -29,6 +29,7 @@ use web_transport_proto::{
 };
 
 use super::Offer;
+use super::line::Line;
 use super::reader::Reader;
 use crate::link::{CameraWay, Link, LinkError};
 use crate::tls::{aws_lc_provider, normalize_sha256_pin, sha256_fingerprint};
@@ -199,6 +200,7 @@ fn goodbye(code: u32) -> Bytes {
 pub(super) struct Held {
     _endpoint: Endpoint,
     _settings: (SendStream, RecvStream),
+    _line: Option<Line>,
 }
 
 /// An open session of which the server knows no client yet.
@@ -295,9 +297,17 @@ impl Session {
             held: Held {
                 _endpoint: endpoint,
                 _settings: (ours, theirs),
+                _line: None,
             },
             id,
         })
+    }
+
+    /// Keep `line` for as long as the session's reader runs.
+    #[must_use]
+    pub(super) fn with(mut self, line: Line) -> Session {
+        self.held._line = Some(line);
+        self
     }
 
     /// `payload` as a datagram of the session, behind the quarter of its stream id.

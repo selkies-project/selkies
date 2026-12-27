@@ -11,10 +11,12 @@
 //! ticket, and the hashes of the certificate it will present there. That certificate is trusted for
 //! being named by the answer and for nothing else, so the answer has to have come over a connection
 //! whose own certificate was verified or pinned ([`can_ask`]). [`Session::open`] connects, and
-//! [`Session::begin`] makes a [`Link`] of it.
+//! [`Session::begin`] makes a [`Link`] of it. [`line`] is what the server learns by that this program
+//! was killed.
 
 pub mod session;
 
+mod line;
 mod reader;
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -27,7 +29,7 @@ use url::{Host, Url};
 
 use crate::http::SelkiesHttpClient;
 use crate::link::Link;
-use crate::types::Result;
+use crate::types::{ClientConfig, Result};
 pub use session::Session;
 
 /// How long the server has for its offer.
@@ -98,9 +100,10 @@ pub async fn offer(http: &SelkiesHttpClient, endpoint: &str) -> Result<Option<Of
 /// sent on it. The server knows nothing of a client until [`Session::begin`].
 pub async fn open(
     http: &SelkiesHttpClient,
-    endpoint: &str,
+    config: &ClientConfig,
     trial: bool,
 ) -> (Option<Session>, Outcome) {
+    let endpoint = &config.endpoint;
     if !can_ask(endpoint) {
         return (None, Outcome::None);
     }
@@ -125,9 +128,10 @@ pub async fn open(
         Err(_) => return (None, Outcome::Unreached),
     };
     let patience = PATIENCE + (asked.elapsed() * 6).min(PATIENCE);
+    let line = line::Line::keep(config, &offer.ticket);
     let session = match tokio::time::timeout(patience, Session::open(http.base_url(), &offer)).await
     {
-        Ok(Ok(session)) => session,
+        Ok(Ok(session)) => session.with(line),
         Ok(Err(e)) => {
             log::debug!("no WebTransport session: {e}");
             return (None, Outcome::Blocked);
@@ -142,8 +146,8 @@ pub async fn open(
 }
 
 /// Ask for a session and make a link of it.
-pub async fn link(http: &SelkiesHttpClient, endpoint: &str) -> (Option<Link>, Outcome) {
-    let (session, outcome) = open(http, endpoint, false).await;
+pub async fn link(http: &SelkiesHttpClient, config: &ClientConfig) -> (Option<Link>, Outcome) {
+    let (session, outcome) = open(http, config, false).await;
     let Some(session) = session else {
         return (None, outcome);
     };

@@ -462,7 +462,7 @@ async fn only_a_controller_picks_its_role() {
     ] {
         let offer = served.offered(role, query).await;
         let ticket = offer["ticket"].as_str().unwrap();
-        let claim = served.wt.tickets.take(ticket, Instant::now()).unwrap();
+        let (claim, _) = served.wt.tickets.take(ticket, Instant::now()).unwrap();
         assert_eq!(claim.role, expected, "{role:?} asking {query:?}");
     }
 }

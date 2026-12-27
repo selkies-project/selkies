@@ -50,6 +50,7 @@
             early.session = fetch(page, { method: 'POST', cache: 'no-store' }).then(function (r) { return r.status === 200 ? r.json() : null; }).then(function (o) {
               if (!o || !o.ticket) return null;
               early.at = performance.now();
+              early.ticket = o.ticket;
               var session = new WebTransport('https://' + (o.port ? page.hostname + ':' + o.port : page.host) + '/' + o.ticket, {
                 serverCertificateHashes: o.hashes.map(function (h) {
                   return { algorithm: 'sha-256', value: Uint8Array.from(h.match(/../g), function (b) { return Number.parseInt(b, 16); }) };

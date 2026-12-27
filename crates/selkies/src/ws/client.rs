@@ -273,6 +273,11 @@ pub trait SocketLink: Send + Sync {
     fn bulk_taken(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
+
+    /// When a cut peer left (`ws::now`), where the link knew of it only a while after.
+    fn cut_at(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// A TCP socket's kernel view, by its descriptor. The descriptor stays valid for as long as
@@ -749,6 +754,11 @@ impl Client {
 
     pub fn close_code(&self) -> Option<u16> {
         *self.close_code.lock()
+    }
+
+    /// When a cut peer left: now, or as its link says.
+    pub fn cut_at(&self) -> f64 {
+        self.link.cut_at().unwrap_or_else(now)
     }
 
     /// Bytes this socket still owes the network: what waits in the outbox and what the kernel

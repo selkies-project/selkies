@@ -25,6 +25,18 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
   console.log(`${ok ? 'PASS' : 'FAIL'}  [webtransport-socket] ${label}  ${JSON.stringify(detail)}`);
 }
 
+/** The lines opened beside the sessions: where each goes, what it names, and whether it was closed. */
+const lines: { url: string; protocols: string; closed: boolean }[] = [];
+class LineSocket {
+  _line: { url: string; protocols: string; closed: boolean };
+  constructor(url: string, protocols: string[]) {
+    this._line = { url, protocols: protocols.join(), closed: false };
+    lines.push(this._line);
+  }
+  close(): void { this._line.closed = true; }
+}
+Object.assign(globalThis, { WebSocket: LineSocket });
+
 const TEXT = 1, PING = 3;
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 const buffer = (id: number): ArrayBuffer => new Uint8Array([id]).buffer;
@@ -199,6 +211,12 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
     await RESOLVED();
     return { session, closes, silences };
   };
+  const lined = await start();
+  const line = lines[lines.length - 1];
+  check('a session has a line that names its ticket', line.url === 'wss://desk.example/api/webtransport/line' && line.protocols === 'selkies,selkies.line.t', line);
+  const kept = !line.closed;
+  lined.session._fail();
+  check('kept for as long as it stands', kept && line.closed, line);
   const pings = (): number => datagrams.filter((first) => first === 0x0B).length;
 
   const still = await start();
@@ -290,7 +308,9 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
     return [outcome, before, streams];
   };
   const holding = await tried(8);
+  const linedNow = lines.length;
   const failing = await tried(3);
+  check('and one given up has no line', lines.length === linedNow, lines.length - linedNow);
   check('a trial opens nothing of its own until it is begun', holding.join() === 'opened,0,1', holding);
   check('and is given up where few of its pings are answered', failing.join() === 'blocked,0,0', failing);
 
@@ -300,7 +320,7 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
   const begun = async (kind: typeof Session): Promise<string> => {
     let asks = 0;
     Object.assign(globalThis, { WebTransport: kind });
-    const early = { at: performance.now(), session: Promise.resolve(new WebTransport('https://desk.example/t')) };
+    const early = { at: performance.now(), ticket: 'early', session: Promise.resolve(new WebTransport('https://desk.example/t')) };
     Object.assign(globalThis, { WebTransport: Session, fetch: () => { asks++; return offered(); } });
     return `${(await openWebTransport('https://desk.example/api/webtransport', {}, 1000, false, early)).outcome},${asks}`;
   };
@@ -311,6 +331,7 @@ function framed(kind: number, mark: number, payload: Uint8Array): Uint8Array {
   Reflect.deleteProperty(AbortSignal, 'timeout');
   const without = await outcome(offered, Session);
   if (timeout) Object.defineProperty(AbortSignal, 'timeout', timeout);
+  check('one begun early has its line by its own ticket', lines.some((l) => l.protocols.endsWith('.early')));
   check('a browser without AbortSignal.timeout gets its session', without === 'opened', without);
 }
 

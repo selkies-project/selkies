@@ -814,6 +814,20 @@ pub(crate) async fn open_socket(
     config: &ClientConfig,
     route: &str,
 ) -> Result<(Socket, Arc<LastByte>)> {
+    match &config.auth {
+        AuthConfig::Token { token } if !token.is_empty() => {
+            open_socket_as(config, route, &token_protocol(token)).await
+        }
+        _ => open_socket_as(config, route, SELKIES_SUBPROTOCOL).await,
+    }
+}
+
+/// [`open_socket`] with `protocols` for the subprotocols, a session token none of its own accord.
+pub(crate) async fn open_socket_as(
+    config: &ClientConfig,
+    route: &str,
+    protocols: &str,
+) -> Result<(Socket, Arc<LastByte>)> {
     let mut normalized = normalize_ws_endpoint(&config.endpoint)?;
     if route != SOCKET_ROUTE {
         normalized.uri = normalized.uri.replacen(SOCKET_ROUTE, route, 1);
@@ -828,11 +842,7 @@ pub(crate) async fn open_socket(
         Connector::Plain
     };
 
-    let protocol = match &config.auth {
-        AuthConfig::Token { token } if !token.is_empty() => token_protocol(token),
-        _ => SELKIES_SUBPROTOCOL.to_owned(),
-    };
-    let protocol = HeaderValue::from_str(&protocol)
+    let protocol = HeaderValue::from_str(protocols)
         .map_err(|e| ClientCoreError::Auth(format!("invalid session token: {e}")))?;
     let mut builder = ClientBuilder::new()
         .uri(&normalized.uri)

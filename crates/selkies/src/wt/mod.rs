@@ -18,12 +18,15 @@
 //! found. The page then opens a session at `https://<host>:<port>/<ticket>`, and the socket loop
 //! runs on it as on a WebSocket ([`crate::ws::handler::run_link`]), the session token looked up
 //! again. Everywhere else, and wherever UDP does not get through, the page opens the WebSocket.
+//! Beside the session a client keeps a line, by whose end the server learns of one that was killed
+//! (`line`).
 //!
 //! UDP is bound on the addresses of the HTTP listener and, unless `webtransport_port` names
 //! another, on its port, so one port number serves both.
 
 pub mod cert;
 pub mod congestion;
+pub mod line;
 pub mod link;
 pub mod session;
 pub mod ticket;
@@ -74,9 +77,8 @@ const PAGE_BI_STREAMS: u32 = 2;
 const STRANGER_WINDOW: u32 = 64 * 1024;
 const PAGE_WINDOW: u32 = 4 * 1024 * 1024;
 const PAGE_DATAGRAMS: usize = 64 * 1024;
-/// A peer silent for this long is gone, and how often it is asked. A browser that ends without a
-/// word is told of by nothing else: where TCP's host closes the socket for it, QUIC's says
-/// nothing, and until then the display stays its own. As long as a socket may take nothing
+/// A peer silent for this long is gone, and how often it is asked. A client that ends without a
+/// word and kept no line (`line`) is told of by nothing else. As long as a socket may take nothing
 /// (`ws::client::SEND_STALL_SECONDS`).
 const IDLE: Duration = Duration::from_secs(10);
 const KEEP_ALIVE: Duration = Duration::from_secs(2);
@@ -118,9 +120,12 @@ pub enum ServeError {
     Bind(SocketAddr, std::io::Error),
 }
 
-/// The route a page asks for a session on.
+/// The route a page asks for a session on, and the one it keeps its line on, for which the ticket
+/// stands.
 pub fn routes() -> Routes<Arc<WebTransport>> {
-    Routes::new().post("/api/webtransport", Access::Viewer, offer)
+    Routes::new()
+        .post("/api/webtransport", Access::Viewer, offer)
+        .get("/api/webtransport/line", Access::Socket, line::open)
 }
 
 /// `POST /api/webtransport`: 204 where no session can be had, which leaves the page its
@@ -372,8 +377,8 @@ impl WebTransport {
         let claim = self
             .tickets
             .take(request.path.trim_start_matches('/'), Instant::now())
-            .filter(|claim| request.origin.as_ref() == Some(&claim.origin));
-        let Some(claim) = claim else {
+            .filter(|(claim, _)| request.origin.as_ref() == Some(&claim.origin));
+        let Some((claim, line)) = claim else {
             debug!(target: "ws", "WebTransport session of {remote} refused: no ticket of its page.");
             request
                 .refuse(web_transport_proto::http::StatusCode::FORBIDDEN)
@@ -383,11 +388,12 @@ impl WebTransport {
         let opening = tokio::time::timeout(HANDSHAKE_TIME, async {
             let session = request.accept().await.ok()?;
             let conn = session.conn.clone();
+            let ping = link::ping(&session);
             conn.set_receive_window(PAGE_WINDOW.into());
-            let ends = link::open(session, path).await.ok()?;
-            Some((conn, ends))
+            let ends = link::open(session, path, line.clone()).await.ok()?;
+            Some((conn, ping, ends))
         });
-        let Ok(Some((conn, (sink, stream, path, tried)))) = opening.await else {
+        let Ok(Some((conn, ping, (sink, stream, path, tried)))) = opening.await else {
             debug!(target: "ws", "WebTransport session of {remote} opened no control stream.");
             return;
         };
@@ -401,7 +407,9 @@ impl WebTransport {
             tried,
         };
         let service = self.service.clone();
+        let watched = tokio::spawn(line::watch(conn.clone(), line, ping));
         let dead = run_link(service, sink, stream, Box::new(path), remote, who).await;
+        watched.abort();
         link::finish(&conn, dead).await;
     }
 }

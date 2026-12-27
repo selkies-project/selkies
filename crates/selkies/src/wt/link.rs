@@ -55,6 +55,7 @@ use crate::wt::congestion::Path;
 use crate::wt::frame::{
     FrameError, Framed, Kind, LANE_BULK, LANE_LOOSE, Reader, again, header, lane_header,
 };
+use crate::wt::line::Line;
 use crate::wt::repair::{Head, PLACE_AT, SHARD_HEADER, Spare, shards};
 use crate::wt::session::{NO_ERROR, Prefixes, Session, datagram, is_session_bi, is_session_uni};
 
@@ -170,6 +171,7 @@ impl Lane {
 pub struct PathLink {
     lane: Arc<Lane>,
     path: Arc<Path>,
+    line: Arc<Line>,
 }
 
 impl SocketLink for PathLink {
@@ -205,6 +207,10 @@ impl SocketLink for PathLink {
 
     fn bulk_taken(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.lane.done.notified())
+    }
+
+    fn cut_at(&self) -> Option<f64> {
+        self.line.cut_at()
     }
 }
 
@@ -770,7 +776,7 @@ async fn run_reader(
     path: Arc<Path>,
 ) {
     let conn = session.conn.clone();
-    let here = datagram(&session.prefixes().datagram, &[OPCODE_HERE]);
+    let here = ping(&session);
     let mut streams = tokio::task::JoinSet::new();
     // HTTP/3's own streams, which have to stay open for as long as the connection does.
     let mut own = Vec::new();
@@ -879,14 +885,20 @@ async fn run_reader(
     conn.closed().await;
 }
 
+/// A ping of the path of `session`, and the answer to one.
+pub fn ping(session: &Session) -> Bytes {
+    datagram(&session.prefixes().datagram, &[OPCODE_HERE])
+}
+
 /// The data plane's ends of `session`, once the page opened its control stream, and whether it
 /// tried the path before that.
 pub async fn open(
     session: Session,
     path: Arc<Path>,
+    line: Arc<Line>,
 ) -> Result<(Out, In, PathLink, bool), LinkError> {
     let conn = session.conn.clone();
-    let here = datagram(&session.prefixes().datagram, &[OPCODE_HERE]);
+    let here = ping(&session);
     // A page may try the path before it takes the session: its pings are answered, and nothing
     // else is known of it until its control stream comes.
     let mut tried = false;
@@ -976,7 +988,7 @@ pub async fn open(
     Ok((
         Box::pin(out),
         Box::pin(messages),
-        PathLink { lane, path },
+        PathLink { lane, path, line },
         tried,
     ))
 }
@@ -1091,6 +1103,7 @@ mod tests {
         let link = PathLink {
             lane: lane.clone(),
             path: Arc::default(),
+            line: Arc::default(),
         };
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
         for (pending, front, takes) in [

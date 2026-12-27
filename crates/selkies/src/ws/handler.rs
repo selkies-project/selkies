@@ -1788,10 +1788,16 @@ impl Connection {
                 .unwrap_or_else(|| "None".into());
             info!(target: "ws", "Client for '{display_id}' disconnected (code {code}). Deferring display teardown by {:.0}s for a possible reconnect.",
                 service.timings.reconnect_grace_s);
+            let left_at = if close_code == Some(1006) {
+                self.client.cut_at()
+            } else {
+                now()
+            };
             tokio::spawn(teardown_if_unclaimed(
                 service.clone(),
                 display_id,
                 id,
+                left_at,
                 hold_input,
             ));
         } else {
@@ -1827,20 +1833,23 @@ impl Connection {
     }
 }
 
-/// The reconnect grace of a display whose socket left: claimed by a new connection, nothing
+/// The reconnect grace of a display whose socket left at `left_at`: claimed by a new connection, nothing
 /// happens; a connection newer than the disconnect still in its handshake extends the wait;
 /// then the oldest page beside it is promoted, and only with nobody left does the entry go.
 pub(crate) async fn teardown_if_unclaimed(
     service: Arc<WsService>,
     display_id: String,
     dead: ClientId,
+    left_at: f64,
     held: bool,
 ) {
-    let mut disconnect_ts = now();
+    let mut disconnect_ts = left_at;
+    let mut wait = service.timings.reconnect_grace_s - (now() - left_at);
     let mut deadline = disconnect_ts + GRACE_EXTENDED_S;
     let claimed = |service: &WsService| !service.reg.lock().owns(dead, &display_id);
     loop {
-        tokio::time::sleep(Duration::from_secs_f64(service.timings.reconnect_grace_s)).await;
+        tokio::time::sleep(Duration::from_secs_f64(wait.max(0.0))).await;
+        wait = service.timings.reconnect_grace_s;
         if claimed(&service) {
             info!(target: "ws", "Display '{display_id}' was claimed by a new connection during the grace period; teardown skipped.");
             return;

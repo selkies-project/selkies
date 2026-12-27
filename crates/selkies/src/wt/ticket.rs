@@ -12,11 +12,14 @@
 //! random, taken once, and short-lived, so one that leaks through a log is worth nothing.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use parking_lot::Mutex;
+
+use super::line::Line;
 
 /// How long a page has from the answer to the CONNECT.
 pub const TICKET_LIFE: Duration = Duration::from_secs(10);
@@ -40,17 +43,27 @@ struct Ticket {
     secret: [u8; 32],
     issued: Instant,
     claim: Claim,
+    line: Arc<Line>,
 }
 
-/// The tickets given out and not yet taken.
+/// The tickets given out and not yet taken, and the lines of those and of the sessions they opened:
+/// a line may come before its session and again during it.
 #[derive(Default)]
-pub struct Tickets(Mutex<VecDeque<Ticket>>);
+pub struct Tickets {
+    waiting: Mutex<VecDeque<Ticket>>,
+    lines: Mutex<Vec<([u8; 32], Weak<Line>)>>,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
 
 impl Tickets {
     /// A ticket for `claim`, as the URL path segment the page connects to.
     pub fn issue(&self, claim: Claim, now: Instant) -> String {
         let secret: [u8; 32] = rand::random();
-        let mut tickets = self.0.lock();
+        let line = Arc::new(Line::default());
+        let mut tickets = self.waiting.lock();
         tickets.retain(|t| now.saturating_duration_since(t.issued) < TICKET_LIFE);
         if tickets.len() >= TICKETS_MAX {
             let of =
@@ -72,19 +85,31 @@ impl Tickets {
             secret,
             issued: now,
             claim,
+            line: line.clone(),
         });
+        drop(tickets);
+        let mut lines = self.lines.lock();
+        lines.retain(|(_, line)| line.strong_count() > 0);
+        lines.push((secret, Arc::downgrade(&line)));
         URL_SAFE_NO_PAD.encode(secret)
     }
 
-    /// Take the ticket `text` names, if it is one given out and still good.
-    pub fn take(&self, text: &str, now: Instant) -> Option<Claim> {
+    /// Take the ticket `text` names, if it is one given out and still good, and its session's line.
+    pub fn take(&self, text: &str, now: Instant) -> Option<(Claim, Arc<Line>)> {
         let secret = URL_SAFE_NO_PAD.decode(text).ok()?;
-        let mut tickets = self.0.lock();
-        let at = tickets.iter().position(|t| {
-            aws_lc_rs::constant_time::verify_slices_are_equal(&t.secret, &secret).is_ok()
-        })?;
+        let mut tickets = self.waiting.lock();
+        let at = tickets.iter().position(|t| same(&t.secret, &secret))?;
         let ticket = tickets.remove(at)?;
-        (now.saturating_duration_since(ticket.issued) < TICKET_LIFE).then_some(ticket.claim)
+        (now.saturating_duration_since(ticket.issued) < TICKET_LIFE)
+            .then_some((ticket.claim, ticket.line))
+    }
+
+    /// The line of the session that the ticket `text` names opened or may still open.
+    pub fn line(&self, text: &str) -> Option<Weak<Line>> {
+        let secret = URL_SAFE_NO_PAD.decode(text).ok()?;
+        let lines = self.lines.lock();
+        let (_, line) = lines.iter().find(|(of, _)| same(of, &secret))?;
+        (line.strong_count() > 0).then(|| line.clone())
     }
 }
 
@@ -110,9 +135,26 @@ mod tests {
             tickets.issue(claim("viewer"), now),
         );
         assert_ne!(a, b);
-        assert_eq!(tickets.take(&b, now), Some(claim("viewer")));
-        assert_eq!(tickets.take(&b, now), None, "spent");
-        assert_eq!(tickets.take(&a, now), Some(claim("controller")));
+        let taken = |text: &str| tickets.take(text, now).map(|(claim, _)| claim);
+        assert_eq!(taken(&b), Some(claim("viewer")));
+        assert_eq!(taken(&b), None, "spent");
+        assert_eq!(taken(&a), Some(claim("controller")));
+    }
+
+    #[test]
+    fn a_line_is_found_for_as_long_as_its_session_may_stand() {
+        let tickets = Tickets::default();
+        let now = Instant::now();
+        let text = tickets.issue(claim("controller"), now);
+        assert!(tickets.line(&text).is_some(), "before the session");
+        let (_, held) = tickets.take(&text, now).unwrap();
+        let found = tickets.line(&text).and_then(|line| line.upgrade());
+        assert!(found.is_some_and(|line| Arc::ptr_eq(&line, &held)));
+        drop(held);
+        assert!(tickets.line(&text).is_none(), "after it");
+        assert!(tickets.line("x").is_none());
+        tickets.issue(claim("controller"), now);
+        assert_eq!(tickets.lines.lock().len(), 1);
     }
 
     #[test]
@@ -120,9 +162,9 @@ mod tests {
         let tickets = Tickets::default();
         let now = Instant::now();
         let late = tickets.issue(claim("controller"), now);
-        assert_eq!(tickets.take(&late, now + TICKET_LIFE), None);
+        assert!(tickets.take(&late, now + TICKET_LIFE).is_none());
         for text in ["", "x", "not base64!", &URL_SAFE_NO_PAD.encode([0; 32])] {
-            assert_eq!(tickets.take(text, now), None, "{text}");
+            assert!(tickets.take(text, now).is_none(), "{text}");
         }
     }
 
@@ -135,8 +177,8 @@ mod tests {
         let rest: Vec<_> = (0..TICKETS_MAX)
             .map(|_| tickets.issue(claim("viewer"), now))
             .collect();
-        assert_eq!(tickets.0.lock().len(), TICKETS_MAX);
-        assert_eq!(tickets.take(&first, now), None);
+        assert_eq!(tickets.waiting.lock().len(), TICKETS_MAX);
+        assert!(tickets.take(&first, now).is_none());
         assert!(tickets.take(&rest[TICKETS_MAX - 1], now).is_some());
         let third = Claim {
             token: "third".into(),

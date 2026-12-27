@@ -879,3 +879,114 @@ async fn packets_out_of_order_are_not_taken_for_lost() {
     assert!(data > 100, "{data} shards of data came");
     assert_eq!(parity, 0, "shards of parity beside {data} of data");
 }
+
+/// Open the line of the session `offer` gave a ticket for, over a real TCP socket: the answer's
+/// status and the connection.
+async fn line(served: &Served, ticket: &str) -> (u16, tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let router = routes().with_state(served.wt.clone()).into_router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "GET /api/webtransport/line HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Protocol: selkies, selkies.line.{ticket}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"\r\n\r\n") {
+        answer.push(stream.read_u8().await.unwrap());
+    }
+    let answer = String::from_utf8(answer).unwrap();
+    (answer[9..12].parse().unwrap(), stream)
+}
+
+/// A page that owns the primary display with its keys down, its path through a relay, and its line.
+async fn holding(served: &Served) -> (Relay, super::tests::Page, tokio::net::TcpStream) {
+    let offer = served.offered(Role::Controller, "").await;
+    let relay = relay(served.addr, usize::MAX).await;
+    let (status, line) = line(served, offer["ticket"].as_str().unwrap()).await;
+    assert_eq!(status, 101);
+    let quic = served.quic(&offer, relay.addr, transport()).await;
+    let (_, page) = served.ask_for_session(&offer, Some(ORIGIN), quic).await;
+    let mut page = page.unwrap();
+    page.text("server_settings").await;
+    let settings = r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#;
+    page.say(Kind::Text, settings.as_bytes()).await;
+    page.say(Kind::Text, b"_sent,1").await;
+    page.text("_sent,1").await;
+    (relay, page, line)
+}
+
+fn graced(reconnect_grace_s: f64) -> Served {
+    serve(Rig::with_timings(Timings {
+        reconnect_grace_s,
+        backpressure_check_s: 3600.0,
+        ..Timings::default()
+    }))
+}
+
+/// Nothing comes of a client that was killed but its line's end, and its keys are let go as those of
+/// a WebSocket's are: once the time to come back has passed since then.
+#[tokio::test]
+async fn a_client_that_was_killed_holds_its_keys_no_longer_than_over_a_socket() {
+    let served = graced(1.5);
+    let (relay, _page, line) = holding(&served).await;
+    let client = served.client();
+    relay.dark.store(true, Ordering::Relaxed);
+    let killed = Instant::now();
+    drop(line);
+    assert_eq!(close_code(&client).await, Some(1006), "cut");
+    let released = || *served.rig.input.released.lock();
+    assert_eq!(released(), 0, "it may come back");
+    while released() == 0 && killed.elapsed() < Duration::from_secs(8) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after = killed.elapsed().as_secs_f64();
+    assert!((1.4..1.9).contains(&after), "let go after {after} s");
+}
+
+/// Neither end alone is the client's: a proxy drops the line, and a path stalls.
+#[tokio::test]
+async fn a_line_dropped_or_a_path_that_stalls_ends_no_session() {
+    let served = graced(0.05);
+    let (relay, mut page, line) = holding(&served).await;
+    let client = served.client();
+    relay.dark.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    relay.dark.store(false, Ordering::Relaxed);
+    page.say(Kind::Text, b"_sent,2").await;
+    page.text("_sent,2").await;
+    drop(line);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    page.say(Kind::Text, b"_sent,3").await;
+    page.text("_sent,3").await;
+    assert_eq!(client.close_code(), None);
+    assert_eq!(*served.rig.input.released.lock(), 0);
+}
+
+#[tokio::test]
+async fn a_line_takes_the_ticket_of_a_session() {
+    let served = served();
+    assert_eq!(line(&served, "made-up").await.0, 403);
+    let offer = served.offered(Role::Viewer, "").await;
+    let ticket = offer["ticket"].as_str().unwrap();
+    assert_eq!(line(&served, ticket).await.0, 101, "ahead of the session");
+    let (_, page) = served.connect(&offer, Some(ORIGIN)).await;
+    let mut page = page.unwrap();
+    page.text("server_settings").await;
+    let (status, mut open) = line(&served, ticket).await;
+    assert_eq!(status, 101, "and again during it");
+    let client = served.client();
+    page.end(0).await;
+    assert_eq!(close_code(&client).await, Some(1001));
+    drop(client);
+    let mut rest = Vec::new();
+    let over = tokio::io::AsyncReadExt::read_to_end(&mut open, &mut rest);
+    let _ = timeout(Duration::from_secs(5), over)
+        .await
+        .expect("over with it");
+    assert_eq!(line(&served, ticket).await.0, 403, "and not after");
+}

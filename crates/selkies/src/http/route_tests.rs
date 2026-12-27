@@ -4312,6 +4312,10 @@ const BELOW_CONTROLLER: &[(&str, &str)] = &[
         "POST /api/webtransport Viewer",
         "a ticket for the page's own role",
     ),
+    (
+        "GET /api/webtransport/line Socket",
+        "checks its session's ticket",
+    ),
     ("GET /api/webrtc/signaling Socket", "checks its own token"),
     ("GET /api/webrtc/signaling/ Socket", "checks its own token"),
     ("* /api/computer-use ComputerUse", "its own token"),

@@ -110,6 +110,27 @@ function wtWithin(ms: number): AbortSignal {
     return controller.signal;
 }
 
+/**
+ * Opens the line kept beside a session: a WebSocket that says nothing. The
+ * system closes it for a browser that is killed and tells nobody of the
+ * session, so by its end the server knows to let go of the keys that were down
+ * (`crates/selkies/src/wt/line.rs`).
+ * @param offerUrl The server's `/api/webtransport`.
+ * @param ticket The ticket the session was opened with.
+ * @returns The line, or null where none can be had.
+ */
+function wtLine(offerUrl: string, ticket: string): WebSocket | null {
+    const url = new URL(offerUrl);
+    url.protocol = url.protocol === 'http:' ? 'ws:' : 'wss:';
+    url.pathname += '/line';
+    url.search = '';
+    try {
+        return new WebSocket(url.href, ['selkies', `selkies.line.${ticket}`]);
+    } catch (e) {
+        return null;
+    }
+}
+
 /** A control message waiting for its turn, or handed over ahead of it. */
 interface WaitingControl {
     kind: number;
@@ -289,6 +310,8 @@ export class WebTransportSocket {
     onsilence: ((silent: boolean) => void) | null = null;
     /** Called as a trial's connection stands, whose control stream waits for `begin`. */
     onready: (() => void) | null = null;
+    /** The line kept beside the session (`wtLine`). */
+    line: WebSocket | null = null;
     _session: WebTransport;
     _order: LaneOrder;
     _control: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -623,6 +646,7 @@ export class WebTransportSocket {
         if (this._watching !== null) clearInterval(this._watching);
         const close = this._closing;
         try { this._session.close(close ? undefined : { closeCode: WT_CODE_CUT, reason: '' }); } catch (e) { /* it never opened */ }
+        if (this.line) this.line.close();
         if (this.onclose) this.onclose({ code: close ? close.code : 1006, reason: close ? close.reason : '', wasClean: clean && !!close });
     }
 }
@@ -638,6 +662,8 @@ export type WebTransportOutcome = 'opened' | 'none' | 'blocked' | 'unreached';
 export interface EarlySession {
     at: number;
     session: Promise<WebTransport | null>;
+    /** The ticket it was opened with, once the server gave one. */
+    ticket?: string;
 }
 
 /**
@@ -676,7 +702,10 @@ export async function openWebTransport(offerUrl: string, headers: Record<string,
         const socket = new WebTransportSocket(begun);
         // Its patience ran while the core loaded.
         const came = await wtOpens(socket, Math.max(early.at + patience - performance.now(), WT_LOOK_MS));
-        if (came === 'opened') return { session: socket, outcome: 'opened' };
+        if (came === 'opened') {
+            if (early.ticket) socket.line = wtLine(offerUrl, early.ticket);
+            return { session: socket, outcome: 'opened' };
+        }
         // One that stood until the server let it go for want of the core says nothing against the network.
         const stood = came === 'ended' && await begun.ready.then(() => true, () => false);
         if (!stood) return { session: null, outcome: 'blocked' };
@@ -705,6 +734,7 @@ export async function openWebTransport(offerUrl: string, headers: Record<string,
             socket.close();
             return { session: null, outcome: 'blocked' };
         }
+        socket.line = wtLine(offerUrl, offer.ticket);
         return { session: socket, outcome: 'opened' };
     } catch (e) {
         return { session: null, outcome: 'blocked' };
