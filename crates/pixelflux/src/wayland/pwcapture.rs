@@ -376,6 +376,11 @@ struct Shared {
     generation: AtomicU64,
     state: AtomicI32,
     errored: AtomicBool,
+    /// Whether the compositor may have been left without a buffer since the screen last stood
+    /// still: a frame was replaced before the consumer took it, or few were left (`leaves_none`).
+    starved: AtomicBool,
+    /// Whether the stream is off only to be on again (`PwStream::release`).
+    renewing: AtomicBool,
     /// Whether an established connection to the PipeWire server went away.
     lost: AtomicBool,
     frames: AtomicU64,
@@ -504,27 +509,33 @@ fn negotiated_params(n: &Negotiated, dmabuf: bool) -> Vec<Vec<u8>> {
         } else {
             SPA_DATA_MEMFD
         };
-    let buffers = object(SPA_TYPE_OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS, |p| {
-        prop(p, SPA_PARAM_BUFFERS_BUFFERS, |v| {
-            pod_choice_int(v, SPA_CHOICE_RANGE, &[4, 3, 8])
-        });
-        prop(p, SPA_PARAM_BUFFERS_BLOCKS, |v| {
-            if dmabuf {
-                pod_choice_int(v, SPA_CHOICE_RANGE, &[1, 1, 4])
-            } else {
-                pod_int(v, 1)
-            }
-        });
-        prop(p, SPA_PARAM_BUFFERS_SIZE, |v| {
-            pod_int(v, n.width * n.height * 4)
-        });
-        prop(p, SPA_PARAM_BUFFERS_STRIDE, |v| pod_int(v, n.width * 4));
-        prop(p, SPA_PARAM_BUFFERS_ALIGN, |v| pod_int(v, 16));
-        prop(p, SPA_PARAM_BUFFERS_DATATYPE, |v| pod_int(v, data_type));
-    });
+    // A buffer is on show, one being encoded, one waiting, and one given back reaches the
+    // compositor two frames later: six leave it one to write to. KWin gives three unless asked
+    // for more, and four at most, so fewer are asked for where four are refused.
+    let buffers = |least| {
+        object(SPA_TYPE_OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS, |p| {
+            prop(p, SPA_PARAM_BUFFERS_BUFFERS, |v| {
+                pod_choice_int(v, SPA_CHOICE_RANGE, &[6, least, 8])
+            });
+            prop(p, SPA_PARAM_BUFFERS_BLOCKS, |v| {
+                if dmabuf {
+                    pod_choice_int(v, SPA_CHOICE_RANGE, &[1, 1, 4])
+                } else {
+                    pod_int(v, 1)
+                }
+            });
+            prop(p, SPA_PARAM_BUFFERS_SIZE, |v| {
+                pod_int(v, n.width * n.height * 4)
+            });
+            prop(p, SPA_PARAM_BUFFERS_STRIDE, |v| pod_int(v, n.width * 4));
+            prop(p, SPA_PARAM_BUFFERS_ALIGN, |v| pod_int(v, 16));
+            prop(p, SPA_PARAM_BUFFERS_DATATYPE, |v| pod_int(v, data_type));
+        })
+    };
     let region = SPA_META_REGION_SIZE as i32;
     vec![
-        buffers,
+        buffers(4),
+        buffers(2),
         meta(SPA_META_HEADER, |v| pod_int(v, SPA_META_HEADER_SIZE as i32)),
         meta(SPA_META_VIDEO_DAMAGE, |v| {
             pod_choice_int(
@@ -616,10 +627,17 @@ unsafe extern "C" fn on_state_changed(
             .to_string_lossy()
             .into_owned()
     };
-    eprintln!(
-        "[HostCapture] output {}: portal stream {name} {msg}",
-        shared.sink.index
-    );
+    let renewed = match new {
+        PW_STREAM_STATE_PAUSED => shared.renewing.load(Ordering::Acquire),
+        PW_STREAM_STATE_STREAMING => shared.renewing.swap(false, Ordering::AcqRel),
+        _ => false,
+    };
+    if !renewed {
+        eprintln!(
+            "[HostCapture] output {}: portal stream {name} {msg}",
+            shared.sink.index
+        );
+    }
     if new == PW_STREAM_STATE_ERROR {
         shared.errored.store(true, Ordering::Release);
     }
@@ -716,6 +734,13 @@ fn next_generation(stream: &AtomicU64) -> u64 {
     let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed) + 1;
     stream.store(generation, Ordering::Release);
     generation
+}
+
+/// Whether `taken` buffers just dequeued, those held, and one on its way back are all there are:
+/// the compositor may have none, and drop its next frame.
+fn leaves_none(buffers: &[BufferSlot], taken: usize) -> bool {
+    let held = buffers.iter().filter(|s| s.held).count();
+    held + taken + 1 >= buffers.iter().filter(|s| !s.pw.is_null()).count()
 }
 
 /// The buffer a release of a frame published under `generation` from `slot` hands back: the
@@ -1083,15 +1108,18 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         return;
     };
     // Take everything queued: cursor-only buffers go straight back, and of several frames
-    // only the newest is worth publishing.
+    // only the newest is worth publishing, with what the others changed.
     let arrival = crate::clock::now_ns();
     let period_ns = 1_000_000_000_000 / i64::from(shared.cfg.lock().unwrap().fps_milli.max(1000));
     let mut newest: Option<ptr::NonNull<PwBuffer>> = None;
+    let mut skipped = Vec::new();
+    let mut taken = 0;
     loop {
         let b = unsafe { (shared.api.stream_dequeue_buffer)(stream) };
         if b.is_null() {
             break;
         }
+        taken += 1;
         let buf = unsafe { &*(*b).buffer };
         for i in 0..buf.n_metas as usize {
             let m = unsafe { &*buf.metas.add(i) };
@@ -1108,12 +1136,17 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         };
         if has_video {
             if let Some(previous) = newest {
+                let old = unsafe { &*previous.as_ref().buffer };
+                skipped.extend(unsafe { read_damage(old, n.width, n.height) });
                 unsafe { (shared.api.stream_queue_buffer)(stream, previous.as_ptr()) };
             }
             newest = ptr::NonNull::new(b);
         } else {
             unsafe { (shared.api.stream_queue_buffer)(stream, b) };
         }
+    }
+    if leaves_none(&shared.buffers.lock().unwrap(), taken) {
+        shared.starved.store(true, Ordering::Release);
     }
     let Some(newest) = newest.map(|p| p.as_ptr()) else {
         return;
@@ -1128,7 +1161,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         .lock()
         .unwrap()
         .instant(pts, arrival, period_ns);
-    let frame = {
+    let mut frame = {
         let mut buffers = shared.buffers.lock().unwrap();
         let Some(slot) = buffers.get_mut(idx).filter(|s| s.pw == newest) else {
             unsafe { (shared.api.stream_queue_buffer)(stream, newest) };
@@ -1161,6 +1194,7 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             stamp_ns,
         }
     };
+    frame.add_damage(&skipped);
     let count = shared.frames.fetch_add(1, Ordering::Relaxed);
     let age_ms = (arrival - stamp_ns) as f64 / 1e6;
     if count == 0 {
@@ -1195,11 +1229,18 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
             refusal.map_or(String::new(), |why| format!(" refused: {}", why.says()))
         );
     }
-    if !shared.sink.send(frame) {
-        if let Some(slot) = shared.buffers.lock().unwrap().get_mut(idx) {
-            slot.held = false;
-        }
-        unsafe { (shared.api.stream_queue_buffer)(stream, newest) };
+    // The frame this one replaced, or this one where nobody takes it, returns its buffer.
+    let back = match shared.sink.send(frame) {
+        Ok(replaced) => replaced.map(|f| (f.generation, f.slot)),
+        Err(()) => Some((generation, idx)),
+    };
+    if back.is_some() {
+        shared.starved.store(true, Ordering::Release);
+    }
+    if let Some((of, slot)) = back
+        && let Some(pw) = release_target(&mut shared.buffers.lock().unwrap(), generation, of, slot)
+    {
+        unsafe { (shared.api.stream_queue_buffer)(stream, pw) };
     }
 }
 
@@ -1243,6 +1284,8 @@ impl PwStream {
             generation: AtomicU64::new(0),
             state: AtomicI32::new(0),
             errored: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
+            renewing: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             stamps: Mutex::new(Stamps::default()),
@@ -1356,13 +1399,32 @@ impl PwStream {
         *self.shared.params.lock().unwrap() = pods;
     }
 
-    /// Return a published frame's buffer to the compositor.
+    /// Return a published frame's buffer to the compositor. Once a screen gone quiet has returned
+    /// the last (`HostSession::detach_retained`), a stream that may have left the compositor
+    /// without a buffer (`Shared::starved`) is switched off and on: the compositor may have
+    /// dropped its last frame for want of one, and Mutter and KWin send the screen as it stands to
+    /// a stream that starts. How many buffers it has cannot be told here: one given back reaches
+    /// it with a later frame, once it gets to it.
     pub fn release(&self, generation: u64, slot: usize) {
         self.core.locked(|| {
-            let mut buffers = self.shared.buffers.lock().unwrap();
-            let current = self.shared.generation.load(Ordering::Acquire);
-            if let Some(pw) = release_target(&mut buffers, current, generation, slot) {
-                unsafe { (self.shared.api.stream_queue_buffer)(self.stream, pw) };
+            let shared = &self.shared;
+            let at_rest = {
+                let mut buffers = shared.buffers.lock().unwrap();
+                let current = shared.generation.load(Ordering::Acquire);
+                let Some(pw) = release_target(&mut buffers, current, generation, slot) else {
+                    return;
+                };
+                unsafe { (shared.api.stream_queue_buffer)(self.stream, pw) };
+                buffers.iter().all(|s| !s.held)
+            };
+            if at_rest
+                && shared.state.load(Ordering::Acquire) == PW_STREAM_STATE_STREAMING
+                && shared.starved.swap(false, Ordering::AcqRel)
+            {
+                shared.renewing.store(true, Ordering::Release);
+                for active in [false, true] {
+                    unsafe { (shared.api.stream_set_active)(self.stream, active) };
+                }
             }
         });
     }
@@ -1370,6 +1432,7 @@ impl PwStream {
     /// Return every held buffer (an idled output has no consumer for them).
     pub fn release_all(&self) {
         self.core.locked(|| {
+            self.shared.starved.store(false, Ordering::Release);
             let mut buffers = self.shared.buffers.lock().unwrap();
             for s in buffers.iter_mut().filter(|s| s.held && !s.pw.is_null()) {
                 s.held = false;
@@ -1539,6 +1602,29 @@ mod tests {
         buffers[0].held = true;
         assert_eq!(release_target(&mut buffers, renegotiated, current, 0), None);
         assert!(buffers[0].held);
+    }
+
+    /// A frame that finds the compositor with no buffer beside it may not be the last it had; a
+    /// slot whose buffer the stream took back counts for nothing.
+    #[test]
+    fn a_compositor_left_without_a_buffer_is_noticed() {
+        let slot = |held| BufferSlot {
+            pw: ptr::NonNull::<PwBuffer>::dangling().as_ptr(),
+            held,
+            ..BufferSlot::default()
+        };
+        let four = [slot(true), slot(false), slot(false), slot(false)];
+        assert!(!leaves_none(&four, 1));
+        assert!(leaves_none(&four, 2));
+        let five = [
+            slot(true),
+            slot(true),
+            slot(false),
+            slot(false),
+            BufferSlot::default(),
+        ];
+        assert!(leaves_none(&five, 1));
+        assert!(!leaves_none(&five, 0));
     }
 
     /// A cursor meta lands at the display's union-layout origin plus its stream position
@@ -1956,7 +2042,7 @@ mod tests {
             find_prop(&buffers, SPA_PARAM_BUFFERS_BUFFERS)
                 .unwrap()
                 .as_u32(),
-            Some(4)
+            Some(6)
         );
         let blocks = find_prop(&buffers, SPA_PARAM_BUFFERS_BLOCKS).unwrap();
         let at = |off: usize| u32::from_ne_bytes(blocks.payload[off..off + 4].try_into().unwrap());

@@ -54,9 +54,9 @@
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gbm::{Device as GbmDevice, Format as GbmFormat};
@@ -140,7 +140,19 @@ pub struct HostFrame {
     pub stamp_ns: i64,
 }
 
+/// The damage rectangles kept of the frames one frame stands for; more of them count as the
+/// whole frame.
+const MAX_MERGED_DAMAGE: usize = 64;
+
 impl HostFrame {
+    /// Count what an outdated frame, dropped for this one, had changed as changed in this one.
+    pub(crate) fn add_damage(&mut self, dropped: &[Rectangle<i32, Physical>]) {
+        self.damage.extend_from_slice(dropped);
+        if self.damage.len() > MAX_MERGED_DAMAGE {
+            self.damage = vec![Rectangle::from_size((self.width, self.height).into())];
+        }
+    }
+
     /// Whether a consumer that imports dmabufs (`zero_copy`), or one that reads shm frames, can
     /// take this frame.
     fn suits(&self, zero_copy: Option<DmabufReader>) -> bool {
@@ -335,13 +347,12 @@ enum CtrlMsg {
     Apply { epoch: u64, slots: Vec<LayoutSlot> },
 }
 
-/// The capture thread's end of one output's frame queue: the frames, an exact count of those
-/// queued and not yet taken (so a wake that the timer has already served is recognized as
-/// such), and the calloop wake that follows every frame.
+/// The capture thread's end of one output's frame queue: the frames not yet taken (so a wake
+/// that the timer has already served is recognized as such), and the calloop wake that follows
+/// every frame.
 #[derive(Clone)]
 pub(crate) struct FrameSink {
-    pub(crate) tx: Sender<HostFrame>,
-    pub(crate) queued: Arc<AtomicI64>,
+    pub(crate) waiting: Weak<Waiting>,
     pub(crate) wake: smithay::reexports::calloop::channel::Sender<usize>,
     pub(crate) index: usize,
     /// The output's cursor as its stream's metas describe it, for the consumer to draw.
@@ -359,14 +370,26 @@ pub(crate) struct FrameSink {
 }
 
 impl FrameSink {
-    /// Queue `frame` and wake the consumer; false once the consumer is gone.
-    pub(crate) fn send(&self, frame: HostFrame) -> bool {
-        if self.tx.send(frame).is_err() {
-            return false;
+    /// Leave `frame` for the consumer and wake it. The frame it finds waiting is outdated and
+    /// comes back, its damage added to `frame`'s, for its buffer to be returned at once: a
+    /// consumer busy for a while (an encoder opening takes seconds) would otherwise pile up
+    /// every buffer, and a compositor left with none drops the frame it has, for good where
+    /// nothing moves after it (Mutter before 50, KWin). `Err` once the consumer is gone.
+    pub(crate) fn send(&self, mut frame: HostFrame) -> Result<Option<HostFrame>, ()> {
+        let waiting = self.waiting.upgrade().ok_or(())?;
+        let mut waiting = waiting.lock().unwrap();
+        // A frame of another kind may be the one the consumer can read (`drop_buffered`).
+        let outdated = waiting.back().is_some_and(|old| {
+            old.generation == frame.generation && old.dmabuf.is_some() == frame.dmabuf.is_some()
+        });
+        let replaced = outdated.then(|| waiting.pop_back()).flatten();
+        if let Some(old) = &replaced {
+            frame.add_damage(&old.damage);
         }
-        self.queued.fetch_add(1, Ordering::AcqRel);
+        waiting.push_back(frame);
+        drop(waiting);
         let _ = self.wake.send(self.index);
-        true
+        Ok(replaced)
     }
 
     /// Record the pixel size this output's PipeWire stream negotiated, `None` when it withdrew
@@ -1127,14 +1150,15 @@ impl Drop for SlotBuffer {
     }
 }
 
+/// The frames of an output the consumer has yet to take: the newest of each stream generation
+/// and buffer kind (`FrameSink::send`).
+pub(crate) type Waiting = Mutex<std::collections::VecDeque<HostFrame>>;
+
 /// One host output's calloop-side handle: control channel, wake pipe, frames.
 struct OutputHandle {
     to_thread: Sender<ToHost>,
     wake: OwnedFd,
-    frames: Receiver<HostFrame>,
-    /// Frames sent and not yet received, the capture thread adding and the takers below
-    /// subtracting; exact, so it may read negative for an instant.
-    queued: Arc<AtomicI64>,
+    waiting: Arc<Waiting>,
     /// Newest frame, kept (slot and all) until replaced so an IDR request on a
     /// static screen can re-encode current content like compositor mode does.
     retained: Mutex<Option<HostFrame>>,
@@ -1162,11 +1186,7 @@ impl OutputHandle {
     /// retained; dropping one silently would wedge its slot until the next renegotiation.
     fn drop_buffered(&self, keep: impl Fn(&HostFrame) -> bool) {
         let mut retained = self.retained.lock().unwrap();
-        let queued = std::iter::from_fn(|| {
-            let frame = self.frames.try_recv().ok()?;
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-            Some(frame)
-        });
+        let queued = std::mem::take(&mut *self.waiting.lock().unwrap());
         let mut newest = None;
         for frame in retained.take().into_iter().chain(queued) {
             let stale = if keep(&frame) {
@@ -1496,14 +1516,12 @@ impl HostSession {
             let grown = i >= names.len();
             let (wake_rd, wake_wr) = wake_pipe()?;
             let (to_thread, from_main) = std::sync::mpsc::channel::<ToHost>();
-            let (frame_tx, frames) = std::sync::mpsc::channel::<HostFrame>();
-            let queued = Arc::new(AtomicI64::new(0));
+            let waiting = Arc::new(Waiting::default());
             let cursor = Arc::new(Mutex::new(HostCursor::default()));
             let stream_size = Arc::new(Mutex::new(None));
             let monitor_scale = Arc::new(Mutex::new(None));
             let sink = FrameSink {
-                tx: frame_tx,
-                queued: queued.clone(),
+                waiting: Arc::downgrade(&waiting),
                 wake: frame_wake.clone(),
                 index: i,
                 cursor: cursor.clone(),
@@ -1564,8 +1582,7 @@ impl HostSession {
             outputs.push(OutputHandle {
                 to_thread,
                 wake: wake_wr,
-                frames,
-                queued,
+                waiting,
                 retained: Mutex::new(None),
                 name,
                 cursor,
@@ -1680,7 +1697,7 @@ impl HostSession {
     pub fn has_queued_frame(&self, index: usize) -> bool {
         self.outputs
             .get(index)
-            .is_some_and(|h| h.queued.load(Ordering::Acquire) > 0)
+            .is_some_and(|h| !h.waiting.lock().unwrap().is_empty())
     }
 
     /// Whether host output `index` has a change of the cursor drawn into its frames that no
@@ -2001,8 +2018,8 @@ impl HostSession {
     pub fn try_take_frame(&self, display_id: u32) -> Option<HostFrame> {
         let handle = self.outputs.get(self.output_index_for(display_id)?)?;
         let mut newest: Option<HostFrame> = None;
-        while let Ok(frame) = handle.frames.try_recv() {
-            handle.queued.fetch_sub(1, Ordering::AcqRel);
+        let waiting = std::mem::take(&mut *handle.waiting.lock().unwrap());
+        for frame in waiting {
             if let Some(stale) = newest.replace(frame) {
                 handle.send(ToHost::Release {
                     generation: stale.generation,
@@ -4526,8 +4543,9 @@ fn capture_loop(
                 stamp_ns: crate::clock::now_ns(),
             },
         };
-        if !frames.send(out) {
-            return Ok(());
+        match frames.send(out) {
+            Ok(replaced) => free.extend(replaced.map(|f| f.slot)),
+            Err(()) => return Ok(()),
         }
     }
 }
@@ -4898,9 +4916,12 @@ fn capture_loop_ext(
                 stamp_ns: crate::clock::now_ns(),
             },
         };
-        if !frames.send(out) {
-            teardown(&session, &source);
-            return ExtOutcome::Finished;
+        match frames.send(out) {
+            Ok(replaced) => free.extend(replaced.map(|f| f.slot)),
+            Err(()) => {
+                teardown(&session, &source);
+                return ExtOutcome::Finished;
+            }
         }
     }
 }
@@ -5154,15 +5175,22 @@ mod tests {
 
     /// A session of one captured output, 4x4, whose consumer asked for dmabufs, as its capture
     /// thread sees it: what the thread is told, and the queue of the frames it sends.
-    fn dmabuf_session() -> (HostSession, Receiver<ToHost>, Sender<HostFrame>, UnixStream) {
+    fn dmabuf_session() -> (HostSession, Receiver<ToHost>, FrameSink, UnixStream) {
         let (ours, host) = UnixStream::pair().unwrap();
         let (to_thread, told) = std::sync::mpsc::channel();
-        let (sink, frames) = std::sync::mpsc::channel();
+        let waiting = Arc::new(Waiting::default());
+        let sink = FrameSink {
+            waiting: Arc::downgrade(&waiting),
+            wake: smithay::reexports::calloop::channel::channel().0,
+            index: 0,
+            cursor: Arc::default(),
+            stream_size: Arc::default(),
+            monitor_scale: Arc::default(),
+        };
         let output = OutputHandle {
             to_thread,
             wake: wake_pipe().unwrap().1,
-            frames,
-            queued: Arc::default(),
+            waiting,
             retained: Mutex::default(),
             name: None,
             cursor: Arc::default(),
@@ -5231,6 +5259,36 @@ mod tests {
             damage: Vec::new(),
             stamp_ns: 0,
         }
+    }
+
+    /// A consumer busy while frames arrive holds the newest alone, with the damage of all: each
+    /// one before it goes back as the next comes, so that the host always has a buffer left.
+    #[test]
+    fn frames_a_busy_consumer_has_not_taken_go_back_but_the_newest() {
+        let (session, _told, sink, _host) = dmabuf_session();
+        let rect = |x| Rectangle::<i32, Physical>::new((x, 0).into(), (1, 1).into());
+        let frame = |slot, x| HostFrame {
+            damage: vec![rect(x)],
+            ..host_frame(slot, true)
+        };
+        assert!(!session.has_queued_frame(0));
+        let back: Vec<_> = [(0, 0), (1, 1), (0, 2), (1, 3)]
+            .into_iter()
+            .map(|(slot, x)| sink.send(frame(slot, x)).unwrap().map(|f| f.slot))
+            .collect();
+        assert_eq!(back, [None, Some(0), Some(1), Some(0)]);
+        assert!(session.has_queued_frame(0));
+        let taken = session.try_take_frame(0).unwrap();
+        assert_eq!(taken.slot, 1);
+        assert!((0..4).all(|x| taken.damage.contains(&rect(x))));
+        assert!(!session.has_queued_frame(0) && session.try_take_frame(0).is_none());
+        // A long pile of them is the whole frame, not a rectangle each.
+        for _ in 0..100 {
+            sink.send(frame(0, 0)).unwrap();
+        }
+        assert!(session.try_take_frame(0).unwrap().damage.len() <= 64);
+        drop(session);
+        assert!(sink.send(frame(0, 0)).is_err());
     }
 
     /// A host may deliver software frames to a consumer that asked for dmabufs. The consumer
@@ -5447,12 +5505,10 @@ mod tests {
         super::FrameSink,
         smithay::reexports::calloop::channel::Channel<usize>,
     ) {
-        let (tx, _rx) = std::sync::mpsc::channel();
         let (wake, woken) = smithay::reexports::calloop::channel::channel();
         (
             super::FrameSink {
-                tx,
-                queued: Default::default(),
+                waiting: Default::default(),
                 wake,
                 index: 3,
                 cursor: Default::default(),
