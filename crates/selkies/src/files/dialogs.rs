@@ -27,8 +27,8 @@
 //! - A save: the page accepts (`{"action": "save"}`), the application gets a path in the private
 //!   folder under the name it proposed, and once the file written there lands whole, as the
 //!   print spool tells ([`SpoolWatcher`]), the page is told (`saved`) and takes it
-//!   (`GET .../file`), into the file picked in the browser's save picker or as a download. It
-//!   takes the download direction.
+//!   (`GET .../file`), into the file picked in the browser's save picker or as a download. An
+//!   empty one waits for its content first ([`await_content`]). It takes the download direction.
 //! - Either takes a session file instead, under `file_manager_path` as the file manager lists it:
 //!   `{"action": "open", "session": [...]}` hands the application those files themselves, and
 //!   `{"action": "save", "session": folder, "name": name}` the path it names there, which nothing
@@ -79,6 +79,9 @@ const VERSION: u32 = 4;
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a dialog waits with no controller page connected, which outlasts a page's reload.
 pub const NO_PAGE_GRACE: Duration = Duration::from_secs(20);
+/// How long an empty file that is alone in a save's folder waits for its content. Firefox leaves one
+/// so for up to 15 s while it asks a service about a small download, and until a slow server answers.
+const EMPTY_GRACE: Duration = Duration::from_secs(60);
 /// What a `file://` URI escapes of a path: all but the unreserved characters and the slashes.
 const URI_PATH: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'/')
@@ -744,31 +747,18 @@ pub async fn handle_answer(
 
 /// Watch a save's folder until the file named lands whole there, then tell the pages.
 fn watch_save(id: &str, folder: &Path, name: &str) {
-    let (id_seen, expected) = (id.to_string(), name.to_string());
+    let (id_seen, file) = (id.to_string(), folder.join(name));
+    let expected = name.to_string();
     let on_document = Arc::new(move |seen: &str, size: u64| {
         if seen != expected {
             return;
         }
-        let (sessions, watcher) = {
-            let mut broker = BROKER.lock();
-            let sessions = broker
-                .files
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .and_then(|files| files.hooks().sessions);
-            let watcher = broker.saving.get_mut(&id_seen).and_then(|saving| {
-                saving.landed = true;
-                saving.watcher.take()
-            });
-            (sessions, watcher)
-        };
-        if let Some(sessions) = sessions {
-            sessions.announce(
-                "file_dialog",
-                json!({"event": "saved", "id": id_seen, "name": seen, "size_bytes": size}),
-            );
+        if size > 0 {
+            landed(&id_seen, seen, size);
+            return;
         }
-        drop(watcher);
+        let (id, name, file) = (id_seen.clone(), expected.clone(), file.clone());
+        tokio::spawn(async move { await_content(&id, &name, &file, EMPTY_GRACE).await });
     });
     let watcher = SpoolWatcher::start(
         folder.to_path_buf(),
@@ -793,6 +783,48 @@ fn watch_save(id: &str, folder: &Path, name: &str) {
             expire_save(&id);
         });
     }
+}
+
+/// Tell the pages of a save whose file is empty, once it has been for `grace` and nothing lies
+/// beside it. Browsers make a file under its final name first and write to another beside it, which
+/// they move over it at the end: Firefox a download (`.part`), Chromium what a page saves through
+/// its picker (`.crswap`). What lands under the name meanwhile is told of by itself.
+async fn await_content(id: &str, name: &str, file: &Path, grace: Duration) {
+    loop {
+        tokio::time::sleep(grace).await;
+        if !std::fs::metadata(file).is_ok_and(|m| m.len() == 0) {
+            return;
+        }
+        let folder = file.parent().and_then(|folder| folder.read_dir().ok());
+        if folder.is_some_and(|files| files.count() == 1) {
+            landed(id, name, 0);
+            return;
+        }
+    }
+}
+
+/// A save's file is there whole: watch its folder no more and tell the pages, once.
+fn landed(id: &str, name: &str, size: u64) {
+    let (sessions, watcher) = {
+        let mut broker = BROKER.lock();
+        let sessions = broker
+            .files
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|files| files.hooks().sessions);
+        let Some(saving) = broker.saving.get_mut(id).filter(|saving| !saving.landed) else {
+            return;
+        };
+        saving.landed = true;
+        (sessions, saving.watcher.take())
+    };
+    if let Some(sessions) = sessions {
+        sessions.announce(
+            "file_dialog",
+            json!({"event": "saved", "id": id, "name": name, "size_bytes": size}),
+        );
+    }
+    drop(watcher);
 }
 
 /// `GET /api/file-dialog/{id}/file`: the file a save wrote, once, as a download, its folder
@@ -1129,8 +1161,9 @@ mod tests {
 
     /// The whole round trip on a private bus, in one test since the dialogs are the process's:
     /// a dialog before the server is up, an open answered through the routes, a save whose
-    /// file the page takes once, a request the application closes, a page refused as a viewer,
-    /// a several-file save, and a dialog with no page to tell.
+    /// file the page takes once, not the empty one made before it, a save that stays empty, a
+    /// request the application closes, a page refused as a viewer, a several-file save, and a
+    /// dialog with no page to tell.
     #[tokio::test(flavor = "multi_thread")]
     async fn dialogs_are_answered_through_the_routes_over_the_portal() {
         assert!(
@@ -1289,7 +1322,13 @@ mod tests {
             "nothing saved yet"
         );
         let staged = target.with_file_name(".out.txt.part");
+        std::fs::write(&target, b"").unwrap();
         std::fs::write(&staged, b"saved bytes").unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            pages.last("saved").is_none(),
+            "an empty file waits for its content"
+        );
         std::fs::rename(&staged, &target).unwrap();
         for _ in 0..100 {
             if pages.last("saved").is_some() {
@@ -1328,6 +1367,43 @@ mod tests {
             !dialogs_root().join(&id).exists(),
             "and its folder goes with it"
         );
+
+        let request = app
+            .ask(
+                "SaveFile",
+                "empty1",
+                HashMap::from([("current_name", Variant::from("empty.txt"))]),
+            )
+            .await;
+        let id = dialog_id(&pages);
+        post(
+            &files,
+            Who::Controller,
+            &format!("/file-dialog/{id}/answer"),
+            &json,
+            r#"{"action":"save"}"#,
+        )
+        .await;
+        assert_eq!(app.response(&request).await.0, 0);
+        let empty = dialogs_root().join(&id).join("empty.txt");
+        let beside = empty.with_file_name("empty.txt.part");
+        std::fs::write(&beside, b"").unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        let soon = Duration::from_millis(20);
+        let told = await_content(&id, "empty.txt", &empty, soon);
+        assert!(
+            tokio::time::timeout(soon * 20, told).await.is_err(),
+            "an empty file waits for as long as another lies beside it"
+        );
+        std::fs::remove_file(&beside).unwrap();
+        await_content(&id, "empty.txt", &empty, soon).await;
+        let saved = pages.last("saved").unwrap();
+        assert_eq!(
+            (saved["id"].as_str(), saved["size_bytes"].as_u64()),
+            (Some(id.as_str()), Some(0)),
+            "one that stays empty and alone is what was saved"
+        );
+        expire_save(&id);
 
         let request = app
             .ask(
