@@ -276,10 +276,16 @@ static LOGGER: LazyLock<Logger> = LazyLock::new(|| Logger {
     recent: Mutex::new(RecentLog::default()),
 });
 
-/// `text` with its control characters escaped, all but the tab: what a peer sent and a record
-/// quotes neither starts a line of its own nor drives the terminal the log is read on.
+/// `text` with its control characters escaped, all but the tab, and with them the characters that
+/// turn the order of letters and Unicode's own line breaks: what a peer sent and a record quotes
+/// neither starts a line of its own, nor drives the terminal the log is read on, nor reads as
+/// something else there. The native client's log has the same rule (`selkies-client`'s `console`).
 fn one_line(text: String) -> String {
-    let escaped = |c: char| c.is_control() && c != '\t';
+    let escaped = |c: char| {
+        let turns = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        turns || (c.is_control() && c != '\t')
+    };
     if !text.contains(escaped) {
         return text;
     }
@@ -424,14 +430,14 @@ mod tests {
                 .level(Level::Info)
                 .args(format_args!(
                     "Client controller '{}' is now associated",
-                    "x\r\nWARNING:server:forged\u{1b}[2J\u{9b}é\tpad"
+                    "x\r\nWARNING:server:forged\u{1b}[2J\u{9b}é\tpad\u{2028}\u{202e}لوحة\u{2069}"
                 ))
                 .build(),
         );
         assert_eq!(
             l.recent.lock().unwrap().tail(1),
             [
-                "INFO:gamepad:Client controller 'x\\r\\nWARNING:server:forged\\u{1b}[2J\\u{9b}é\tpad' is now associated"
+                "INFO:gamepad:Client controller 'x\\r\\nWARNING:server:forged\\u{1b}[2J\\u{9b}é\tpad\\u{2028}\\u{202e}لوحة\\u{2069}' is now associated"
             ]
         );
     }
