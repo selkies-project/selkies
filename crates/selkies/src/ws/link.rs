@@ -659,9 +659,11 @@ impl DisplayLink {
         est
     }
 
-    /// A frame left the capture: a resume after a still screen is granted the gate's grace.
+    /// A frame left the capture: a resume after a still screen is granted the gate's grace. While the
+    /// gate is shut a software session waits before it reads the screen, and the gap that leaves is no
+    /// still screen's: it would open the gate for a client that has answered nothing.
     pub fn note_produced(&mut self, now: f64) {
-        if now - self.produced_at > STILL_SCREEN_GAP_SECONDS {
+        if self.backpressure_enabled && now - self.produced_at > STILL_SCREEN_GAP_SECONDS {
             self.resumed_at = now;
         }
         self.produced_at = now;
@@ -2568,6 +2570,25 @@ mod tests {
             idrs_sent,
             longest_closed,
         }
+    }
+
+    #[test]
+    fn the_wait_of_a_shut_gate_is_no_still_screen() {
+        let mut link = DisplayLink::new();
+        link.note_produced(10.0);
+        let resumed = link.resumed_at;
+        link.backpressure_enabled = false;
+        link.note_produced(12.1);
+        assert!(
+            (link.resumed_at - resumed).abs() < f64::EPSILON,
+            "it waited"
+        );
+        link.backpressure_enabled = true;
+        link.note_produced(14.2);
+        assert!(
+            (link.resumed_at - 14.2).abs() < f64::EPSILON,
+            "it was still"
+        );
     }
 
     #[test]
