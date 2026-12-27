@@ -5370,7 +5370,7 @@ impl WsService {
                 self.wayland_after_primary(&mut layouts, &mut keep).await;
             }
         }
-        self.verdict_on_captures(&layouts).await;
+        self.verdict_on_captures(&layouts, &keep).await;
         let paged = self.st.lock().displays.contains_key(PRIMARY_DISPLAY);
         let watched = !self.reg.lock().active_primary_consumers(None).is_empty();
         if !paged && watched {
@@ -5843,8 +5843,10 @@ impl WsService {
     }
 
     /// A capture that did not come up yields a verdict: a secondary is dropped, the primary is
-    /// told the stream stopped with `video_active` kept, so the next pass restarts it.
-    async fn verdict_on_captures(&self, layouts: &Layouts) {
+    /// told the stream stopped with `video_active` kept, so the next pass restarts it. A kept
+    /// capture of a host's monitor is started once more first: the pass may have made that monitor
+    /// again, after it was gone for so long that the capture counts as ended.
+    async fn verdict_on_captures(&self, layouts: &Layouts, keep: &HashSet<String>) {
         let wayland = Self::is_wayland();
         for display_id in layouts.keys() {
             let active = self
@@ -5860,9 +5862,20 @@ impl WsService {
                 // Barrier: the read answers only after the queued start finished.
                 self.sync_wayland_realized_geometry(display_id, false).await;
             }
-            let capture = self
-                .capture_of(display_id)
-                .filter(|_| self.reg.lock().running.contains(display_id));
+            let running = || {
+                self.capture_of(display_id)
+                    .filter(|_| self.reg.lock().running.contains(display_id))
+            };
+            let mut capture = running();
+            if self.deps.display.host_monitors()
+                && keep.contains(display_id)
+                && !capture.as_ref().is_some_and(|c| c.is_capturing())
+            {
+                self.stop_capture_for_display(display_id).await;
+                self.start_or_follow(display_id, layouts, &HashSet::new())
+                    .await;
+                capture = running();
+            }
             if capture.as_ref().is_some_and(|c| c.is_capturing()) {
                 continue;
             }

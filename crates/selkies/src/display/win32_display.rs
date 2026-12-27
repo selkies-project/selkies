@@ -847,6 +847,16 @@ fn primary_is_kept() -> bool {
     VIRTUAL_SNAPSHOT_OWNED.load(Ordering::Acquire) || super::sudovda_device::has_primary()
 }
 
+/// How many monitors there are for the pages: those Windows shows, and those made for a page that
+/// are gone, which its next layout makes again. `None` for a desktop that is not shown.
+pub fn monitor_count() -> Option<usize> {
+    // Not while they are being changed, as in `monitors_changed`.
+    let _turn = KEEPER.lock();
+    let outputs = outputs();
+    let names: Vec<_> = outputs.iter().map(|output| output.name.as_str()).collect();
+    (!names.is_empty()).then(|| names.len() + super::sudovda_device::missing(&names))
+}
+
 /// How often [`monitors_changed`] looks at the host's own monitors.
 const MONITORS_LOOK: Duration = Duration::from_secs(2);
 
@@ -854,21 +864,32 @@ const MONITORS_LOOK: Duration = Duration::from_secs(2);
 /// the same from call to call. Windows tells a program's windows of it, for every change of a mode
 /// as well, and a capture that lost its monitor waits for it: neither is a word for the page that
 /// shows it, or that has the pointer on it. The monitors made for the pages are the server's doing
-/// and are not counted. To have one of them the primary display moves the others, which is told
-/// once; laying the pages out where they are already moves none.
+/// and are not counted, but for one that is gone without it ([`super::sudovda_device::missing`]):
+/// the pages are laid out anew then, which makes it again. To have one of them the primary display
+/// moves the others, which is told once; laying the pages out where they are already moves none.
 pub(crate) async fn monitors_changed(watch: &mut super::geometry::MonitorWatch) {
     loop {
         tokio::time::sleep(MONITORS_LOOK).await;
         let looked = tokio::task::spawn_blocking(|| {
             // Not while they are being changed: one that is just made has no name here yet.
             let _turn = KEEPER.lock();
-            pixelflux::displays()
-                .into_iter()
+            let shown = pixelflux::displays();
+            let names: Vec<_> = shown.iter().map(|display| display.name.as_str()).collect();
+            // While Windows asks for a password it lets no program arrange the displays.
+            let misses = !names.is_empty()
+                && !input_is_out_of_reach()
+                && super::sudovda_device::missing(&names) > 0;
+            let hosts = shown
+                .iter()
                 .filter(|display| !super::sudovda_device::owns(&display.name))
-                .map(|display| (display.name, (display.bounds.0, display.bounds.1)))
-                .collect()
+                .map(|display| (display.name.clone(), (display.bounds.0, display.bounds.1)))
+                .collect();
+            (hosts, misses)
         });
-        if looked.await.is_ok_and(|monitors| watch.changed(monitors)) {
+        if looked
+            .await
+            .is_ok_and(|(monitors, misses)| watch.changed(monitors, misses))
+        {
             return;
         }
     }

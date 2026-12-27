@@ -387,10 +387,10 @@ impl Display for ServerDisplay {
 
     #[cfg(windows)]
     async fn host_monitor_count(&self) -> Option<usize> {
-        tokio::task::spawn_blocking(|| crate::display::win32_display::outputs().len())
+        tokio::task::spawn_blocking(crate::display::win32_display::monitor_count)
             .await
             .ok()
-            .filter(|count| *count > 0)
+            .flatten()
     }
 
     #[cfg(windows)]
