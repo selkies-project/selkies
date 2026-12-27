@@ -933,7 +933,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "media_artwork",
         kind: Kind::Bool,
         default: "True",
-        help: "Show the artwork of what plays, in the Media Player panel and in the client system's media controls. The server reads the picture the player names, from a file or over the web, once a page with this on asks for it, and serves the page a new image of it. Off, the page shows the Selkies logo and asks for none; locked off, the server reads none. Needs media_player. Clients may override per user unless the value is locked.",
+        help: "Show the artwork of what plays, in the Media Player panel and in the client system's media controls. The server reads the picture the player names once a page with this on asks for it, which only a controller's can, and serves the page a new image of it. That is a file, or a web address, whose host, on the internet or in the server's own network, sees the server's address. Off, the page shows the Selkies logo and asks for none; locked off (false|locked), the server reads none and contacts nobody for one. Needs media_player. Clients may override per user unless the value is locked.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

@@ -49,6 +49,7 @@ The static web client (`/`, its scripts and assets) is served without credential
 | `/api/sessions` and `/api/screenshot` | session or master token |
 | `DELETE /api/sessions/<id>`, `POST`, and `DELETE /api/recording` | session or master token (either header); viewer tokens are refused (403). The recording routes also take the Computer Use token (`Authorization: Bearer`) where one is set |
 | `GET /api/recording` | session or master token, or the Computer Use token |
+| `/api/media/artwork/<id>` (the picture of what plays) | session or master token; viewer tokens are refused (403) |
 | `/api/turn` (WebRTC ICE/TURN configuration) | session or master token |
 | `/api/metrics` (when `--enable-metrics-http`) | session or master token |
 | `/api/diagnostics` (the bundle for a bug report) | session or master token; viewer tokens are refused (403). Only the master token gets the end of the server's log with it |
