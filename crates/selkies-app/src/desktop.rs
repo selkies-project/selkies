@@ -320,6 +320,8 @@ struct DesktopApp {
     looked: Option<Instant>,
     primary: Option<PrimaryWindow>,
     secondaries: HashMap<WindowId, SecondaryWindow>,
+    /// Whether a game was played as the windows were last looked at.
+    at_once: bool,
     last_tick: Instant,
     last_clipboard_poll: Instant,
     prev_mode: FrontMode,
@@ -423,6 +425,7 @@ impl DesktopApp {
             looked: None,
             primary: None,
             secondaries: HashMap::new(),
+            at_once: false,
             last_tick: Instant::now(),
             last_clipboard_poll: Instant::now(),
             prev_mode,
@@ -1546,6 +1549,7 @@ impl DesktopApp {
 
     fn render_primary(&mut self) {
         let video_zoom = self.build_video_zoom_state();
+        let at_once = self.plays_a_game();
 
         let Some(primary) = self.primary.as_mut() else {
             return;
@@ -1613,10 +1617,12 @@ impl DesktopApp {
             self.seamless_overlay,
             bar_crop,
             bar_strip,
+            at_once,
         );
     }
 
     fn render_secondary(&mut self, win_id: WindowId) {
+        let at_once = self.plays_a_game();
         let Some(sec) = self.secondaries.get_mut(&win_id) else {
             return;
         };
@@ -1645,7 +1651,14 @@ impl DesktopApp {
                     sink,
                 })
             });
-        sec.hand(size, bar, self.seamless_overlay, bar_crop, bar_strip);
+        sec.hand(
+            size,
+            bar,
+            self.seamless_overlay,
+            bar_crop,
+            bar_strip,
+            at_once,
+        );
     }
 
     fn handle_primary_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -2833,6 +2846,14 @@ impl ApplicationHandler for DesktopApp {
         }
         self.tick_hands(event_loop, now);
         self.tick_game();
+        // A game's pictures wait for nothing, from the next one on.
+        let at_once = self.plays_a_game();
+        if std::mem::replace(&mut self.at_once, at_once) != at_once {
+            let primary = self.primary.iter().map(|p| &p.window);
+            for window in primary.chain(self.secondaries.values().map(|sec| &sec.window)) {
+                window.request_redraw();
+            }
+        }
         #[cfg(windows)]
         self.tell_snaps();
 

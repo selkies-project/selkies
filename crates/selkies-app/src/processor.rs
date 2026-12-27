@@ -20,6 +20,8 @@ use crate::canvas::Draws;
 use crate::chrome::{RgbaImageRef, composite_frame};
 use crate::front::draw_over;
 use crate::gpu::{PresentFrame, Sheet, StillSource, VideoSource};
+#[cfg(target_os = "linux")]
+use crate::screen_x11::Screen;
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -32,6 +34,11 @@ pub struct Processor {
     scratch: Vec<u8>,
     #[cfg(target_os = "linux")]
     wire: Option<x11::Wire>,
+    #[cfg(target_os = "linux")]
+    screen: Option<Screen>,
+    /// Whether the frame is to come with the screen's turn.
+    #[cfg(target_os = "linux")]
+    whole: bool,
     /// Declared last, as the others use what it holds.
     window: Arc<Window>,
 }
@@ -51,6 +58,10 @@ impl Processor {
             scratch: Vec::new(),
             #[cfg(target_os = "linux")]
             wire: x11::Wire::of(window),
+            #[cfg(target_os = "linux")]
+            screen: None,
+            #[cfg(target_os = "linux")]
+            whole: false,
             window: Arc::clone(window),
         })
     }
@@ -119,6 +130,10 @@ unsafe impl Draws for Processor {
         if !cfg!(any(target_os = "macos", target_os = "ios")) {
             self.window.pre_present_notify();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(screen) = self.screen.as_mut().filter(|_| self.whole) {
+            screen.sleep_until();
+        }
         buffer.present().map_err(said)?;
         #[cfg(target_os = "linux")]
         if let Some(wire) = &self.wire {
@@ -128,6 +143,17 @@ unsafe impl Draws for Processor {
     }
 
     fn finish(&mut self) {}
+
+    #[cfg(target_os = "linux")]
+    fn keep_whole(&mut self) {
+        self.screen = Screen::of(&self.window);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn await_turn(&mut self, at_once: bool) {
+        // A frame takes longer than a turn to put together. It is handed over at one.
+        self.whole = !at_once && self.screen.as_mut().is_some_and(Screen::is_bare);
+    }
 
     fn leave_thread(&self) {}
 }

@@ -147,7 +147,7 @@ midir = "0.11.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 libc = "0.2"
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "time"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
@@ -156,7 +156,7 @@ x11-dl = "2.21"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies]
-x11rb = { version = "0.13", features = ["allow-unsafe-code", "screensaver", "shape", "xfixes", "xinput"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "dri3", "present", "screensaver", "shape", "xfixes", "xinput"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }

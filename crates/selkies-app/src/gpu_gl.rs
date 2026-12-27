@@ -68,6 +68,8 @@ use crate::gpu::{
     VideoSource, VideoZoomState, ZoomedCard, compute_cover_uv, env_disables_gl, has_rgba_bytes,
     logical_clip_to_gl_scissor, lower_over,
 };
+#[cfg(target_os = "linux")]
+use crate::screen_x11::Screen;
 use video::Video;
 
 /// Attribute locations and byte offsets matching the 80-byte [`UiInstance`] layout.
@@ -399,6 +401,11 @@ pub struct GlPresenter {
     read_fbo: Option<glow::Framebuffer>,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
+    #[cfg(target_os = "linux")]
+    screen: Option<Screen>,
+    /// Whether frames come with the screen's turns.
+    #[cfg(target_os = "linux")]
+    whole: bool,
     /// Declared last so the OS window outlives the GL surface and context on drop.
     window: Arc<Window>,
 }
@@ -644,6 +651,10 @@ impl GlPresenter {
             read_fbo: None,
             surface,
             context,
+            #[cfg(target_os = "linux")]
+            screen: None,
+            #[cfg(target_os = "linux")]
+            whole: false,
             window: Arc::clone(&window),
         };
         Ok((window, presenter))
@@ -858,7 +869,12 @@ impl GlPresenter {
         self.window.pre_present_notify();
         self.surface
             .swap_buffers(&self.context)
-            .map_err(|err| format!("OpenGL swap_buffers failed: {err}"))
+            .map_err(|err| format!("OpenGL swap_buffers failed: {err}"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(screen) = self.screen.as_mut().filter(|_| self.whole) {
+            screen.drawn();
+        }
+        Ok(())
     }
 
     fn ensure_current(&self) -> Result<(), String> {
@@ -1664,6 +1680,33 @@ unsafe impl Draws for GlPresenter {
         if self.ensure_current().is_ok() {
             // SAFETY: the context is current on this thread.
             unsafe { self.gl.finish() };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn keep_whole(&mut self) {
+        self.screen = Screen::of(&self.window);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn await_turn(&mut self, at_once: bool) {
+        let Some(screen) = &mut self.screen else {
+            return;
+        };
+        let whole = !at_once && screen.is_bare();
+        if whole {
+            screen.sleep_before();
+        }
+        if whole != self.whole && self.ensure_current().is_ok() {
+            self.whole = whole;
+            let interval = if whole {
+                SwapInterval::Wait(NonZeroU32::MIN)
+            } else {
+                SwapInterval::DontWait
+            };
+            if let Err(why) = self.surface.set_swap_interval(&self.context, interval) {
+                log::info!(target: "desktop", "OpenGL does not wait for the screen: {why}");
+            }
         }
     }
 

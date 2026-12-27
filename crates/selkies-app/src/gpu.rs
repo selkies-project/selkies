@@ -299,6 +299,17 @@ pub(crate) fn env_disables_gl() -> bool {
     })
 }
 
+/// Whether a window that nothing else keeps whole is drawn with the screen's turns, which
+/// `SELKIES_WAIT_FOR_SCREEN` can say no to.
+pub(crate) fn waits_for_screen() -> bool {
+    !std::env::var("SELKIES_WAIT_FOR_SCREEN").is_ok_and(|said| {
+        matches!(
+            said.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
 /// Animated GPU zoom-in / zoom-out video card transform layered above the fading Session Hub.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoZoomState {

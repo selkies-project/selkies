@@ -1,0 +1,294 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The turns of an X server's screen, for a window that nothing keeps whole.
+//!
+//! Where a compositor runs, it shows whole pictures. Without one, a picture that is drawn while the
+//! screen is being read shows as two halves. So a frame is drawn just before the screen's next turn,
+//! from the newest picture there is by then, and shown with it.
+//!
+//! The turns are heard over a connection of its own, which the window's thread knows nothing of.
+//! Nothing waits to hear of one: they are reckoned from the last that was heard.
+
+use std::time::{Duration, Instant};
+
+use rustix::time::{ClockId, clock_gettime};
+use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+use winit::window::Window;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::Event;
+use x11rb::protocol::present::{ConnectionExt as _, EventMask};
+use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+
+/// How often it is looked whether a compositor runs.
+const LOOK: Duration = Duration::from_secs(1);
+/// What is left between the end of the drawing and the turn, beside the time it took lately.
+const SPARE: u64 = 2_000;
+/// How long the turns are reckoned from the last that was heard.
+const STALE: u64 = 10_000_000;
+/// How long an answer may take, and all that are needed to begin.
+const LOST: u64 = 500_000;
+const MEETING: Duration = Duration::from_millis(200);
+/// How long a turn is taken to be while nobody knows.
+const QUICK: f64 = 8_000.0;
+/// The mark of a question for a turn, beside that for where the screen is.
+const TURN: u32 = 1;
+/// How far off a turn may be heard before the screen counts as another.
+const OFF: u64 = 2_000;
+
+/// When the screen has its turns, in microseconds of the clock that X servers tell them by.
+#[derive(Debug, Default)]
+struct Turns {
+    /// The first turn that was heard of this screen, and the last: when, and its number.
+    first: Option<(u64, u64)>,
+    last: (u64, u64),
+    /// The turn the last frame was for.
+    taken: u64,
+}
+
+impl Turns {
+    fn heard(&mut self, at: u64, number: u64) {
+        // One that went back, or whose turn comes at another time than reckoned, is another screen.
+        let goes_on = self.first.is_some() && number >= self.last.1;
+        let due = self.at(number);
+        if !goes_on || due.is_some_and(|due| due.abs_diff(at) > OFF) {
+            self.first = Some((at, number));
+            self.taken = 0;
+        }
+        self.last = (at, number);
+    }
+
+    /// The time from one turn to the next, once two were heard.
+    fn length(&self) -> Option<f64> {
+        let (at, number) = self.first?;
+        let turns = self.last.1.checked_sub(number).filter(|turns| *turns > 0)?;
+        let took = self.last.0.checked_sub(at)?;
+        Some(took as f64 / turns as f64).filter(|length| (1_000.0..200_000.0).contains(length))
+    }
+
+    /// When turn `number` is, which is not before the last one heard.
+    fn at(&self, number: u64) -> Option<u64> {
+        let after = number.checked_sub(self.last.1)?;
+        Some(self.last.0 + (after as f64 * self.length()?) as u64)
+    }
+
+    /// The next turn a frame can be for that is ready `cost` after `now`: when, and its number. Each
+    /// has one frame.
+    fn next(&self, now: u64, cost: u64) -> Option<(u64, u64)> {
+        let since = (now + cost).saturating_sub(self.last.0);
+        if since > STALE {
+            return None;
+        }
+        let turns = (since as f64 / self.length()?).ceil() as u64;
+        let number = (self.last.1 + turns.max(1)).max(self.taken + 1);
+        // Another screen's numbers may lie anywhere.
+        let number = number.min(self.last.1 + turns + 2);
+        Some((self.at(number)?, number))
+    }
+}
+
+/// The screen a window is on.
+pub struct Screen {
+    to: RustConnection,
+    window: u32,
+    /// Who holds this shows whole pictures.
+    compositor: u32,
+    looked: Option<Instant>,
+    is_bare: bool,
+    turns: Turns,
+    /// When a turn was asked for last.
+    asked: Option<u64>,
+    /// How long the drawing took lately, in microseconds, and when it began.
+    cost: u64,
+    begun: Option<u64>,
+}
+
+fn now() -> u64 {
+    let now = clock_gettime(ClockId::Monotonic);
+    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
+    seconds * 1_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0) / 1_000
+}
+
+impl Screen {
+    /// The screen of `window`, where that is one of an X server that tells its turns.
+    pub fn of(window: &Window) -> Option<Self> {
+        let window = match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok()?,
+            RawWindowHandle::Xcb(handle) => handle.window.get(),
+            _ => return None,
+        };
+        Self::meet(window)
+            .inspect_err(|why| log::info!(target: "desktop", "the screen's turns: {why}"))
+            .ok()
+            .flatten()
+    }
+
+    fn meet(window: u32) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let (to, screen) = x11rb::connect(None)?;
+        // Behind it is a compositor of Wayland, which shows whole pictures.
+        if to.query_extension(b"XWAYLAND")?.reply()?.present {
+            return Ok(None);
+        }
+        to.present_query_version(1, 0)?.reply()?;
+        let name = format!("_NET_WM_CM_S{screen}");
+        let compositor = to.intern_atom(false, name.as_bytes())?.reply()?.atom;
+        let events = to.generate_id()?;
+        to.present_select_input(events, window, EventMask::COMPLETE_NOTIFY)?
+            .check()?;
+        let mut screen = Self {
+            to,
+            window,
+            compositor,
+            looked: None,
+            is_bare: false,
+            turns: Turns::default(),
+            asked: None,
+            cost: 0,
+            begun: None,
+        };
+        // The first few are waited for, before there is anything to draw.
+        let until = Instant::now() + MEETING;
+        while screen.turns.length().is_none() && Instant::now() < until {
+            screen.hear();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(Some(screen))
+    }
+
+    /// Asks for a turn by its number, or with none for where the screen is.
+    fn ask(&mut self, number: Option<u64>) {
+        let serial = u32::from(number.is_some());
+        let number = number.unwrap_or(0);
+        let sent = self
+            .to
+            .present_notify_msc(self.window, serial, number, 0, 0)
+            .map(|_| ());
+        let _ = sent.and_then(|()| self.to.flush());
+        self.asked = Some(now());
+    }
+
+    /// Takes in what the server told, and asks for a turn that is still to come: of one that has gone
+    /// by not every server says when it was.
+    fn hear(&mut self) {
+        let mut told = None;
+        while let Ok(Some(event)) = self.to.poll_for_event() {
+            if let Event::PresentCompleteNotify(turn) = event {
+                if turn.serial == TURN {
+                    self.turns.heard(turn.ust, turn.msc);
+                }
+                told = Some((turn.ust, turn.msc));
+            }
+        }
+        if let Some((at, number)) = told {
+            let since = now().saturating_sub(at) as f64;
+            let gone = since / self.turns.length().unwrap_or(QUICK);
+            self.ask(Some(number + gone as u64 + 2));
+        } else if self.asked.is_none_or(|asked| now() - asked > LOST) {
+            // The window may have gone to a screen that counts otherwise.
+            self.ask(None);
+        }
+    }
+
+    /// Whether nothing but the screen itself keeps the window's pictures whole.
+    pub fn is_bare(&mut self) -> bool {
+        let at = Instant::now();
+        if self.looked.is_none_or(|looked| at - looked >= LOOK) {
+            self.looked = Some(at);
+            let owner = self.to.get_selection_owner(self.compositor);
+            let owner = owner.ok().and_then(|asked| asked.reply().ok());
+            self.is_bare = owner.is_some_and(|answer| answer.owner == x11rb::NONE);
+        }
+        self.is_bare
+    }
+
+    /// Sleeps until a frame that is begun then is ready just before the next turn.
+    pub fn sleep_before(&mut self) {
+        self.hear();
+        let from = now();
+        if let Some((turn, number)) = self.turns.next(from, self.cost + SPARE) {
+            self.turns.taken = number;
+            let begin = turn.saturating_sub(self.cost + SPARE);
+            std::thread::sleep(Duration::from_micros(begin.saturating_sub(from)));
+        }
+        self.begun = Some(now());
+    }
+
+    /// The frame is drawn.
+    pub fn drawn(&mut self) {
+        if let Some(begun) = self.begun.take() {
+            // The longest of late, but no more than leaves the pictures new.
+            let took = now().saturating_sub(begun).min(8_000);
+            self.cost = took.max(self.cost - self.cost / 16);
+        }
+        self.hear();
+    }
+
+    /// Sleeps until the next turn.
+    pub fn sleep_until(&mut self) {
+        self.hear();
+        let from = now();
+        if let Some((turn, number)) = self.turns.next(from, 0) {
+            self.turns.taken = number;
+            std::thread::sleep(Duration::from_micros(turn.saturating_sub(from)));
+        }
+        self.hear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Those of a screen with 60 a second, from number 1000 at 5 s on.
+    fn turns() -> Turns {
+        let mut turns = Turns::default();
+        assert_eq!(turns.next(5_000_000, 0), None, "nothing was heard");
+        turns.heard(5_000_000, 1_000);
+        assert_eq!(
+            turns.next(5_000_000, 0),
+            None,
+            "one says nothing of the next"
+        );
+        turns.heard(6_000_000, 1_060);
+        turns
+    }
+
+    #[test]
+    fn a_frame_is_for_the_next_turn_it_can_be_ready_for() {
+        let mut turns = turns();
+        let (at, number) = turns.next(6_001_000, 3_000).expect("a turn");
+        assert_eq!((at, number), (6_016_666, 1_061));
+        // That one is as good as here.
+        assert_eq!(turns.next(6_015_000, 3_000), Some((6_033_333, 1_062)));
+        // Long after the last that was heard, it is still right.
+        assert_eq!(turns.next(8_001_000, 0), Some((8_016_666, 1_181)));
+        assert_eq!(turns.next(17_000_000, 0), None, "too long");
+
+        turns.taken = number;
+        assert_eq!(turns.next(6_002_000, 3_000), Some((6_033_333, 1_062)));
+    }
+
+    #[test]
+    fn another_screen_is_learnt_anew() {
+        let mut turns = turns();
+        turns.taken = 1_062;
+        // One with 144 a second, which counts from elsewhere.
+        turns.heard(6_100_000, 77);
+        assert_eq!(turns.next(6_100_000, 0), None);
+        turns.heard(6_800_000, 77 + 101);
+        let (at, number) = turns.next(6_801_000, 0).expect("a turn");
+        assert_eq!(number, 77 + 102);
+        assert!(at.abs_diff(6_806_931) <= 1, "{at}");
+    }
+
+    #[test]
+    fn a_turn_that_is_told_twice_or_late_changes_nothing() {
+        let mut turns = turns();
+        turns.heard(6_000_000, 1_060);
+        assert_eq!(turns.next(6_001_000, 0), Some((6_016_666, 1_061)));
+    }
+}

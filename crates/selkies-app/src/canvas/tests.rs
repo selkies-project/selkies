@@ -26,6 +26,11 @@ struct Seen {
     /// Whether the still picture was new in each frame that had one.
     stills: Mutex<Vec<bool>>,
     commands: AtomicUsize,
+    /// Whether it is held before a frame, waiting for the screen, and whether it is there.
+    turn_held: AtomicBool,
+    awaiting: AtomicBool,
+    /// Whether each frame was to come at once.
+    at_once: Mutex<Vec<bool>>,
     /// How wide the interface was that the processor drew, and where the pointer over it.
     sheets: Mutex<Vec<(u32, Option<f32>)>>,
     /// How many of its calls are under way, and whether it is held in the middle of a frame.
@@ -96,6 +101,15 @@ unsafe impl Draws for Fake {
 
     fn finish(&mut self) {
         self.0.finished.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn await_turn(&mut self, at_once: bool) {
+        self.0.at_once.lock().push(at_once);
+        self.0.awaiting.store(true, Ordering::SeqCst);
+        while self.0.turn_held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.awaiting.store(false, Ordering::SeqCst);
     }
 
     fn leave_thread(&self) {}
@@ -240,6 +254,58 @@ fn the_interface_the_processor_drew_stays_as_pictures_come() {
     show();
     seen.until(|seen| seen.drew(Some(1)));
     assert_eq!(*seen.sheets.lock(), [(8, Some(3.0)); 2]);
+}
+
+#[test]
+fn a_frame_that_waited_for_the_screen_has_the_newest_picture() {
+    let (mut canvas, seen) = begin(LONG);
+    let (slot, show) = (LatestPicture::default(), canvas.shower());
+    seen.turn_held.store(true, Ordering::SeqCst);
+    canvas.hand(showing(&slot), None);
+    seen.until(|seen| seen.awaiting.load(Ordering::SeqCst));
+    for id in 1..=3 {
+        *slot.lock() = Some(picture(id));
+        show();
+    }
+    canvas.hand(showing(&slot), Some(interface(2, 1)));
+    seen.turn_held.store(false, Ordering::SeqCst);
+    seen.until(|seen| seen.drew(Some(3)));
+    assert_eq!(seen.commands.load(Ordering::SeqCst), 2);
+    assert_eq!(*seen.frames.lock(), [Some(3)]);
+}
+
+#[test]
+fn a_program_that_is_put_away_as_a_frame_waits_draws_it_no_more() {
+    let (mut canvas, seen) = begin(LONG);
+    seen.turn_held.store(true, Ordering::SeqCst);
+    canvas.hand(Scene::default(), None);
+    seen.until(|seen| seen.awaiting.load(Ordering::SeqCst));
+    let own = Arc::clone(&seen);
+    let screen = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        own.turn_held.store(false, Ordering::SeqCst);
+    });
+    canvas.rest(true);
+    screen.join().expect("the screen");
+    assert!(seen.frames.lock().is_empty());
+    canvas.rest(false);
+    seen.until(|seen| seen.drew(None));
+}
+
+#[test]
+fn a_games_pictures_come_at_once() {
+    let (mut canvas, seen) = begin(LONG);
+    let (slot, show) = (LatestPicture::default(), canvas.shower());
+    let scene = Scene {
+        at_once: true,
+        ..showing(&slot)
+    };
+    canvas.hand(scene, None);
+    seen.until(|seen| seen.drew(None));
+    *slot.lock() = Some(picture(1));
+    show();
+    seen.until(|seen| seen.drew(Some(1)));
+    assert_eq!(seen.at_once.lock().last(), Some(&true));
 }
 
 #[test]

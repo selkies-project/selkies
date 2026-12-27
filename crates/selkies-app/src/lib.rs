@@ -80,6 +80,8 @@ pub mod place;
 pub mod printing;
 #[cfg(not(target_family = "wasm"))]
 mod processor;
+#[cfg(target_os = "linux")]
+mod screen_x11;
 pub mod sent;
 #[cfg(not(target_family = "wasm"))]
 mod soft_keys;

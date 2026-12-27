@@ -33,7 +33,7 @@ impl DesktopApp {
 
 impl PrimaryWindow {
     /// Hands what the window of `size` shows to the thread that draws it, with its `bar` and as far as
-    /// it has `zoom`ed, which the graphics card alone does.
+    /// it has `zoom`ed, which the graphics card alone does. `at_once` is whether a game is played.
     #[expect(
         clippy::too_many_arguments,
         reason = "packs window scene state for the dedicated draw thread"
@@ -47,6 +47,7 @@ impl PrimaryWindow {
         chop: bool,
         bar_crop: Option<(BarEdge, u32)>,
         bar_strip: Option<BarStripTarget>,
+        at_once: bool,
     ) {
         let Renderer { canvas, is_gpu } = &mut self.renderer;
         let zoom = zoom.filter(|_| *is_gpu);
@@ -82,6 +83,7 @@ impl PrimaryWindow {
             chop: chop && streaming,
             bar_crop: if chop && streaming { bar_crop } else { None },
             bar_strip: if chop && streaming { bar_strip } else { None },
+            at_once,
         };
         canvas.hand(scene, interface);
     }
@@ -96,6 +98,7 @@ impl SecondaryWindow {
         chop: bool,
         bar_crop: Option<(BarEdge, u32)>,
         bar_strip: Option<BarStripTarget>,
+        at_once: bool,
     ) {
         let still = &self.still_overlay;
         let scene = Scene {
@@ -107,6 +110,7 @@ impl SecondaryWindow {
             chop,
             bar_crop: if chop { bar_crop } else { None },
             bar_strip: if chop { bar_strip } else { None },
+            at_once,
             ..Scene::default()
         };
         self.renderer.canvas.hand(scene, None);

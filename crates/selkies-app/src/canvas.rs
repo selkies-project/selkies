@@ -52,7 +52,7 @@ use selkies_ui::draw::CpuSurface;
 use crate::bar_strut::{BarEdge, BarStripSink, build_masked_bar_strip, split_crop_y};
 use crate::chrome::RgbaImageRef;
 use crate::front::CursorImage;
-use crate::gpu::{PresentFrame, Sheet, StillSource, VideoSource, VideoZoomState};
+use crate::gpu::{PresentFrame, Sheet, StillSource, VideoSource, VideoZoomState, waits_for_screen};
 use crate::painter::LatestPicture;
 
 /// How long the window's thread waits for this one to let go of the window. Android takes the window
@@ -99,6 +99,11 @@ pub unsafe trait Draws {
     }
     /// Waits until the graphics card is done with what it was given.
     fn finish(&mut self);
+    /// Keeps the window's pictures whole from now on, where nothing else does.
+    fn keep_whole(&mut self) {}
+    /// Waits until a frame should be begun that comes with the screen's next turn, or not, if it is to
+    /// come `at_once`.
+    fn await_turn(&mut self, _at_once: bool) {}
     /// Leaves the calling thread, so that another may use it.
     fn leave_thread(&self);
 }
@@ -157,6 +162,8 @@ pub struct Scene {
     pub bar_crop: Option<(BarEdge, u32)>,
     /// Optional Wayland `Layer::Top` bar strip target updated right after video present.
     pub bar_strip: Option<BarStripTarget>,
+    /// Whether every picture is to be seen as soon as it can be, whole or not, as in a game.
+    pub at_once: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -228,14 +235,14 @@ impl Desk {
         drop(old);
     }
 
-    /// Waits until there is something to draw, or returns nothing once the thread is to leave.
+    /// Waits until there is something to draw, or returns that the thread is to leave.
     /// `shows` is whether the stream's picture is to be seen as things are, and `finish` waits for
     /// what was drawn, as the thread comes to rest.
-    fn next(&self, shows: bool, mut finish: impl FnMut()) -> Option<Waiting> {
+    fn next(&self, shows: bool, mut finish: impl FnMut()) -> bool {
         let mut waiting = self.waiting.lock();
         loop {
             if waiting.stay != Stay::Draws {
-                return None;
+                return false;
             }
             if waiting.rests && !waiting.rested {
                 MutexGuard::unlocked(&mut waiting, &mut finish);
@@ -244,16 +251,25 @@ impl Desk {
                 continue;
             }
             // A picture nobody is to see is no reason to draw.
-            let covered = waiting.covered;
-            let picture = waiting.picture && shows && !covered;
+            let picture = waiting.picture && shows && !waiting.covered;
             if !waiting.rests && (waiting.scene.is_some() || waiting.again || picture) {
-                let taken = std::mem::take(&mut *waiting);
-                (waiting.covered, waiting.begun) = (covered, taken.begun);
-                waiting.since = taken.since.or_else(|| Some(Instant::now()));
-                return Some(taken);
+                waiting.since.get_or_insert_with(Instant::now);
+                return true;
             }
             self.bell.wait(&mut waiting);
         }
+    }
+
+    /// Takes what is to be drawn by now, or nothing if the thread is to do something else since.
+    fn take(&self) -> Option<Waiting> {
+        let mut waiting = self.waiting.lock();
+        if waiting.stay != Stay::Draws || waiting.rests {
+            return None;
+        }
+        let taken = std::mem::take(&mut *waiting);
+        (waiting.covered, waiting.begun) = (taken.covered, taken.begun);
+        waiting.since = taken.since;
+        Some(taken)
     }
 
     /// What was taken last is on the screen.
@@ -288,6 +304,14 @@ unsafe impl Draws for Box<dyn Draws> {
 
     fn finish(&mut self) {
         (**self).finish();
+    }
+
+    fn keep_whole(&mut self) {
+        (**self).keep_whole();
+    }
+
+    fn await_turn(&mut self, at_once: bool) {
+        (**self).await_turn(at_once);
     }
 
     fn leave_thread(&self) {
@@ -410,10 +434,19 @@ impl<D: Draws + 'static> Drop for Canvas<D> {
 
 fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>>) {
     let mut shown = Shown::default();
+    let whole = waits_for_screen();
+    if whole {
+        carried.0.keep_whole();
+    }
     loop {
         let shows = shown.scene.pictures.is_some();
-        let Some(waiting) = desk.next(shows, || carried.0.finish()) else {
+        if !desk.next(shows, || carried.0.finish()) {
             break;
+        }
+        // What comes until then is in the frame.
+        carried.0.await_turn(!whole || shown.scene.at_once);
+        let Some(waiting) = desk.take() else {
+            continue;
         };
         match shown.draw(&mut carried.0, waiting) {
             Ok(()) => desk.drawn(),
