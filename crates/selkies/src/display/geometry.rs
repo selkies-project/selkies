@@ -381,24 +381,28 @@ pub fn output_layout_stage(
     )
 }
 
+/// A monitor by the name of its display, and where the desktop has its upper left corner.
+#[cfg(any(windows, test))]
+pub(crate) type Placed = (String, (i32, i32));
+
 /// The monitors a host has of its own, looked at from time to time: while Windows arranges the
 /// displays anew a monitor may be missing for a moment, so what a look finds counts once the next
 /// one finds the same.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 pub(crate) struct MonitorWatch {
-    known: Option<Vec<String>>,
-    last: Vec<String>,
+    known: Option<Vec<Placed>>,
+    last: Vec<Placed>,
 }
 
 #[cfg(any(windows, test))]
 impl MonitorWatch {
-    /// Take in the names a look found; whether monitors came or went since the first look, or since
-    /// the last time this was so. None at all is a desktop that is not shown, and says nothing.
-    pub(crate) fn changed(&mut self, mut names: Vec<String>) -> bool {
-        names.sort();
-        let settled = !names.is_empty() && names == self.last;
-        self.last = names;
+    /// Take in the monitors a look found, in the order that says which display each is; whether
+    /// one came, went, or has another turn or place since the first look, or since the last time
+    /// this was so. None at all is a desktop that is not shown, and says nothing.
+    pub(crate) fn changed(&mut self, monitors: Vec<Placed>) -> bool {
+        let settled = !monitors.is_empty() && monitors == self.last;
+        self.last = monitors;
         if !settled {
             return false;
         }
@@ -419,19 +423,36 @@ mod tests {
         entries.iter().map(|(d, l)| (d.to_string(), *l)).collect()
     }
 
+    fn look(watch: &mut MonitorWatch, monitors: &[(&str, i32)]) -> bool {
+        let placed = |(name, x): &(&str, i32)| (name.to_string(), (*x, 0));
+        watch.changed(monitors.iter().map(placed).collect())
+    }
+
     #[test]
     fn a_monitor_that_came_or_went_is_told_once_and_a_gap_is_not() {
         let mut watch = MonitorWatch::default();
-        let mut looks = |names: &[&str]| {
-            let names: Vec<String> = names.iter().map(ToString::to_string).collect();
-            watch.changed(names)
-        };
-        let [one, two] = [&["A"][..], &["A", "B"][..]];
+        let mut looks = |monitors: &[(&str, i32)]| look(&mut watch, monitors);
+        let [one, two] = [&[("A", 0)][..], &[("A", 0), ("B", 1920)][..]];
         assert!(!looks(two) && !looks(two), "what was there at first");
-        assert!(!looks(one) && !looks(&["B", "A"]) && !looks(two), "a gap");
+        assert!(!looks(one) && !looks(two) && !looks(two), "a gap");
         assert!(!looks(&[]) && !looks(&[]) && !looks(two) && !looks(two));
         assert!(!looks(one) && looks(one) && !looks(one), "one went");
         assert!(!looks(two) && looks(two) && !looks(two), "and came back");
+    }
+
+    #[test]
+    fn another_primary_display_or_another_place_is_told_once() {
+        let mut watch = MonitorWatch::default();
+        let mut looks = |monitors: &[(&str, i32)]| look(&mut watch, monitors);
+        let first = &[("A", 0), ("B", 1920)][..];
+        assert!(!looks(first) && !looks(first));
+        let swapped = &[("B", 0), ("A", -1920)][..];
+        assert!(!looks(swapped) && looks(swapped), "B is the primary");
+        assert!(!looks(swapped) && !looks(swapped));
+        let left = &[("B", 0), ("A", 1024)][..];
+        assert!(!looks(left) && looks(left), "A is on the other side");
+        assert!(!looks(left) && !looks(left));
+        assert!(!looks(swapped) && !looks(left) && !looks(left), "a moment");
     }
 
     #[test]
