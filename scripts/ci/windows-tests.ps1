@@ -5,7 +5,8 @@
 # infra/windows/build.sh makes the programs with SELKIES_TESTS set. Their tests run one at a time, so
 # that no two take the one desktop, clipboard, or log at once, and the test that is running is the
 # one last named. A test that takes its program down or stands still is a failure like any other: the
-# program runs again without it, so one run shows all that fails.
+# program runs again without it, so one run shows all that fails. A test that skips itself is shown
+# with its reason, which a test that passes otherwise keeps to itself.
 #
 # What needs a GPU, a sound device, a driver, or a desktop to itself is ignored at the test, which
 # says so. Those that ask for no more than the desktop run after the others, on the one this machine has.
@@ -36,12 +37,13 @@ $Desktop = 'requires an interactive Windows desktop|takes the clipboard of the d
 function Invoke-Tests([string]$Program, [string[]]$Without, [string[]]$Only) {
     $start = [Diagnostics.ProcessStartInfo]::new($Program)
     $start.RedirectStandardOutput = $true
-    '--exact', '--test-threads', '1' | ForEach-Object { $start.ArgumentList.Add($_) }
+    '--exact', '--test-threads', '1', '--show-output' | ForEach-Object { $start.ArgumentList.Add($_) }
     $Without | ForEach-Object { '--skip', $_ } | ForEach-Object { $start.ArgumentList.Add($_) }
     if ($Only) { @('--ignored') + $Only | ForEach-Object { $start.ArgumentList.Add($_) } }
     $process = [Diagnostics.Process]::Start($start)
     $wrote = [Text.StringBuilder]::new()
     $buffer = [char[]]::new(4096)
+    $shown = 0
     while ($true) {
         # In pieces and not by line: the name of a running test is a line without its end
         $read = $process.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
@@ -50,10 +52,19 @@ function Invoke-Tests([string]$Program, [string[]]$Without, [string[]]$Only) {
             break
         }
         if ($read.Result -eq 0) { break }
-        $text = [string]::new($buffer, 0, $read.Result)
-        Write-Host -NoNewline $text
-        [void]$wrote.Append($text)
+        [void]$wrote.Append($buffer, 0, $read.Result)
+        # What the tests that passed have printed comes after the last of them, and stays out
+        $all = $wrote.ToString()
+        $end = $all.IndexOf("`nsuccesses:", [StringComparison]::Ordinal)
+        if ($end -lt 0) { $end = $all.Length }
+        if ($end -gt $shown) { Write-Host -NoNewline $all.Substring($shown, $end - $shown); $shown = $end }
     }
+    $rest = $wrote.ToString().Substring($shown)
+    [regex]::Matches($rest, '(?m)^---- (\S+) stdout ----\r?\n(?:(?!---- ).*\r?\n)*?(skipped[:,] .*)') |
+        ForEach-Object { Write-Host "$($_.Groups[1].Value) $($_.Groups[2].Value.Trim())" }
+    $end = $rest.IndexOf("`nfailures:", [StringComparison]::Ordinal)
+    if ($end -lt 0) { $end = $rest.IndexOf("`ntest result:", [StringComparison]::Ordinal) }
+    if ($end -ge 0) { Write-Host -NoNewline $rest.Substring($end) }
     $process.WaitForExit()
     $script:Code = $process.ExitCode
     Write-Host "`nended with $Code"
