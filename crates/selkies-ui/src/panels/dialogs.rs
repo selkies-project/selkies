@@ -414,13 +414,9 @@ fn listed(state: &UiState) -> Vec<&FileEntry> {
         .entries
         .iter()
         .filter(|f| state.files.show_hidden || !f.name.starts_with('.'))
-        .filter(|f| f.name.to_lowercase().contains(&words))
+        .filter(|f| words.is_empty() || f.name.to_lowercase().contains(&words))
         .collect();
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    out.sort_by_cached_key(|f| (!f.is_dir, f.name.to_lowercase()));
     out
 }
 
@@ -509,9 +505,10 @@ fn files(make: &Make<'_>) -> Dialog {
     }
 
     let entries = listed(s);
+    let get = r.file_download.then(|| make.words("files.download"));
     let mut body: Vec<Node> = entries
         .iter()
-        .map(|file| file_row(make, file, r.file_download))
+        .map(|file| file_row(file, get.as_deref()))
         .collect();
     if let Some(error) = &held.error {
         body.insert(0, Node::text("files:error", clean(error), Prose::Alarm));
@@ -563,8 +560,8 @@ fn to_the_minute(time: &str) -> String {
     }
 }
 
-/// One file or folder.
-fn file_row(make: &Make<'_>, file: &FileEntry, download: bool) -> Node {
+/// One file or folder, with a button called `download` where it may be fetched.
+fn file_row(file: &FileEntry, download: Option<&str>) -> Node {
     let mut about: Vec<String> = file
         .size
         .filter(|_| !file.is_dir)
@@ -592,16 +589,13 @@ fn file_row(make: &Make<'_>, file: &FileEntry, download: bool) -> Node {
     };
     if file.is_dir {
         node.act = Act::Named(format!("files:cd:{}", file.path));
-    } else if download {
+    } else if download.is_some() {
         node.act = Act::Named(format!("{get}:{}", file.path));
     }
-    if download {
+    if let Some(name) = download {
         let id = format!("{get}:{}", file.path);
-        node.children.push(Node::button(
-            id.clone(),
-            make.words("files.download"),
-            Act::Named(id),
-        ));
+        node.children
+            .push(Node::button(id.clone(), name, Act::Named(id)));
     }
     node
 }
