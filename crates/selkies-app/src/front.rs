@@ -125,6 +125,8 @@ use capture::{Capture, Carried};
 /// How long the interface shows why no session was opened, in milliseconds: it says what to do.
 const FAILURE_STAYS_MS: u32 = 15_000;
 
+/// How long the session's updates are taken in at a time, on the window's thread.
+const HEARS: Duration = Duration::from_millis(8);
 /// How long a server may take to answer that it sends masks: one from before the mode never does.
 const SEAMLESS_ANSWER: Duration = Duration::from_secs(3);
 
@@ -3227,9 +3229,11 @@ impl FrontController {
 
     /// Drains inbound decoded video frames and transport/HTTP updates from the background session,
     /// returning `true` if visuals changed and the host should redraw.
+    ///
+    /// A server may say more than can be taken in between two pictures, so it is heard for a moment
+    /// at a time: the window answers its user however much comes.
     pub fn poll_session_events(&mut self) -> bool {
         let mut needs_redraw = false;
-        let mut updates = Vec::new();
         let mut newest = None;
         self.give_up_on_masks(Instant::now());
         self.end_chord(Instant::now());
@@ -3237,9 +3241,6 @@ impl FrontController {
         if let Some(session) = self.session.as_mut() {
             self.backlog.lock().go(&session.cmd_tx);
             newest.clone_from(&session.latest_video.lock());
-            while let Ok(update) = session.update_rx.try_recv() {
-                updates.push(update);
-            }
         }
 
         let takes = self.painter.takes_pictures();
@@ -3254,9 +3255,13 @@ impl FrontController {
             needs_redraw |= takes;
         }
 
-        for update in updates {
-            if self.apply_session_update(update) {
-                needs_redraw = true;
+        let begun = Instant::now();
+        while let Some(update) = self.next_update() {
+            needs_redraw |= self.apply_session_update(update);
+            // The rest waits for the next turn, which this asks for.
+            if begun.elapsed() >= HEARS {
+                self.painter.wake();
+                break;
             }
         }
 
@@ -3288,6 +3293,10 @@ impl FrontController {
         // After all that was heard, as the loop may sleep from here on.
         needs_redraw |= self.tell_interface();
         needs_redraw
+    }
+
+    fn next_update(&mut self) -> Option<SessionUpdate> {
+        self.session.as_mut()?.update_rx.try_recv().ok()
     }
 
     fn apply_sealskin_update(&mut self, update: SealSkinUpdate) -> bool {
@@ -5750,6 +5759,45 @@ mod tests {
             toast.offer.is_none(),
             "one that may not switch is not asked"
         );
+    }
+
+    #[test]
+    fn a_server_that_says_much_leaves_the_window_its_turns() {
+        let dir = TempDirGuard::new("much");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let metrics = ViewportPreset::Desktop720p.metrics();
+        let native = ClientCapabilities::desktop_native();
+        let mut front = FrontController::new(vault, metrics, native).expect("a front");
+        front.connect_direct(ClientConfig::new("https://127.0.0.1:9"));
+        let side = MAX_REMOTE_CURSOR_DIMENSION;
+        let blank = vec![0; (side * side * 4) as usize];
+        let png = encode_test_png(side, side, PngColorType::Rgba, &blank);
+        let cursor = json!({"curdata": BASE64_STANDARD.encode(png)}).to_string();
+        let (tx, update_rx) = mpsc::channel(200);
+        for _ in 0..200 {
+            let update = SessionUpdate::CursorUpdate(cursor.clone());
+            tx.try_send(update).expect("there is room");
+        }
+        front.session.as_mut().expect("a session").update_rx = update_rx;
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
+        front.painter.wake_by(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        front.poll_session_events();
+        assert!(tx.capacity() < 200, "not all at once");
+        let asked = woken.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(asked > 0, "another turn is asked for");
+        let mut turns = 1;
+        while tx.capacity() < 200 {
+            front.painter.looks();
+            front.poll_session_events();
+            turns += 1;
+        }
+        let cursors = front.drain_window_actions().into_iter();
+        let cursors = cursors.filter(|a| matches!(a, WindowAction::SetRemoteCursor(_)));
+        assert!(cursors.count() >= 200, "and all is heard, in {turns} turns");
     }
 
     #[test]
