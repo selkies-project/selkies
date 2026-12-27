@@ -36,9 +36,9 @@ interface Control { id: string; label: string; rect: [number, number, number, nu
 
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
 
-/** Everything the interface has on the screen. */
+/** Everything the interface has on the screen: nothing before it has come, which is after the picture. */
 async function controls(page: Page): Promise<Control[]> {
-    const told = await ev<{ tree?: { elements: Control[] } }>(page, `JSON.parse(window.__selkiesUiAgent('{"cmd":"layout"}'))`);
+    const told = await ev<{ tree?: { elements: Control[] } }>(page, `JSON.parse(window.__selkiesUiAgent?.('{"cmd":"layout"}') ?? '{}')`);
     return told.tree?.elements ?? [];
 }
 
