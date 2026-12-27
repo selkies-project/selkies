@@ -732,6 +732,7 @@ impl DesktopApp {
         if active && !self.seamless_overlay {
             if let Some(p) = self.primary.as_mut() {
                 self.pre_seamless_maximized = p.window.is_maximized();
+                surface::see_through(&p.window, true);
                 p.chrome.set_in_session(false);
                 p.last_active_split = None;
                 p.last_bar_strip = None;
@@ -744,6 +745,7 @@ impl DesktopApp {
                 p.window.request_redraw();
             }
             for sec in self.secondaries.values_mut() {
+                surface::see_through(&sec.window, true);
                 sec.chrome.set_in_session(false);
                 sec.last_active_split = None;
                 sec.last_bar_strip = None;
@@ -764,6 +766,7 @@ impl DesktopApp {
             if let Some(p) = self.primary.as_mut() {
                 p.click_through.clear(&p.window);
                 p.bar_strut.clear(&p.window);
+                surface::see_through(&p.window, false);
                 p.last_active_split = None;
                 p.last_bar_strip = None;
                 p.chrome.set_in_session(streaming);
@@ -775,6 +778,7 @@ impl DesktopApp {
             for sec in self.secondaries.values_mut() {
                 sec.click_through.clear(&sec.window);
                 sec.bar_strut.clear(&sec.window);
+                surface::see_through(&sec.window, false);
                 sec.last_active_split = None;
                 sec.last_bar_strip = None;
                 sec.chrome.set_in_session(true);
@@ -1387,6 +1391,7 @@ impl DesktopApp {
                     card.renderer_name(),
                     card.version_string(),
                 );
+                surface::see_through(&window, false);
                 (window, Box::new(card), true)
             }
             Err(why) => {
