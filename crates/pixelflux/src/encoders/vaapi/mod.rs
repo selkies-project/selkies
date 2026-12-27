@@ -1933,7 +1933,12 @@ impl VaapiEncoder {
             return;
         }
         match Self::on_device(self.device.clone(), settings, self.codec, self.input) {
-            Ok(session) => *self = session,
+            Ok(mut session) => {
+                // One that has coded nothing says no size yet, and a still screen's cleanup is cut
+                // to a few frames on an encoder that says none (`EncoderQuality::converges`).
+                session.last_bytes = self.last_bytes;
+                *self = session;
+            }
             Err(e) => {
                 self.reference_cap = asked;
                 eprintln!(
