@@ -46,6 +46,12 @@ impl Permission {
         Self::of("android.permission.RECORD_AUDIO")
     }
 
+    /// The camera.
+    #[cfg(target_os = "android")]
+    pub const fn camera() -> Self {
+        Self::of("android.permission.CAMERA")
+    }
+
     const fn of(name: &'static str) -> Self {
         Self {
             name,

@@ -233,7 +233,7 @@ fn beside(at: (i32, i32), inner: PhysicalSize<u32>, outer: PhysicalSize<u32>) ->
 }
 
 #[cfg(target_os = "android")]
-pub use android::{activity, ask, belongs_to, class, keep_on, with_env};
+pub use android::{activity, ask, belongs_to, class, keep_on, turned, with_env};
 
 /// Android's insets, which only its views know. They are read on the thread the views belong to
 /// and kept here for the thread that draws.
@@ -427,6 +427,35 @@ mod android {
             }
             found
         })
+    }
+
+    /// How far what the screen shows is turned from how the phone stands by itself, in degrees.
+    pub fn turned() -> Option<u32> {
+        let app = activity()?;
+        let quarters = with_env(&app, |env| {
+            let activity: jni::sys::jobject = app.activity_as_ptr().cast();
+            // SAFETY: a global reference to the activity, which `app` holds.
+            let activity = unsafe { env.as_cast_raw::<Global<JObject<'_>>>(&activity)? };
+            let windows = env
+                .call_method(
+                    activity.as_ref(),
+                    jni_str!("getWindowManager"),
+                    jni_sig!(() -> android.view.WindowManager),
+                    &[],
+                )?
+                .l()?;
+            let display = env
+                .call_method(
+                    &windows,
+                    jni_str!("getDefaultDisplay"),
+                    jni_sig!(() -> android.view.Display),
+                    &[],
+                )?
+                .l()?;
+            env.call_method(&display, jni_str!("getRotation"), jni_sig!(() -> int), &[])?
+                .i()
+        });
+        u32::try_from(quarters.ok()?).ok().map(|by| by % 4 * 90)
     }
 
     /// The class of the package's own that is called `name`. The activity's class is the system's,

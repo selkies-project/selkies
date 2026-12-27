@@ -10,12 +10,15 @@
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
-use selkies_client_core::camera::{MAX_LONG_SIDE, MAX_SHORT_SIDE, Matrix, RawFormat, RawPicture};
+use selkies_client_core::camera::{Matrix, RawFormat, RawPicture};
 
 use super::CameraError;
 
 /// The most bytes a picture is copied with: the largest that is sent, at four bytes a pixel.
-pub const MOST_BYTES: usize = MAX_LONG_SIDE as usize * MAX_SHORT_SIDE as usize * 4;
+#[cfg(not(target_os = "android"))]
+pub const MOST_BYTES: usize = selkies_client_core::camera::MAX_LONG_SIDE as usize
+    * selkies_client_core::camera::MAX_SHORT_SIDE as usize
+    * 4;
 
 /// A picture that has left the camera's memory.
 #[derive(Debug)]
@@ -74,7 +77,7 @@ impl Latest {
     }
 
     /// Says that no more will come.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     pub fn end(&self, why: CameraError) {
         self.state.lock().ended.get_or_insert(why);
         self.came.notify_one();

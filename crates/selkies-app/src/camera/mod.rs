@@ -7,8 +7,8 @@
 //! The cameras of this device behind one interface: [`Cameras`] lists them and opens one, and an
 //! open [`Camera`] hands over its pictures until it is dropped, which closes the device.
 //!
-//! Linux has them over V4L2 (`v4l2`), Windows over Media Foundation (`media_foundation`), and
-//! macOS and iOS over AVFoundation (`av_foundation`); elsewhere
+//! Linux has them over V4L2 (`v4l2`), Windows over Media Foundation (`media_foundation`), macOS
+//! and iOS over AVFoundation (`av_foundation`), and Android over Camera2 (`camera2`); elsewhere
 //! there are none ([`SUPPORTED`]). Each says what it can do as a list of [`Mode`]s, and [`best`]
 //! picks among them for all. A camera is asked for its newest picture and forgets the older ones,
 //! so whoever is busy with one when the next comes never gets behind. [`uplink`] encodes them on a
@@ -21,11 +21,15 @@ use selkies_client_core::camera::{MAX_LONG_SIDE, MAX_SHORT_SIDE, RawFormat, RawP
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod av_foundation;
-#[cfg(any(windows, target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "android")]
+mod camera2;
+#[cfg(any(windows, target_os = "macos", target_os = "ios", target_os = "android"))]
 mod latest;
 #[cfg(windows)]
 mod media_foundation;
 pub mod uplink;
+#[cfg(any(target_os = "android", test))]
+mod upright;
 #[cfg(target_os = "linux")]
 mod v4l2;
 
@@ -34,7 +38,8 @@ pub const SUPPORTED: bool = cfg!(any(
     target_os = "linux",
     windows,
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "android"
 ));
 
 /// The pictures a second it is asked for, and those below which a smaller picture is better.
@@ -176,15 +181,35 @@ pub fn system() -> Arc<dyn Cameras> {
     return Arc::new(media_foundation::Devices);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     return Arc::new(av_foundation::Devices);
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    return Arc::new(camera2::Devices);
+    #[cfg(not(any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android"
+    )))]
     return Arc::new(NoCameras);
 }
 
 /// The cameras of a system none are reached on.
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android"
+)))]
 struct NoCameras;
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android"
+)))]
 impl Cameras for NoCameras {
     fn list(&self) -> Result<Vec<CameraInfo>, CameraError> {
         Ok(Vec::new())
