@@ -532,6 +532,8 @@ mod wl {
 
     use super::{BarEdge, BarPointerEvent};
 
+    mod hands;
+
     struct PresentPayload {
         width: u32,
         height: u32,
@@ -887,6 +889,7 @@ mod wl {
         activation: Option<xdg_activation_v1::XdgActivationV1>,
         seat: Option<wl_seat::WlSeat>,
         pointer: Option<wl_pointer::WlPointer>,
+        hands: hands::Hands,
         outputs: Vec<OutputEntry>,
         bar: Option<ActiveBar>,
         pointer_on_bar: bool,
@@ -898,6 +901,34 @@ mod wl {
     }
 
     impl State {
+        /// The pointer is at `at` on the bar.
+        fn move_to(&mut self, at: (f32, f32)) {
+            self.pointer_pos = at;
+            let (x, y) = at;
+            let _ = self.events_tx.send(BarPointerEvent::Motion { x, y });
+        }
+
+        /// A button went down, or up, where the pointer is.
+        fn turn(&self, button: u32, pressed: bool) {
+            let (x, y) = self.pointer_pos;
+            let _ = self.events_tx.send(BarPointerEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            });
+        }
+
+        /// Asks for the right to raise the window, by the press that has `serial`.
+        fn ask_to_raise(&self, serial: u32, qh: &QueueHandle<Self>) {
+            if let (Some(act), Some(seat), Some(bar)) = (&self.activation, &self.seat, &self.bar) {
+                let token = act.get_activation_token(qh, ());
+                token.set_serial(serial, seat);
+                token.set_surface(&bar.wl_surface);
+                token.commit();
+            }
+        }
+
         fn apply_configure(
             &mut self,
             qh: &QueueHandle<Self>,
@@ -1107,6 +1138,7 @@ mod wl {
             activation: None,
             seat: None,
             pointer: None,
+            hands: hands::Hands::default(),
             outputs: Vec::new(),
             bar: None,
             pointer_on_bar: false,
@@ -1246,6 +1278,11 @@ mod wl {
                     }
                     "wl_seat" if state.seat.is_none() => {
                         state.seat = Some(registry.bind(name, version.clamp(1, 7), qh, ()));
+                        state.hands.sit(state.seat.as_ref(), qh);
+                    }
+                    "zwp_tablet_manager_v2" => {
+                        state.hands.manage(registry.bind(name, 1, qh, ()));
+                        state.hands.sit(state.seat.as_ref(), qh);
                     }
                     "wl_output" => {
                         let output = registry.bind(name, version.clamp(2, 4), qh, name);
@@ -1305,6 +1342,8 @@ mod wl {
                 {
                     ptr.release();
                 }
+                let touches = caps.contains(wl_seat::Capability::Touch);
+                state.hands.touch(seat, touches, qh);
             }
         }
     }
@@ -1328,11 +1367,7 @@ mod wl {
                     state.pointer_on_bar =
                         state.bar.as_ref().is_some_and(|b| b.wl_surface == surface);
                     if state.pointer_on_bar {
-                        state.pointer_pos = (surface_x as f32, surface_y as f32);
-                        let _ = state.events_tx.send(BarPointerEvent::Motion {
-                            x: state.pointer_pos.0,
-                            y: state.pointer_pos.1,
-                        });
+                        state.move_to((surface_x as f32, surface_y as f32));
                     }
                 }
                 wl_pointer::Event::Leave { .. } => {
@@ -1343,11 +1378,7 @@ mod wl {
                     surface_y,
                     ..
                 } if state.pointer_on_bar => {
-                    state.pointer_pos = (surface_x as f32, surface_y as f32);
-                    let _ = state.events_tx.send(BarPointerEvent::Motion {
-                        x: state.pointer_pos.0,
-                        y: state.pointer_pos.1,
-                    });
+                    state.move_to((surface_x as f32, surface_y as f32));
                 }
                 wl_pointer::Event::Button {
                     serial,
@@ -1362,21 +1393,10 @@ mod wl {
                         _ => return,
                     };
                     let pressed = btn_state == wl_pointer::ButtonState::Pressed;
-                    if pressed
-                        && let (Some(act), Some(seat), Some(bar)) =
-                            (&state.activation, &state.seat, &state.bar)
-                    {
-                        let token = act.get_activation_token(qh, ());
-                        token.set_serial(serial, seat);
-                        token.set_surface(&bar.wl_surface);
-                        token.commit();
+                    if pressed {
+                        state.ask_to_raise(serial, qh);
                     }
-                    let _ = state.events_tx.send(BarPointerEvent::Button {
-                        x: state.pointer_pos.0,
-                        y: state.pointer_pos.1,
-                        button: wire_btn,
-                        pressed,
-                    });
+                    state.turn(wire_btn, pressed);
                 }
                 wl_pointer::Event::Axis {
                     axis: WEnum::Value(axis),
