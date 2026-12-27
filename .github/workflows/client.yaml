@@ -253,14 +253,13 @@ jobs:
           SELKIES_CLIENT: "1"
         run: infra/windows/build.sh out
       - name: Pack the installer
-        # And one of a later version around the same program, to upgrade to
+        # And later ones around the same program, to upgrade to
         run: |
           infra/windows/msi.sh out "${SELKIES_VERSION}"
-          mkdir -p media later
+          mkdir -p media
           mv out/*.msi media/
-          infra/windows/msi.sh out 255.0.0
-          mv out/*.msi later/
           cp out/selkies-client.exe "media/selkies-client-${SELKIES_VERSION}-x86_64.exe"
+          scripts/ci/later-installers.sh out later
           ls -la media/
           mkdir client-installer
           cp media/*.msi client-installer/

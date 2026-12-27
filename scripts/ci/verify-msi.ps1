@@ -10,13 +10,15 @@
 # left behind but the user's own files. The programs state one product, version,
 # and publisher. Last, the one line of the docs (scripts/install.ps1) installs it.
 #
-# Usage: verify-msi.ps1 <folder of the program and the installer> <folder of a later installer>
+# Usage: verify-msi.ps1 <folder of the program and the installer> <folder of the later installers>
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
 $ErrorActionPreference = 'Stop'
 
 $folder = Join-Path $env:ProgramFiles 'Selkies'
 $first = (Get-Item "$Media/*.msi").FullName
-$second = (Get-Item "$Later/*.msi").FullName
+# A pre-release and its release (later-installers.sh), whose programs have the same version
+$candidate = (Get-Item "$Later/selkies-255.0.0rc1-*.msi").FullName
+$second = (Get-Item "$Later/selkies-255.0.0-*.msi").FullName
 $camera = 'HKLM:\Software\Classes\CLSID\{95F8F9F6-9056-4F2E-9038-F9480ABCF663}'
 $source = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies'
 $shortcuts = 'Selkies server', 'Selkies password' | ForEach-Object { Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\$_.lnk" }
@@ -171,12 +173,15 @@ Get-Rules | Where-Object { ($_ | Get-NetFirewallPortFilter).Protocol -eq 'TCP' }
 $kept = Join-Path $env:LOCALAPPDATA 'Selkies'
 'the password' | & "$folder\selkies.exe" service password
 Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$kept\password.txt")) 'a password is kept'
-Invoke-Installer "/i `"$second`""
-Assert (Test-Path "$kept\password.txt") 'an upgrade leaves the password'
-$service = Get-Installed
-Assert-Fields "$folder\selkies-display-agent.exe"
-Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
-Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
+foreach ($next in $candidate, $second) {
+    Invoke-Installer "/i `"$next`""
+    Write-Host "upgraded to $next"
+    Assert (Test-Path "$kept\password.txt") 'an upgrade leaves the password'
+    $service = Get-Installed
+    foreach ($program in 'selkies.exe', 'selkies-display-agent.exe', 'selkies-camera.dll') { Assert-Fields "$folder\$program" }
+    Assert ($service.PathName -eq $path) "an upgrade keeps the arguments: $path"
+    Assert ($service.State -eq 'Running') 'the service runs after the upgrade'
+}
 Assert ((Get-Rules).Count -eq 4) 'the rules are there once after the upgrade'
 Assert (Test-Path $camera) 'and the camera'
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
