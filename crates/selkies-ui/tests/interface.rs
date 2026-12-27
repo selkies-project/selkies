@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use selkies_ui::contract::{
     ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, UiCommand, UiShellId,
 };
+use selkies_ui::font::{Face, measure_text};
 use selkies_ui::i18n::Locale;
 use selkies_ui::input::{
     DisplayMetrics, KeyCode, Modifiers, MouseButton, PadButton, UiInput, ViewportPreset,
@@ -25,7 +26,7 @@ use selkies_ui::state::{
     AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, HubTab, LinkAsk, MediaPlayerInfo,
     ModalKind, Opening, PageNotice, PageTool, ToastLevel, Unfinished,
 };
-use selkies_ui::tree::{Prose, What};
+use selkies_ui::tree::{Prose, What, Width};
 use serde_json::{Value, json};
 
 const LOOKS: [UiShellId; 4] = UiShellId::ALL;
@@ -333,6 +334,65 @@ fn a_chord_of_ones_own_is_written_added_and_taken_away() {
         assert!(ui.scene().find("chord:refused").is_none());
         assert_eq!(press(&mut ui, "chord:add"), tool("chord:add:Ctrl+Shift+T"));
         assert_eq!(ui.state.text("chord:new"), "");
+    }
+}
+
+/// A button that shares a row takes a row more before its words are cut.
+#[test]
+fn no_button_beside_another_has_its_words_cut_in_any_language() {
+    let presets = [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait];
+    for locale in Locale::ALL {
+        for (look, preset) in LOOKS
+            .into_iter()
+            .flat_map(|look| presets.map(|p| (look, p)))
+        {
+            // The first view has the most of them beside it, and German long words on every one.
+            let views = if locale == Locale::De {
+                View::ALL.len()
+            } else {
+                1
+            };
+            for view in 0..views {
+                let mut ui = open_at(look, preset.metrics(), view);
+                ui.state.locale = locale;
+                let midi = ui.state.translator().t("topMenu.midi").to_owned();
+                ui.state.page_tools = vec![PageTool {
+                    card: "streams".to_owned(),
+                    id: "midi".to_owned(),
+                    name: midi,
+                    on: Some(false),
+                    own: false,
+                }];
+                ui.rebuild();
+                let place = format!("{locale:?}, {look}, {}, view {view}", preset.as_str());
+                let look = Look::new(&ui.state, &ui.metrics);
+                let shared: Vec<&Placed> = ui
+                    .scene()
+                    .items()
+                    .filter(|item| matches!(item.node.width, Width::Share(_)))
+                    .collect();
+                for item in &shared {
+                    let (What::Button { sub } | What::Chip { sub, .. } | What::Pick { sub, .. }) =
+                        &item.node.what
+                    else {
+                        continue;
+                    };
+                    let is_beside = shared.iter().any(|other| {
+                        other.node.id != item.node.id
+                            && other.rect[1] == item.rect[1]
+                            && (other.rect[0] - item.rect[0]).abs() < item.rect[2] * 1.5
+                    });
+                    if !sub.is_empty() || !is_beside {
+                        continue;
+                    }
+                    let is_tall = !item.node.icon.is_empty() && item.rect[3] >= look.px(44.0);
+                    let size = if is_tall { look.px(11.0) } else { look.body() };
+                    let words = look.case(&item.node.name);
+                    let wide = measure_text(Face::Bold, size, &words).0;
+                    assert!(wide <= item.rect[2], "{place}: {words} is cut");
+                }
+            }
+        }
     }
 }
 

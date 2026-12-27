@@ -283,6 +283,35 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// How narrow a node that shares a row may be: a button has its words whole in any language.
+    pub(crate) fn least(&self, node: &Node) -> f32 {
+        let Width::Share(least) = node.width else {
+            return 0.0;
+        };
+        let words = match &node.what {
+            What::Button { sub } | What::Chip { sub, .. } | What::Pick { sub, .. }
+                if sub.is_empty() =>
+            {
+                let (body, room) = (self.look.body(), |room| self.look.px(room));
+                if node.icon.is_empty() {
+                    self.words(&node.name, body) + room(14.0)
+                } else if self.look.control() >= room(44.0) {
+                    // A tall button has its mark over the words, which are smaller there.
+                    self.words(&node.name, room(11.0)) + 7.0
+                } else {
+                    self.words(&node.name, body) + room(38.0)
+                }
+            }
+            _ => 0.0,
+        };
+        self.look.px(least).max(words)
+    }
+
+    /// How wide a button's words are at their widest.
+    fn words(&self, name: &str, size: f32) -> f32 {
+        font::measure_text(Face::Bold, size, &self.look.case(name)).0
+    }
+
     /// Splits nodes into the rows they stand in at `width`.
     fn rows(&self, nodes: &[Node], width: f32) -> Vec<Row> {
         let gap = self.look.gap();
@@ -304,13 +333,7 @@ impl<'a> Flow<'a> {
             }
             let widest = nodes[from..from + run]
                 .iter()
-                .map(|node| {
-                    if let Width::Share(least) = node.width {
-                        self.look.px(least)
-                    } else {
-                        0.0
-                    }
-                })
+                .map(|node| self.least(node))
                 .fold(1.0, f32::max);
             let most = (((width + gap) / (widest + gap)) as usize).clamp(1, run);
             let count = run.div_ceil(most);
@@ -457,16 +480,12 @@ impl<'a> Flow<'a> {
         let own = |node: &Node| match node.width {
             Width::Own(wide) => Some(self.look.px(wide)),
             Width::Words => {
-                let words = self.look.case(&node.name);
                 let mark = if node.icon.is_empty() && !matches!(node.what, What::Prompt(_)) {
                     0.0
                 } else {
                     26.0
                 };
-                Some(
-                    font::measure_text(Face::Bold, self.look.body(), &words).0
-                        + self.look.px(mark + 22.0),
-                )
+                Some(self.words(&node.name, self.look.body()) + self.look.px(mark + 22.0))
             }
             _ => None,
         };

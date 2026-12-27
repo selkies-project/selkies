@@ -415,7 +415,15 @@ impl Stage<'_> {
     /// right, and the modes in a dock at the foot.
     fn rails(&self, full: Rect) -> Vec<Part> {
         let state = self.state;
-        let own = |node: Node| node.wide(Width::Own(if self.look.touch { 48.0 } else { 40.0 }));
+        let own = |node: Node| {
+            // One without a mark is known by its words alone.
+            let wide = if node.icon.is_empty() {
+                Width::Words
+            } else {
+                Width::Own(if self.look.touch { 48.0 } else { 40.0 })
+            };
+            node.wide(wide)
+        };
         let mut more: Vec<Node> = quick::streams(state).into_iter().map(own).collect();
         let (open, modes): (Vec<Node>, Vec<Node>) = quick::tools(state)
             .into_iter()
@@ -431,14 +439,20 @@ impl Stage<'_> {
             .into_iter()
             .filter_map(|card| card.beside(&dock_row))
             .collect();
-        let dock_width = (dock_row.len() as f32 * self.px(150.0)).min(full[2]);
+        // The dock is one line, so it is as wide as the widest of its words asks for.
+        let flow = Flow::new(self.look);
+        let each = dock_row.iter().map(|node| flow.least(node));
+        let each = each.fold(self.px(136.0), f32::max);
+        let buttons = dock_row.len() as f32;
+        let dock_width = buttons * (each + gap) - gap + self.px(28.0);
+        let dock_width = dock_width.min(full[2]);
         let dock = [
             full[0] + (full[2] - dock_width) * 0.5,
             full[1],
             dock_width,
             full[3],
         ];
-        let foot = self.bar("dock", dock, Keep::Bottom, Node::group("modes", dock_row));
+        let foot = self.bar("dock", dock, Keep::Bottom, Node::bar("modes", dock_row));
         let y = top.rect[1] + top.rect[3] + gap;
         let height = foot.rect[1] - gap - y;
         let side = View::Stats
