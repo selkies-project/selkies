@@ -73,7 +73,7 @@ async fn capture_is_asked_for_only_while_the_desktop_uses_the_device() {
         .is_ok_and(|s| s.success());
     assert!(built, "make -C {} failed", addon.display());
     let interposer = addon.join("selkies_v4l2_interposer.so");
-    let index = std::env::var("SELKIES_WEBCAM_DEVICE").unwrap_or_else(|_| "0".into());
+    let index = std::env::var("SELKIES_WEBCAM_INDEX").unwrap_or_else(|_| "0".into());
     let device = format!("/dev/video{index}");
 
     let server = server::launch("capture-demand")
@@ -95,7 +95,7 @@ async fn capture_is_asked_for_only_while_the_desktop_uses_the_device() {
     );
 
     // /dev/video0 is the interposer's own default, not a guess about this host's loopback nodes:
-    // SELKIES_WEBCAM_DEVICE picks another index and neither the server nor this suite sets it,
+    // SELKIES_WEBCAM_INDEX picks another index and neither the server nor this suite sets it,
     // so the two agree by construction. The camera socket is in the server's runtime directory,
     // which an application of its session shares. The shell opens the device and becomes the
     // sleep that holds it, so ending that one process closes it.

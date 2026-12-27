@@ -143,3 +143,41 @@ fn without_a_named_directory_the_socket_is_in_the_users_own() {
     );
     checks.finish("");
 }
+
+/// `SELKIES_WEBCAM_INDEX` picks the device. `SELKIES_WEBCAM_DEVICE` is the server's setting for a
+/// kernel device, which an application's environment holds too: only a number in it, as this
+/// library once read it, picks one.
+#[test]
+fn the_index_picks_the_device_and_the_servers_device_setting_does_not() {
+    let dir = scratch("v4l2-interposer-index");
+    let lib = interposer(&dir);
+    let mut checks = Checks::new("v4l2-interposer-index");
+    for (index, device, expected) in [
+        ("3", "", 3),
+        ("", "", 0),
+        ("", "2", 2),
+        ("3", "2", 3),
+        ("", "/dev/video10", 0),
+        ("", "auto", 0),
+        ("4x", "", 0),
+    ] {
+        let ran = run_within(
+            Command::new("true")
+                .env("LD_PRELOAD", &lib)
+                .env("WEBCAM_LOG", "1")
+                .env("SELKIES_WEBCAM_SOCKET_PATH", &dir)
+                .env("SELKIES_WEBCAM_INDEX", index)
+                .env("SELKIES_WEBCAM_DEVICE", device),
+            Duration::from_secs(20),
+        );
+        let named = format!("/dev/video{expected} -> ");
+        let socket = format!("/selkies_webcam{expected}.sock.");
+        checks.check(
+            &format!("index {index:?} and device {device:?} give {expected}"),
+            ran.as_ref()
+                .is_ok_and(|r| r.stderr.contains(&named) && r.stderr.contains(&socket)),
+            ran.map_or_else(|e| e, |r| r.stderr),
+        );
+    }
+    checks.finish("");
+}

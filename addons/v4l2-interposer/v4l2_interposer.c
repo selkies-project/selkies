@@ -114,7 +114,7 @@ typedef int ioctl_request_t;
 #define SOCKET_CONFIG_READ_TIMEOUT_MS 5000
 
 /* Default virtual device and its backing socket's directory. The device index
- * is overridable with SELKIES_WEBCAM_DEVICE; the socket directory with
+ * is overridable with SELKIES_WEBCAM_INDEX; the socket directory with
  * SELKIES_WEBCAM_SOCKET_PATH, else XDG_RUNTIME_DIR, else this user's own under
  * /tmp, matching the backend. */
 #define WC_DEFAULT_DEVICE_PATH "/dev/video0"
@@ -523,10 +523,15 @@ __attribute__((constructor)) static void swc_init_interposer(void) {
     swc_logging_init();
 
     char name[32] = "selkies_webcam0.sock";
-    const char *dev_index = getenv("SELKIES_WEBCAM_DEVICE");
+    const char *dev_index = getenv("SELKIES_WEBCAM_INDEX");
+    /* The name was once the server's setting for a kernel device as well; a
+     * number there is still this index. */
+    if (!dev_index || !dev_index[0])
+        dev_index = getenv("SELKIES_WEBCAM_DEVICE");
     if (dev_index && dev_index[0]) {
-        long idx = strtol(dev_index, NULL, 10);
-        if (idx >= 0 && idx < 256) {
+        char *end = NULL;
+        long idx = strtol(dev_index, &end, 10);
+        if (*end == '\0' && idx >= 0 && idx < 256) {
             snprintf(g_device_path, sizeof(g_device_path), "/dev/video%ld", idx);
             snprintf(name, sizeof(name), "selkies_webcam%ld.sock", idx);
             g_device_minor = (int)idx;
