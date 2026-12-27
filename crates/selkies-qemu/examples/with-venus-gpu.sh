@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
 # Run a command with the DRM paths for Selkies and the CUDA device for a
 # companion such as Lupine selected from one physical NVIDIA GPU.
 set -euo pipefail
