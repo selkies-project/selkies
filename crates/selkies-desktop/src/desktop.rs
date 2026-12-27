@@ -1791,10 +1791,7 @@ impl Desktop {
         let app_id = self.toplevels[index].app_id.clone();
         let instance = self.toplevels[index].instance.clone();
         let mut icon = None;
-        if is_browser_host(&app_id)
-            && !instance.is_empty()
-            && !instance.eq_ignore_ascii_case(&app_id)
-        {
+        if is_browser_host(&app_id) && !instance.is_empty() && !instance.eq_ignore_ascii_case(&app_id) {
             let inst_is_name = !instance.contains('/');
             if let Some(name) = self
                 .apps
@@ -2562,11 +2559,7 @@ impl Desktop {
                     self.panel_dirty = true;
                 }
             }
-            Event::ToplevelAppId {
-                id,
-                app_id,
-                instance,
-            } => {
+            Event::ToplevelAppId { id, app_id, instance } => {
                 if self.apps.stale() {
                     self.refresh_apps();
                 }
@@ -4126,22 +4119,20 @@ mod tests {
         own.fill(tiny_skia::Color::from_rgba8(12, 34, 56, 255));
 
         let mut d = Desktop::load(false);
-        let entry = |id: &str, name: &str, icon: String, wm_class: &str| {
-            selkies_draw::apps::Entry {
-                id: id.to_string(),
-                name: name.to_string(),
-                comment: None,
-                generic_name: None,
-                keywords: Vec::new(),
-                exec: name.to_string(),
-                icon: Some(icon),
-                path: dir.path().join(id),
-                terminal: false,
-                emulator: false,
-                working_dir: None,
-                category: String::new(),
-                wm_class: Some(wm_class.to_string()),
-            }
+        let entry = |id: &str, name: &str, icon: String, wm_class: &str| selkies_draw::apps::Entry {
+            id: id.to_string(),
+            name: name.to_string(),
+            comment: None,
+            generic_name: None,
+            keywords: Vec::new(),
+            exec: name.to_string(),
+            icon: Some(icon),
+            path: dir.path().join(id),
+            terminal: false,
+            emulator: false,
+            working_dir: None,
+            category: String::new(),
+            wm_class: Some(wm_class.to_string()),
         };
         d.apps.entries.push(entry(
             "chrome-spotify-Default.desktop",

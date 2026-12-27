@@ -1029,11 +1029,7 @@ impl X11Backend {
                 title: self.read_title(window),
             });
             let (instance, app_id) = self.read_class(window);
-            self.events.push(Event::ToplevelAppId {
-                id,
-                app_id,
-                instance,
-            });
+            self.events.push(Event::ToplevelAppId { id, app_id, instance });
             if let Some(icon) = self.read_icon(window) {
                 self.events.push(Event::ToplevelIcon {
                     id,
@@ -1939,11 +1935,7 @@ impl X11Backend {
             });
         } else if event.atom == u32::from(xproto::AtomEnum::WM_CLASS) {
             let (instance, app_id) = self.read_class(event.window);
-            self.events.push(Event::ToplevelAppId {
-                id,
-                app_id,
-                instance,
-            });
+            self.events.push(Event::ToplevelAppId { id, app_id, instance });
         } else if event.atom == self.atoms._NET_WM_ICON
             && let Some(icon) = self.read_icon(event.window)
         {
