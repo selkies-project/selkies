@@ -5,27 +5,45 @@ description: The Selkies client as a program of its own on Linux, Windows, macOS
 
 # Native client
 
-The native client is experimental and in no release. The [web client](usage.md) stays the way to use Selkies.
+The native client is experimental. The [web client](usage.md) stays the way to use Selkies.
 
 It opens a Selkies desktop in a window of its own, with nothing of a browser around it, and keeps the desktops you use in one place, its hub. The server is the same one a browser opens.
 
 ## Get it
 
-Every change to the client on `main` builds its programs. Open the newest successful run of [the CI workflow](https://github.com/selkies-project/selkies/actions/workflows/ci.yaml?query=branch%3Amain+is%3Asuccess) that has them, signed in to GitHub, and download the artifact of your system at the bottom of the page. GitHub deletes them after 14 days.
+Releases from 2.4.0 on carry its programs beside the server's, under names that begin with `selkies-client-`. No app store has it.
 
-| Artifact | What is in it |
-| --- | --- |
-| `client-linux-x86_64`, `client-linux-aarch64` | An AppImage, and a `.tar.gz` to unpack anywhere or over a prefix such as `~/.local` |
-| `client-windows-x86_64` | An installer for you alone, which asks for no administrator, and the bare program |
-| `client-macos` | A disk image with the application, for Apple silicon and Intel |
-| `client-android` | A package for arm64 and x86_64 devices |
-| `client-ios-simulator` | A build for the simulator of Xcode. There is none for a device yet |
+| System | File in the newest release | To start it | To update it |
+| --- | --- | --- | --- |
+| Linux, x86_64 and aarch64 | [`selkies-client-<version>-<arch>.AppImage`](https://github.com/selkies-project/selkies/releases/latest) | Make it executable and run it | Take the newer file in place of the old one |
+| Linux, to unpack | [`selkies-client-<version>-<arch>-linux-gnu.tar.gz`](https://github.com/selkies-project/selkies/releases/latest) | Unpack it anywhere, or over a prefix such as `~/.local`, and run `bin/selkies-client` | Unpack the newer one in the same place |
+| Windows 10 and 11, x86_64 | [`selkies-client-<version>-x86_64.msi`](https://github.com/selkies-project/selkies/releases/latest) | Run the installer. It is for you alone and asks for no administrator | Run the newer installer, which replaces the old version |
+| Windows, without installing | [`selkies-client-<version>-x86_64.exe`](https://github.com/selkies-project/selkies/releases/latest) | Run it | Take the newer file |
+| macOS 11 and later, Apple silicon and Intel | [`selkies-client-<version>-macos.dmg`](https://github.com/selkies-project/selkies/releases/latest) | Open it and drag the application to your applications | Do the same with the newer one |
+| Android 9 and later | In no release yet | See below | |
+| iPhone and iPad | There is none for a device yet | | |
 
-Nothing is signed yet, so each system asks before it runs the program:
+What you saved, your desktops and settings, stays in your profile when you update. A release says in its notes for which systems it has the client.
 
-- **Windows** 10 and later shows *Windows protected your PC*. Choose **More info**, then **Run anyway**.
-- **macOS** 11 and later refuses to open it. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway** there.
-- **Android** 9 and later asks to allow installing from the program you opened the package with. A package of another run has another key: remove the one you have first, which removes its saved desktops too.
+Nothing is signed by a developer your system knows yet, so it asks before it runs the program the first time:
+
+- **Windows** shows *Windows protected your PC*. Choose **More info**, then **Run anyway**.
+- **macOS** refuses to open it. Open **System Settings**, **Privacy & Security**, and choose **Open Anyway** there.
+
+To see that a file is the one the project's workflow built, compare it with the release's `SHA256SUMS`, or ask GitHub:
+
+```bash
+gh attestation verify selkies-client-* --repo selkies-project/selkies
+```
+
+### Builds of `main`
+
+The [pre-releases](https://github.com/selkies-project/selkies/releases) carry the same files, with the version `0.0.0.dev0`, where a change touched the client. The run of [the CI workflow](https://github.com/selkies-project/selkies/actions/workflows/ci.yaml?query=branch%3Amain+is%3Asuccess) that made one keeps for 14 days, for those signed in to GitHub, what no release has:
+
+- `client-android`, the package for arm64 and x86_64 devices. Android asks to allow installing from the program you opened it with. Each run signs with a key of its own, and Android takes no update from another key: remove the package you have first, which removes its saved desktops too.
+- `client-ios-simulator`, a build for the simulator of Xcode.
+
+### On Linux
 
 On Linux the program needs what a desktop has: glibc 2.17 on x86_64 or 2.28 on aarch64, ALSA's library, udev's, and the libraries of X11 or Wayland. Make the AppImage executable and run it:
 

@@ -13,9 +13,9 @@ name: Native client
 #   the newest pre-release's server too. Each keeps its programs in an artifact
 #   `client-<system>` of the run, and a picture of the window.
 #
-# The client is experimental: neither a pre-release nor a release takes anything
-# from here. The artifacts' names keep clear of the patterns those collect their
-# files by.
+# The client is experimental. release.yaml and ci.yaml's pre-release take its
+# programs from the artifacts here (scripts/ci/collect-client.sh), and its package
+# for Android once that is signed with the permanent key.
 #
 # Nothing here signs with a developer's identity. infra/client/README.md says
 # what each system asks for and where it goes.

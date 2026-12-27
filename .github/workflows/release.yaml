@@ -11,8 +11,9 @@ name: Release
 #
 # The run builds the wheel ONCE at the release version, then builds multi-arch
 # images, native packages, and AppImages around it, Windows' program and
-# installer (windows.yaml), without which the release goes out where that job
-# fails, and the release's
+# installer (windows.yaml) and the native client (client.yaml, and
+# client-macos.yaml for macOS), without which the release goes out where those
+# jobs fail, and the release's
 # Developer Reference as one archive (build-reference.yaml), which the docs
 # site links rather than hosting a reference as pages, and publishes the
 # GitHub release with those files attached, and none of the run's other
@@ -70,6 +71,8 @@ env:
   PRERELEASE_NOTICE: "**Pre-releases may contain security vulnerabilities. We do not publish advisories for vulnerabilities introduced and fixed between consecutive versioned releases.**"
   # Ends the notes of a release that carries the Windows files
   WINDOWS_NOTICE: "**The Windows program and its installer are experimental.** See the [Windows guide](https://docs.selkies.io/windows)."
+  # Ends the notes of a release that carries the native client
+  CLIENT_NOTICE: "**The native client (`selkies-client-*`) is experimental.** See [its page](https://docs.selkies.io/client)."
 
 jobs:
   check:
@@ -192,6 +195,60 @@ jobs:
     with:
       package_version: ${{ needs.check.outputs.version }}
 
+  client:
+    name: Native client
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/client.yaml
+    with:
+      package_version: ${{ needs.check.outputs.version }}
+
+  client-macos-programs:
+    name: Native client on macOS
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/client-macos.yaml
+    with:
+      programs: true
+      package_version: ${{ needs.check.outputs.version }}
+
+  # Its package for Android, signed anew with the permanent key, or none where there is no key
+  # (scripts/ci/sign-client-android.sh). The key is in the environment's secrets, which its own
+  # rules keep to `main` and the tags (infra/client/README.md)
+  client-android:
+    name: Native client, signed for Android
+    needs: client
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: android-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            infra/client
+            scripts/ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: client-android
+          path: unsigned
+      - name: Sign it
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: scripts/ci/sign-client-android.sh unsigned/*.apk signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-android-signed
+          path: signed/*.apk
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 14
+
   images:
     name: Build and publish multi-arch images
     needs: [check, wheel, wheel-smoke]
@@ -224,8 +281,9 @@ jobs:
 
   release:
     name: Publish the release
-    needs: [check, wheel, wheel-smoke, pixelflux-pcmflux-wheels, images, reference, windows]
-    # Every job before it has to have passed but `windows`, whose files are left out where it has not
+    needs: [check, wheel, wheel-smoke, pixelflux-pcmflux-wheels, images, reference, windows, client, client-macos-programs, client-android]
+    # Every job before it has to have passed but `windows` and the native client's, whose files are
+    # left out where they have not
     if: >-
       ${{ !cancelled() && needs.check.result == 'success' && needs.wheel.result == 'success'
       && needs.wheel-smoke.result == 'success' && needs.pixelflux-pcmflux-wheels.result == 'success'
@@ -274,6 +332,20 @@ jobs:
         with:
           name: selkies-reference
           path: release-artifacts/
+      # Each by its name: `client-android` is signed with a key of its run, for tries alone
+      - name: Download the native client
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{client-linux-x86_64,client-linux-aarch64,client-windows-x86_64,client-macos,client-android-signed}"
+          path: client-artifacts/
+          merge-multiple: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            release-notes
+            scripts/ci
+          path: source
       - name: Collect release files
         env:
           VERSION: ${{ needs.check.outputs.version }}
@@ -319,6 +391,16 @@ jobs:
           for k in "${kinds[@]}"; do
             [ -n "${found[${k}]:-}" ] || { echo "::error::no ${k} in the run's artifacts"; exit 1; }
           done
+      - name: Add the native client
+        id: client
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          CLIENT: ${{ needs.client.result }}
+          CLIENT_MACOS: ${{ needs.client-macos-programs.result }}
+          CLIENT_ANDROID: ${{ needs.client-android.result }}
+        run: source/scripts/ci/collect-client.sh client-artifacts release "${VERSION}"
+      - name: List the checksums
+        run: |
           (cd release && sha256sum -- * > SHA256SUMS)
           ls -la release/
       # Lets a user check a package against the run that built it
@@ -327,11 +409,6 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/*
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: release-notes
-          path: source
       # The release's notes are release-notes/<version>.md, one file for Selkies,
       # pixelflux, and pcmflux (a pre-release takes its final release's), after
       # the run's latest and PyPI decisions as the markers release-published.yaml
@@ -343,6 +420,7 @@ jobs:
           PYPI: ${{ needs.check.outputs.pypi }}
           PRERELEASE: ${{ needs.check.outputs.prerelease }}
           WINDOWS: ${{ needs.windows.result }}
+          CLIENT: ${{ steps.client.outputs.carried }}
         run: |
           set -eu
           printf '<!-- selkies-release: latest=%s --><!-- selkies-release: pypi=%s -->\n' "${LATEST}" "${PYPI}" > release-body.md
@@ -360,6 +438,9 @@ jobs:
             printf '\n%s\n' "${WINDOWS_NOTICE}" >> release-body.md
           else
             printf '\nThis release carries no files for Windows.\n' >> release-body.md
+          fi
+          if [ -n "${CLIENT}" ]; then
+            printf '\n%s It is there for %s.\n' "${CLIENT_NOTICE}" "${CLIENT}" >> release-body.md
           fi
       - name: Publish the release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3

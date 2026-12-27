@@ -569,8 +569,8 @@ jobs:
           client="$(scripts/ci/client-changed.sh "${BASE}")"
           echo "client=${client}" | tee -a "$GITHUB_OUTPUT"
 
-  # The native client, where anything it is built from changed. The pre-release neither waits for
-  # it nor takes its files
+  # The native client, where anything it is built from changed. The pre-release takes the files of
+  # the systems whose jobs passed
   client:
     name: Native client
     needs: client-changes
@@ -596,6 +596,42 @@ jobs:
     uses: ./.github/workflows/client-macos.yaml
     with:
       programs: true
+
+  # Its package for Android, signed anew with the permanent key, or none where there is no key
+  # (scripts/ci/sign-client-android.sh). The key is in the environment's secrets, which its own
+  # rules keep to `main` and the tags (infra/client/README.md)
+  client-android:
+    name: Native client, signed for Android
+    needs: client
+    if: github.repository == 'selkies-project/selkies' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: android-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            infra/client
+            scripts/ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: client-android
+          path: unsigned
+      - name: Sign it
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: scripts/ci/sign-client-android.sh unsigned/*.apk signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-android-signed
+          path: signed/*.apk
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 14
 
   wheel-smoke:
     name: Smoke test the wheel
@@ -669,10 +705,10 @@ jobs:
     # Every commit to main that passes its suites is published as a pre-release
     # tagged with its short SHA, as pixelflux's and pcmflux's are, carrying the
     # media a release carries: the bundles, the wheels, the native packages,
-    # the AppImages, and Windows' program and installer where their job passed. A
-    # pre-release is never the latest release, so the badge, the `latest` images, and PyPI stay with
-    # tagged releases.
-    needs: [native-tests, tests, wheel, wheel-smoke, windows-media]
+    # the AppImages, Windows' program and installer where their job passed, and the
+    # native client where it was built. A pre-release is never the latest release,
+    # so the badge, the `latest` images, and PyPI stay with tagged releases.
+    needs: [native-tests, tests, wheel, wheel-smoke, windows-media, client, client-macos-programs, client-android]
     if: >-
       ${{ !cancelled() && github.repository == 'selkies-project/selkies' && github.event_name == 'push'
       && needs.native-tests.result == 'success' && needs.tests.result == 'success'
@@ -708,6 +744,18 @@ jobs:
         with:
           name: windows-x86_64
           path: pre-release-artifacts/
+      # Each by its name: `client-android` is signed with a key of its run, for tries alone
+      - name: Download the native client
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{client-linux-x86_64,client-linux-aarch64,client-windows-x86_64,client-macos,client-android-signed}"
+          path: client-artifacts/
+          merge-multiple: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+          path: source
       - name: Collect the pre-release files
         env:
           WINDOWS: ${{ needs.windows-media.result }}
@@ -730,6 +778,16 @@ jobs:
             # shellcheck disable=SC2086  # want is the media glob expanded above
             ls pre-release/$want > /dev/null 2>&1 || { echo "::error::no ${want} in the run's artifacts"; exit 1; }
           done
+      - name: Add the native client
+        id: client
+        env:
+          VERSION: 0.0.0.dev0
+          CLIENT: ${{ needs.client.result }}
+          CLIENT_MACOS: ${{ needs.client-macos-programs.result }}
+          CLIENT_ANDROID: ${{ needs.client-android.result }}
+        run: source/scripts/ci/collect-client.sh client-artifacts pre-release "${VERSION}"
+      - name: List the checksums
+        run: |
           (cd pre-release && sha256sum -- * > SHA256SUMS)
           ls -la pre-release/
       - name: Attest the pre-release files
@@ -749,6 +807,8 @@ jobs:
           target_commitish: ${{ github.sha }}
           body: |
             ${{ env.PRERELEASE_NOTICE }}
+
+            ${{ steps.client.outputs.carried && format('**The native client (`selkies-client-*`) is experimental.** It is there for {0}.', steps.client.outputs.carried) || '' }}
 
             ${{ github.event.head_commit.message }}
           prerelease: true

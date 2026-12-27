@@ -24,9 +24,9 @@ cd "${OUT}"
     tag="$(gh release list --repo "$1" --limit 30 --json tagName,isPrerelease,isDraft \
         --jq "[.[] | select(.isPrerelease and (.isDraft | not))][0].tagName // empty")"
     [ -n "${tag}" ]
-    gh release download "${tag}" --repo "$1" --clobber --pattern "selkies-*-x86_64-linux-gnu.tar.gz" --pattern SHA256SUMS
+    gh release download "${tag}" --repo "$1" --clobber --pattern "selkies-[0-9]*-x86_64-linux-gnu.tar.gz" --pattern SHA256SUMS
     sha256sum --check --strict --ignore-missing SHA256SUMS
     echo "the server of pre-release ${tag}"' sh "${REPOSITORY}"
 mkdir server
-tar -xzf selkies-*-x86_64-linux-gnu.tar.gz -C server --strip-components=1
+tar -xzf selkies-[0-9]*-x86_64-linux-gnu.tar.gz -C server --strip-components=1
 server/bin/selkies --version
