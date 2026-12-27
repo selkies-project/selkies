@@ -921,23 +921,9 @@ impl DesktopApp {
                         rects.push((0, 0, fw, chrome_h));
                     }
                 }
-                let merged = ChopMask::from_rects(
-                    u16::try_from(size.width.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
-                    u16::try_from(size.height.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
-                    &rects,
-                );
-                let final_rects: Vec<(i32, i32, i32, i32)> = merged
-                    .iter_rects()
-                    .map(|r| {
-                        (
-                            i32::from(r.x),
-                            i32::from(r.y),
-                            i32::from(r.w),
-                            i32::from(r.h),
-                        )
-                    })
-                    .collect();
-                if p.click_through.apply(&p.window, Some(&final_rects)) {
+                if p.click_through
+                    .apply_parts(&p.window, (size.width, size.height), rects)
+                {
                     p.window.request_redraw();
                 }
             }
@@ -975,23 +961,10 @@ impl DesktopApp {
                         rects.push((0, 0, fw, chrome_h));
                     }
                 }
-                let merged = ChopMask::from_rects(
-                    u16::try_from(size.width.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
-                    u16::try_from(size.height.min(u32::from(u16::MAX))).unwrap_or(u16::MAX),
-                    &rects,
-                );
-                let final_rects: Vec<(i32, i32, i32, i32)> = merged
-                    .iter_rects()
-                    .map(|r| {
-                        (
-                            i32::from(r.x),
-                            i32::from(r.y),
-                            i32::from(r.w),
-                            i32::from(r.h),
-                        )
-                    })
-                    .collect();
-                if sec.click_through.apply(&sec.window, Some(&final_rects)) {
+                if sec
+                    .click_through
+                    .apply_parts(&sec.window, (size.width, size.height), rects)
+                {
                     sec.window.request_redraw();
                 }
             }

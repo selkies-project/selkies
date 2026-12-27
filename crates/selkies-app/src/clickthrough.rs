@@ -23,13 +23,19 @@
 //! Every update is deduplicated against the last applied rectangle list so stationary frames issue
 //! zero OS calls.
 
+use selkies_client_core::chop::ChopMask;
 use winit::window::Window;
+
+/// An `(x, y, w, h)` rectangle in physical pixels of the window.
+type PixelRect = (i32, i32, i32, i32);
 
 /// Tracks and applies the native OS input hit-test region for one overlay window.
 #[derive(Debug, Default)]
 pub struct ClickThrough {
     /// Last applied physical rectangle list; `None` means full-window input (normal mode).
     applied: Option<Vec<(i32, i32, i32, i32)>>,
+    /// The window's size and the parts, not yet made one, that `applied` came of.
+    parts: Option<((u32, u32), Vec<PixelRect>)>,
     #[cfg(target_os = "macos")]
     macos_ignoring: Option<bool>,
 }
@@ -40,6 +46,7 @@ impl ClickThrough {
     pub fn new() -> Self {
         Self {
             applied: None,
+            parts: None,
             #[cfg(target_os = "macos")]
             macos_ignoring: None,
         }
@@ -58,6 +65,7 @@ impl ClickThrough {
             _ => {}
         }
         if let Err(err) = apply_platform(window, rects) {
+            self.parts = None;
             log::debug!(target: "desktop", "click-through input region not updated: {err}");
             return false;
         }
@@ -69,8 +77,49 @@ impl ClickThrough {
         true
     }
 
+    /// Updates the input region to what `parts` cover together in a window of `size`. The union is
+    /// made anew only for other parts than the last time: the event loop asks at every turn, many
+    /// times a frame.
+    pub fn apply_parts(
+        &mut self,
+        window: &Window,
+        size: (u32, u32),
+        parts: Vec<PixelRect>,
+    ) -> bool {
+        let Some(union) = self.new_union(size, parts) else {
+            return false;
+        };
+        self.apply(window, Some(&union))
+    }
+
+    /// What `parts` cover together, where they are not those of the last time.
+    fn new_union(&mut self, size: (u32, u32), parts: Vec<PixelRect>) -> Option<Vec<PixelRect>> {
+        if self
+            .parts
+            .as_ref()
+            .is_some_and(|(at, last)| *at == size && *last == parts)
+        {
+            return None;
+        }
+        let side = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
+        let union = ChopMask::from_rects(side(size.0), side(size.1), &parts)
+            .iter_rects()
+            .map(|r| {
+                (
+                    i32::from(r.x),
+                    i32::from(r.y),
+                    i32::from(r.w),
+                    i32::from(r.h),
+                )
+            })
+            .collect();
+        self.parts = Some((size, parts));
+        Some(union)
+    }
+
     /// Resets the window back to full-window input if a click-through mask is active.
     pub fn clear(&mut self, window: &Window) -> bool {
+        self.parts = None;
         self.apply(window, None)
     }
 
@@ -338,4 +387,24 @@ fn apply_platform(_window: &Window, _rects: Option<&[(i32, i32, i32, i32)]>) -> 
     // macOS click-through is synchronized dynamically via `sync_pointer_passthrough` using
     // `NSWindow::setIgnoresMouseEvents`; mobile platforms do not expose desktop seamless mode.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_union_is_made_for_other_parts_alone() {
+        let mut region = ClickThrough::new();
+        let size = (100, 80);
+        let parts = vec![(0, 0, 40, 40), (20, 0, 40, 40)];
+        assert_eq!(
+            region.new_union(size, parts.clone()),
+            Some(vec![(0, 0, 60, 40)])
+        );
+        assert_eq!(region.new_union(size, parts.clone()), None, "the same turn");
+        assert!(region.new_union((50, 80), parts.clone()).is_some());
+        assert_eq!(region.new_union(size, parts), Some(vec![(0, 0, 60, 40)]));
+        assert_eq!(region.new_union(size, vec![]), Some(vec![]));
+    }
 }
