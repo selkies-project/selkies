@@ -20,7 +20,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use selkies_client_core::audio::{
     Ear, OPUS_DEFAULT_MIC_BITRATE, OPUS_FRAME_SAMPLES_20MS, OPUS_SAMPLE_RATE, OpusMicEncoder,
-    Resampler, Speakers,
+    Order, Resampler, Speakers,
 };
 use selkies_ui::state::AudioDevicesState;
 
@@ -79,6 +79,7 @@ struct Render {
     gain: f32,
     rate: u32,
     channels: usize,
+    order: Order,
     /// For the channels the sound had last.
     fitted: Option<(usize, Speakers, Option<Resampler>)>,
     sound: Vec<f32>,
@@ -86,13 +87,14 @@ struct Render {
 }
 
 impl Render {
-    fn new(ear: Ear, level: Arc<Level>, rate: u32, channels: usize) -> Self {
+    fn new(ear: Ear, level: Arc<Level>, rate: u32, channels: usize, order: Order) -> Self {
         Self {
             ear,
             gain: level.get(),
             level,
             rate,
             channels: channels.max(1),
+            order,
             fitted: None,
             sound: Vec::new(),
             turned: Vec::new(),
@@ -102,7 +104,7 @@ impl Render {
     fn play(&mut self, out: &mut [f32]) {
         let frames = out.len() / self.channels;
         let (sound, fitted) = (&mut self.sound, &mut self.fitted);
-        let (rate, to) = (self.rate, self.channels);
+        let (rate, to, order) = (self.rate, self.channels, self.order);
         let is_there = self.ear.play(|player| {
             let Some(player) = player else {
                 return false;
@@ -111,7 +113,7 @@ impl Render {
             if fitted.as_ref().is_none_or(|(for_, ..)| *for_ != from) {
                 let turn = (rate != OPUS_SAMPLE_RATE)
                     .then(|| Resampler::new(from, OPUS_SAMPLE_RATE, rate));
-                *fitted = Some((from, Speakers::new(from, to), turn));
+                *fitted = Some((from, Speakers::new(from, to, order), turn));
             }
             let turn = fitted.as_ref().and_then(|(.., turn)| turn.as_ref());
             let needed = turn.map_or(frames, |turn| turn.needs(frames));
@@ -428,12 +430,13 @@ fn open_output_device(
     let format = config.sample_format();
     let (rate, count) = (config.sample_rate(), config.channels());
     let alive = Alive::of_depth(cfg!(target_os = "linux") && period < LINUX_PERIOD_MAX);
+    let order = order_of(host);
     let build = |buffer_size: BufferSize| {
         let config = StreamConfig {
             buffer_size,
             ..config.into()
         };
-        let render = Render::new(ear.clone(), Arc::clone(level), rate, count.into());
+        let render = Render::new(ear.clone(), Arc::clone(level), rate, count.into(), order);
         let failed = alive.listener("sound output");
         match format {
             SampleFormat::F32 => {
@@ -521,6 +524,17 @@ fn output_config(
     });
     let best = fitting.into_iter().next();
     Ok(best.map_or(own, |range| range.with_sample_rate(OPUS_SAMPLE_RATE)))
+}
+
+/// Whose order the channels of a host's devices have.
+#[cfg(not(target_family = "wasm"))]
+fn order_of(host: &cpal::Host) -> Order {
+    #[cfg(target_os = "linux")]
+    if host.id() == cpal::HostId::Alsa {
+        return Order::Alsa;
+    }
+    let _ = host;
+    Order::Wave
 }
 
 /// Whether a sound server is behind a device of Linux's own interface: it takes any channels and
@@ -742,7 +756,13 @@ mod tests {
         let play = |engine: &AudioEngine, channels: usize| {
             ear.hear(&packet);
             ear.hear(&packet);
-            let mut render = Render::new(ear.clone(), Arc::clone(&engine.level), 48_000, channels);
+            let mut render = Render::new(
+                ear.clone(),
+                Arc::clone(&engine.level),
+                48_000,
+                channels,
+                Order::Wave,
+            );
             let mut out = vec![9.0; 480 * channels];
             render.play(&mut out);
             out[out.len() - channels..].to_vec()
@@ -753,7 +773,13 @@ mod tests {
         assert_eq!(play(&engine, 2), [0.0, 0.0]);
         // One that plays gets quieter without a step.
         engine.set_playback_enabled(true);
-        let mut render = Render::new(ear.clone(), Arc::clone(&engine.level), 48_000, 1);
+        let mut render = Render::new(
+            ear.clone(),
+            Arc::clone(&engine.level),
+            48_000,
+            1,
+            Order::Wave,
+        );
         engine.set_volume(0.0);
         ear.hear(&packet);
         ear.hear(&packet);
@@ -764,7 +790,7 @@ mod tests {
         assert_eq!(out[479], 0.0);
         ear.reset();
         let mut out = vec![9.0; 16];
-        Render::new(ear, Arc::clone(&engine.level), 44_100, 2).play(&mut out);
+        Render::new(ear, Arc::clone(&engine.level), 44_100, 2, Order::Wave).play(&mut out);
         assert_eq!(out, [0.0; 16], "without a session");
     }
 

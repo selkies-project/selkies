@@ -22,4 +22,4 @@ pub use opus::{
 };
 pub use player::{Player, PlayerStats, SoundPath};
 pub use resample::Resampler;
-pub use speakers::Speakers;
+pub use speakers::{Order, Speakers};

@@ -28,7 +28,7 @@ use Speaker::{BackLeft, BackRight, Center, Left, Low, Right, SideLeft, SideRight
 /// A channel's level at a speaker that stands in for its own.
 const FOLDED: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// The order of the server's channels, and of a device's on Windows, a Mac and a phone.
+/// The order of the server's channels, and of a device's but for [`ORDER_LINUX`].
 const ORDER: [Speaker; 8] = [
     Left, Right, Center, Low, BackLeft, BackRight, SideLeft, SideRight,
 ];
@@ -37,18 +37,24 @@ const ORDER_LINUX: [Speaker; 8] = [
     Left, Right, BackLeft, BackRight, Center, Low, SideLeft, SideRight,
 ];
 
+/// Whose order a device's channels have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// Linux's own sound interface's.
+    Alsa,
+    /// Every other's, a sound server's on Linux among them.
+    Wave,
+}
+
 /// The speakers of a device with so many channels. One that has more has the others idle.
 #[must_use]
-pub fn speakers(channels: usize) -> Vec<Speaker> {
-    let order = if cfg!(target_os = "linux") {
-        ORDER_LINUX
-    } else {
-        ORDER
-    };
-    match channels {
+pub fn speakers(channels: usize, order: Order) -> Vec<Speaker> {
+    match (channels, order) {
         // Four are the corners everywhere.
-        4 => vec![Left, Right, BackLeft, BackRight],
-        n => order[..n.min(8)].to_vec(),
+        (4, _) => vec![Left, Right, BackLeft, BackRight],
+        (5, Order::Wave) => vec![Left, Right, Center, BackLeft, BackRight],
+        (n, Order::Wave) => ORDER[..n.min(8)].to_vec(),
+        (n, Order::Alsa) => ORDER_LINUX[..n.min(8)].to_vec(),
     }
 }
 
@@ -64,8 +70,8 @@ pub struct Speakers {
 impl Speakers {
     /// For `from` channels of the server on a device with `to`.
     #[must_use]
-    pub fn new(from: usize, to: usize) -> Self {
-        Self::on(from, to, &speakers(to))
+    pub fn new(from: usize, to: usize, order: Order) -> Self {
+        Self::on(from, to, &speakers(to, order))
     }
 
     fn on(from: usize, to: usize, device: &[Speaker]) -> Self {
@@ -155,6 +161,9 @@ mod tests {
         let mut out = [0.0; 6];
         on_linux.play(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &mut out);
         assert_eq!(out, [1.0, 2.0, 5.0, 6.0, 3.0, 4.0]);
+        Speakers::new(6, 6, Order::Wave).play(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &mut out);
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "a sound server's");
+        assert_eq!(heard(6, &speakers(5, Order::Wave), 4)[3], 1.0);
     }
 
     #[test]
@@ -166,7 +175,7 @@ mod tests {
         assert_eq!(heard(8, &pair, 7), [0.0, FOLDED], "the right side");
         let six = &ORDER[..6];
         assert_eq!(heard(8, six, 6), [0.0, 0.0, 0.0, 0.0, FOLDED, 0.0]);
-        assert_eq!(heard(6, &speakers(4), 5), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(heard(6, &speakers(4, Order::Wave), 5), [0.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -177,13 +186,13 @@ mod tests {
         );
         assert_eq!(heard(1, &[Left, Right], 0), [1.0, 1.0]);
         let mut out = [0.0];
-        Speakers::new(2, 1).play(&[1.0, 0.5], &mut out);
+        Speakers::new(2, 1, Order::Wave).play(&[1.0, 0.5], &mut out);
         assert_eq!(out, [0.75]);
-        Speakers::new(1, 1).play(&[0.5], &mut out);
+        Speakers::new(1, 1, Order::Wave).play(&[0.5], &mut out);
         assert_eq!(out, [0.5]);
-        assert_eq!(speakers(10).len(), 8);
+        assert_eq!(speakers(10, Order::Alsa).len(), 8);
         let mut wide = [9.0; 10];
-        Speakers::new(2, 10).play(&[1.0, 0.5], &mut wide);
+        Speakers::new(2, 10, Order::Wave).play(&[1.0, 0.5], &mut wide);
         assert_eq!(wide[2..], [0.0; 8]);
     }
 }
