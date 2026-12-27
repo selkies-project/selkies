@@ -144,8 +144,12 @@ pub enum Event {
     ToplevelAdded { id: u64 },
     /// A toplevel's title changed.
     ToplevelTitle { id: u64, title: String },
-    /// A toplevel's application ID or class changed.
-    ToplevelAppId { id: u64, app_id: String },
+    /// A toplevel's application ID or class (and X11 instance name) changed.
+    ToplevelAppId {
+        id: u64,
+        app_id: String,
+        instance: String,
+    },
     /// A toplevel published its own icon.
     ToplevelIcon { id: u64, icon: Box<Pixmap> },
     /// A toplevel's state flags changed.

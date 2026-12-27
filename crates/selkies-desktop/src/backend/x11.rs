@@ -855,20 +855,18 @@ impl X11Backend {
             .unwrap_or_default()
     }
 
-    /// Reads a window's class, falling back to its instance name.
-    fn read_class(&self, window: xproto::Window) -> String {
+    /// Reads a window's `WM_CLASS` as `(instance, class)`. When only one string is present it
+    /// is returned as `class` with an empty `instance`.
+    fn read_class(&self, window: xproto::Window) -> (String, String) {
         let Some(reply) = self.property(
             window,
             xproto::AtomEnum::WM_CLASS.into(),
             xproto::AtomEnum::STRING.into(),
             1024,
         ) else {
-            return String::new();
+            return (String::new(), String::new());
         };
-        let mut parts = reply.value.split(|b| *b == 0).filter(|p| !p.is_empty());
-        let instance = parts.next().map(|p| String::from_utf8_lossy(p).to_string());
-        let class = parts.next().map(|p| String::from_utf8_lossy(p).to_string());
-        class.or(instance).unwrap_or_default()
+        parse_wm_class(&reply.value)
     }
 
     /// Builds the icon a window publishes through `_NET_WM_ICON`, picking the
@@ -1030,9 +1028,11 @@ impl X11Backend {
                 id,
                 title: self.read_title(window),
             });
+            let (instance, app_id) = self.read_class(window);
             self.events.push(Event::ToplevelAppId {
                 id,
-                app_id: self.read_class(window),
+                app_id,
+                instance,
             });
             if let Some(icon) = self.read_icon(window) {
                 self.events.push(Event::ToplevelIcon {
@@ -1938,9 +1938,11 @@ impl X11Backend {
                 title: self.read_title(event.window),
             });
         } else if event.atom == u32::from(xproto::AtomEnum::WM_CLASS) {
+            let (instance, app_id) = self.read_class(event.window);
             self.events.push(Event::ToplevelAppId {
                 id,
-                app_id: self.read_class(event.window),
+                app_id,
+                instance,
             });
         } else if event.atom == self.atoms._NET_WM_ICON
             && let Some(icon) = self.read_icon(event.window)
@@ -2736,12 +2738,49 @@ impl Drop for X11Backend {
     }
 }
 
+/// Parses an X11 `WM_CLASS` property (`instance\0class\0`) into `(instance, class)`.
+/// When only one non-empty string is present it is returned as `class` with an empty `instance`.
+fn parse_wm_class(value: &[u8]) -> (String, String) {
+    let mut parts = value.split(|b| *b == 0).filter(|p| !p.is_empty());
+    let instance = parts
+        .next()
+        .map(|p| String::from_utf8_lossy(p).to_string())
+        .unwrap_or_default();
+    let class = parts
+        .next()
+        .map(|p| String::from_utf8_lossy(p).to_string())
+        .unwrap_or_default();
+    if class.is_empty() {
+        (String::new(), instance)
+    } else {
+        (instance, class)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn parses_wm_class_variants() {
+        assert_eq!(
+            parse_wm_class(b"crx_abc\0Google-chrome\0"),
+            ("crx_abc".to_string(), "Google-chrome".to_string())
+        );
+        assert_eq!(
+            parse_wm_class(b"OnlyClass\0"),
+            (String::new(), "OnlyClass".to_string())
+        );
+        assert_eq!(
+            parse_wm_class(b"\0ClassOnly\0"),
+            (String::new(), "ClassOnly".to_string())
+        );
+        assert_eq!(parse_wm_class(b""), (String::new(), String::new()));
+        assert_eq!(parse_wm_class(b"\0\0"), (String::new(), String::new()));
+    }
 
     struct Xvfb(Child);
 

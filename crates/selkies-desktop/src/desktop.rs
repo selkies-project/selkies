@@ -46,6 +46,8 @@ pub struct Toplevel {
     pub title: String,
     /// Application ID or window class.
     pub app_id: String,
+    /// X11 `WM_CLASS` instance name, when reported.
+    pub instance: String,
     /// Icon the window published itself, at its native size.
     pub own_icon: Option<Pixmap>,
     /// Window state flags.
@@ -67,6 +69,28 @@ impl Toplevel {
             tr("Window")
         }
     }
+}
+
+/// Whether a window class belongs to a Chromium-family browser that hosts PWAs / `--app=` windows
+/// under its own `WM_CLASS` class while giving each app window a distinct `instance` and icon.
+fn is_browser_host(app_id: &str) -> bool {
+    matches!(
+        app_id.to_ascii_lowercase().as_str(),
+        "google-chrome"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "google-chrome-canary"
+            | "chromium"
+            | "chromium-browser"
+            | "brave-browser"
+            | "brave-browser-beta"
+            | "microsoft-edge"
+            | "microsoft-edge-beta"
+            | "microsoft-edge-dev"
+            | "vivaldi-stable"
+            | "vivaldi-snapshot"
+            | "opera"
+    )
 }
 
 /// Size and scale of one surface.
@@ -1386,10 +1410,16 @@ impl Desktop {
         self.sync_panel(was_top, was_height, was_autohide);
         crate::wmtheme::apply(&self.config);
         self.update_appearance();
+        self.refresh_apps();
+        self.wallpapers.clear();
+        self.repaint_wallpapers();
+    }
+
+    /// Rescans applications and icon themes, invalidating cached launcher/menu/taskbar state.
+    fn refresh_apps(&mut self) {
         self.icons = Icons::new(self.config.icon_theme.as_deref());
         self.apps = load_apps(&self.config);
         seed_favorites(&mut self.config, &self.apps);
-        self.wallpapers.clear();
         self.load_desktop_items();
         for toplevel in &mut self.toplevels {
             toplevel.icon = None;
@@ -1397,7 +1427,6 @@ impl Desktop {
         self.menu.invalidate();
         self.launcher.invalidate();
         self.panel_dirty = true;
-        self.repaint_wallpapers();
     }
 
     /// Reads the settings again and applies what changed on screen, without
@@ -1757,12 +1786,45 @@ impl Desktop {
         }
         let size = (self.panel_icon_size() * scale) as u32;
         let app_id = self.toplevels[index].app_id.clone();
+        let instance = self.toplevels[index].instance.clone();
+        let mut icon = None;
+        if is_browser_host(&app_id)
+            && !instance.is_empty()
+            && !instance.eq_ignore_ascii_case(&app_id)
+        {
+            let inst_is_name = !instance.contains('/');
+            if let Some(name) = self
+                .apps
+                .entries
+                .iter()
+                .find(|e| {
+                    e.wm_class
+                        .as_ref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&instance))
+                })
+                .and_then(|e| e.icon.clone())
+                .or_else(|| {
+                    inst_is_name
+                        .then(|| entries::load_entry(&format!("{instance}.desktop")))
+                        .flatten()
+                        .and_then(|e| e.icon)
+                })
+            {
+                icon = self.icons.get(&name, size);
+            }
+            if icon.is_none() && inst_is_name {
+                icon = self.icons.get(&instance, size);
+            }
+            if icon.is_none()
+                && let Some(own) = &self.toplevels[index].own_icon
+            {
+                icon = crate::render::resize_pixmap(own, size).map(Arc::new);
+            }
+        }
         let is_name = !app_id.is_empty() && !app_id.contains('/');
-        let mut icon = if is_name {
-            self.icons.get(&app_id, size)
-        } else {
-            None
-        };
+        if icon.is_none() && is_name {
+            icon = self.icons.get(&app_id, size);
+        }
         if icon.is_none()
             && !app_id.is_empty()
             && let Some(name) = entries::icon_for_app_id(&self.apps.entries, &app_id).or_else(|| {
@@ -2482,6 +2544,7 @@ impl Desktop {
                         id,
                         title: String::new(),
                         app_id: String::new(),
+                        instance: String::new(),
                         own_icon: None,
                         state: ToplevelState::default(),
                         display: None,
@@ -2496,9 +2559,17 @@ impl Desktop {
                     self.panel_dirty = true;
                 }
             }
-            Event::ToplevelAppId { id, app_id } => {
+            Event::ToplevelAppId {
+                id,
+                app_id,
+                instance,
+            } => {
+                if self.apps.stale() {
+                    self.refresh_apps();
+                }
                 if let Some(i) = self.toplevel_index(id) {
                     self.toplevels[i].app_id = app_id;
+                    self.toplevels[i].instance = instance;
                     self.toplevels[i].icon = None;
                     self.panel_dirty = true;
                 }
@@ -3963,7 +4034,7 @@ fn sized_pixmap(kept: Option<Pixmap>, w: u32, h: u32) -> Option<(Pixmap, bool)> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Desktop, Geometry, edge_display};
+    use super::{Desktop, Geometry, Toplevel, ToplevelState, edge_display, is_browser_host};
     use crate::notify::{CloseReason, Notification, Urgency};
     use std::time::{Duration, Instant};
 
@@ -4029,5 +4100,130 @@ mod tests {
     fn an_unknown_corner_waits_for_the_display_rather_than_going_to_the_primary() {
         assert_eq!(edge_display(&[(1, (0, 0))], (2560, 0)), None);
         assert_eq!(edge_display(&[], (2560, 0)), Some(None));
+    }
+
+    #[test]
+    fn toplevel_icon_resolves_browser_pwa_and_app_windows() {
+        use tiny_skia::Pixmap;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write_png = |name: &str, r: u8, g: u8, b: u8| {
+            let path = dir.path().join(name);
+            let mut pm = Pixmap::new(16, 16).expect("pixmap");
+            pm.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
+            pm.save_png(&path).expect("save png");
+            path.to_string_lossy().into_owned()
+        };
+        let pwa_icon_path = write_png("pwa.png", 30, 215, 96);
+        let host_icon_path = write_png("host.png", 255, 0, 0);
+        let non_browser_icon_path = write_png("calc.png", 0, 0, 255);
+        let wrong_instance_icon_path = write_png("wrong.png", 255, 255, 0);
+
+        let mut own = Pixmap::new(16, 16).expect("pixmap");
+        own.fill(tiny_skia::Color::from_rgba8(12, 34, 56, 255));
+
+        let mut d = Desktop::load(false);
+        let entry = |id: &str, name: &str, icon: String, wm_class: &str| {
+            selkies_draw::apps::Entry {
+                id: id.to_string(),
+                name: name.to_string(),
+                comment: None,
+                generic_name: None,
+                keywords: Vec::new(),
+                exec: name.to_string(),
+                icon: Some(icon),
+                path: dir.path().join(id),
+                terminal: false,
+                emulator: false,
+                working_dir: None,
+                category: String::new(),
+                wm_class: Some(wm_class.to_string()),
+            }
+        };
+        d.apps.entries.push(entry(
+            "chrome-spotify-Default.desktop",
+            "Spotify",
+            pwa_icon_path,
+            "crx_spotify",
+        ));
+        d.apps.entries.push(entry(
+            "google-chrome.desktop",
+            "Google Chrome",
+            host_icon_path,
+            "Google-chrome",
+        ));
+        d.apps.entries.push(entry(
+            "test-calc.desktop",
+            "Calc",
+            non_browser_icon_path,
+            "TestCalc",
+        ));
+        d.apps.entries.push(entry(
+            "test-wrong.desktop",
+            "Wrong",
+            wrong_instance_icon_path,
+            "testwrong",
+        ));
+
+        let pixel = |pm: &Pixmap| {
+            let p = pm.pixel(0, 0).expect("pixel");
+            (p.red(), p.green(), p.blue())
+        };
+
+        // 1. Installed Chrome PWA resolves via StartupWMClass on `instance`.
+        d.toplevels.push(Toplevel {
+            id: 1,
+            title: String::new(),
+            app_id: "Google-chrome".to_string(),
+            instance: "crx_spotify".to_string(),
+            own_icon: Some(own.clone()),
+            state: ToplevelState::default(),
+            display: None,
+            icon: None,
+        });
+        assert_eq!(d.toplevels[0].label(), "Google-chrome");
+        assert_eq!(pixel(&d.toplevel_icon(0).expect("pwa icon")), (30, 215, 96));
+
+        // 2. Uninstalled Chrome `--app=` window prefers `_NET_WM_ICON` over the host icon.
+        d.toplevels.push(Toplevel {
+            id: 2,
+            title: "Humidistat".to_string(),
+            app_id: "Google-chrome".to_string(),
+            instance: "humidistat.local".to_string(),
+            own_icon: Some(own.clone()),
+            state: ToplevelState::default(),
+            display: None,
+            icon: None,
+        });
+        assert_eq!(pixel(&d.toplevel_icon(1).expect("app icon")), (12, 34, 56));
+
+        // 3. Normal Chrome window (instance == app_id) falls through to Chrome's theme/entry icon.
+        d.toplevels.push(Toplevel {
+            id: 3,
+            title: "New Tab".to_string(),
+            app_id: "Google-chrome".to_string(),
+            instance: "google-chrome".to_string(),
+            own_icon: Some(own.clone()),
+            state: ToplevelState::default(),
+            display: None,
+            icon: None,
+        });
+        assert!(d.toplevel_icon(2).is_some());
+        assert_ne!(pixel(&d.toplevel_icon(2).expect("chrome icon")), (12, 34, 56));
+
+        // 4. Non-browser X11 window ignores `instance` and resolves by `app_id`.
+        d.toplevels.push(Toplevel {
+            id: 4,
+            title: "Sheet".to_string(),
+            app_id: "TestCalc".to_string(),
+            instance: "testwrong".to_string(),
+            own_icon: Some(own),
+            state: ToplevelState::default(),
+            display: None,
+            icon: None,
+        });
+        assert_eq!(pixel(&d.toplevel_icon(3).expect("calc icon")), (0, 0, 255));
+        assert!(is_browser_host("microsoft-edge-beta"));
+        assert!(!is_browser_host("firefox"));
     }
 }

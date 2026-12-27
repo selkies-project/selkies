@@ -2391,7 +2391,11 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
                 state.events.push(Event::ToplevelTitle { id, title });
             }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
-                state.events.push(Event::ToplevelAppId { id, app_id });
+                state.events.push(Event::ToplevelAppId {
+                    id,
+                    app_id,
+                    instance: String::new(),
+                });
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state: flags } => {
                 let mut toplevel_state = ToplevelState::default();
