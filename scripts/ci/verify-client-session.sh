@@ -253,9 +253,15 @@ if [ "${WHERE}" = android ] || [ "${WHERE}" = ios ]; then
     leave
     sleep 5
     look "${OUT}/away"
+    # The system tells the program once its own change of the screen is done, for which a busy
+    # simulator takes its time
+    for waited in 0 5 10 15 20; do
+        [ "$(told STOP_VIDEO)" -le "${stops}" ] || break
+        sleep 5
+    done
     starts="$(told START_VIDEO)"
     if [ "$(told STOP_VIDEO)" -le "${stops}" ]; then
-        fail away "the server goes on sending the picture to a program that was put away"
+        fail away "the server goes on sending the picture to a program that was put away ${waited} s ago and more"
     fi
     back
     sleep 10

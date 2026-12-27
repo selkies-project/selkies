@@ -2233,13 +2233,15 @@ impl DesktopApp {
         }
     }
 
-    /// The system puts the program away. It may take its time next, so the server is told at once.
+    /// The system puts the program away. It may take its time next, so the server is told at once,
+    /// before the wait for the last frame, which a slow graphics chip draws out.
     fn put_away(&mut self) {
         let now = Instant::now();
+        log::info!(target: "desktop", "the system puts the program away");
         self.away = true;
-        self.rest(true);
         self.front.seen.gone(now);
         self.front.look(false, None, now);
+        self.rest(true);
         self.awake.follow(None, self.front.runtime().handle());
         self.front.film_while_seen(false);
     }
