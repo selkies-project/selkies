@@ -347,6 +347,45 @@ For a guest that does not auto-resize on EDID hotplug (for example, a live ISO
 or installer running at `1920x1080`), add `--fixed-resolution 1920x1080` (and
 `--no-clipboard` if the guest does not run `spice-vdagent`).
 
+#### Windows with Venus (experimental)
+
+In a single-display Windows Server 2022 VM, [vgpu3d](https://github.com/fastchain/vgpu3d)
+can provide Vulkan through Venus and translated Direct3D 12. This setup used a
+test-signed driver in a disposable, trusted guest. Keep the GPU on the Linux
+host. Use a QEMU build and virglrenderer with Venus support.
+
+In the QEMU command above, replace the video device and display options with the
+following two lines. Use the host GPU's render node in place of `renderD128`.
+
+```sh
+-device virtio-vga-gl,hostmem=4G,blob=true,venus=true \
+-display dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD128,audiodev=guest-audio
+```
+
+Set `SELKIES_RENDER_DRI` and `SELKIES_ENCODE_DRI` to that same path in the
+environment of the Selkies server. NVENC can start even when the compositor
+uses Pixman and cannot import the guest's buffers. Look for
+`DMA-BUF scanout imported` in the bridge's debug log.
+
+Use the **matching** `vgpusrv.exe` and `viogpuap.exe` from the 3D driver.
+The [3D driver](https://github.com/fastchain/vgpu3d/blob/24abf2cee71fa129d88e71e4e6283c3de156db88/src/kmd3d/viogpu/viogpu3d/viogpu_adapter.cpp#L1416-L1446)
+expects a larger request than the display-only virtio-win helper sends.
+
+1. In Windows, check that `vgpusrv` is running and that `viogpuap.exe` runs in
+   the signed-in user's session. The service alone can leave Windows at its
+   startup resolution.
+2. If the helper is missing, open a console as that user. For a test, run the
+   matching `viogpuap.exe` by its full path without arguments before connecting.
+   Leave the console open. Type `q` and press Enter to stop it after the test.
+3. Resize the browser with automatic resolution enabled. Check the new mode
+   in Windows Display settings and try clicking and typing in the guest.
+   A larger video frame can still contain the old desktop scaled to fit.
+
+An application can also use [Lupine](https://github.com/lupinemachines/lupine)
+for CUDA on the host over a separate authenticated connection. The display
+path works independently of it. Running both together does not establish
+that CUDA and Direct3D can share textures.
+
 ### Mode 2: libvirt or a `dbus-daemon` message bus (`--dbus-addr`)
 
 libvirt runs a `dbus-daemon` for each VM with a `dbus` display. In the domain's
