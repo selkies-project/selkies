@@ -546,6 +546,23 @@ fn files(make: &Make<'_>) -> Dialog {
     }
 }
 
+/// A time as the server writes it, `2026-12-27T15:09:38.441789`, to the minute and as one reads it.
+/// Any other stays as it is.
+fn to_the_minute(time: &str) -> String {
+    let shape = |(at, c): (usize, char)| match at {
+        4 | 7 => c == '-',
+        10 => c == 'T',
+        13 => c == ':',
+        _ => c.is_ascii_digit(),
+    };
+    match (time.get(..10), time.get(11..16)) {
+        (Some(day), Some(minute)) if time.chars().take(16).enumerate().all(shape) => {
+            format!("{day} {minute}")
+        }
+        _ => time.to_owned(),
+    }
+}
+
 /// One file or folder.
 fn file_row(make: &Make<'_>, file: &FileEntry, download: bool) -> Node {
     let mut about: Vec<String> = file
@@ -555,7 +572,7 @@ fn file_row(make: &Make<'_>, file: &FileEntry, download: bool) -> Node {
         .into_iter()
         .collect();
     if !file.mtime.is_empty() {
-        about.push(clean(&file.mtime));
+        about.push(to_the_minute(&clean(&file.mtime)));
     }
     let what = What::Item {
         sub: about.join(" \u{b7} "),
@@ -854,5 +871,27 @@ fn one_app(make: &Make<'_>, app: &AppEntry) -> Dialog {
         )],
         body,
         foot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_files_time_is_read_to_the_minute() {
+        for (told, shown) in [
+            ("2026-12-27T15:09:38.441789", "2026-12-27 15:09"),
+            ("2026-01-01T00:00:00", "2026-01-01 00:00"),
+            ("yesterday", "yesterday"),
+            ("2026-12-27", "2026-12-27"),
+            ("27. 12. 2026, 15:09:38", "27. 12. 2026, 15:09:38"),
+            (
+                "\u{660}\u{661}\u{662}\u{663}-12-27T15:09",
+                "\u{660}\u{661}\u{662}\u{663}-12-27T15:09",
+            ),
+        ] {
+            assert_eq!(to_the_minute(told), shown);
+        }
     }
 }
