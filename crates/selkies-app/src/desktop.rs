@@ -286,6 +286,8 @@ struct SecondaryWindow {
     seen: Seen,
     /// Whether other windows cover it.
     covered: bool,
+    /// The monitor it is on its way to, full screen, to be maximized there.
+    crosses: Option<winit::monitor::MonitorHandle>,
     pointer_logical: (f32, f32),
     /// Where the pointer was last pressed on the display.
     pressed_at: (f32, f32),
@@ -680,6 +682,9 @@ impl DesktopApp {
                 p.window.request_redraw();
             }
             for sec in self.secondaries.values_mut() {
+                if sec.crosses.take().is_some() {
+                    sec.window.set_fullscreen(None);
+                }
                 sec.click_through.clear(&sec.window);
                 sec.bar_strut.clear(&sec.window);
                 surface::see_through(&sec.window, false);
@@ -732,6 +737,7 @@ impl DesktopApp {
             }
         }
         for sec in self.secondaries.values_mut() {
+            sec.arrive();
             let latest = sec.newest.lock().clone();
             let reserve = latest
                 .as_deref()
@@ -1329,6 +1335,10 @@ impl DesktopApp {
             .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
         let side = config.display_position.unwrap_or_default();
         let attrs = self.beside_the_primary(event_loop, attrs, side);
+        let crosses = match &attrs.fullscreen {
+            Some(Fullscreen::Borderless(to)) if self.seamless_overlay => to.clone(),
+            _ => None,
+        };
         let painter = Arc::<Painter>::default();
         painter.wake_by(self.waker());
         let Some((window, renderer)) =
@@ -1354,7 +1364,7 @@ impl DesktopApp {
             #[cfg(target_os = "macos")]
             crate::clickthrough::fit_macos_visible_frame(&window);
             #[cfg(not(target_os = "macos"))]
-            if !window.is_maximized() {
+            if crosses.is_none() && !window.is_maximized() {
                 window.set_maximized(true);
             }
             display.say(r#"wm,{"action":"set_mode","data":"chop"}"#.to_owned());
@@ -1383,6 +1393,7 @@ impl DesktopApp {
                 pictures: 0,
                 seen: Seen::default(),
                 covered: false,
+                crosses,
                 pointer_logical: (0.0, 0.0),
                 pressed_at: (0.0, 0.0),
                 writing_at: None,
