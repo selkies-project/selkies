@@ -11,13 +11,19 @@
   are asked for, in the first dialog or with ADDLOCAL on the command line. An
   upgrade keeps the choice and does not carry it out again: the choices of the
   version before are read (SERVICEKEPT, FIREWALLKEPT), so a rule an administrator
-  narrowed or a service they removed is left as it is.
+  narrowed or a service they removed is left as it is. One that is told its choices takes
+  back what it leaves out, the service included.
 
   Two rules let private networks in, over TCP and UDP, and two keep public ones out, as those
   Windows makes itself where somebody answers its question with no. Without them Windows asks
   on the desktop as the service starts its server in a public network, has public networks
   ticked, and opens them with one click. A single rule for every protocol would stand in
   Windows' list of allowed apps as one that lets public networks in.
+
+  A service keeps its arguments when the choice of the rules is taken back, and so goes on
+  listening for other computers. Two rules then keep all of them out (RefuseTcp): with none
+  Windows would ask on the desktop for what was just taken back. They go with the service,
+  or when the choice is made again.
 
   The folder has no property to move it by: what the service runs as SYSTEM has
   to be where administrators alone write. A folder of that name that no installer
@@ -213,6 +219,9 @@
     <!-- HTTPS alone: without it a browser plays no stream of another computer, and the password
          would cross the network in the clear -->
     <CustomAction Id="NameReach" Property="ServiceReach" Value="--public --enable-https" />
+    <!-- By a change of what is installed, or by an upgrade that is told its choices -->
+    <CustomAction Id="NoteServiceTaken" Property="ServiceTaken" Value="1" />
+    <CustomAction Id="NoteRulesTaken" Property="RulesTaken" Value="1" />
 
     <CustomAction Id="UndoService" FileKey="selkies.exe" ExeCommand="service uninstall"
                   Execute="rollback" Impersonate="no" Return="ignore" />
@@ -243,6 +252,15 @@
     <CustomAction Id="AddPublicUdpRule" Property="NetshExe"
                   ExeCommand="advfirewall firewall add rule name=&quot;Selkies in public networks&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; profile=public protocol=UDP"
                   Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RefuseTcp" Property="NetshExe"
+                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies from other computers&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; protocol=TCP"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RefuseUdp" Property="NetshExe"
+                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies from other computers&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; protocol=UDP"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="StopRefusing" Property="NetshExe"
+                  ExeCommand="advfirewall firewall delete rule name=&quot;Selkies from other computers&quot; program=&quot;[#selkies.exe]&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
 
     <CustomAction Id="ForgetUser" FileKey="selkies.exe" ExeCommand="service forget"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
@@ -284,6 +302,9 @@
       <Custom Action="NameNetsh" Sequence="1002" />
       <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
       <Custom Action="NameCmd" Sequence="1004" />
+      <!-- Behind MigrateFeatureStates (1200), which has an upgrade keep its choices -->
+      <Custom Action="NoteServiceTaken" Sequence="1201">(&amp;Service=2 AND !Service=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND SERVICEKEPT AND NOT &amp;Service=3)</Custom>
+      <Custom Action="NoteRulesTaken" Sequence="1202">(&amp;Firewall=2 AND !Firewall=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND FIREWALLKEPT AND NOT &amp;Firewall=3)</Custom>
       <Custom Action="RemovePrinter" Sequence="3497">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
@@ -291,16 +312,19 @@
       <Custom Action="RemovePads" Sequence="3498">!Gamepads=3 AND (&amp;Gamepads=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- end of gamepads -->
       <Custom Action="UndoRule" Sequence="6401">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
-      <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT) OR ((&amp;Firewall=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT) OR RulesTaken OR (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="AddTcpRule" Sequence="6403">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
       <Custom Action="AddUdpRule" Sequence="6404">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
       <Custom Action="AddPublicTcpRule" Sequence="6405">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
       <Custom Action="AddPublicUdpRule" Sequence="6406">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
       <Custom Action="UndoService" Sequence="6407">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
       <Custom Action="InstallService" Sequence="6408">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
-      <Custom Action="RemoveService" Sequence="6409">Installed AND &amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
-      <Custom Action="StartService" Sequence="6410">SERVICEFOUND AND (NOT Installed OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")))</Custom>
+      <Custom Action="RemoveService" Sequence="6409">ServiceTaken AND SERVICEFOUND</Custom>
+      <Custom Action="StartService" Sequence="6410">SERVICEFOUND AND NOT ServiceTaken AND (NOT Installed OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")))</Custom>
       <Custom Action="RemoveSetup" Sequence="6411">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RefuseTcp" Sequence="6413">RulesTaken AND SERVICEFOUND AND NOT ServiceTaken</Custom>
+      <Custom Action="RefuseUdp" Sequence="6414">RulesTaken AND SERVICEFOUND AND NOT ServiceTaken</Custom>
+      <Custom Action="StopRefusing" Sequence="6415">ServiceTaken AND NOT RulesTaken</Custom>
     </InstallExecuteSequence>
     <UIRef Id="SetupUI" />
   </Product>

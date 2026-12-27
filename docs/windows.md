@@ -105,7 +105,7 @@ No answer at all? Look whether Windows has the network as private, as above, and
 
 ### Change, upgrade, and remove
 
-To add a choice you left out, or take one back, find Selkies in Windows' settings under **Apps** and choose **Modify**, or paste the line again, or open the installer you downloaded, and choose **Change**. Windows takes the files from the installer: the line keeps it for that, and one you downloaded has to be where it was. A service that is there stays as it is: one that was added without the rule for private networks answers this computer alone, until you take the service out and add it again.
+To add a choice you left out, or take one back, find Selkies in Windows' settings under **Apps** and choose **Modify**, or paste the line again, or open the installer you downloaded, and choose **Change**. Windows takes the files from the installer: the line keeps it for that, and one you downloaded has to be where it was. A service that is there stays as it is: one that was added without the rule for private networks answers this computer alone, until you take the service out and add it again. One that was added with it goes on listening for others when you take the rule back, and two rules then keep every other computer out, so that Windows does not ask for what you took back. They go when you choose the rule again, or take the service out.
 
 **Repair**, beside **Change**, writes the programs anew. It stops the service for that and starts it again, with its arguments, so a page that streams from it loses the desktop for a moment.
 
@@ -117,7 +117,11 @@ Once a removal has begun to take these, breaking it off does not bring them back
 
 What is kept of another user stays too, since the installer does not reach into other profiles. Have each run `"C:\Program Files\Selkies\selkies.exe" service forget` before you remove it, or delete `%LOCALAPPDATA%\Selkies` by hand.
 
-Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed and `selkies.exe printer uninstall` where the printer was, then `selkies.exe service forget`, and delete the program.
+Without the installer, end the server, run `selkies.exe service uninstall` as administrator where the service was installed and `selkies.exe printer uninstall` where the printer was, then `selkies.exe service forget`, and delete the program. If Windows asked about the program, its firewall keeps the rules it made then, whatever the answer was. Take them away in a prompt started as administrator, with the path the program had:
+
+```
+netsh advfirewall firewall delete rule name=all program="C:\selkies\selkies.exe"
+```
 
 ### What it changes on the computer
 
@@ -130,6 +134,7 @@ The installer adds only this:
 | The key `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies`, which tells the Event Viewer where the text of the service's entries is | Always | With its removal, or `service uninstall` |
 | The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
 | Four inbound firewall rules for this program, over TCP and UDP: two let private networks in, and two keep public ones out | Only if you tick it, or name `Firewall` | With its removal |
+| Two inbound firewall rules for this program, over TCP and UDP, that keep every other computer out | If you take those four back, and leave the service | With the service, or when you choose those four again |
 | `selkies-camera.dll` in the same folder, and its class under `HKLM\Software\Classes\CLSID` | Only if you tick it, or name `Camera` | With its removal |
 
 It installs no driver, no printer, no sound or display device, and no certificate into Windows' store. `selkies.exe printer install`, which you run yourself, makes a printer and its port, and `printer uninstall` removes both. The server, once it runs:
@@ -147,7 +152,7 @@ The server has no telemetry and looks for no updates. It answers the browsers th
 
 ### Without a dialog
 
-`Service`, `Firewall`, and `Camera` name the choices. In PowerShell, where Windows still asks for the administrator unless you started it as one:
+`Service`, `Firewall`, and `Camera` name the choices. In PowerShell, a choice that is installed and that you do not name is taken back, and Windows still asks for the administrator unless you started it as one:
 
 ```powershell
 $env:SELKIES_SILENT = '1'; $env:SELKIES_FEATURES = 'Service,Firewall'; irm https://docs.selkies.io/install.ps1 | iex
@@ -161,7 +166,7 @@ msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall,Camera
 
 Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
 
-An upgrade keeps them and needs no `ADDLOCAL`. For the version that is installed, `REMOVE=Service`, `REMOVE=Firewall`, or `REMOVE=Camera` takes one back, and `ADDLOCAL=Camera` or another of them adds one. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
+An upgrade keeps them and needs neither `SELKIES_FEATURES` nor `ADDLOCAL`; one that is told some takes back the others. For the version that is installed, `REMOVE=Service`, `REMOVE=Firewall`, or `REMOVE=Camera` takes one back, and `ADDLOCAL=Camera` or another of them adds one. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
 
 The folder is fixed, because the service runs what is in it as SYSTEM. For the same reason the installer refuses a `C:\Program Files\Selkies` that it did not make itself: remove a service that runs from there, move the folder elsewhere, and start again.
 
