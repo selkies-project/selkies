@@ -655,6 +655,7 @@ fn authorize(state: &AppState, request: &Request, access: Access) -> Verdict {
         || is_route("/api/session")
         || ((method == Method::POST || method == Method::DELETE)
             && (is_route("/api/recording")
+                || is_route("/api/displays/vdd")
                 || route.is_some_and(|r| r.starts_with("/api/sessions/"))));
     if secure && is_control_path && carries_master_token(headers, &config.master_token) {
         return Verdict::Pass(Principal::operator());

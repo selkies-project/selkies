@@ -1353,6 +1353,15 @@ async fn switch_origin_cases() {
     )
     .await;
     run(
+        basic_cfg(),
+        &hdrs(&h),
+        403,
+        "virtual displays: Basic auth, cross-site Origin refused",
+        "POST",
+        "/api/displays/vdd",
+    )
+    .await;
+    run(
         HttpConfig {
             allowed_origins: "https://evil.example".into(),
             ..basic_cfg()
