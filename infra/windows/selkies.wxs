@@ -217,10 +217,14 @@
       <!-- end of gamepads -->
     </Feature>
 
-    <!-- What runs as SYSTEM is named by its full path, in the system's folder or in this one -->
-    <CustomAction Id="NameSc" Property="ScExe" Value="[System64Folder]sc.exe" />
-    <CustomAction Id="NameNetsh" Property="NetshExe" Value="[System64Folder]netsh.exe" />
+    <!-- What runs as SYSTEM is named by its full path, in the system's folder or in this one. Windows opens a
+         console for each step, over the installer, where a click selects text: the program then waits with what
+         it writes until a key is pressed, and the installer waits for the program. So nothing is written there. -->
     <CustomAction Id="NameCmd" Property="CmdExe" Value="[System64Folder]cmd.exe" />
+    <CustomAction Id="NameSc" Property="RunSc" Value="/d /c &quot;&quot;[System64Folder]sc.exe&quot;" />
+    <CustomAction Id="NameNetsh" Property="RunNetsh" Value="/d /c &quot;&quot;[System64Folder]netsh.exe&quot; advfirewall firewall" />
+    <CustomAction Id="NameSelkies" Property="RunSelkies" Value="/d /c &quot;&quot;[#selkies.exe]&quot;" />
+    <CustomAction Id="NameNul" Property="ToNul" Value="&gt; nul 2&gt;&amp;1&quot;" />
     <!-- HTTPS alone: without it a browser plays no stream of another computer, and the password
          would cross the network in the clear -->
     <CustomAction Id="NameReach" Property="ServiceReach" Value="--public --enable-https" />
@@ -228,61 +232,61 @@
     <CustomAction Id="NoteServiceTaken" Property="ServiceTaken" Value="1" />
     <CustomAction Id="NoteRulesTaken" Property="RulesTaken" Value="1" />
 
-    <CustomAction Id="UndoService" FileKey="selkies.exe" ExeCommand="service uninstall"
+    <CustomAction Id="UndoService" Property="CmdExe" ExeCommand="[RunSelkies] service uninstall [ToNul]"
                   Execute="rollback" Impersonate="no" Return="ignore" />
-    <CustomAction Id="InstallService" FileKey="selkies.exe"
-                  ExeCommand="service install [ServiceReach] --basic-auth-password-file AppData\Local\Selkies\password.txt"
+    <CustomAction Id="InstallService" Property="CmdExe"
+                  ExeCommand="[RunSelkies] service install [ServiceReach] --basic-auth-password-file AppData\Local\Selkies\password.txt [ToNul]"
                   Execute="deferred" Impersonate="no" Return="check" />
-    <CustomAction Id="RemoveService" FileKey="selkies.exe" ExeCommand="service uninstall"
+    <CustomAction Id="RemoveService" Property="CmdExe" ExeCommand="[RunSelkies] service uninstall [ToNul]"
                   Execute="deferred" Impersonate="no" Return="check" />
     <!-- Not StartServices, which fails where there is no service -->
-    <CustomAction Id="StartService" Property="ScExe" ExeCommand="start Selkies"
+    <CustomAction Id="StartService" Property="CmdExe" ExeCommand="[RunSc] start Selkies [ToNul]"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
-    <CustomAction Id="UndoRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall delete rule name=all program=&quot;[#selkies.exe]&quot;"
+    <CustomAction Id="UndoRule" Property="CmdExe"
+                  ExeCommand="[RunNetsh] delete rule name=all program=&quot;[#selkies.exe]&quot; [ToNul]"
                   Execute="rollback" Impersonate="no" Return="ignore" />
-    <CustomAction Id="RemoveRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall delete rule name=all program=&quot;[#selkies.exe]&quot;"
+    <CustomAction Id="RemoveRule" Property="CmdExe"
+                  ExeCommand="[RunNetsh] delete rule name=all program=&quot;[#selkies.exe]&quot; [ToNul]"
                   Execute="deferred" Impersonate="no" Return="ignore" />
-    <CustomAction Id="AddTcpRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=TCP"
+    <CustomAction Id="AddTcpRule" Property="CmdExe"
+                  ExeCommand="[RunNetsh] add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=TCP [ToNul]"
                   Execute="deferred" Impersonate="no" Return="check" />
-    <CustomAction Id="AddUdpRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=UDP"
+    <CustomAction Id="AddUdpRule" Property="CmdExe"
+                  ExeCommand="[RunNetsh] add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=UDP [ToNul]"
                   Execute="deferred" Impersonate="no" Return="check" />
-    <CustomAction Id="AddPublicTcpRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies in public networks&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; profile=public protocol=TCP"
+    <CustomAction Id="AddPublicTcpRule" Property="CmdExe"
+                  ExeCommand="[RunNetsh] add rule name=&quot;Selkies in public networks&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; profile=public protocol=TCP [ToNul]"
                   Execute="deferred" Impersonate="no" Return="check" />
-    <CustomAction Id="AddPublicUdpRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies in public networks&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; profile=public protocol=UDP"
+    <CustomAction Id="AddPublicUdpRule" Property="CmdExe"
+                  ExeCommand="[RunNetsh] add rule name=&quot;Selkies in public networks&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; profile=public protocol=UDP [ToNul]"
                   Execute="deferred" Impersonate="no" Return="check" />
-    <CustomAction Id="DropService" Property="ScExe" ExeCommand="delete Selkies"
+    <CustomAction Id="DropService" Property="CmdExe" ExeCommand="[RunSc] delete Selkies [ToNul]"
                   Execute="commit" Impersonate="no" Return="ignore" />
-    <CustomAction Id="DropRules" Property="NetshExe"
-                  ExeCommand="advfirewall firewall delete rule name=all program=&quot;[#selkies.exe]&quot;"
+    <CustomAction Id="DropRules" Property="CmdExe"
+                  ExeCommand="[RunNetsh] delete rule name=all program=&quot;[#selkies.exe]&quot; [ToNul]"
                   Execute="commit" Impersonate="no" Return="ignore" />
-    <CustomAction Id="RefuseTcp" Property="NetshExe"
-                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies from other computers&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; protocol=TCP"
+    <CustomAction Id="RefuseTcp" Property="CmdExe"
+                  ExeCommand="[RunNetsh] add rule name=&quot;Selkies from other computers&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; protocol=TCP [ToNul]"
                   Execute="commit" Impersonate="no" Return="ignore" />
-    <CustomAction Id="RefuseUdp" Property="NetshExe"
-                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies from other computers&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; protocol=UDP"
+    <CustomAction Id="RefuseUdp" Property="CmdExe"
+                  ExeCommand="[RunNetsh] add rule name=&quot;Selkies from other computers&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; protocol=UDP [ToNul]"
                   Execute="commit" Impersonate="no" Return="ignore" />
-    <CustomAction Id="StopRefusing" Property="NetshExe"
-                  ExeCommand="advfirewall firewall delete rule name=&quot;Selkies from other computers&quot; program=&quot;[#selkies.exe]&quot;"
+    <CustomAction Id="StopRefusing" Property="CmdExe"
+                  ExeCommand="[RunNetsh] delete rule name=&quot;Selkies from other computers&quot; program=&quot;[#selkies.exe]&quot; [ToNul]"
                   Execute="commit" Impersonate="no" Return="ignore" />
 
-    <CustomAction Id="ForgetUser" FileKey="selkies.exe" ExeCommand="service forget"
+    <CustomAction Id="ForgetUser" Property="CmdExe" ExeCommand="[RunSelkies] service forget [ToNul]"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
 
-    <CustomAction Id="RemovePrinter" FileKey="selkies.exe" ExeCommand="printer uninstall"
+    <CustomAction Id="RemovePrinter" Property="CmdExe" ExeCommand="[RunSelkies] printer uninstall [ToNul]"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
-    <CustomAction Id="RemoveSetup" Property="CmdExe" ExeCommand="/d /c rd /s /q &quot;[ProgramFiles64Folder]Selkies Setup&quot;"
+    <CustomAction Id="RemoveSetup" Property="CmdExe" ExeCommand="/d /c &quot;rd /s /q &quot;[ProgramFiles64Folder]Selkies Setup&quot; [ToNul]"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
     <!-- gamepads -->
-    <CustomAction Id="RemovePads" FileKey="selkies.exe" ExeCommand="pads uninstall"
+    <CustomAction Id="RemovePads" Property="CmdExe" ExeCommand="[RunSelkies] pads uninstall [ToNul]"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- end of gamepads -->
     <CustomAction Id="OfferPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
@@ -312,6 +316,8 @@
       <Custom Action="NameNetsh" Sequence="1002" />
       <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
       <Custom Action="NameCmd" Sequence="1004" />
+      <Custom Action="NameSelkies" Sequence="1005" />
+      <Custom Action="NameNul" Sequence="1006" />
       <!-- Behind MigrateFeatureStates (1200), which has an upgrade keep its choices, and InstallValidate
            (1400), before which REMOVE does not say ALL where the whole product goes by its features' names -->
       <Custom Action="NoteServiceTaken" Sequence="1401">(&amp;Service=2 AND !Service=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND SERVICEKEPT AND NOT &amp;Service=3)</Custom>
