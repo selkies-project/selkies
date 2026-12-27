@@ -177,11 +177,13 @@ impl Run {
     fn open(&mut self, device: &str) -> Result<(), String> {
         self.controls.read_rate(&mut self.settings);
         self.resized();
+        // The source before this one came to a picture.
+        let shown = self.coder.is_some() && self.awaited.is_none();
         let secure = secure().is_some();
         if std::mem::replace(&mut self.secure, secure) != secure {
             self.controls.force_idr.store(true, Ordering::Release);
         }
-        let source = Source::open(&self.settings, device, self.gpu.take(), self.skipped)?;
+        let source = Source::open(&self.settings, device, self.gpu.take(), self.skipped, shown)?;
         let (facts, output) = (source.capturer.facts().clone(), source.geometry.output);
         let frames = source.frames(self.settings.codec);
         let size_changed = self.output != output;

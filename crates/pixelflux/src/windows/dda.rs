@@ -16,13 +16,18 @@
 //! beside it. A turned monitor's is drawn upright, and the pointer over it where the picture is to
 //! have one ([`Compose`]), as the picture is asked for: a pointer moves more often than frames are
 //! coded.
+//!
+//! A duplication may begin with a black desktop: its first frame may hold the pointer alone, and a
+//! monitor just switched on is black until its wallpaper is drawn. That is no picture yet
+//! (`BLACK_FOR`).
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
@@ -47,6 +52,14 @@ use crate::capturer::{Area, Capturer, Facts, Lost, Payload, Picture};
 /// How long the first frame of a new duplication is awaited.
 const FIRST_FRAME: Duration = Duration::from_millis(100);
 
+/// How long a desktop that is black from the start is waited out, after which that is what it
+/// shows. Shorter than a capture waits for its first picture.
+const BLACK_FOR: Duration = Duration::from_millis(1500);
+
+/// The same where the stream has shown a picture: the desktop is drawn, and only the image a
+/// duplication begins with may be black for nothing.
+const BLACK_AGAIN_FOR: Duration = Duration::from_millis(250);
+
 /// One duplicated output.
 pub(super) struct Dda {
     gpu: Gpu,
@@ -67,6 +80,10 @@ pub(super) struct Dda {
     stale: Cell<bool>,
     /// When the desktop showed it; `None` before the first.
     captured_ns: Option<i64>,
+    opened: Instant,
+    black_for: Duration,
+    /// `copy` holds a black desktop no picture was made of yet.
+    black: bool,
     /// The picture changed without a frame of the desktop's.
     changed: bool,
     area: Area,
@@ -126,15 +143,26 @@ fn shows_desktop(first: bool, presented: i64) -> bool {
     first || presented != 0
 }
 
+/// Every how manieth row is looked at for something that shows: a taskbar is higher.
+const ROWS: usize = 8;
+
+/// Whether no pixel of `row`, each `pixel` bytes with the alpha last, has any color.
+fn is_black(row: &[u8], pixel: usize) -> bool {
+    row.chunks_exact(pixel)
+        .all(|p| p[..pixel / 4 * 3].iter().all(|&byte| byte == 0))
+}
+
 impl Dda {
     /// Duplicate `output`, whose adapter `gpu` is on, in linear floats where `white` tells an HDR
     /// desktop's SDR white, the pointer in the picture where `cursor`. Where the system gives
-    /// floats to no one, it maps the picture to 8 bits itself.
+    /// floats to no one, it maps the picture to 8 bits itself. `shown` says that the stream has
+    /// had a picture before.
     pub fn open(
         gpu: &Gpu,
         output: &IDXGIOutput,
         white: Option<f32>,
         cursor: bool,
+        shown: bool,
     ) -> Result<Self, String> {
         let refused = |e: windows::core::Error| format!("the output cannot be duplicated: {e}");
         let formats: &[_] = if white.is_some() {
@@ -200,6 +228,9 @@ impl Dda {
             compose: None,
             stale: Cell::new(true),
             captured_ns: None,
+            opened: Instant::now(),
+            black_for: if shown { BLACK_AGAIN_FOR } else { BLACK_FOR },
+            black: false,
             changed: false,
             area: Area::default(),
             alarm: Alarm::new()?,
@@ -391,7 +422,58 @@ impl Dda {
         Ok(())
     }
 
-    /// Copy the acquired frame, unless only the pointer moved in it.
+    /// Whether nothing at all shows in the copy, which `desc` describes.
+    fn is_black(&self, desc: D3D11_TEXTURE2D_DESC) -> windows::core::Result<bool> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            MiscFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..desc
+        };
+        let mut texture = None;
+        // SAFETY: the call reads the description and writes the object.
+        unsafe {
+            self.gpu
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+        }?;
+        let Some(texture) = texture else {
+            return Ok(false);
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the two textures have one size and format.
+        unsafe {
+            self.gpu.context.CopyResource(&texture, &self.copy);
+            self.gpu
+                .context
+                .Map(&texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }?;
+        let pixel = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            8
+        } else {
+            4
+        };
+        let row = desc.Width as usize * pixel;
+        let black = (0..desc.Height as usize).step_by(ROWS).all(|y| {
+            // SAFETY: the row lies inside the mapping, which stands until it is given back below.
+            is_black(
+                unsafe {
+                    std::slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
+                        row,
+                    )
+                },
+                pixel,
+            )
+        });
+        // SAFETY: mapped above, and no slice of it is left.
+        unsafe { self.gpu.context.Unmap(&texture, 0) };
+        Ok(black)
+    }
+
+    /// Copy the acquired frame, unless only the pointer moved in it, or it is black and may be so
+    /// for not being drawn yet.
     ///
     /// # Errors
     /// It has another size than the duplication said, or [`Self::remake`] fails.
@@ -427,6 +509,12 @@ impl Dda {
         self.stale.set(true);
         // SAFETY: the two textures have one size and one format.
         unsafe { self.gpu.context.CopyResource(&self.copy, &desktop) };
+        if self.captured_ns.is_none() && self.opened.elapsed() < self.black_for {
+            self.black = self.is_black(desc).unwrap_or(false);
+            if self.black {
+                return Ok(false);
+            }
+        }
         self.captured_ns = Some(match info.LastPresentTime {
             0 => crate::clock::now_ns(),
             shown => crate::clock::from_counter(shown),
@@ -442,6 +530,11 @@ impl Capturer for Dda {
 
     fn poll(&mut self, wait: Duration) -> Result<bool, Lost> {
         if std::mem::take(&mut self.changed) && self.captured_ns.is_some() {
+            return Ok(true);
+        }
+        if self.black && self.opened.elapsed() >= self.black_for {
+            self.black = false;
+            self.captured_ns = Some(crate::clock::now_ns());
             return Ok(true);
         }
         let until = Instant::now() + wait;
@@ -523,5 +616,18 @@ mod tests {
         assert!(shows_desktop(true, 7));
         assert!(shows_desktop(false, 7));
         assert!(!shows_desktop(false, 0));
+    }
+
+    /// The alpha says nothing, and the least color anywhere does, in 8 bits and in floats.
+    #[test]
+    fn a_black_row_has_no_color() {
+        let mut row = [0, 0, 0, 255].repeat(5);
+        assert!(is_black(&row, 4));
+        row[18] = 1;
+        assert!(!is_black(&row, 4));
+        let mut row = [0, 0, 0, 0, 0, 0, 0, 0x3c].repeat(5);
+        assert!(is_black(&row, 8));
+        row[37] = 1;
+        assert!(!is_black(&row, 8));
     }
 }

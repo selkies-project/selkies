@@ -88,6 +88,8 @@ struct Ask<'a> {
     adapter: Option<i32>,
     /// A device to go on with, where it is still the one to capture on.
     kept: Option<&'a Gpu>,
+    /// Whether the stream has shown a picture before.
+    shown: bool,
     cursor: bool,
     /// The size a picture of a size is streamed at.
     fit: &'a dyn Fn(Size) -> Geometry,
@@ -117,7 +119,8 @@ fn same_place(a: &RECT, b: &RECT) -> bool {
 
 impl Source {
     /// Open a capture of the monitor on the display `device`, on `kept` where that is still the
-    /// adapter to capture on, trying the ways from the `skipped`th on.
+    /// adapter to capture on, trying the ways from the `skipped`th on. `shown` says that the
+    /// stream has had a picture before.
     ///
     /// # Errors
     /// The monitor is not there, or no way captures it.
@@ -126,6 +129,7 @@ impl Source {
         device: &str,
         kept: Option<Gpu>,
         skipped: usize,
+        shown: bool,
     ) -> Result<Self, String> {
         let monitor = monitors::on(device).ok_or_else(|| format!("{device} shows no monitor"))?;
         let factory = adapters::factory()?;
@@ -188,6 +192,7 @@ impl Source {
             white,
             adapter: choice.capture,
             kept: kept.as_ref(),
+            shown,
             cursor: settings.capture_cursor,
             fit: &|size| fit(settings, size),
         };
@@ -263,6 +268,7 @@ impl Source {
             white,
             adapter: None,
             kept: None,
+            shown: false,
             cursor: pointer,
             fit: &|source| Geometry { source, output },
         };
@@ -317,7 +323,10 @@ impl Source {
                     .map_err(|e| format!("the output has no adapter: {e}"))?;
                 let index = adapters::index_of(listed, parent);
                 let gpu = on(index)?;
-                (Box::new(Dda::open(&gpu, &output, white, cursor)?), gpu)
+                (
+                    Box::new(Dda::open(&gpu, &output, white, cursor, ask.shown)?),
+                    gpu,
+                )
             }
             Way::Gdi => {
                 let geometry = (ask.fit)(Size {
