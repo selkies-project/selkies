@@ -991,3 +991,27 @@ fn unfinished_text_stands_at_the_sessions_caret_whole_on_every_device() {
         }
     }
 }
+
+#[test]
+fn unfinished_text_stays_at_the_caret_where_the_interface_runs_from_the_right() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let mut ui = open(LOOKS[0], metrics);
+    ui.state.dashboard_open = false;
+    ui.state.unfinished = Some(written());
+    let mut left = |locale| {
+        ui.state.locale = locale;
+        ui.rebuild();
+        let part = ui.scene().parts.iter().find(|part| part.id == "unfinished");
+        part.expect("a box").rect[0]
+    };
+    assert_eq!(left(Locale::En), left(Locale::Ar));
+}
+
+fn written() -> Unfinished {
+    Unfinished {
+        text: "ㅎㅏㄴ".to_owned(),
+        at: [300.0, 200.0],
+        line: 20.0,
+        told: true,
+    }
+}

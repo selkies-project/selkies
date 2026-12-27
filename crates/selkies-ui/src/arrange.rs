@@ -19,7 +19,7 @@ use crate::input::DisplayMetrics;
 use crate::layout::{Area, Flow, Ground, Part, Rect, Scene};
 use crate::look::Look;
 use crate::panels::{self, View, dialogs, hub, quick};
-use crate::state::{ActivatorEdge, ActivatorState, StatsOverlayMode, UiState};
+use crate::state::{ActivatorEdge, ActivatorState, StatsOverlayMode, UiState, Unfinished};
 use crate::tree::{Act, Node, Prose, Tone, What, Width};
 
 /// Narrower than this, the interface is one column that fills the window.
@@ -46,6 +46,34 @@ struct Rows {
 
 /// The part that says why a control is off, which a screen reader hears from the control.
 pub const WHY: &str = "why";
+
+/// What an input method is `writing`, where the session's caret is within `safe`. The caret is often
+/// told a key late, so the box starts a little to its right and covers none of the text before it.
+pub fn unfinished(writing: &Unfinished, safe: [f32; 4], look: &Look) -> Part {
+    let node = Node::text("unfinished", writing.text.clone(), Prose::Body);
+    let [x, y, w, h] = safe;
+    let mut flow = Flow::new(look);
+    let pad = look.px(6.0);
+    let (face, size) = flow.prose(Prose::Body);
+    let text = measure_text(face, size, &writing.text).0;
+    let width = (text + pad * 2.0 + 1.0).min(w);
+    let height = flow.height(&node, width - pad * 2.0) + pad;
+    let gap = if writing.told {
+        writing.line * 0.45
+    } else {
+        0.0
+    };
+    let left = (writing.at[0] + gap).clamp(x, x + w - width);
+    let top = (writing.at[1] - height * 0.5).clamp(y, (y + h - height).max(y));
+    flow.place(
+        node,
+        [left + pad, top + pad * 0.5, width - pad * 2.0, height - pad],
+    );
+    Part {
+        items: flow.out,
+        ..Part::new("unfinished", [left, top, width, height], Ground::Popup)
+    }
+}
 
 /// What a scene is made for.
 struct Stage<'a> {
@@ -101,12 +129,15 @@ pub fn scene(
         out.covered = out.parts.len();
         out.parts.push(list);
     }
-    out.parts.extend(stage.unfinished());
     out.parts.extend(stage.why(&out));
     out.parts.extend(stage.notices());
     if state.locale.is_rtl() {
         out.mirror(metrics);
     }
+    // The session's text stands where it is in every language.
+    let writing = state.unfinished.as_ref();
+    out.parts
+        .extend(writing.map(|writing| unfinished(writing, safe, look)));
     out
 }
 
@@ -786,35 +817,6 @@ impl Stage<'_> {
                 ..Rows::default()
             },
         ))
-    }
-
-    /// What an input method is writing, where the session's caret is. The caret is often told a key
-    /// late, so the box starts a little to its right and covers none of the text before it.
-    fn unfinished(&self) -> Option<Part> {
-        let writing = self.state.unfinished.as_ref()?;
-        let node = Node::text("unfinished", writing.text.clone(), Prose::Body);
-        let [x, y, w, h] = self.safe;
-        let mut flow = Flow::new(self.look);
-        let pad = self.px(6.0);
-        let (face, size) = flow.prose(Prose::Body);
-        let text = measure_text(face, size, &writing.text).0;
-        let width = (text + pad * 2.0 + 1.0).min(w);
-        let height = flow.height(&node, width - pad * 2.0) + pad;
-        let gap = if writing.told {
-            writing.line * 0.45
-        } else {
-            0.0
-        };
-        let left = (writing.at[0] + gap).clamp(x, x + w - width);
-        let top = (writing.at[1] - height * 0.5).clamp(y, (y + h - height).max(y));
-        flow.place(
-            node,
-            [left + pad, top + pad * 0.5, width - pad * 2.0, height - pad],
-        );
-        Some(Part {
-            items: flow.out,
-            ..Part::new("unfinished", [left, top, width, height], Ground::Popup)
-        })
     }
 
     /// Why the control that was asked about is off, under it, or above it where there is no room.
