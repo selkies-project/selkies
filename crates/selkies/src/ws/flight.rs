@@ -78,6 +78,14 @@
 //! no more than `FLIGHT_SETTLE_GAP_S` apart and no frame's round trip coming within the line
 //! meanwhile, the least of them is the floor; the pacing then ends by the rules above.
 //!
+//! Before the first stamp counts a frame, nothing says what the path carries, and a narrow one
+//! takes whatever the buffers and proxies along it hold: seconds of a stream written within the
+//! first, which a key frame asked for later waits behind. So the path to the page a display
+//! belongs to is opened as TCP opens one (`Flight::open`): `FLIGHT_OPENING_BYTES` in flight, and
+//! as many more as the page has counted since, which doubles with each round trip of a path that
+//! carries the stream. A path read late ends it, as do `FLIGHT_UNANSWERED_S` and an ack that
+//! stamps nothing.
+//!
 //! A queue that builds slowly, under a path carrying most of the stream, is left to the
 //! display's congestion steer, which reads it over its own windows.
 //!
@@ -149,6 +157,9 @@ pub const FLIGHT_SETTLE_GAP_S: f64 = 1.5;
 pub const FLIGHT_STANDING_S: f64 = 0.05;
 pub const FLIGHT_STANDING_FRAMES: usize = 2;
 pub const FLIGHT_STANDING_FOR_S: f64 = 1.0;
+/// The most a page's stream puts in flight before a stamp has counted any of it
+/// (`Flight::open`).
+pub const FLIGHT_OPENING_BYTES: u64 = 64 * 1024;
 /// How long a path is paced on end before the least round trip of the stretch is the floor.
 pub const FLIGHT_PACED_MAX_S: f64 = 30.0;
 /// The most rates a paced path delivered at that its narrow rate is read off, and the oldest:
@@ -333,6 +344,9 @@ pub struct Flight {
     counted_frame: Option<u16>,
     /// Where the frames' numbering last started over (`renumbered`).
     numbering: Numbering,
+    /// What was written when the path began to be opened, and when the first bulk frame after
+    /// that went (`open`); `None` once it is open.
+    opening: Option<(u64, Option<f64>)>,
 }
 
 /// Where a stream's frame ids stand after they started over.
@@ -358,6 +372,29 @@ impl Flight {
     /// arrived too.
     pub fn counted_frame(&self) -> Option<u16> {
         self.counted_frame
+    }
+
+    /// The page now owns its display and stamps its acks: its path is opened by what it counts,
+    /// from `FLIGHT_OPENING_BYTES` on. A path already judged stays judged.
+    pub fn open(&mut self) {
+        if !self.trusted {
+            self.opening = Some((self.written, None));
+        }
+    }
+
+    /// The page's acks carry no stamp: nothing it counts can open the path.
+    pub fn stamps_nothing(&mut self) {
+        self.opening = None;
+    }
+
+    /// Whether the opening allowance has no room for `more` bytes at `now`.
+    fn opening_full(&self, now: f64, more: usize) -> bool {
+        let Some((from, Some(began))) = self.opening else {
+            return false;
+        };
+        let counted = from.max(self.delivered);
+        now - began <= FLIGHT_UNANSWERED_S
+            && self.written - counted + more as u64 > FLIGHT_OPENING_BYTES + (counted - from)
     }
 
     /// The ids of the frames written from here on start over.
@@ -417,7 +454,9 @@ impl Flight {
         self.bulk_written = self.written;
         // Only a page that stamps has its frames told apart: one that does not is never
         // judged.
-        if self.mark(now).is_none() {
+        if let Some((_, began)) = &mut self.opening {
+            began.get_or_insert(now);
+        } else if self.mark(now).is_none() {
             self.out.clear();
             return;
         }
@@ -751,7 +790,7 @@ impl Flight {
         self.asked_at = now;
         self.bound = bound;
         if !self.trusted {
-            return true;
+            return !self.opening_full(now, 0);
         }
         let Some(mark) = self.mark(now) else {
             // No stamp says what this path holds: it is not judged.
@@ -795,6 +834,7 @@ impl Flight {
         let late = mark - oldest > self.late_line();
         if late && !self.paced {
             self.paced = true;
+            self.opening = None;
             // The rates of the path as it was say nothing of what it carries now.
             self.rates.clear();
             self.paced_at = now;
@@ -805,7 +845,7 @@ impl Flight {
             self.last_round_trip = 0.0;
         }
         if !self.paced {
-            return true;
+            return !self.opening_full(now, 0);
         }
         let fits = self.fits(now, 0);
         if fits && !late && !more {
@@ -863,6 +903,9 @@ impl Flight {
     /// Whether a frame of `len` bytes goes at `now` behind what is in flight: the path is
     /// not judged, nothing written is uncounted, or it all fits on time (`fits`).
     fn holds(&self, now: f64, len: usize) -> bool {
+        if self.opening_full(now, len) {
+            return false;
+        }
         !self.trusted
             || !self.paced
             || self.mark(now).is_none()
@@ -878,7 +921,7 @@ impl Flight {
     /// last frame the page counted, whether a key frame is in flight, and whether anything is.
     pub fn bulk_pacing(&mut self, now: f64, span: f64, len: usize) -> BulkPacing {
         BulkPacing {
-            paced: self.paced_within(now, span),
+            paced: self.paced_within(now, span) || self.opening_full(now, len),
             room: self.would_clear(now, len),
             crossing: self
                 .rate(now)
@@ -2199,6 +2242,46 @@ mod tests {
                 run.last_second
             );
         }
+    }
+
+    #[test]
+    fn a_path_narrow_from_the_start_is_not_filled_before_the_page_counts() {
+        // 4 Mbit/s into a path of 200 kbit/s, written before any stamp could say so.
+        let worst = |open: bool| {
+            let mut path = Path::new(25_000.0, 0.1);
+            let mut flight = Flight::default();
+            if open {
+                flight.open();
+            }
+            let (mut now, mut due) = (10.0, 10.0);
+            while now < 30.0 {
+                path.deliver(&mut flight, now);
+                if now >= due {
+                    due += 1.0 / 60.0;
+                    if flight.would_clear(now, 8_192) && flight.clear(now, FLIGHT_LATE_S, true) {
+                        path.write(&mut flight, 8_192, now, true);
+                    }
+                }
+                now += 0.001;
+            }
+            path.worst
+        };
+        assert!(worst(false) > 5.0, "{}", worst(false));
+        assert!(worst(true) < 3.0, "{}", worst(true));
+    }
+
+    #[test]
+    fn a_page_that_never_counts_is_waited_for_no_longer_than_a_key_frame_crosses() {
+        let mut flight = Flight::default();
+        flight.open();
+        flight.wrote(100_000, 1.0, true, Some(1), true, false);
+        assert!(!flight.clear(2.0, FLIGHT_LATE_S, true));
+        assert!(flight.clear(1.1 + FLIGHT_UNANSWERED_S, FLIGHT_LATE_S, true));
+        flight.stamps_nothing();
+        assert!(
+            flight.clear(2.0, FLIGHT_LATE_S, true),
+            "acks without a stamp"
+        );
     }
 
     #[test]

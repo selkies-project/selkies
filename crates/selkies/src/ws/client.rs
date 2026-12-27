@@ -1353,6 +1353,17 @@ impl Client {
         back
     }
 
+    /// The page owns its display from here on, and its acks are read (`Flight::open`).
+    pub fn open_flight(&self) {
+        self.flight.lock().open();
+    }
+
+    /// An ack of the page's carried no stamp (`Flight::stamps_nothing`).
+    pub fn stamps_nothing(&self) {
+        self.flight.lock().stamps_nothing();
+        self.flight_wake.notify_one();
+    }
+
     /// The ids of the display's frames start over (`Flight::renumbered`).
     pub fn renumbered(&self) {
         self.flight.lock().renumbered();
