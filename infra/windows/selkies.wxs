@@ -241,7 +241,10 @@
     <InstallExecuteSequence>
       <!-- The old version goes inside the transaction, and comes back where the new one fails -->
       <RemoveExistingProducts Sequence="1501" />
-      <StopServices>NOT REINSTALL</StopServices>
+      <!-- A repair that writes every program anew, as the one of the dialogs does, takes the service down
+           for it. Any other leaves alone what is there, and the service with it, as a change of the
+           choices does. -->
+      <StopServices>NOT Installed OR REMOVE~="ALL" OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a"))</StopServices>
       <DeleteServices>NOT UPGRADINGPRODUCTCODE</DeleteServices>
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
@@ -259,7 +262,7 @@
       <Custom Action="UndoService" Sequence="6405">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
       <Custom Action="InstallService" Sequence="6406">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
       <Custom Action="RemoveService" Sequence="6407">Installed AND &amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
-      <Custom Action="StartService" Sequence="6408">SERVICEFOUND AND NOT Installed</Custom>
+      <Custom Action="StartService" Sequence="6408">SERVICEFOUND AND (NOT Installed OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")))</Custom>
     </InstallExecuteSequence>
     <UIRef Id="SetupUI" />
   </Product>

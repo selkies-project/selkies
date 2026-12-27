@@ -29,7 +29,11 @@ function Assert([bool]$holds, [string]$what) {
 # Run Windows Installer without a dialog, and show its log where it ends with another code
 function Invoke-Installer([string]$arguments, [int]$expected = 0) {
     $run = Start-Process msiexec.exe "$arguments /qn /l*v `"$log`"" -Wait -PassThru
-    if ($run.ExitCode -ne $expected) { Get-Content $log | Select-Object -Last 200 | Write-Host }
+    if ($run.ExitCode -ne $expected) {
+        # Which files it wrote and why, then how it ended
+        Select-String -SimpleMatch 'File: ', 'in use' $log | ForEach-Object Line | Write-Host
+        Get-Content $log | Select-Object -Last 200 | Write-Host
+    }
     Assert ($run.ExitCode -eq $expected) "msiexec $arguments ends with $expected (it was $($run.ExitCode))"
 }
 
@@ -95,12 +99,12 @@ Assert ($service.PathName.StartsWith("`"$folder\selkies.exe`" ")) "its path is q
 Assert ((Get-Item "$camera\InprocServer32").GetValue('') -eq "$folder\selkies-camera.dll") 'the class of the camera names its library'
 Assert ((Get-Item "$camera\InprocServer32").GetValue('ThreadingModel') -eq 'Both') 'and any thread may use it'
 Assert-Fields "$folder\selkies-camera.dll"
-$made = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('95F8F9F6-9056-4F2E-9038-F9480ABCF663', $true))
-Assert ($null -ne $made) 'COM makes the camera out of it'
-[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($made)
+# In processes of their own, here and for the event log: what they load stays in use until they end
+$made = pwsh -NoProfile -Command { $null -ne [Activator]::CreateInstance([Type]::GetTypeFromCLSID('95F8F9F6-9056-4F2E-9038-F9480ABCF663', $true)) }
+Assert ($made -eq $true) 'COM makes the camera out of it'
 # A password among the arguments is refused, which the event log keeps
 & "$folder\selkies.exe" service install --basic-auth-password=secret
-$entries = @(Get-WinEvent -LogName Application -MaxEvents 50 | Where-Object ProviderName -eq 'Selkies' | ForEach-Object Message)
+$entries = @(pwsh -NoProfile -Command { Get-WinEvent -LogName Application -MaxEvents 50 | Where-Object ProviderName -eq 'Selkies' | ForEach-Object Message })
 Assert (@($entries -like 'The service was not installed: *').Count -gt 0) "the Event Viewer has the text of an entry: $($entries -join ' | ')"
 $rules = Get-Rules
 Assert ($rules.Count -eq 2) 'there are two rules, TCP and UDP'
@@ -121,6 +125,16 @@ Remove-Item (Join-Path $folder 'LICENSE.txt')
 Invoke-Installer "/fomus `"$first`""
 Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a repair brings a file back'
 Assert ((Get-Installed).ProcessId -eq $service.ProcessId) 'a repair leaves the service running'
+# As the button of the installer has it, which writes the programs that are there anew
+Invoke-Installer "/fecmus `"$first`""
+$repaired = Get-Installed
+Assert ($repaired.State -eq 'Running' -and $repaired.ProcessId -ne $service.ProcessId) 'one that writes every program anew starts the service again, and asks for no restart of Windows'
+Assert ($repaired.PathName -eq $service.PathName) 'with its arguments'
+Invoke-Installer "/i `"$first`" REMOVE=Camera"
+Assert (-not (Test-Path $camera)) 'the camera alone is removed'
+Invoke-Installer "/i `"$first`" ADDLOCAL=Camera"
+Assert (Test-Path $camera) 'and comes back'
+Assert ((Get-Installed).ProcessId -eq $repaired.ProcessId) 'and the service runs on through both'
 
 & "$folder\selkies.exe" service uninstall
 Assert (-not (Test-Path $source)) 'the program takes the source of events away with the service'

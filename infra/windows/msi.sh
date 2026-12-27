@@ -33,10 +33,16 @@ HERE="$(dirname "$(readlink -f "$0")")"
 # Windows Installer compares three numbers and takes no suffix
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+)((a|b|rc)[0-9]+|\.(post|dev)[0-9]+)?$/\1/p')"
 [ -n "${NUMBERS}" ] || { echo "msi.sh: ${VERSION} is not a version (1.2.3, 2.0.0rc0)" >&2; exit 1; }
+# The language of the programs' version fields (build.sh). Windows Installer takes a file of the same
+# version and another language for another file, or one of no language, and a repair would exchange
+# the programs while they run.
+# shellcheck disable=SC2016  # the backquotes are the tables' own
+LANGUAGE='UPDATE `File` SET `Language` = '"'1033'"' WHERE `Version` IS NOT NULL'
 if [ -f "${DIR}/selkies-client.exe" ]; then
     MSI="${DIR}/selkies-client-${VERSION}-x86_64.msi"
     wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D "Files=${DIR}" \
         --output "${MSI}" "${HERE}/selkies-client.wxs"
+    msibuild "${MSI}" -q "${LANGUAGE}"
     echo "${MSI}"
     exit
 fi
@@ -51,7 +57,7 @@ sed "/<!-- ${WITHOUT} -->/,/<!-- end of ${WITHOUT} -->/d" "${HERE}/selkies.wxs" 
 wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D "Files=${DIR}" \
     --output "${MSI}" "${SOURCE}"
 # shellcheck disable=SC2016  # the backquotes are the tables' own
-msibuild "${MSI}" -q 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)' \
+msibuild "${MSI}" -q "${LANGUAGE}" 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)' \
     "INSERT INTO \`DrLocator\` (\`Signature_\`, \`Path\`, \`Depth\`) VALUES ('HandMade', '[ProgramFiles64Folder]Selkies', 0)" \
     "INSERT INTO \`AppSearch\` (\`Property\`, \`Signature_\`) VALUES ('HANDMADE', 'HandMade')" \
     "INSERT INTO \`Error\` (\`Error\`, \`Message\`) VALUES (1722, 'A step of the setup did not finish: [2]. What was done so far is taken back. For the service, the Event Viewer has the reason, under Windows Logs, Application, with the source Selkies.')" \
