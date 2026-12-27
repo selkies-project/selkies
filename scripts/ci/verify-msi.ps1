@@ -237,6 +237,36 @@ Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyCont
 Assert (-not (Test-Path "$kept\password.txt")) 'the password is gone'
 Assert (Test-Path "$kept\rtc.json") "the user's own file stays"
 
+# An installer whose last step fails where it is told to, after which Windows Installer rolls back
+Invoke-Part {
+    $breaks = Join-Path ([IO.Path]::GetTempPath()) 'selkies-breaks.msi'
+    Copy-Item $first $breaks -Force
+    pwsh -NoProfile -Command {
+        $tables = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($args[0], 1)
+        $tables.OpenView('INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''BreakOff'', 3122, ''CmdExe'', ''/d /c exit 1'')').Execute()
+        $tables.OpenView('INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (''BreakOff'', ''BREAKS'', 6450)').Execute()
+        $tables.Commit()
+    } -args $breaks
+    function Get-Kept {
+        $rules = Get-Rules | ForEach-Object { "$($_.DisplayName) from $(($_ | Get-NetFirewallAddressFilter).RemoteAddress)" } | Sort-Object
+        ((sc.exe qfailure Selkies) + (sc.exe qprivs Selkies) + $rules | ForEach-Object Trim | Where-Object { $_ }) -join ', '
+    }
+    try {
+        Invoke-Installer "/i `"$breaks`" ADDLOCAL=Selkies,Service,Firewall"
+        Get-NetFirewallRule -DisplayName Selkies | Set-NetFirewallRule -RemoteAddress 192.0.2.7
+        $before = Get-Kept
+        foreach ($words in "/x `"$breaks`"", "/i `"$breaks`" REMOVE=Firewall") {
+            Invoke-Installer "$words BREAKS=1" 1603
+            $after = Get-Kept
+            Assert ($after -eq $before) "the service and the rules are as they were, an administrator's change among them: $after"
+        }
+        Assert ((Get-Installed).State -eq 'Running') 'and the service runs'
+        # By its top feature again, with the rules there
+        Invoke-Installer "/i `"$breaks`" REMOVE=Selkies"
+    } finally { Start-Process msiexec.exe "/x `"$breaks`" /qn" -Wait }
+    Assert-Gone
+}
+
 # The one line, in the PowerShell that every Windows has and in the newer one
 $env:SELKIES_SILENT = '1'
 function Invoke-Line([string]$shell, [int]$expected, [string]$features, [string[]]$more = @(), [string]$from = $first) {
@@ -341,7 +371,7 @@ Invoke-Part {
         Assert-Gone
 
         # One that was installed from elsewhere, as the line did it before it kept the installer
-        $before = New-Item -ItemType Directory "$env:windir\Temp\selkies-before"
+        $before = New-Item -ItemType Directory -Force "$env:windir\Temp\selkies-before"
         # Under its own name, by which Windows Installer looks for it in the next folder
         Copy-Item $first $before
         Invoke-Installer "/i `"$before\$(Split-Path -Leaf $first)`""

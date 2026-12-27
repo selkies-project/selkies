@@ -152,7 +152,7 @@ The server has no telemetry and looks for no updates. It answers the browsers th
 
 ### Without a dialog
 
-`Service`, `Firewall`, and `Camera` name the choices. In PowerShell, a choice that is installed and that you do not name is taken back, and Windows still asks for the administrator unless you started it as one:
+`Service`, `Firewall`, and `Camera` name the choices. In PowerShell, naming one or more takes back the installed ones that you leave out, and naming none keeps them all. Windows still asks for the administrator unless you started it as one:
 
 ```powershell
 $env:SELKIES_SILENT = '1'; $env:SELKIES_FEATURES = 'Service,Firewall'; irm https://docs.selkies.io/install.ps1 | iex
