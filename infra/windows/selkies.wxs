@@ -370,7 +370,9 @@
         <!-- gamepads -->
         <Custom Action="TickGamepads" After="CostFinalize">Installed AND !Gamepads=3</Custom>
         <!-- end of gamepads -->
-        <Show Dialog="ChoiceDlg" Before="ProgressDlg">NOT Installed AND NOT RESUME</Show>
+        <!-- Behind the ticks and MigrateFeatureStates (1200): before ProgressDlg (1299) alone, wixl puts it on
+             either side of that, from one build to the next -->
+        <Show Dialog="ChoiceDlg" Sequence="1297">NOT Installed AND NOT RESUME</Show>
       </InstallUISequence>
     </UI>
     <UIRef Id="WixUI_Common" />
