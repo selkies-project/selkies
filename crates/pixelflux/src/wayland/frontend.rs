@@ -113,7 +113,7 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState,
+        wayland_protocols::xdg::shell::server::{xdg_toplevel::State as XdgState, xdg_wm_base},
         wayland_server::{
             Client, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, GlobalId, ObjectId},
@@ -1556,6 +1556,26 @@ fn nests_too_deep(surface: &WlSurface, parent: &WlSurface) -> bool {
         below = below.iter().flat_map(get_children).collect();
     }
     depth > MAX_SUBSURFACE_DEPTH
+}
+
+/// The most popups one below another a client may nest: every one of them is walked through for
+/// each below it, on every commit and render, so a chain of a thousand holds the compositor up for
+/// seconds. Menus nest some ten deep, each opened from the one before by its user.
+const MAX_POPUP_DEPTH: usize = 100;
+
+/// Whether `popup` stands further below its window than [`MAX_POPUP_DEPTH`].
+fn popup_too_deep(popup: &PopupSurface) -> bool {
+    let mut above = popup.get_parent_surface();
+    for _ in 0..MAX_POPUP_DEPTH {
+        let Some(parent) = above.filter(|s| get_role(s) == Some(XDG_POPUP_ROLE)) else {
+            return false;
+        };
+        above = with_states(&parent, |states| {
+            let data = states.data_map.get::<XdgPopupSurfaceData>()?;
+            data.lock().unwrap().parent.clone()
+        });
+    }
+    above.is_some()
 }
 
 /// Core `wl_compositor` protocol: per-surface commit handling plus the window
@@ -4606,6 +4626,13 @@ impl AppState {
     /// configure. Ignores duplicate calls for an already-tracked popup.
     fn register_new_popup(&mut self, popup: PopupSurface) {
         if self.popups.find_popup(popup.wl_surface()).is_some() {
+            return;
+        }
+        if popup_too_deep(&popup) {
+            popup.wl_surface().post_error(
+                xdg_wm_base::Error::InvalidPopupParent,
+                format!("popups nested past {MAX_POPUP_DEPTH}"),
+            );
             return;
         }
         self.unconstrain_popup(&popup);
