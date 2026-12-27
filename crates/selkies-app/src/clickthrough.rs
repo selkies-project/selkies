@@ -274,9 +274,11 @@ fn apply_wayland(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Res
 #[cfg(windows)]
 fn apply_platform(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Result<(), String> {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+        ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     let handle = window
         .window_handle()
@@ -298,6 +300,14 @@ fn apply_platform(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Re
             // SAFETY: Every `HRGN` handle created below is either combined and deleted or
             // transferred to Windows via `SetWindowRgn`.
             unsafe {
+                // A region counts from the window's corner, the rectangles from the picture's.
+                let (mut frame, mut origin) = (RECT::default(), POINT::default());
+                if GetWindowRect(hwnd, &raw mut frame) != 0
+                    && ClientToScreen(hwnd, &raw mut origin) != 0
+                {
+                    origin.x -= frame.left;
+                    origin.y -= frame.top;
+                }
                 let total = CreateRectRgn(0, 0, 0, 0);
                 if total.is_null() {
                     return Err("CreateRectRgn failed".to_owned());
@@ -306,6 +316,7 @@ fn apply_platform(window: &Window, rects: Option<&[(i32, i32, i32, i32)]>) -> Re
                     if w <= 0 || h <= 0 {
                         continue;
                     }
+                    let (x, y) = (x.saturating_add(origin.x), y.saturating_add(origin.y));
                     let piece = CreateRectRgn(x, y, x.saturating_add(w), y.saturating_add(h));
                     if !piece.is_null() {
                         CombineRgn(total, total, piece, RGN_OR);
