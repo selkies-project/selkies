@@ -25,11 +25,11 @@ use objc2_core_video::{CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTex
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlitCommandEncoder as _, MTLClearColor, MTLCommandBuffer,
-    MTLCommandBufferStatus, MTLCommandEncoder as _, MTLCommandQueue, MTLCreateSystemDefaultDevice,
-    MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode,
-    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder as _, MTLCommandQueue,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
+    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use objc2_quartz_core::{CAMetalDrawable as _, CAMetalLayer};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -242,6 +242,18 @@ impl Drawing {
             textures: HashMap::new(),
             lowered: LoweredUiFrame::default(),
         })
+    }
+
+    /// Whether the chip of the last frame is gone, as one in a box of its own may be.
+    fn is_gone(&self) -> bool {
+        let gone = [
+            MTLCommandBufferError::DeviceRemoved.0,
+            MTLCommandBufferError::AccessRevoked.0,
+        ];
+        let last = self.last.as_ref();
+        let failed = last.filter(|last| last.status() == MTLCommandBufferStatus::Error);
+        let error = failed.and_then(|last| last.error());
+        error.is_some_and(|error| gone.contains(&error.code().cast_unsigned()))
     }
 
     /// Waits for the chip to be done with the last frame, before what it reads is written over.
@@ -1042,6 +1054,10 @@ impl MetalPresenter {
     pub fn present(&mut self, frame: PresentFrame<'_>) -> Result<(), String> {
         if frame.fb_width == 0 || frame.fb_height == 0 {
             return Ok(());
+        }
+        // The last frame stays there, so that this is so until another window is made.
+        if self.drawing.is_gone() {
+            return Err("Metal: the graphics chip is gone".to_owned());
         }
         self.resize(frame.fb_width, frame.fb_height);
         self.layer.setOpaque(frame.chop_mask.is_none());

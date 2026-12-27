@@ -1708,6 +1708,16 @@ unsafe impl Draws for GlPresenter {
     }
 
     #[cfg(target_os = "linux")]
+    fn commit_region(&mut self) {
+        // There is nothing to commit on an X server.
+        if let Ok(asked) = crate::compositor::Asked::of(&self.window)
+            && let Err(why) = asked.commit()
+        {
+            log::debug!(target: "desktop", "the click region does not count: {why}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn keep_whole(&mut self) {
         self.screen = Screen::of(&self.window);
     }

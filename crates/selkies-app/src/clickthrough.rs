@@ -118,6 +118,12 @@ impl ClickThrough {
         Some(union)
     }
 
+    /// Lets every click through, as the window does not show what it would take them for.
+    pub fn let_through(&mut self, window: &Window) {
+        self.parts = None;
+        self.apply(window, Some(&[]));
+    }
+
     /// Resets the window back to full-window input if a click-through mask is active.
     pub fn clear(&mut self, window: &Window) -> bool {
         self.parts = None;

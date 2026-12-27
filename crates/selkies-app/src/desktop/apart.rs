@@ -51,7 +51,7 @@ impl PrimaryWindow {
         bar_strip: Option<BarStripTarget>,
         at_once: bool,
     ) {
-        let Renderer { canvas, is_gpu } = &mut self.renderer;
+        let Renderer { canvas, is_gpu, .. } = &mut self.renderer;
         let zoom = zoom.filter(|_| *is_gpu);
         let changed = front.ui.changed();
         let interface =
@@ -119,7 +119,7 @@ impl SecondaryWindow {
             pointer: self.unfinished.clone(),
             ..Scene::default()
         };
-        let Renderer { canvas, is_gpu } = &mut self.renderer;
+        let Renderer { canvas, is_gpu, .. } = &mut self.renderer;
         // As does the graphics card.
         let lacks = *is_gpu && self.unfinished.is_some() && !canvas.has_interface();
         canvas.hand(scene, lacks.then(UiFrame::new));

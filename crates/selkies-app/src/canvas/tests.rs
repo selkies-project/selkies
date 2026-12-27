@@ -388,11 +388,17 @@ fn a_frame_that_fails_is_tried_again_and_one_that_goes_on_failing_is_told() {
     seen.refuses.store(false, Ordering::SeqCst);
     seen.until(|seen| seen.frames.lock().len() == 1);
     seen.until(|_| !canvas.fails(late()));
-    assert_eq!(told.load(Ordering::SeqCst), 0);
+    seen.until(|_| told.load(Ordering::SeqCst) == 2);
+    assert!(
+        !canvas.is_blind(Instant::now()),
+        "told as it began and ended"
+    );
 
     seen.refuses.store(true, Ordering::SeqCst);
     canvas.hand(Scene::default(), None);
-    seen.until(|_| told.load(Ordering::SeqCst) > 0);
+    seen.until(|_| told.load(Ordering::SeqCst) == 3);
+    assert!(canvas.is_blind(Instant::now()), "from the first on");
+    seen.until(|_| told.load(Ordering::SeqCst) > 3);
     assert!(canvas.fails(Instant::now()));
     canvas.cover(true);
     assert!(!canvas.fails(late()), "nobody sees it");

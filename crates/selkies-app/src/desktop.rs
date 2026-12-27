@@ -154,6 +154,9 @@ struct Renderer {
     canvas: Canvas<Box<dyn Draws>>,
     /// Whether that is the graphics card.
     is_gpu: bool,
+    /// Whether the card may forget what it was given as the device sleeps.
+    #[cfg(target_os = "linux")]
+    forgets: bool,
 }
 
 /// Deduplication identity for a custom remote cursor bitmap applied to a window.
@@ -363,9 +366,7 @@ struct DesktopApp {
     /// The compositor of the X server the windows are on.
     #[cfg(target_os = "linux")]
     compositor: Option<Compositor>,
-    /// When windows were last made anew as the graphics card was lost, and whether it is given up.
-    renewed: Option<Instant>,
-    no_card: bool,
+    card: renewed::Card,
     /// Whether the transparent maximized click-through seamless overlay is active.
     seamless_overlay: bool,
     /// Whether the primary window was maximized before entering seamless overlay mode.
@@ -467,8 +468,7 @@ impl DesktopApp {
             writing_at: None,
             #[cfg(target_os = "linux")]
             compositor: None,
-            renewed: None,
-            no_card: false,
+            card: renewed::Card::default(),
             seamless_overlay: false,
             pre_seamless_maximized: false,
             panel_edge_sent: None,
@@ -816,11 +816,14 @@ impl DesktopApp {
     /// each display's active frame-attached [`ChopMask`] plus any interactive local HUD/chrome.
     fn sync_click_through(&mut self) {
         let stroke = self.hands.pens.stroke();
+        let now = Instant::now();
         if let Some(p) = self.primary.as_mut() {
             let ui_modal_open = self.front.ui.state.dashboard_open
                 || self.front.ui.state.modal != ModalKind::None
                 || self.front.mode != FrontMode::Streaming;
-            if ui_modal_open {
+            if p.renderer.canvas.is_blind(now) {
+                p.click_through.let_through(&p.window);
+            } else if ui_modal_open {
                 if p.click_through.clear(&p.window) {
                     p.window.request_redraw();
                 }
@@ -893,7 +896,9 @@ impl DesktopApp {
 
         for sec in self.secondaries.values_mut() {
             let latest = sec.newest.lock().clone();
-            if let Some(frame) = latest.as_deref()
+            if sec.renderer.canvas.is_blind(now) {
+                sec.click_through.let_through(&sec.window);
+            } else if let Some(frame) = latest.as_deref()
                 && let Some(mask) = frame.chop.as_deref()
             {
                 let size = surface::size(&sec.window);
@@ -1340,8 +1345,14 @@ impl DesktopApp {
         } else {
             Err("the graphics card was lost".to_owned())
         };
+        #[cfg(target_os = "linux")]
+        let mut forgets = false;
         let made: (_, Box<dyn Draws>, _) = match card {
             Ok((window, card)) => {
+                #[cfg(target_os = "linux")]
+                {
+                    forgets = card.renderer_name().contains("NVIDIA");
+                }
                 log::info!(
                     target: "desktop",
                     "the graphics card draws: {} ({})",
@@ -1371,7 +1382,13 @@ impl DesktopApp {
         canvas.alarm(move || woken.wake());
         painter.drawn_by(Some(Box::new(canvas.shower())));
         painter.draw_from_memory(!is_gpu);
-        Some((window, Renderer { canvas, is_gpu }))
+        let renderer = Renderer {
+            canvas,
+            is_gpu,
+            #[cfg(target_os = "linux")]
+            forgets,
+        };
+        Some((window, renderer))
     }
 
     /// Lets go of the primary window and of all that draws to it.
@@ -1451,7 +1468,7 @@ impl DesktopApp {
         let painter = Arc::<Painter>::default();
         painter.wake_by(self.waker());
         let Some((window, renderer)) =
-            Self::create_window_and_renderer(event_loop, attrs, &painter, !self.no_card)
+            Self::create_window_and_renderer(event_loop, attrs, &painter, !self.card.given_up)
         else {
             log::warn!(target: "desktop", "nothing draws the window of {id}");
             return;
@@ -2596,7 +2613,7 @@ impl ApplicationHandler for DesktopApp {
 
         let painter = Arc::clone(&self.front.painter);
         let Some((window, renderer)) =
-            Self::create_window_and_renderer(event_loop, attrs, &painter, !self.no_card)
+            Self::create_window_and_renderer(event_loop, attrs, &painter, !self.card.given_up)
         else {
             self.windowless = true;
             event_loop.exit();

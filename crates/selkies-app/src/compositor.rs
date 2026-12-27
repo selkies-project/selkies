@@ -98,6 +98,13 @@ impl Asked {
         self.connection.flush().map_err(|err| err.to_string())
     }
 
+    /// Has what was asked for the window count without a frame. Only the thread that draws the window
+    /// may do so, and only as it draws nothing.
+    pub fn commit(self) -> Result<(), String> {
+        self.surface.commit();
+        self.sent().map(drop)
+    }
+
     /// Sends what was asked, and returns the connection to take it back over.
     pub fn sent(self) -> Result<Connection, String> {
         self.connection.flush().map_err(|err| err.to_string())?;

@@ -113,6 +113,8 @@ pub unsafe trait Draws {
     /// Waits until a frame should be begun that comes with the screen's next turn, or not, if it is to
     /// come `at_once`.
     fn await_turn(&mut self, _at_once: bool) {}
+    /// Has the window's new click region count, which on Wayland comes with a frame, as none does.
+    fn commit_region(&mut self) {}
     /// Leaves the calling thread, so that another may use it.
     fn leave_thread(&self);
 }
@@ -230,7 +232,7 @@ struct Desk {
     bell: Condvar,
     /// Rung as the thread rests.
     rested: Condvar,
-    /// Told as frames have failed for too long.
+    /// Told as a frame fails, as they have for too long, and as one is drawn again.
     alarm: Mutex<Option<Alarm>>,
 }
 
@@ -308,7 +310,17 @@ impl Desk {
     fn drawn(&self) {
         let mut waiting = self.waiting.lock();
         waiting.since = waiting.scene.is_some().then(Instant::now);
-        waiting.failing = None;
+        let failed = waiting.failing.take().is_some();
+        drop(waiting);
+        if failed {
+            self.tell();
+        }
+    }
+
+    fn tell(&self) {
+        if let Some(alarm) = &*self.alarm.lock() {
+            alarm();
+        }
     }
 
     /// What was taken last could not be drawn. Returns whether the one before could.
@@ -320,8 +332,8 @@ impl Desk {
         waiting.retry = Some(now + AGAIN);
         let fails = waiting.fails(now);
         drop(waiting);
-        if fails && let Some(alarm) = &*self.alarm.lock() {
-            alarm();
+        if is_first || fails {
+            self.tell();
         }
         is_first
     }
@@ -360,6 +372,10 @@ unsafe impl Draws for Box<dyn Draws> {
 
     fn await_turn(&mut self, at_once: bool) {
         (**self).await_turn(at_once);
+    }
+
+    fn commit_region(&mut self) {
+        (**self).commit_region();
     }
 
     fn leave_thread(&self) {
@@ -430,12 +446,19 @@ impl<D: Draws + 'static> Canvas<D> {
             || since.is_some_and(|since| now.saturating_duration_since(since) >= LATE)
     }
 
+    /// Whether the last frame was not drawn, or none has been for long: what is to be seen is not what
+    /// the window shows.
+    pub fn is_blind(&self, now: Instant) -> bool {
+        self.desk.waiting.lock().failing.is_some() || self.stands(now)
+    }
+
     /// Whether frames have been failing for too long, in a window that is to be seen.
     pub fn fails(&self, now: Instant) -> bool {
         self.desk.waiting.lock().fails(now)
     }
 
-    /// What is told, on the thread that draws, as frames have failed for too long.
+    /// What is told, on the thread that draws, as a frame fails, as they have for too long, and as one
+    /// is drawn again.
     pub fn alarm(&self, alarm: impl Fn() + Send + 'static) {
         *self.desk.alarm.lock() = Some(Box::new(alarm));
     }
@@ -514,6 +537,7 @@ fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>
                 log::debug!(target: "desktop", "frame {frames} is drawn");
             }
             Err(why) => {
+                carried.0.commit_region();
                 if desk.failed() {
                     log::warn!(target: "desktop", "the graphics card does not draw: {why}");
                 }
