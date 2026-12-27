@@ -277,7 +277,8 @@ impl Shared {
         queue.second = Some(now);
         if queue.pace.second() {
             let asked = queue.pace.asked();
-            log::info!(target: "decode", "the decoder keeps up with {asked:?} frames a second");
+            let keeps = asked.map_or("all frames".to_owned(), |n| format!("{n} frames a second"));
+            log::info!(target: "decode", "the decoder keeps up with {keeps}");
             let _ = self.tell.try_send(Told::Pace(asked));
         }
     }
