@@ -223,7 +223,8 @@ struct Row {
     width: f32,
 }
 
-/// The lines `words` take in `width`, no more than `most`; the last one is cut short to fit.
+/// The lines `words` take in `width`, no more than `most`; the last one is cut short to fit. A word
+/// longer than a line, as an address is, goes on in the next.
 pub fn lines(face: Face, size: f32, words: &str, width: f32, most: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
@@ -239,7 +240,13 @@ pub fn lines(face: Face, size: f32, words: &str, width: f32, most: usize) -> Vec
                 return out;
             }
         }
-        line.push_str(word);
+        let mut rest = word;
+        while line.is_empty() && out.len() + 1 < most && !fits(rest.trim_end()) {
+            let (head, tail) = rest.split_at(font::fitting(face, size, rest, width));
+            out.push(head.to_owned());
+            rest = tail;
+        }
+        line.push_str(rest);
     }
     if !line.trim().is_empty() || out.is_empty() {
         out.push(if fits(line.trim_end()) {
@@ -569,16 +576,7 @@ impl<'a> Flow<'a> {
             What::Select { .. } => control,
             What::Text(prose) => {
                 let (face, size) = self.prose(*prose);
-                lines(
-                    face,
-                    size,
-                    &node.name,
-                    width,
-                    if *prose == Prose::Console { 1 } else { 8 },
-                )
-                .len() as f32
-                    * size
-                    * 1.4
+                lines(face, size, &node.name, width, prose.lines()).len() as f32 * size * 1.4
             }
             What::Figure { .. } => look.px(48.0),
             What::Line { .. } => look.px(26.0),

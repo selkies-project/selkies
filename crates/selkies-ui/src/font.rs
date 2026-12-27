@@ -681,6 +681,19 @@ pub fn fit_text(face: Face, size: f32, text: &str, max_width: f32) -> String {
     if fits == 0 { String::new() } else { cut(fits) }
 }
 
+/// How many bytes of `text` fit into `max_width`, one character at least.
+pub(crate) fn fitting(face: Face, size: f32, text: &str, max_width: f32) -> usize {
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        at = crate::field::after(text, at);
+        ends.push(at);
+    }
+    let fits = |end: &usize| line_width(face, size, &text[..*end]) <= max_width;
+    let count = ends.partition_point(fits).max(1);
+    ends.get(count - 1).copied().unwrap_or(0)
+}
+
 /// The picture of a piece of text.
 pub fn rasterize(face: Face, size: f32, piece: &Piece<'_>) -> Arc<RasterizedGlyph> {
     store().drawn(&(

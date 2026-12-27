@@ -16,7 +16,8 @@ use selkies_ui::input::{
     DisplayMetrics, KeyCode, Modifiers, MouseButton, PadButton, UiInput, ViewportPreset,
 };
 use selkies_ui::inspect::LayoutLintKind;
-use selkies_ui::layout::{Ground, Placed};
+use selkies_ui::layout::{Flow, Ground, Placed, lines};
+use selkies_ui::look::Look;
 use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
@@ -24,7 +25,7 @@ use selkies_ui::state::{
     AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, HubTab, LinkAsk, MediaPlayerInfo,
     ModalKind, Opening, PageNotice, PageTool, ToastLevel, Unfinished,
 };
-use selkies_ui::tree::What;
+use selkies_ui::tree::{Prose, What};
 use serde_json::{Value, json};
 
 const LOOKS: [UiShellId; 4] = UiShellId::ALL;
@@ -744,6 +745,33 @@ fn asked(look: UiShellId, metrics: DisplayMetrics, changed: bool) -> SelkiesUi {
     });
     ui.rebuild();
     ui
+}
+
+#[test]
+fn an_address_longer_than_a_line_is_asked_about_to_its_end() {
+    // Whose host it is stands at the end of its name, which a line that is cut hides.
+    let label = "desk-0a1b2c3d".repeat(4);
+    let host = format!("desk.example.{label}.{label}.{label}.{label}.evil.test");
+    let address = format!("https://{host}:8443/");
+    for preset in ViewportPreset::ALL {
+        for scale in [1.0, 2.0] {
+            let mut ui = open(UiShellId::Aura, preset.metrics());
+            ui.state.text_scale = scale;
+            ui.state.link = Some(LinkAsk {
+                address: address.clone(),
+                signs_in: false,
+                starts: None,
+            });
+            ui.rebuild();
+            let place = format!("{} at {scale}", preset.as_str());
+            let [_, _, width, height] = ui.scene().find("link:address").expect("it").rect;
+            let look = Look::new(&ui.state, &ui.metrics);
+            let (face, size) = Flow::new(&look).prose(Prose::Heading);
+            let shown = lines(face, size, &address, width, Prose::Heading.lines());
+            assert_eq!(shown.concat(), address, "{place}");
+            assert!(height + 1.0 >= shown.len() as f32 * size, "{place}");
+        }
+    }
 }
 
 /// The answers to the question among the commands.

@@ -113,6 +113,18 @@ pub enum Prose {
     Console,
 }
 
+impl Prose {
+    /// How many lines it takes at most before it is cut short. A heading may be the address the user
+    /// is asked about, which is shown whole even in large letters on a phone.
+    pub const fn lines(self) -> usize {
+        match self {
+            Self::Heading => 32,
+            Self::Body | Self::Alarm => 8,
+            Self::Console => 1,
+        }
+    }
+}
+
 /// The picture of a thing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Picture {

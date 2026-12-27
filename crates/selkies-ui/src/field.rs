@@ -64,7 +64,7 @@ const fn joins_the_last(c: char) -> bool {
 }
 
 /// The end of the character that starts at `from`.
-fn after(text: &str, from: usize) -> usize {
+pub(crate) fn after(text: &str, from: usize) -> usize {
     let mut last = None;
     for (at, c) in text[from..].char_indices() {
         if last.is_some_and(|last| !joins_the_last(c) && last != '\u{200d}') {
