@@ -691,7 +691,7 @@ impl Painter<'_> {
                 picture,
                 tile,
             } => self.item(item, sub, badges, picture, *tile),
-            What::Status { good } => {
+            What::Status { good, .. } => {
                 let tint = match good {
                     Some(true) => p.success,
                     Some(false) => p.danger,

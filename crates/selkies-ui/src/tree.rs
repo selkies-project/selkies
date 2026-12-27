@@ -282,6 +282,8 @@ pub enum What {
     Status {
         /// Good, bad, or neither.
         good: Option<bool>,
+        /// Whether it tells of something under way, and changes as that goes on.
+        goes_on: bool,
     },
     /// A square of black and white modules, a side of `side` of them, row by row.
     Code {
@@ -349,6 +351,12 @@ impl Node {
                 },
             )
         }
+    }
+
+    /// A notice of something that happened, `good`, bad, or neither.
+    pub fn notice(id: impl Into<String>, name: impl Into<String>, good: Option<bool>) -> Self {
+        let goes_on = false;
+        Self::new(id, name, What::Status { good, goes_on })
     }
 
     /// Nodes beside each other.

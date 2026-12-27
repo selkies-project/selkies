@@ -854,7 +854,7 @@ impl Stage<'_> {
         let asked = self.state.asked_why.as_ref()?;
         let mut off = scene.open().filter(|item| item.node.disabled);
         let from = off.find(|item| item.node.id == *asked)?;
-        let node = Node::new(WHY, from.node.hint.clone(), What::Status { good: None });
+        let node = Node::notice(WHY, from.node.hint.clone(), None);
         let [x, y, w, h] = self.safe;
         let mut flow = Flow::new(self.look);
         let width = self.px(280.0).min(w);

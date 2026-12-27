@@ -9,7 +9,7 @@
 use super::{Make, session, stream};
 use crate::contract::{ConnectionStatus, DisplayMode, SessionRole, TransportKind, UiCommand};
 use crate::icons::ui as icon;
-use crate::state::{ToastLevel, UiState};
+use crate::state::{DOWNLOADS, ToastLevel, UiState};
 use crate::tree::{Act, Node, Tone, What, Width, clean};
 
 /// The streams' switches as buttons.
@@ -294,7 +294,7 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
         let words = make.words("notifications.poorConnection");
         out.push((
             "poor_connection",
-            Node::new("poor_connection", words, What::Status { good: Some(false) }),
+            Node::notice("poor_connection", words, Some(false)),
         ));
     }
     out.extend(state.toasts.iter().map(|toast| {
@@ -306,7 +306,10 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
         let mut node = Node::new(
             format!("toast:{}", toast.id),
             clean(&toast.message),
-            What::Status { good },
+            What::Status {
+                good,
+                goes_on: toast.about == DOWNLOADS,
+            },
         );
         if let Some((name, command)) = &toast.offer {
             node.children.push(
@@ -327,7 +330,7 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
             ToastLevel::Warn | ToastLevel::Error => Some(false),
         };
         let id = format!("notice:{}", notice.id);
-        let mut node = Node::new(id.clone(), clean(&notice.message), What::Status { good });
+        let mut node = Node::notice(id.clone(), clean(&notice.message), good);
         if !notice.action.is_empty() {
             let act = Act::Run(UiCommand::UsePageNotice(notice.id.clone()));
             let button = Node::button(format!("{id}:use"), clean(&notice.action), act);

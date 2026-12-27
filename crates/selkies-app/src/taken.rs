@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! What a session hands over to its user, written as it comes ([`take`]), so that how large it is
+//! What a session hands over to its user, written as it comes ([`take_counted`]), so that how large it is
 //! matters to the disk alone.
 
 use std::io;
@@ -54,28 +54,13 @@ pub fn size_label(bytes: u64) -> String {
 }
 
 /// Takes what `source` names, of at most `most` bytes, into the first of `folders` that takes it, under
-/// a name made of `name`. Room for `size` bytes is made sure of before the session is asked for any,
-/// which is for what it gives only once. Returns where it is, and how many bytes it has.
+/// a name made of `name`, with what has come added to `came` as it does. Room for `size` bytes is made
+/// sure of before the session is asked for any, which is for what it gives only once. Returns where it
+/// is, and how many bytes it has.
 ///
 /// # Errors
 ///
 /// Where the session does not give the whole, or no folder takes it; nothing is left of it here.
-pub async fn take(
-    http: &SelkiesHttpClient,
-    source: Source<'_>,
-    name: String,
-    folders: Vec<PathBuf>,
-    size: u64,
-    most: u64,
-) -> Result<(PathBuf, u64), ClientCoreError> {
-    take_counted(http, source, name, folders, size, most, &AtomicU64::new(0)).await
-}
-
-/// The same as [`take`], with what has come added to `came` as it does.
-///
-/// # Errors
-///
-/// As there.
 pub async fn take_counted(
     http: &SelkiesHttpClient,
     source: Source<'_>,
@@ -100,20 +85,34 @@ pub async fn take_counted(
     Ok((path, download.came()))
 }
 
-/// Downloads a file, or a folder as an archive, that the user asked for by its path in the file
-/// manager.
-pub async fn download(http: &SelkiesHttpClient, source: Source<'_>) -> Result<PathBuf, String> {
-    let name = match source {
+/// The name of a file, or of a folder's archive, that is downloaded.
+pub fn name_of(source: Source<'_>) -> String {
+    match source {
         Source::Folder(path) => format!("{}.zip", last(path)),
         Source::File(path) | Source::Printed(path) => last(path).to_owned(),
-    };
+    }
+}
+
+/// Downloads a file, or a folder as an archive, that the user asked for by its path in the file
+/// manager, with what has come added to `came` as it does.
+pub async fn download(
+    http: &SelkiesHttpClient,
+    source: Source<'_>,
+    came: &AtomicU64,
+) -> Result<PathBuf, String> {
+    let name = name_of(source);
     let cleared = blocking(|| {
         clear_downloads();
         Ok(())
     });
     cleared.await.map_err(|e| e.to_string())?;
-    let taken = take(http, source, name, vec![downloads()], 0, u64::MAX).await;
-    taken.map(|(path, _)| path).map_err(|e| e.to_string())
+    let into = downloads();
+    let folders = vec![into.clone()];
+    let taken = take_counted(http, source, name, folders, 0, u64::MAX, came).await;
+    taken.map(|(path, _)| path).map_err(|e| match e {
+        ClientCoreError::Io(e) => format!("{}: {e}", into.display()),
+        e => e.to_string(),
+    })
 }
 
 /// Runs what waits for the disk off the threads the session runs on.

@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -114,7 +114,6 @@ use crate::place::WindowPlace;
 use crate::printing::{NotTaken, Printing};
 use crate::sent;
 use crate::standing::{self, Server};
-use crate::taken;
 use crate::text_size::TextSize;
 use crate::vault::{
     ActivatorPosition, ClientVault, FilePinStore, SealSkinProfileRecord, SealSkinSecret,
@@ -123,11 +122,13 @@ use crate::vault::{
 use prints::Said;
 
 mod capture;
+mod coming;
 mod cover;
 mod paste;
 mod prints;
 
 use capture::{Capture, Carried};
+use coming::{Coming, Downloads};
 
 /// How long the interface shows why no session was opened, in milliseconds: it says what to do.
 const FAILURE_STAYS_MS: u32 = 15_000;
@@ -474,7 +475,8 @@ enum SessionCommand {
     SendSettings(Map<String, Value>),
     BrowseFiles(String),
     CreateFolder(String),
-    DownloadFile(String),
+    /// The path of a file, and its size where that is known.
+    DownloadFile(String, Option<u64>),
     DownloadFolder(String),
     FetchAppsCatalog {
         catalog_url: Option<String>,
@@ -550,7 +552,15 @@ enum SessionUpdate {
         result: std::result::Result<BrowseResponse, String>,
     },
     FolderCreated(std::result::Result<(), String>),
-    FileDownloaded(std::result::Result<PathBuf, String>),
+    /// How far the download of a file is.
+    FileComing {
+        name: String,
+        coming: Coming,
+    },
+    FileDownloaded {
+        name: String,
+        result: std::result::Result<PathBuf, String>,
+    },
     /// What came of the files of the copy `id`, for this device's clipboard.
     CopiedFilesTaken {
         id: u64,
@@ -764,6 +774,7 @@ pub struct FrontController {
     settling: Option<Asked>,
     /// Where the files of accepted save dialogs go, by the dialogs' names.
     saves: BTreeMap<String, PickedFile>,
+    downloads: Downloads,
 }
 
 impl std::fmt::Debug for FrontController {
@@ -1071,6 +1082,7 @@ impl FrontController {
             ear: Ear::default(),
             settling: None,
             saves: BTreeMap::new(),
+            downloads: Downloads::new(),
         };
         if !front.vault.keeps() {
             let words = front.ui.state.translator().t("client.notKept").to_owned();
@@ -1994,6 +2006,7 @@ impl FrontController {
         self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
         self.ui.state.say_lost(false);
         self.drop_offers();
+        self.end_downloads();
         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
         self.ui.state.dashboard_open = false;
         self.ui.state.recording.active = false;
@@ -2320,8 +2333,10 @@ impl FrontController {
                 if self.pick_print(&path) {
                     return;
                 }
+                let size = coming::size_of(&self.ui.state.files.entries, &path);
                 if let Some(session) = &self.session {
-                    let _ = session.cmd_tx.try_send(SessionCommand::DownloadFile(path));
+                    let command = SessionCommand::DownloadFile(path, size);
+                    let _ = session.cmd_tx.try_send(command);
                 }
             }
             UiCommand::DownloadFolder { path } => {
@@ -2738,9 +2753,9 @@ impl FrontController {
                     && let Some(to) = self.saves.remove(&id)
                 {
                     self.with_http(|http| async move {
-                        Some(SessionUpdate::FileDownloaded(
-                            sent::take_saved(&http, &id, &to).await,
-                        ))
+                        let name = to.name();
+                        let result = sent::take_saved(&http, &id, &to).await;
+                        Some(SessionUpdate::FileDownloaded { name, result })
                     });
                 }
                 true
@@ -3126,16 +3141,6 @@ impl FrontController {
                     .push_toast(ToastLevel::Error, err.to_string(), 5_000);
             }
         }
-    }
-
-    /// Says where a file was put.
-    fn tell_kept(&mut self, path: &Path) {
-        let state = &mut self.ui.state;
-        let file = prints::placed(path);
-        let says = state
-            .translator()
-            .t_fmt("client.fileKept", &[("file", &file)]);
-        let _ = state.push_toast(ToastLevel::Success, says, 5_000);
     }
 
     /// Hands a session the settings the user picked in earlier ones, where the server takes them.
@@ -4008,13 +4013,13 @@ impl FrontController {
                 self.saves.insert(id, to);
                 false
             }
-            SessionUpdate::FileDownloaded(result) => {
-                match result {
-                    Ok(path) => self.tell_kept(&path),
-                    Err(err) => {
-                        self.notice(ToastLevel::Error, "client.failed", &err);
-                    }
-                }
+            SessionUpdate::FileComing { name, coming } => {
+                self.hear_coming(name, coming);
+                self.ui.mark_dirty();
+                true
+            }
+            SessionUpdate::FileDownloaded { name, result } => {
+                self.hear_downloaded(&name, result);
                 self.ui.mark_dirty();
                 true
             }
@@ -5390,12 +5395,11 @@ async fn run_background_session(
                                 });
                             }
                         }
-                        Some(SessionCommand::DownloadFile(path)) => {
+                        Some(SessionCommand::DownloadFile(path, size)) => {
                             if let Some(http) = http_client.clone() {
                                 let tx = update_tx.clone();
                                 tokio::spawn(async move {
-                                    let kept = taken::download(&http, Source::File(&path)).await;
-                                    let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
+                                    coming::download(http, Source::File(&path), size, tx).await;
                                 });
                             }
                         }
@@ -5403,8 +5407,7 @@ async fn run_background_session(
                             if let Some(http) = http_client.clone() {
                                 let tx = update_tx.clone();
                                 tokio::spawn(async move {
-                                    let kept = taken::download(&http, Source::Folder(&path)).await;
-                                    let _ = tx.send(SessionUpdate::FileDownloaded(kept)).await;
+                                    coming::download(http, Source::Folder(&path), None, tx).await;
                                 });
                             }
                         }
