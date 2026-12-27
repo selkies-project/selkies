@@ -25,6 +25,12 @@
 //! has to see, that the camera is on, is no longer said by a layout that was handed over but by one
 //! that was drawn: [`Canvas::stands`] tells when one waits for too long, and the camera goes off.
 //!
+//! # When nothing is drawn
+//!
+//! A card that is reset, or taken away, draws nothing any more. A frame that fails is tried again
+//! after a while, as such a failure may pass, and once they have failed for too long
+//! ([`Canvas::fails`]) the window's thread is woken to make a new window.
+//!
 //! # When the program is put away
 //!
 //! A phone's program that is put away may give the graphics chip nothing more. The window's thread
@@ -65,6 +71,9 @@ const PATIENCE: Option<Duration> = if cfg!(target_os = "android") {
 
 /// How long a layout may wait to be drawn before the thread counts as standing.
 const LATE: Duration = Duration::from_secs(1);
+
+/// How long after a frame that failed it is tried again.
+const AGAIN: Duration = Duration::from_millis(100);
 
 /// The texture of the pointer this program draws, far from the interface's own.
 const POINTER_TEXTURE: u32 = u32::MAX;
@@ -192,12 +201,23 @@ struct Waiting {
     begun: bool,
     /// Since when something waits to be drawn, or is being drawn.
     since: Option<Instant>,
+    /// Since when every frame has failed, and when the last is tried again.
+    failing: Option<Instant>,
+    retry: Option<Instant>,
     stay: Stay,
 }
 
 impl Waiting {
+    /// Whether frames have failed for too long, in a window that is to be seen.
+    fn fails(&self, now: Instant) -> bool {
+        let since = self.failing.filter(|_| !self.covered && !self.rests);
+        since.is_some_and(|since| now.saturating_duration_since(since) >= LATE)
+    }
+
     /// Has what the window shows drawn once more, if there is anything.
     fn show_again(&mut self) {
+        // What failed while nobody saw it says nothing.
+        self.failing = None;
         self.again = self.begun;
         self.since = self.begun.then(Instant::now);
     }
@@ -210,7 +230,11 @@ struct Desk {
     bell: Condvar,
     /// Rung as the thread rests.
     rested: Condvar,
+    /// Told as frames have failed for too long.
+    alarm: Mutex<Option<Alarm>>,
 }
+
+type Alarm = Box<dyn Fn() + Send>;
 
 impl Desk {
     fn change(&self, change: impl FnOnce(&mut Waiting)) {
@@ -256,7 +280,15 @@ impl Desk {
                 waiting.since.get_or_insert_with(Instant::now);
                 return true;
             }
-            self.bell.wait(&mut waiting);
+            match waiting.retry.filter(|_| !waiting.covered && !waiting.rests) {
+                Some(retry) => {
+                    if self.bell.wait_until(&mut waiting, retry).timed_out() {
+                        waiting.retry = None;
+                        waiting.again = true;
+                    }
+                }
+                None => self.bell.wait(&mut waiting),
+            }
         }
     }
 
@@ -268,7 +300,7 @@ impl Desk {
         }
         let taken = std::mem::take(&mut *waiting);
         (waiting.covered, waiting.begun) = (taken.covered, taken.begun);
-        waiting.since = taken.since;
+        (waiting.since, waiting.failing) = (taken.since, taken.failing);
         Some(taken)
     }
 
@@ -276,6 +308,22 @@ impl Desk {
     fn drawn(&self) {
         let mut waiting = self.waiting.lock();
         waiting.since = waiting.scene.is_some().then(Instant::now);
+        waiting.failing = None;
+    }
+
+    /// What was taken last could not be drawn. Returns whether the one before could.
+    fn failed(&self) -> bool {
+        let now = Instant::now();
+        let mut waiting = self.waiting.lock();
+        let is_first = waiting.failing.is_none();
+        waiting.failing.get_or_insert(now);
+        waiting.retry = Some(now + AGAIN);
+        let fails = waiting.fails(now);
+        drop(waiting);
+        if fails && let Some(alarm) = &*self.alarm.lock() {
+            alarm();
+        }
+        is_first
     }
 }
 
@@ -382,6 +430,16 @@ impl<D: Draws + 'static> Canvas<D> {
             || since.is_some_and(|since| now.saturating_duration_since(since) >= LATE)
     }
 
+    /// Whether frames have been failing for too long, in a window that is to be seen.
+    pub fn fails(&self, now: Instant) -> bool {
+        self.desk.waiting.lock().fails(now)
+    }
+
+    /// What is told, on the thread that draws, as frames have failed for too long.
+    pub fn alarm(&self, alarm: impl Fn() + Send + 'static) {
+        *self.desk.alarm.lock() = Some(Box::new(alarm));
+    }
+
     /// Says whether other windows cover this one, or it is minimized.
     pub fn cover(&self, covered: bool) {
         self.desk.change(|waiting| {
@@ -450,7 +508,11 @@ fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>
         };
         match shown.draw(&mut carried.0, waiting) {
             Ok(()) => desk.drawn(),
-            Err(why) => log::warn!(target: "desktop", "the graphics card does not draw: {why}"),
+            Err(why) => {
+                if desk.failed() {
+                    log::warn!(target: "desktop", "the graphics card does not draw: {why}");
+                }
+            }
         }
     }
     drop(shown);

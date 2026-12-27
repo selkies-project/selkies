@@ -39,6 +39,7 @@ mod card_android;
 mod card_linux;
 #[cfg(windows)]
 mod card_windows;
+mod reset;
 mod video;
 
 use std::collections::HashMap;
@@ -49,7 +50,9 @@ use std::sync::Arc;
 
 use glow::HasContext;
 use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
+use glutin::context::{
+    ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Robustness, Version,
+};
 use glutin::display::{AsRawDisplay as _, GetGlDisplay, RawDisplay};
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
@@ -70,6 +73,7 @@ use crate::gpu::{
 };
 #[cfg(target_os = "linux")]
 use crate::screen_x11::Screen;
+use reset::Reset;
 use video::Video;
 
 /// Attribute locations and byte offsets matching the 80-byte [`UiInstance`] layout.
@@ -401,6 +405,7 @@ pub struct GlPresenter {
     read_fbo: Option<glow::Framebuffer>,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
+    reset: Reset,
     #[cfg(target_os = "linux")]
     screen: Option<Screen>,
     /// Whether frames come with the screen's turns.
@@ -467,8 +472,13 @@ impl GlPresenter {
 
         let display = gl_config.display();
         let gl_33_core = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
+            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))));
+        // One that says so when the card is reset, which others go on without a word after.
+        let gl_33_told = gl_33_core
+            .clone()
+            .with_robustness(Robustness::RobustLoseContextOnReset)
             .build(Some(raw_handle));
+        let gl_33_core = gl_33_core.build(Some(raw_handle));
         let gl_default = ContextAttributesBuilder::new().build(Some(raw_handle));
         let gles_30 = ContextAttributesBuilder::new()
             .with_context_api(ContextApi::Gles(Some(Version::new(3, 0))))
@@ -484,7 +494,8 @@ impl GlPresenter {
         // `GlPresenter` so it outlives both `surface` and `context`.
         let (not_current, surface) = unsafe {
             let ctx = display
-                .create_context(&gl_config, &gl_33_core)
+                .create_context(&gl_config, &gl_33_told)
+                .or_else(|_| display.create_context(&gl_config, &gl_33_core))
                 .or_else(|_| display.create_context(&gl_config, &gl_default))
                 .or_else(|_| display.create_context(&gl_config, &gles_30))
                 .or_else(|_| display.create_context(&gl_config, &gles_default))
@@ -543,6 +554,7 @@ impl GlPresenter {
             card_linux::tell_card(&vendor, egl, &find);
         }
 
+        let reset = Reset::of(&gl, find);
         let preamble = shader_preamble(&gl);
 
         // SAFETY: `context` is current on this thread; all created objects are owned and deleted
@@ -651,6 +663,7 @@ impl GlPresenter {
             read_fbo: None,
             surface,
             context,
+            reset,
             #[cfg(target_os = "linux")]
             screen: None,
             #[cfg(target_os = "linux")]
@@ -870,6 +883,7 @@ impl GlPresenter {
         self.surface
             .swap_buffers(&self.context)
             .map_err(|err| format!("OpenGL swap_buffers failed: {err}"))?;
+        self.reset.check()?;
         #[cfg(target_os = "linux")]
         if let Some(screen) = self.screen.as_mut().filter(|_| self.whole) {
             screen.drawn();

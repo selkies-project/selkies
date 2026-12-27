@@ -2352,6 +2352,19 @@ impl UiState {
         }
     }
 
+    /// Has every picture sent once more, to a graphics card that has none of them.
+    pub fn send_pictures_again(&mut self) {
+        self.invalidate_icon_uploads();
+        let images = &mut self.hub_images;
+        images.epoch = images.epoch.saturating_add(1).max(1);
+        images.pending_releases.clear();
+        images.pending_uploads = images.textures.keys().copied().collect();
+        images.pending_uploads.sort_unstable();
+        for image in images.textures.values_mut() {
+            image.uploaded_epoch = 0;
+        }
+    }
+
     /// Drains queued icon textures into [`UiTextureUpload::Full`] records for GPU upload.
     pub fn drain_pending_icon_uploads(&mut self) -> Vec<UiTextureUpload> {
         let pending = std::mem::take(&mut self.icon_textures.pending_uploads);

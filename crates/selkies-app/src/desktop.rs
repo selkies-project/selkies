@@ -95,6 +95,7 @@ mod due;
 mod gaming;
 pub(crate) mod hands;
 mod pens;
+mod renewed;
 #[cfg(windows)]
 mod snaps;
 
@@ -360,6 +361,9 @@ struct DesktopApp {
     /// The compositor of the X server the windows are on.
     #[cfg(target_os = "linux")]
     compositor: Option<Compositor>,
+    /// When windows were last made anew as the graphics card was lost, and whether it is given up.
+    renewed: Option<Instant>,
+    no_card: bool,
     /// Whether the transparent maximized click-through seamless overlay is active.
     seamless_overlay: bool,
     /// Whether the primary window was maximized before entering seamless overlay mode.
@@ -458,6 +462,8 @@ impl DesktopApp {
             writing_at: None,
             #[cfg(target_os = "linux")]
             compositor: None,
+            renewed: None,
+            no_card: false,
             seamless_overlay: false,
             pre_seamless_maximized: false,
             panel_edge_sent: None,
@@ -651,6 +657,47 @@ impl DesktopApp {
         None
     }
 
+    /// Makes the windows opaque again that lay over their monitors, and takes the room of the bar back.
+    fn leave_overlay(&mut self) {
+        if !self.seamless_overlay {
+            return;
+        }
+        let streaming = self.front.mode == FrontMode::Streaming;
+        if let Some(p) = self.primary.as_mut() {
+            p.click_through.clear(&p.window);
+            p.bar_strut.clear(&p.window);
+            #[cfg(windows)]
+            p.bar_strut.uncover(&p.window);
+            surface::see_through(&p.window, false);
+            p.last_active_split = None;
+            p.last_bar_strip = None;
+            p.chrome.overlay = false;
+            p.chrome.set_in_session(streaming);
+            if !self.pre_seamless_maximized && p.window.is_maximized() {
+                p.window.set_maximized(false);
+            }
+            p.window.request_redraw();
+        }
+        for sec in self.secondaries.values_mut() {
+            if sec.crosses.take().is_some() {
+                sec.window.set_fullscreen(None);
+            }
+            sec.click_through.clear(&sec.window);
+            sec.bar_strut.clear(&sec.window);
+            #[cfg(windows)]
+            sec.bar_strut.uncover(&sec.window);
+            surface::see_through(&sec.window, false);
+            sec.last_active_split = None;
+            sec.last_bar_strip = None;
+            sec.chrome.set_in_session(true);
+            sec.display
+                .say(r#"wm,{"action":"set_mode","data":"windowed"}"#.to_owned());
+            sec.window.request_redraw();
+        }
+        self.seamless_overlay = false;
+        self.panel_edge_sent = None;
+    }
+
     /// Opens, follows, and ends transparent click-through seamless overlay mode on the primary
     /// window and every open secondary display window.
     fn sync_seamless(&mut self, _event_loop: &ActiveEventLoop) {
@@ -694,40 +741,7 @@ impl DesktopApp {
             self.seamless_overlay = true;
             self.panel_edge_sent = None;
         } else if !active && self.seamless_overlay {
-            let streaming = self.front.mode == FrontMode::Streaming;
-            if let Some(p) = self.primary.as_mut() {
-                p.click_through.clear(&p.window);
-                p.bar_strut.clear(&p.window);
-                #[cfg(windows)]
-                p.bar_strut.uncover(&p.window);
-                surface::see_through(&p.window, false);
-                p.last_active_split = None;
-                p.last_bar_strip = None;
-                p.chrome.overlay = false;
-                p.chrome.set_in_session(streaming);
-                if !self.pre_seamless_maximized && p.window.is_maximized() {
-                    p.window.set_maximized(false);
-                }
-                p.window.request_redraw();
-            }
-            for sec in self.secondaries.values_mut() {
-                if sec.crosses.take().is_some() {
-                    sec.window.set_fullscreen(None);
-                }
-                sec.click_through.clear(&sec.window);
-                sec.bar_strut.clear(&sec.window);
-                #[cfg(windows)]
-                sec.bar_strut.uncover(&sec.window);
-                surface::see_through(&sec.window, false);
-                sec.last_active_split = None;
-                sec.last_bar_strip = None;
-                sec.chrome.set_in_session(true);
-                sec.display
-                    .say(r#"wm,{"action":"set_mode","data":"windowed"}"#.to_owned());
-                sec.window.request_redraw();
-            }
-            self.seamless_overlay = false;
-            self.panel_edge_sent = None;
+            self.leave_overlay();
             return;
         }
 
@@ -1306,12 +1320,18 @@ impl DesktopApp {
     fn create_window_and_renderer(
         event_loop: &ActiveEventLoop,
         attrs: WindowAttributes,
-        painter: &Painter,
+        painter: &Arc<Painter>,
+        has_card: bool,
     ) -> Option<(Arc<Window>, Renderer)> {
         let failed = |what: &str, why: &dyn std::fmt::Display| {
             log::error!(target: "desktop", "{what}: {why}");
         };
-        let made: (_, Box<dyn Draws>, _) = match Presenter::new(event_loop, attrs.clone()) {
+        let card = if has_card {
+            Presenter::new(event_loop, attrs.clone())
+        } else {
+            Err("the graphics card was lost".to_owned())
+        };
+        let made: (_, Box<dyn Draws>, _) = match card {
             Ok((window, card)) => {
                 log::info!(
                     target: "desktop",
@@ -1338,6 +1358,8 @@ impl DesktopApp {
         let canvas =
             Canvas::begin(drawer).inspect_err(|err| failed("there is no thread to draw with", err));
         let canvas = canvas.ok()?;
+        let woken = Arc::clone(painter);
+        canvas.alarm(move || woken.wake());
         painter.drawn_by(Some(Box::new(canvas.shower())));
         painter.draw_from_memory(!is_gpu);
         Some((window, Renderer { canvas, is_gpu }))
@@ -1394,7 +1416,7 @@ impl DesktopApp {
         let painter = Arc::<Painter>::default();
         painter.wake_by(self.waker());
         let Some((window, renderer)) =
-            Self::create_window_and_renderer(event_loop, attrs, &painter)
+            Self::create_window_and_renderer(event_loop, attrs, &painter, !self.no_card)
         else {
             log::warn!(target: "desktop", "nothing draws the window of {id}");
             return;
@@ -2539,12 +2561,13 @@ impl ApplicationHandler for DesktopApp {
 
         let painter = Arc::clone(&self.front.painter);
         let Some((window, renderer)) =
-            Self::create_window_and_renderer(event_loop, attrs, &painter)
+            Self::create_window_and_renderer(event_loop, attrs, &painter, !self.no_card)
         else {
             self.windowless = true;
             event_loop.exit();
             return;
         };
+        self.front.ui.state.send_pictures_again();
         self.voice = Some(Voice::new(event_loop, &window, &self.wake));
         window.set_visible(true);
         // A window manager of X11 does not hear it of a window that is not shown.
@@ -2598,7 +2621,9 @@ impl ApplicationHandler for DesktopApp {
             last_bar_strip: None,
         });
         #[cfg(target_os = "linux")]
-        if let Some(p) = &self.primary {
+        if self.compositor.is_none()
+            && let Some(p) = &self.primary
+        {
             self.compositor = Compositor::of(&p.window, self.waker());
         }
         self.front.set_seamless_host(self.no_see_through());
@@ -2756,6 +2781,7 @@ impl ApplicationHandler for DesktopApp {
         self.process_window_actions(event_loop);
         self.poll_displays();
         self.guard_camera(now);
+        self.renew_lost(event_loop, now);
         if let Some(p) = &mut self.primary
             && p.chrome.camera != self.front.has_camera()
         {

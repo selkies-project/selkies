@@ -373,6 +373,32 @@ fn a_driver_that_does_not_draw_a_layout_is_found_out() {
 }
 
 #[test]
+fn a_frame_that_fails_is_tried_again_and_one_that_goes_on_failing_is_told() {
+    let (mut canvas, seen) = begin(LONG);
+    let told = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&told);
+    canvas.alarm(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let late = || Instant::now() + LATE;
+    seen.refuses.store(true, Ordering::SeqCst);
+    canvas.hand(Scene::default(), None);
+    seen.until(|_| canvas.fails(late()));
+    assert!(!canvas.fails(Instant::now()), "it may pass");
+    seen.refuses.store(false, Ordering::SeqCst);
+    seen.until(|seen| seen.frames.lock().len() == 1);
+    seen.until(|_| !canvas.fails(late()));
+    assert_eq!(told.load(Ordering::SeqCst), 0);
+
+    seen.refuses.store(true, Ordering::SeqCst);
+    canvas.hand(Scene::default(), None);
+    seen.until(|_| told.load(Ordering::SeqCst) > 0);
+    assert!(canvas.fails(Instant::now()));
+    canvas.cover(true);
+    assert!(!canvas.fails(late()), "nobody sees it");
+}
+
+#[test]
 fn a_program_that_is_put_away_waits_for_the_last_frame_and_draws_no_other() {
     let (mut canvas, seen) = begin(LONG);
     let (slot, show) = (LatestPicture::default(), canvas.shower());
