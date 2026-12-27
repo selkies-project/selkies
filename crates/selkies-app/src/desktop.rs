@@ -1308,12 +1308,21 @@ impl DesktopApp {
         self.primary = None;
     }
 
+    /// Where the user has put the window. In seamless mode it lies over the whole monitor, which is
+    /// not a place to open it at the next time.
+    fn place_now(&self, window: &Window) -> Option<WindowPlace> {
+        if self.seamless_overlay {
+            return self.place;
+        }
+        place::now(window, self.place)
+    }
+
     /// Keeps where the window is for the next start, as it is about to go or to be left.
     fn keep_place(&mut self) {
         let Some(p) = self.primary.as_ref() else {
             return;
         };
-        let place = place::now(&p.window, self.place);
+        let place = self.place_now(&p.window);
         self.front.keep_window(place);
     }
 
@@ -2645,7 +2654,7 @@ impl ApplicationHandler for DesktopApp {
         if std::mem::take(&mut self.placed)
             && let Some(p) = self.primary.as_ref()
         {
-            self.place = place::now(&p.window, self.place);
+            self.place = self.place_now(&p.window);
         }
         self.take_picked();
         self.take_wishes();
