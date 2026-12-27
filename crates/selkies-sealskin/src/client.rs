@@ -30,6 +30,7 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use selkies_client_core::http::patience;
 use selkies_client_core::tls::build_rustls_client_config;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ const MAX_BINARY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum transient gateway retries (`502`/`503`/`504`) for idempotent launch POSTs.
 const MAX_LAUNCH_GATEWAY_RETRIES: usize = 3;
+/// How much longer than others a request that begins something may take.
+const LAUNCHES: Duration = Duration::from_secs(240);
 
 /// Response payload from `POST /api/admin/status`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1217,6 +1220,12 @@ impl SealSkinClient {
             .parse()
             .map_err(|e| SealSkinError::InvalidUrl(format!("invalid HTTP URI `{url}`: {e}")))?;
 
+        // A launch may have to make room for its container before it is answered.
+        let patience = if method == Method::POST {
+            LAUNCHES + patience(body.len())
+        } else {
+            patience(body.len())
+        };
         let mut builder = Request::builder().method(method).uri(uri);
         if let Some(ct) = content_type {
             builder = builder.header(header::CONTENT_TYPE, ct);
@@ -1235,7 +1244,13 @@ impl SealSkinClient {
             .body(Full::new(body))
             .map_err(|e| SealSkinError::Http(format!("failed building HTTP request: {e}")))?;
 
-        let response = self.http.request(request).await.map_err(|err| {
+        let until = tokio::time::Instant::now() + patience;
+        let late = |_| {
+            let after = patience.as_secs();
+            SealSkinError::Http(format!("no answer from {url} in {after} s"))
+        };
+        let response = tokio::time::timeout_at(until, self.http.request(request));
+        let response = response.await.map_err(late)?.map_err(|err| {
             if let Some(untrusted) = SealSkinError::of_certificate(&err) {
                 return untrusted;
             }
@@ -1258,9 +1273,10 @@ impl SealSkinClient {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
-        let collected = Limited::new(response.into_body(), max_response_bytes)
-            .collect()
+        let body = Limited::new(response.into_body(), max_response_bytes).collect();
+        let collected = tokio::time::timeout_at(until, body)
             .await
+            .map_err(late)?
             .map_err(|e| {
                 SealSkinError::Http(format!(
                     "failed reading response from `{url}` (limit {max_response_bytes} bytes): {e}"

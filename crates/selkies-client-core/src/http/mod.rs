@@ -11,6 +11,6 @@ pub mod download;
 
 pub use api::{
     BrowseEntry, BrowseResponse, RecordingStatus, SELKIES_TOKEN_HEADER, SelkiesHttpClient,
-    ServerStatus, UPLOAD_PATH_HEADER, parse_base_endpoint,
+    ServerStatus, UPLOAD_PATH_HEADER, parse_base_endpoint, patience,
 };
 pub use download::{Download, Source};

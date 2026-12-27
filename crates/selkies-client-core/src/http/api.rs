@@ -11,6 +11,7 @@
 //! (TOFU) or exact SHA-256 certificate pinning without insecure certificate skipping.
 
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -36,6 +37,13 @@ pub const UPLOAD_PATH_HEADER: &str = "x-upload-path";
 
 /// Maximum response size accepted for JSON/metadata API endpoints (4 MiB).
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long a server has for the answer to a request that sends `bytes`, which may go up at 16 KB a
+/// second. One that is there and says nothing would otherwise be waited for without an end.
+#[must_use]
+pub const fn patience(bytes: usize) -> Duration {
+    Duration::from_secs(60 + bytes as u64 / 16_384)
+}
 
 /// How much of a file one upload request carries.
 const UPLOAD_SLICE_BYTES: u64 = 8 * 1024 * 1024;
@@ -679,7 +687,8 @@ impl SelkiesHttpClient {
         Ok(url)
     }
 
-    /// Executes one HTTP request with auth headers and enforces bounded response reading.
+    /// Executes one HTTP request with auth headers and enforces bounded response reading, within
+    /// [`patience`]: whoever asked shows that it is under way until this ends.
     async fn send_bytes(
         &self,
         method: Method,
@@ -689,10 +698,21 @@ impl SelkiesHttpClient {
         extra_headers: &[(&str, &str)],
         max_response_bytes: usize,
     ) -> Result<Bytes> {
-        let response = self
-            .respond(method, url, content_type, body, extra_headers)
-            .await?;
-        Self::collected(response, url, max_response_bytes).await
+        let patience = patience(body.len());
+        let answered = async {
+            let response = self
+                .respond(method, url, content_type, body, extra_headers)
+                .await?;
+            Self::collected(response, url, max_response_bytes).await
+        };
+        tokio::time::timeout(patience, answered)
+            .await
+            .unwrap_or_else(|_| {
+                let after = patience.as_secs();
+                Err(ClientCoreError::Http(format!(
+                    "no answer from {url} in {after} s"
+                )))
+            })
     }
 
     /// Reads a response that has at most `max_response_bytes`.
@@ -1206,6 +1226,20 @@ mod tests {
             Some("docs/hello%20world.txt")
         );
         assert_eq!(upload_req.body, b"uploaded!");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_says_nothing_is_not_waited_for_without_an_end() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = silent.local_addr().expect("its address");
+        let config = ClientConfig::new(format!("http://{address}"));
+        let http = SelkiesHttpClient::new(&config).expect("a client");
+        let answer = tokio::time::timeout(Duration::from_secs(3600), http.browse_files("")).await;
+        let why = answer
+            .expect("given up within the hour")
+            .expect_err("nothing");
+        assert!(why.to_string().contains("in 60 s"), "{why}");
+        assert!(patience(8 * 1024 * 1024) > Duration::from_secs(500));
     }
 
     #[tokio::test]
