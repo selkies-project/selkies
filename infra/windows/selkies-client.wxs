@@ -76,6 +76,11 @@
       </Feature>
     </Feature>
 
+    <CustomAction Id="OfferOpen" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
+                  Value="Open Selkies Client now. You find it in the Start menu." />
+    <CustomAction Id="TickOpen" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="Open" FileKey="client.exe" ExeCommand="" Return="asyncNoWait" />
+
     <InstallExecuteSequence>
       <!-- The old version goes inside the transaction, and comes back where the new one fails -->
       <RemoveExistingProducts Sequence="1501" />
@@ -129,9 +134,13 @@
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" Order="1" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="Open" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX AND WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT AND NOT Installed" />
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
 
       <InstallUISequence>
+        <Custom Action="OfferOpen" After="CostFinalize">NOT Installed</Custom>
+        <Custom Action="TickOpen" After="OfferOpen">NOT Installed</Custom>
         <!-- Behind the folders' (1000) and the installed version's (25): before ProgressDlg (1299) alone, wixl
              puts it anywhere before that, the very first included -->
         <Show Dialog="ChoiceDlg" Sequence="1297">NOT Installed AND NOT RESUME</Show>
