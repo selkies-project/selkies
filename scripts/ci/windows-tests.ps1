@@ -7,7 +7,8 @@
 # one last named. A test that takes its program down or stands still is a failure like any other: the
 # program runs again without it, so one run shows all that fails.
 #
-# What needs a GPU, a sound device, or a desktop to draw on is ignored at the test, which says so.
+# What needs a GPU, a sound device, a driver, or a desktop to itself is ignored at the test, which
+# says so. Those that ask for no more than the desktop run after the others, on the one this machine has.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Programs,
@@ -27,12 +28,17 @@ if ($IsWindows) {
 "Media Foundation: $(Test-Path "$env:SystemRoot/System32/mfplat.dll")"
 "files go to $([IO.Path]::GetTempPath())"
 
-# Run $Program but for the tests named in $Without, and give back all it wrote
-function Invoke-Tests([string]$Program, [string[]]$Without) {
+# How an ignored test says that it wants the desktop and no more
+$Desktop = 'requires an interactive Windows desktop|takes the clipboard of the desktop|presses Caps Lock on the desktop'
+
+# Run $Program but for the tests named in $Without, or the ignored ones in $Only alone, and give back
+# all it wrote
+function Invoke-Tests([string]$Program, [string[]]$Without, [string[]]$Only) {
     $start = [Diagnostics.ProcessStartInfo]::new($Program)
     $start.RedirectStandardOutput = $true
     '--exact', '--test-threads', '1' | ForEach-Object { $start.ArgumentList.Add($_) }
     $Without | ForEach-Object { '--skip', $_ } | ForEach-Object { $start.ArgumentList.Add($_) }
+    if ($Only) { @('--ignored') + $Only | ForEach-Object { $start.ArgumentList.Add($_) } }
     $process = [Diagnostics.Process]::Start($start)
     $wrote = [Text.StringBuilder]::new()
     $buffer = [char[]]::new(4096)
@@ -56,12 +62,16 @@ function Invoke-Tests([string]$Program, [string[]]$Without) {
 
 $found = @(Get-ChildItem $Programs -Filter '*-tests.exe')
 if (-not $found) { throw "no *-tests.exe in $Programs" }
-$failures = @(foreach ($program in $found) {
+$runs = [Collections.Generic.Queue[object]]::new()
+$found | ForEach-Object { $runs.Enqueue(@{ Program = $_; Only = @() }) }
+$failures = @(while ($runs.Count) {
+    $run = $runs.Dequeue()
+    $program, $only = $run.Program, $run.Only
     $without = @()
     do {
-        Write-Host "`n=== $($program.Name)"
-        $wrote = Invoke-Tests $program.FullName $without
-        $ended = $wrote -match '(?m)^test result: .* (\d+) passed' -and [int]$Matches[1] -gt 0
+        Write-Host "`n=== $($program.Name)$(if ($only) { ', what wants the desktop' })"
+        $wrote = Invoke-Tests $program.FullName $without $only
+        $ended = $wrote -match '(?m)^test result: .* (\d+) passed' -and ($only -or [int]$Matches[1] -gt 0)
         if (-not $ended) {
             $last = [regex]::Matches($wrote, '(?m)^test (\S+)( - should panic)? \.\.\. ') | Select-Object -Last 1
             if (-not $last) { "$($program.Name) ran no test"; break }
@@ -74,6 +84,10 @@ $failures = @(foreach ($program in $found) {
     $names = @([regex]::Matches($list, '\S+') | ForEach-Object Value)
     $names | ForEach-Object { "$($program.Name) $_" }
     if ($ended -and -not $names -and $Code -ne 0) { "$($program.Name) ended with $Code" }
+    if (-not $only) {
+        $wants = @([regex]::Matches($wrote, "(?m)^test (\S+) \.\.\. ignored, (?:$Desktop)") | ForEach-Object { $_.Groups[1].Value })
+        if ($wants) { $runs.Enqueue(@{ Program = $program; Only = $wants }) }
+    }
 })
 
 if ($failures) {
