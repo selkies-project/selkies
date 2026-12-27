@@ -266,6 +266,8 @@ pub struct WlCapture {
     /// A pending change held for the next change (`FramePace::merge_until`): since when, and
     /// until when at most; any frame rendered clears it.
     pub merge_hold: Option<(Instant, Instant)>,
+    /// Since when the next frame waits for room on its consumers' paths (`Self::waits_for_room`).
+    pub room_hold: Option<Instant>,
     /// Host capture: the damage and the host's stamp of the host's frame a hold began on, taken
     /// as the display's content without a frame (`serve_changes`) so the host has a buffer to
     /// copy its next frame into; the next frame rendered publishes it with that damage, the
@@ -467,11 +469,29 @@ impl WlCapture {
             .thinned_until(crate::frame_period(self.settings.target_fps), now)
     }
 
+    /// Whether the next frame waits at `now` for room on its consumers' paths
+    /// (`CaptureSettings::frame_room`), as the X11 capture's does: no longer than
+    /// `FRAME_ROOM_WAIT`, and not where `keyed`, a key frame being asked for. `last` is the
+    /// last frame coded.
+    pub fn waits_for_room(
+        &mut self,
+        last: Option<crate::CodedFrame>,
+        keyed: bool,
+        now: Instant,
+    ) -> bool {
+        if keyed || last.is_none_or(|last| self.settings.frame_room.takes(last)) {
+            self.room_hold = None;
+            return false;
+        }
+        now.saturating_duration_since(*self.room_hold.get_or_insert(now)) < crate::FRAME_ROOM_WAIT
+    }
+
     /// A frame was rendered: whatever was pending is on it.
     pub fn changes_rendered(&mut self) {
         self.change_pending = false;
         self.pending_commits.clear();
         self.merge_hold = None;
+        self.room_hold = None;
     }
 
     /// Whether the pending change waits for the next one at `now` rather than taking the

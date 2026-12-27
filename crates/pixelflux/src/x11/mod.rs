@@ -119,6 +119,8 @@ pub struct Controls {
     /// Whether the pipeline's device reads the pixels by DMA (`X11Pipeline::reads_by_dma`), which
     /// a capture reading the shared framebuffer then copies past the caches.
     pub reads_by_dma: AtomicBool,
+    /// The last frame of a session whose frames wait for room (`X11Pipeline::waits_for_room`).
+    pub(crate) coded: crate::LastCoded,
     pub region_dirty: AtomicBool,
     pub region: Mutex<(i32, i32, i32, i32)>,
     /// The still refresh waits for a frame's pixels (`StillRefresh::wants_pixels`): the capture
@@ -154,6 +156,7 @@ impl Controls {
             codec: AtomicU32::new(u32::MAX),
             host_planes: AtomicU8::new(0),
             reads_by_dma: AtomicBool::new(false),
+            coded: crate::LastCoded::default(),
             region_dirty: AtomicBool::new(false),
             region: Mutex::new((s.capture_x, s.capture_y, s.width, s.height)),
             still_pixels: AtomicBool::new(false),
@@ -615,6 +618,28 @@ pub(super) fn readable(conn: &RustConnection, timeout: Duration) -> bool {
     unsafe { libc::ppoll(&mut poll, 1, &deadline, std::ptr::null()) > 0 }
 }
 
+/// Wait until a frame like the last finds room on its consumers' paths
+/// (`CaptureSettings::frame_room`), no longer than `FRAME_ROOM_WAIT`; at once for a key frame
+/// asked for, a new region, a stop, or a session whose frames do not wait. `last` is the last
+/// frame coded.
+fn wait_for_room(
+    settings: &CaptureSettings,
+    controls: &Controls,
+    last: impl Fn() -> Option<crate::CodedFrame>,
+) {
+    const POLL: Duration = Duration::from_millis(2);
+    let deadline = Instant::now() + crate::FRAME_ROOM_WAIT;
+    while ![&controls.stop, &controls.force_idr, &controls.region_dirty]
+        .iter()
+        .any(|due| due.load(Ordering::Relaxed))
+    {
+        if last().is_none_or(|last| settings.frame_room.takes(last)) || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(POLL);
+    }
+}
+
 /// Block until the capture is due a frame and say what asked for it: a change the server
 /// reported, brought forward by as much as the pacing budget allows, or the frame timer. A
 /// change the pacing holds for a source's next frame (`FramePace::merge_until`) is set aside
@@ -950,6 +975,13 @@ impl FramePool {
         g.awaited = false;
     }
 
+    /// `read` of how many frames the encode thread has to code or codes, of the pool's `n`
+    /// surfaces, with none done meanwhile.
+    fn ahead<R>(&self, n: usize, read: impl FnOnce(usize) -> R) -> R {
+        let g = self.inner.lock().unwrap();
+        read(n - g.free.len() - usize::from(g.held.is_some()))
+    }
+
     /// Capture: claim a free surface to write the next frame into, or `None` on stop.
     ///
     /// Blocks (bounded, re-checking `stop` every 20ms) until a surface is free, which throttles
@@ -1034,9 +1066,11 @@ impl FramePool {
     }
 
     /// Encode: after a frame's encode, return the surfaces `back` to the free list and keep
-    /// `held`, the one whose picture the encoder reads through its next encode, out of it.
-    fn settle(&self, back: &[usize], held: Option<usize>) {
+    /// `held`, the one whose picture the encoder reads through its next encode, out of it. `coded`
+    /// notes the frame as the last coded, which `ahead` counts no longer.
+    fn settle(&self, back: &[usize], held: Option<usize>, coded: impl FnOnce()) {
         let mut g = self.inner.lock().unwrap();
+        coded();
         g.free.extend_from_slice(back);
         g.held = held;
         drop(g);
@@ -1234,6 +1268,7 @@ fn encode_loop<F>(
             pl.process_damaged(buf, frame.stride, &frame.changed)
         };
         FrameTiming::stamp(&mut stripes, frame.captured_ns, encode_start_ns);
+        let coded_ns = crate::clock::now_ns();
         controls.codec.store(pl.codec().id(), Ordering::Relaxed);
         if let Some(on_still) = on_still.as_mut() {
             // Only the shared framebuffer's watch reports every change (`still_lossless`).
@@ -1265,7 +1300,13 @@ fn encode_loop<F>(
                 back.push(idx);
             }
         }
-        pool.settle(&back, keep.map(|(idx, _)| idx));
+        pool.settle(&back, keep.map(|(idx, _)| idx), || {
+            if pl.waits_for_room() && !recording_sink.as_ref().is_some_and(|s| s.records()) {
+                controls.coded.note(&stripes, coded_ns - encode_start_ns);
+            } else {
+                controls.coded.clear();
+            }
+        });
         held = keep;
         if !stripes.is_empty() {
             frame_count += 1;
@@ -1754,6 +1795,10 @@ where
                     }
                 }
             }
+
+            wait_for_room(&settings, &controls, || {
+                pool.ahead(POOL_N, |ahead| controls.coded.get(ahead))
+            });
 
             // The streamed copy takes a fraction of the encode it runs beside, so a frame read
             // once the last one is taken is ready before that one is encoded.
@@ -2371,6 +2416,59 @@ mod pool_tests {
         p.wait_taken(&stop);
     }
 
+    /// The capture waits for its consumers' word for as long as `FRAME_ROOM_WAIT`, and not at all
+    /// for a key frame asked for or a session whose frames do not wait; what it asks names the
+    /// last frame coded and how many are still to be.
+    #[test]
+    fn a_capture_waits_for_room_for_its_frame() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let room = Arc::new(AtomicBool::new(false));
+        let (log, word) = (asked.clone(), room.clone());
+        let settings = CaptureSettings {
+            frame_room: crate::FrameRoom::new(move |last| {
+                log.lock().unwrap().push(last);
+                word.load(Ordering::Relaxed)
+            }),
+            ..Default::default()
+        };
+        let controls = Controls::new(&settings);
+        let waited = |controls: &Controls| {
+            let start = Instant::now();
+            wait_for_room(&settings, controls, || controls.coded.get(2));
+            start.elapsed()
+        };
+        waited(&controls);
+        assert!(asked.lock().unwrap().is_empty(), "nothing coded that waits");
+        let stripe = EncodedStripe {
+            data: Arc::new(vec![0; 300]),
+            codec: crate::encoders::codec::Codec::H264,
+            stripe_y_start: 0,
+            stripe_height: 64,
+            frame_id: 7,
+            timing: FrameTiming::default(),
+            reference: crate::encoders::reference::Reference::Untracked,
+        };
+        controls.coded.note(&[stripe], 20_000_000);
+        assert!(waited(&controls) >= crate::FRAME_ROOM_WAIT);
+        let last = asked.lock().unwrap()[0];
+        assert_eq!((last.frame_id, last.bytes, last.ahead), (7, 300, 2));
+        assert_eq!(last.took, 0.02);
+        controls.force_idr.store(true, Ordering::Relaxed);
+        assert!(
+            waited(&controls) < crate::FRAME_ROOM_WAIT / 2,
+            "a key frame"
+        );
+        controls.force_idr.store(false, Ordering::Relaxed);
+        controls.region_dirty.store(true, Ordering::Relaxed);
+        assert!(waited(&controls) < crate::FRAME_ROOM_WAIT / 2, "a resize");
+        controls.region_dirty.store(false, Ordering::Relaxed);
+        room.store(true, Ordering::Relaxed);
+        assert!(waited(&controls) < crate::FRAME_ROOM_WAIT / 2, "room");
+        room.store(false, Ordering::Relaxed);
+        controls.coded.clear();
+        assert!(waited(&controls) < crate::FRAME_ROOM_WAIT / 2, "hardware");
+    }
+
     /// `drain_for_resize` blocks until every held surface has been recycled (`free == n`), then
     /// reports a full drain and leaves the pool whole; a helper thread recycles the three held surfaces
     /// shortly after the drain begins.
@@ -2406,13 +2504,13 @@ mod pool_tests {
             p.acquire(&stop).unwrap(),
             p.acquire(&stop).unwrap(),
         );
-        p.settle(&[b, c], Some(a));
+        p.settle(&[b, c], Some(a), || ());
         let (x, y) = (p.acquire(&stop).unwrap(), p.acquire(&stop).unwrap());
         assert!(![x, y].contains(&a));
         stop.store(true, Ordering::Relaxed);
         assert!(p.acquire(&stop).is_none(), "the held surface is not free");
         stop.store(false, Ordering::Relaxed);
-        p.settle(&[a, x], Some(y));
+        p.settle(&[a, x], Some(y), || ());
         assert!(p.acquire(&stop).is_some() && p.acquire(&stop).is_some());
         p.recycle(a);
         stop.store(true, Ordering::Relaxed);
@@ -2430,7 +2528,7 @@ mod pool_tests {
         let p = Arc::new(FramePool::new(3));
         let stop = AtomicBool::new(false);
         let a = p.acquire(&stop).unwrap();
-        p.settle(&[], Some(a));
+        p.settle(&[], Some(a), || ());
         let p2 = p.clone();
         let drain = thread::spawn(move || {
             let drained = p2.drain_for_resize(3, &AtomicBool::new(false));

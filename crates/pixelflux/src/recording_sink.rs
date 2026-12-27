@@ -199,6 +199,11 @@ impl RecordingSink {
         self.client_connected.swap(false, Ordering::Relaxed)
     }
 
+    /// Whether a recorder is connected.
+    pub fn records(&self) -> bool {
+        !self.clients.lock().unwrap().is_empty()
+    }
+
     /// Delivery-layer tap for one encoded frame: its video frame, JPEG carrying none. The wire
     /// header is skipped via the queued offset, and the container bytes the codec's stream needs
     /// are prefixed per client: an IVF file header on a VP8/VP9 client's first frame and an IVF

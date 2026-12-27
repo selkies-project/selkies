@@ -231,6 +231,92 @@ fn get_shm_usage_bytes() -> u64 {
     shm_usage_in("/dev/shm")
 }
 
+/// The last frame a software session coded: what the next, of a screen that goes on changing, may
+/// be taken to cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CodedFrame {
+    pub frame_id: u16,
+    pub bytes: usize,
+    /// Seconds its encode took.
+    pub took: f64,
+    /// How many frames after it are captured already, coded or still to be.
+    pub ahead: usize,
+}
+
+/// What a consumer answers before a screen is read for a frame of a software session: whether a
+/// frame like the last would find room on its path once coded. The capture waits where it would
+/// not, no longer than `FRAME_ROOM_WAIT`, and then reads the screen as it is: a frame coded for a
+/// path that has no room is left out, and a run of those as long as the encoder's references ends
+/// in a key frame, larger than any of them.
+#[derive(Clone, Default)]
+pub struct FrameRoom(Option<std::sync::Arc<AskFrame>>);
+
+type AskFrame = dyn Fn(CodedFrame) -> bool + Send + Sync;
+
+/// The longest a capture waits for a path to have room for its next frame, should no word come: past
+/// the second or so a consumer that fell behind is sent nothing, since a frame coded meanwhile is
+/// left out for certain, and past what one at its coarsest takes to cross 2 Mbit/s.
+pub(crate) const FRAME_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`CodedFrame`] as the thread that encodes leaves it to the one that captures; `None` where the
+/// session's frames do not wait for room: hardware's, and those a recorder takes too.
+#[derive(Default)]
+pub(crate) struct LastCoded(std::sync::Mutex<Option<CodedFrame>>);
+
+impl LastCoded {
+    /// A frame whose encode took `took_ns`; one that came to nothing leaves the last as it was.
+    pub(crate) fn note(&self, stripes: &[encoders::software::EncodedStripe], took_ns: i64) {
+        let Some(first) = stripes.first() else {
+            return;
+        };
+        *self.0.lock().unwrap() = Some(CodedFrame {
+            frame_id: first.frame_id as u16,
+            bytes: stripes.iter().map(|s| s.data.len()).sum(),
+            took: took_ns as f64 / 1e9,
+            ahead: 0,
+        });
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    /// The last frame coded, `ahead` more being captured. The two are read, and written, under the
+    /// pool's lock: a frame done between them would be counted ahead of itself.
+    pub(crate) fn get(&self, ahead: usize) -> Option<CodedFrame> {
+        self.0
+            .lock()
+            .unwrap()
+            .map(|last| CodedFrame { ahead, ..last })
+    }
+}
+
+impl FrameRoom {
+    /// `ask` runs on the thread that captures, again and again while a frame waits, and must not
+    /// block.
+    pub fn new(ask: impl Fn(CodedFrame) -> bool + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(ask)))
+    }
+
+    /// Whether a frame like `last` may be captured now.
+    pub fn takes(&self, last: CodedFrame) -> bool {
+        self.0.as_ref().is_none_or(|ask| ask(last))
+    }
+}
+
+/// Who is asked says nothing of the stream, so settings that differ in it alone are the same.
+impl PartialEq for FrameRoom {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for FrameRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "asked" } else { "always" })
+    }
+}
+
 /// What a consumer answers before a frame of a still screen's cleanup through the rate control is
 /// coded: whether its path has room for one of so many bytes. The cleanup waits where there is
 /// none, neither coding nor counting the frame, where a consumer that left the coded frame out
@@ -377,6 +463,9 @@ pub struct CaptureSettings {
     /// Whether the path has room for one more frame of a still screen's constant-rate cleanup
     /// (`CleanupRoom`), asked before each is coded; room always by default.
     pub cleanup_room: CleanupRoom,
+    /// Who says whether a frame of a software session finds room (`FrameRoom`), asked before the
+    /// screen is read for it; room always by default.
+    pub frame_room: FrameRoom,
     /// Whether a video session whose chroma is subsampled hands its consumer the exact pixels of
     /// a still screen as well (`FrameSink::still`, the `still` module). Only a capture told every
     /// change its source made sends them: every Wayland one, whose zero-copy session reads the
@@ -526,6 +615,7 @@ impl Default for CaptureSettings {
             video_vbv_multiplier: 0.0,
             video_link_kbps: 0,
             cleanup_room: CleanupRoom::default(),
+            frame_room: FrameRoom::default(),
             still_lossless: false,
             still_max_mib: crate::still::DEFAULT_MAX_MIB,
             keyframe_interval_s: 0.0,

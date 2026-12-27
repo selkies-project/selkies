@@ -156,6 +156,8 @@ pub const FLIGHT_PACED_MAX_S: f64 = 30.0;
 /// few frames a second within `PACED_RATES_S`.
 const PACED_RATES: usize = 8;
 const PACED_RATES_S: f64 = 2.0;
+/// How many rates of a paced path tell what it takes (`Flight::taken_rate`).
+const TAKEN_RATES: usize = 8;
 /// The share of each new distance between two round trips taken into the smoothed one.
 pub const FLIGHT_JITTER_GAIN: f64 = 0.125;
 /// How many times the smoothed distance between round trips a round trip may run past the
@@ -287,6 +289,9 @@ pub struct Flight {
     /// it carries when it is given more than it takes, until it shows it carries more.
     paced_rate: f64,
     carried: Option<f64>,
+    /// The last rates the path delivered at while it was paced, from one pacing to the next, and
+    /// those past them since (`Self::taken_rate`).
+    taken: VecDeque<(f64, f64)>,
     /// The rates the path delivered at while it is paced, and when: the last `PACED_RATES` of
     /// them.
     paced_rates: VecDeque<(f64, f64)>,
@@ -564,16 +569,28 @@ impl Flight {
         });
         if let Some(rate) = rate {
             self.rates.push_back((now, rate));
+            let pace = written_rate.map_or(rate, |written| rate.min(written));
+            if !sent.alone {
+                self.note_taken(pace, self.paced, now);
+            }
             if self.paced {
-                let rate = written_rate.map_or(rate, |written| rate.min(written));
-                self.paced_rate = self.paced_rate.max(rate);
-                self.note_paced_rate(rate, now);
+                self.paced_rate = self.paced_rate.max(pace);
+                self.note_paced_rate(pace, now);
             } else if self
                 .carried
                 .is_some_and(|carried| rate * FLIGHT_KEEPS_UP > carried)
             {
                 self.carried = None;
             }
+        }
+        // Frames that each find the path empty arrive as far apart as they are written, however
+        // fast it is: their own crossing tells. One that took less than the path's round trip to
+        // cross tells the least the path takes.
+        if sent.alone && named {
+            let crossing = round_trip - floor;
+            let told = crossing > round_trip / 2.0;
+            let rate = sent.len as f64 / crossing.max(round_trip / 2.0).max(0.001);
+            self.note_taken(rate, told && self.paced, now);
         }
         while self
             .rates
@@ -717,6 +734,7 @@ impl Flight {
         self.last_round_trip = 0.0;
         // A path that is longer was not shown to carry less.
         self.carried = None;
+        self.taken.clear();
     }
 
     /// How long on its way out past which the path is late: the floor, the bound, and the
@@ -809,10 +827,13 @@ impl Flight {
 
     /// The bytes a paced path holds on time at `now` (`fits`), where a stamp gave it a rate.
     fn on_time(&self, now: f64) -> Option<f64> {
+        self.rate(now).map(|rate| self.on_time_at(rate, now))
+    }
+
+    fn on_time_at(&self, rate: f64, now: f64) -> f64 {
         let floor = self.floor.unwrap_or(0.0);
         let since = (now - self.stamped_at).clamp(0.0, FLIGHT_STAMP_S);
-        self.rate(now)
-            .map(|rate| rate * (floor + self.bound.max(floor) + self.held_back(now) + since))
+        rate * (floor + self.bound.max(floor) + self.held_back(now) + since)
     }
 
     /// Whether the writer sends a bulk frame at `now` behind something still in flight
@@ -880,6 +901,27 @@ impl Flight {
     /// stream runs, though no frame of it reaches the writer while one crosses.
     pub fn would_clear(&mut self, now: f64, len: usize) -> bool {
         let room = self.holds(now, len);
+        if !room {
+            self.refused_at = now;
+        }
+        room
+    }
+
+    /// Whether a bulk frame of `len` bytes handed over `lead` seconds from `now`, behind `queued`
+    /// bytes still on their way out of this host, finds room on the path then, at the rate it
+    /// takes (`taken_rate`): nothing before it is left, or it fits with what is (`fits`). The path
+    /// need not be paced now, since a stream held to its rate leaves it on time between two
+    /// frames. One that was not paced lately takes every frame, and one whose rate is not known
+    /// yet is asked as it stands.
+    pub fn clears_after(&mut self, now: f64, len: usize, queued: usize, lead: f64) -> bool {
+        let Some(rate) = self.taken_rate(now) else {
+            return !self.paced || queued == 0 && self.would_clear(now, len);
+        };
+        let crossed = rate * lead;
+        let left = (self.written - self.delivered) as f64 + queued as f64;
+        let held = self.on_time_at(rate, now);
+        let room =
+            queued as f64 <= crossed && (left <= crossed || left + len as f64 <= held + crossed);
         if !room {
             self.refused_at = now;
         }
@@ -985,6 +1027,33 @@ impl Flight {
         recent.next().map(|before| newest.min(before))
     }
 
+    /// What the path takes a second at `now`, in bytes: the upper quartile of the last rates it
+    /// delivered at while it was paced, within `FLIGHT_PACED_MAX_S`. A paced path that had nothing
+    /// to carry for a moment reads low, a queue that comes loose reads high, and neither moves it;
+    /// a pacing may be too short for a rate of its own (`narrow_rate`).
+    fn taken_rate(&self, now: f64) -> Option<f64> {
+        let mut rates: Vec<f64> = self
+            .taken
+            .iter()
+            .filter(|(at, _)| now - at <= FLIGHT_PACED_MAX_S)
+            .map(|(_, rate)| *rate)
+            .collect();
+        rates.sort_by(f64::total_cmp);
+        rates.get(rates.len() * 3 / 4).copied()
+    }
+
+    /// A rate read at `now`, `whole` where it is all the path takes: any other, the stream's own
+    /// as often as not, tells of a path that takes more than was known, and of no other.
+    fn note_taken(&mut self, rate: f64, whole: bool, now: f64) {
+        if !whole && self.taken_rate(now).is_none_or(|taken| rate <= taken) {
+            return;
+        }
+        if self.taken.len() >= TAKEN_RATES {
+            self.taken.pop_front();
+        }
+        self.taken.push_back((now, rate));
+    }
+
     fn note_paced_rate(&mut self, rate: f64, now: f64) {
         if self.paced_rates.len() >= PACED_RATES {
             self.paced_rates.pop_front();
@@ -996,6 +1065,7 @@ impl Flight {
     #[cfg(test)]
     pub fn pace_at(&mut self, rate: f64, now: f64) {
         self.paced = true;
+        self.note_taken(rate, true, now);
         self.note_paced_rate(rate, now);
     }
 
@@ -1656,6 +1726,117 @@ mod tests {
         }
         assert!(paced == 0.0 && longest < 0.002, "{paced} {longest}");
         assert!((flight.back - 12.0).abs() < 0.1, "{}", flight.back);
+    }
+
+    #[test]
+    fn a_frame_captured_once_the_path_clears_for_it_is_not_left_out() {
+        // An encoder at its coarsest makes 390 kB of each frame, which the path takes 160 ms to
+        // cross. Coded back to back, in 60 ms or in 130, frames are left out, again and again as
+        // the path goes late. Captured on the path's word (`clears_after`), with the one still
+        // being coded counted, each goes, though the path is on time between two of them, as
+        // many cross as it takes, and none waits in it longer than coded back to back.
+        const FRAME: usize = 390_000;
+        let run = |took: f64, asks: bool| {
+            let mut flight = Flight::default();
+            let mut path = Path::new(2_400_000.0, 0.025);
+            // When the frame being coded is done, and whether it and those captured behind it go
+            // by the word: one waits for the encoder, and one more to take its place.
+            let (mut now, mut done) = (10.0, f64::INFINITY);
+            let mut ahead: VecDeque<bool> = VecDeque::new();
+            let (mut sent, mut left, mut open, mut longest) = (0u32, 0u32, 0u32, 0u32);
+            while now < 40.0 {
+                if now < 15.0 {
+                    path.worst = 0.0;
+                }
+                path.deliver(&mut flight, now);
+                if now >= done {
+                    let word = ahead.pop_front().unwrap();
+                    done = if ahead.is_empty() {
+                        f64::INFINITY
+                    } else {
+                        now + took
+                    };
+                    if !word && flight.paced() && !flight.would_clear(now, FRAME) {
+                        (left, open) = (left + 1, open + 1);
+                        longest = longest.max(open);
+                    } else {
+                        flight.clear(now, FLIGHT_LATE_S, open > 0);
+                        path.write(&mut flight, FRAME, now, true);
+                        (sent, open) = (sent + 1, 0);
+                    }
+                }
+                let lead = (ahead.len() + 1) as f64 * took;
+                if ahead.len() < 3
+                    && (!asks || flight.clears_after(now, FRAME, ahead.len() * FRAME, lead))
+                {
+                    if ahead.is_empty() {
+                        done = now + took;
+                    }
+                    ahead.push_back(asks);
+                }
+                now += 0.001;
+            }
+            (sent, left, longest, path.worst)
+        };
+        for took in [0.06, 0.13] {
+            let (blind, asked) = (run(took, false), run(took, true));
+            assert!(blind.1 > 20, "{took}: {blind:?}");
+            assert_eq!(asked.1, 0, "{took}: {asked:?}");
+            assert!(asked.3 <= blind.3, "no older: {took}: {asked:?} {blind:?}");
+            assert!(
+                asked.0 + 2 >= blind.0 && asked.0 > 165,
+                "{took}: {asked:?} {blind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_path_takes_is_told_past_its_pacings_and_by_no_single_rate() {
+        let mut flight = Flight::default();
+        assert_eq!(flight.taken_rate(10.0), None, "never paced");
+        for (n, rate) in [2.4, 1.0, 2.3, 9.0, 2.4, 1.2, 2.3, 2.4].iter().enumerate() {
+            flight.pace_at(rate * 1e6, 10.0 + n as f64);
+        }
+        assert_eq!(
+            flight.taken_rate(18.0),
+            Some(2.4e6),
+            "neither idle nor a burst"
+        );
+        flight.unpace_at(18.0);
+        assert_eq!(
+            flight.taken_rate(19.0),
+            Some(2.4e6),
+            "on time between two frames"
+        );
+        assert!(!flight.clears_after(19.0, 400_000, 900_000, 0.1));
+        assert!(flight.clears_after(19.0, 400_000, 200_000, 0.1));
+        assert_eq!(flight.taken_rate(18.0 + FLIGHT_PACED_MAX_S), None);
+        assert!(flight.clears_after(18.0 + FLIGHT_PACED_MAX_S, 400_000, 900_000, 0.1));
+    }
+
+    #[test]
+    fn a_path_that_widened_is_told_by_frames_that_cross_it_alone() {
+        // Late once at 1 MB/s, the path takes 6: frames of 390 kB written 150 ms apart arrive at
+        // 2.6 MB/s, which is the stream's rate and none of the path's.
+        let mut flight = Flight::default();
+        let mut path = Path::new(6_000_000.0, 0.05);
+        let (mut now, mut due) = (10.0, 10.0);
+        while now < 14.0 {
+            path.deliver(&mut flight, now);
+            if now >= due {
+                due += 0.15;
+                flight.clear(now, FLIGHT_LATE_S, false);
+                path.write(&mut flight, 390_000, now, true);
+            }
+            if (12.0..12.001).contains(&now) {
+                for _ in 0..TAKEN_RATES {
+                    flight.note_taken(1_000_000.0, true, now);
+                }
+            }
+            now += 0.001;
+        }
+        let taken = flight.taken_rate(now).unwrap();
+        assert!((4.5e6..7e6).contains(&taken), "{taken}");
     }
 
     #[test]

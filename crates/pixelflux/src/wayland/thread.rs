@@ -392,6 +392,8 @@ struct WlPoolInner<B> {
 /// of the pool's render targets and publishes it, and the encode thread encodes it in place,
 /// so the compositor thread is free again as soon as the composite is.
 pub struct WlFramePool<B = Vec<u8>> {
+    /// How many buffers there are.
+    n: usize,
     inner: Mutex<WlPoolInner<B>>,
     cv: Condvar,
     stop: AtomicBool,
@@ -410,6 +412,7 @@ impl<B> WlFramePool<B> {
     /// A pool of the buffers given, all initially free, numbered in order.
     fn of(buffers: Vec<B>) -> Self {
         Self {
+            n: buffers.len(),
             inner: Mutex::new(WlPoolInner {
                 free: buffers.into_iter().enumerate().collect(),
                 slot: None,
@@ -429,6 +432,13 @@ impl<B> WlFramePool<B> {
             return None;
         }
         g.free.pop()
+    }
+
+    /// Calloop: `read` of how many frames the encode thread has to code or codes, none being
+    /// reserved, with none done meanwhile.
+    fn ahead<R>(&self, read: impl FnOnce(usize) -> R) -> R {
+        let g = self.inner.lock().unwrap();
+        read(self.n - g.free.len())
     }
 
     /// Calloop: hand the filled buffer to the encode thread. Never blocks (see `try_begin`).
@@ -464,7 +474,15 @@ impl<B> WlFramePool<B> {
     /// Encode: return an encoded frame's buffer so the calloop can capture into it again.
     /// No notify: the only waiter (take) waits on the slot, and try_begin never blocks.
     fn recycle(&self, id: usize, buf: B) {
-        self.inner.lock().unwrap().free.push((id, buf));
+        self.recycle_coded(id, buf, || ());
+    }
+
+    /// [`Self::recycle`] of a frame that `coded` notes as the last coded, which `ahead` counts no
+    /// longer.
+    fn recycle_coded(&self, id: usize, buf: B, coded: impl FnOnce()) {
+        let mut g = self.inner.lock().unwrap();
+        coded();
+        g.free.push((id, buf));
     }
 
     /// Store stop under the lock so take() can't check stop==false and then park after the
@@ -517,6 +535,9 @@ pub struct WlEncodeControls {
     /// The refresh of a still screen a zero-copy session's encode thread wants read, which the
     /// render ticks read (`read_still`).
     still_read: Mutex<Option<still::StillRead>>,
+    /// The last frame of a software session, whose next waits for room
+    /// (`WlCapture::waits_for_room`).
+    pub(crate) coded: crate::LastCoded,
 }
 
 impl WlEncodeControls {
@@ -539,6 +560,7 @@ impl WlEncodeControls {
             tunables: Mutex::new(None),
             still_wanted: AtomicBool::new(false),
             still_read: Mutex::new(None),
+            coded: crate::LastCoded::default(),
         };
         controls.publish_scanout(encoder);
         controls
@@ -950,6 +972,8 @@ fn wayland_encode_loop<B: WlPayload>(
 
         let mut out: Vec<EncodedStripe> = Vec::new();
         let mut given_up = false;
+        // How long the encode of a frame whose next waits for room took.
+        let mut took_ns = None;
         if let Some(encoder) = video_encoder.as_mut() {
             if encoder.take_lost_cleanup() {
                 hw_state.lost_frame();
@@ -1203,6 +1227,9 @@ fn wayland_encode_loop<B: WlPayload>(
                 None => run(rows),
             };
             FrameTiming::stamp(&mut out, f.captured_ns, encode_start_ns);
+            if settings.codec.is_video() && !recording_sink.as_ref().is_some_and(|s| s.records()) {
+                took_ns = Some(crate::clock::now_ns() - encode_start_ns);
+            }
         }
         drop(guard);
 
@@ -1210,7 +1237,10 @@ fn wayland_encode_loop<B: WlPayload>(
             let _ = cfg.deliver_tx.send(Delivery::Still(refined));
         }
         let WlFrame { id, buf, chop, .. } = f;
-        pool.recycle(id, buf);
+        pool.recycle_coded(id, buf, || match took_ns {
+            Some(took_ns) => cfg.controls.coded.note(&out, took_ns),
+            None => cfg.controls.coded.clear(),
+        });
         cfg.stats.recycled.fetch_add(1, Ordering::Release);
         // An unserved request stays armed: on an infinite GOP an IDR lost to an encode
         // error or skip would never self-heal.
@@ -3820,6 +3850,7 @@ fn start_capture_on_display(
         pending_commits: Vec::new(),
         last_change: None,
         merge_hold: None,
+        room_hold: None,
         host_merged: None,
         host_refine_until: None,
         callbacks_at: None,
@@ -5169,9 +5200,13 @@ fn render_node_tick(
 
     let mut pool_slot: Option<(usize, Vec<u8>)> = None;
     if !hold_frame
-        && let Some(cap) = node.capture.as_ref()
-        && let Some(ref pool) = cap.encode_pool
+        && let Some(cap) = node.capture.as_mut()
+        && let Some(pool) = cap.encode_pool.clone()
     {
+        let last = pool.ahead(|ahead| cap.encode_controls.coded.get(ahead));
+        if cap.waits_for_room(last, want_idr_for_host, Instant::now()) {
+            return true;
+        }
         pool_slot = pool.try_begin();
         if pool_slot.is_none() {
             return true;
@@ -9572,6 +9607,7 @@ mod target_bind_fallback_tests {
             pending_commits: Vec::new(),
             last_change: None,
             merge_hold: None,
+            room_hold: None,
             host_merged: None,
             host_refine_until: None,
             callbacks_at: None,
@@ -9624,6 +9660,67 @@ mod target_bind_fallback_tests {
         }
         assert!(note_target_bind(&mut cap, true), "the threshold in a row");
         teardown_capture(&mut cap);
+    }
+
+    /// The next frame of a software session waits for the word of its consumers' paths, which is
+    /// asked of the last frame coded, for `FRAME_ROOM_WAIT` at the most, and not at all for a key
+    /// frame asked for or where nothing was coded in software.
+    #[test]
+    fn a_software_session_waits_for_room_for_its_next_frame() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let (mut cap, rx) = zero_copy_capture(CaptureSettings {
+            width: W,
+            height: H,
+            codec: Codec::H264,
+            use_cpu: true,
+            frame_room: crate::FrameRoom::new(move |last| {
+                log.lock().unwrap().push(last);
+                false
+            }),
+            ..CaptureSettings::default()
+        });
+        let now = Instant::now();
+        assert!(
+            !cap.waits_for_room(cap.encode_controls.coded.get(0), false, now)
+                && asked.lock().unwrap().is_empty()
+        );
+        assert!(demote_zero_copy_to_readback(
+            &mut cap,
+            &mut Vec::new(),
+            987_654,
+            "for the test"
+        ));
+        let pool = cap.encode_pool.clone().expect("a readback pool");
+        assert_eq!(pool.ahead(|n| n), 0);
+        let (id, buf) = pool.try_begin().expect("a free readback buffer");
+        assert_eq!(pool.ahead(|n| n), 1);
+        pool.publish(WlFrame {
+            id,
+            buf,
+            source: None,
+            scanout: false,
+            shm: None,
+            frame_id: 7,
+            damage: vec![Rectangle::from_size((W, H).into())],
+            stands: false,
+            is_animated: false,
+            captured_ns: 0,
+            chop: None,
+        });
+        let Ok(Delivery::Frame(stripes)) = rx.recv_timeout(Duration::from_secs(20)) else {
+            panic!("the readback encoder delivers the frame");
+        };
+        let coded = cap.encode_controls.coded.get(1);
+        assert!(cap.waits_for_room(coded, false, now));
+        let last = asked.lock().unwrap()[0];
+        let bytes: usize = stripes.iter().map(|s| s.data.len()).sum();
+        assert_eq!((last.frame_id, last.bytes, last.ahead), (7, bytes, 1));
+        assert!(!cap.waits_for_room(coded, true, now), "a key frame");
+        assert!(cap.waits_for_room(coded, false, now));
+        assert!(!cap.waits_for_room(coded, false, now + crate::FRAME_ROOM_WAIT));
+        let (_, encode) = teardown_capture(&mut cap);
+        encode.expect("the readback encode thread").join().unwrap();
     }
 
     /// Refused targets move a video capture to the readback path, and a frame composited

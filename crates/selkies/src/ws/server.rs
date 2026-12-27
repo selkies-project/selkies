@@ -35,7 +35,7 @@ use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use pixelflux::encoders::Codec;
 use pixelflux::sink::{CursorImage, CursorSink, StillUpdate};
-use pixelflux::{CaptureSettings, CleanupRoom};
+use pixelflux::{CaptureSettings, CleanupRoom, CodedFrame, FrameRoom};
 use serde_json::{Map, Value as Json, json};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
@@ -3379,6 +3379,12 @@ impl WsService {
                 .upgrade()
                 .is_none_or(|service| service.cleanup_room(&display, bytes))
         });
+        let (service, display) = (Arc::downgrade(&self.arc()), display_id.to_string());
+        cs.frame_room = FrameRoom::new(move |last| {
+            service
+                .upgrade()
+                .is_none_or(|service| service.frame_room(&display, last))
+        });
         // NVENC uses its deeper buffer and acknowledged long-term references to repair a
         // thinned page without an IDR. Only the software and VA-API paths take the latency
         // trade-off of one reference; an unknown hardware path follows the software fallback.
@@ -4147,6 +4153,30 @@ impl WsService {
                 .iter()
                 .map(|(relay, gated)| relay.cleanup_room(bytes, *gated)),
         )
+    }
+
+    /// Whether the screen of `display_id` is read for its next frame now, one like `last`
+    /// (`CaptureSettings::frame_room`): some page's path has room for it once it is coded, so no
+    /// page waits for a slower one. An owner its gate holds back is sent nothing and has none.
+    fn frame_room(&self, display_id: &str, last: CodedFrame) -> bool {
+        let gated = self
+            .link(display_id)
+            .is_some_and(|link| !link.lock().backpressure_enabled);
+        let relays: Vec<_> = {
+            let reg = self.reg.lock();
+            let owner = reg.owners.get(display_id).copied();
+            let Some(group) = reg.relays.get(display_id) else {
+                return true;
+            };
+            group
+                .iter()
+                .map(|(id, relay)| (relay.clone(), gated && Some(*id) == owner))
+                .collect()
+        };
+        relays.is_empty()
+            || relays
+                .iter()
+                .any(|(relay, gated)| relay.frame_room(last, *gated))
     }
 
     /// Hand a display's still screen updates to each page it streams to that lays them over its

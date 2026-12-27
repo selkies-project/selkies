@@ -59,6 +59,13 @@
 //! rate, crossed no sooner than the next run was as long: a still page of text fell from 47 dB to
 //! 20 and stayed there.
 //!
+//! Nor does a software session code a frame of a screen in motion for a path that has no room for
+//! it: the capture asks before it reads the screen (`VideoRelay::frame_room`), waits, and then reads
+//! the newest there is, and the frame coded on the relay's word goes. At 3840x2160 software H.264
+//! keeps five references, and a page of 4:4:4 text that is flung comes to 390 kB a frame at its
+//! coarsest: 20 Mbit/s took six a second of the fifteen coded, and runs as long as the references
+//! were left out, each answered with a key frame larger still.
+//!
 //! Where the encoder names the frame each one predicts from (a whole-frame session; the wire
 //! header's last field), a page that does not own its display is served as a selective
 //! forwarding unit serves a receiver on a narrow link: one stream for every page, each sent
@@ -111,6 +118,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use log::info;
 use parking_lot::Mutex;
+use pixelflux::CodedFrame;
 use tokio::sync::Notify;
 
 use crate::core::DisplayId;
@@ -421,6 +429,13 @@ struct Inner {
     /// late as it was coded, one before it is still on its way out of this host, or it came out
     /// larger than the one asked about.
     granted: Option<f64>,
+    /// The last frame offered, whether it went or not (`VideoRelay::frame_room`).
+    offered: Option<u16>,
+    /// The words given for a frame captured now (`VideoRelay::frame_room`), each the frame it comes
+    /// after: that frame goes, though the path has not quite cleared by then.
+    told_room: VecDeque<u16>,
+    /// The last frames captured on a word (`told_room`), which a gate that closes lets go.
+    on_word: VecDeque<u16>,
     /// The open run, in a cascade and past the encoder's references, waits to be told until
     /// nothing is in flight (`repair`).
     alone_wait: bool,
@@ -468,6 +483,25 @@ impl Inner {
         }
         self.pad_next = (self.pad_next + PAD_STEP_S).max(now - PAD_STEP_S);
         Some(((self.pad_bps * PAD_STEP_S / 8.0) as usize).clamp(PAD_CHUNK_MIN, PAD_CHUNK_MAX))
+    }
+
+    /// The frame `frame_id` is in the relay's hands: whether it was captured on the relay's word
+    /// (`told_room`), which it takes.
+    fn offer(&mut self, frame_id: u16) -> bool {
+        self.offered = Some(frame_id);
+        let word = self
+            .told_room
+            .iter()
+            .position(|after| (1..0x8000).contains(&frame_id.wrapping_sub(*after)));
+        let word = word.is_some_and(|i| self.told_room.remove(i).is_some());
+        if word {
+            // One waits here and two are to be coded at the most.
+            while self.on_word.len() > 2 {
+                self.on_word.pop_front();
+            }
+            self.on_word.push_back(frame_id);
+        }
+        word
     }
 
     fn remember_sent(&mut self, frame_id: u16) {
@@ -611,6 +645,9 @@ impl VideoRelay {
                 cascade: false,
                 cascade_forced: None,
                 granted: None,
+                offered: None,
+                told_room: VecDeque::new(),
+                on_word: VecDeque::new(),
                 alone_wait: false,
                 lost_paced: false,
                 since_key: 0,
@@ -718,7 +755,10 @@ impl VideoRelay {
     /// ACK backpressure engaged: drop the undrained backlog and `item`, the chunk held back.
     /// A delivering client of a tracked stream keeps its rows: the frames dropped open a run,
     /// and once the gate lifts it resumes on the frame predicting past it (`ungate`). An
-    /// anchor predicting from a frame the client was sent still goes. Otherwise every row is
+    /// anchor predicting from a frame the client was sent still goes, and so do the frames
+    /// captured on the relay's word before it closed (`frame_room`), three at the most and none
+    /// after them: dropped, they and what the encoder made of them would be a run as long as a
+    /// software encoder's references at 3840x2160. Otherwise every row is
     /// gated, so the client resumes only at the IDR the lift requests. The chunks count against
     /// the connection unless `counted` is false (a stalled client is no judge of its link).
     pub fn flush_for_gate(&self, counted: bool, item: Option<RelayItem>) {
@@ -737,6 +777,9 @@ impl VideoRelay {
         let mut items: Vec<(RelayItem, bool)> =
             inner.backlog.drain(..).map(|i| (i, false)).collect();
         if let Some(item) = item {
+            if let Some(header) = video_header(&item.data) {
+                inner.offer(header.frame_id);
+            }
             items.push((item, true));
         }
         let dropped_key = items
@@ -750,7 +793,7 @@ impl VideoRelay {
                 let Some(header) = video_header(&it.data) else {
                     continue;
                 };
-                if header.anchor
+                if (header.anchor || inner.on_word.contains(&header.frame_id))
                     && header.reference != header.frame_id
                     && inner.sent_set.contains(&header.reference)
                 {
@@ -928,7 +971,8 @@ impl VideoRelay {
 
     /// Whether a delta frame naming the frame it predicts from goes to this client; `None`
     /// where only a key frame brings the client back. `pacing` is the word of the client's
-    /// writer (`Client::bulk_pacing`), read before this relay's lock was taken.
+    /// writer (`Client::bulk_pacing`), read before this relay's lock was taken; `word` says the
+    /// frame was captured on this relay's (`frame_room`).
     fn forward(
         &self,
         inner: &mut Inner,
@@ -936,6 +980,7 @@ impl VideoRelay {
         reference: u16,
         anchor: bool,
         pacing: BulkPacing,
+        word: bool,
     ) -> Option<bool> {
         let at = now();
         let kept = inner.numbered && inner.since_key.is_multiple_of(FRAME_NUM_WRAP);
@@ -951,6 +996,7 @@ impl VideoRelay {
             .granted
             .take()
             .is_some_and(|granted| at - granted <= VIDEO_RELAY_PACED_SECONDS);
+        let granted = granted || word;
         let room = paced.then(|| granted || (pacing.room && self.frames_ahead(inner) == 0));
         // The frame a `frame_num` wrap falls on goes whatever the room, as to any page.
         let full = room == Some(false) && !kept;
@@ -1115,6 +1161,45 @@ impl VideoRelay {
         }
     }
 
+    /// Whether a frame like `last`, captured now, finds room on this page's path once it is coded
+    /// (`CaptureSettings::frame_room`), those after `last` that are not coded yet going ahead of
+    /// it. The frame captured on this word goes (`Inner::told_room`), and is counted in
+    /// what must clear for the next. A `gated` owner is sent nothing, so it has none.
+    pub fn frame_room(&self, last: CodedFrame, gated: bool) -> bool {
+        if gated {
+            return false;
+        }
+        let owner = self.host.owns_display(self.client.id, &self.display_id);
+        let mut inner = self.inner.lock();
+        if !inner.tracked || inner.live_rows.is_empty() {
+            return true;
+        }
+        if !owner {
+            return self.room(&mut inner);
+        }
+        // Not handed over yet: what it leaves of the path is not known.
+        if inner
+            .offered
+            .is_some_and(|id| id.wrapping_sub(last.frame_id) >= 0x8000)
+        {
+            return false;
+        }
+        let queued = inner.backlog_bytes + last.ahead * last.bytes;
+        let took = (last.ahead + 1) as f64 * last.took;
+        let room = self.client.clears_after(last.bytes, queued, took);
+        // The words of those still to come stand; with none to come, none is owed one.
+        let after = last.frame_id.wrapping_add(last.ahead as u16);
+        if last.ahead > 0 {
+            inner.told_room.retain(|id| *id != after);
+        } else {
+            inner.told_room.clear();
+        }
+        if room {
+            inner.told_room.push_back(after);
+        }
+        room
+    }
+
     fn count(&self, event: RunEvent) {
         self.host.relay_run(&self.display_id, event);
     }
@@ -1255,6 +1340,7 @@ impl VideoRelay {
         }
         let mut deliver = true;
         if let Some(h) = header {
+            let word = inner.offer(h.frame_id);
             if !h.key {
                 inner.tracked = h.reference != h.frame_id;
             }
@@ -1277,7 +1363,8 @@ impl VideoRelay {
             } else if h.reference != h.frame_id {
                 inner.since_key += 1;
                 inner.anchored = inner.anchored || h.anchor;
-                let forward = self.forward(&mut inner, h.frame_id, h.reference, h.anchor, pacing);
+                let forward =
+                    self.forward(&mut inner, h.frame_id, h.reference, h.anchor, pacing, word);
                 deliver = forward == Some(true);
                 if deliver
                     && let Some(lost) = inner.page_lost
@@ -2290,6 +2377,83 @@ mod tests {
         key_out: false,
         empty: false,
     };
+
+    /// A frame like the last waits to be captured while the owner's paced path would have no room
+    /// for it once coded: not while the path is on time, not where the last frame is not in the
+    /// relay's hands, and not where the stream names no reference to leave a frame out by.
+    #[tokio::test]
+    async fn a_frame_is_captured_once_its_path_has_room() {
+        reset_clock();
+        let last = |frame_id, took, ahead| CodedFrame {
+            frame_id,
+            bytes: 10_000,
+            took,
+            ahead,
+        };
+        let r = rig(true, true, 100_000, None);
+        assert!(
+            r.relay.frame_room(last(1, 0.0, 0), false),
+            "no key frame yet"
+        );
+        r.relay.offer(key(1));
+        r.relay.offer_paced(delta(2, 1), ROOMY);
+        assert!(r.relay.frame_room(last(2, 0.0, 0), false), "on time");
+        r.relay.client.pace_for_test(100_000.0);
+        r.relay.inner.lock().backlog.push_back(delta(3, 2));
+        r.relay.inner.lock().backlog_bytes = 20_000;
+        assert!(!r.relay.frame_room(last(2, 0.1, 0), false), "20 kB stand");
+        assert!(r.relay.frame_room(last(2, 0.3, 0), false), "gone by then");
+        assert!(
+            !r.relay.frame_room(last(2, 0.14, 1), false),
+            "with the one being coded ahead of it"
+        );
+        assert!(r.relay.frame_room(last(2, 0.3, 1), false));
+        assert!(
+            !r.relay.frame_room(last(3, 0.3, 0), false),
+            "3 is on its way"
+        );
+        assert!(!r.relay.frame_room(last(2, 0.3, 0), true), "gated");
+        r.relay.inner.lock().tracked = false;
+        assert!(r.relay.frame_room(last(2, 0.0, 0), false), "none left out");
+        r.relay.inner.lock().tracked = true;
+        r.relay.inner.lock().told_room.clear();
+        r.relay.inner.lock().offered = Some(3);
+        r.relay.inner.lock().remember_sent(3);
+        r.hand(3);
+        r.drained();
+        assert!(r.relay.frame_room(last(3, 0.3, 0), false));
+        assert!(r.relay.frame_room(last(3, 0.3, 1), false));
+        assert!(r.relay.frame_room(last(3, 0.3, 2), false));
+        r.relay.offer_paced(delta(5, 3), HELD);
+        r.relay.offer_paced(delta(7, 5), HELD);
+        r.relay.offer_paced(delta(8, 7), HELD);
+        assert_eq!(
+            (r.ids(), r.relay.lost_first()),
+            (vec![5, 7, 8], None),
+            "each captured on a word goes, whatever the ids of ticks that coded nothing"
+        );
+        r.relay.offer_paced(delta(9, 8), HELD);
+        assert_eq!(r.relay.lost_first(), Some(9), "and none on a word used");
+        r.drained();
+        r.relay.inner.lock().end_lost();
+        r.relay.inner.lock().backlog.clear();
+        assert!(r.relay.frame_room(last(8, 0.3, 0), false));
+        assert!(r.relay.frame_room(last(8, 0.3, 1), false));
+        r.relay.offer_paced(delta(9, 7), HELD);
+        r.relay.flush_for_gate(true, Some(delta(10, 9)));
+        assert_eq!(
+            (r.ids(), r.relay.lost_first()),
+            (vec![9, 10], None),
+            "the gate lets the two captured on a word go"
+        );
+        r.relay.flush_for_gate(true, Some(delta(11, 10)));
+        assert_eq!(r.relay.lost_first(), Some(11), "and no other");
+        r.relay.ungate(true);
+        assert!(
+            r.relay.frame_room(last(11, 0.3, 0), false),
+            "one the gate left out is not waited for"
+        );
+    }
 
     /// The frame the encoder coded on the relay's word goes though the path turned late since; the
     /// one after it is left out as any other.

@@ -2470,6 +2470,12 @@ impl X11Pipeline {
             && !encoders::session_fullcolor(self.hw.as_ref(), &self.settings)
     }
 
+    /// Whether the session codes H.264 in software, whose frames wait for room
+    /// (`CaptureSettings::frame_room`).
+    pub fn waits_for_room(&self) -> bool {
+        self.hw.is_none() && self.settings.codec.is_video()
+    }
+
     /// The codec the pipeline actually emits, after any demotion.
     pub fn codec(&self) -> Codec {
         self.settings.codec

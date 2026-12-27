@@ -1044,6 +1044,21 @@ impl Client {
         self.flight.lock().bulk_pacing(now(), span, len)
     }
 
+    /// Whether a bulk frame of `len` bytes handed over in `lead` seconds, behind what this socket
+    /// still owes and `queued` bytes more, finds room on its path (`Flight::clears_after`).
+    pub fn clears_after(&self, len: usize, queued: usize, lead: f64) -> bool {
+        let owed = self.write_backlog().unwrap_or(0).max(0) as usize;
+        self.flight
+            .lock()
+            .clears_after(now(), len, queued + owed, lead)
+    }
+
+    /// The path paced at `rate` bytes a second.
+    #[cfg(test)]
+    pub fn pace_for_test(&self, rate: f64) {
+        self.flight.lock().pace_at(rate, now());
+    }
+
     /// Wait for a queued frame while the peer keeps taking bytes.
     async fn watch_send(
         &self,
