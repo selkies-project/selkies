@@ -70,7 +70,7 @@ It installs no driver, no printer, no sound or display device, and no certificat
 
 ### What it contacts
 
-The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. Until you set a TURN server, they use the public one of [Open Relay](https://www.metered.ca/tools/openrelay) as well, which learns the address too and passes the encrypted stream on where the two find no direct path. An RTC configuration file (`--rtc-config-json`) names your servers alone. Any other service is contacted only where you configure it: a webhook of the audit log, another machine over VNC.
+The server has no telemetry and looks for no updates. It answers the browsers that connect to it. With `--mode=webrtc`, which is not the default, it and the browser also ask STUN servers for the address they are seen under, which so learn that address: the public ones of Google and Cloudflare, also behind a TURN or STUN server of your own. Until you set a TURN server, they use the public one of [Open Relay](https://www.metered.ca/tools/openrelay) as well, which learns the address too and passes the encrypted stream on where the two find no direct path. An RTC configuration file (`--rtc-config-json`) names your servers alone. Any other service is contacted only where you configure it: a webhook of the audit log, another machine over VNC, the model of [Pelorus](usage.md#pelorus).
 
 ### Without a dialog
 
@@ -168,7 +168,7 @@ It does not hide the lock screen and the prompts for administrator rights, which
 | Printing | What is printed to the printer **Selkies**, once an administrator has made it with [`selkies.exe printer install`](windows-drivers.md#printing). No printer is there by itself |
 | Commands | With `--command-enabled`, what a controller's page sends runs in `cmd` as the user the server runs as, on the desktop, without a console window; `start` gives a program one. It ends with the server |
 | Media players | What Windows' own media controls show, from Windows 10 version 1809 on: the track, its artwork, play, pause, next, previous, seeking, shuffle, and repeat, as far as the application takes them, without its volume |
-| Agent interface | With `--pelorus`, the desktop as text for a model or a script, as on Linux: its windows, their controls as the programs tell them to UI Automation, clicks and keys on them, and the Start menu's applications to start. A program that hangs is named so and holds up no other. What runs as administrator tells nothing to a server without those rights. Windows on another virtual desktop are left out |
+| Agent interface | With `--pelorus` ([Pelorus](usage.md#pelorus)), the desktop as text for a model or a script, as on Linux: its windows, their controls as the programs tell them to UI Automation, clicks and keys on them, and the Start menu's applications to start. A program that hangs is named so and holds up no other. What runs as administrator tells nothing to a server without those rights. Windows on another virtual desktop are left out |
 | Recording | One file with picture and sound, over `/api/recording` |
 | Access control | [Secure mode](secure-mode.md) and basic authentication as on Linux |
 
