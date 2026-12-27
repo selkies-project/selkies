@@ -150,9 +150,9 @@ unsafe impl Draws for Processor {
     }
 
     #[cfg(target_os = "linux")]
-    fn await_turn(&mut self, at_once: bool) {
+    fn await_turn(&mut self, due: crate::canvas::Due) {
         // A frame takes longer than a turn to put together. It is handed over at one.
-        self.whole = !at_once && self.screen.as_mut().is_some_and(Screen::is_bare);
+        self.whole = !due.at_once && self.screen.as_mut().is_some_and(Screen::is_bare);
     }
 
     fn leave_thread(&self) {}

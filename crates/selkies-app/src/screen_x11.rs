@@ -7,8 +7,14 @@
 //! The turns of an X server's screen, for a window that nothing keeps whole.
 //!
 //! Where a compositor runs, it shows whole pictures. Without one, a picture that is drawn while the
-//! screen is being read shows as two halves. So a frame is drawn just before the screen's next turn,
-//! from the newest picture there is by then, and shown with it.
+//! screen is being read shows as two halves. So each frame is for one of the screen's turns, and shown
+//! with it.
+//!
+//! A picture is drawn as it comes, for the next turn that has none: whatever holds the frame up then
+//! has the rest of the turn to pass. One that comes close before a turn that has its frame is begun
+//! right after that, and so are those after it: pictures that come now before a turn and now after
+//! it would be seen to jerk. Where pictures come faster than the screen has turns, and for
+//! the interface, a frame is begun just before the turn instead, from the newest there is by then.
 //!
 //! What is left before a turn is enough for a slow frame. A picture that comes within it is drawn at
 //! once all the same where the server tells which turn each frame had: most are in time ([`Edge`]).
@@ -30,6 +36,7 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
+use crate::canvas::Due;
 use crate::gpu::waits_for_screen;
 
 /// How often it is looked whether a compositor runs.
@@ -50,6 +57,13 @@ const OFF: u64 = 2_000;
 /// How close to a turn a frame is still tried for it: at first, and at the least.
 const EDGE: u64 = 1_000;
 const EDGE_LEAST: u64 = 300;
+/// How long after a turn its frame is on the screen for sure.
+const SHOWN: u64 = 500;
+/// What a picture weighs that comes when the next turn has one, against one that has its own turn;
+/// from which sum on pictures are held to come faster than the turns; and the most it can be.
+const CROWD: u32 = 4;
+const CROWDED: u32 = 8;
+const CROWD_MOST: u32 = 32;
 
 /// When the screen has its turns, in microseconds of the clock that X servers tell them by.
 #[derive(Debug, Default)]
@@ -87,6 +101,17 @@ impl Turns {
         Some(self.last.0 + (after as f64 * self.length()?) as u64)
     }
 
+    /// The first turn after `now`, whether it has a frame or not: when, and its number.
+    fn coming(&self, now: u64) -> Option<(u64, u64)> {
+        let since = now.saturating_sub(self.last.0);
+        if since > STALE {
+            return None;
+        }
+        let turns = (since as f64 / self.length()?) as u64 + 1;
+        let number = self.last.1 + turns;
+        Some((self.at(number)?.max(now), number))
+    }
+
     /// The next turn a frame can be for that is ready `cost` after `now`: when, and its number. Each
     /// has one frame.
     fn next(&self, now: u64, cost: u64) -> Option<(u64, u64)> {
@@ -103,7 +128,7 @@ impl Turns {
 }
 
 /// How close to a turn a frame may begin and be shown with it, as those before it were or not.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Edge {
     /// In microseconds. None is tried before the server told of a frame.
     is: Option<u64>,
@@ -129,6 +154,58 @@ impl Edge {
     }
 }
 
+/// When frames are begun, by the turns and how the last ones went.
+#[derive(Debug, Default)]
+struct Plan {
+    turns: Turns,
+    edge: Edge,
+    /// How long the drawing took lately, in microseconds.
+    cost: u64,
+    /// How often pictures shared a turn lately ([`CROWD`]).
+    crowd: u32,
+}
+
+impl Plan {
+    /// When to begin the frame that is due at `now`, which has its turn then. None is known where the
+    /// turns are not.
+    fn begin(&mut self, now: u64, due: Due) -> Option<u64> {
+        if due.was_crowded {
+            self.crowd += CROWD;
+        }
+        let slow = self.cost + SPARE;
+        let (turn, number) = self.turns.coming(now)?;
+        let left = turn - now;
+        let is_free = self.turns.taken < number;
+        if is_free && left < slow && self.edge.is.is_some_and(|edge| left >= edge) {
+            self.edge.drawn = Some((number, Some(left)));
+            self.turns.taken = number;
+            return Some(now);
+        }
+        // Only one frame is under way, which another would take the place of.
+        let begin = if left < slow {
+            turn + SHOWN
+        } else if is_free {
+            now
+        } else {
+            u64::MAX
+        };
+        let (turn, number) = self.turns.next(now, slow)?;
+        self.edge.drawn = Some((number, None));
+        self.turns.taken = number;
+        if due.is_picture {
+            self.crowd = if begin == u64::MAX {
+                self.crowd + CROWD
+            } else {
+                self.crowd.saturating_sub(1)
+            };
+        }
+        self.crowd = self.crowd.min(CROWD_MOST);
+        let late = (turn - slow).max(now);
+        let is_early = due.is_picture && self.crowd < CROWDED;
+        Some(if is_early { begin.min(late) } else { late })
+    }
+}
+
 /// The screen a window is on.
 pub struct Screen {
     to: RustConnection,
@@ -137,12 +214,10 @@ pub struct Screen {
     compositor: u32,
     looked: Option<Instant>,
     is_bare: bool,
-    turns: Turns,
-    edge: Edge,
+    plan: Plan,
     /// When a turn was asked for last.
     asked: Option<u64>,
-    /// How long the drawing took lately, in microseconds, and when it began.
-    cost: u64,
+    /// When the drawing began.
     begun: Option<u64>,
 }
 
@@ -209,18 +284,13 @@ impl Screen {
             compositor,
             looked: None,
             is_bare: false,
-            turns: Turns::default(),
-            edge: Edge {
-                is: None,
-                drawn: None,
-            },
+            plan: Plan::default(),
             asked: None,
-            cost: 0,
             begun: None,
         };
         // The first few are waited for, before there is anything to draw.
         let until = Instant::now() + MEETING;
-        while screen.turns.length().is_none() && Instant::now() < until {
+        while screen.plan.turns.length().is_none() && Instant::now() < until {
             screen.hear();
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -247,22 +317,22 @@ impl Screen {
             if let Event::PresentCompleteNotify(turn) = event {
                 if turn.kind == CompleteKind::PIXMAP {
                     if turn.mode != CompleteMode::SKIP
-                        && let Some(number) = self.edge.shown(turn.msc)
+                        && let Some(number) = self.plan.edge.shown(turn.msc)
                     {
                         // The next one is for a turn that has none.
-                        self.turns.taken = self.turns.taken.max(number);
+                        self.plan.turns.taken = self.plan.turns.taken.max(number);
                     }
                     continue;
                 }
                 if turn.serial == TURN {
-                    self.turns.heard(turn.ust, turn.msc);
+                    self.plan.turns.heard(turn.ust, turn.msc);
                 }
                 told = Some((turn.ust, turn.msc));
             }
         }
         if let Some((at, number)) = told {
             let since = now().saturating_sub(at) as f64;
-            let gone = since / self.turns.length().unwrap_or(QUICK);
+            let gone = since / self.plan.turns.length().unwrap_or(QUICK);
             self.ask(Some(number + gone as u64 + 2));
         } else if self.asked.is_none_or(|asked| now() - asked > LOST) {
             // The window may have gone to a screen that counts otherwise.
@@ -282,23 +352,12 @@ impl Screen {
         self.is_bare
     }
 
-    /// Sleeps until a frame that is begun then is ready just before the next turn, or not at all
-    /// where that is so close that one can only be tried.
-    pub fn sleep_before(&mut self) {
+    /// Sleeps until the frame that is `due` is to be begun.
+    pub fn sleep_before(&mut self, due: Due) {
         self.hear();
         let from = now();
-        if let Some((turn, number)) = self.turns.next(from, self.cost + SPARE) {
-            let near = self.edge.is.and_then(|edge| self.turns.next(from, edge));
-            if let Some((turn, near)) = near.filter(|(_, near)| *near < number) {
-                self.turns.taken = near;
-                self.edge.drawn = Some((near, Some(turn.saturating_sub(from))));
-                self.begun = Some(from);
-                return;
-            }
-            self.turns.taken = number;
-            self.edge.drawn = Some((number, None));
-            let begin = turn.saturating_sub(self.cost + SPARE);
-            std::thread::sleep(Duration::from_micros(begin.saturating_sub(from)));
+        if let Some(begin) = self.plan.begin(from, due) {
+            std::thread::sleep(Duration::from_micros(begin - from));
         }
         self.begun = Some(now());
     }
@@ -308,7 +367,7 @@ impl Screen {
         if let Some(begun) = self.begun.take() {
             // The longest of late, but no more than leaves the pictures new.
             let took = now().saturating_sub(begun).min(8_000);
-            self.cost = took.max(self.cost - self.cost / 16);
+            self.plan.cost = took.max(self.plan.cost - self.plan.cost / 16);
         }
         self.hear();
     }
@@ -317,8 +376,8 @@ impl Screen {
     pub fn sleep_until(&mut self) {
         self.hear();
         let from = now();
-        if let Some((turn, number)) = self.turns.next(from, 0) {
-            self.turns.taken = number;
+        if let Some((turn, number)) = self.plan.turns.next(from, 0) {
+            self.plan.turns.taken = number;
             std::thread::sleep(Duration::from_micros(turn.saturating_sub(from)));
         }
         self.hear();
@@ -380,6 +439,86 @@ mod tests {
         assert_eq!(edge.shown(71), None, "that one was not tried");
         assert_eq!(edge.shown(72), None);
         assert_eq!(edge.is, Some(500 + EDGE_LEAST));
+    }
+
+    /// A plan by the turns of [`turns`], and when it begins frames that are due at `at` ms of the
+    /// first turn's end and on, each with its turn's number.
+    fn begins(plan: &mut Plan, due: Due, at: &[f64]) -> Vec<(f64, u64)> {
+        let when = |ms: f64| 6_000_000 + (ms * 1_000.0) as u64;
+        let begun = at.iter().map(|at| {
+            let begin = plan.begin(when(*at), due).expect("the turns are known");
+            ((begin - 6_000_000) as f64 / 1_000.0, plan.turns.taken)
+        });
+        begun.collect()
+    }
+
+    const PICTURE: Due = Due {
+        at_once: false,
+        is_picture: true,
+        was_crowded: false,
+    };
+
+    fn plan() -> Plan {
+        Plan {
+            turns: turns(),
+            cost: 1_000,
+            ..Plan::default()
+        }
+    }
+
+    #[test]
+    fn a_picture_with_a_turn_of_its_own_is_drawn_as_it_comes() {
+        let mut plan = plan();
+        let begun = begins(&mut plan, PICTURE, &[5.0, 21.0, 38.0]);
+        assert_eq!(begun, [(5.0, 1_061), (21.0, 1_062), (38.0, 1_063)]);
+        // Another one before that turn waits for the newest there is before the next.
+        assert_eq!(
+            begins(&mut plan, PICTURE, &[45.0]),
+            [(63.666, 1_064)],
+            "3 ms before it"
+        );
+        assert_eq!(begins(&mut plan, PICTURE, &[70.0]), [(70.0, 1_065)]);
+        // Close before a turn with a frame, one is begun after that, and those that follow too.
+        let begun = begins(&mut plan, PICTURE, &[82.0, 98.0, 115.5]);
+        assert_eq!(begun, [(83.833, 1_066), (100.5, 1_067), (117.166, 1_068)]);
+    }
+
+    #[test]
+    fn the_interface_waits_for_what_else_comes() {
+        let mut plan = plan();
+        let interface = Due {
+            is_picture: false,
+            ..PICTURE
+        };
+        assert_eq!(begins(&mut plan, interface, &[5.0]), [(13.666, 1_061)]);
+    }
+
+    #[test]
+    fn a_stream_faster_than_the_screen_is_shown_by_its_newest_pictures() {
+        let mut plan = plan();
+        let mut at = 1.0;
+        let mut early = 0;
+        // Two pictures a turn, of which those that come while a frame waits are in it.
+        for _ in 0..120 {
+            let from = at;
+            let due = Due {
+                was_crowded: early == 0,
+                ..PICTURE
+            };
+            let (begin, _) = begins(&mut plan, due, &[from])[0];
+            early = u32::from(begin <= from);
+            while at <= begin {
+                at += 8.333;
+            }
+            if at > 200.0 {
+                assert_eq!(early, 0, "at {from} ms");
+            }
+        }
+        // One with a turn for each is drawn as it comes again, half a second later at most.
+        let begun = (0..40).map(|n| at + 16.667 * f64::from(n));
+        let begun: Vec<f64> = begun.collect();
+        let begins = begins(&mut plan, PICTURE, &begun);
+        assert!((begins[39].0 - begun[39]).abs() < 0.01, "{begins:?}");
     }
 
     #[test]

@@ -110,13 +110,23 @@ pub unsafe trait Draws {
     fn finish(&mut self);
     /// Keeps the window's pictures whole from now on, where nothing else does.
     fn keep_whole(&mut self) {}
-    /// Waits until a frame should be begun that comes with the screen's next turn, or not, if it is to
-    /// come `at_once`.
-    fn await_turn(&mut self, _at_once: bool) {}
+    /// Waits until the frame that is `due` should be begun, to come with one of the screen's turns.
+    fn await_turn(&mut self, _due: Due) {}
     /// Has the window's new click region count, which on Wayland comes with a frame, as none does.
     fn commit_region(&mut self) {}
     /// Leaves the calling thread, so that another may use it.
     fn leave_thread(&self);
+}
+
+/// What a frame is to be drawn for.
+#[derive(Clone, Copy, Debug)]
+pub struct Due {
+    /// Whether it is to come at once, whole or not.
+    pub at_once: bool,
+    /// Whether it is for a picture of the stream alone.
+    pub is_picture: bool,
+    /// Whether more than one picture came for the last frame.
+    pub was_crowded: bool,
 }
 
 /// A small picture of the window's thread.
@@ -191,7 +201,8 @@ struct Waiting {
     scene: Option<Scene>,
     /// The interface as it changed, of which the last is shown and all bring textures.
     interface: Vec<UiFrame>,
-    picture: bool,
+    /// How many pictures came.
+    pictures: u32,
     /// Whether nobody can see the window, whose pictures then wait.
     covered: bool,
     /// Whether nothing may be drawn, and whether that is so by now.
@@ -277,7 +288,7 @@ impl Desk {
                 continue;
             }
             // A picture nobody is to see is no reason to draw.
-            let picture = waiting.picture && shows && !waiting.covered;
+            let picture = waiting.pictures > 0 && shows && !waiting.covered;
             if !waiting.rests && (waiting.scene.is_some() || waiting.again || picture) {
                 waiting.since.get_or_insert_with(Instant::now);
                 return true;
@@ -292,6 +303,12 @@ impl Desk {
                 None => self.bell.wait(&mut waiting),
             }
         }
+    }
+
+    /// Whether it is a new picture alone that is to be drawn.
+    fn is_for_picture(&self) -> bool {
+        let waiting = self.waiting.lock();
+        waiting.pictures > 0 && waiting.scene.is_none() && !waiting.again
     }
 
     /// Takes what is to be drawn by now, or nothing if the thread is to do something else since.
@@ -370,8 +387,8 @@ unsafe impl Draws for Box<dyn Draws> {
         (**self).keep_whole();
     }
 
-    fn await_turn(&mut self, at_once: bool) {
-        (**self).await_turn(at_once);
+    fn await_turn(&mut self, due: Due) {
+        (**self).await_turn(due);
     }
 
     fn commit_region(&mut self) {
@@ -495,7 +512,7 @@ impl<D: Draws + 'static> Canvas<D> {
     /// What tells the thread that a picture came.
     pub fn shower(&self) -> impl Fn() + Send + Sync + use<D> {
         let desk = Arc::clone(&self.desk);
-        move || desk.change(|waiting| waiting.picture = true)
+        move || desk.change(|waiting| waiting.pictures = waiting.pictures.saturating_add(1))
     }
 }
 
@@ -520,16 +537,23 @@ fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>
         carried.0.keep_whole();
     }
     let mut frames = 0_u64;
+    let mut was_crowded = false;
     loop {
         let shows = shown.scene.pictures.is_some();
         if !desk.next(shows, || carried.0.finish()) {
             break;
         }
         // What comes until then is in the frame.
-        carried.0.await_turn(!whole || shown.scene.at_once);
+        carried.0.await_turn(Due {
+            at_once: !whole || shown.scene.at_once,
+            // A pointer that is drawn here is followed as closely as can be.
+            is_picture: shown.scene.pointer.is_none() && desk.is_for_picture(),
+            was_crowded,
+        });
         let Some(waiting) = desk.take() else {
             continue;
         };
+        was_crowded = waiting.pictures > 1;
         match shown.draw(&mut carried.0, waiting) {
             Ok(()) => {
                 desk.drawn();
