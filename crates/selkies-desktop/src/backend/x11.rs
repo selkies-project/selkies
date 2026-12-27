@@ -271,7 +271,11 @@ impl X11Backend {
     /// # Errors
     /// Why the display cannot be used.
     pub fn connect() -> Result<X11Backend, String> {
-        let (conn, screen) = RustConnection::connect(None).map_err(|e| format!("{e}"))?;
+        Self::connect_display(None)
+    }
+
+    fn connect_display(display: Option<&str>) -> Result<X11Backend, String> {
+        let (conn, screen) = RustConnection::connect(display).map_err(|e| format!("{e}"))?;
         let setup = conn.setup().clone();
         let root_screen = &setup.roots[screen];
         let root = root_screen.root;
@@ -388,6 +392,7 @@ impl X11Backend {
         backend.monitors = backend.read_monitors();
         backend.load_keymap();
         backend.apply_geometry();
+        backend.apply_cursor();
         backend
             .conn
             .map_window(backend.desktop.window)
@@ -644,6 +649,7 @@ impl X11Backend {
                 };
                 let _ = self.conn.map_window(surface.window);
                 self.bars.push((id, surface));
+                self.apply_cursor();
             }
             let height = (monitor.h + s - 1) / s;
             let bar_h = (self.panel_height + ui::POPUP_AREA_HEIGHT).min(height);
@@ -1405,6 +1411,7 @@ impl X11Backend {
         surface.height = h;
         let _ = self.conn.map_window(window);
         self.windows.push(X11Window { id, surface });
+        self.apply_cursor();
         self.events.push(Event::Configured {
             surface: SurfaceId::Window(id),
             width,
@@ -1873,11 +1880,27 @@ impl X11Backend {
             {
                 self.sync_desktops();
             } else if event.atom == u32::from(xproto::AtomEnum::RESOURCE_MANAGER) {
-                let (arrow, hand, drag) = load_cursors(&self.conn, self.screen);
-                self.cursor_arrow = arrow;
-                self.cursor_hand = hand;
-                self.cursor_drag = drag;
+                let (_arrow, hand, drag) = load_cursors(&self.conn, self.screen);
+                let mut old = [None, None];
+                if hand.is_some() {
+                    old[0] = self.cursor_hand;
+                    self.cursor_hand = hand;
+                }
+                if drag.is_some() {
+                    old[1] = self.cursor_drag;
+                    self.cursor_drag = drag;
+                }
                 self.apply_cursor();
+                if self.drag.is_some() && drag.is_some() {
+                    let _ = self.conn.change_active_pointer_grab(
+                        self.cursor_drag.unwrap_or(x11rb::NONE),
+                        self.last_time,
+                        xproto::EventMask::BUTTON_RELEASE | xproto::EventMask::POINTER_MOTION,
+                    );
+                }
+                for cursor in old.into_iter().flatten() {
+                    let _ = self.conn.free_cursor(cursor);
+                }
                 let scale = self.read_scale();
                 if scale != self.scale {
                     let was = self.scale;
@@ -2312,13 +2335,16 @@ fn load_cursors(
     else {
         return (None, None, None);
     };
-    let hand = ["pointer", "hand2", "hand1"]
-        .iter()
-        .find_map(|n| handle.load_cursor(conn, n).ok().filter(|c| *c != x11rb::NONE));
-    let drag = ["dnd-move", "grabbing", "fleur", "move"]
-        .iter()
-        .find_map(|n| handle.load_cursor(conn, n).ok().filter(|c| *c != x11rb::NONE));
-    (None, hand, drag)
+    let load = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|n| handle.load_cursor(conn, n).ok().filter(|c| *c != x11rb::NONE))
+    };
+    (
+        None,
+        load(&["pointer", "hand2", "hand1"]),
+        load(&["dnd-move", "grabbing", "fleur", "move"]),
+    )
 }
 
 /// Allocates an anonymous shared memory file of a size.
@@ -2707,5 +2733,229 @@ impl Drop for X11Backend {
         }
         let _ = self.screen;
         let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct Xvfb(Child);
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.0.id()) {
+                // SAFETY: kill has no memory preconditions; the pid is our own unreaped child.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn lock_holder(number: u32) -> Option<i32> {
+        std::fs::read_to_string(format!("/tmp/.X{number}-lock"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    fn xvfb() -> (Xvfb, String) {
+        // SAFETY: kill with signal 0 only checks that the process exists.
+        let held = |number| lock_holder(number).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+        for number in (160..250).filter(|n| !held(*n)).take(8) {
+            let display = format!(":{number}");
+            let child = Command::new("Xvfb")
+                .args([
+                    display.as_str(),
+                    "-screen",
+                    "0",
+                    "1024x768x24",
+                    "-noreset",
+                    "-nolisten",
+                    "tcp",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("Xvfb on PATH");
+            let mut server = Xvfb(child);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline && matches!(server.0.try_wait(), Ok(None)) {
+                if x11rb::connect(Some(&display)).is_ok() {
+                    if lock_holder(number) == i32::try_from(server.0.id()).ok() {
+                        return (server, display);
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        panic!("no display number from 160 yielded an Xvfb of this test's own");
+    }
+
+    #[test]
+    fn inherits_root_cursor_and_reloads_cursors_on_resource_manager_without_scale_change() {
+        use x11rb::protocol::xfixes;
+
+        let (_server, display) = xvfb();
+        let (ctrl, screen) = RustConnection::connect(Some(&display)).expect("connect");
+        xfixes::query_version(&ctrl, 4, 0)
+            .expect("xfixes")
+            .reply()
+            .expect("xfixes");
+        let root = ctrl.setup().roots[screen].root;
+
+        // Put a distinct core glyph cursor (crosshair = 34) on the root window so we can verify
+        // desktop, panel, and shell windows keep `x11rb::NONE` and inherit the WM's root cursor.
+        let font = ctrl.generate_id().expect("font id");
+        let root_cursor = ctrl.generate_id().expect("cursor id");
+        ctrl.open_font(font, b"cursor").expect("open cursor font");
+        ctrl.create_glyph_cursor(
+            root_cursor,
+            font,
+            font,
+            34,
+            35,
+            0,
+            0,
+            0,
+            u16::MAX,
+            u16::MAX,
+            u16::MAX,
+        )
+        .expect("glyph cursor");
+        ctrl.close_font(font).expect("close font");
+        ctrl.change_window_attributes(
+            root,
+            &xproto::ChangeWindowAttributesAux::new().cursor(root_cursor),
+        )
+        .expect("set root cursor")
+        .check()
+        .expect("set root cursor");
+
+        let cursor_at = |win: xproto::Window, x: i16, y: i16| {
+            ctrl.warp_pointer(x11rb::NONE, win, 0, 0, 0, 0, x, y)
+                .expect("warp")
+                .check()
+                .expect("warp");
+            let reply = xfixes::get_cursor_image(&ctrl)
+                .expect("get_cursor_image")
+                .reply()
+                .expect("get_cursor_image");
+            (reply.cursor_serial, reply.width, reply.height)
+        };
+        let (root_serial, _, _) = cursor_at(root, 10, 10);
+
+        let set_resources = |dpi: u32, cursor_size: u32| {
+            ctrl.change_property8(
+                xproto::PropMode::REPLACE,
+                root,
+                xproto::AtomEnum::RESOURCE_MANAGER,
+                xproto::AtomEnum::STRING,
+                format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{cursor_size}\n").as_bytes(),
+            )
+            .expect("resources")
+            .check()
+            .expect("resources");
+        };
+
+        set_resources(120, 24);
+        let mut backend = X11Backend::connect_display(Some(&display)).expect("backend connect");
+        assert_eq!(backend.scale, 1);
+        assert_eq!(backend.cursor_arrow, None);
+        let initial_hand = backend.cursor_hand.expect("hand cursor loaded");
+        let initial_drag = backend.cursor_drag.expect("drag cursor loaded");
+        assert_ne!(initial_hand, x11rb::NONE);
+        assert_ne!(initial_drag, x11rb::NONE);
+
+        // Shape the panel to a top strip so `(200, 200)` on `desktop.window` and `(50, 50)` on
+        // the opened shell window are not occluded by the full-screen panel window.
+        let panel_strip = [xproto::Rectangle {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 40,
+        }];
+        for kind in [shape::SK::BOUNDING, shape::SK::INPUT] {
+            ctrl.shape_rectangles(
+                shape::SO::SET,
+                kind,
+                xproto::ClipOrdering::UNSORTED,
+                backend.panel.window,
+                0,
+                0,
+                &panel_strip,
+            )
+            .expect("shape panel")
+            .check()
+            .expect("shape panel");
+        }
+
+        // Both desktop and panel windows inherit the root window's cursor at startup.
+        let (desktop_serial_24, _, _) = cursor_at(backend.desktop.window, 200, 200);
+        let (panel_serial_24, _, _) = cursor_at(backend.panel.window, 100, 10);
+        assert_eq!(desktop_serial_24, root_serial);
+        assert_eq!(panel_serial_24, root_serial);
+
+        // When pointer_shape is active, the hand cursor is applied.
+        backend.pointer_shape = true;
+        backend.apply_cursor();
+        let _ = backend.conn.flush();
+        let (hand_serial_24, width_hand_24, _) = cursor_at(backend.panel.window, 100, 10);
+        assert_ne!(hand_serial_24, root_serial);
+
+        // Updating `Xcursor.size` without a scale change reloads hand and drag cursors and
+        // reapplies the active hand cursor onto live X11 windows.
+        set_resources(120, 48);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let _ = backend.dispatch(true).expect("dispatch");
+            if backend.cursor_hand != Some(initial_hand) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = backend.conn.flush();
+        assert_eq!(backend.scale, 1);
+        assert_eq!(backend.cursor_arrow, None);
+        assert_ne!(backend.cursor_hand, Some(initial_hand));
+        assert_ne!(backend.cursor_drag, Some(initial_drag));
+
+        let (hand_serial_48, width_hand_48, height_hand_48) =
+            cursor_at(backend.panel.window, 100, 10);
+        assert_ne!(hand_serial_48, hand_serial_24);
+        assert_ne!(hand_serial_48, root_serial);
+        if std::env::var_os("XCURSOR_SIZE").is_none() && width_hand_24 == 24 {
+            assert_eq!((width_hand_48, height_hand_48), (48, 48));
+        }
+
+        // Returning to arrow (`pointer_shape = false`) restores root-cursor inheritance on all
+        // windows, including newly opened shell windows.
+        backend.pointer_shape = false;
+        backend.apply_cursor();
+        backend.perform(&Request::OpenWindow {
+            id: 1,
+            title: "Files".to_string(),
+            width: 300,
+            height: 200,
+            app_id: "files",
+            icon_name: "folder",
+            icon: None,
+        });
+        let (desktop_serial_after, _, _) = cursor_at(backend.desktop.window, 200, 200);
+        let (win_serial, _, _) = cursor_at(backend.windows[0].surface.window, 50, 50);
+        assert_eq!(desktop_serial_after, root_serial);
+        assert_eq!(win_serial, root_serial);
     }
 }

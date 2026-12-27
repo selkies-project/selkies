@@ -712,13 +712,7 @@ impl Manager {
         );
         let _ = conn.shape_query_version();
         let keymap = Keymap::read(&conn)?;
-        let cursors = x11rb::resource_manager::new_from_default(&conn)
-            .ok()
-            .and_then(|db| {
-                x11rb::cursor::Handle::new(&conn, screen, &db)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-            });
+        let cursors = load_cursor_handle(&conn, screen);
         conn.flush().map_err(|e| e.to_string())?;
         let launcher = Box::new(crate::session::ShellLauncher::new(env, control));
         let engine = Engine::new(Backend::X11, launcher);
@@ -855,11 +849,32 @@ impl Manager {
         self.dispatch(Event::Changed(info));
     }
 
-    /// Read the scale again after the resource database changed; when it moved, the cursors are
-    /// loaded at the new size and the outputs are published again in the new units. A fullscreen,
-    /// maximized, or tiled client is fitted to them, and every other keeps its pixel rectangle
-    /// under a frame drawn at the new scale.
+    /// Reload the cursor handle from the root `RESOURCE_MANAGER` database and re-apply the
+    /// engine's active cursor to the root window so theme or size changes take effect without a
+    /// DPI scale change.
+    fn reload_cursors(&mut self) {
+        let Some(handle) = load_cursor_handle(&self.conn, self.screen) else {
+            return;
+        };
+        let old: Vec<xproto::Cursor> = self
+            .cursor_cache
+            .drain()
+            .map(|(_, c)| c)
+            .filter(|&c| c != x11rb::NONE)
+            .collect();
+        self.cursors = Some(handle);
+        self.apply(Command::Cursor(self.engine.cursor()));
+        for cursor in old {
+            let _ = self.conn.free_cursor(cursor);
+        }
+    }
+
+    /// Reload cursors from the resource database and, when the integer scale from `Xft.dpi` moved,
+    /// publish the outputs again in the new units. A fullscreen, maximized, or tiled client is
+    /// fitted to them, and every other keeps its pixel rectangle under a frame drawn at the new
+    /// scale.
     fn update_scale(&mut self) {
+        self.reload_cursors();
         let scale = read_scale(&self.conn);
         if scale == self.scale {
             return;
@@ -868,14 +883,6 @@ impl Manager {
             self.clients.iter().map(|(w, c)| (*w, c.frame.client)).collect();
         log::info!(target: "wm", "scale {scale} from Xft.dpi; the frames follow");
         self.scale = scale;
-        self.cursor_cache.clear();
-        self.cursors = x11rb::resource_manager::new_from_default(&self.conn)
-            .ok()
-            .and_then(|db| {
-                x11rb::cursor::Handle::new(&self.conn, self.screen, &db)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-            });
         for (window, pixels) in &pixel_rects {
             if let Some(id) = self.id_of(*window) {
                 self.engine.x11_rescale(id, scale, *pixels);
@@ -1876,16 +1883,15 @@ impl Manager {
             "se-resize" => "bottom_right_corner",
             other => other,
         };
-        let cursor = self
-            .cursors
-            .as_ref()
-            .and_then(|h| h.load_cursor(&self.conn, x_name).ok())
-            .or_else(|| {
+        let cursor = [x_name, name]
+            .into_iter()
+            .find_map(|n| {
                 self.cursors
                     .as_ref()
-                    .and_then(|h| h.load_cursor(&self.conn, name).ok())
+                    .and_then(|h| h.load_cursor(&self.conn, n).ok())
+                    .filter(|&c| c != x11rb::NONE)
             })
-            .unwrap_or(0);
+            .unwrap_or(x11rb::NONE);
         self.cursor_cache.insert(name, cursor);
         cursor
     }
@@ -2876,6 +2882,17 @@ impl Manager {
             }
         }
     }
+}
+
+/// Loads the cursor theme handle from the root `RESOURCE_MANAGER` database for `screen`.
+fn load_cursor_handle(conn: &RustConnection, screen: usize) -> Option<x11rb::cursor::Handle> {
+    x11rb::resource_manager::new_from_default(conn)
+        .ok()
+        .and_then(|db| {
+            x11rb::cursor::Handle::new(conn, screen, &db)
+                .ok()
+                .and_then(|c| c.reply().ok())
+        })
 }
 
 /// The id of the output a RandR monitor called `name` is: its place among the names seen so far,

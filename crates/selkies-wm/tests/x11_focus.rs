@@ -25,6 +25,7 @@ use selkies_wm::session::{SessionControl, SessionEnv, SessionPolicy};
 use x11rb::connection::Connection;
 use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::Event;
+use x11rb::protocol::xfixes;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, InputFocus, PropMode,
     Window, WindowClass,
@@ -777,6 +778,101 @@ fn the_frame_accepts_pointer_input_in_the_grown_client_area() {
             .child
             == frame),
         "clicks in the grown area pass through the frame"
+    );
+    manager.stop();
+}
+
+/// Changing `Xcursor.size` in `RESOURCE_MANAGER` without crossing an `Xft.dpi` integer scale
+/// boundary reloads the WM cursor cache, updates the root cursor immediately (preserving any
+/// active resize cursor), and keeps the new cursor after crossing a window frame.
+#[test]
+fn root_cursor_reloads_on_resource_manager_change_without_a_scale_change() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    xfixes::query_version(&client.conn, 4, 0)
+        .expect("xfixes")
+        .reply()
+        .expect("xfixes");
+    let set_resources = |dpi: u32, cursor_size: u32| {
+        client
+            .conn
+            .change_property8(
+                PropMode::REPLACE,
+                client.root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                format!("Xft.dpi:\t{dpi}\nXcursor.size:\t{cursor_size}\n").as_bytes(),
+            )
+            .expect("resources");
+        client.conn.flush().expect("flush");
+    };
+    let cursor_image = |c: &Client| {
+        let reply = xfixes::get_cursor_image(&c.conn)
+            .expect("get_cursor_image")
+            .reply()
+            .expect("get_cursor_image");
+        (reply.cursor_serial, reply.width, reply.height)
+    };
+    let warp = |x: i16, y: i16| {
+        client
+            .conn
+            .warp_pointer(x11rb::NONE, client.root, 0, 0, 0, 0, x, y)
+            .expect("warp");
+        client.conn.flush().expect("flush");
+    };
+
+    // 120 DPI stays at scale 1, matching a 125 DPI desktop without a scale change.
+    set_resources(120, 24);
+    let manager = start_manager(&display, &client);
+    warp(10, 10);
+    let window = client.map_unflushed("cursor-test", Some((100, 100)), 300, 200);
+    client.conn.flush().expect("flush");
+    client.holds_focus(window, "cursor test window");
+
+    let (serial_24, width_24, _) = cursor_image(&client);
+    assert_ne!(serial_24, 0, "manager installed an initial root cursor");
+
+    // Change Xcursor.size without crossing a scale boundary.
+    set_resources(120, 48);
+    assert!(
+        client.until(Duration::from_secs(3), |c| cursor_image(c).0 != serial_24),
+        "root cursor did not reload when Xcursor.size changed at the same scale"
+    );
+    let (serial_48, width_48, height_48) = cursor_image(&client);
+    if std::env::var_os("XCURSOR_SIZE").is_none() && width_24 == 24 {
+        assert_eq!((width_48, height_48), (48, 48));
+    }
+
+    // Hover the right frame edge so the engine switches to an edge resize cursor.
+    let (fx, fy, fw, fh) = client.frame(window);
+    let edge_x = (fx + fw - 1) as i16;
+    let edge_y = (fy + fh / 2) as i16;
+    warp(edge_x, edge_y);
+    assert!(
+        client.until(Duration::from_secs(3), |c| cursor_image(c).0 != serial_48),
+        "frame border did not switch to a resize cursor"
+    );
+    let (resize_serial_48, _, _) = cursor_image(&client);
+
+    // Reloading resources mid-resize updates the resize cursor instead of resetting to default.
+    set_resources(120, 32);
+    assert!(
+        client.until(Duration::from_secs(3), |c| {
+            cursor_image(c).0 != resize_serial_48
+        }),
+        "resize cursor did not reload on RESOURCE_MANAGER update"
+    );
+    let (resize_serial_32, _, _) = cursor_image(&client);
+
+    // Moving back onto the root window switches from the resize cursor to the newly loaded
+    // default cursor (not the stale startup cursor).
+    warp(10, 10);
+    assert!(
+        client.until(Duration::from_secs(3), |c| {
+            let s = cursor_image(c).0;
+            s != resize_serial_32 && s != serial_24 && s != serial_48
+        }),
+        "leaving the frame did not apply the reloaded default cursor"
     );
     manager.stop();
 }
