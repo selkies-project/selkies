@@ -3658,20 +3658,32 @@ impl WsService {
         let Some(layout) = layout else {
             return;
         };
-        info!(
-            target: "ws",
-            "Display '{display_id}' actually encodes with {} (hardware: {}); restarting with {} reference frame(s) and {} backend routing.",
-            actual.info.encoder,
-            actual.info.hardware,
-            wanted.reference_frames,
-            if wanted.software { "software" } else { "hardware" },
-        );
-        self.stop_capture_locked(display_id).await;
-        if self
-            .start_capture_locked(display_id, layout, Some(wanted))
-            .await
-        {
-            self.start_backpressure_task(display_id);
+        // A capture on Windows finds its encoder as it opens: one that came to software runs as
+        // wanted already where the depth is, and is only noted.
+        let noted = self.deps.display.host_monitors()
+            && software
+            && current.is_some_and(|c| c.reference_frames == wanted.reference_frames);
+        if noted {
+            self.track_capture(display_id, |cs| {
+                cs.encode_node_index = -1;
+                cs.encode_node_path.clear();
+            });
+        } else {
+            info!(
+                target: "ws",
+                "Display '{display_id}' actually encodes with {} (hardware: {}); restarting with {} reference frame(s) and {} backend routing.",
+                actual.info.encoder,
+                actual.info.hardware,
+                wanted.reference_frames,
+                if wanted.software { "software" } else { "hardware" },
+            );
+            self.stop_capture_locked(display_id).await;
+            if self
+                .start_capture_locked(display_id, layout, Some(wanted))
+                .await
+            {
+                self.start_backpressure_task(display_id);
+            }
         }
         if let Some(d) = self.st.lock().displays.get_mut(display_id) {
             d.deepened = !nvenc && wanted.reference_frames == 0;

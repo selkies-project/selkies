@@ -3779,6 +3779,40 @@ async fn a_resize_a_monitor_does_not_follow_leaves_its_capture_alone() {
     );
 }
 
+/// A capture on Windows that came to a software encoder is not opened again for it, neither the
+/// first time nor after its monitor changed.
+#[tokio::test]
+async fn a_monitors_capture_is_not_opened_again_for_the_encoder_it_found() {
+    let rig = monitors(1);
+    *rig.display.root.lock() = Some((1920, 1080));
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let found = settled_encoder("x264", false);
+    *capture.info.lock() = Some(found.clone());
+    let told = || crate::stats::stream_info_message(&found);
+    rig.service
+        .publish_stream_info(PRIMARY_DISPLAY, told())
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(capture.count("start"), 1, "{:?}", capture.calls.lock());
+    {
+        let st = rig.service.st.lock();
+        let settings = &st.instances[PRIMARY_DISPLAY].settings;
+        assert_eq!(settings.encode_node_index, -1, "it is noted");
+        assert_eq!(settings.video_reference_frames, 1);
+    }
+
+    *rig.display.root.lock() = Some((1600, 900));
+    rig.service.reconfigure_displays().await;
+    settle().await;
+    rig.service
+        .publish_stream_info(PRIMARY_DISPLAY, told())
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(capture.count("start"), 2, "{:?}", capture.calls.lock());
+}
+
 /// A host arranged for its clients, its monitors black among it, is put back as the transport shuts
 /// down under a page, which nothing counts as leaving any more.
 #[tokio::test]
