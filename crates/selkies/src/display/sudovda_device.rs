@@ -42,6 +42,8 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// as it was left off before, is told to extend the desktop to it.
 const ARRIVAL: Duration = Duration::from_secs(5);
 const EXTEND_AFTER: Duration = Duration::from_millis(1500);
+/// How long the desktop may take to be without a monitor that was taken away.
+const DEPARTURE: Duration = Duration::from_secs(2);
 /// How long the driver is left alone after it made no monitor.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
@@ -236,6 +238,13 @@ impl Host for Desktop {
             debug!(target: "display", "Virtual monitor {} was gone already: {error}", slot.0);
         }
         self.held.retain(|(held, _)| *held != slot);
+    }
+
+    fn settle(&mut self, gone: &str) {
+        let start = Instant::now();
+        while win32_display::current_mode(gone).is_some() && start.elapsed() < DEPARTURE {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn add(&mut self, slot: Slot, mode: Mode) -> Result<String, String> {

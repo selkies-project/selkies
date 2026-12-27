@@ -23,8 +23,8 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
-    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+    QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_CLONE,
+    SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Gdi::{
@@ -259,9 +259,12 @@ fn set_positions(targets: &[(String, i32, i32)], keep: Keep) -> Result<(), Strin
         return Err("no display paths matched the requested positions".to_string());
     }
     let mut flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
-    if keep == Keep::Saved {
-        flags |= SDC_SAVE_TO_DATABASE;
-    }
+    // Windows gives a virtual monitor a size it remembers for it and the driver no longer offers,
+    // and then refuses every layout with that monitor in it unless it may change the mode.
+    flags |= match keep {
+        Keep::Session => SDC_ALLOW_CHANGES,
+        Keep::Saved => SDC_SAVE_TO_DATABASE,
+    };
     // SAFETY: the call reads the two arrays, each passed with its length.
     let ret = unsafe { SetDisplayConfig(Some(&config.paths), Some(&config.modes), flags) };
     if ret != 0 {

@@ -137,8 +137,12 @@ const MOST_BETWEEN_PINGS: std::time::Duration = std::time::Duration::from_secs(5
 pub trait Host {
     /// Take a slot no program has, and take away the monitor a program that ended left there.
     fn claim(&mut self) -> Result<Slot, String>;
-    /// Take the monitor of a slot away, where it has one, and give the slot back.
+    /// Take the monitor of a slot away, where it has one, and give the slot back. The desktop shows
+    /// it for a moment longer ([`Self::settle`]).
     fn remove(&mut self, slot: Slot);
+    /// Wait until the display `gone` of a monitor that was taken away has left the desktop. Whoever
+    /// looks at the others from then on finds them as Windows arranged them without it.
+    fn settle(&mut self, gone: &str);
     /// Make a monitor and wait until the desktop has it; the name of its display.
     fn add(&mut self, slot: Slot, mode: Mode) -> Result<String, String>;
     /// The size the display of a name shows; `None` for one that is gone.
@@ -196,35 +200,64 @@ impl Own {
     }
 
     /// Put a new monitor in the place of the one there is, which goes only once the new one is the
-    /// primary display, or there.
+    /// primary display, or there. Windows arranges the monitor that is left as it remembers it, so
+    /// that one, the new one or the one before, is given its size and its place once more.
     fn replace(&mut self, host: &mut impl Host, mode: Mode) -> Result<(u32, u32), String> {
-        let stands = self.name().is_some_and(|name| host.size(name).is_some());
-        if !stands {
+        let stood = self.name().and_then(|name| host.size(name));
+        if stood.is_none() {
             self.remove(host);
         }
         let slot = host.claim()?;
-        let made = host.add(slot, mode).and_then(|name| {
-            if host.size(&name) != Some((mode.width, mode.height)) {
-                host.set(&name, mode);
-            }
-            if !self.beside {
-                host.promote(&name, stands)?;
-            }
-            let size = host.size(&name).ok_or("the monitor is gone again")?;
-            Ok((name, size))
-        });
+        let name = host.add(slot, mode).inspect_err(|_| host.remove(slot))?;
+        let made = self
+            .arrange(host, &name, mode, stood.is_some())
+            .and_then(|()| {
+                let size = host.size(&name);
+                size.ok_or_else(|| "the monitor is gone again".to_string())
+            });
+        // Where Windows refuses the second time, the monitor is still the one there is.
         match made {
-            Ok((name, size)) => {
-                if let Some((old, ..)) = self.monitor.replace((slot, name, mode.rate)) {
-                    host.remove(old);
-                }
-                Ok(size)
+            Ok(size) => {
+                let before = self.monitor.replace((slot, name.clone(), mode.rate));
+                let Some((old, gone, _)) = before else {
+                    return Ok(size);
+                };
+                host.remove(old);
+                host.settle(&gone);
+                let _ = self.arrange(host, &name, mode, true);
+                Ok(host.size(&name).unwrap_or(size))
             }
             Err(error) => {
                 host.remove(slot);
+                host.settle(&name);
+                if let (Some((_, name, rate)), Some((width, height))) = (&self.monitor, stood) {
+                    let before = Mode {
+                        width,
+                        height,
+                        rate: *rate,
+                    };
+                    let _ = self.arrange(host, name, before, true);
+                }
                 Err(error)
             }
         }
+    }
+
+    /// Have the display `name` show `mode`, and be the primary one unless it stands beside that.
+    fn arrange(
+        &self,
+        host: &mut impl Host,
+        name: &str,
+        mode: Mode,
+        over_own: bool,
+    ) -> Result<(), String> {
+        if host.size(name) != Some((mode.width, mode.height)) {
+            host.set(name, mode);
+        }
+        if self.beside {
+            return Ok(());
+        }
+        host.promote(name, over_own)
     }
 
     /// Take the monitor away.
@@ -254,7 +287,12 @@ mod tests {
         primary: String,
         did: Vec<String>,
         makes_none: bool,
-        refuses_primary: bool,
+        /// The displays Windows does not take for the primary one.
+        refuses_primary: &'static [&'static str],
+        /// The size Windows remembers for every monitor of the driver's.
+        remembered: Option<(u32, u32)>,
+        /// Windows has yet to arrange the monitors one of them left.
+        unsettled: bool,
     }
 
     impl Host for Fake {
@@ -270,6 +308,13 @@ mod tests {
             self.shown
                 .retain(|(name, _)| *name != format!("D{}", slot.0));
             self.did.push(format!("remove {}", slot.0));
+            self.unsettled = true;
+        }
+
+        fn settle(&mut self, _: &str) {
+            if std::mem::take(&mut self.unsettled) {
+                self.rearrange();
+            }
         }
 
         fn add(&mut self, slot: Slot, mode: Mode) -> Result<String, String> {
@@ -281,6 +326,7 @@ mod tests {
             self.shown.push((name.clone(), (640, 480)));
             self.offers.push((mode.width, mode.height));
             self.did.push(format!("add {}", slot.0));
+            self.rearrange();
             Ok(name)
         }
 
@@ -301,7 +347,7 @@ mod tests {
         }
 
         fn promote(&mut self, name: &str, over_own: bool) -> Result<(), String> {
-            if self.refuses_primary {
+            if self.refuses_primary.contains(&name) {
                 return Err("refused".into());
             }
             if self.primary != name {
@@ -316,6 +362,16 @@ mod tests {
     impl Fake {
         fn did(&mut self) -> Vec<String> {
             std::mem::take(&mut self.did)
+        }
+
+        /// What Windows does as a monitor comes or goes: each has the size it remembers, and the
+        /// host's own is the primary display.
+        fn rearrange(&mut self) {
+            let Some(remembered) = self.remembered else {
+                return;
+            };
+            self.shown.iter_mut().for_each(|(_, at)| *at = remembered);
+            self.primary = "the host's own".into();
         }
     }
 
@@ -384,13 +440,43 @@ mod tests {
         host.makes_none = true;
         assert_eq!(own.fit(&mut host, wider), Ok((1366, 1024)));
         assert_eq!(host.did(), ["remove 1"], "its slot is free again");
-        (host.makes_none, host.refuses_primary) = (false, true);
+        (host.makes_none, host.refuses_primary) = (false, &["D0", "D1"]);
         assert_eq!(own.fit(&mut host, wider), Ok((1366, 1024)));
         assert_eq!(host.did(), ["add 1", "remove 1"]);
         assert_eq!((own.name(), host.claimed.len()), (Some("D0"), 1));
         own.remove(&mut host);
         assert!(own.fit(&mut host, PAGE).is_err());
         assert!(host.shown.is_empty() && host.claimed.is_empty());
+    }
+
+    #[test]
+    fn a_page_has_its_size_whatever_windows_remembers() {
+        let (mut own, mut host) = (Own::default(), Fake::default());
+        host.remembered = Some((1024, 768));
+        for width in [1366, 1500, 1200] {
+            let mode = Mode { width, ..PAGE };
+            assert_eq!(own.fit(&mut host, mode), Ok((width, 1024)));
+            // What Windows does as the old one goes comes now, where `fit` did not wait for it.
+            host.settle("the old one");
+            let name = own.name().unwrap();
+            assert_eq!(host.size(name), Some((width, 1024)));
+            assert_eq!(host.primary, name);
+        }
+    }
+
+    #[test]
+    fn a_page_keeps_its_monitor_as_it_was_where_windows_refuses_the_new_one() {
+        let (mut own, mut host) = (Own::default(), Fake::default());
+        own.fit(&mut host, PAGE).unwrap();
+        (host.remembered, host.refuses_primary) = (Some((1024, 768)), &["D1"]);
+        let wider = Mode {
+            width: 1500,
+            ..PAGE
+        };
+        assert_eq!(own.fit(&mut host, wider), Ok((1366, 1024)));
+        host.settle("the new one");
+        assert_eq!(host.shown, [("D0".to_string(), (1366, 1024))]);
+        assert_eq!(host.primary, "D0");
     }
 
     #[test]
