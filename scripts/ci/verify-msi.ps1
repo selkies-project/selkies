@@ -76,6 +76,8 @@ sc.exe delete Selkies | Out-Null
 Assert-Gone
 
 Invoke-Installer "/i `"$first`""
+$listed = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Selkies'
+Assert ($null -ne $listed -and $listed.NoModify -ne 1) "Windows' settings offer to change the choices"
 foreach ($program in 'selkies.exe', 'selkies-display-agent.exe') { Assert-Fields (Join-Path $folder $program) }
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
 Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'

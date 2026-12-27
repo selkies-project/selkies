@@ -61,6 +61,11 @@
   No password is a property here, since the installer's log holds every property.
   The last dialog and the Start menu run `selkies service password` as the user.
 
+  The choices can be changed later, in Windows' settings or with the installer of the version that is
+  there. The dialog then has a tick where a choice is installed (!Service and the like). A service
+  that is there is left as it is: it keeps its arguments, and so whom it answers, when the firewall
+  rule is added beside it, which the dialog says.
+
   A pre-release has the version of its release, whose three numbers are all that
   Windows Installer compares, so one of the same version is replaced too.
 -->
@@ -96,7 +101,6 @@
          was started by hand runs on until it ends, its file moved out of the way. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <Property Id="REBOOT" Value="ReallySuppress" />
-    <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/selkies-project/selkies" />
     <Property Id="ARPCOMMENTS" Value="Selkies $(var.FullVersion)" />
     <Icon Id="selkies.ico" SourceFile="$(var.Files)/favicon.ico" />
@@ -218,6 +222,13 @@
     <CustomAction Id="OfferPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT"
                   Value="Set the password of my server now. It does not start without one." />
     <CustomAction Id="TickPassword" Property="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <!-- What is installed is ticked where the choices are changed -->
+    <CustomAction Id="TickService" Property="WITHSERVICE" Value="1" />
+    <CustomAction Id="TickFirewall" Property="WITHFIREWALL" Value="1" />
+    <CustomAction Id="TickCamera" Property="WITHCAMERA" Value="1" />
+    <!-- gamepads -->
+    <CustomAction Id="TickGamepads" Property="WITHGAMEPADS" Value="1" />
+    <!-- end of gamepads -->
     <CustomAction Id="AskPassword" FileKey="selkies.exe" ExeCommand="service password" Return="asyncNoWait" />
 
     <!-- By number: after CostFinalize (1000), InstallInitialize (1500), and PublishProduct (6400), where
@@ -290,15 +301,18 @@
                  Text="It is installed for every user of this computer, in [InstallFolder]" />
         <Control Id="Kept" Type="Text" X="25" Y="76" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
                  ShowCondition="REPLACED"
-                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are." />
+                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are. Change the choices afterwards under Apps in Windows' settings." />
         <Control Id="Service" Type="CheckBox" X="25" Y="78" Width="320" Height="14" Property="WITHSERVICE" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Start it when somebody signs in (a service)" />
         <Control Id="ServiceText" Type="Text" X="37" Y="92" Width="308" Height="12" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="It streams the desktop of whoever is signed in, once that user has set a password." />
+                 Text="It streams the desktop of whoever is signed in and has set a password." />
         <Control Id="Firewall" Type="CheckBox" X="25" Y="108" Width="320" Height="14" Property="WITHFIREWALL" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
-        <Control Id="FirewallText" Type="Text" X="37" Y="122" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+        <Control Id="FirewallText" Type="Text" X="37" Y="122" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED OR (Installed AND SERVICEFOUND)"
                  Text="For this program alone, in networks that Windows has as private. The page of the service is then at https://[ComputerName]:8080, here too." />
+        <Control Id="FirewallLater" Type="Text" X="37" Y="122" Width="308" Height="23" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="Installed AND SERVICEFOUND"
+                 Text="For this program alone, in private networks. A service that was added without this answers only this computer: take the service out, then add it again." />
         <Control Id="Camera" Type="CheckBox" X="25" Y="150" Width="320" Height="14" Property="WITHCAMERA" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Bring a camera for applications (Windows 11)" />
         <Control Id="CameraText" Type="Text" X="37" Y="164" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
@@ -311,15 +325,18 @@
                  Text="It is installed for every user of this computer, in [InstallFolder]" />
         <Control Id="Kept" Type="Text" X="25" Y="76" Width="320" Height="40" NoPrefix="yes" Hidden="yes"
                  ShowCondition="REPLACED"
-                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are." />
+                 Text="The version that is installed is replaced. The service, its arguments, the firewall rule, and every password stay as they are. Change the choices afterwards under Apps in Windows' settings." />
         <Control Id="Service" Type="CheckBox" X="25" Y="62" Width="320" Height="14" Property="WITHSERVICE" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Start it when somebody signs in (a service)" />
         <Control Id="ServiceText" Type="Text" X="37" Y="76" Width="308" Height="12" NoPrefix="yes" HideCondition="REPLACED"
-                 Text="It streams the desktop of whoever is signed in, once that user has set a password." />
+                 Text="It streams the desktop of whoever is signed in and has set a password." />
         <Control Id="Firewall" Type="CheckBox" X="25" Y="89" Width="320" Height="14" Property="WITHFIREWALL" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Let private networks reach it (a rule in Windows' firewall)" />
-        <Control Id="FirewallText" Type="Text" X="37" Y="103" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
+        <Control Id="FirewallText" Type="Text" X="37" Y="103" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED OR (Installed AND SERVICEFOUND)"
                  Text="For this program alone, in networks that Windows has as private. The page of the service is then at https://[ComputerName]:8080, here too." />
+        <Control Id="FirewallLater" Type="Text" X="37" Y="103" Width="308" Height="23" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="Installed AND SERVICEFOUND"
+                 Text="For this program alone, in private networks. A service that was added without this answers only this computer: take the service out, then add it again." />
         <Control Id="Camera" Type="CheckBox" X="25" Y="127" Width="320" Height="14" Property="WITHCAMERA" CheckBoxValue="1"
                  HideCondition="REPLACED" Text="Bring a camera for applications (Windows 11)" />
         <Control Id="CameraText" Type="Text" X="37" Y="141" Width="308" Height="23" NoPrefix="yes" HideCondition="REPLACED"
@@ -336,6 +353,7 @@
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ChoiceDlg" Order="1" Condition="NOT Installed" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed" />
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2000" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="ChoiceDlg" Order="2000" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" Order="2000" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" Order="1" />
@@ -346,6 +364,12 @@
       <InstallUISequence>
         <Custom Action="OfferPassword" After="CostFinalize">NOT Installed AND NOT REPLACED</Custom>
         <Custom Action="TickPassword" After="OfferPassword">NOT Installed AND NOT REPLACED</Custom>
+        <Custom Action="TickService" After="CostFinalize">Installed AND !Service=3</Custom>
+        <Custom Action="TickFirewall" After="CostFinalize">Installed AND !Firewall=3</Custom>
+        <Custom Action="TickCamera" After="CostFinalize">Installed AND !Camera=3</Custom>
+        <!-- gamepads -->
+        <Custom Action="TickGamepads" After="CostFinalize">Installed AND !Gamepads=3</Custom>
+        <!-- end of gamepads -->
         <Show Dialog="ChoiceDlg" Before="ProgressDlg">NOT Installed AND NOT RESUME</Show>
       </InstallUISequence>
     </UI>

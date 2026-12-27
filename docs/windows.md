@@ -35,7 +35,9 @@ The files of a release are built from the tagged source by the project's [releas
 gh attestation verify selkies-<version>-x86_64.msi --repo selkies-project/selkies
 ```
 
-### Upgrade and remove
+### Change, upgrade, and remove
+
+To add a choice you left out, or take one back, find Selkies in Windows' settings under **Apps** and choose **Modify**, or open the installer of the version you have again and choose **Change**. A service that is there stays as it is: one that was added without the rule for private networks answers this computer alone, until you take the service out and add it again.
 
 Open the installer of a newer version to upgrade. It stops the service, exchanges the programs, and starts the service again; its arguments, the firewall rules as they are by then, and every user's password and settings stay. A server that was started by hand goes on with the old version until you restart it. An older version is refused while a newer one is installed, except that a release and its pre-releases replace one another.
 
@@ -82,7 +84,7 @@ msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall,Camera
 
 Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
 
-An upgrade keeps them and needs no `ADDLOCAL`; `REMOVE=Service`, `REMOVE=Firewall`, or `REMOVE=Camera` takes one back, and `ADDLOCAL=Camera` adds the camera to a Selkies that is installed. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
+An upgrade keeps them and needs no `ADDLOCAL`. For the version that is installed, `REMOVE=Service`, `REMOVE=Firewall`, or `REMOVE=Camera` takes one back, and `ADDLOCAL=Camera` or another of them adds one. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
 
 The folder is fixed, because the service runs what is in it as SYSTEM. For the same reason the installer refuses a `C:\Program Files\Selkies` that it did not make itself: remove a service that runs from there, move the folder elsewhere, and start again.
 
