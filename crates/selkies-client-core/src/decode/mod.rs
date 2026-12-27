@@ -150,6 +150,32 @@ const STRIKES: u32 = 2;
 /// The pictures after which earlier failures no longer count.
 const FORGIVEN_AFTER: u32 = 600;
 
+/// What a decoder that `open` gives makes of the key frame a stream begins with. One that
+/// `is_shared` with every other program is opened once more where it fails: such a failure may be
+/// of the moment, and the rungs below are slower for as long as the stream keeps its size.
+fn first_picture(
+    frame: &EncodedVideoFrame,
+    is_shared: bool,
+    open: impl Fn() -> Result<Box<dyn VideoDecoder>>,
+) -> Result<(Box<dyn VideoDecoder>, Option<DecodedFrame>)> {
+    let mut decoder = open()?;
+    match decoder.decode_video(frame) {
+        Ok(picture) => return Ok((decoder, picture)),
+        Err(err) => {
+            let is_final = matches!(err, ClientCoreError::Unsupported(_)) || decoder.was_taken();
+            if !is_shared || is_final {
+                return Err(err);
+            }
+            let label = decoder.decoder_label();
+            log::info!(target: "decode", "{label} failed on a first frame ({err}); it is opened again");
+        }
+    }
+    drop(decoder);
+    let mut decoder = open()?;
+    let picture = decoder.decode_video(frame)?;
+    Ok((decoder, picture))
+}
+
 /// A decoder at work.
 struct Active {
     decoder: Box<dyn VideoDecoder>,
@@ -281,12 +307,13 @@ impl AutoVideoDecoder {
                     .push(format!("{rung:?}: it shows {} wrong", key.format));
                 continue;
             }
-            let opened = Self::open(*rung, key).and_then(|mut decoder| {
-                let mut picture = decoder.decode_video(frame)?;
+            let is_shared = matches!(rung, Tier::Hardware(_) | Tier::System);
+            let opened = first_picture(frame, is_shared, || Self::open(*rung, key));
+            let opened = opened.map(|(decoder, mut picture)| {
                 if let Some(picture) = &mut picture {
                     picture.colors = key.colors;
                 }
-                Ok((decoder, picture))
+                (decoder, picture)
             });
             match opened {
                 Ok((decoder, picture)) => {
@@ -848,6 +875,30 @@ mod tests {
             .decode_video(&h264(true))
             .expect("taken over at once");
         assert!(decoder.active.is_some());
+    }
+
+    #[test]
+    fn a_shared_decoder_that_fails_on_a_first_frame_is_opened_once_more() {
+        let failed = || ClientCoreError::Codec(String::new());
+        let unsupported = || ClientCoreError::Unsupported(String::new());
+        // What the first one opened says and what the second, who has it, and how that ends.
+        let cases = [
+            (vec![failed()], true, 2, true),
+            (vec![failed(), failed()], true, 2, false),
+            (vec![failed()], false, 1, false),
+            (vec![unsupported()], true, 1, false),
+        ];
+        for (nth, (failures, is_shared, opened, is_shown)) in cases.into_iter().enumerate() {
+            let failures = Mutex::new(failures.into_iter());
+            let count = std::cell::Cell::new(0);
+            let shown = first_picture(&h264(true), is_shared, || {
+                count.set(count.get() + 1);
+                let says = failures.lock().next().map_or(Ok(true), Err);
+                Ok(Box::new(Scripted(vec![says])))
+            });
+            let is_there = matches!(shown, Ok((_, Some(_))));
+            assert_eq!((count.get(), is_there), (opened, is_shown), "case {nth}");
+        }
     }
 
     #[test]
