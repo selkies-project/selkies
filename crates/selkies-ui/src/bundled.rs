@@ -24,6 +24,11 @@ static TEXT_FACES: [&[u8]; 4] = [
 static FONT_ICONS: &[u8] = include_bytes!("../assets/fonts/Phosphor.ttf");
 static FONT_PROMPTS: &[u8] = include_bytes!("../assets/fonts/PromptFont.ttf");
 
+/// The bundled faces of text, for a system that has none of its own.
+pub const fn text_faces() -> [&'static [u8]; 4] {
+    TEXT_FACES
+}
+
 /// One bundled font with its tables at hand.
 #[derive(Clone, Copy)]
 struct Cut {

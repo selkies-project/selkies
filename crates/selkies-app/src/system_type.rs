@@ -16,7 +16,7 @@
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight,
 };
-use selkies_ui::bundled::Bundled;
+use selkies_ui::bundled::{self, Bundled};
 use selkies_ui::font::{Drawn, Face, FontMetrics, Ink, RasterizedGlyph, Type, together};
 
 /// The device's fonts, once they were needed.
@@ -39,7 +39,17 @@ const EMOJI: [&str; 6] = [
 
 impl Fonts {
     fn read() -> Self {
-        let system = FontSystem::new();
+        Self::of(FontSystem::new())
+    }
+
+    /// The fonts of `system`, or the bundled ones where it has none: what lays text out does not go
+    /// without any.
+    fn of(mut system: FontSystem) -> Self {
+        if system.db().is_empty() {
+            for face in bundled::text_faces() {
+                system.db_mut().load_font_data(face.to_vec());
+            }
+        }
         let has = |family: &&str| {
             let mut faces = system.db().faces();
             faces.any(|face| face.families.iter().any(|(name, _)| name == family))
@@ -227,6 +237,23 @@ mod tests {
             );
             assert!(glyph.advance >= 0.0);
         }
+    }
+
+    #[test]
+    fn a_system_without_any_font_is_not_a_fault() {
+        let db = cosmic_text::fontdb::Database::new();
+        let bare = FontSystem::new_with_locale_and_db("en-US".to_owned(), db);
+        let mut letters = SystemType {
+            fonts: Some(Fonts::of(bare)),
+            ..SystemType::default()
+        };
+        for face in [Face::Regular, Face::Bold, Face::Mono, Face::MonoBold] {
+            for text in ["설정", "الشبكة", "a\u{1f600}", "\u{301}", "\u{10ffff}"] {
+                let _ = letters.raster(face, 28.0, text, false);
+            }
+        }
+        // What the bundled faces have of it is there.
+        assert!(letters.advance(Face::Regular, 28.0, "wide 설", false) > 50.0);
     }
 
     #[test]
