@@ -17,7 +17,7 @@ It takes the newest release's package for the machine's package manager (apt, dn
 curl -fsSL https://docs.selkies.io/install.sh | SELKIES_FORMAT=appimage sh
 ```
 
-To remove it, use the package manager (`sudo apt-get remove selkies`, `sudo dnf remove selkies`, `sudo zypper remove selkies`, `sudo apk del selkies`, `sudo pacman -R selkies`), or delete `~/.local/bin/selkies`. The session's own files are in `~/.local/state/selkies` and `~/.config/selkies`.
+To remove it, use the package manager (`sudo apt-get remove selkies`, `sudo dnf remove selkies`, `sudo zypper remove selkies`, `sudo apk del selkies`, `sudo pacman -R selkies`), or delete `~/.local/bin/selkies`. What you and the session wrote stays, for the next install: the password in `~/.config/selkies`, the certificate and the session's own files in `~/.local/state/selkies`, and the desktop's settings in `~/.config/selkies-desktop` and `~/.local/state/selkies-desktop`. Delete those four to leave nothing of it.
 
 ## What it brings
 
@@ -84,19 +84,21 @@ curl -O -fsSL "https://github.com/selkies-project/selkies/releases/download/${SE
 sudo pacman -U "./${PKG}"
 ```
 
+Then start [your own desktop](#your-own-desktop-in-a-browser) with the two password lines and the last line of its block.
+
 Every release lists its files' SHA-256 sums in `SHA256SUMS` beside them and attests each file's build provenance on GitHub, so a download can be checked against the release run that built it: `sha256sum --check --ignore-missing SHA256SUMS` in the download's directory, or `gh attestation verify "./${PKG}" --repo selkies-project/selkies` with the GitHub CLI. The packages themselves are not signed with a package key.
 
 For hardware-accelerated encoding, add your GPU's driver: NVENC comes with the NVIDIA driver (`libnvidia-encode`), and Intel and AMD encode through VA-API (`libva2` plus your vendor's driver — `intel-media-va-driver-non-free` for Intel, or `i965-va-driver-shaders` for older generations, and the AMDGPU driver's own for AMD). `vainfo`, `intel-gpu-tools`, `radeontop`, and `nvtop` are optional monitors.
 
 ## The AppImage
 
-Runs from wherever you put it, on any distribution with glibc 2.17 or newer on x86_64 (Enterprise Linux 7, Debian 8, Ubuntu 14.04, and later) or 2.28 or newer on aarch64 (Enterprise Linux 8, Debian 10, Ubuntu 18.10, and later), without touching the system. It is the glibc bundle behind AppImage's runtime, so run with no arguments it is [your own desktop in a browser](#your-own-desktop-in-a-browser):
+Runs from wherever you put it, on any distribution with glibc 2.17 or newer on x86_64 (Enterprise Linux 7, Debian 8, Ubuntu 14.04, and later) or 2.28 or newer on aarch64 (Enterprise Linux 8, Debian 10, Ubuntu 18.10, and later), without touching the system. It is the glibc bundle behind AppImage's runtime, so run with no arguments it is [your own desktop in a browser](#your-own-desktop-in-a-browser), which asks for the password file its block writes:
 
 ```bash
 APP="selkies-${SELKIES_VERSION}-$(uname -m).AppImage"
 curl -O -fsSL "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/${APP}"
 chmod +x "./${APP}"
-"./${APP}"
+SELKIES_BASIC_AUTH_PASSWORD_FILE=~/.config/selkies/password "./${APP}"
 ```
 
 Where there is no FUSE, as in most containers, it says that it cannot be mounted: set `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
@@ -111,13 +113,13 @@ Given `session` as its first argument, it runs a whole session with the desktop 
 
 ## The single file
 
-`selkies-<version>-<architecture>` is the glibc bundle as one executable, for glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, and `selkies-<version>-<architecture>-musl` is the musl one, for musl 1.2 (Alpine). It needs nothing but the C library to start, and takes the same arguments as `selkies` in the bundle, so run with no arguments it is [your own desktop in a browser](#your-own-desktop-in-a-browser):
+`selkies-<version>-<architecture>` is the glibc bundle as one executable, for glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, and `selkies-<version>-<architecture>-musl` is the musl one, for musl 1.2 (Alpine). It needs nothing but the C library to start, and takes the same arguments as `selkies` in the bundle, so run with no arguments it is [your own desktop in a browser](#your-own-desktop-in-a-browser), which asks for the password file its block writes:
 
 ```bash
 EXE="selkies-${SELKIES_VERSION}-$(uname -m)"   # add -musl on Alpine
 curl -O -fsSL "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/${EXE}"
 chmod +x "./${EXE}"
-"./${EXE}"
+SELKIES_BASIC_AUTH_PASSWORD_FILE=~/.config/selkies/password "./${EXE}"
 ```
 
 The first command it runs other than `--version` and `--help` unpacks the bundle, about 120 MB, to `~/.local/state/selkies/bundle` (under `XDG_STATE_HOME` where that is set), in a directory only you can write to that every later start of the same release uses, and it goes on as the `selkies` unpacked there. Anything that records which `selkies` it runs, such as Jupyter's configuration, therefore names the unpacked one. Where programs cannot run from there, because it is mounted `noexec` for example, it goes to `selkies-bundle-<uid>` in `TMPDIR` (or `/tmp`). Where neither can hold it, `selkies` says so and goes on with the host's programs and libraries alone. Each release has a directory of its own, and none is removed on its own, since a session may still run from it: delete those of releases you no longer run.
@@ -129,7 +131,7 @@ The first command it runs other than `--version` and `--help` unpacks the bundle
 ```bash
 curl -O -fsSL "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu.tar.gz"   # -linux-musl on Alpine
 tar -xzf "selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu.tar.gz"
-"./selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu/bin/selkies"
+SELKIES_BASIC_AUTH_PASSWORD_FILE=~/.config/selkies/password "./selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu/bin/selkies"
 ```
 
 The X servers and `xkbcomp` link the C library alone and find their xkb data beside themselves. On glibc, the bundle's libglvnd is the EGL and GL front end its programs open, which hands every call to the driver the host's vendor files name; `libgbm` and the driver's libraries are opened at run time where the host has them, and a host without them runs the session in software. The libraries the bundled programs link that a host may lack are under `lib/selkies`, each found through a run path relative to the program, so none of them is offered to the applications the session runs, which keep their own system's libraries.
