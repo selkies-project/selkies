@@ -28,8 +28,8 @@
 //!
 //! `shell` runs a command as the session's user in the session's environment, and exists only
 //! where the server lets a controller run commands at all (`command_enabled`), the setting the
-//! hardened images turn off: Pelorus is never a way around it. Its output is cut to a bound,
-//! keeping the end, and it is ended at its timeout.
+//! hardened images turn off: Pelorus is never a way around it. Its output is cut to a bound as it
+//! is read, keeping the end, and it is ended at its timeout.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -45,7 +45,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use pixelflux::wm::{DesktopView, Request, WindowType};
 use serde_json::{Value as Json, json};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::presence::{Agent, Turn};
 use super::session;
@@ -66,6 +66,9 @@ const LAUNCH_WAIT: Duration = Duration::from_secs(6);
 
 /// The most characters of a command's output returned, its end kept.
 const SHELL_OUTPUT: usize = 6000;
+
+/// The bytes of it that are held, which are as many characters at least.
+const SHELL_HELD: usize = SHELL_OUTPUT * 4;
 
 /// The default and the longest a command may run, in seconds.
 const SHELL_TIMEOUT: u64 = 30;
@@ -699,18 +702,49 @@ async fn window(args: &Json) -> Output {
     }
 }
 
-/// The end of a command's output, cut to the bound on a character boundary.
-fn tail(bytes: &[u8]) -> String {
-    let text = crate::input::command::printed(bytes);
-    let count = text.chars().count();
-    if count <= SHELL_OUTPUT {
-        return text.into_owned();
+/// What a command writes, of which no more than its end is held, however much it is.
+#[derive(Default)]
+struct Written {
+    end: Vec<u8>,
+    /// The characters before it that are let go of.
+    before: u64,
+}
+
+impl Written {
+    /// Reads `pipe` until nothing holds it open for writing any more.
+    async fn read(&mut self, pipe: Option<impl AsyncRead + Unpin>) {
+        let Some(mut pipe) = pipe else { return };
+        while pipe
+            .read_buf(&mut self.end)
+            .await
+            .is_ok_and(|read| read > 0)
+        {
+            if self.end.len() > SHELL_HELD * 2 {
+                let inside = |byte: &u8| byte & 0xc0 == 0x80;
+                let from = self.end.len() - SHELL_HELD;
+                let from = from
+                    + self.end[from..]
+                        .iter()
+                        .take(3)
+                        .take_while(|b| inside(b))
+                        .count();
+                let gone = self.end.drain(..from);
+                self.before += gone.filter(|byte| !inside(byte)).count() as u64;
+            }
+        }
     }
-    let kept: String = text.chars().skip(count - SHELL_OUTPUT).collect();
-    format!(
-        "… ({} earlier characters not shown)\n{kept}",
-        count - SHELL_OUTPUT
-    )
+
+    /// The end of it, cut to the bound.
+    fn tail(&self) -> String {
+        let text = crate::input::command::printed(&self.end);
+        let over = text.chars().count().saturating_sub(SHELL_OUTPUT);
+        let before = self.before + over as u64;
+        if before == 0 {
+            return text.into_owned();
+        }
+        let kept: String = text.chars().skip(over).collect();
+        format!("… ({before} earlier characters not shown)\n{kept}")
+    }
 }
 
 async fn shell(args: &Json) -> Output {
@@ -741,20 +775,10 @@ async fn shell(args: &Json) -> Output {
         Ok(child) => child,
         Err(e) => return Output::fail(format!("The command could not be started: {e}")),
     };
-    let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let run = async {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let read_out = async {
-            if let Some(pipe) = stdout.as_mut() {
-                let _ = pipe.read_to_end(&mut out).await;
-            }
-        };
-        let read_err = async {
-            if let Some(pipe) = stderr.as_mut() {
-                let _ = pipe.read_to_end(&mut err).await;
-            }
-        };
-        let (_, _, status) = tokio::join!(read_out, read_err, child.wait());
+        let (mut out, mut err) = (Written::default(), Written::default());
+        let (_, _, status) = tokio::join!(out.read(stdout), err.read(stderr), child.wait());
         (out, err, status)
     };
     let before = desktop().await;
@@ -768,11 +792,10 @@ async fn shell(args: &Json) -> Output {
                     format!("exit code {c}")
                 });
             let mut text = format!("{code}\n");
-            if !out.is_empty() {
-                text.push_str(&format!("stdout:\n{}\n", tail(&out).trim_end()));
-            }
-            if !err.is_empty() {
-                text.push_str(&format!("stderr:\n{}\n", tail(&err).trim_end()));
+            for (name, written) in [("stdout", out), ("stderr", err)] {
+                if !written.end.is_empty() {
+                    text.push_str(&format!("{name}:\n{}\n", written.tail().trim_end()));
+                }
             }
             text
         }
@@ -1080,13 +1103,43 @@ mod tests {
         assert!(!lines.iter().any(|line| line.contains(secret)), "{lines:?}");
     }
 
+    #[tokio::test]
+    async fn an_output_without_end_is_held_to_its_end() {
+        let count = 50_000_001_u64;
+        let endless = tokio::io::repeat(b'a').take(count - 3);
+        let mut written = Written::default();
+        written.read(Some(endless.chain(&b"END"[..]))).await;
+        assert!(
+            written.end.capacity() < SHELL_HELD * 8,
+            "{}",
+            written.end.capacity()
+        );
+        let tail = written.tail();
+        let before = count - SHELL_OUTPUT as u64;
+        assert!(
+            tail.starts_with(&format!("… ({before} earlier")),
+            "{tail:.60}"
+        );
+        assert!(tail.ends_with("aEND"));
+
+        let mut written = Written::default();
+        let letters = "가나다라".repeat(20_000);
+        written.read(Some(letters.as_bytes())).await;
+        let before = 80_000 - SHELL_OUTPUT;
+        assert!(written.tail().starts_with(&format!("… ({before} earlier")));
+        assert!(!written.tail().contains('\u{fffd}'), "no letter is cut");
+    }
+
     #[test]
     fn a_long_output_keeps_its_end() {
-        let long = "a".repeat(SHELL_OUTPUT) + "END";
-        let cut = tail(long.as_bytes());
-        assert!(cut.ends_with("END"));
-        assert!(cut.starts_with("… (3 earlier characters not shown)"));
-        assert_eq!(tail(b"short"), "short");
+        let cut = |text: String| {
+            let end = text.into_bytes();
+            Written { end, before: 0 }.tail()
+        };
+        let long = cut("a".repeat(SHELL_OUTPUT) + "END");
+        assert!(long.ends_with("END"));
+        assert!(long.starts_with("… (3 earlier characters not shown)"));
+        assert_eq!(cut("short".into()), "short");
     }
 
     #[test]
