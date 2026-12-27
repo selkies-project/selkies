@@ -1834,11 +1834,10 @@ fn decide_constant_rate(
     if converges && st.h264_burst_frames_remaining > 0 {
         st.rc_debt = (st.rc_debt + encoder.bytes.unwrap_or(0) as f64 - budget).max(0.0);
     }
-    let settling = settling(settings, encoder);
     let under = |share: f64| encoder.bytes.is_some_and(|b| (b as f64) < budget * share);
-    let repaying = settling
-        || (st.rc_debt > budget && under(1.0))
+    let waited = settling(settings, encoder)
         || (encoder.fine.is_some_and(|fine| fine.repaying) && under(CONVERGED_SHARE));
+    let repaying = waited || (st.rc_debt > budget && under(1.0));
     if converges && st.h264_burst_frames_remaining > 0 {
         // The quantizer the rate control's frames come to the paint-over quality at.
         let reach_qp = paint_qp.saturating_sub(encoder.finer);
@@ -1886,7 +1885,7 @@ fn decide_constant_rate(
                 .fine
                 .map_or(SAME_FRAME_SHARE, |_| SAME_FINE_FRAME_SHARE);
             st.same_frames = if bytes > 0
-                && !settling
+                && !waited
                 && bytes.abs_diff(st.rc_bytes) as f64 <= st.rc_bytes as f64 * share
             {
                 st.same_frames.saturating_add(1)
@@ -5908,12 +5907,14 @@ mod tests {
     /// cleanup after `EMPTY_S`, as VCE's do that are further apart (`SAME_FRAME_SHARE`).
     #[test]
     fn a_cleanup_lasts_as_long_as_vcn_refines_at_any_frame_rate() {
-        /// Each frame's share of the budget, and whether the rate control makes up for others.
-        type Coded = fn(u16) -> (f64, bool);
-        let nearly: Coded = |i| (1.0 - 0.07 * f64::from(i % 2), false);
-        let padded: Coded = |i| (1.0 - 0.03 * f64::from(i % 2), false);
-        let paused: Coded = |i| match i {
-            40..58 => (0.01, true),
+        /// Each frame's share of the budget, and whether the rate control makes up for others. The
+        /// second number is of the frames of one size that end a cleanup.
+        type Coded = fn(u16, u16) -> (f64, bool);
+        let nearly: Coded = |i, _| (1.0 - 0.07 * f64::from(i % 2), false);
+        let padded: Coded = |i, _| (1.0 - 0.03 * f64::from(i % 2), false);
+        // The last empty one has made up for it, and is what the next frame is decided on.
+        let paused: Coded = |i, run| match i {
+            40.. if i <= 40 + run => (0.01, i < 40 + run),
             _ => (1.0 - 0.07 * f64::from(i % 2), false),
         };
         for fps in [5.0, 8.0, 15.0, 30.0, 60.0] {
@@ -5960,7 +5961,7 @@ mod tests {
                     decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, encoder);
                     let sent = (1..=2400u16)
                         .filter(|&i| {
-                            let (share, repaying) = coded(i);
+                            let (share, repaying) = coded(i, (EMPTY_S * fps) as u16);
                             encoder.bytes = Some((share * frame_budget(rate, fps)) as usize);
                             encoder.fine = fine.map(|fine| FineRate { repaying, ..fine });
                             decide_hw_fullframe(&mut st, &s, i, Damage::None, false, false, encoder)
