@@ -4262,6 +4262,10 @@ impl FrontController {
             self.midi_unavailable();
             return true;
         }
+        if action == "machine_no_agent" {
+            self.say_no_agent();
+            return true;
+        }
         if let Some(payload) = action.strip_prefix("windows,") {
             return self.apply_windows_json(payload);
         }

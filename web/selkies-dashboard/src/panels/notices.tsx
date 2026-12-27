@@ -34,7 +34,7 @@ import { computeRenderableSettings, getLastServerSettings, isMobileClient, isVie
 import { switchStreamMode } from "../../../selkies-web-core/lib/mode-switch.ts";
 import { STATS_EVENT } from "../../../selkies-web-core/lib/stream-stats.ts";
 import { downloadSessionFiles } from "@/lib/session-files";
-import { t } from "@/i18n";
+import { english, t } from "@/i18n";
 import { agentsOf, type Agents } from "../../../selkies-web-core/lib/agents.ts";
 import { copiedFiles } from "../../../selkies-web-core/lib/copied-files.ts";
 import { fields, numberOr, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
@@ -46,6 +46,10 @@ const AGENTS_TOAST_ID = "agents";
 const COPIED_TOAST_ID = "clipboard-files";
 /** How long a copy of files is offered. */
 const COPIED_TOAST_MS = 15000;
+/** Why a virtual machine takes neither a copy nor an upload; the server refuses an upload with its English text. */
+const NO_AGENT = "notifications.machineNoAgent";
+/** That is more to read than the other notices are. */
+const NO_AGENT_MS = 12000;
 
 /**
  * The toaster, following the theme, with the kit's icons. It is outside the
@@ -128,7 +132,7 @@ function showAgents(agents: Agents): void {
 
 /**
  * Renders nothing; it only listens. A warning carries an optional translation
- * code (`clipboard*`, `commandFailed`, `keyboardLock*`); the translator returns
+ * code (`clipboard*`, `commandFailed`, `machineNoAgent`, `keyboardLock*`); the translator returns
  * the key itself for an unknown code, since a future core may ship new ones,
  * so the raw message is the fallback.
  */
@@ -202,13 +206,14 @@ const errMsg = stringOr(upload.message), code = stringOr(upload.code);
       } else if (status === 'end') {
         toast.success(t('uploads.uploadSuccessFile', { fileName }), { id: fileName });
       } else if (status === 'error') {
-        const errorMessage = errMsg || t('notifications.unknownError');
-        toast.error(t('uploads.uploadFailedFile', { fileName, errorMessage }), { id: fileName });
+        const lacksAgent = errMsg !== undefined && errMsg === english(NO_AGENT);
+        const errorMessage = (lacksAgent ? t(NO_AGENT) : errMsg) || t('notifications.unknownError');
+        toast.error(t('uploads.uploadFailedFile', { fileName, errorMessage }), { id: fileName, duration: lacksAgent ? NO_AGENT_MS : undefined });
       } else if (status === 'warning') {
-        const codeKey = (typeof code === 'string' && (code.startsWith('clipboard') || code === 'commandFailed' || code.startsWith('keyboardLock')))
+        const codeKey = (typeof code === 'string' && (code.startsWith('clipboard') || code === 'commandFailed' || code === 'machineNoAgent' || code.startsWith('keyboardLock')))
           ? `notifications.${code}` : null;
         const codeMsg = codeKey ? t(codeKey, { detail: errMsg }) : null;
-        toast.warning((codeMsg && codeMsg !== codeKey) ? codeMsg : (errMsg || t('notifications.unknownError')), { id: fileName });
+        toast.warning((codeMsg && codeMsg !== codeKey) ? codeMsg : (errMsg || t('notifications.unknownError')), { id: fileName, duration: codeKey === NO_AGENT ? NO_AGENT_MS : undefined });
       }
     });
   }, []);

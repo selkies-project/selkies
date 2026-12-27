@@ -944,7 +944,7 @@ fn percent_encode_upload_path(rel: &str) -> String {
 
 /// Extracts a bounded UTF-8 diagnostic snippet from an HTTP error response body.
 fn body_snippet(body: &[u8]) -> String {
-    let slice = &body[..body.len().min(200)];
+    let slice = &body[..body.len().min(400)];
     String::from_utf8_lossy(slice).trim().to_owned()
 }
 

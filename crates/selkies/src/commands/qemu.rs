@@ -126,7 +126,7 @@ impl Recipient for ToGuest {
         if self.guest.is_taken() {
             Ok(())
         } else {
-            Err("no agent of the virtual machine is there to take files".to_owned())
+            Err(machine::NO_AGENT.to_owned())
         }
     }
 
@@ -617,6 +617,10 @@ fn run_integrated(
         .webcam_socket
         .get_or_insert_with(|| crate::webcam::webcam_socket_path_in(&resolved).into());
     let (guest, files) = agent::files();
+    if caps.agent {
+        let agent = guest.presence();
+        machine::watch_agent(move || agent.is_missing());
+    }
     // Where the operator named a folder, the uploads are kept there as well.
     let recipient = caps.uploads.map(|own| {
         let root = crate::core::expand_user(resolved.file_manager_path());

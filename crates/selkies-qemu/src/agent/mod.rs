@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -95,6 +95,7 @@ pub struct GuestFile {
 pub struct FileSender {
     files: mpsc::Sender<GuestFile>,
     taken: watch::Receiver<bool>,
+    presence: Presence,
     /// The files that may still be handed over ([`MOST_FILES`]).
     places: Arc<Semaphore>,
 }
@@ -103,6 +104,11 @@ impl FileSender {
     /// Whether the guest has an agent that takes files now.
     pub fn is_taken(&self) -> bool {
         *self.taken.borrow()
+    }
+
+    /// Whether the guest has an agent at all.
+    pub fn presence(&self) -> Presence {
+        self.presence.clone()
     }
 
     /// Hands over the file at `path` as the page has it, and waits until the guest has it whole.
@@ -148,21 +154,49 @@ impl FileSender {
 pub struct FileReceiver {
     files: mpsc::Receiver<GuestFile>,
     taken: watch::Sender<bool>,
+    presence: Presence,
+}
+
+/// How long after the first key or click an agent may take to come: a guest that boots, or waits
+/// for its user to sign in, has none yet.
+const COMES_LATE: Duration = Duration::from_secs(120);
+
+/// Whether the guest was ever heard to have an agent, over every session with a QEMU.
+#[derive(Clone, Debug, Default)]
+pub struct Presence(Arc<Heard>);
+
+#[derive(Debug, Default)]
+struct Heard {
+    agent: AtomicBool,
+    /// When somebody first typed or clicked in the guest.
+    used: OnceLock<Instant>,
+}
+
+impl Presence {
+    /// Whether the guest is without one, rather than has one that is yet to start.
+    pub fn is_missing(&self) -> bool {
+        let used = self.0.used.get();
+        !self.0.agent.load(Ordering::Relaxed)
+            && used.is_some_and(|used| used.elapsed() >= COMES_LATE)
+    }
 }
 
 /// The two ends of the way of files to the guest.
 pub fn files() -> (FileSender, FileReceiver) {
     let (sender, receiver) = mpsc::channel(MOST_FILES);
     let (told, taken) = watch::channel(false);
+    let presence = Presence::default();
     (
         FileSender {
             files: sender,
             taken,
+            presence: presence.clone(),
             places: Arc::new(Semaphore::new(MOST_FILES)),
         },
         FileReceiver {
             files: receiver,
             taken: told,
+            presence,
         },
     )
 }
@@ -191,6 +225,7 @@ pub struct Agent {
     copying: watch::Sender<bool>,
     /// Whether the agent has claimed the guest's clipboard for no copy yet.
     fresh: AtomicBool,
+    presence: OnceLock<Presence>,
 }
 
 impl Agent {
@@ -203,6 +238,7 @@ impl Agent {
             mouse: AtomicBool::new(false),
             copying: watch::Sender::new(false),
             fresh: AtomicBool::new(false),
+            presence: OnceLock::new(),
         }
     }
 
@@ -213,6 +249,13 @@ impl Agent {
     /// Whether the guest's agent is there and moves the pointer.
     pub fn takes_mouse(&self) -> bool {
         self.mouse.load(Ordering::Relaxed)
+    }
+
+    /// Somebody types or clicks in the guest.
+    pub fn used(&self) {
+        if let Some(presence) = self.presence.get() {
+            presence.0.used.get_or_init(Instant::now);
+        }
     }
 
     /// Whether the pointer is in use, so that a file is not to be in its way.
@@ -279,7 +322,12 @@ impl Agent {
         F: Future<Output = Result<S, String>>,
         G: Fn() -> Screens,
     {
-        let FileReceiver { files, taken } = files;
+        let FileReceiver {
+            files,
+            taken,
+            presence,
+        } = files;
+        let presence = self.presence.get_or_init(|| presence.clone());
         // What the host had last, for an agent that comes later.
         let mut host = None;
         let mut told = String::new();
@@ -289,7 +337,11 @@ impl Agent {
             }
             let ended = match plug().await {
                 Ok(stream) => {
-                    let served = Served { agent: self, taken };
+                    let served = Served {
+                        agent: self,
+                        taken,
+                        presence,
+                    };
                     tokio::select! {
                         ended = served.run(stream, &mut host, &shows, to_wayland.as_ref(), files) => {
                             Err(ended.to_string())
@@ -338,6 +390,7 @@ struct Served<'a> {
     agent: &'a Agent,
     /// Whether it takes files, for who hands them over.
     taken: &'a watch::Sender<bool>,
+    presence: &'a Presence,
 }
 
 impl Drop for Served<'_> {
@@ -359,7 +412,11 @@ impl Served<'_> {
         to_wayland: Option<&mpsc::Sender<ClipboardEvent>>,
         files: &mut mpsc::Receiver<GuestFile>,
     ) -> io::Error {
-        let Self { agent, taken } = self;
+        let Self {
+            agent,
+            taken,
+            presence,
+        } = self;
         let (mut reader, mut writer) = tokio::io::split(stream);
         let mut peer = Peer::new(agent.clipboard);
         peer.copied(host.clone());
@@ -388,6 +445,9 @@ impl Served<'_> {
                         agent.clipboard
                     );
                 }
+            }
+            if peer.takes_mouse() || peer.takes_files() {
+                presence.0.agent.store(true, Ordering::Relaxed);
             }
             taken.send_if_modified(|taken| {
                 std::mem::replace(taken, peer.takes_files()) != peer.takes_files()
@@ -994,6 +1054,25 @@ mod tests {
         assert_eq!(ended, Ok(()));
         let (ended, took) = paced(4, FILE_STALLS * 2, true).await;
         assert!(ended.is_err() && took >= FILE_STALLS, "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_is_without_an_agent_only_where_none_comes_after_its_user() {
+        let mut bridge = Bridge::start();
+        let presence = bridge.files.presence();
+        sleep(COMES_LATE * 100).await;
+        assert!(!presence.is_missing(), "it boots, or nobody signed in");
+        bridge.agent.used();
+        sleep(COMES_LATE / 2).await;
+        bridge.agent.used();
+        assert!(!presence.is_missing());
+        sleep(COMES_LATE / 2).await;
+        assert!(presence.is_missing());
+
+        // One that came is there to stay, whether or not it runs at the time.
+        drop(bridge.guest().await);
+        bridge.running.shutdown().await;
+        assert!(!presence.is_missing());
     }
 
     #[tokio::test]

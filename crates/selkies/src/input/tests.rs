@@ -4140,6 +4140,24 @@ async fn a_message_without_a_transport_gate_is_held_to_the_table() {
     assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
 }
 
+/// Whoever copies hears that a virtual machine without an agent does not get it.
+#[tokio::test]
+async fn a_copy_into_a_machine_without_an_agent_is_answered() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LACKS: AtomicBool = AtomicBool::new(false);
+    crate::machine::watch_agent(|| LACKS.load(Ordering::Relaxed));
+    let (h, rec) = dispatcher(InputConfig::default(), None);
+    send(&h, &["cw,Y29weQ=="], A).await;
+    assert!(rec.answers.lock().unwrap().is_empty(), "it has one");
+    LACKS.store(true, Ordering::Relaxed);
+    send(&h, &["cws,1,4", "cwd,1,Y29weQ==", "cr"], A).await;
+    assert!(rec.answers.lock().unwrap().is_empty(), "no copy yet");
+    send(&h, &["cwe,1"], A).await;
+    LACKS.store(false, Ordering::Relaxed);
+    let told = (1, crate::machine::NO_AGENT_ACTION.to_string());
+    assert_eq!(*rec.answers.lock().unwrap(), [told]);
+}
+
 /// The MIDI verbs reach the session's inputs from a controller alone, a page is told where an
 /// input can be published nowhere, and a connection's end lets go of what its own inputs hold.
 #[tokio::test]

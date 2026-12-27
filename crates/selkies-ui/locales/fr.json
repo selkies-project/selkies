@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "L'interface du serveur ne s'est pas chargée. Voici l'interface habituelle.",
  "notifications.keyboardLockBlockedByShields": "Les Shields de Brave bloquent le verrouillage du clavier : un simple appui sur Échap quitte le mode jeu. Autorisez l'API clavier pour ce site dans les contrôles d'empreinte des Shields pour pouvoir maintenir Échap.",
  "notifications.keyboardLockUnavailable": "Ce navigateur n'offre pas de verrouillage du clavier : un simple appui sur Échap quitte le mode jeu au lieu d'atteindre la session.",
+ "notifications.machineNoAgent": "Aucun agent invité ne s'exécute dans cette machine virtuelle : ce qui est copié ou envoyé ne lui parvient pas. Ouvrez-y une session ou installez-y spice-vdagent (virtio-win-guest-tools sous Windows).",
  "notifications.poorConnection": "Connexion médiocre",
  "notifications.switchToWebsockets": "Passer à WebSockets",
  "notifications.title": "Notifications",

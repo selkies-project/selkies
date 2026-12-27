@@ -178,10 +178,11 @@ impl FrontController {
 
     /// Says that the files called `name` did not all go to the session, and why.
     pub(super) fn say_unsent(&mut self, name: &str, why: &str) {
+        let (why, shown_ms) = self.in_words(why);
         let vars = [("fileName", name), ("errorMessage", why)];
         let translator = self.ui.state.translator();
         let words = translator.t_fmt("uploads.uploadFailedFile", &vars);
-        self.ui.state.push_toast(ToastLevel::Error, words, 8_000);
+        self.ui.state.push_toast(ToastLevel::Error, words, shown_ms);
     }
 
     /// Forgets the downloads and the uploads of a session that is over.

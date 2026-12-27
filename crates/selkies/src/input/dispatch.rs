@@ -556,7 +556,16 @@ impl Dispatcher {
             }
             "cws" | "cbs" | "cwd" | "cbd" | "cwe" | "cbe" | "cw" | "cb" | "cr"
             | "REQUEST_CLIPBOARD" | "_ebc" => {
-                self.clipboard().handle(conn.unwrap_or_default(), msg).await;
+                let clipboard = self.clipboard();
+                clipboard.handle(conn.unwrap_or_default(), msg).await;
+                // A copy that is whole, which nothing takes on into the machine.
+                if matches!(toks[0], "cwe" | "cbe" | "cw" | "cb")
+                    && clipboard.takes_copies()
+                    && crate::machine::lacks_agent()
+                {
+                    self.host
+                        .answer(conn.unwrap_or_default(), crate::machine::NO_AGENT_ACTION);
+                }
             }
             "r" => {
                 let res = toks.get(1).copied().unwrap_or("");

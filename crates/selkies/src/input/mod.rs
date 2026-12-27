@@ -245,6 +245,10 @@ impl GamepadSink for GamepadSlots {
 pub trait ClipboardSink: Send + Sync {
     /// One clipboard verb, already admitted.
     async fn handle(&self, conn: ConnId, msg: &str);
+    /// Whether a client's copy may reach the session.
+    fn takes_copies(&self) -> bool {
+        true
+    }
     /// Hold a paste chord (Ctrl+V, Shift+Insert, its modifier held) until the PNG of a client's
     /// image is on the clipboard, bounded.
     async fn paste_hold(&self, keysym: u32);
@@ -259,6 +263,10 @@ pub trait ClipboardSink: Send + Sync {
 impl ClipboardSink for Arc<Clipboard> {
     async fn handle(&self, conn: ConnId, msg: &str) {
         self.on_message(conn, msg).await;
+    }
+
+    fn takes_copies(&self) -> bool {
+        self.policy().inbound()
     }
 
     async fn paste_hold(&self, keysym: u32) {

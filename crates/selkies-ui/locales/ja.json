@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "サーバーのインターフェースを読み込めませんでした。これは通常のものです。",
  "notifications.keyboardLockBlockedByShields": "Brave の Shields がキーボードロックを遮断するため、Escape を一度押すとゲームモードが終了します。Escape を長押しできるようにするには、Shields のフィンガープリント設定でこのサイトのキーボード API を許可してください。",
  "notifications.keyboardLockUnavailable": "このブラウザーにはキーボードロックがないため、Escape を一度押すとセッションに届かずゲームモードが終了します。",
+ "notifications.machineNoAgent": "この仮想マシンではゲストエージェントが動作していないため、コピーした内容やアップロードは届きません。仮想マシンにサインインするか、そこに spice-vdagent（Windows では virtio-win-guest-tools）をインストールしてください。",
  "notifications.poorConnection": "接続が不安定です",
  "notifications.switchToWebsockets": "WebSockets に切り替える",
  "notifications.title": "通知",

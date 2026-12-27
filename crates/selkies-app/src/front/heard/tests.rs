@@ -259,3 +259,25 @@ fn a_machine_whose_screen_is_away_is_said_until_it_is_back() {
     let toasts = &desk.front.ui.state.toasts;
     assert!(toasts.iter().all(|toast| toast.about == "lost"));
 }
+
+#[test]
+fn a_machine_without_an_agent_is_told_of_once_in_the_users_language() {
+    let mut desk = Desk::new("no-agent");
+    desk.front.ui.state.locale = Locale::De;
+    let german = Translator::new(Locale::De).t(NO_AGENT);
+    for _ in 0..2 {
+        desk.hear(r#"system,{"action":"machine_no_agent"}"#);
+    }
+    let toasts = &desk.front.ui.state.toasts;
+    assert_eq!(toasts.len(), 1, "however often one copies");
+    assert_eq!(toasts[0].message, german);
+
+    let english = Translator::new(Locale::En).t(NO_AGENT);
+    let refusal = json!({"status": "error", "message": english});
+    let refusal = format!("HTTP 503 for /api/upload: {refusal}");
+    assert_eq!(desk.front.in_words(&refusal).0, german);
+    assert_eq!(
+        desk.front.in_words("the disk is full").0,
+        "the disk is full"
+    );
+}

@@ -221,7 +221,7 @@ import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
 import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
-import { machineTroubleOf, showMachineTrouble } from './lib/machine-trouble.ts';
+import { machineTroubleOf, sayNoAgent, showMachineTrouble } from './lib/machine-trouble.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
 installAuthGuard();
@@ -11016,6 +11016,7 @@ class WorkerWebSocket {
             const systemMsg = fields(JSON.parse(event.data.substring(7)));
             if (systemMsg.action === 'reload') window.location.reload();
             else if (systemMsg.action === 'midi_unavailable') midi.unavailable();
+            else if (systemMsg.action === 'machine_no_agent') sayNoAgent();
             else if (typeof systemMsg.action === 'string' &&
                 systemMsg.action.startsWith('command_error,') && !isSharedMode) {
               // Surfaced in the warning channel, or the optimistic UI reads as success.

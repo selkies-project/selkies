@@ -274,6 +274,7 @@
  "notifications.interfaceNotLoaded": "No se pudo cargar la interfaz del servidor. Esta es la habitual.",
  "notifications.keyboardLockBlockedByShields": "Los Shields de Brave bloquean el bloqueo de teclado, así que una sola pulsación de Escape sale del modo juego. Permita la API de teclado para este sitio en los controles de huella digital de Shields para poder mantener Escape.",
  "notifications.keyboardLockUnavailable": "Este navegador no ofrece bloqueo de teclado, así que una sola pulsación de Escape sale del modo juego en lugar de llegar a la sesión.",
+ "notifications.machineNoAgent": "En esta máquina virtual no se ejecuta ningún agente invitado, así que lo copiado y los archivos subidos no llegan a ella. Inicia sesión en ella o instala allí spice-vdagent (virtio-win-guest-tools en Windows).",
  "notifications.poorConnection": "Conexión deficiente",
  "notifications.switchToWebsockets": "Cambiar a WebSockets",
  "notifications.title": "Notificaciones",
