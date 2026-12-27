@@ -20,10 +20,10 @@
  * that has presented no frame of its stream, tiles and their refresh ends wait until it presents
  * one, and a reset before that frame drops both. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
  * is let go once decoded, or as a bitmap where the page refuses `blob:` images.
- * With reuse enabled, adjacent identical tiles share one bitmap until
- * their last draw. Each position honors its own clears. The canvas, its
- * context, the decoder, and the observers are stand-ins. The context keeps
- * which tile covers each pixel.
+ * Adjacent identical tiles decoded as bitmaps share one until their last
+ * draw, and one that failed is not shared further. Each position honors its
+ * own clears. The canvas, its context, the decoder, and the observers are
+ * stand-ins. The context keeps which tile covers each pixel.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -330,16 +330,6 @@ await land();
 check('where the page refuses blob: images, the tile is drawn as a bitmap instead', at(16, 16) === 'j' && decoded === bitmapsBefore + 1 && urls.size === 0,
     [at(16, 16), decoded - bitmapsBefore, urls.size]);
 
-const byDefault = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
-const beforeDefault = decoded;
-byDefault.receive(tile(1, 0, 0, 16, 16, 'local', true));
-byDefault.receive(tile(1, 16, 0, 16, 16, 'local'));
-await land();
-check('by default even identical tiles decode separately on the page',
-    decoded === beforeDefault + 2 && at(0, 0) === 'local' && at(16, 0) === 'local');
-byDefault.reset();
-
-Object.assign(globalThis, { location: { search: '?still_reuse=true' } });
 const inPage = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
 const pageStart = { decoded, closed, draws, urlSerial };
 inPage.receive(tile(1, 0, 0, 32, 16, 'same', true));
@@ -412,9 +402,18 @@ await land();
 check('a shared decode failure leaves earlier pixels alone and allows the next refresh to try again',
     decoded === recovery.decoded + 2 && closed === recovery.closed + 1
     && at(0, 0) === 'a' && at(16, 0) === null && at(32, 0) === 'retry' && at(48, 0) === 'retry');
+const forgotten = { decoded, closed };
+inPage.receive(tile(7, 0, 16, 16, 16, 'again', true));
+await new Promise((resolve) => setTimeout(resolve, 0));
+decodes.shift()?.fail();
+await new Promise((resolve) => setTimeout(resolve, 0));
+inPage.receive(tile(7, 16, 16, 16, 16, 'again', true));
+inPage.receive(tile(7, 32, 16, 16, 16, 'again'));
+await land();
+check('a failed decode is forgotten at once: the identical tiles after it in the refresh share one of their own',
+    decoded === forgotten.decoded + 2 && closed === forgotten.closed + 1 && at(16, 16) === 'again' && at(32, 16) === 'again');
 inPage.reset();
 
-Object.assign(globalThis, { location: { search: '?still_reuse=true' } });
 refuseBlobImages = false;
 const imagesOnly = createStillOverlay(() => [standIn<HTMLElement>(sink)], false);
 const imageStart = urlSerial;

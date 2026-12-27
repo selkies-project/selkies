@@ -66,8 +66,9 @@
  * only about a frame later. A page whose policy refuses `blob:` images still
  * draws the bitmap.
  *
- * Chromium can share the bitmap of consecutive small identical tiles within
- * one refresh with `?still_reuse=true`. Each position observes its own clears.
+ * Where tiles decode as bitmaps, consecutive small identical ones of a refresh
+ * share one, which closes after its last draw; each position honors its own
+ * clears.
  * @module
  */
 
@@ -122,7 +123,6 @@ function samePNG(saved: Uint8Array, png: Uint8Array): boolean {
  */
 export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
   const isFirefox = navigator.userAgent.includes('Firefox/');
-  const reuse = bitmaps && typeof location !== 'undefined' && new URLSearchParams(location.search).get('still_reuse') === 'true';
   let last: TileDecode | null = null;
   let key: Uint8Array | undefined;
   let length = 0;
@@ -150,6 +150,8 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
       keyWidth = width;
       keyHeight = height;
       last = decoded;
+      // One that fails is forgotten at once: the identical tiles after it decode by themselves.
+      decoded.catch((): void => { if (last === decoded) last = null; });
     }
     return decoded;
   };
@@ -339,10 +341,10 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     refresh = stamp;
     if (needed(x, y, w, h, stamp)) {
       const gen = generation;
-      const decoded = reuse ? share(png, w, h, more) : decodeTile(png, bitmaps);
+      const decoded = bitmaps ? share(png, w, h, more) : decodeTile(png, false);
       const candidate = last;
       decoding.push(decoded.then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
-        if (gen === generation && (!reuse || needed(x, y, w, h, stamp))) {
+        if (gen === generation && needed(x, y, w, h, stamp)) {
           surface()?.drawImage(image, x, y);
           settle(x, y, w, h, stamp);
         }
