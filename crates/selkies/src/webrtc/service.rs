@@ -2575,13 +2575,11 @@ impl crate::http::TurnSource for WebRtcService {
         if self.deps.supervisor.current_mode().as_deref() != Some("webrtc") {
             return crate::http::TurnVerdict::Inactive;
         }
+        // The start always sets one, though a page's signaling may make the registry before it.
         let registry = self.registry.read().clone();
-        let Some(registry) = registry else {
-            return crate::http::TurnVerdict::Starting;
-        };
-        match registry.rtc_config() {
+        match registry.and_then(|registry| registry.rtc_config()) {
             Some(config) => crate::http::TurnVerdict::Config(config),
-            None => crate::http::TurnVerdict::Missing,
+            None => crate::http::TurnVerdict::Starting,
         }
     }
 }

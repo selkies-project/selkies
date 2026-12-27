@@ -1486,6 +1486,37 @@ impl TurnSource for FixedTurn {
     }
 }
 
+/// A service that has its configuration once it was asked a few times.
+struct LateTurn(std::sync::atomic::AtomicUsize);
+
+impl TurnSource for LateTurn {
+    fn rtc_config(&self) -> TurnVerdict {
+        match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0..3 => TurnVerdict::Starting,
+            _ => TurnVerdict::Config(r#"{"iceServers": []}"#.into()),
+        }
+    }
+}
+
+/// A page asks as soon as it is loaded, and connects without a TURN server where it is refused.
+#[tokio::test]
+async fn a_page_that_asks_while_webrtc_starts_gets_its_turn_server() {
+    let state = AppState::new(
+        secure_config(),
+        FixedSupervisor::new(Some("webrtc"), &["websockets", "webrtc"]),
+    )
+    .with_turn(Arc::new(LateTurn(Default::default())));
+    state
+        .tokens
+        .provision(json!({CTRL: {"role": "controller"}}).as_object().unwrap());
+    let app = TestServer::start(build(state, Vec::new())).await;
+    let r = app
+        .call("GET", "/api/turn", &[("authorization", &bearer(CTRL))])
+        .await;
+    assert_eq!((r.status, r.json()), (200, json!({"iceServers": []})));
+    app.stop().await;
+}
+
 /// The real operator routes behind the gate with a fixed supervisor.
 #[tokio::test]
 async fn operator_routes() {

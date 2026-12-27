@@ -524,13 +524,31 @@ async fn handle_diagnostics(State(state): State<AppState>, grant: Grant) -> Resp
         .into_response()
 }
 
-/// `GET /api/turn`: the WebRTC ICE configuration, by the verdict the service gives.
+/// How long `/api/turn` waits for a service that is starting, which may have to ask for its TURN
+/// server first (`turn_host_command`, a TURN REST API).
+const TURN_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(400)
+} else {
+    std::time::Duration::from_secs(15)
+};
+
+/// `GET /api/turn`: the WebRTC ICE configuration, by the verdict the service gives. While the
+/// service starts the answer waits for it, up to [`TURN_WAIT`]: a page that is refused here
+/// connects without the TURN server, and may find no path.
 async fn handle_turn(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
-    let verdict = state
-        .turn
-        .as_ref()
-        .map(|t| t.rtc_config())
-        .unwrap_or(TurnVerdict::Inactive);
+    let verdict = || {
+        let turn = state.turn.as_ref();
+        turn.map_or(TurnVerdict::Inactive, |turn| turn.rtc_config())
+    };
+    let until = tokio::time::Instant::now() + TURN_WAIT;
+    let verdict = loop {
+        match verdict() {
+            TurnVerdict::Starting if tokio::time::Instant::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            verdict => break verdict,
+        }
+    };
     match verdict {
         TurnVerdict::Inactive => (
             StatusCode::CONFLICT,
