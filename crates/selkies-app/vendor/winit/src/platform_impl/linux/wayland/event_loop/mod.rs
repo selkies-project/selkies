@@ -477,6 +477,10 @@ impl<T: 'static> EventLoop<T> {
                 if window_requests.get(window_id).unwrap().take_closed() {
                     mem::drop(window_requests.remove(window_id));
                     mem::drop(state.windows.get_mut().remove(window_id));
+                    // Selkies: what the compositor still told of it would be looked up there
+                    state
+                        .window_compositor_updates
+                        .retain(|update| update.window_id != *window_id);
                     return Some(WindowEvent::Destroyed);
                 }
 
