@@ -10,8 +10,9 @@
 //! display was asked for if there is one there, and takes as much of it as the primary's window takes
 //! of its own: full screen, maximized, or a window in its middle. With no monitor free it opens on the
 //! primary's, moved off the windows there. A Wayland desktop places windows itself, all but those that
-//! fill the screen. In seamless mode each display lies over a monitor of its own, so the window goes
-//! there as one of these, and is maximized once it has arrived ([`SecondaryWindow::arrive`]).
+//! fill the screen, and puts a maximized one over the primary's. So one that is to be maximized, or
+//! that lies over a monitor of its own in seamless mode, goes there full screen, and is maximized once
+//! it has arrived ([`SecondaryWindow::arrive`]).
 
 use selkies_client_core::DisplayPosition;
 use winit::monitor::MonitorHandle;
@@ -169,7 +170,8 @@ impl DesktopApp {
         let attrs = opened_at(attrs, Some(place::area_of(&monitor).middle()));
         let handle = primary.window_handle().map(|handle| handle.as_raw());
         let is_wayland = matches!(handle, Ok(RawWindowHandle::Wayland(_)));
-        if primary.fullscreen().is_some() || (self.seamless_overlay && is_wayland) {
+        let goes_whole = is_wayland && (self.seamless_overlay || primary.is_maximized());
+        if primary.fullscreen().is_some() || goes_whole {
             let whole = Fullscreen::Borderless(Some(monitor));
             return (attrs.with_fullscreen(Some(whole)), there);
         }
@@ -179,7 +181,7 @@ impl DesktopApp {
 }
 
 impl SecondaryWindow {
-    /// Maximizes a window in seamless mode that went to its monitor full screen, as it is there.
+    /// Maximizes a window that went to its monitor full screen for that, as it is there.
     pub(super) fn arrive(&mut self) {
         // It fills a screen before it is shown on one, and would then be put anywhere.
         let is_there = self.crosses.is_some() && self.window.current_monitor() == self.crosses;

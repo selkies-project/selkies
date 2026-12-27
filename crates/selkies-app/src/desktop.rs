@@ -752,6 +752,9 @@ impl DesktopApp {
             return;
         }
 
+        for sec in self.secondaries.values_mut() {
+            sec.arrive();
+        }
         if !self.seamless_overlay {
             return;
         }
@@ -789,7 +792,6 @@ impl DesktopApp {
             }
         }
         for sec in self.secondaries.values_mut() {
-            sec.arrive();
             let latest = sec.newest.lock().clone();
             let reserve = latest
                 .as_deref()
@@ -1438,10 +1440,12 @@ impl DesktopApp {
             .with_min_inner_size(LogicalSize::<f64>::from(place::LEAST));
         let side = config.display_position.unwrap_or_default();
         let (attrs, side) = self.beside_the_primary(event_loop, attrs, side);
+        let primary = self.primary.as_ref();
+        let fills = primary.is_some_and(|p| p.window.fullscreen().is_some());
         // The pointer crosses to it where the user sees it, whichever side it was asked for on.
         config.display_position = Some(side);
         let crosses = match &attrs.fullscreen {
-            Some(Fullscreen::Borderless(to)) if self.seamless_overlay => to.clone(),
+            Some(Fullscreen::Borderless(to)) if self.seamless_overlay || !fills => to.clone(),
             _ => None,
         };
         let painter = Arc::<Painter>::default();
