@@ -91,6 +91,8 @@ mod across;
 mod apart;
 mod beside;
 mod composing;
+#[cfg(target_os = "linux")]
+mod drops;
 mod due;
 mod gaming;
 pub(crate) mod hands;
@@ -375,6 +377,9 @@ struct DesktopApp {
     /// Whether the program ends because no window could be made.
     windowless: bool,
     hands: hands::Hands,
+    /// What is dropped on the windows of a Wayland desktop.
+    #[cfg(target_os = "linux")]
+    drops: drops::Drops,
     /// Gaming mode, and the pointer while it is locked.
     gaming: gaming::Gaming,
 }
@@ -470,6 +475,8 @@ impl DesktopApp {
             steps: Steps::default(),
             windowless: false,
             hands: hands::Hands::default(),
+            #[cfg(target_os = "linux")]
+            drops: drops::Drops::default(),
             gaming: gaming::Gaming::default(),
         })
     }
@@ -1380,6 +1387,30 @@ impl DesktopApp {
         place::now(window, self.place)
     }
 
+    /// Sends files that were dropped on a window to the folder the Files panel shows, or where the
+    /// session keeps what comes to it.
+    fn send_dropped(&mut self, files: Vec<PathBuf>) {
+        let state = &self.front.ui.state;
+        let folder = if state.modal == ModalKind::Files {
+            state.files.cwd.clone()
+        } else {
+            String::new()
+        };
+        let files = files.into_iter().map(Into::into).collect();
+        self.front.send_files(folder, files);
+    }
+
+    /// Hears of files dropped where `winit` tells of none, and sends them.
+    #[cfg(target_os = "linux")]
+    fn take_dropped(&mut self) {
+        if let Some(p) = self.primary.as_ref() {
+            self.drops.watch(&p.window, &self.wake);
+        }
+        for files in self.drops.taken() {
+            self.send_dropped(files);
+        }
+    }
+
     /// Keeps where the window is for the next start, as it is about to go or to be left.
     fn keep_place(&mut self) {
         let Some(p) = self.primary.as_ref() else {
@@ -1721,16 +1752,7 @@ impl DesktopApp {
             WindowEvent::Ime(ime) => {
                 self.input_method_wrote(ime);
             }
-            WindowEvent::DroppedFile(path) => {
-                let files = &self.front.ui.state.files;
-                let shown = self.front.ui.state.modal == ModalKind::Files;
-                let folder = if shown {
-                    files.cwd.clone()
-                } else {
-                    String::new()
-                };
-                self.front.send_files(folder, vec![path.into()]);
-            }
+            WindowEvent::DroppedFile(path) => self.send_dropped(vec![path]),
             WindowEvent::Focused(false) => {
                 self.keep_place();
                 let hides = self.front.ui.state.on("hide_on_blur");
@@ -2297,6 +2319,7 @@ impl DesktopApp {
         };
         match event {
             WindowEvent::CloseRequested => self.close_display(win_id),
+            WindowEvent::DroppedFile(path) => self.send_dropped(vec![path]),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let (size, scale) = (surface::size(&sec.window), sec.window.scale_factor());
                 let bar = sec.bar_strut.active_split().map_or(0, |(_, px)| px);
@@ -2682,6 +2705,8 @@ impl ApplicationHandler for DesktopApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.keep_place();
         self.hands.pens.close();
+        #[cfg(target_os = "linux")]
+        self.drops.close();
         // The window may take its time to go, and shows nothing more meanwhile.
         if self.front.has_camera() {
             self.front.turn_camera(false);
@@ -2704,6 +2729,8 @@ impl ApplicationHandler for DesktopApp {
             self.place = self.place_now(&p.window);
         }
         self.take_picked();
+        #[cfg(target_os = "linux")]
+        self.take_dropped();
         self.take_wishes();
         self.work_player();
         #[cfg(target_os = "android")]

@@ -11,21 +11,17 @@
 //! interface is told of one as of a pointer ([`Made::Itself`]).
 //!
 //! The loop does not wake for what `winit` hears nothing of, and an idle one, as in the hub, would
-//! sleep through a pen. So once a tablet is there the queue is a thread's ([`hear`]), which reads the connection beside
-//! `winit`, as the library has it for several readers, and wakes the loop with what it heard. It
-//! ends before the loop does, whose connection it is ([`System`]'s drop).
+//! sleep through a pen. So once a tablet is there the queue is a thread's ([`compositor::Ear`]), which
+//! wakes the loop with what it heard. It ends before the loop does, whose connection it is
+//! ([`System`]'s drop).
 //!
 //! A tablet's pads are named to a client that asks for its pens; what they do is left alone.
 
 use std::collections::HashMap;
-use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread::JoinHandle;
+use std::sync::mpsc::{Receiver, channel};
 
-use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
-use rustix::event::{PollFd, PollFlags, poll};
 use selkies_client_core::input::Nib;
-use wayland_client::backend::{Backend, ObjectId, WaylandError};
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{
@@ -50,6 +46,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
 use super::{Made, Report};
+use crate::compositor;
 
 /// The kernel's numbers of a barrel's buttons.
 const STYLUS: u32 = 0x14b;
@@ -85,22 +82,11 @@ struct Waits {
     tablets: Tablets,
 }
 
-/// The thread that hears the tablets.
+/// What hears the tablets, and what it heard.
 #[derive(Debug)]
 struct Ear {
     reports: Receiver<Report>,
-    /// Ends the thread as it is closed.
-    stop: Option<UnixStream>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Drop for Ear {
-    fn drop(&mut self) {
-        self.stop = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+    thread: compositor::Ear,
 }
 
 impl System {
@@ -126,7 +112,7 @@ impl System {
                 Ok(_) => false,
                 Err(_) => true,
             },
-            Link::Open(ear) if ear.thread.as_ref().is_some_and(JoinHandle::is_finished) => true,
+            Link::Open(ear) if ear.thread.is_done() => true,
             _ => return,
         };
         let link = std::mem::take(&mut self.link);
@@ -161,70 +147,9 @@ fn in_pixels(report: Report, scales: &HashMap<u64, f64>) -> Option<Report> {
     Some(Report { at, ..report })
 }
 
-/// Tells of the tablets until `stop` closes, or the connection does.
-fn hear(
-    mut queue: EventQueue<Tablets>,
-    mut tablets: Tablets,
-    stop: &UnixStream,
-    told: &Sender<Report>,
-    wake: &EventLoopProxy<()>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    loop {
-        queue.dispatch_pending(&mut tablets)?;
-        // What the desktop has no room for goes once it has.
-        let full = match queue.flush() {
-            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => true,
-            flushed => {
-                flushed?;
-                false
-            }
-        };
-        if !tablets.reports.is_empty() {
-            for report in tablets.reports.drain(..) {
-                told.send(report)?;
-            }
-            wake.send_event(())?;
-        }
-        // There is something to dispatch already where nobody may read.
-        let Some(guard) = queue.prepare_read() else {
-            continue;
-        };
-        let connection = guard.connection_fd();
-        let mut there = [
-            PollFd::new(
-                &connection,
-                if full {
-                    PollFlags::IN | PollFlags::OUT
-                } else {
-                    PollFlags::IN
-                },
-            ),
-            PollFd::new(stop, PollFlags::IN),
-        ];
-        match poll(&mut there, None) {
-            Err(rustix::io::Errno::INTR) => continue,
-            polled => polled?,
-        };
-        if !there[1].revents().is_empty() {
-            return Ok(());
-        }
-        match guard.read() {
-            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            read => {
-                read?;
-            }
-        }
-    }
-}
-
 fn open(window: &Window) -> Option<Waits> {
-    let RawDisplayHandle::Wayland(display) = window.display_handle().ok()?.as_raw() else {
-        return None;
-    };
-    // SAFETY: `winit` keeps its connection for as long as its loop runs, and the pens are let go of
-    // before that ends (`Pens::close`).
-    let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-    let link = Connection::from_backend(backend);
+    // The pens are let go of before the loop ends (`Pens::close`).
+    let link = compositor::connection_of(window)?;
     match listen(&link) {
         Ok(open) => open,
         Err(error) => {
@@ -259,20 +184,19 @@ fn listen(link: &Connection) -> Result<Option<Waits>, Box<dyn std::error::Error>
 /// Begin the thread.
 fn begin(waits: Waits, wake: &EventLoopProxy<()>) -> std::io::Result<Ear> {
     let Waits { queue, tablets } = waits;
-    let (stop, stopped) = UnixStream::pair()?;
     let (told, reports) = channel();
     let wake = wake.clone();
-    let ear = move || {
-        if let Err(error) = hear(queue, tablets, &stopped, &told, &wake) {
-            log::warn!(target: "desktop", "the desktop tells of no pens anymore: {error}");
+    let tell = move |tablets: &mut Tablets| {
+        if !tablets.reports.is_empty() {
+            for report in tablets.reports.drain(..) {
+                told.send(report)?;
+            }
+            wake.send_event(())?;
         }
+        Ok(())
     };
-    let thread = std::thread::Builder::new().name("pens".to_owned());
-    Ok(Ear {
-        reports,
-        stop: Some(stop),
-        thread: Some(thread.spawn(ear)?),
-    })
+    let thread = compositor::Ear::begin("pens", queue, tablets, tell)?;
+    Ok(Ear { reports, thread })
 }
 
 /// What is heard of the tablets.
