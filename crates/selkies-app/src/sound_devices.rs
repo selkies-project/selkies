@@ -324,9 +324,9 @@ impl Drop for Devices {
 
 impl Found {
     fn watch(&self) {
-        let mut last = None;
+        let (mut last, mut host) = (None, None);
         while !self.done.load(Ordering::Relaxed) {
-            let now = there_now();
+            let now = there_now(&mut host);
             if last.as_ref() != Some(&now) {
                 let [outputs, inputs] = [now[0].len(), now[1].len()];
                 log::debug!(target: "audio", "there are {outputs} outputs and {inputs} microphones");
@@ -342,8 +342,34 @@ impl Found {
     }
 }
 
-fn there_now() -> There {
+/// Whether a host is a connection to a sound server, which is kept from one look to the next: the
+/// library leaves the thread, the memory, and the files of most that are let go of behind.
+fn is_kept(host: &cpal::Host) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        host.id() == cpal::HostId::PulseAudio
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = host;
+        false
+    }
+}
+
+/// The devices there are, by the connection that is `kept` where it still answers. Without one the
+/// system is asked anew each time, as a sound server may have begun.
+fn there_now(kept: &mut Option<cpal::Host>) -> There {
+    if let Some(there) = kept.as_ref().and_then(listed) {
+        return there;
+    }
     let host = cpal::default_host();
+    let there = listed(&host).unwrap_or_default();
+    *kept = is_kept(&host).then_some(host);
+    there
+}
+
+/// The devices of a host, or none where it does not say.
+fn listed(host: &cpal::Host) -> Option<There> {
     let entry = |device: Device| {
         let label = device.to_string();
         let id = device
@@ -353,12 +379,43 @@ fn there_now() -> There {
     };
     let outputs = host.output_devices().map(|all| all.map(entry).collect());
     let inputs = host.input_devices().map(|all| all.map(entry).collect());
-    [outputs.unwrap_or_default(), inputs.unwrap_or_default()]
+    match (outputs, inputs) {
+        (Err(_), Err(_)) => None,
+        (outputs, inputs) => Some([outputs.unwrap_or_default(), inputs.unwrap_or_default()]),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The threads of this process that were begun by the one named here, which bear its name.
+    #[cfg(target_os = "linux")]
+    fn threads_named(name: &str) -> usize {
+        let tasks = std::fs::read_dir("/proc/self/task").expect("its threads");
+        let names = tasks.flatten().map(|task| task.path().join("comm"));
+        let names = names.filter_map(|comm| std::fs::read_to_string(comm).ok());
+        names.filter(|comm| comm.trim_end() == name).count()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a live host audio server"]
+    fn looking_for_devices_leaves_nothing_behind() {
+        let looks = || {
+            let mut host = None;
+            let first = there_now(&mut host);
+            assert!(host.is_some() && !first[0].is_empty(), "{first:?}");
+            for _ in 0..60 {
+                assert_eq!(there_now(&mut host), first);
+            }
+            threads_named("looks")
+        };
+        let thread = std::thread::Builder::new().name("looks".to_owned());
+        let threads = thread.spawn(looks).expect("a thread").join();
+        // Its own, and that of the one connection.
+        assert!(threads.expect("it looked") <= 3);
+    }
 
     /// Devices that open or not, and what was asked of them.
     #[derive(Default)]
