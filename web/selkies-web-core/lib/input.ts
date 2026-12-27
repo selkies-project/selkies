@@ -3506,7 +3506,7 @@ export class Input {
     /**
      * Whether a keydown leaves its text to the keypress events after it: a
      * dead key and the character key that follows it, on Windows and in Blink
-     * on a Linux desktop.
+     * on Linux, ChromeOS included.
      *
      * On Windows, where the two do not combine (`'` then S on a
      * US-International layout, `^` twice) the second key writes both
@@ -3517,7 +3517,10 @@ export class Input {
      *
      * On Linux Blink's keydown names the key's own character as well (`e` for
      * the ê of `^` then E, Chrome 159), and the keypress the one they make. Two
-     * that do not combine arrive as a text input (`_handleTextInput`).
+     * that do not combine arrive as a text input (`_handleTextInput`). ChromeOS
+     * reports the same (`'` then E on its US International layout, Chrome 158),
+     * except that a key writing nothing after a dead key, Enter among them, is
+     * a keydown `Process` that writes nothing, and Enter's keyup never comes.
      *
      * A named key between the two (Shift, an arrow) leaves the wait standing,
      * and a key that writes one character after all is typed all the same; on
@@ -3528,7 +3531,7 @@ export class Input {
      * @returns
      */
     _writesByKeypress(event: KeyboardEvent): boolean {
-        const linux = this._isLinuxBlink() && !/CrOS/.test(navigator.userAgent);
+        const linux = this._isLinuxBlink();
         if (!(browser.isWindows() || linux) || event.isTrusted === false) return false;
         const chord = !event.getModifierState('AltGraph') && (event.ctrlKey || event.altKey || event.metaKey);
         if (linux && chord) return false;
@@ -6643,7 +6646,9 @@ export class Input {
      * Greek Mu. A Ctrl, Alt, or Meta chord names a shortcut, not text, so
      * its key is left as reported; AltGr, which Blink on Linux reports as
      * `AltGraph` without Alt, still types the capital. ChromeOS is left
-     * out: its keyboard has not been measured.
+     * out: there the keydown already reports the capital under Caps Lock
+     * (`É` for the French e-acute key and for AltGr+E on US International,
+     * Chrome 158), so there is nothing to correct.
      */
     _capsLockCapital(event: KeyboardEvent): number | null {
         if (!this._isLinuxBlink() || /CrOS/.test(navigator.userAgent) || event.shiftKey ||
