@@ -224,7 +224,11 @@ mod tests {
         let mut seen = Vec::new();
         let ended = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
-                end = read.read_to_end(&mut seen) => end.is_ok(),
+                // A ping that crosses the close is answered with a reset, which ends it as well.
+                end = read.read_to_end(&mut seen) => end.map_or_else(
+                    |why| why.kind() == std::io::ErrorKind::ConnectionReset,
+                    |_| true,
+                ),
                 () = async {
                     loop {
                         let _ = write.write_all(&[0x89, 0x80, 0, 0, 0, 0]).await;
