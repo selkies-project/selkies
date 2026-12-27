@@ -291,7 +291,7 @@
  "pelorus.agentLooksOnly": "केवल देखता है",
  "pelorus.agentNever": "अभी तक काम नहीं किया",
  "pelorus.agentPause": "रोकें",
- "pelorus.agentRevoke": "रद्द करें",
+ "pelorus.agentRevoke": "कुंजी वापस लें",
  "pelorus.agentWaiting": "जब तक आप डेस्कटॉप इस्तेमाल करते हैं, एजेंट रुका रहता है: {names}",
  "pelorus.agents": "एजेंट",
  "pelorus.agentsGoOn": "उन्हें जारी रखने दें",
