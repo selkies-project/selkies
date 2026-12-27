@@ -1657,7 +1657,8 @@ fn a_refused_picture_brings_no_target() {
 }
 
 /// VCN's rate control has not settled while it has motion to make up for that it coded over the
-/// target (`SETTLED_SHARE`). Motion within the target leaves it settled.
+/// target (`SETTLED_SHARE`). Motion within the target leaves it settled, with a few empty frames due
+/// (`FineRate::repaying`).
 #[test]
 fn a_rate_control_makes_up_for_what_it_coded_over_its_target() {
     let budget = 4000.0 * 125.0 / 30.0;
@@ -1670,13 +1671,17 @@ fn a_rate_control_makes_up_for_what_it_coded_over_its_target() {
                 encode(&mut enc, next, next == 0);
                 next += 1;
             }
-            enc.fine().unwrap().settled_kbps
+            let fine = enc.fine().unwrap();
+            (fine.settled_kbps, fine.repaying)
         };
-        assert_eq!(code(SETTLE_FRAMES, share * budget), settled, "at {share}");
+        let first = code(SETTLE_FRAMES, share * budget);
+        assert_eq!(first, (settled, settled.is_some()), "at {share}");
         // 241 frames at 1.3 of the target are 89 too many at `SETTLED_SHARE` of it.
         let owed = 89 - SETTLED_OVER_FRAMES as u32;
-        assert_eq!(code(owed - 5, 93.0), settled, "at {share}");
-        assert_eq!(code(10, 93.0), Some(4000), "at {share}");
+        assert_eq!(code(owed - 5, 93.0), (settled, false), "at {share}");
+        let nearly = code(10, 93.0);
+        assert_eq!(nearly, (Some(4000), settled.is_none()), "at {share}");
+        assert_eq!(code(20, 93.0), (Some(4000), false), "at {share}");
     }
 }
 

@@ -1221,6 +1221,9 @@ pub struct FineRate {
     /// The target the rate control has settled at, where it refines the picture as far as it can;
     /// `None` while it has not.
     pub settled_kbps: Option<i32>,
+    /// Whether it first makes up for what it took over that target, coding empty frames until it
+    /// refines the picture on.
+    pub repaying: bool,
 }
 
 /// One full-frame encoder session, whichever backend produced it, so the render and delivery

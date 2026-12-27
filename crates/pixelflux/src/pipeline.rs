@@ -101,6 +101,11 @@ pub(crate) const EMPTY_S: f64 = 3.0;
 const SAME_FRAME_SHARE: f64 = 0.125;
 const SAME_FRAME_QUALITY: u32 = 45;
 
+/// `SAME_FRAME_SHARE` for AMD's VCN (`EncoderQuality::fine`), which says no quantizer: it pads the
+/// frames of a still screen it is done with, most of them within 3 % of each other, and those it
+/// still refines one in at a low frame rate can be as close as 6.5 %.
+const SAME_FINE_FRAME_SHARE: f64 = 0.05;
+
 /// The same for a session that holds no quantizer but says the one it codes at or measures its
 /// pictures, which has no refresh to fall back to and ends its cleanup at the paint-over
 /// quantizer or once the picture stops improving: at 2 Mbit/s at 1080p x265's rate control
@@ -608,6 +613,11 @@ const CLEANUP_RATE_MAX: i32 = 4;
 /// the session's rate: on one thread its 1080p frames still take under 23 ms to code.
 const COARSE_RATE_MAX: i32 = 16;
 
+/// What AMD's VCN has to code for a page of text to come to 45 dB, in frames of the finest rate
+/// (`EncoderQuality::fine`): 10 to 13 bits a pixel in H.264 and 3 to 4 in HEVC, whatever the size,
+/// the rate and the frame rate. A low rate takes longer for it than `CONVERGE_S`.
+const FINE_FRAMES: f64 = 45.0;
+
 /// The share of the finest rate (`EncoderQuality::fine`) from which a cleanup is done with its first
 /// small frames: AMD's VCN has taken a page of text to 44 dB by then. Once it has settled it would go
 /// on at a budget a frame, 20 s of all the path carries for 3 dB more.
@@ -776,15 +786,20 @@ pub fn refine_frames(settings: &CaptureSettings) -> i32 {
     (REFINE_S * settings.target_fps.max(1.0)).round() as i32
 }
 
-/// `converge_frames` for the session `encoder` describes (`REFINE_S`), or `refine_frames` where its
-/// frames are coded finer than the path carries (`coded_finer`): they come out small once the
-/// picture is done, and at 500 kbit/s a page of text at 720p takes 20 s to be.
+/// `converge_frames` for the session `encoder` describes (`REFINE_S`), on AMD's VCN at least as many
+/// as `FINE_FRAMES` take at the cleanup's rate, or `refine_frames` where its frames are coded finer
+/// than the path carries (`coded_finer`): they come out small once the picture is done, and at
+/// 500 kbit/s a page of text at 720p takes 20 s to be.
 pub fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
     let silent = encoder.last.is_none() && !encoder.measures;
+    let longest = refine_frames(settings);
     if encoder.holds || (silent && coded_finer(settings, encoder).is_none()) {
-        converge_frames(settings)
+        let least = encoder.fine.map_or(0.0, |fine| {
+            FINE_FRAMES * f64::from(fine.kbps) / f64::from(cleanup_rate(settings))
+        });
+        converge_frames(settings).max(least as i32).min(longest)
     } else {
-        refine_frames(settings)
+        longest
     }
 }
 
@@ -1814,13 +1829,16 @@ fn decide_constant_rate(
     // coarsest, which say nothing of where it stops refining: kvazaar's at 60 fps 0.5 Mbit/s
     // spends 59 budgets on the frame after a scroll and then holds quantizer 51 for a second. One
     // whose coarsest stays over the target is not repaying. One that has yet to settle is waited for
-    // as well.
+    // as well, and so are the empty frames of one that refines on after them (`FineRate::repaying`): at
+    // 8 frames a second it can owe more of them than `STALL_TRIGGERS` leaves it.
     if converges && st.h264_burst_frames_remaining > 0 {
         st.rc_debt = (st.rc_debt + encoder.bytes.unwrap_or(0) as f64 - budget).max(0.0);
     }
     let settling = settling(settings, encoder);
-    let repaying =
-        settling || st.rc_debt > budget && encoder.bytes.is_some_and(|b| (b as f64) < budget);
+    let under = |share: f64| encoder.bytes.is_some_and(|b| (b as f64) < budget * share);
+    let repaying = settling
+        || (st.rc_debt > budget && under(1.0))
+        || (encoder.fine.is_some_and(|fine| fine.repaying) && under(CONVERGED_SHARE));
     if converges && st.h264_burst_frames_remaining > 0 {
         // The quantizer the rate control's frames come to the paint-over quality at.
         let reach_qp = paint_qp.saturating_sub(encoder.finer);
@@ -1864,9 +1882,12 @@ fn decide_constant_rate(
             d.measure = measure;
             let done = if encoder.measures { level } else { reached };
             let bytes = encoder.bytes.unwrap_or(0);
+            let share = encoder
+                .fine
+                .map_or(SAME_FRAME_SHARE, |_| SAME_FINE_FRAME_SHARE);
             st.same_frames = if bytes > 0
                 && !settling
-                && bytes.abs_diff(st.rc_bytes) as f64 <= st.rc_bytes as f64 * SAME_FRAME_SHARE
+                && bytes.abs_diff(st.rc_bytes) as f64 <= st.rc_bytes as f64 * share
             {
                 st.same_frames.saturating_add(1)
             } else {
@@ -3781,6 +3802,7 @@ mod tests {
         let fine = Some(FineRate {
             kbps: 12_000,
             settled_kbps: None,
+            repaying: false,
         });
         assert!(run(&s, true, fine).iter().all(|d| !d.force_idr));
         assert!(run(&turbo, true, fine).iter().any(|d| d.force_idr));
@@ -4820,6 +4842,7 @@ mod tests {
                 fine: Some(FineRate {
                     kbps: FINE,
                     settled_kbps: settled,
+                    repaying: false,
                 }),
             };
             let longest = if plain { CONVERGE_S } else { REFINE_S };
@@ -5876,6 +5899,82 @@ mod tests {
             "{sent} frames, not the {} of REFINE_S",
             (REFINE_S * s.target_fps) as usize
         );
+    }
+
+    /// AMD's VCN says no quantizer and has settled at the cleanup's rate. At a low frame rate it
+    /// refines a still screen in frames of nearly one size, which end nothing, for as long as a page
+    /// of text takes at the rate (`FINE_FRAMES`), nor do the empty ones it first makes up in for what
+    /// it took over its target (`FineRate::repaying`). The frames it pads once it is done end the
+    /// cleanup after `EMPTY_S`, as VCE's do that are further apart (`SAME_FRAME_SHARE`).
+    #[test]
+    fn a_cleanup_lasts_as_long_as_vcn_refines_at_any_frame_rate() {
+        /// Each frame's share of the budget, and whether the rate control makes up for others.
+        type Coded = fn(u16) -> (f64, bool);
+        let nearly: Coded = |i| (1.0 - 0.07 * f64::from(i % 2), false);
+        let padded: Coded = |i| (1.0 - 0.03 * f64::from(i % 2), false);
+        let paused: Coded = |i| match i {
+            40..58 => (0.01, true),
+            _ => (1.0 - 0.07 * f64::from(i % 2), false),
+        };
+        for fps in [5.0, 8.0, 15.0, 30.0, 60.0] {
+            // The seconds a page of 720p takes, whose finest rate is 276 kbps for a frame a second.
+            for (rate, whole) in [
+                (4000, CONVERGE_S),
+                (1000, 12.42),
+                (500, 24.84),
+                (300, REFINE_S),
+            ] {
+                let s = CaptureSettings {
+                    video_bitrate_kbps: rate,
+                    target_fps: fps,
+                    ..hw_settings()
+                };
+                let vcn = Some(FineRate {
+                    kbps: (276.0 * fps) as i32,
+                    settled_kbps: Some(rate),
+                    repaying: false,
+                });
+                for (what, fine, coded, seconds) in [
+                    ("nearly of one size", vcn, nearly, whole),
+                    ("with empty ones between", vcn, paused, whole),
+                    ("padded", vcn, padded, EMPTY_S),
+                    ("VCE's", None, nearly, EMPTY_S),
+                ] {
+                    let mut st = StripeState::default();
+                    let mut encoder = EncoderQuality {
+                        last: None,
+                        bytes: None,
+                        holds: false,
+                        reopens: false,
+                        keys: true,
+                        band: None,
+                        coarse_pass: 0,
+                        measures: false,
+                        psnr: None,
+                        refit: None,
+                        follows_cap: true,
+                        finer: 0,
+                        ends_on_key: false,
+                        fine,
+                    };
+                    decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, encoder);
+                    let sent = (1..=2400u16)
+                        .filter(|&i| {
+                            let (share, repaying) = coded(i);
+                            encoder.bytes = Some((share * frame_budget(rate, fps)) as usize);
+                            encoder.fine = fine.map(|fine| FineRate { repaying, ..fine });
+                            decide_hw_fullframe(&mut st, &s, i, Damage::None, false, false, encoder)
+                                .send
+                        })
+                        .count() as f64;
+                    let frames = (seconds * fps).floor();
+                    assert!(
+                        (frames..=frames + 4.0).contains(&sent),
+                        "{sent} frames of {frames} at {fps} fps and {rate} kbps, {what}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

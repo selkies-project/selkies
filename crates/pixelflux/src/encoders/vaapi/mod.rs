@@ -112,8 +112,8 @@ const SETTLE_FRAMES: u32 = 241;
 const SETTLED_SHARE: f64 = 0.95;
 
 /// The frames' worth over `SETTLED_SHARE` up to which the rate control counts as settled. Motion it
-/// codes within the target and a page that changes leave 12 at the most, and a cleanup waits for those
-/// by itself.
+/// codes within the target and a page that changes leave 12 at the most, which a cleanup waits out
+/// (`FineRate::repaying`).
 const SETTLED_OVER_FRAMES: f64 = 20.0;
 
 /// The bits a pixel a held key frame of a constant rate is given at least (`held_key_bits`):
@@ -2201,10 +2201,10 @@ impl VaapiEncoder {
     }
 
     /// Whether VCN's rate control has settled at the rate it was last told (`SETTLE_FRAMES`) and has
-    /// made up for what it took over it (`SETTLED_SHARE`).
-    fn settled(&self) -> bool {
+    /// made up for what it took over it (`SETTLED_SHARE`), but for `over` frames' worth.
+    fn settled(&self, over: f64) -> bool {
         let budget = f64::from(self.sent_bps) / 8.0 / self.negotiated.fps.fps().max(1.0);
-        let held = f64::from(self.sent_frames) + SETTLED_OVER_FRAMES;
+        let held = f64::from(self.sent_frames) + over;
         self.sent_frames >= SETTLE_FRAMES && self.sent_bytes as f64 <= SETTLED_SHARE * budget * held
     }
 
@@ -2222,12 +2222,12 @@ impl VaapiEncoder {
         }
         let n = &self.negotiated;
         let pixels = f64::from(n.width) * f64::from(n.height);
+        let settled = self.settled(SETTLED_OVER_FRAMES);
         Some(super::FineRate {
             kbps: (share * pixels * n.fps.fps() / 1000.0) as i32,
             // A cleanup's comes from the bytes of its cap, a few bits off.
-            settled_kbps: self
-                .settled()
-                .then(|| (self.sent_bps.saturating_add(500) / 1000) as i32),
+            settled_kbps: settled.then(|| (self.sent_bps.saturating_add(500) / 1000) as i32),
+            repaying: settled && !self.settled(0.0),
         })
     }
 
