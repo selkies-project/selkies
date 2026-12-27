@@ -37,6 +37,9 @@ use super::session::{APPLICATION_PRELOADS, Env};
 /// The host's xkb data, which the server's xkbcommon reads when it is there.
 const HOST_XKB: &str = "/usr/share/X11/xkb";
 
+/// The variable that names the xkb data xkbcommon reads in place of the host's.
+pub const XKB_VAR: &str = "XKB_CONFIG_ROOT";
+
 /// The payload of a release bundle, rooted where the executable's `bin/` sits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
@@ -71,6 +74,12 @@ impl Bundle {
     /// The xkb data the bundle carries.
     pub fn xkb(&self) -> PathBuf {
         self.root.join("share/selkies/xkb")
+    }
+
+    /// The bundle's xkb data where it is the one to read: the host has none (`host_xkb`) and
+    /// [`XKB_VAR`] is not set already (`named`).
+    pub fn xkb_fallback(&self, host_xkb: &Path, named: bool) -> Option<PathBuf> {
+        (!named && !host_xkb.join("rules/evdev").is_file()).then(|| self.xkb())
     }
 
     /// Where the bundled PulseAudio's modules are.
@@ -119,11 +128,8 @@ impl Bundle {
             };
             env.insert("PATH".to_string(), joined);
         }
-        if !host_xkb.join("rules/evdev").is_file() && !env.contains_key("XKB_CONFIG_ROOT") {
-            env.insert(
-                "XKB_CONFIG_ROOT".to_string(),
-                self.xkb().to_string_lossy().into_owned(),
-            );
+        if let Some(xkb) = self.xkb_fallback(host_xkb, env.contains_key(XKB_VAR)) {
+            env.insert(XKB_VAR.to_string(), xkb.to_string_lossy().into_owned());
         }
         for var in APPLICATION_PRELOADS {
             if env.get(var).is_none_or(|v| v.is_empty())
@@ -146,7 +152,7 @@ impl Bundle {
     }
 }
 
-/// The host's xkb data directory, which [`Bundle::session_env`] is given.
+/// The host's xkb data directory, which [`Bundle::xkb_fallback`] is given.
 pub fn host_xkb() -> &'static Path {
     Path::new(HOST_XKB)
 }
@@ -228,6 +234,23 @@ mod tests {
         assert_eq!(
             selkies[pixelflux::XWAYLAND_VAR],
             root.join("libexec/selkies/Xwayland").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn the_bundles_xkb_is_read_only_where_the_host_has_none_and_none_is_named() {
+        let root = tree();
+        let bundle = Bundle::at(&root).unwrap();
+        let (none, host) = (
+            Path::new("/nonexistent/xkb"),
+            root.join("share/selkies/xkb"),
+        );
+        assert_eq!(bundle.xkb_fallback(none, false), Some(bundle.xkb()));
+        assert_eq!(bundle.xkb_fallback(none, true), None, "a named one is kept");
+        assert_eq!(
+            bundle.xkb_fallback(&host, false),
+            None,
+            "the host's own is read"
         );
     }
 
