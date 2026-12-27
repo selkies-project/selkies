@@ -230,7 +230,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "enable_clipboard",
         kind: Kind::Str,
         default: "true",
-        help: "Clipboard policy in every streaming mode: \"true\" (both directions), \"in\" (client-to-server only), \"out\" (server-to-client only), \"false\" (disabled). \"out\" is what stops the page reading the local clipboard at all, which is the read Firefox and Safari raise their paste prompt for; the dashboard's clipboard box still sends.",
+        help: "Clipboard policy in every streaming mode: \"true\" (both directions), \"in\" (client-to-server only), \"out\" (server-to-client only), \"false\" (disabled). \"out\" is what stops the page reading the local clipboard at all, which is the read Firefox and Safari raise their paste prompt for, and nothing a page sends reaches the session, not from the dashboard's clipboard box either.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
