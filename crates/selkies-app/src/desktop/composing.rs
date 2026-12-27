@@ -17,9 +17,11 @@ const LINE: f32 = 24.0;
 
 /// The line a session's text is most likely written on in `window`, in logical pixels, and whether the
 /// session told of it: its `caret` on `stream`, or else where the user last pressed the pointer.
+/// `split` is the bar that is shown apart from the window.
 fn line_in(
     window: &Window,
     stream: &DisplayGeometry,
+    split: Option<(BarEdge, u32)>,
     caret: Option<[f32; 4]>,
     pressed_at: (f32, f32),
 ) -> ([f32; 4], bool) {
@@ -29,15 +31,23 @@ fn line_in(
     };
     let size = surface::size(window).to_logical::<f32>(window.scale_factor());
     (
-        on_picture([x, y, w, h], (size.width, size.height), stream),
+        on_picture([x, y, w, h], (size.width, size.height), stream, split),
         true,
     )
 }
 
-/// Where a caret of `stream` is in a window of `size`, in logical pixels.
-fn on_picture(caret: [f32; 4], size: (f32, f32), stream: &DisplayGeometry) -> [f32; 4] {
+/// Where a caret of `stream` is in a window of `size` that shows it without the bar of `split`, in
+/// logical pixels.
+fn on_picture(
+    caret: [f32; 4],
+    size: (f32, f32),
+    stream: &DisplayGeometry,
+    split: Option<(BarEdge, u32)>,
+) -> [f32; 4] {
     let [x, y, w, h] = caret;
-    let (across, down) = (stream.physical_width, stream.physical_height);
+    let (across, whole) = (stream.physical_width, stream.physical_height);
+    let (top, end) = split_crop_y(split, whole).unwrap_or((0, whole));
+    let (y, down) = (y - top as f32, end - top);
     let picture = ViewportRect::fit_aspect(size.0, size.1, across, down);
     let (sx, sy) = (
         picture.width / across.max(1) as f32,
@@ -126,7 +136,8 @@ impl DesktopApp {
     fn line_beside(&self, sec: &SecondaryWindow) -> Option<([f32; 4], bool)> {
         let stream = self.front.topology.display(&sec.id)?;
         let caret = self.caret_on(&sec.id);
-        Some(line_in(&sec.window, stream, caret, sec.pressed_at))
+        let split = sec.bar_strut.active_split();
+        Some(line_in(&sec.window, stream, split, caret, sec.pressed_at))
     }
 
     /// The session's caret, if it is on `display`.
@@ -155,6 +166,7 @@ impl DesktopApp {
         line_in(
             &p.window,
             self.front.topology.primary(),
+            p.bar_strut.active_split(),
             caret,
             p.pressed_at,
         )
@@ -226,9 +238,13 @@ mod tests {
     fn a_caret_is_found_on_the_picture_within_the_window() {
         let stream = DisplayGeometry::from_physical("display2", 1920, 1080, 1.0);
         // Half the size, with a bar of 60 above and below.
-        let at = on_picture([960.0, 540.0, 2.0, 40.0], (960.0, 660.0), &stream);
+        let at = on_picture([960.0, 540.0, 2.0, 40.0], (960.0, 660.0), &stream, None);
         assert_eq!(at, [480.0, 330.0, 1.0, 20.0]);
-        let thin = on_picture([0.0, 0.0, 0.0, 0.0], (960.0, 540.0), &stream);
+        // A bar of 80 at the top has a window of its own, and the picture begins below it.
+        let split = Some((BarEdge::Top, 80));
+        let at = on_picture([960.0, 580.0, 2.0, 40.0], (1920.0, 1000.0), &stream, split);
+        assert_eq!(at, [960.0, 500.0, 2.0, 40.0]);
+        let thin = on_picture([0.0, 0.0, 0.0, 0.0], (960.0, 540.0), &stream, None);
         assert_eq!(
             thin,
             [0.0, 0.0, 1.0, LINE / 3.0],

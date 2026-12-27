@@ -860,6 +860,11 @@ impl DesktopApp {
                 );
                 let slop_px = (SEAMLESS_RESIZE_SLOP_LOGICAL * scale).ceil() as i32;
                 inflate_click_rects(&mut rects, slop_px, size.width, size.height);
+                // Windows shows nothing of the window outside of these.
+                if let Some((_, [x, y, w, h])) = &sec.unfinished {
+                    let px = |at: f32| at.ceil() as i32;
+                    rects.push((x.floor() as i32, y.floor() as i32, px(*w) + 1, px(*h) + 1));
+                }
                 if sec.chrome.enabled {
                     let chrome_h = if sec.chrome.visible {
                         (36.0 * scale).ceil() as i32
