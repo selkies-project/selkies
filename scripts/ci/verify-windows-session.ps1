@@ -5,7 +5,7 @@
 # Prove the server on a desktop of Windows, with two people at one machine: the
 # one signed in at its screen, whose desktop is streamed, and an ordinary user in
 # a session of their own over Remote Desktop, so that each has a pointer, a
-# keyboard, and a clipboard. Remote Desktop itself carries no copies here.
+# keyboard, and a clipboard. What carries copies over Remote Desktop itself is ended.
 #
 #   - The ordinary user starts the downloaded program from Explorer, types a
 #     password, and has the page until they close the window.
@@ -169,10 +169,9 @@ function Open-Seat {
     & net.exe user $friend $secret /add | Out-Null
     & net.exe localgroup 'Remote Desktop Users' $friend /add | Out-Null
     & icacls.exe $room /grant "${friend}:(OI)(CI)M" | Out-Null
-    # A sign-in without questions, and no way for a copy but the one that is tried
+    # A sign-in without questions
     Set-Number 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' DisablePrivacyExperience 1
     Set-Number 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' EnableFirstLogonAnimation 0
-    Set-Number 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' fDisableClip 1
     Set-Number 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0
     # A Windows for servers lets nobody but administrators install anything; Windows 11 does
     Set-Number 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer' DisableMSI 0
@@ -322,12 +321,21 @@ if ($seat -and -not $client) {
     Write-Host "::warning::no installer of the native client is there, so no session of it was tried"
 }
 if ($seat -and $client -and $pin) {
-    $streams = $false
-    Invoke-Part 'An ordinary user installs the native client, and sees the desktop' {
+    $apart = $false
+    Invoke-Part 'The two sessions have a clipboard each, while no client runs' {
+        # rdpclip takes copies over Remote Desktop, and nothing starts it again
+        Invoke-Seat @'
+$session = (Get-Process -Id $PID).SessionId
+Get-Process rdpclip -ErrorAction Ignore | Where-Object SessionId -eq $session | Stop-Process -Force -PassThru | ForEach-Object { "ended $($_.Name)" }
+'@
         Set-Clipboard 'stays here'
         Start-Sleep 2
         $held = Invoke-Seat 'Get-Clipboard'
-        Assert ($held -cne 'stays here') 'the two sessions have a clipboard each'
+        Assert ($held -cne 'stays here') "a copy at the screen does not reach the other session, which holds '$held'"
+        $script:apart = $true
+    }
+    $streams = $false
+    Invoke-Part 'An ordinary user installs the native client, and sees the desktop' {
         Invoke-Seat @'
 $run = Start-Process msiexec.exe "/i `"$room\client.msi`" /qn /l*v `"$room\client-install.log`"" -Wait -PassThru
 Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) for $env:USERNAME, who is no administrator"
@@ -369,7 +377,8 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
             Assert-Typed 'a5+51 a5+45 c0 5a' "@$([char]0x20ac)$([char]0xf6)z" 'AltGr+Q, AltGr+E, and two letters'
             Get-Seen 'client-after' | Out-Null
         }
-        Invoke-Part 'A copy comes and goes' {
+        # Without the first part, a copy may have come another way
+        if ($apart) { Invoke-Part 'A copy comes and goes' {
             $came = "came $([char]0xfc)ber"
             Set-Clipboard $came
             Invoke-Seat "Wait-For 'the desktop''s copy' 15 { (Get-Clipboard) -ceq '$came' } | Out-Null"
@@ -378,7 +387,7 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
             Invoke-Seat "Set-Clipboard '$went'"
             Wait-For "the client's copy" 15 { (Get-Clipboard) -ceq $went } | Out-Null
             "ok: the client's copy goes: $went"
-        }
+        } }
         Invoke-Part 'Both rest while the desktop stands still' {
             $server = Get-Process selkies | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId | Select-Object -First 1
             $watch = [Diagnostics.Stopwatch]::StartNew()
