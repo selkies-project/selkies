@@ -11,7 +11,7 @@
 #   - text typed at the client arrives,
 #   - on Android, a word tapped on the system's keyboard, which composes it, arrives, and an
 #     application of the desktop is given the file its user picks in the system's own picker, and
-#     saves one where they say.
+#     saves one where they say. What the desktop prints comes into the phone's downloads.
 # Each is said by itself, and the script fails if any is missing that is not named as pending.
 #
 # Where the client runs:
@@ -32,8 +32,8 @@
 #   SELKIES_SESSION_DISPLAYS  the numbers of the two X servers ("91 92")
 #   SELKIES_SESSION_PORT      the server's port (18480)
 #   SELKIES_SESSION_PENDING   what the client cannot do there yet, of "tap", "text", "away",
-#                             "copies", "keyboard", "full", "link", "camera", "files", and "over": tried
-#                             all the same, and a warning where it fails
+#                             "copies", "keyboard", "full", "link", "camera", "files", "over", and
+#                             "downloads": tried all the same, and a warning where it fails
 set -eu
 
 SERVER="${1:?usage: verify-client-session.sh <server program> <folder> android|x11 [<program>]}"
@@ -65,7 +65,7 @@ end() {
     [ -z "${volume}" ] || hdiutil detach -quiet -force "${volume}" || true
 }
 
-# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", "link", "camera", "files", and "over", failed, and with what: $2
+# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", "link", "camera", "files", "over", and "downloads", failed, and with what: $2
 fail() {
     case " ${SELKIES_SESSION_PENDING:-} " in
         *" $1 "*) echo "::warning::pending: $2" ;;
@@ -629,6 +629,55 @@ if [ "${WHERE}" = android ]; then
     else
         fail over "saved over a longer file, '${to}' (${code:-no answer}) came to the phone as: '$(echo "${got}" | cat -v)'"
     fi
+
+    # Downloads: a document printed on the desktop is offered, and kept in the phone's own folder
+    queue="$(sed -n 's/.*Print queue Selkies listening on \([^,]*\),.*/\1/p' "${OUT}/server.log" | tail -n 1)"
+    spool="$(sed -n 's/.*Print queue Selkies .* spooling to \([^,]*\),.*/\1/p' "${OUT}/server.log" | tail -n 1)"
+    # Prints $1, a text, as "Bericht", takes it, and waits until the phone's file $2 is it
+    prints() {
+        printf '%%PDF-1.4\n%% %s\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%%%EOF\n' \
+            "$1" > "${OUT}/printed.pdf"
+        CUPS_SERVER="${queue}" lp -d Selkies -t Bericht "${OUT}/printed.pdf" > /dev/null || return 1
+        button=
+        for _ in $(seq 10); do
+            sleep 2
+            look "${OUT}/printed-prompt"
+            button="$("${HERE}/client-picture.sh" button "${OUT}/printed-prompt.raw")"
+            [ -z "${button}" ] || break
+        done
+        # The queue writes the document anew, and the spool has it until it is taken
+        cp "${spool}/Bericht.pdf" "${OUT}/printed.pdf" || return 1
+        # shellcheck disable=SC2086  # the two numbers, one word each
+        [ -z "${button}" ] || tap ${button}
+        for _ in $(seq 10); do
+            sleep 2
+            adb pull "/sdcard/Download/$2" "${OUT}/printed.got" > /dev/null 2>&1 || continue
+            ! cmp -s "${OUT}/printed.pdf" "${OUT}/printed.got" || return 0
+        done
+        return 1
+    }
+    if [ -n "${queue}" ] && prints one Bericht.pdf; then
+        echo "ok: what the desktop prints is in the phone's downloads, whole"
+        look "${OUT}/printed"
+        front="$(adb shell dumpsys activity activities | sed -n 's/.*topResumedActivity=.* \([^ ]*\/[^ ]*\) .*/\1/p' | head -n 1)"
+        case "${front}" in
+            '' | org.selkies.client/*) fail downloads "no other program shows the document; in front is: ${front:-nobody}" ;;
+            *) echo "ok: another program shows it: ${front}" ;;
+        esac
+        back
+        cp "${OUT}/printed.pdf" "${OUT}/printed.first"
+        if prints two 'Bericht (1).pdf' && adb pull /sdcard/Download/Bericht.pdf "${OUT}/printed.got" > /dev/null &&
+            cmp "${OUT}/printed.first" "${OUT}/printed.got"; then
+            echo "ok: a second one of the same name lies beside the first"
+        else
+            fail downloads "a second document of the same name did not come beside the first"
+        fi
+    else
+        fail downloads "what the desktop printed did not come into the phone's downloads"
+    fi
+    here="$(adb shell ls /sdcard/Download | tr -d '\r')"
+    echo "the phone's downloads:" "${here}"
+    ! echo "${here}" | grep -q 'selkies-part' || fail downloads "a part of a download was left behind"
     adb logcat -d | grep -iE 'Picked|picker|no file can be picked|documentsui.*(Exception|Error)' | tail -n 20 || true
 fi
 if [ -n "${failed}" ]; then
