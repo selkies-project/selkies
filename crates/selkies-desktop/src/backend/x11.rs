@@ -2872,6 +2872,9 @@ mod tests {
 
         set_resources(120, 24);
         let mut backend = X11Backend::connect_display(Some(&display)).expect("backend connect");
+        // The server takes two connections' requests in no fixed order: it has to have answered the
+        // backend before `ctrl` names one of its windows.
+        backend.conn.sync().expect("sync");
         assert_eq!(backend.scale, 1);
         assert_eq!(backend.cursor_arrow, None);
         let Some(initial_hand) = backend.cursor_hand else {
@@ -2914,7 +2917,7 @@ mod tests {
         // When pointer_shape is active, the hand cursor is applied.
         backend.pointer_shape = true;
         backend.apply_cursor();
-        let _ = backend.conn.flush();
+        backend.conn.sync().expect("sync");
         let (hand_serial_24, width_hand_24, _) = cursor_at(backend.panel.window, 100, 10);
         assert_ne!(hand_serial_24, root_serial);
 
@@ -2929,7 +2932,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = backend.conn.flush();
+        backend.conn.sync().expect("sync");
         assert_eq!(backend.scale, 1);
         assert_eq!(backend.cursor_arrow, None);
         assert_ne!(backend.cursor_hand, Some(initial_hand));
@@ -2955,6 +2958,7 @@ mod tests {
             icon_name: "folder",
             icon: None,
         });
+        backend.conn.sync().expect("sync");
         let (desktop_serial_after, _, _) = cursor_at(backend.desktop.window, 200, 200);
         let (win_serial, _, _) = cursor_at(backend.windows[0].surface.window, 50, 50);
         assert_eq!(desktop_serial_after, root_serial);
