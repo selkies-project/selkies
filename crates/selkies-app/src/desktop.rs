@@ -734,6 +734,7 @@ impl DesktopApp {
                 self.pre_seamless_maximized = p.window.is_maximized();
                 surface::see_through(&p.window, true);
                 p.chrome.set_in_session(false);
+                p.chrome.overlay = true;
                 p.last_active_split = None;
                 p.last_bar_strip = None;
                 #[cfg(target_os = "macos")]
@@ -769,6 +770,7 @@ impl DesktopApp {
                 surface::see_through(&p.window, false);
                 p.last_active_split = None;
                 p.last_bar_strip = None;
+                p.chrome.overlay = false;
                 p.chrome.set_in_session(streaming);
                 if !self.pre_seamless_maximized && p.window.is_maximized() {
                     p.window.set_maximized(false);
@@ -894,6 +896,12 @@ impl DesktopApp {
                     let pw = ((f64::from(w) + pad * 2.0) * scale).ceil() as i32;
                     let ph = ((f64::from(h) + pad * 2.0) * scale).ceil() as i32;
                     rects.push((px, py, pw, ph));
+                }
+                if let Some([x, y, w, h]) =
+                    p.chrome.camera_rect((f64::from(size.width) / scale) as f32)
+                {
+                    let px = |logical: f32| (f64::from(logical) * scale).round() as i32;
+                    rects.push((px(x), px(y), px(w), px(h)));
                 }
                 // Keep the top hover chrome trigger/bar clickable only when chrome is enabled.
                 if p.chrome.enabled {

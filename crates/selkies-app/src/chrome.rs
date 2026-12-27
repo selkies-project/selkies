@@ -157,6 +157,8 @@ pub struct ChromeState {
     pub dragging: bool,
     /// Whether the session has the user's camera.
     pub camera: bool,
+    /// Whether the window lies over the desktop in seamless mode, without a bar of its own.
+    pub overlay: bool,
     last_title_click: Option<(Instant, f32, f32)>,
     /// Where the bar was pressed, while it is held and the window has not moved.
     held_at: Option<(f32, f32)>,
@@ -185,6 +187,7 @@ impl ChromeState {
             grabbed: false,
             dragging: false,
             camera: false,
+            overlay: false,
             last_title_click: None,
             held_at: None,
         }
@@ -221,7 +224,7 @@ impl ChromeState {
 
         if !self.enabled || !x.is_finite() || !y.is_finite() || win_w <= 0.0 {
             self.visible = false;
-            self.hovered_button = None;
+            self.hovered_button = self.camera_at(x, y, win_w);
             return prev_visible != self.visible || prev_hover != self.hovered_button;
         }
 
