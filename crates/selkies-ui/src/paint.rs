@@ -9,6 +9,8 @@
 //! agent audits is what is on the screen. A position inside a node is given from the side its
 //! language starts from ([`Painter::cut`]).
 
+use std::collections::HashMap;
+
 use crate::draw::{Canvas, TextAlign};
 use crate::font::{self, Face};
 use crate::icons::ui as icon;
@@ -493,13 +495,7 @@ impl Painter<'_> {
                     Prose::Body | Prose::Console => p.text_secondary,
                     Prose::Alarm => look.legible(p.danger, self.under()),
                 };
-                let words = lines(
-                    face,
-                    size,
-                    &node.name,
-                    rect[2],
-                    if *prose == Prose::Console { 1 } else { 8 },
-                );
+                let words = lines(face, size, &node.name, rect[2], prose.lines());
                 self.paragraph(rect, size, face, ink, &words);
             }
             What::Figure { value, bad } => {
@@ -1506,12 +1502,15 @@ pub fn note_turns(before: &Scene, after: &Scene, motion: &mut UiMotion) {
         What::Switch { on } | What::Chip { on, .. } | What::Pick { on, .. } => Some(on),
         _ => None,
     };
+    let was: HashMap<&str, bool> = before
+        .items()
+        .filter_map(|item| Some((item.node.id.as_str(), on(&item.node)?)))
+        .collect();
     for item in after.items() {
         let Some(now) = on(&item.node) else { continue };
-        if before
-            .find(&item.node.id)
-            .and_then(|old| on(&old.node))
-            .is_some_and(|was| was != now)
+        if was
+            .get(item.node.id.as_str())
+            .is_some_and(|was| *was != now)
         {
             motion.set_toggle_target(&item.node.id, now);
         }
