@@ -713,9 +713,6 @@ pub struct FrontController {
     pub painter: Arc<Painter>,
     /// What takes the sound of the session.
     pub ear: Ear,
-    /// This device has nothing to play sound on, so that a server is not asked for samples that are
-    /// not coded, which take ten times the rate.
-    pub is_deaf: bool,
     /// Whether the interface was open when it was last told of the session.
     interface_open: bool,
     /// The page of the server's assistant, where it has one a browser can open.
@@ -1054,7 +1051,6 @@ impl FrontController {
             next_session_id: 1,
             painter,
             ear: Ear::default(),
-            is_deaf: false,
             settling: None,
             saves: BTreeMap::new(),
         })
@@ -1772,8 +1768,6 @@ impl FrontController {
         let (update_tx, update_rx) = tells::channel::<SessionUpdate>(512, &self.painter);
         let latest_video: LatestPicture = Arc::new(Mutex::new(None));
 
-        // Of every display's connection, as the server sends them only where each says so.
-        config.plays_pcm = !self.is_deaf;
         let session_config = config.clone();
         let own_tx = update_tx.clone();
         self.ear.reset();

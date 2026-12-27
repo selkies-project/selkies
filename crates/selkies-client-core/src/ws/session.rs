@@ -11,8 +11,8 @@
 //! `/websockets` or `/ws`), attaches Basic or Token authentication credentials, configures
 //! `rustls` through [`crate::tls::build_rustls_client_config`] for `wss://` endpoints,
 //! negotiates Selkies wire capabilities (`_gz,1`, `_ping,1`, `_frag,1`, `_stillparts,1`,
-//! `_still,1`, `_pad,1`, `_audio,red`), sends the initial `SETTINGS,{...}` handshake payload followed by `START_VIDEO` and
-//! `START_AUDIO`, and spawns bounded background reader and writer tasks.
+//! `_still,1`, `_pad,1`, `_audio,red,pcm`), sends the initial `SETTINGS,{...}` handshake payload followed by
+//! `START_VIDEO` and `START_AUDIO`, and spawns bounded background reader and writer tasks.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -222,14 +222,10 @@ pub fn build_initial_settings(config: &ClientConfig) -> Map<String, Value> {
     map
 }
 
-/// What the server is told of the sound the client takes beside plain Opus.
-const fn sound_taken(config: &ClientConfig) -> &'static str {
-    if config.plays_pcm {
-        "_audio,red,pcm"
-    } else {
-        "_audio,red"
-    }
-}
+/// The sound the client takes beside plain Opus, all of which [`crate::audio::Ear`] plays. Every
+/// connection says so, a second display's too: one that does not keeps everybody in the session
+/// from raw samples.
+const SOUND_TAKEN: &str = "_audio,red,pcm";
 
 /// Outbound command sent from callers and the reader task to the dedicated WebSocket writer task.
 #[derive(Debug)]
@@ -528,7 +524,7 @@ impl WsTransport {
             "_stillparts,1",
             "_still,1",
             "_pad,1",
-            sound_taken(config),
+            SOUND_TAKEN,
         ] {
             ws_sink
                 .send(Message::text(cap))
@@ -1770,14 +1766,6 @@ mod tests {
     }
 
     #[test]
-    fn samples_are_asked_for_only_by_a_client_that_plays_them() {
-        let mut config = ClientConfig::new("http://localhost:3001");
-        assert_eq!(sound_taken(&config), "_audio,red");
-        config.plays_pcm = true;
-        assert_eq!(sound_taken(&config), "_audio,red,pcm");
-    }
-
-    #[test]
     fn build_initial_settings_populates_all_config_fields() {
         let mut cfg = ClientConfig::new("https://localhost:3001");
         cfg.display_id = "display2".to_owned();
@@ -2166,7 +2154,7 @@ mod tests {
                 "_stillparts,1",
                 "_still,1",
                 "_pad,1",
-                "_audio,red"
+                "_audio,red,pcm"
             ]
         );
         assert!(server_seen[7].starts_with("SETTINGS,{"));

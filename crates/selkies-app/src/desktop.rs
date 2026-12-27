@@ -2171,7 +2171,6 @@ impl DesktopApp {
         let in_session = self.front.has_active_session();
         let known = &mut self.front.ui.state.audio_devices;
         if self.audio.tend(in_session, known, now) {
-            self.front.is_deaf = known.outputs.is_empty();
             self.front.ui.mark_dirty();
         }
         if let Some(why) = self.audio.take_silence() {

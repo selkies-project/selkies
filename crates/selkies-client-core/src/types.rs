@@ -371,11 +371,6 @@ pub struct ClientConfig {
     /// Runtime TLS verification policy (skipped during JSON serialization).
     #[serde(skip)]
     pub tls_policy: TlsPolicy,
-    /// Whether the client plays samples that are not coded, which the server is told before
-    /// anything else of the sound. It sends them only while every connection says so, that of a
-    /// second display too.
-    #[serde(skip)]
-    pub plays_pcm: bool,
 }
 
 fn default_display_id() -> String {
@@ -434,7 +429,6 @@ impl ClientConfig {
             video_bitrate_kbps: None,
             tls_fingerprint: None,
             tls_policy: TlsPolicy::SystemRoots,
-            plays_pcm: false,
         }
     }
 
