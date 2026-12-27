@@ -64,6 +64,10 @@ const SHOWN: usize = 256 * 1024;
 /// The text on the clipboard of the system, for a paste into the client's own fields.
 #[must_use]
 pub fn read_text_once() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(link) = crate::clipboard_wayland::link() {
+        return link.text().ok().filter(|text| !text.is_empty());
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
     {
         Clipboard::new().ok()?.get_text().ok()
@@ -80,6 +84,10 @@ pub fn read_text_once() -> Option<String> {
 
 /// Puts `text` on the clipboard of the system, or says why it is not there.
 pub fn write_text_once(text: String) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(link) = crate::clipboard_wayland::link() {
+        return link.put_text(&text);
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
     {
         Clipboard::new()
@@ -702,6 +710,10 @@ impl ClipboardBridge {
     /// The bridge to this device's clipboard, where it has one within reach.
     #[must_use]
     pub fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        if crate::clipboard_wayland::link().is_some() {
+            return Self::over(crate::clipboard_wayland::Device::open);
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
         {
             Self::over(crate::clipboard_local::Device::open)

@@ -423,7 +423,7 @@ impl System {
 
 /// Markup, which some programs hand over in UTF-16 with the mark of its byte order, and some with a
 /// zero at its end.
-fn markup(bytes: &[u8]) -> String {
+pub fn markup(bytes: &[u8]) -> String {
     let text = if let Some(wide) = bytes.strip_prefix(&[0xff, 0xfe]) {
         let units = wide.as_chunks::<2>().0.iter();
         let units: Vec<u16> = units.map(|pair| u16::from_le_bytes(*pair)).collect();

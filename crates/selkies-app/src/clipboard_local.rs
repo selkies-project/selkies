@@ -146,7 +146,7 @@ fn left_alone(put: Set<'_>) -> Set<'_> {
 }
 
 /// Whether markup has text to show, outside its head, its styles, its scripts, and its comments.
-fn shows_text(html: &str) -> bool {
+pub fn shows_text(html: &str) -> bool {
     // The same length, so that a place in one is that place in the other.
     let html = html.to_ascii_lowercase();
     let mut rest = html.as_str();

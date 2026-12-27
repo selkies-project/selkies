@@ -38,6 +38,8 @@ pub mod clipboard_io;
 pub mod clipboard_local;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod clipboard_phone;
+#[cfg(target_os = "linux")]
+mod clipboard_wayland;
 #[cfg(all(
     unix,
     not(any(target_os = "android", target_os = "ios", target_os = "macos"))
