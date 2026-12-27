@@ -785,6 +785,8 @@ pub struct FrontController {
     settling: Option<Asked>,
     /// Where the files of accepted save dialogs go, by the dialogs' names.
     saves: BTreeMap<String, PickedFile>,
+    /// The dialogs of this session that its user picks for just now.
+    picking: BTreeSet<String>,
     downloads: Underway,
     uploads: Underway,
     /// Whether the agents are paused or stopped.
@@ -1103,6 +1105,7 @@ impl FrontController {
             ear: Ear::default(),
             settling: None,
             saves: BTreeMap::new(),
+            picking: BTreeSet::new(),
             downloads: Underway::new(),
             uploads: Underway::new(),
             agents_held: false,
@@ -2071,6 +2074,9 @@ impl FrontController {
         self.end_capture();
         self.end_midi();
         self.end_cover();
+        self.ui.state.forget_session();
+        self.picking.clear();
+        self.saves.clear();
         self.pending_actions
             .push(WindowAction::UpdateWindowTitle(self.stream_title.clone()));
     }
@@ -2413,9 +2419,10 @@ impl FrontController {
                 self.ui.mark_dirty();
                 match asked {
                     Some(asked) if answer == "device" => {
+                        self.picking.insert(id);
                         self.pending_actions.push(WindowAction::PickFor(asked));
                     }
-                    _ => self.answer_dialog(&id, Vec::new()),
+                    _ => self.hand_over(id, Vec::new()),
                 }
             }
             UiCommand::AnswerFromSession { id, at, name } => {
@@ -2776,9 +2783,15 @@ impl FrontController {
         });
     }
 
-    /// Hands an application's open dialog the files picked for it, or cancels it with none.
-    pub fn answer_dialog(&self, id: &str, picked: Vec<PickedFile>) {
-        let id = id.to_owned();
+    /// Hands an application's open dialog the files picked for it, or cancels it with none. Files
+    /// picked for a session that is over by now go to no other.
+    pub fn answer_dialog(&mut self, id: String, picked: Vec<PickedFile>) {
+        if self.picking.remove(&id) {
+            self.hand_over(id, picked);
+        }
+    }
+
+    fn hand_over(&self, id: String, picked: Vec<PickedFile>) {
         let Some(tx) = self.session.as_ref().map(|one| one.update_tx.clone()) else {
             return;
         };
@@ -2791,7 +2804,10 @@ impl FrontController {
     }
 
     /// Lets an application save, for its file to be put at `to` once it is written.
-    pub fn accept_save(&self, id: String, to: PickedFile) {
+    pub fn accept_save(&mut self, id: String, to: PickedFile) {
+        if !self.picking.remove(&id) {
+            return;
+        }
         self.with_http(|http| async move {
             Some(match sent::answer(&http, &id, "save").await {
                 Ok(()) => SessionUpdate::SaveChosen { id, to },
@@ -5981,6 +5997,64 @@ mod tests {
                 return request;
             }
         }
+    }
+
+    #[test]
+    fn what_a_server_said_and_asked_ends_with_its_session() {
+        let mut desk = heard::tests::Desk::new("left-over");
+        let front = &mut desk.front;
+        let id = |n: usize| format!("{n:032x}");
+        let ask =
+            |n: usize| json!({"type": "file_dialog", "event": "ask", "mode": "open", "id": id(n)});
+        for n in 0..3 {
+            front.hear(&ask(n));
+        }
+        front.execute_ui_command(UiCommand::AnswerFilePrompt {
+            id: id(0),
+            answer: "device".to_owned(),
+        });
+        front.saves.insert(id(9), PathBuf::from("a.txt").into());
+        front.hear(
+            &json!({"type": "media_player", "title": "A", "state": "playing",
+            "players": [{"id": "p", "name": "P"}]}),
+        );
+        front.hear(&json!({"type": "stream_info", "info": {"encoder": "A"}}));
+        front.apply_apps_state_json(r#"{"installed": ["a"], "jobs": [{"id": 1, "app": "a"}]}"#);
+        front
+            .ui
+            .state
+            .register_app_icon("firefox", 1, 1, vec![0; 4]);
+        "a secret of A".clone_into(&mut front.ui.state.clipboard.text);
+        "folder/of/A".clone_into(&mut front.ui.state.files.cwd);
+        front.ui.state.poor_connection = true;
+
+        assert!(front.ui.state.media_player.is_some() && front.ui.state.file_prompts.len() == 2);
+
+        let (address, asked) = asked_server();
+        front.connect_direct(ClientConfig::new(address));
+        let state = &front.ui.state;
+        assert!(state.file_prompts.is_empty() && front.saves.is_empty());
+        assert!(state.media_player.is_none() && state.media_players.is_empty());
+        assert_eq!(state.stream_info.encoder_name, "");
+        assert!(state.apps.entries.is_empty() && state.apps.jobs.is_empty());
+        assert!(state.icon_textures.by_app.is_empty());
+        assert_eq!(state.clipboard.text, "");
+        assert_eq!(state.files.cwd, "");
+        assert!(!state.poor_connection);
+
+        // The files that were being picked for the last server's dialog go to no other.
+        let own = std::env::temp_dir().join(format!("selkies-picked-{}", std::process::id()));
+        std::fs::write(&own, "mine").expect("a file");
+        front.answer_dialog(id(0), vec![own.clone().into()]);
+        front.hear(&ask(1));
+        front.execute_ui_command(UiCommand::AnswerFilePrompt {
+            id: id(1),
+            answer: "device".to_owned(),
+        });
+        front.answer_dialog(id(1), vec![own.clone().into()]);
+        let request = asked_for(&asked, "/api/file-dialog/");
+        assert!(request.contains(&id(1)), "{request}");
+        let _ = std::fs::remove_file(own);
     }
 
     #[test]

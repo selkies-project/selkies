@@ -503,7 +503,7 @@ impl DesktopApp {
                 Wanted::Dialog(asked) if asked.save && !picked.is_empty() => {
                     self.front.accept_save(asked.id, picked.swap_remove(0));
                 }
-                Wanted::Dialog(asked) => self.front.answer_dialog(&asked.id, picked),
+                Wanted::Dialog(asked) => self.front.answer_dialog(asked.id, picked),
             }
         }
     }
