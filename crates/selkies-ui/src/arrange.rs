@@ -317,7 +317,11 @@ impl Stage<'_> {
                     .collect();
                 let rows = Rows {
                     head: vec![self.header(Vec::new()), Node::group("tools", small)],
-                    body: self.view(true),
+                    body: self
+                        .soft_keys()
+                        .into_iter()
+                        .chain(self.view(true))
+                        .collect(),
                     foot: vec![self.tabs()],
                 };
                 vec![self.panel("sheet", "body", Ground::Panel, room, Keep::Bottom, rows)]
@@ -366,6 +370,7 @@ impl Stage<'_> {
             }
             UiShellId::Vector01 | UiShellId::Pulse if w < self.px(WINGS) => {
                 let mut body = vec![tools()];
+                body.extend(self.soft_keys());
                 body.extend(
                     self.streams()
                         .filter(|_| View::current(state) != View::Stats),
@@ -485,6 +490,7 @@ impl Stage<'_> {
             .streams()
             .into_iter()
             .chain([Node::group("tools", quick::tools(state))])
+            .chain(quick::soft_keys(state))
             .chain(quick::reach(state));
         // Nothing is on the screen twice.
         let leave = [Node::group("leave", panels::leaving(state))];
@@ -522,6 +528,13 @@ impl Stage<'_> {
         ];
         parts.extend(foot);
         parts
+    }
+
+    /// The keys a phone lacks, over the view the interface opens with. They would be in the way of the
+    /// others.
+    fn soft_keys(&self) -> Option<Node> {
+        let opens = View::current(self.state) == View::Video;
+        quick::soft_keys(self.state).filter(|_| opens)
     }
 
     /// The buttons of a gamepad that move through the interface, while one does.

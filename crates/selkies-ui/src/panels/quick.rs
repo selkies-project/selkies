@@ -183,10 +183,7 @@ pub fn overview(state: &UiState) -> Vec<Node> {
     }
     let mut out = vec![first];
     if state.snapshot.role != SessionRole::Viewer {
-        // The keys a phone lacks are what it is opened for most.
-        if state.device.touch {
-            out.extend(make.tools("keys", "keyPalette.title"));
-        }
+        out.extend(soft_keys(state));
         out.extend(make.tools("displays", "sections.screen.displaySwitcherTitle"));
         out.extend(make.tools("midi", "topMenu.midi"));
         out.extend(stream::presets(&make));
@@ -203,6 +200,13 @@ pub fn overview(state: &UiState) -> Vec<Node> {
         session::appearance(&make),
     ));
     out
+}
+
+/// The keys a phone lacks, which are what the interface is opened for most on one.
+pub fn soft_keys(state: &UiState) -> Option<Node> {
+    let types = state.device.touch && state.snapshot.role != SessionRole::Viewer;
+    let keys = types.then(|| Make::new(state).tools("keys", "keyPalette.title"));
+    keys.flatten()
 }
 
 /// What Pulse keeps beside its panels: the volume and the figures over the stream.

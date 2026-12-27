@@ -1196,3 +1196,37 @@ fn the_buttons_of_a_gamepad_are_named_while_one_moves_the_interface() {
         }
     }
 }
+
+#[test]
+fn a_phone_has_the_keys_it_lacks_where_the_interface_opens() {
+    let hold = PageTool {
+        card: "keys".to_owned(),
+        id: "hold:ControlLeft".to_owned(),
+        name: "Ctrl".to_owned(),
+        on: Some(false),
+        own: false,
+    };
+    let phone = ViewportPreset::MobilePortrait.metrics();
+    let there = |ui: &SelkiesUi| {
+        let keys = ui.scene().items();
+        keys.filter(|item| item.node.id == "tool:hold:ControlLeft")
+            .count()
+    };
+    for look in LOOKS {
+        let mut ui = open(look, phone);
+        ui.state.drawer_open = false;
+        ui.state.page_tools = vec![hold.clone()];
+        ui.rebuild();
+        assert_eq!(there(&ui), 1, "{look}");
+        ui.state.snapshot.role = SessionRole::Viewer;
+        ui.rebuild();
+        assert_eq!(there(&ui), 0, "{look}: a viewer types nothing");
+        for view in 0..View::ALL.len() {
+            let mut ui = open_at(look, phone, view);
+            ui.state.page_tools = vec![hold.clone()];
+            ui.rebuild();
+            assert!(there(&ui) < 2, "{look}: once on the screen");
+            assert!(ui.inspect().lints().is_empty(), "{look} {view}");
+        }
+    }
+}
