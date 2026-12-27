@@ -349,27 +349,18 @@ impl MonitorTopology {
         {
             return None;
         }
-        let norm_x = ((f64::from(local_x) - f64::from(viewport.origin_x))
-            / f64::from(viewport.width))
-        .clamp(0.0, 1.0);
-        let norm_y = ((f64::from(local_y) - f64::from(viewport.origin_y))
-            / f64::from(viewport.height))
-        .clamp(0.0, 1.0);
-
-        let max_x = f64::from(display.physical_width.saturating_sub(1));
-        let max_y = f64::from(display.physical_height.saturating_sub(1));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "stream coordinates are clamped to 0..=max_x where physical_width <= 16384"
-        )]
-        let stream_x = (norm_x * max_x).round() as i32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "stream coordinates are clamped to 0..=max_y where physical_height <= 16384"
-        )]
-        let stream_y = (norm_y * max_y).round() as i32;
-
-        Some(RemotePoint { stream_x, stream_y })
+        let along =
+            |at: f32, origin: f32, side: f32| (f64::from(at) - f64::from(origin)) / f64::from(side);
+        Some(RemotePoint {
+            stream_x: pixel_at(
+                along(local_x, viewport.origin_x, viewport.width),
+                display.physical_width,
+            ),
+            stream_y: pixel_at(
+                along(local_y, viewport.origin_y, viewport.height),
+                display.physical_height,
+            ),
+        })
     }
 
     /// Convenience wrapper computing an aspect-ratio-preserving letterbox inside
@@ -392,6 +383,19 @@ impl MonitorTopology {
         );
         self.map_window_to_stream(display_id, local_x, local_y, viewport)
     }
+}
+
+/// The pixel of a side of `pixels` that lies `along` it, from 0 at its start to 1 at its end.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped to a side, which is 16384 at most"
+)]
+pub fn pixel_at(along: f64, pixels: u32) -> i32 {
+    // A window's points are kept in single precision, which may miss a pixel's edge by a little.
+    const SLACK: f64 = 0.01;
+    let last = f64::from(pixels.saturating_sub(1));
+    (along * f64::from(pixels) + SLACK).floor().clamp(0.0, last) as i32
 }
 
 /// A display's place on the session's desktop, in the desktop's pixels.
