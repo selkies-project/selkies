@@ -39,7 +39,8 @@
 //
 // The `dead-keys` block types on a US-International keyboard as Chromium on
 // Windows forwards it, where the key after a dead one it does not combine with
-// writes two characters (it's).
+// writes two characters (it's), and on a German one as Chromium on Linux does,
+// where only the char event says what the two keys make (ê).
 //
 // The page is tools/ime_client_page.html. The `client` block runs every
 // branch twice, once for each `ime_preedit`: `remote` streams the preedit into
@@ -119,6 +120,7 @@ const IBUS_PROBE_IDX = 1;
 const CDP_EXPECT = '한글';
 
 const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const LINUX_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MAC_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const SOFT_CHORD_EXPECT = ['kd,65507', 'kd,99', 'ku,99', 'ku,65507'];
@@ -382,33 +384,45 @@ async function runSoftChord(res: Checks, url: string): Promise<void> {
     }
 }
 
-/** One key press as Chromium on Windows forwards it: the key it names, and the characters Windows wrote for it. */
-type WindowsKey = readonly [key: string, code: string, virtualKey: number, chars: string];
+/** One key press as Chromium forwards it: the key it names, and the characters the system wrote for it. */
+type ForwardedKey = readonly [key: string, code: string, virtualKey: number, chars: string];
 
-const QUOTE: WindowsKey = ['Dead', 'Quote', 222, ''];
-/** A US-International keyboard: what is pressed, and the text Windows makes of it. */
-const DEAD_KEYS: readonly (readonly [string, readonly WindowsKey[]])[] = [
-    ['é', [QUOTE, ['é', 'KeyE', 69, 'é']]],
-    ["it's", [['i', 'KeyI', 73, 'i'], ['t', 'KeyT', 84, 't'], QUOTE, ['s', 'KeyS', 83, "'s"]]],
-    ["''", [QUOTE, ['Dead', 'Quote', 222, "''"]]],
-    ["'x", [QUOTE, ["'", 'Space', 32, "'"], ['x', 'KeyX', 88, 'x']]],
-];
+const QUOTE: ForwardedKey = ['Dead', 'Quote', 222, ''];
+const CIRCUMFLEX: ForwardedKey = ['Dead', 'Backquote', 192, ''];
+/** What is pressed, and the text it makes: on a US-International keyboard on Windows, on a German one on Linux. */
+const DEAD_KEYS: Readonly<Record<'Windows' | 'Linux', readonly (readonly [string, readonly ForwardedKey[]])[]>> = {
+    Windows: [
+        ['é', [QUOTE, ['é', 'KeyE', 69, 'é']]],
+        ["it's", [['i', 'KeyI', 73, 'i'], ['t', 'KeyT', 84, 't'], QUOTE, ['s', 'KeyS', 83, "'s"]]],
+        ["''", [QUOTE, ['Dead', 'Quote', 222, "''"]]],
+        ["'x", [QUOTE, ["'", 'Space', 32, "'"], ['x', 'KeyX', 88, 'x']]],
+    ],
+    Linux: [
+        ['ête', [CIRCUMFLEX, ['e', 'KeyE', 69, 'ê'], ['t', 'KeyT', 84, 't'], ['e', 'KeyE', 69, 'e']]],
+        ['^x', [CIRCUMFLEX, [' ', 'Space', 32, '^'], ['x', 'KeyX', 88, 'x']]],
+        ['^', [CIRCUMFLEX, ['Dead', 'Backquote', 192, '^']]],
+        // Chromium takes the Enter and writes the accent alone.
+        ['^', [CIRCUMFLEX, ['Process', 'Enter', 229, '^']]],
+    ],
+};
 
 /**
- * A dead key and the key after it write what Windows writes for them: the
- * composed character, or the accent and then the key's own character where the
- * two do not combine. Each key goes through Chromium's own path as its Windows
- * window sends it, a raw keydown and then a char event per character.
+ * A dead key and the key after it write what the system writes for them: the
+ * composed character, or the accent and, on Windows, then the key's own
+ * character where the two do not combine. Each key goes through Chromium's own
+ * path as its window there sends it, a raw keydown and then a char event per
+ * character.
  */
-async function runDeadKeys(res: Checks, url: string): Promise<void> {
+async function runDeadKeys(res: Checks, url: string, system: keyof typeof DEAD_KEYS): Promise<void> {
     const browser = await chromium.launch({ headless: true });
     try {
         const page = await browser.newPage();
         const cdp = await page.context().newCDPSession(page);
-        const userAgentMetadata = { brands: [{ brand: 'Chromium', version: '131' }], platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', model: '', mobile: false };
-        await cdp.send('Emulation.setUserAgentOverride', { userAgent: WIN_UA, platform: 'Win32', userAgentMetadata });
+        const userAgentMetadata = { brands: [{ brand: 'Chromium', version: '131' }], platform: system, platformVersion: '15.0.0', architecture: 'x86', model: '', mobile: false };
+        const windows = system === 'Windows';
+        await cdp.send('Emulation.setUserAgentOverride', { userAgent: windows ? WIN_UA : LINUX_UA, platform: windows ? 'Win32' : 'Linux x86_64', userAgentMetadata });
         await ready(page, url);
-        for (const [text, keys] of DEAD_KEYS) {
+        for (const [text, keys] of DEAD_KEYS[system]) {
             await js(page, 'window.__sent = []');
             for (const [key, code, windowsVirtualKeyCode, chars] of keys) {
                 await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode });
@@ -417,9 +431,9 @@ async function runDeadKeys(res: Checks, url: string): Promise<void> {
             }
             await sleep(100);
             const got = await js(page, 'window.__decodeWire()');
-            res.check(`dead keys on Windows write ${text}`, got === text, `wire=${r(got)} of ${r(await js(page, 'window.__sent'))}`);
+            res.check(`dead keys on ${system} write ${text}`, got === text, `wire=${r(got)} of ${r(await js(page, 'window.__sent'))}`);
         }
-        res.check('the overlay keeps none of it', (await js(page, "document.getElementById('overlayInput').value")) === '');
+        res.check(`the overlay keeps none of it on ${system}`, (await js(page, "document.getElementById('overlayInput').value")) === '');
     } finally {
         await browser.close();
     }
@@ -743,7 +757,8 @@ test('dead-keys', async () => {
     const res = new Checks('ime-dead-keys');
     const served = await serveTypeScript(REPO);
     try {
-        await runDeadKeys(res, served.url);
+        await runDeadKeys(res, served.url, 'Windows');
+        await runDeadKeys(res, served.url, 'Linux');
     } finally {
         await served.close();
     }
