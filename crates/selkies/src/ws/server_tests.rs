@@ -2229,6 +2229,34 @@ async fn a_viewer_gone_after_the_owner_leaves_the_grace_to_run() {
     assert!(!*rig.audio.capturing.lock() && !paced());
 }
 
+/// The page of a second display leaves a moment after the first one's, as with their windows: its
+/// grace ends while the shutdown for the first stops the sound, and the pass it asks for is that
+/// shutdown's to run.
+#[tokio::test]
+async fn a_display_left_during_the_shutdown_ends_its_capture() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let capture = rig.captures.of("display2").unwrap();
+    assert!(capture.is_capturing_now());
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *rig.audio.hold_stop.lock() = Some(hold.clone());
+    for page in [&mut owner, &mut second] {
+        page.client().set_closed(Some(1006));
+        page.conn.teardown().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    while !rig.service.st.lock().displays.is_empty() {
+        settle().await;
+    }
+    settle().await;
+    hold.notify_one();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!capture.is_capturing_now(), "nobody is left to watch it");
+}
+
 #[tokio::test]
 async fn an_owner_gone_for_good_promotes_the_page_beside_it() {
     let rig = Rig::new();

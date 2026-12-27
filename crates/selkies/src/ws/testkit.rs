@@ -478,6 +478,8 @@ impl MicUplink for FakeMic {
 
 pub struct FakeAudio {
     pub capturing: Mutex<bool>,
+    /// Holds the next stop, once it is asked for, until notified.
+    pub hold_stop: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub bitrates: Mutex<Vec<i32>>,
     pub formats: Mutex<Vec<(Option<String>, Option<String>)>>,
     pub decodes: Mutex<Vec<(ClientId, AudioDecodes)>>,
@@ -489,6 +491,7 @@ impl Default for FakeAudio {
     fn default() -> Self {
         FakeAudio {
             capturing: Mutex::new(false),
+            hold_stop: Mutex::new(None),
             bitrates: Mutex::new(Vec::new()),
             formats: Mutex::new(Vec::new()),
             decodes: Mutex::new(Vec::new()),
@@ -505,6 +508,10 @@ impl Audio for FakeAudio {
         true
     }
     async fn stop(&self) {
+        let hold = self.hold_stop.lock().take();
+        if let Some(hold) = hold {
+            hold.notified().await;
+        }
         *self.capturing.lock() = false;
     }
     fn is_capturing(&self) -> bool {
