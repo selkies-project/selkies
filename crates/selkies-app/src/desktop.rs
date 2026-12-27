@@ -3011,7 +3011,7 @@ fn inflate_click_rects(rects: &mut [(i32, i32, i32, i32)], slop_px: i32, fb_w: u
 
 /// Projects physical stream [`ChopMask`] rectangles into physical window pixels using the same
 /// letterbox viewport transform used by the GPU presenter (respecting any vertical `crop_y`).
-fn map_chop_to_window(
+pub(crate) fn map_chop_to_window(
     mask: &ChopMask,
     stream_w: u32,
     stream_h: u32,

@@ -78,6 +78,15 @@ jobs:
         run: |
           # shellcheck disable=SC2086  # a list
           cargo test --locked ${CRATES} --no-fail-fast
+      - name: Test the seamless window and the clipboard on the desktop
+        if: matrix.system == 'Windows'
+        # It moves the work area and clicks, which leaves nobody else the desktop
+        run: |
+          # shellcheck disable=SC2086  # a list
+          cargo test --locked ${CRATES} --lib -- --ignored --exact --nocapture \
+            bar_strut::win::tests::a_window_covers_the_room_there_is_and_clicks_beside_its_mask_go_past \
+            clipboard_local::tests::files_take_the_place_of_all_that_was_there | tee desktop-tests.log
+          grep -q '^test result: ok. 2 passed' desktop-tests.log
 
   android:
     name: Android package

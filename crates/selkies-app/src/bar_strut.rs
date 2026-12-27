@@ -2029,17 +2029,32 @@ mod win {
 
     #[cfg(test)]
     mod tests {
-        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        use std::time::{Duration, Instant};
+
+        use selkies_client_core::chop::ChopMask;
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WindowFromPoint};
         use winit::application::ApplicationHandler;
         use winit::dpi::{PhysicalPosition, PhysicalSize};
-        use winit::event::WindowEvent;
-        use winit::event_loop::{ActiveEventLoop, EventLoop};
+        use winit::event::{ElementState, WindowEvent};
+        use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
         use winit::platform::windows::EventLoopBuilderExtWindows as _;
-        use winit::window::WindowId;
+        use winit::window::{WindowId, WindowLevel};
 
         use super::*;
+        use crate::clickthrough::ClickThrough;
 
-        struct Walk;
+        /// A seamless window over another one, clicked in the turns that are left of `points`.
+        struct Walk {
+            windows: Option<(Window, Window, WinAppBar)>,
+            /// Where to click, and whether the seamless window is to get that one.
+            points: Vec<((i32, i32), bool)>,
+            clicked: Option<Instant>,
+        }
 
         impl ApplicationHandler for Walk {
             fn resumed(&mut self, events: &ActiveEventLoop) {
@@ -2047,14 +2062,126 @@ mod win {
                     .with_decorations(false)
                     .with_position(PhysicalPosition::new(100, 120))
                     .with_inner_size(PhysicalSize::new(640, 400));
-                let window = events.create_window(attributes).expect("a window");
+                let window = events.create_window(attributes.clone()).expect("a window");
                 walk(&window);
                 window.set_maximized(true);
                 walk(&window);
-                events.exit();
+                let under = events.create_window(attributes).expect("another window");
+                let mut bar = WinAppBar::default();
+                self.points = masked(&window, &under, &mut bar);
+                self.windows = Some((window, under, bar));
             }
 
-            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+            fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+                match (self.clicked, self.points.last()) {
+                    (_, None) => events.exit(),
+                    (None, Some(&(at, _))) => {
+                        click(at);
+                        self.clicked = Some(Instant::now());
+                    }
+                    (Some(since), Some(point)) => {
+                        assert!(since.elapsed() < Duration::from_secs(5), "lost: {point:?}");
+                    }
+                }
+                let soon = Instant::now() + Duration::from_millis(50);
+                events.set_control_flow(ControlFlow::WaitUntil(soon));
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+                let WindowEvent::MouseInput { state, .. } = event else {
+                    return;
+                };
+                if state == ElementState::Released
+                    && self.clicked.take().is_some()
+                    && let Some((point, wanted)) = self.points.pop()
+                    && let Some((window, ..)) = &self.windows
+                {
+                    println!("a click at {point:?}, on the mask: {wanted}");
+                    assert_eq!(id == window.id(), wanted, "a click at {point:?}");
+                }
+            }
+        }
+
+        fn click((x, y): (i32, i32)) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            let input = |flags, dx, dy| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        mouseData: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            // SAFETY: takes and returns plain numbers.
+            let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            let whole = |at: i32, side: i32| (at * 65536 + 32768) / side;
+            let inputs = [
+                input(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    whole(x, screen.0),
+                    whole(y, screen.1),
+                ),
+                input(MOUSEEVENTF_LEFTDOWN, 0, 0),
+                input(MOUSEEVENTF_LEFTUP, 0, 0),
+            ];
+            let count = inputs.len() as u32;
+            // SAFETY: the list is as long as it says, of entries as large as it says.
+            let sent = unsafe { SendInput(count, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+            assert_eq!(sent, count, "the desktop takes the click");
+        }
+
+        /// Lays `window` over `under` as seamless mode does, with a mask of two windows on a remote
+        /// desktop twice as wide. Where to click then, and whether `window` is to get that click.
+        fn masked(window: &Window, under: &Window, bar: &mut WinAppBar) -> Vec<((i32, i32), bool)> {
+            let hwnd = handle(window).expect("a handle");
+            bar.cover(window);
+            let (left, top, right, bottom) = place_of(hwnd).expect("a place");
+            under.set_outer_position(PhysicalPosition::new(left, top));
+            let _ = under.request_inner_size(window.inner_size());
+            under.set_window_level(WindowLevel::AlwaysOnTop);
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+
+            let (width, height) = (
+                (right - left).cast_unsigned(),
+                (bottom - top).cast_unsigned(),
+            );
+            let side = |pixels: u32| i32::try_from(pixels).expect("a side");
+            let (w, h) = (side(width), side(height));
+            let remote = [(0, 0, w, h), (w, h, w / 2, h / 2)];
+            let mask = ChopMask::from_rects(
+                u16::try_from(width * 2).expect("a width"),
+                u16::try_from(height * 2).expect("a height"),
+                &remote,
+            );
+            let sides = (width * 2, height * 2);
+            let parts =
+                crate::desktop::map_chop_to_window(&mask, sides.0, sides.1, width, height, None);
+            assert!(ClickThrough::new().apply_parts(window, (width, height), parts));
+
+            let at = |x: i32, y: i32| (left + w * x / 8, top + h * y / 8);
+            let points = [
+                (at(2, 2), true),
+                (at(6, 2), false),
+                (at(5, 5), true),
+                (at(7, 7), false),
+                (at(2, 6), false),
+            ];
+            for ((x, y), wanted) in points {
+                // SAFETY: takes a point and gives back a window that is only compared.
+                let found = unsafe { WindowFromPoint(POINT { x, y }) };
+                assert_eq!(found == hwnd, wanted, "the window at {x} {y}");
+                if !wanted {
+                    assert_eq!(Some(found), handle(under), "the window at {x} {y}");
+                }
+            }
+            points.to_vec()
         }
 
         /// Seamless mode from its beginning to its end, on a window as it stands.
@@ -2103,10 +2230,9 @@ mod win {
 
         /// The click region counts from the picture's corner, which is not a maximized window's.
         fn region_lies_on_the_picture(window: &Window) {
-            use windows_sys::Win32::Foundation::POINT;
             use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetWindowRgnBox};
             let hwnd = handle(window).expect("a handle");
-            let mut region = crate::clickthrough::ClickThrough::new();
+            let mut region = ClickThrough::new();
             assert!(region.apply(window, Some(&[(10, 20, 30, 40)])));
             let (mut cut, mut origin) = (rect((0, 0, 0, 0)), POINT { x: 10, y: 20 });
             // SAFETY: the window is there, and both are written.
@@ -2121,12 +2247,16 @@ mod win {
         }
 
         #[test]
-        #[ignore = "opens a window and moves the desktop's work area"]
-        fn a_window_covers_the_room_there_is_and_goes_back() {
+        #[ignore = "opens a window, moves the desktop's work area, and clicks"]
+        fn a_window_covers_the_room_there_is_and_clicks_beside_its_mask_go_past() {
             let events = EventLoop::builder().with_any_thread(true).build();
             events
                 .expect("an event loop")
-                .run_app(&mut Walk)
+                .run_app(&mut Walk {
+                    windows: None,
+                    points: Vec::new(),
+                    clicked: None,
+                })
                 .expect("a run");
         }
 
