@@ -1085,6 +1085,12 @@ impl ScreenCapture {
         running_compositor().map_or(Ok(String::new()), |be| be.get_xkb_keymap_string())
     }
 
+    /// The keymap keys are placed in before they reach the seat
+    /// ([`crate::wayland::keymap::SeatKeymap`]); an empty one where no compositor runs.
+    pub fn get_seat_keymap(&self) -> Result<crate::wayland::keymap::SeatKeymap, Error> {
+        running_compositor().map_or(Ok(Default::default()), |be| be.get_seat_keymap())
+    }
+
     /// Compositor-side clipboard offer: serve one payload per `(mime, data)` entry.
     pub fn set_clipboard(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
         if let Some(vnc) = self.vnc() {

@@ -2110,12 +2110,17 @@ impl HostSession {
         let _ = self.conn.flush();
     }
 
-    /// Key event in xkb numbering (evdev + 8), matching the seat injectors. The virtual
-    /// keyboard takes the keycode under selkies' keymap; the portal takes the keysym that
-    /// keycode carries at its base level, which the host resolves in its own layout, and the
-    /// evdev code only for a key without one.
+    /// Key event in xkb numbering (evdev + 8), matching the seat injectors. A live EIS keyboard
+    /// takes the keycode as it is: the caller placed it in the host's own keymap
+    /// ([`Self::key_keymap`]). The virtual keyboard takes the keycode under selkies' keymap; the
+    /// portal takes the keysym that keycode carries at its base level, which the host resolves
+    /// in its own layout, and the evdev code only for a key without one.
     pub fn key(&self, xkb_keycode: u32, pressed: bool) {
         if xkb_keycode < 8 {
+            return;
+        }
+        if let Some(live) = self.portal_ei() {
+            live.ei().unwrap().key(xkb_keycode, pressed);
             return;
         }
         let mut keyboard = self.keyboard.lock().unwrap();
@@ -2124,10 +2129,6 @@ impl HostSession {
         };
         let sym = keyboard.base_keysym(xkb_keycode);
         drop(keyboard);
-        if let Some(live) = self.portal_ei() {
-            live.ei().unwrap().key(xkb_keycode, sym, pressed);
-            return;
-        }
         if let Some(vk) = &self.vk {
             vk.key(0, xkb_keycode - 8, if pressed { 1 } else { 0 });
             vk.modifiers(mods.depressed, mods.latched, mods.locked, mods.group);
@@ -2164,6 +2165,18 @@ impl HostSession {
             ei.note_unbindable(text.chars().count());
         }
         false
+    }
+
+    /// The host's keymap and active layout while keys reach it over a live EIS keyboard, which
+    /// reads them through that keymap; `None` otherwise, where keys go through the seat's.
+    pub fn key_keymap(&self) -> Option<crate::wayland::keymap::SeatKeymap> {
+        let live = self.portal_ei()?;
+        let (text, layout) = live.ei()?.keymap()?;
+        Some(crate::wayland::keymap::SeatKeymap {
+            text,
+            layout,
+            host: true,
+        })
     }
 
     /// Run `f` with the portal session while one is live, once it is known to have no EIS.
