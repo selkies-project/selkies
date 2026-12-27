@@ -320,6 +320,29 @@ On a host with a GPU, `-device virtio-vga-gl` with
 and hands its pictures on without a copy. Without one, QEMU ends over `gl=on`
 with `egl: no drm render node available`.
 
+With NVIDIA, the [GPU launcher](examples/with-venus-gpu.sh) looks up the
+render node by PCI address. Use the full GPU UUID assigned to this VM. Run
+the launcher on Linux with Bash, `nvidia-smi` and access to the matching
+`/dev/dri/renderD*` device. To check the selection from this directory run
+
+```sh
+examples/with-venus-gpu.sh "$gpu" printenv SELKIES_RENDER_DRI SELKIES_ENCODE_DRI CUDA_VISIBLE_DEVICES
+```
+
+Prefix the command that starts the session with `examples/with-venus-gpu.sh "$gpu"`.
+Its children inherit the two DRM paths and the CUDA UUID. In the session
+script use `-display "dbus,p2p=yes,gl=on,rendernode=$SELKIES_RENDER_DRI,audiodev=guest-audio"`
+for QEMU. With a Venus-capable guest use
+`-device virtio-vga-gl,hostmem=4G,blob=true,venus=true` in place of
+`-device virtio-vga`. Check for a DMA-BUF import in the bridge log. NVENC
+can initialize even if the compositor cannot import the picture.
+
+If a separate [Lupine](https://github.com/lupinemachines/lupine) worker
+provides CUDA, start it with the same environment and verify the device
+UUID in the guest application. The launcher leaves transport, authentication
+and resource isolation to the operator. It accepts a single physical GPU.
+Running CUDA alongside Direct3D does not establish texture sharing.
+
 Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +
 automatic capability-pruned dashboard profile):
 
