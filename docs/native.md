@@ -17,7 +17,7 @@ It takes the newest release's package for the machine's package manager (apt, dn
 curl -fsSL https://docs.selkies.io/install.sh | SELKIES_FORMAT=appimage sh
 ```
 
-To remove it, use the package manager (`sudo apt-get remove selkies`, `sudo dnf remove selkies`, `sudo apk del selkies`, `sudo pacman -R selkies`), or delete `~/.local/bin/selkies`. The session's own files are in `~/.local/state/selkies` and `~/.config/selkies`.
+To remove it, use the package manager (`sudo apt-get remove selkies`, `sudo dnf remove selkies`, `sudo zypper remove selkies`, `sudo apk del selkies`, `sudo pacman -R selkies`), or delete `~/.local/bin/selkies`. The session's own files are in `~/.local/state/selkies` and `~/.config/selkies`.
 
 ## What it brings
 
@@ -42,7 +42,7 @@ SELKIES_BASIC_AUTH_PASSWORD_FILE=~/.config/selkies/password selkies
 # Selkies: your desktop is at https://localhost:8080, signing in as <you> with the password in /home/<you>/.config/selkies/password.
 ```
 
-The first line makes an environment of its own for `pip`, since the Python of most distributions refuses to install into the system; a new terminal needs its second half again before `selkies`. With one of the [packages](#packages), leave both `python3` and `pip` out.
+The first line makes an environment of its own for `pip`, since the Python of most distributions refuses to install into the system (on Debian and Ubuntu it needs the package `python3-venv`); a new terminal needs its second half again before `selkies`. With one of the [packages](#packages), leave both `python3` and `pip` out.
 
 The login's name is yours (`USER`), as for the server below.
 
@@ -54,7 +54,7 @@ Every default is a setting you override from the environment the same way, and t
 
 ## Packages
 
-Installs the bundle at `/opt/selkies`, with `selkies` and `selkies-desktop` on `/usr/bin` and the interposers under the library directories `/usr/$LIB` names. Every package of a format is one package for every distribution that takes the format, since it carries what Selkies runs rather than linking each distribution's libraries, and it depends on the C library and its C++ runtime alone, with the graphics stack recommended. Every file is `selkies-<version>-<architecture>.<format>` with the version exactly as the tag spells it, pre-release or final (`selkies-2.0.0rc0-amd64.deb`, `selkies-2.0.0-x86_64.rpm`); inside, the package carries the version the way its packager orders it (`2.0.0~rc0-1` for dpkg and rpm, `2.0.0_rc0-r0` for apk), so the final release upgrades over a pre-release:
+Installs the bundle at `/opt/selkies`, with `selkies` and `selkies-desktop` on `/usr/bin` and the interposers under the library directories `/usr/$LIB` names. Every package of a format is one package for every distribution that takes the format, since it carries what Selkies runs rather than linking each distribution's libraries, and it depends on the C library and the compiler's runtime (`libgcc`) alone, with the graphics stack recommended. Every file is `selkies-<version>-<architecture>.<format>` with the version exactly as the tag spells it, pre-release or final (`selkies-2.0.0rc0-amd64.deb`, `selkies-2.0.0-x86_64.rpm`); inside, the package carries the version the way its packager orders it (`2.0.0~rc0-1` for dpkg and rpm, `2.0.0_rc0-r0` for apk), so the final release upgrades over a pre-release:
 
 ```bash
 # Debian and Ubuntu
@@ -101,10 +101,10 @@ chmod +x "./${APP}"
 
 Where there is no FUSE, as in most containers, it says that it cannot be mounted: set `APPIMAGE_EXTRACT_AND_RUN=1` in front, and it unpacks itself at each start instead.
 
-Given `session` as its first argument, it runs a whole session with the desktop you choose, as [Jupyter, Coder, and Open OnDemand](platforms.md) describes: `"./${APP}" session --port=8080 --enable-basic-auth=false`. Given another of the commands `--help` lists, such as `qemu`, `resize`, or `gpu-probe`, it runs that command alone. Given any other arguments, they are the server's: it streams the display it is pointed at, starting the bundle's `Xvfb` when that display is not up and its PulseAudio when none is listening:
+Given `session` as its first argument, it runs a whole session with the desktop you choose, as [Jupyter, Coder, and Open OnDemand](platforms.md) describes: `"./${APP}" session --port=8080 --enable-basic-auth=false`. Given another of the commands `--help` lists, such as [`qemu`](#a-virtual-machine), `resize`, or `gpu-probe`, it runs that command alone. Given any other arguments, they are the server's: it streams the display it is pointed at, starting the bundle's `Xvfb` when that display is not up and its PulseAudio when none is listening:
 
 ```bash
-"./${APP}" --public --port=8080 --basic-auth-user=user --basic-auth-password=mypasswd
+"./${APP}" --public --port=8080 --enable-https=true --basic-auth-user=user --basic-auth-password=mypasswd
 ```
 
 `--public` accepts connections on every interface, IPv4 and IPv6; without it, Selkies listens on the loopback addresses only (`127.0.0.1,::1`), for a session reached through SSH port forwarding or a reverse proxy on the same machine. `--addr=` names particular addresses to listen on instead, and is not given together with `--public`.
@@ -140,9 +140,9 @@ Given arguments, `selkies` runs the server alone, attached to a display and an a
 
 **1. Point Selkies at your display and audio server.**
 
-**Selkies attaches to an existing X.Org X11 display and an already-running PulseAudio (or PipeWire-Pulse) server.** [Run a full session](#run-a-full-session-on-a-standalone-machine-cloud-instance-or-virtual-machine) has a script that starts both for you.
+**Selkies attaches to a display that is there and an already-running PulseAudio (or PipeWire-Pulse) server.** [Run a full session](#run-a-full-session-on-a-standalone-machine-cloud-instance-or-virtual-machine) has a script that starts both for you.
 
-**Check that you are using X.Org instead of Wayland (which is the default in many distributions) when attaching to an existing display -- an already-running Wayland session cannot be captured. A separate headless Wayland mode (started and owned by Selkies itself) is available with `--wayland=true` / `SELKIES_WAYLAND=true`, but when attaching to an existing graphical session that session must be X.Org. You also need to be logged in from the login screen or autologin should be enabled.**
+**`DISPLAY` names an X.Org desktop. For a desktop that runs on Wayland, the default in many distributions, name the socket of its compositor instead, with `--wayland=true --wayland-host-display="$WAYLAND_DISPLAY"`.** GNOME gives its screen out through the desktop portal and asks once, on the machine's own screen, whether Selkies may have it. `--wayland=true` alone captures no desktop that is there: it starts a headless compositor of Selkies' own. Either way you have to be logged in at the machine, or automatic login has to be on.
 
 ```bash
 export DISPLAY="${DISPLAY:-:0}"
@@ -156,12 +156,12 @@ export PULSE_SERVER="${PULSE_SERVER:-unix:${PULSE_RUNTIME_PATH:-${XDG_RUNTIME_DI
 **2. Run Selkies:**
 
 ```bash
-selkies --public --port=8080 --enable-https=false --https-cert=/etc/ssl/certs/ssl-cert-snakeoil.pem --https-key=/etc/ssl/private/ssl-cert-snakeoil.key --basic-auth-user=user --basic-auth-password=mypasswd --encoder=h264enc --enable-resize=false
+selkies --public --port=8080 --enable-https=true --basic-auth-user=user --basic-auth-password=mypasswd --encoder=h264enc --enable-resize=false
 ```
 
-In the default WebSocket mode, and in WebTransport mode (`--mode=webtransport`, experimental), `--encoder=` accepts `h264enc` (default), `h265enc`, `vp8enc`, `vp9enc`, and `av1enc` (each hardware NVENC or VA-API where the GPU carries the codec, otherwise the software encoder `pixelflux` was built with — `x264` (or OpenH264 in a GPL-free build), `x265` (or kvazaar in a GPL-free build), libvpx, SVT-AV1), or `jpeg`. Add `--use-cpu=true` to force software encoding. To use the opt-in WebRTC transport instead, add `--mode=webrtc`; the same `--encoder=` knob applies to the full-frame encoders (`h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc`), a browser that declines the codec is answered with H.264, and the striped `jpeg` falls back to the default with a logged warning.
+In the default WebSocket mode, and in WebTransport mode (`--mode=webtransport`, experimental), `--encoder=` accepts `h264enc` (default), `h265enc`, `vp8enc`, `vp9enc`, and `av1enc` (each hardware NVENC or VA-API where the GPU carries the codec, otherwise the software encoder `pixelflux` was built with — `x264` (or OpenH264 in a GPL-free build), `x265` (or kvazaar in a GPL-free build), libvpx, SVT-AV1), or `jpeg`. Add `--use-cpu=true` to force software encoding. To use the opt-in WebRTC transport instead, add `--mode=webrtc`; the same `--encoder=` knob applies to the full-frame encoders (`h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc`), a browser that declines the codec gets the next one it decodes ([Encoders](components/index.md#encoders)), and the striped `jpeg` falls back to the default with a logged warning.
 
-`--public` above accepts connections on every interface, IPv4 and IPv6; without it, Selkies listens on the loopback addresses only (`127.0.0.1,::1`), and `--addr=` names particular addresses instead. `--enable-https=false` leaves the web interface on plain HTTP, which browsers accept as a secure context only on `localhost`; the clipboard, gamepads, pointer lock, and the microphone and webcam need one. Setting `--enable-https=true` is the whole switch: the `--https-cert=` and `--https-key=` paths are the `ssl-cert-snakeoil` pair Debian and Ubuntu install, and when they are absent Selkies writes a self-signed pair itself, so nothing has to be prepared. Browsers warn once on a self-signed certificate; a certificate from an authority at those paths, or a reverse proxy terminating TLS in front, avoids the warning.
+`--public` above accepts connections on every interface, IPv4 and IPv6; without it, Selkies listens on the loopback addresses only (`127.0.0.1,::1`), and `--addr=` names particular addresses instead. `--enable-https=true` serves HTTPS, which is off by default. A page from any other machine needs it: over plain HTTP, which browsers accept as a secure context only on `localhost`, the default transport streams nothing, and the clipboard, gamepads, and the microphone and webcam are not there. Leave it off where a reverse proxy in front terminates TLS. The switch is all there is to set: `--https-cert=` and `--https-key=` name a certificate of your own, by default the `ssl-cert-snakeoil` pair Debian and Ubuntu install, and where there is none that the server can read, Selkies writes a self-signed pair itself. Browsers warn once on a self-signed certificate; a certificate from an authority at those paths, or a reverse proxy terminating TLS in front, avoids the warning.
 
 `--https-port=` opens a port that always serves HTTPS on that certificate, on the same addresses, routes, and login. Beside `--port`, a reverse proxy talks plain HTTP to `--port` while a browser that reaches the machine directly gets a secure context on the other one, with no web server in between: `selkies --public --port=3000 --https-port=3001` serves `http://` on 3000 and `https://` on 3001, and `--enable-https=true` beside it makes `--port` HTTPS as well. Without `--port`, it is the only port: `selkies --public --https-port=3001` serves HTTPS on 3001 and no plain HTTP. `--unix-socket=` serves a Unix socket in place of the default port, for a proxy on the same machine; `--port` and `--https-port` are served beside it when set, so `selkies --unix-socket=/run/selkies.sock --port=3000 --https-port=3001` answers on all three.
 
@@ -211,6 +211,20 @@ Please read [**WebRTC and Firewall Issues**](firewall.md).
 
 **6. Read [**Troubleshooting and FAQs**](faq.md) if something is not as intended and [**Usage**](usage.md) for more information on customizing.**
 
+## A virtual machine
+
+`selkies qemu` streams the screen of a virtual machine in place of a desktop, with nothing of Selkies in the guest. It carries the keyboard, the pointer, the sound, and the browser's webcam, and through the SPICE agent of the guest text and pictures on the clipboard and the files uploaded in the page. QEMU is started with its D-Bus display and a control socket:
+
+```bash
+qemu-system-x86_64 -enable-kvm -machine q35 -m 4G -device virtio-vga-gl \
+    -audiodev dbus,id=guest-audio -device intel-hda -device hda-duplex,audiodev=guest-audio \
+    -display dbus,p2p=yes,gl=on,audiodev=guest-audio \
+    -qmp unix:/run/user/$UID/qemu-qmp.sock,server=on,wait=off \
+    -device qemu-xhci -device usb-tablet -device usb-kbd disk.qcow2 &
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --basic-auth-password=mypasswd
+```
+
+[Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the devices for the agent and the webcam, libvirt, containers, and Windows guests. A machine that offers its screen over VNC alone, such as the console of a hosted one, is streamed with [`--vnc-url`](usage.md#another-machines-screen).
 
 ## Advanced Install
 
@@ -223,9 +237,9 @@ Please read [**WebRTC and Firewall Issues**](firewall.md).
 Selkies has a modularized architecture, but at runtime it is a **single executable**, `selkies`, the one every package and image carries, that:
 
 - serves the HTML5 web client, which is compiled into it, from the same single port;
-- captures and encodes the screen through the `pixelflux` library it links (hardware H.264 via NVENC or VA-API, software H.264 via `x264` — or OpenH264 in a GPL-free `pixelflux` build — or JPEG);
-- captures and encodes audio through the `pcmflux` library it links (Opus);
-- injects keyboard and mouse input through XTEST/XFixes on X11, and gamepad input through the Input Interposer's sockets or uinput;
+- captures and encodes the screen through the `pixelflux` library it links (H.264, H.265, VP8, VP9, and AV1, through NVENC or VA-API where the GPU carries the codec and in software elsewhere, or JPEG);
+- captures and encodes audio through the `pcmflux` library it links (Opus, or uncompressed PCM over WebSockets);
+- injects keyboard and mouse input through XTEST/XFixes on X11 and through the compositor on Wayland, and gamepad input through the Input Interposer's sockets or uinput;
 - and, only for the opt-in WebRTC transport, uses its own WebRTC stack, the `selkies-rtc` crate.
 
 `pixelflux`, `pcmflux`, and the web client all travel inside whichever medium you installed. There is **no separate multimedia-framework build or web-interface package to install**.
@@ -236,27 +250,21 @@ The [All-In-One Desktop Containers](start.md#desktop-container) support unprivil
 
 ### Run a full session on a standalone machine, cloud instance, or virtual machine
 
-**NOTE: STUN/TURN is only relevant to the opt-in WebRTC transport (`--mode=webrtc`). The default WebSocket transport uses a single TCP port. If you use WebRTC mode and both your server and client have closed ports or a restrictive firewall, you will need an external STUN/TURN server capable of `srflx` or `relay` type ICE connections; either open the UDP and TCP port ranges 49152-65535 of your server, or follow the instructions from [WebRTC and Firewall Issues](firewall.md).**
+**NOTE: STUN/TURN is only relevant to the opt-in WebRTC transport (`--mode=webrtc`). The default WebSocket transport uses a single TCP port. If you use WebRTC mode and both your server and client have closed ports or a restrictive firewall, you will need an external STUN/TURN server capable of `srflx` or `relay` type ICE connections; either open the server's [UDP port or ports](firewall.md#self-hosted-instances), or follow the rest of [WebRTC and Firewall Issues](firewall.md).**
 
 `selkies session` does all of this from one command, isolated from any desktop already on the screen: it starts its own buses and sound server (`--host` shares the host's instead), an Xvfb of its own (or, with `SELKIES_WAYLAND=true`, Selkies' compositor), the machine's default desktop, and Selkies with every argument it is given, and it preloads the libraries `SELKIES_INTERPOSER`, `FAKE_UDEV_LIB`, and `SELKIES_WEBCAM_INTERPOSER` name into that desktop. [Jupyter, Coder, and Open OnDemand](platforms.md) describes it in full:
 
 ```bash
-selkies session --session=xfce --public --port=8080 --basic-auth-password=mypasswd
-```
-
-`selkies qemu` streams a virtual machine instead: it shows the display of a QEMU started with `-display dbus,p2p=yes`, and carries its keyboard, pointer, sound, and the browser's webcam, and through the SPICE agent of the guest text and pictures on the clipboard and files uploaded in the page, with nothing of Selkies in the guest. [Its README](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) has the QEMU options, libvirt, and containers:
-
-```bash
-selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output --basic-auth-password=mypasswd
+selkies session --session=xfce --public --port=8080 --enable-https=true --basic-auth-password=mypasswd
 ```
 
 The steps below do the same by hand, for a machine whose display, sound server, or desktop is set up on its own or has to outlive Selkies.
 
 While this instruction assumes that you are installing this project systemwide, it is possible to install and run all components completely within the userspace.
 
-**1. Install Selkies** by either route above; the native package is the one this script assumes, since it puts `selkies` on `PATH` and pulls in the system libraries through your package manager.
+**1. Install Selkies** in any of the ways above; a native package is what this script assumes, since it puts `selkies` on `PATH`.
 
-**2. Build the Input Interposer to process gamepad input**, if you need to use joystick/gamepad devices from your web browser client in an environment without `/dev/uinput` — typically an unprivileged container. Where `/dev/uinput` is writable, Selkies registers gamepads as [kernel devices](components/input-interposer.md#kernel-gamepads) instead and this step, along with the `LD_PRELOAD` exports below, is unnecessary. Otherwise applications receive gamepad input only when they are started with the interposer preloaded, and `fake-udev` is additionally required for applications that discover devices through `libudev`. Both are built and wired automatically in the [Desktop Container](components/desktop-image.md) and the desktop containers. Elsewhere, build them from source (they are small `LD_PRELOAD` libraries needing only libc; `fake-udev` passes everything but the pads through to the system `libudev` it finds at runtime):
+**2. Build the Input Interposer to process gamepad input**, if you need to use joystick/gamepad devices from your web browser client in an environment without `/dev/uinput` — typically an unprivileged container. Where `/dev/uinput` is writable, Selkies registers gamepads as [kernel devices](components/input-interposer.md#kernel-gamepads) instead and this step, along with the `LD_PRELOAD` exports below, is unnecessary. Otherwise applications receive gamepad input only when they are started with the interposer preloaded, and `fake-udev` is additionally required for applications that discover devices through `libudev`. The packages, the bundle, and the container images carry both, built. Build them from source only where Selkies came without them (they are small `LD_PRELOAD` libraries needing only libc; `fake-udev` passes everything but the pads through to the system `libudev` it finds at runtime):
 
 ```bash
 git clone https://github.com/selkies-project/selkies.git && cd selkies
@@ -277,7 +285,7 @@ SDL2 applications discover the four pads through `fake-udev`. Where discovery th
 
 **3. Run Selkies after changing the below script appropriately** (install `xvfb` and uncomment relevant sections if there is no real display, **DO NOT resize when streaming a physical monitor**)**:**
 
-**Check that you are using X.Org instead of Wayland (which is the default in many distributions) when attaching to an existing display -- an already-running Wayland session cannot be captured. A separate headless Wayland mode (started and owned by Selkies itself) is available with `--wayland=true` / `SELKIES_WAYLAND=true`, but when attaching to an existing graphical session that session must be X.Org. You also need to be logged in from the login screen or autologin should be enabled.**
+**For a desktop that runs on Wayland, leave `DISPLAY` out and give `selkies` the options of [Run a session](#run-a-session) step 1. You have to be logged in at the machine, or automatic login has to be on.**
 
 ```bash
 export DISPLAY="${DISPLAY:-:0}"
@@ -285,7 +293,7 @@ export DISPLAY="${DISPLAY:-:0}"
 # webcam if the client's camera is forwarded into it
 export SELKIES_INTERPOSER='/usr/$LIB/selkies_input_interposer.so'
 export SELKIES_WEBCAM_INTERPOSER='/usr/$LIB/selkies_v4l2_interposer.so'
-export FAKE_UDEV_LIB=/opt/lib/libudev.so.1.0.0-fake  # /opt/selkies/lib/selkies/preload/libudev.so.1.0.0-fake from a package
+export FAKE_UDEV_LIB=/opt/selkies/lib/selkies/preload/libudev.so.1.0.0-fake  # /opt/lib/libudev.so.1.0.0-fake where step 2 built it
 export LD_PRELOAD="${SELKIES_INTERPOSER}:${FAKE_UDEV_LIB}:${SELKIES_WEBCAM_INTERPOSER}${LD_PRELOAD:+:${LD_PRELOAD}}"
 sudo mkdir -pm1777 /dev/input
 
@@ -336,7 +344,7 @@ sudo mkdir -pm1777 /dev/input
 # In the default WebSocket mode, change `--encoder=` to `h265enc`, `vp8enc`, `vp9enc`, `av1enc` or `jpeg` for a different encoder; add `--use-cpu=true` to force software encoding
 # For the WebRTC transport instead, add `--mode=webrtc` (the full-frame encoders stream over WebRTC; `jpeg` streams in the other modes alone)
 # DO NOT set `--enable-resize=true` if there is a physical display
-env -u LD_PRELOAD selkies --public --port=8080 --enable-https=false --https-cert=/etc/ssl/certs/ssl-cert-snakeoil.pem --https-key=/etc/ssl/private/ssl-cert-snakeoil.key --basic-auth-user=user --basic-auth-password=mypasswd --encoder=h264enc --enable-resize=false &
+env -u LD_PRELOAD selkies --public --port=8080 --enable-https=true --basic-auth-user=user --basic-auth-password=mypasswd --encoder=h264enc --enable-resize=false &
 ```
 
 The login, the encoder choice, and the HTTPS options behave as in [Run a session](#run-a-session) step 2.
