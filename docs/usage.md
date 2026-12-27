@@ -1,7 +1,9 @@
 ---
 title: Usage
-description: Keyboard shortcuts, clipboard, file transfers, the microphone and webcam uplinks, MIDI devices, and the command-line options and environment variables.
+description: Keyboard shortcuts, touch, clipboard, file transfers, printing, session sharing, the microphone and webcam, the operator API, and the command-line options and environment variables.
 ---
+
+This page is about the client in the browser and the server behind it. The [native client](client.md) (experimental) opens the same server, and its page says what it does.
 
 ## Shortcuts
 
@@ -27,9 +29,17 @@ Locked movement is relayed to the remote desktop as-is, so the only acceleration
 
 The side menu is available by clicking the small button on the right side of the interface, or by using the shortcut `Control + Shift + M`; gaming mode is the one mode that hides both. The shortcut leaves the keyboard to the session, so you can type on beside the open menu. `Control + Alt + Shift + M` moves the keyboard to the menu, opening it if needed, for use without a mouse; pressed again there, it returns the keyboard to the session. On a Mac or an iPad `Command` in place of `Alt` does the same, since VoiceOver keeps the chord with `Option` for itself.
 
-`Control + Shift + G` toggles the on-screen touch gamepad overlay (the [Universal Touch Gamepad](components/web-client.md#universal-touch-gamepad)), which is also available from the side menu. Where the device reports its motion (a phone or tablet; iOS asks for the permission at the first touch with the gamepad on the screen), the touch gamepad's pad carries it as an accelerometer and a gyroscope, which games read through SDL or evdev the way they read a DualSense's: the device held in front of you is the controller, screen up. This needs the Input Interposer the container images preload; kernel gamepads (`--uinput-gamepad`) have no motion. On Windows the pad is a DualShock 4 meanwhile, and the color a game gives its light bar rings the touch gamepad's settings icon.
+`Control + Shift + G` toggles the on-screen touch gamepad overlay (the [Universal Touch Gamepad](components/web-client.md#universal-touch-gamepad)), which is also available from the side menu. Where the device reports its motion (a phone or tablet; iOS asks for the permission at the first touch with the gamepad on the screen), the touch gamepad's pad carries it as an accelerometer and a gyroscope, which games read through SDL or evdev the way they read a DualSense's: the device held in front of you is the controller, screen up. This needs the Input Interposer the container images preload; kernel gamepads (`--uinput-gamepad`) have no motion. On a Windows host that has [gamepads](windows-drivers.md#gamepads) the pad is a DualShock 4 meanwhile, and the color a game gives its light bar rings the touch gamepad's settings icon.
 
 These chords are taken by the client before the session sees them, which collides with an application inside the session that binds the same ones. The shortcuts section of the side menu has a switch that hands every one of them to the session instead; the side menu's own buttons still reach each function, and pressing Escape three times still leaves gaming mode. `--keyboard-shortcuts` sets the starting position for every client and can be locked.
+
+## Keyboard
+
+What you type arrives as the characters of your own keyboard's layout, whatever layout the session has. The switches below are in the side menu's screen settings, where the client's system has a use for them, and the browser keeps the pick; the setting in brackets is where they start for everybody, and can be locked.
+
+- **An input method**, as for Chinese, Japanese, or Korean, composes over the stream. What it has not finished is typed into the session's program as it changes. A program that acts on every letter, such as a browser's address bar or an editor in a command mode, is better served by **Compose on the page**, which shows the unfinished text in a box over the stream and sends the finished text alone (`--ime-preedit=page`).
+- **Keys only** keeps the input method out of the way, and with it the popup with accents some systems open for a key held down, so that a held key repeats in a game (`--keyboard-keys-only`).
+- **On a Mac**, `Command` chords arrive as `Control` chords, so `Command + C` copies in the session too; **Command sends Control** turns that off (`--mac-cmd-as-ctrl`). `Option` writes the characters it writes on the Mac, unless it is to be `Alt` (`--mac-option-as-alt`), and a click with `Control` held can be the right click (`--mac-ctrl-click-as-right-click`).
 
 ## Touch
 
@@ -54,6 +64,14 @@ Beside the soft `Ctrl`, `Alt`, `Win`, `Tab`, and `Esc` keys, **More keys** opens
 On a Wayland session a pen, such as a Surface Pen or an Apple Pencil, reaches the session as a graphics tablet: drawing applications get its pressure, tilt and twist, and its eraser end as an eraser, both natively and as X11 applications through Xwayland. Each browser's pen is a tool of its own, and an application that takes no tablet gets the pen as the mouse. A capture of another compositor gets it as a kernel tablet where `/dev/uinput` is writable, with pressure and tilt. An X11 session on the container images' Xvfb gives it to applications as an XInput stylus and eraser, and so does a desktop's own Xorg where `/dev/uinput` is writable and the server adds input devices as they appear, there with pressure and tilt, under the desktop's settings for tablets but for the monitor they map it to: the pen is where the page shows it. The kernel tablet is the whole machine's: it is written only while the session's server reads it, but a second display server reading input at the same time, on another seat or through a `/dev/uinput` given to a container, gets the strokes too, and a `/dev/uinput` the session's user cannot write turns the tablet off. X takes one browser's pen at a time: while one touches, another's waits. The GLX desktop image's Xorg takes it through the [Input Interposer](components/input-interposer.md), needing no `/dev/uinput`. On any other X server, while the desktop's own is not the one in front, and captures without `/dev/uinput`, a pen is the mouse, its tip the left button.
 
 On Windows 10 version 1809 and later a pen reaches applications as a Windows pen, with pressure, tilt, twist, its barrel button, its eraser end, and hovering, and no driver is needed. On an older Windows it is the mouse.
+
+## Gamepads
+
+A gamepad connected to the client's machine plays in the session once a button on it is pressed, which is when the browser shows it to a page, and only in a secure context (HTTPS, or `localhost`). The session has four, one for each player ([Session Sharing](#session-sharing)), and a game's rumble reaches the controller. The container images need nothing for it; [Gamepads](components/input-interposer.md) says what another Linux installation needs, and a Windows host has none until you [choose a driver](windows-drivers.md#gamepads). `--gamepad-enabled=false` (`SELKIES_GAMEPAD_ENABLED`) turns them off.
+
+## Several Displays
+
+**Add Screen** in the side menu's screen settings opens another browser window that shows a further display of the session, up to four in all. The [FAQ](faq.md#i-want-to-use-multiple-screens-from-one-server-in-the-html5-web-interface) has the settings and the limits.
 
 ## Clipboard
 
@@ -109,6 +127,7 @@ Selkies runs the queue itself, as the session user, from the CUPS scheduler a re
 | `recording.stop` | `filename`, `size_bytes`, `duration_s`, `frames`, `files` | it is stopped and its files are whole: `filename` is the first file and the figures the sums over `files`, one entry per file with its `filename`, `display`, `size_bytes`, `duration_s`, `frames`, `width`, and `height` |
 | `screenshot` | `display`, `size_bytes`, `role` | a screenshot went out through `/api/screenshot`, `display` as the request named it (`primary` when it named none) and `role` the credential's, `viewer` or `controller`; a refused one is not recorded |
 | `capture.demand` | `subject`, `action`, `reader` | under a `demand` webcam or microphone policy, a page is asked for (`ask`) or released from (`release`) its `webcam` or `microphone`, with what the sink named as reading the device |
+| `audit.dropped` | `count` | events were lost because the collector was slow or down; it is sent once the queue is empty again |
 
 Every object also carries `ts`, an RFC 3339 UTC timestamp with milliseconds taken when the transfer happened, and every transport emits the same objects. An event costs the session an enqueue and nothing else: one task delivers the queue in order over a single keep-alive connection, so a collector that is slow or down never paces the stream. The queue holds 1024 events and drops what overflows, a POST that fails drops its event with no retry, and each outage is logged once.
 
@@ -145,6 +164,9 @@ Every control endpoint lives under `/api`, behind the same credentials as the re
 | `POST /api/recording` | Starts a recording. A JSON body may name a `path`, ending in `.mp4` in any case of the letters (a 400 otherwise, before anything is made); a relative one lands in the file-manager directory, and no body at all names a timestamped file there, where the files section then offers it for download. A recording never writes over a file: where the name is taken it is made at the first free one, `-2`, `-3` before the extension (`take.mp4`, then `take-2.mp4`), the name its `path`, its `files`, and the audit trail give. On Wayland a body's `display` (the screenshot's names) records that display alone, into the named path with the audio, and one the compositor does not have is a 404. One recording at a time: a second start is a conflict |
 | `DELETE /api/recording` | Stops it and reports its finished files |
 | `GET /api/screenshot?display=<name>` | A PNG of that display, the primary when unnamed. On X11 the root, which holds every display, with the cursor drawn in; on Wayland the output, with the cursor where the stream draws it into the picture. A display pixelflux does not know is a 404; a screenshot it is too busy for, or that timed out, is a 503 with `Retry-After` |
+| `GET /api/status` | The transport in use, those that can be chosen, and what the dashboard draws before a stream connects. It answers without a login, as `GET /api/health` does, for a probe |
+| `POST /api/switch` | Changes the transport for every page, the body `{"mode": "webrtc"}`, `"websockets"`, or `"webtransport"`, unless `--enable-dual-mode=false` took the choice away |
+| `GET /api/metrics` | The figures of the session for Prometheus, with `--enable-metrics-http`; [Secure Mode](secure-mode.md#how-the-routes-are-bound) has a scrape job |
 | `GET /api/diagnostics` | Controller-only redacted JSON diagnostics bundle for bug reports: server version, native libraries, effective settings (tokens, passwords, TURN credentials, and TURN/STUN addresses redacted), cached GPU/encoder probe, per-display `stream_info` and `stream_stats`, host stats, and a bounded server-log tail (included only for the master/operator token when secure mode is active). View-only credentials are refused (`403`) |
 
 ### Session diagnostics
@@ -180,6 +202,30 @@ A caller drives the desktop with the session user's full authority, so these rou
 
 `--computer-use-bind` (`SELKIES_COMPUTER_USE_BIND`) serves the four paths kept from pixelflux's own server on a plain-HTTP listener of their own instead, at the root and with nothing else on it: a bare port listens on the loopback addresses only, `host:port` on the address it names. The server's own listeners then do not carry them, so an agent on the same host reaches the session without the routes being published wherever the server listens.
 
+## Pelorus
+
+With `--pelorus=true` (`SELKIES_PELORUS`) the desktop can be read and driven as text: which windows are open, the controls in each of them, and the actions on them. A model that cannot see works from it, where Computer Use sends a model pictures, and so does a script. It is off by default. The windows come from Selkies' own window manager, which the desktop image and `selkies` run without arguments have (`--desktop` or `--wm` elsewhere; without it the pointer, the keys, and a screenshot are all there is), and on Windows from the system.
+
+The dashboard then has a **Pelorus** panel, a chat with a model that does what you ask in the session, and `/pelorus/` is the same as a page of its own. In its settings you add a model: the provider, the name, and a key, which is kept on the server, or sealed so that your browser alone can use it. The server can bring the model along instead:
+
+```bash
+export SELKIES_PELORUS_API_KEY=<key>
+selkies session --pelorus=true --pelorus-provider=openai --pelorus-model=<model> --basic-auth-password=mypasswd
+```
+
+`--pelorus-provider` names whose API is asked, a model on a machine of yours among them (`ollama`, `lmstudio`, `llamacpp`, or `custom` with `--pelorus-endpoint`), and `--pelorus=true|locked` leaves that model as the only one, with nothing to configure in a browser. What the model reads of the windows goes to the provider you name.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/pelorus/desktop` | The displays and the open windows, with their numbers |
+| `GET /api/pelorus/window/<id>/outline` | The controls of one window as text; `/tree` in place of `/outline` has them as JSON |
+| `POST /api/pelorus/window/<id>/<action>` | `activate`, `close`, `minimize`, `restore`, `maximize`, or `unmaximize` |
+| `GET /api/pelorus/tools` | The tools a model is given, with their arguments: `look`, `click`, `type`, `key`, `scroll`, and the others |
+| `POST /api/pelorus/tool` | Runs one of them: `{"name": "look", "arguments": {}}` |
+| `POST /api/pelorus/run` | Gives the server's model a task, `{"prompt": "..."}`, and answers when it is done, or as it goes with `"stream": true` |
+
+A caller can do whatever the session's user can, so every request takes a controller's credential, and a viewer is refused. The tool that runs commands is there only with `--command-enabled`.
+
 ## Microphone and Webcam
 
 Both send a local device into the session, are off by default, and need a secure context (HTTPS, or `localhost`) before the browser hands the device over. Each is toggled from the side menu while the session runs.
@@ -214,17 +260,26 @@ A session starts with video, audio, and gamepad input on, and the microphone and
 
 `--webcam-on-start=demand` and `--microphone-on-start=demand` replace that start state with the session's own use of the device: the browser is asked for the camera while an application holds the virtual V4L2 device open, and for the microphone while one records from the virtual source, and released a few seconds after the last one lets go, so the light beside the user's camera follows the desktop rather than the session. A toggle made during the session still wins, a shared viewer is never asked, and only one page is asked at a time. Neither policy defaults to it because any process on the desktop can then cause a permission prompt; every ask and release is logged with the reader's name and sent to the audit webhook as `capture.demand`. What the sinks report is an open handle rather than an active stream, so an application that keeps the camera open or holds a live recording stream while muted in software keeps the device asked for.
 
+## Commands on Connect and Disconnect
+
+`--run-after-connect` (`SELKIES_RUN_AFTER_CONNECT`) runs a shell command when the first page connects, and `--run-after-disconnect` (`SELKIES_RUN_AFTER_DISCONNECT`) when the last one has left, or the server stops while one is connected. A command that takes longer than five minutes is ended. To stop a job from using the GPU while somebody is at the desktop:
+
+```bash
+export SELKIES_RUN_AFTER_CONNECT='pkill -STOP -x blender'
+export SELKIES_RUN_AFTER_DISCONNECT='pkill -CONT -x blender'
+```
+
 ## Another Machine's Screen
 
 `--vnc-url` (`SELKIES_VNC_URL`) streams the screen of a VNC server in place of the desktop Selkies runs on: the console of a virtual machine before its system runs, or a machine Selkies is not installed on. It takes `tcp://host[:port]` or `vnc://host[:port]`, with port 5900 where none is given, and `ws://host[:port]/path` for a server behind a WebSocket, or `wss://` for one over TLS. `SELKIES_VNC_PASSWORD` is the server's password where it asks for one; set it in the environment, since a command line is visible to every user of the host.
 
 On every transport, the keyboard, the pointer, and the clipboard's text then go to that machine, and none of them reaches the desktop of the Selkies host, not even while nothing is captured. The machine is asked for the size of the page where the server allows resizing, and shown at its own size where it keeps it. It is one display, so a second one is not offered, and a pen is the mouse. Gamepads, MIDI devices, audio, file transfers, applications, and [Computer Use](#computer-use) stay those of the Selkies host.
 
-The page's keyboard may have any layout. A virtual machine is given the keys of a keyboard, and its system reads them with the layout it is set to: where that is not the US one, name it with `--vnc-keyboard-layout` (`SELKIES_VNC_KEYBOARD_LAYOUT`) by its XKB name, as `de` or `ch(fr)`. Each character then goes to the machine by the key it has on that layout. Start QEMU without its own `-k` then: with it, QEMU goes by a list of its own, which lacks some of the layout's characters.
+The page's keyboard may have any layout. A virtual machine is given the keys of a keyboard, and its system reads them with the layout it is set to: where that is not the US one, name it with `--vnc-keyboard-layout` (`SELKIES_VNC_KEYBOARD_LAYOUT`) by its XKB name, as `de` or `ch(fr)`. Each character then goes to the machine by the key it has on that layout. This is read on a Linux host; a Selkies on Windows types on the machine as on a US keyboard. Start QEMU without its own `-k` then: with it, QEMU goes by a list of its own, which lacks some of the layout's characters.
 
 Text of any script crosses the clipboard where the server has the Extended Clipboard of the VNC protocol; a server without it takes the characters of Latin-1 alone, and a question mark stands for each other one.
 
-The connection is encrypted by `wss://`, and on a server that has VeNCrypt with a certificate (its X509 types), which is taken before any other type and may ask for `--vnc-username` beside the password. The certificate has to be for the host in the URL and lead to a root the Selkies host trusts. One that a server signed itself is refused, with its SHA-256 fingerprint in the log: compare that with the server's own and set it as `--vnc-certificate`, and no other certificate is taken from then on, nor anything sent in the clear. Any other server is spoken to unencrypted, VeNCrypt without a certificate included, and its password protects little by itself. Reach such a server past a network others can read through a tunnel.
+The connection is encrypted by `wss://`, and on a server that has VeNCrypt with a certificate (its X509 types), which is taken before any other type and may ask for `--vnc-username` beside the password. The certificate has to be for the host in the URL and lead to a root the Selkies host trusts. One that a server signed itself is refused, with its SHA-256 fingerprint in the log: compare that with the server's own and set it as `--vnc-certificate`, and no other certificate is taken from then on, nor anything sent in the clear. The word `trusted` in its place asks for the same encryption with a certificate that leads to such a root. Any other server is spoken to unencrypted, VeNCrypt without a certificate included, and its password protects little by itself. Reach such a server past a network others can read through a tunnel.
 
 With `--vnc-username` set, only such an encrypted connection is taken. A Mac with Screen Sharing, or a Windows server with MS-Logon II, asks for a user name without encrypting anything; `--vnc-weak-login=true` (`SELKIES_VNC_WEAK_LOGIN`) gives the user name and the password to such a server all the same. Neither login shows that it is the server that asks, so whoever can answer in its place gets the password, usually that of an account of the machine, and MS-Logon II hides it from nobody who reads the connection. Turn it on only where the connection runs through a tunnel or over a network of your own.
 
