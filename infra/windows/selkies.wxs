@@ -64,8 +64,14 @@
   makes one: a printer is one user's, and an installer that runs as SYSTEM, or was let
   through by another account, does not know whose.
 
+  scripts/install.ps1 keeps the installer in Program Files\Selkies Setup, since Windows
+  copies from where a product came from, as SYSTEM, to repair it or to add a choice.
+  Removing the product takes that folder as well, which is there for no other way to install.
+
   No password is a property here, since the installer's log holds every property.
-  The last dialog and the Start menu run `selkies service password` as the user. The
+  The last dialog and the Start menu run `selkies service password` as the user. With
+  PASSWORDLATER=1 the dialog does not: install.ps1 runs all of the installer as the
+  administrator Windows asked for, who may be somebody else, and asks the user itself. The
   Start menu also has the program itself, which streams until its window is closed, or
   says where the page of the service is: without the service nothing else starts it.
 
@@ -197,6 +203,7 @@
     <!-- What runs as SYSTEM is named by its full path, in the system's folder or in this one -->
     <CustomAction Id="NameSc" Property="ScExe" Value="[System64Folder]sc.exe" />
     <CustomAction Id="NameNetsh" Property="NetshExe" Value="[System64Folder]netsh.exe" />
+    <CustomAction Id="NameCmd" Property="CmdExe" Value="[System64Folder]cmd.exe" />
     <!-- HTTPS alone: without it a browser plays no stream of another computer, and the password
          would cross the network in the clear -->
     <CustomAction Id="NameReach" Property="ServiceReach" Value="--public --enable-https" />
@@ -237,6 +244,9 @@
     <CustomAction Id="RemovePrinter" FileKey="selkies.exe" ExeCommand="printer uninstall"
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
+    <CustomAction Id="RemoveSetup" Property="CmdExe" ExeCommand="/d /c rd /s /q &quot;[ProgramFiles64Folder]Selkies Setup&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
     <!-- gamepads -->
     <CustomAction Id="RemovePads" FileKey="selkies.exe" ExeCommand="pads uninstall"
                   Execute="deferred" Impersonate="no" Return="ignore" />
@@ -266,6 +276,7 @@
       <Custom Action="NameSc" Sequence="1001" />
       <Custom Action="NameNetsh" Sequence="1002" />
       <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
+      <Custom Action="NameCmd" Sequence="1004" />
       <Custom Action="RemovePrinter" Sequence="3497">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
@@ -282,6 +293,7 @@
       <Custom Action="InstallService" Sequence="6408">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
       <Custom Action="RemoveService" Sequence="6409">Installed AND &amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="StartService" Sequence="6410">SERVICEFOUND AND (NOT Installed OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")))</Custom>
+      <Custom Action="RemoveSetup" Sequence="6411">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
     </InstallExecuteSequence>
     <UIRef Id="SetupUI" />
   </Product>
@@ -389,8 +401,8 @@
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
 
       <InstallUISequence>
-        <Custom Action="OfferPassword" After="CostFinalize">NOT Installed AND NOT REPLACED</Custom>
-        <Custom Action="TickPassword" After="OfferPassword">NOT Installed AND NOT REPLACED</Custom>
+        <Custom Action="OfferPassword" After="CostFinalize">NOT Installed AND NOT REPLACED AND NOT PASSWORDLATER</Custom>
+        <Custom Action="TickPassword" After="OfferPassword">NOT Installed AND NOT REPLACED AND NOT PASSWORDLATER</Custom>
         <Custom Action="TickService" After="CostFinalize">Installed AND !Service=3</Custom>
         <Custom Action="TickFirewall" After="CostFinalize">Installed AND !Firewall=3</Custom>
         <Custom Action="TickCamera" After="CostFinalize">Installed AND !Camera=3</Custom>

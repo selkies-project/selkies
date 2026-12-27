@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 
 # A function goes before a command of PowerShell of the same name
 function Invoke-RestMethod([string]$Uri, [switch]$UseBasicParsing) {
+    if ($Uri -like '*/attestations/sha256:*') { return [pscustomobject]@{ attestations = @('one') } }
     if ($Uri -notlike '*/releases/download/here/SHA256SUMS') { throw "nobody serves $Uri" }
     "$((Get-FileHash $Installer -Algorithm SHA256).Hash.ToLower())  $(Split-Path -Leaf $Installer)`n"
 }
@@ -26,5 +27,5 @@ if ($Exchange) {
         Microsoft.PowerShell.Management\Start-Process @args
     }
 }
-$env:SELKIES_VERSION = 'here'
+if (-not $env:SELKIES_VERSION) { $env:SELKIES_VERSION = 'here' }
 Get-Content -Raw "$PSScriptRoot\..\install.ps1" | Invoke-Expression

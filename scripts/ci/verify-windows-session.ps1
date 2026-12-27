@@ -9,7 +9,8 @@
 #
 #   - The ordinary user starts the downloaded program from Explorer, types a
 #     password, and has the page until they close the window.
-#   - The one line of the docs, in Windows PowerShell, opens the installer.
+#   - The one line of the docs, in Windows PowerShell, opens the installer, and asks
+#     for the password in its own window once that is closed.
 #   - The installer's service serves the desktop over HTTPS, and the program
 #     started from Explorer beside it says so and starts nothing.
 #   - The ordinary user installs the native client from its installer and
@@ -150,6 +151,19 @@ function Get-Seen([string]$name) {
     $fields
 }
 
+# Press a button of a window at the screen, each by what it says
+function Press-Button([string]$window, [string]$button, [int]$seconds) {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $buttons = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+    $found = Wait-For "a button '$button' in a window '$window'" $seconds {
+        [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -match $window } | ForEach-Object { $_.FindAll('Descendants', $buttons) } |
+            Where-Object { $_.Current.Name -match $button -and $_.Current.IsEnabled } | Select-Object -First 1
+    }
+    $found.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
 function Invoke-Part([string]$name, [scriptblock]$part) {
     Write-Host "--- $name"
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -252,18 +266,33 @@ Assert (Test-Path "$env:LOCALAPPDATA\Selkies\password.txt") 'closing the window 
 
 # --- the one line of the docs ---
 
-Invoke-Part 'The line for PowerShell opens the installer' {
+Invoke-Part 'The line for PowerShell opens the installer, and asks for the password' {
+    $kept = "$env:LOCALAPPDATA\Selkies\password.txt"
+    Assert (-not (Test-Path $kept)) 'this user has no password yet'
     $line = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install-from-folder.ps1`" `"$installer`""
     $shell = Start-Process powershell.exe $line -PassThru
-    $dialog = Wait-For 'the installer shows its window' 60 {
-        Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle -eq 'Selkies Setup' | Select-Object -First 1
+    $null = $shell.Handle
+    try {
+        Wait-For 'the installer shows its window' 60 { Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle -eq 'Selkies Setup' } | Out-Null
+        # The window is there before what is in it
+        Start-Sleep 3
+        Save-Screen 'one-line'
+        Press-Button '^Selkies Setup$' '^Next$' 20
+        Press-Button '^Selkies Setup$' '^Install$' 20
+        Press-Button '^Selkies Setup$' '^Finish$' 120
+        Wait-Console $shell "A password for this user's Selkies server:" 60 | Out-Null
+        Save-Screen 'one-line-password'
+        Assert (-not (Test-Path $kept)) 'the installer itself set none'
+        Invoke-Desk type $shell.Id $word
+        Wait-Console $shell 'Again:' 10 | Out-Null
+        Invoke-Desk type $shell.Id $word
+        Wait-For 'the line ends' 30 { $shell.HasExited } | Out-Null
+        Assert ($shell.ExitCode -eq 0 -and (Test-Path $kept)) "the password is this user's, and the line ends with $($shell.ExitCode)"
+    } finally {
+        if (-not $shell.HasExited) { $shell | Stop-Process -Force }
+        Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle | Stop-Process -Force
+        Start-Process msiexec.exe "/x `"$installer`" /qn" -Wait
     }
-    # The window is there before what is in it
-    Start-Sleep 3
-    Save-Screen 'one-line'
-    "ok: the installer shows its window"
-    $dialog | Stop-Process -Force
-    Wait-For 'the line ends with it' 30 { $shell.HasExited } | Out-Null
 }
 
 # --- the service ---

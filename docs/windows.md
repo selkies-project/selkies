@@ -25,13 +25,24 @@ Open **Windows PowerShell** from the Start menu, paste this line, and press Ente
 irm https://docs.selkies.io/install.ps1 | iex
 ```
 
-It takes the installer of the newest release that has one, or else of the newest pre-release, and says which. It checks the file against the release's `SHA256SUMS` and opens it. Windows asks once whether Windows PowerShell may make changes, which takes an administrator of the computer; without one, [run the server by hand](#run-by-hand). What the installer asks then is [below](#what-it-asks). The same line upgrades. To read it first, open [the script](https://docs.selkies.io/install.ps1).
+It takes the installer of the newest release that has one, or else of the newest pre-release, and says which. It checks the file against the release's `SHA256SUMS`, asks GitHub whether the project built it, and opens it. Windows asks once whether Windows PowerShell may make changes, which takes an administrator of the computer; without one, [run the server by hand](#run-by-hand). What the installer asks then is [below](#what-it-asks); your password is asked for in the window where you pasted the line, once the installer is closed. The same line upgrades. To read it first, open [the script](https://docs.selkies.io/install.ps1).
 
 `SELKIES_VERSION` names another release by its tag, such as a pre-release by its hash:
 
 ```powershell
 $env:SELKIES_VERSION = '<tag>'; irm https://docs.selkies.io/install.ps1 | iex
 ```
+
+The window keeps that tag until you close it, so upgrade in a new one.
+
+Where the line fails, it says why. What helps:
+
+| It says | What to do |
+| --- | --- |
+| Error 407, or that the proxy wants authentication | Run `[Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials` first, or install [by hand](#by-hand) |
+| It could not download something | Look whether a browser on this computer opens `https://github.com`. Error 403 for the list of releases is GitHub's limit for one address: wait an hour, or name a tag |
+| A policy of this computer limits PowerShell | Install [by hand](#by-hand) |
+| There is no installer for ARM64 | Selkies has none for Windows on ARM |
 
 On some computers with Windows 11 **Smart App Control** blocks the installer, whichever way you take it, as it does every program that has no signature and that Microsoft does not know. It has no exception for a single program ([Microsoft's answers](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)), so Selkies does not run there while it is on.
 
@@ -86,7 +97,7 @@ No answer at all? Look whether Windows has the network as private, as above, and
 
 ### Change, upgrade, and remove
 
-To add a choice you left out, or take one back, find Selkies in Windows' settings under **Apps** and choose **Modify**, or open the installer of the version you have again and choose **Change**. A service that is there stays as it is: one that was added without the rule for private networks answers this computer alone, until you take the service out and add it again.
+To add a choice you left out, or take one back, find Selkies in Windows' settings under **Apps** and choose **Modify**, or paste the line again, or open the installer you downloaded, and choose **Change**. Windows takes the files from the installer: the line keeps it for that, and one you downloaded has to be where it was. A service that is there stays as it is: one that was added without the rule for private networks answers this computer alone, until you take the service out and add it again.
 
 **Repair**, beside **Change**, writes the programs anew. It stops the service for that and starts it again, with its arguments, so a page that streams from it loses the desktop for a moment.
 
@@ -106,6 +117,7 @@ The installer adds only this:
 
 | What | When | Gone |
 | --- | --- | --- |
+| `C:\Program Files\Selkies Setup`, the installer itself, 28 MB, from which Windows repairs Selkies or adds a choice | If you installed it with the line for PowerShell | With its removal |
 | `C:\Program Files\Selkies`, **Selkies server** and **Selkies password** in the Start menu, and the key `HKLM\Software\Selkies` | Always | With its removal |
 | The key `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\Selkies`, which tells the Event Viewer where the text of the service's entries is | Always | With its removal, or `service uninstall` |
 | The service `Selkies`, which starts with Windows and starts the server as somebody signs in | Only if you tick it, or name `Service` | With its removal, or `service uninstall` |
