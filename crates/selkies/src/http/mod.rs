@@ -341,8 +341,8 @@ pub trait Supervisor: Send + Sync {
     async fn diagnostics(&self) -> Json {
         Json::Object(serde_json::Map::new())
     }
-    /// The host gained or lost monitors, where the displays are those: the active transport lays
-    /// out what is left and tells its pages.
+    /// The host's monitors changed, where the displays are those: the active transport lays them
+    /// out anew and tells its pages.
     async fn refresh_displays(&self) {}
 }
 

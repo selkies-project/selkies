@@ -61,7 +61,7 @@ pub trait StreamingService: Send + Sync {
     async fn diagnostics(&self) -> Json {
         Json::Object(serde_json::Map::new())
     }
-    /// The host gained or lost monitors, where the displays are those.
+    /// The host's monitors changed, where the displays are those.
     async fn refresh_displays(&self) {}
 }
 

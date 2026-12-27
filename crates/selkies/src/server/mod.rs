@@ -316,7 +316,7 @@ pub async fn run_with_hooks(mut run_hooks: RunHooks) -> Result<(), String> {
             let mut watch = crate::display::geometry::MonitorWatch::default();
             loop {
                 crate::display::win32_display::monitors_changed(&mut watch).await;
-                info!(target: "display", "The host gained or lost a monitor.");
+                info!(target: "display", "The host's monitors changed.");
                 modes.refresh_displays().await;
             }
         });

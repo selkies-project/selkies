@@ -1225,8 +1225,8 @@ impl WebRtcService {
             .broadcast("server_settings", &self.server_settings_payload("primary"));
     }
 
-    /// The host gained or lost monitors: the displays past its last go, the rest are laid out
-    /// anew, and every page is told how many there are.
+    /// The host's monitors changed: the displays past the last one go, the rest are laid out anew,
+    /// and every page is told how many there are.
     pub async fn refresh_after_display_change(&self) {
         self.refresh_second_screen_capacity().await;
         let gone = {
