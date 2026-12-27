@@ -52,33 +52,42 @@ export function layoutFromLanguage(lang: string): string | null {
 }
 
 /**
+ * Reads what each key of the client's layout writes unshifted, by its `code`.
+ * A dead key is listed with the accent it writes alone.
+ * @returns The map, or `null` where the engine has none.
+ */
+export async function readLayoutKeys(): Promise<ReadonlyMap<string, string> | null> {
+  try {
+    const { keyboard } = navigator as Navigator & {
+      keyboard?: { getLayoutMap?: () => Promise<ReadonlyMap<string, string>> };
+    };
+    return await keyboard?.getLayoutMap?.() ?? null;
+  } catch (_) { return null; }
+}
+
+/**
  * Detects the physical layout through the keyboard layout map where the
  * engine exposes one, falling back to the language tag.
  * @returns The xkb layout name, or `null` when unknown.
  */
 export async function detectKeyboardLayout(): Promise<string | null> {
   try {
-    const kb = (navigator as Navigator & {
-      keyboard?: { getLayoutMap?: () => Promise<Map<string, string>> };
-    }).keyboard;
-    if (kb && typeof kb.getLayoutMap === 'function') {
-      const map = await kb.getLayoutMap();
-      if (map && map.size) {
-        const key = (code: string): string => (map.get(code) || '').toLowerCase();
-        if (key('KeyY') === 'z' && key('KeyZ') === 'y') {
-          // Swiss keeps QWERTZ but drops the German ß.
-          return key('Minus') === 'ß' ? 'de'
-            : (layoutFromLanguage(navigator.language) || 'de');
-        }
-        if (key('KeyQ') === 'a' && key('KeyA') === 'q') return 'fr';
-        if (key('Semicolon') === 'ñ') return 'es';
-        if (key('Semicolon') === 'ò') return 'it';
-        if (key('KeyY') === 'y' && key('KeyQ') === 'q') {
-          // The UK ISO layout puts '#' on the Backslash code; national
-          // QWERTY punctuation (Nordics etc.) is left to the language tag.
-          if (key('Backslash') === '#') return 'gb';
-          if (key('Semicolon') === ';') return 'us';
-        }
+    const map = await readLayoutKeys();
+    if (map && map.size) {
+      const key = (code: string): string => (map.get(code) || '').toLowerCase();
+      if (key('KeyY') === 'z' && key('KeyZ') === 'y') {
+        // Swiss keeps QWERTZ but drops the German ß.
+        return key('Minus') === 'ß' ? 'de'
+          : (layoutFromLanguage(navigator.language) || 'de');
+      }
+      if (key('KeyQ') === 'a' && key('KeyA') === 'q') return 'fr';
+      if (key('Semicolon') === 'ñ') return 'es';
+      if (key('Semicolon') === 'ò') return 'it';
+      if (key('KeyY') === 'y' && key('KeyQ') === 'q') {
+        // The UK ISO layout puts '#' on the Backslash code; national
+        // QWERTY punctuation (Nordics etc.) is left to the language tag.
+        if (key('Backslash') === '#') return 'gb';
+        if (key('Semicolon') === ';') return 'us';
       }
     }
   } catch (_) { /* best-effort probe */ }

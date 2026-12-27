@@ -107,6 +107,7 @@ pub static SUITES: &[Suite] = &[
         name: Some("unit/test_held_input_release"),
     },
     suite("tools/keys_only_audit.ts", "unit", 120),
+    suite("tools/dead_keys_audit.ts", "unit", 120),
     suite("tools/input_toggles_audit.ts", "unit", 120),
     suite("tools/file_dialogs_audit.ts", "unit", 120),
     suite("tools/relative_motion_audit.ts", "unit", 120),
@@ -1162,6 +1163,13 @@ pub static SUITES: &[Suite] = &[
         tier: "e2e",
         timeout: 600,
         selectors: &["x11", "wl", "x11-two", "wl-two", "x11-dashboards"],
+        name: None,
+    },
+    Suite {
+        path: "e2e/dead_keys.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &["ws", "wr"],
         name: None,
     },
     Suite {

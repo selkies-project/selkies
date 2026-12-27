@@ -87,6 +87,7 @@
 
 import { GamepadManager } from './gamepad.ts';
 import { Queue, isApplePlatform, isMacDesktop } from './util.ts';
+import { readLayoutKeys } from './keyboard-layout.ts';
 import { elementByTag, isElement, isRecord, isTag, nodeOr } from './narrow.ts';
 
 /** One relative move sent past the last pointer echo: its sequence number and its deltas. */
@@ -2072,8 +2073,10 @@ export class Input {
     _suppressDeadCompositionArmedAt!: number;
     /** Whether a dead key waits for the character key after it (`_writesByKeypress`). */
     _afterDeadKey!: boolean;
+    /** What each key of the client's layout writes unshifted, where the engine tells (`readLayoutKeys`). */
+    _layoutKeys: ReadonlyMap<string, string> | null = null;
     /** The keydown last seen, where it left its text to the keypress events after it (`_handleKeyPress`), else null. */
-    _writingKey!: { key: string; code: string } | null;
+    _writingKey!: { key: string; code: string; wrote?: boolean } | null;
     _pendingChord!: PendingChord | null;
     /** Code and time stamp of the keydown `_pendingChord` was last taken from. */
     _composedChordKey: string | undefined;
@@ -2457,7 +2460,7 @@ export class Input {
      * helper of the client desktop that acts on a held key (an input method,
      * a hold-for-accents popup) takes the key there before the page hears its
      * repeats, so a letter held to walk does nothing. On, the overlay is
-     * read-only: no helper is offered a key, `keydown` and `keyup` still
+     * read-only (`_applyKeysOnly`): no helper is offered a key, `keydown` and `keyup` still
      * reach the page, and a held key repeats into the session. Off by
      * default, since read-only also ends composition through a client input
      * method; a soft keyboard types into the assist field either way.
@@ -3079,6 +3082,8 @@ export class Input {
      * dashboard is told (`onkeysreleased`), whose soft keys show what is held.
      */
     resetKeyboard(): void {
+        this._afterDeadKey = false;
+        this._writingKey = null;
         this._stopKeyHeartbeat();
         clearTimeout(this._altGrTimeout);
         this._altGrArmed = false;
@@ -3223,7 +3228,7 @@ export class Input {
      * still streams to the remote desktop.
      */
     _handleKeyDown(event: KeyboardEvent): void {
-        this._writingKey = null;
+        this._typeUnwrittenKey();
         if (!event.ctrlKey) this._releaseZoomControl();
         this._noteKeyPress(event);
         if (this._escapeHatch(event)) {
@@ -3269,6 +3274,10 @@ export class Input {
             }
             this._releaseLostKey(keycode);
         }
+        if (this._takesDeadKeyBack(event)) {
+            _stopEvent(event);
+            return;
+        }
         if (this.isComposing || event.isComposing || event.keyCode === 229) {
             // Blink on Linux writes a dead key's accent alone at a key that types nothing,
             // Enter for one: it takes the key, and the accent is this keydown's keypress.
@@ -3286,7 +3295,7 @@ export class Input {
             const optionChord = this._macOptionAsAltActive(event) && _altPositionHeld(event);
             if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionChord) &&
                 (event.key !== 'Dead' || optionChord) && !this._composesText(event)) {
-                const chordKeysym = KeyboardUtil.getKeysymFromCode(event.code);
+                const chordKeysym = this._layoutKeysym(event.code) ?? KeyboardUtil.getKeysymFromCode(event.code);
                 if (chordKeysym) {
                     const commandAsControl = this._commandMeansControl(event);
                     if ((this.isComposing || event.isComposing) && !optionChord) {
@@ -3350,6 +3359,10 @@ export class Input {
             keysym = KeyboardUtil.getKeysymFromCode(event.code);
             this._suppressDeadCompositionArmedAt = performance.now();
         }
+
+        // A shortcut on a dead key (Ctrl+^ on a German layout) names no character.
+        if (event.key === 'Dead' && keysym === null && !event.getModifierState('AltGraph') &&
+            (event.ctrlKey || event.altKey || event.metaKey)) keysym = this._layoutKeysym(code);
 
         if (this._altGrArmed) {
             this._altGrArmed = false;
@@ -3461,8 +3474,11 @@ export class Input {
         // WebKit and Gecko on macOS never deliver the keyup of a key let go
         // while Command is down, so such a key goes out as a tap, and each of
         // its autorepeats as another; Blink's keyup then finds nothing held.
-        const tap = browser.isMac() && event.metaKey && _isPhysicalKey(event) &&
-            keysym !== null && !MODIFIER_STATE_BY_CODE[code];
+        // Blink's composer on Linux keeps the keyup of a shortcut's key too
+        // while a dead key waits.
+        const keyupLost = (browser.isMac() && event.metaKey) || (this._afterDeadKey && this._isLinuxBlink() &&
+            (event.ctrlKey || event.altKey || event.metaKey));
+        const tap = keyupLost && _isPhysicalKey(event) && keysym !== null && !MODIFIER_STATE_BY_CODE[code];
         const macAltHeld = this._macOptionAsAltActive(event) && _altPositionHeld(event);
         // Meta is exempt while the macOS Cmd-to-Ctrl swap carries the chord.
         if (keysym !== null && !MODIFIER_STATE_BY_CODE[code] &&
@@ -3504,7 +3520,8 @@ export class Input {
      * that do not combine arrive as a text input (`_handleTextInput`).
      *
      * A named key between the two (Shift, an arrow) leaves the wait standing,
-     * and a key that writes one character after all is typed all the same. A
+     * and a key that writes one character after all is typed all the same; on
+     * Linux a shortcut leaves it too, and any named key but a modifier ends it. A
      * shortcut chord is no text, nor is a keydown the page dispatched, which
      * no keypress follows.
      * @param event
@@ -3513,11 +3530,53 @@ export class Input {
     _writesByKeypress(event: KeyboardEvent): boolean {
         const linux = this._isLinuxBlink() && !/CrOS/.test(navigator.userAgent);
         if (!(browser.isWindows() || linux) || event.isTrusted === false) return false;
+        const chord = !event.getModifierState('AltGraph') && (event.ctrlKey || event.altKey || event.metaKey);
+        if (linux && chord) return false;
         const dead = event.key === 'Dead';
-        if (!dead && /^[A-Z][A-Za-z0-9]+$/.test(event.key)) return false;
+        if (!dead && /^[A-Z][A-Za-z0-9]+$/.test(event.key)) {
+            if (linux && !MODIFIER_STATE_BY_CODE[event.code]) this._afterDeadKey = false;
+            return false;
+        }
         const writes = dead || this._afterDeadKey;
         this._afterDeadKey = dead;
-        return writes && (event.getModifierState('AltGraph') || !(event.ctrlKey || event.altKey || event.metaKey));
+        return writes && !chord;
+    }
+
+    /**
+     * The keysym of the ASCII character a key of the client's layout writes
+     * unshifted, for a shortcut whose keydown does not name it, in Blink on a
+     * Linux desktop. A layout changed since shows at the next call.
+     * @param code
+     * @returns The keysym, or null where the layout map has none.
+     */
+    _layoutKeysym(code: string): number | null {
+        if (!this._isLinuxBlink()) return null;
+        const written = this._layoutKeys?.get(code);
+        this._readLayoutKeys();
+        return written !== undefined && /^[!-~]$/.test(written) ? Keysyms.lookup(written.charCodeAt(0)) : null;
+    }
+
+    /** Reads the client's layout for `_layoutKeysym`. */
+    _readLayoutKeys(): void {
+        void readLayoutKeys().then((keys: ReadonlyMap<string, string> | null): void => { this._layoutKeys = keys; });
+    }
+
+    /**
+     * Whether a BackSpace only takes back the dead key pressed just before it,
+     * for which nothing was sent: sent, it would delete the character in front.
+     * That is Blink's own composer on Linux, at work where no editable field
+     * has the focus (`keysOnly`); it reports the keydown, and on X11 never the
+     * keyup. In an editable field the toolkit's composer keeps such a BackSpace
+     * to itself, and one that arrives is for the text.
+     * @param event
+     * @returns
+     */
+    _takesDeadKeyBack(event: KeyboardEvent): boolean {
+        if (!this._afterDeadKey || event.key !== 'Backspace' || !this._isLinuxBlink() ||
+            (isTag(event.target, 'input') && !event.target.readOnly) ||
+            event.ctrlKey || event.altKey || event.metaKey) return false;
+        this._afterDeadKey = false;
+        return true;
     }
 
     /**
@@ -3529,6 +3588,7 @@ export class Input {
         const writing = this._writingKey;
         if (writing === null || !this._guac_markEvent(event)) return;
         _stopEvent(event);
+        writing.wrote = true;
         if (!_isCharacterKey(event.key)) return;
         const { key, code } = writing;
         const own = key !== 'Dead' && code !== 'Unidentified' && [...key].at(-1) === event.key;
@@ -3540,6 +3600,17 @@ export class Input {
         // The key wrote its character twice.
         this._sendKeyEvent(keysym, code, false);
         this._sendKeyEvent(keysym, code, true);
+    }
+
+    /**
+     * Types the character of a key that was left to its keypress (`_writesByKeypress`)
+     * where none came by the next key event: Blink writes nothing on Wayland, in a
+     * read-only field, for a dead key and a letter it does not combine with.
+     */
+    _typeUnwrittenKey(): void {
+        const writing = this._writingKey;
+        this._writingKey = null;
+        if (writing && !writing.wrote && !this.isComposing && _isCharacterKey(writing.key)) this._typeText(writing.key);
     }
 
     /** Keyup handler: releases the keysym the key went down with, with the macOS Command and Windows Shift cleanups. */
@@ -3578,6 +3649,10 @@ export class Input {
         _stopEvent(event);
 
         const code = KeyboardUtil.getKeyCode(event);
+        if (code === this._writingKey?.code) this._typeUnwrittenKey();
+        // Blink on Linux keeps to itself the keyup of a Shift let go while a
+        // dead key's composition is open, and the letter's shows it up.
+        if (this._isLinuxBlink() && event.isTrusted && !MODIFIER_STATE_BY_CODE[code]) this._releaseDesyncedModifiers(event);
 
         if (code === 'CapsLock' && KeyboardUtil.getKey(event) === 'CapsLock') {
             // Never forwarded on keydown, so nothing to release.
@@ -3623,6 +3698,10 @@ export class Input {
      * @param newText The preedit as it stands; empty takes it back.
      */
     _updateCompositionText(newText: string): void {
+        // Blink on Wayland starts a composition for a shortcut on a dead key,
+        // whose accent would go out as a second shortcut.
+        if (this.compositionString === "" && this._isLinuxBlink() &&
+            Object.values(this._keyDownList).some(_isChordModifierKeysym)) return;
         if (Input.preeditOnPage) {
             this.compositionString = newText || "";
             this._showCompositionBox(this.compositionString);
@@ -5828,9 +5907,17 @@ export class Input {
         this._clearCompositionHostSoon();
     }
 
-    /** Makes the overlay read-only while the keyboard is keys only (`keysOnly`), and editable otherwise. */
+    /**
+     * Makes the overlay read-only while the keyboard is keys only (`keysOnly`),
+     * and editable otherwise. Gecko on Linux composes no dead key in a
+     * read-only field, nor says which accent it was, so there the field stays
+     * editable with its input method turned off by style, which leaves Gecko
+     * the dead keys alone.
+     */
     _applyKeysOnly(): void {
-        this.element.toggleAttribute('readonly', Input.keysOnly);
+        const byStyle = browser.isFirefox() && browser.isLinux() && !/Android/.test(navigator.userAgent);
+        this.element.toggleAttribute('readonly', Input.keysOnly && !byStyle);
+        if (byStyle) this.element.style.setProperty('ime-mode', Input.keysOnly ? 'disabled' : 'auto');
     }
 
     /**
@@ -7585,6 +7672,7 @@ export class Input {
         if (!this.cursorDiv.isConnected) document.body.appendChild(this.cursorDiv);
         this._watchCursorScale();
         this._applyKeysOnly();
+        this._readLayoutKeys();
         this._focusCompositionHost();
         this.listeners.push(addListener(this.element, 'resize', this._windowMath, this));
         this.listeners.push(addListener(document, 'pointerlockchange', this._pointerLock, this));
