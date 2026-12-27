@@ -26,7 +26,7 @@ With it, each client gamepad is an Xbox 360 controller to Windows, plugged in wh
 
 ## Sound
 
-The server records what a playback device plays. A machine without sound hardware has no playback device, and the log says `no default WASAPI endpoint`. Install a virtual sound device, make it the default playback device, and restart the server.
+The server records what a playback device plays. A machine without sound hardware has no playback device, and the log says `no default audio endpoint`. Install a virtual sound device, make it the default playback device, and restart the server.
 
 The microphone of a client needs a virtual cable, since Windows gives a program no way to make a microphone. The server finds VB-CABLE and Steam's by itself. With VB-CABLE, applications record the voice from **CABLE Output** while the server plays it into **CABLE Input**. Without a cable it plays on the default playback device, where only someone at the machine hears it. `--microphone-enabled` turns the microphone on.
 

@@ -104,9 +104,8 @@ cargo xtask suites --match 'matrix and proxy'                       # both trans
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `E2E_DISPLAY` | none; required | X display the server streams from. Deliberately not defaulted and never inherited from `DISPLAY`: the suites inject input and resize the root window, so pointing them at a real session damages it. Provision a throwaway server (`Xvfb :N -screen 0 8192x4096x24 -noreset`) and name it here. |
-| `E2E_PORT` | a free port | Server port; everything the server exposes, `/api/metrics` included, is on it. Left unset each suite process takes its own, so runs do not have to be serialized. Set it when something in front of the server needs a fixed one. |
 | `E2E_WORKDIR` | `$TMPDIR/selkies-tests` | Server log, shim recordings, and other scratch. Run through the driver, each case's logs are also copied into `suite-logs/<case>/` under it, which CI uploads. Its `run/` is the `XDG_RUNTIME_DIR` every compositor, observer, and client the suites start is given, so their sockets never land in a desktop session's own. |
-| `SELKIES_TEST_SERVER` | `target/release/selkies` in the tree, else `selkies` on `PATH` | The selkies server under test. |
+| `SELKIES_TEST_SERVER` | `target/release/selkies` in the tree, else `selkies` on `PATH` | The selkies server under test. Each suite process starts it on a free port of its own, so runs do not have to be serialized. |
 | `E2E_PAGE_CALL_TIMEOUT` | `60` | Seconds a browser is given to answer a call that carries no deadline of its own (`evaluate`, a close). An engine whose renderer wedges would otherwise hold a suite to the runner's kill; past the bound the call raises and the suite reports who did not answer. 0 turns it off. |
 | `E2E_CHROME` | unset | System Chrome/Chromium binary. Unset uses Playwright's bundled Chromium. |
 | `SELKIES_SUITES_HOST` | the debug build in the target directory (`CARGO_TARGET_DIR`, else `target/`), built first where `cargo` is on `PATH` | The `suites-host` program the Playwright suites start their servers through. |

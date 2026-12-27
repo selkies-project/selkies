@@ -446,9 +446,8 @@ def my_callback(frame):
 `memoryview(frame)` aliases the native encoder buffer with **no copy**, on **every supported
 Python version (3.9 and newer)**. The frame object owns its buffer and keeps it alive until every
 consumer — including a transport that retained a slice during a partial write — has released its
-view, so the hand-off is memory-safe. (The old `deferred_free` / `OwnedFrame` / PEP 688 /
-Python-3.12-only path is gone; the native buffer protocol does this on all versions.) Hand the
-view straight to an async socket; keep the frame referenced for the duration of the send.
+view, so the hand-off is memory-safe. Hand the view straight to an async socket; keep the frame
+referenced for the duration of the send.
 
 ```python
 def my_callback(frame):

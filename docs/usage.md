@@ -173,7 +173,7 @@ Every control endpoint lives under `/api`, behind the same credentials as the re
 
 ### Session diagnostics
 
-To gather a diagnostics bundle for a bug report, open the side menu (or floating stats panel) as a controller and select **Copy diagnostics**. The dashboard combines `GET /api/diagnostics` with the browser's decoder probe results, chosen codec, transport statistics (WebSockets RTT/hold state or WebRTC `getStats` figures without raw IP addresses), recent `stream_stats` samples, and recent console warnings/errors, and displays the redacted JSON bundle for review before you copy or download it. View-only sessions cannot access server diagnostics.
+To gather a diagnostics bundle for a bug report, open the side menu (or floating stats panel) as a controller and select **Export diagnostics**. The dashboard combines `GET /api/diagnostics` with the browser's decoder probe results, chosen codec, transport statistics (WebSockets RTT/hold state or WebRTC `getStats` figures without raw IP addresses), recent `stream_stats` samples, and recent console warnings/errors, and shows the redacted JSON bundle for review before you copy it with **Copy JSON** or save it with **Download JSON**. View-only sessions cannot access server diagnostics.
 
 Under `--wm` the server also writes the environment it starts the session's programs in (its display sockets, session bus, and device interposers) to `$XDG_RUNTIME_DIR/selkies-session-env.json`, a JSON object readable by the session user alone, once the session's displays are known, so a program running beside the server can start applications into the session the way its menus do. Every start of the desktop shell carries a random `SELKIES_SHELL_ID` of its own, which the applications it launches inherit.
 
