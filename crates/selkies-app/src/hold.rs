@@ -52,6 +52,8 @@ impl Hold {
 #[cfg(windows)]
 mod system {
     //! A hook on a thread of its own, since the system waits for it with every key of every program.
+    //! It is not shown those of the program's own window where the program has the keyboards' raw
+    //! input, which winit asked for too, so the copy in `vendor/winit` asks for the mice's alone.
 
     use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
     use std::sync::mpsc::channel;

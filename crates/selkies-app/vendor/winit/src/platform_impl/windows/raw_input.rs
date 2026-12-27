@@ -2,7 +2,7 @@ use std::mem::{self, size_of};
 use std::ptr;
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
+    HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
 };
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -146,20 +146,14 @@ pub fn register_all_mice_and_keyboards_for_raw_input(
         DeviceEvents::Always => RIDEV_DEVNOTIFY | RIDEV_INPUTSINK,
     };
 
-    let devices: [RAWINPUTDEVICE; 2] = [
-        RAWINPUTDEVICE {
-            usUsagePage: HID_USAGE_PAGE_GENERIC,
-            usUsage: HID_USAGE_GENERIC_MOUSE,
-            dwFlags: flags,
-            hwndTarget: window_handle,
-        },
-        RAWINPUTDEVICE {
-            usUsagePage: HID_USAGE_PAGE_GENERIC,
-            usUsage: HID_USAGE_GENERIC_KEYBOARD,
-            dwFlags: flags,
-            hwndTarget: window_handle,
-        },
-    ];
+    // Selkies: the mice alone. A program that has the keyboards' raw input is not shown the keys of
+    // its own window by a low-level hook, which the client keeps the system's shortcuts by
+    let devices: [RAWINPUTDEVICE; 1] = [RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_MOUSE,
+        dwFlags: flags,
+        hwndTarget: window_handle,
+    }];
 
     register_raw_input_devices(&devices)
 }
