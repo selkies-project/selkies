@@ -20,7 +20,7 @@ use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
     AppEntry, AppJobInfo, CertificateAsk, FileEntry, HomeAsk, HubTab, LinkAsk, ModalKind, Opening,
-    PageNotice, PageTool, Unfinished,
+    PageNotice, PageTool, ToastLevel, Unfinished,
 };
 use selkies_ui::tree::What;
 use serde_json::{Value, json};
@@ -1014,4 +1014,28 @@ fn written() -> Unfinished {
         line: 20.0,
         told: true,
     }
+}
+
+#[test]
+fn a_notice_stands_for_its_time_however_long_the_host_sleeps() {
+    let mut ui = open(LOOKS[0], ViewportPreset::Desktop720p.metrics());
+    let standing = |ui: &SelkiesUi| ui.state.toasts.len();
+    // It came at the end of a long sleep, which is not of its time.
+    let _ = ui.tick(16, true);
+    let first = ui.state.push_toast(ToastLevel::Info, "Connected", 3_000);
+    let _ = ui.tick(60_000, true);
+    assert_eq!((standing(&ui), ui.state.toasts[0].ttl_ms), (1, 3_000));
+    for left in [2_500, 2_000, 1_500, 1_000, 500] {
+        let _ = ui.tick(500, true);
+        assert_eq!(ui.state.toasts[0].ttl_ms, left);
+    }
+    let _ = ui.tick(500, true);
+    assert_eq!(standing(&ui), 0);
+    // The next one is a new one.
+    let second = ui.state.push_toast(ToastLevel::Info, "Connected", 3_000);
+    assert_ne!(first, second, "a press on the one is none on the other");
+    let _ = ui.tick(3_000, true);
+    assert_eq!(standing(&ui), 1);
+    let _ = ui.tick(3_000, true);
+    assert_eq!(standing(&ui), 0);
 }

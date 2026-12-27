@@ -384,7 +384,7 @@ fn a_question_ends_with_its_notice() {
 
     // One that passes, or that other notices push out, is a no.
     let passes: [fn(&mut Stage); 2] = [
-        |stage| stage.front.ui.state.tick_toasts(60_000),
+        |stage| stage.front.ui.state.tick_toasts(60_000, u64::MAX),
         |stage| {
             for nth in 0..4 {
                 stage.hears(SessionUpdate::Notice(format!("{nth}")));

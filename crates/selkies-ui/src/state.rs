@@ -947,7 +947,7 @@ const MOST_TOASTS: usize = 4;
 /// Transient toast notification queued for display by the active UI shell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Toast {
-    /// Monotonic toast identifier.
+    /// Its number, which no other has had.
     pub id: u64,
     /// Visual severity level.
     pub level: ToastLevel,
@@ -2167,6 +2167,8 @@ pub struct UiState {
     /// What an input method is writing for the session.
     #[serde(skip)]
     pub unfinished: Option<Unfinished>,
+    /// How many notices there were so far.
+    pub toasts_made: u64,
     /// The control that is off and was pointed at or pressed, whose hint is shown for why.
     #[serde(skip)]
     pub asked_why: Option<String>,
@@ -2260,6 +2262,7 @@ impl UiState {
             motion: UiMotion::default(),
             hovered_id: None,
             unfinished: None,
+            toasts_made: 0,
             asked_why: None,
             icon_textures: IconTextureCache::default(),
             hub_images: HubImageCache::default(),
@@ -2861,13 +2864,8 @@ impl UiState {
         message: impl Into<String>,
         ttl_ms: u32,
     ) -> u64 {
-        let next_id = self
-            .toasts
-            .iter()
-            .map(|toast| toast.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.toasts_made += 1;
+        let next_id = self.toasts_made;
         self.toasts.push(Toast {
             id: next_id,
             level,
@@ -2947,10 +2945,13 @@ impl UiState {
         self.stand("lost", ToastLevel::Error, words, offer);
     }
 
-    /// Advances toast lifetimes by `delta_ms` and removes expired entries.
-    pub fn tick_toasts(&mut self, delta_ms: u32) {
+    /// Has `delta_ms` pass for the notices up to the one `newest`, and takes away those whose time is
+    /// over.
+    pub fn tick_toasts(&mut self, delta_ms: u32, newest: u64) {
         self.toasts.retain_mut(|toast| {
-            toast.ttl_ms = toast.ttl_ms.saturating_sub(delta_ms);
+            if toast.id <= newest {
+                toast.ttl_ms = toast.ttl_ms.saturating_sub(delta_ms);
+            }
             toast.ttl_ms > 0
         });
     }
@@ -2981,7 +2982,7 @@ mod tests {
         state.push_toast(ToastLevel::Info, "other", 3_000);
         state.say_lost(true);
         state.say_lost(true);
-        state.tick_toasts(3_600_000);
+        state.tick_toasts(3_600_000, u64::MAX);
         assert_eq!(state.toasts.len(), 1, "once, and after an hour still");
         state.push_toast(ToastLevel::Info, "other", 3_000);
         state.say_lost(false);
@@ -2995,7 +2996,7 @@ mod tests {
             let mut state = UiState::new();
             state.say_lost(true);
             state.say_blocked(leave);
-            state.tick_toasts(3_600_000);
+            state.tick_toasts(3_600_000, u64::MAX);
             let toast = state.toasts.last().expect("a notice");
             assert_eq!(toast.level, ToastLevel::Error);
             assert_eq!(toast.offer.is_some(), leave);
@@ -3140,9 +3141,9 @@ mod tests {
 
         let id = state.push_toast(ToastLevel::Success, "Connected", 3000);
         assert_eq!(id, 1);
-        state.tick_toasts(1000);
+        state.tick_toasts(1000, u64::MAX);
         assert_eq!(state.toasts.len(), 1);
-        state.tick_toasts(2000);
+        state.tick_toasts(2000, u64::MAX);
         assert!(state.toasts.is_empty());
     }
 

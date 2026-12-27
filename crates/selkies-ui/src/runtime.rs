@@ -42,6 +42,8 @@ use crate::ui_kit;
 
 /// How far a pointer moves before a press on the handle is a drag, in logical pixels.
 const DRAG_AFTER: f32 = 8.0;
+/// The most that anything moves on by at once, in milliseconds, however long the host slept.
+const LONGEST_STEP: u32 = 100;
 
 /// What a point is on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +120,8 @@ pub struct SelkiesUi {
     header_pressed: Option<(u64, f32, f32)>,
     elapsed_ms: u64,
     reduced_motion: bool,
+    /// The newest notice there was as time last passed: a newer one came at the end of that time.
+    newest_toast: u64,
 }
 
 /// Metrics without a value that could not be a window's.
@@ -152,6 +156,7 @@ impl SelkiesUi {
         let look = Look::new(&state, &metrics);
         let mut ui = Self {
             keyboard_captured: state.dashboard_open || state.is_in_hub(),
+            newest_toast: 0,
             state,
             metrics,
             clock: AnimClock::new(true),
@@ -488,12 +493,14 @@ impl SelkiesUi {
             .or_else(|| toast.into_iter().chain(handle).min())
     }
 
-    /// Lets `dt_ms` pass, and returns whether there is something to draw.
+    /// Lets `dt_ms` pass, which may be the whole of a long sleep, and returns whether there is something
+    /// to draw.
     pub fn tick(&mut self, dt_ms: u32, is_gpu: bool) -> bool {
+        let step_ms = dt_ms.min(LONGEST_STEP);
         let moves = is_gpu && !self.reduced_motion;
         self.clock.set_gpu(moves);
         self.clock.begin_frame();
-        self.elapsed_ms = self.elapsed_ms.saturating_add(u64::from(dt_ms));
+        self.elapsed_ms = self.elapsed_ms.saturating_add(u64::from(step_ms));
         let state = &mut self.state;
         state
             .motion
@@ -510,20 +517,21 @@ impl SelkiesUi {
             state.motion.open_spring.current,
             state.motion.activator_hover.current,
         );
-        let mut moved = state.motion.tick(dt_ms, moves, pulse);
-        moved |= state.tick_hub_springs(dt_ms, moves);
+        let mut moved = state.motion.tick(step_ms, moves, pulse);
+        moved |= state.tick_hub_springs(step_ms, moves);
         let after = (
             state.motion.open_spring.current,
             state.motion.activator_hover.current,
         );
         for axis in self.scrolls.values_mut() {
-            moved |= axis.tick(dt_ms, self.elapsed_ms, moves);
+            moved |= axis.tick(step_ms, self.elapsed_ms, moves);
         }
         if moved || self.scrolls.values().any(ScrollAxis::is_animating) {
             self.clock.mark_active();
         }
         let toasts = self.state.toasts.len();
-        self.state.tick_toasts(dt_ms);
+        self.state.tick_toasts(dt_ms, self.newest_toast);
+        self.newest_toast = self.state.toasts_made;
         let at_rest = self.is_at_rest();
         let faded = self.state.activator.tick_auto_hide(dt_ms, at_rest, moves);
         if faded && moves {
