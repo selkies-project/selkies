@@ -15,6 +15,7 @@ use serde_json::{Value as Json, json};
 
 use crate::audio::AudioDecodes;
 use crate::core::PRIMARY_DISPLAY;
+#[cfg(target_os = "linux")]
 use crate::ws::app::PushAudioHost;
 use crate::ws::client::Frame;
 use crate::ws::client::testing::FakeSocket;
@@ -1898,6 +1899,7 @@ async fn a_second_display_leaves_the_audio_format_alone() {
 
 /// An embedding application's encoder keeps its coding and packets, so its pages are offered those
 /// alone and a pick their browser stored for another server is not shown as taken.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_application_s_audio_format_is_the_only_one_offered() {
     let audio = PushAudioHost::new(pcmflux::AudioCaptureSettings {
