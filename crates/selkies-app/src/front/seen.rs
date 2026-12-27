@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use selkies_ui::rules::FOLLOW_DISPLAY;
 use serde_json::{Map, Value};
 
-use super::{FrontController, PADS};
+use super::{FrontController, PADS, UiCommand};
 
 /// How long a window is out of sight before its picture stops: switching between programs takes
 /// it away for less.
@@ -162,6 +162,11 @@ impl FrontController {
         }
         if self.ui.state.trackpad() {
             self.point_here(true);
+        }
+        // Files asked for while there was no connection are listed now.
+        if self.ui.state.files.error.is_some() {
+            let path = self.ui.state.files.cwd.clone();
+            self.execute_ui_command(UiCommand::BrowseFiles { path });
         }
     }
 

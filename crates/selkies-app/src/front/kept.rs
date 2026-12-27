@@ -170,6 +170,33 @@ fn what_a_user_set_is_there_at_the_next_start() {
 }
 
 #[test]
+fn files_that_could_not_be_listed_are_once_the_server_is_back() {
+    let dir = TempDirGuard::new("kept-files");
+    let mut desk = Desk::begun(&dir.0, &settings());
+    let mut listed_anew = |failed: bool| {
+        let result = if failed {
+            Err("the server was not reached".to_owned())
+        } else {
+            Ok(BrowseResponse::default())
+        };
+        let path = "docs".to_owned();
+        let browsed = SessionUpdate::FilesBrowsed { path, result };
+        desk.front.ui.state.files.cwd = "docs".to_owned();
+        desk.front.apply_session_update(browsed);
+        while desk.told.try_recv().is_ok() {}
+        desk.front.met_anew();
+        let told = std::iter::from_fn(|| desk.told.try_recv().ok());
+        let mut asked = told.filter_map(|command| match command {
+            SessionCommand::BrowseFiles(path) => Some(path),
+            _ => None,
+        });
+        asked.next()
+    };
+    assert_eq!(listed_anew(true).as_deref(), Some("docs"));
+    assert_eq!(listed_anew(false), None);
+}
+
+#[test]
 fn a_still_screens_exact_pixels_are_asked_for_named_or_not() {
     const KEY: &str = "video_lossless_still";
     for named in [true, false] {

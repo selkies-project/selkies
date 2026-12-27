@@ -29,7 +29,9 @@ use url::Url;
 
 use super::abroad;
 use crate::tls::build_rustls_client_config;
-use crate::types::{AuthConfig, ClientConfig, ClientCoreError, Result, UntrustedCertificate};
+use crate::types::{
+    AuthConfig, ClientConfig, ClientCoreError, Result, Unreached, UntrustedCertificate,
+};
 
 /// Custom token header attached for [`AuthConfig::Token`] alongside `Authorization: Bearer`.
 pub const SELKIES_TOKEN_HEADER: &str = "x-selkies-token";
@@ -799,7 +801,15 @@ impl SelkiesHttpClient {
             {
                 ClientCoreError::Tls(format!("HTTPS request to {} failed: {err}", self.host_key))
             } else if err.is_connect() {
-                ClientCoreError::Http(format!("HTTP request to {url} failed: {err}"))
+                log::info!(target: "http", "{} was not asked for: {msg}", url.path());
+                ClientCoreError::Unreached {
+                    why: if msg.contains("ConnectionRefused") {
+                        Unreached::Refused
+                    } else {
+                        Unreached::NoAnswer
+                    },
+                    detail: "the server was not reached".to_owned(),
+                }
             } else {
                 log::info!(target: "http", "the request to {} broke: {msg}", url.path());
                 ClientCoreError::Broken
@@ -1347,6 +1357,18 @@ mod tests {
         assert!(matches!(refused, ClientCoreError::Untrusted(cert) if cert.changed));
 
         server.await.expect("tls server join");
+
+        // Nothing listens there any more.
+        let client4 = SelkiesHttpClient::new(&cfg).expect("client 4");
+        let gone = client4.status().await.expect_err("not reached");
+        assert!(matches!(
+            gone,
+            ClientCoreError::Unreached {
+                why: Unreached::Refused,
+                ..
+            }
+        ));
+        assert_eq!(gone.to_string(), "the server was not reached");
 
         let expected_basic = format!("Basic {}", BASE64.encode(b"abc:secret"));
         let recorded_auth = basic_seen.lock();
