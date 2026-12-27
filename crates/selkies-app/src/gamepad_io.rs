@@ -53,6 +53,44 @@ pub struct GamepadPollOutput {
     pub ui_snapshots: Vec<UiGamepadSnapshot>,
 }
 
+/// The longest a controller shakes without another word of the server's, as a browser has it.
+#[cfg(not(target_family = "wasm"))]
+const LONGEST_RUMBLE_MS: u32 = 5_000;
+
+/// How each controller shakes, by its slot, and until when. What the server says of one is the sum of
+/// all that plays there, so it takes the place of what was said before. An effect ends as it is
+/// dropped.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+struct Shaking<E>([Option<(Instant, E)>; MAX_GAMEPAD_SLOTS]);
+
+#[cfg(not(target_family = "wasm"))]
+impl<E> Default for Shaking<E> {
+    fn default() -> Self {
+        Self([const { None }; MAX_GAMEPAD_SLOTS])
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<E> Shaking<E> {
+    fn play(&mut self, slot: usize, effect: Option<(Instant, E)>) {
+        if let Some(held) = self.0.get_mut(slot) {
+            *held = effect;
+        }
+    }
+
+    /// Lets go of what is over by `now`.
+    fn end(&mut self, now: Instant) {
+        for held in &mut self.0 {
+            held.take_if(|(until, _)| *until <= now);
+        }
+    }
+
+    fn still(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Cross-platform gamepad polling and haptic rumble engine.
 pub struct GamepadEngine {
     #[cfg(not(target_family = "wasm"))]
@@ -60,7 +98,7 @@ pub struct GamepadEngine {
     #[cfg(not(target_family = "wasm"))]
     slot_ids: [Option<GamepadId>; MAX_GAMEPAD_SLOTS],
     #[cfg(not(target_family = "wasm"))]
-    active_effects: Vec<(Instant, Effect)>,
+    effects: Shaking<Effect>,
     tracker: GamepadStateTracker,
     enabled: bool,
     rumble_enabled: bool,
@@ -108,7 +146,7 @@ impl GamepadEngine {
             #[cfg(not(target_family = "wasm"))]
             slot_ids: [None; MAX_GAMEPAD_SLOTS],
             #[cfg(not(target_family = "wasm"))]
-            active_effects: Vec::new(),
+            effects: Shaking::default(),
             tracker: GamepadStateTracker::default(),
             enabled: true,
             rumble_enabled: true,
@@ -126,7 +164,7 @@ impl GamepadEngine {
             #[cfg(not(target_family = "wasm"))]
             slot_ids: [None; MAX_GAMEPAD_SLOTS],
             #[cfg(not(target_family = "wasm"))]
-            active_effects: Vec::new(),
+            effects: Shaking::default(),
             tracker: GamepadStateTracker::default(),
             enabled: true,
             rumble_enabled: true,
@@ -155,6 +193,7 @@ impl GamepadEngine {
             #[cfg(not(target_family = "wasm"))]
             {
                 self.slot_ids = [None; MAX_GAMEPAD_SLOTS];
+                self.effects.still();
             }
             return self.tracker.disconnect_all();
         }
@@ -166,8 +205,14 @@ impl GamepadEngine {
         self.rumble_enabled = enabled;
         #[cfg(not(target_family = "wasm"))]
         if !enabled {
-            self.active_effects.clear();
+            self.effects.still();
         }
+    }
+
+    /// The session is over, and the last controller it shook is to be still.
+    #[cfg(not(target_family = "wasm"))]
+    fn still(&mut self) {
+        self.effects.still();
     }
 
     /// How long to sleep for a controller to say something.
@@ -231,8 +276,7 @@ impl GamepadEngine {
         #[cfg(not(target_family = "wasm"))]
         {
             let now = Instant::now();
-            self.active_effects
-                .retain(|(expires_at, _)| *expires_at > now);
+            self.effects.end(now);
 
             // Drain pending gilrs events so internal gamepad state is current.
             while let Some(event) = self.gilrs.as_mut().and_then(Gilrs::next_event) {
@@ -296,21 +340,28 @@ impl GamepadEngine {
 
     /// Triggers force-feedback rumble on the physical gamepad mapped to `cmd.slot`.
     pub fn apply_rumble(&mut self, cmd: RumbleCommand) {
-        if !self.enabled || !self.rumble_enabled || cmd.duration_ms == 0 {
+        if !self.enabled || !self.rumble_enabled {
             return;
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            let slot = usize::from(cmd.slot);
+            let shakes = cmd.duration_ms > 0 && (cmd.strong > 0.0 || cmd.weak > 0.0);
+            if !shakes {
+                self.effects.play(slot, None);
+                return;
+            }
             let Some(gilrs) = self.gilrs.as_mut() else {
                 return;
             };
-            let Some(Some(id)) = self.slot_ids.get(usize::from(cmd.slot)).copied() else {
+            let Some(Some(id)) = self.slot_ids.get(slot).copied() else {
                 return;
             };
             if !gilrs.gamepad(id).is_ff_supported() {
                 return;
             }
-            let duration = Ticks::from_ms(cmd.duration_ms);
+            let duration_ms = cmd.duration_ms.min(LONGEST_RUMBLE_MS);
+            let duration = Ticks::from_ms(duration_ms);
             let strong_mag = (cmd.strong.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
             let weak_mag = (cmd.weak.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
 
@@ -343,8 +394,8 @@ impl GamepadEngine {
             if let Ok(effect) = builder.gamepads(&[id]).finish(gilrs)
                 && effect.play().is_ok()
             {
-                let expires = Instant::now() + Duration::from_millis(u64::from(cmd.duration_ms));
-                self.active_effects.push((expires, effect));
+                let expires = Instant::now() + Duration::from_millis(u64::from(duration_ms));
+                self.effects.play(slot, Some((expires, effect)));
             }
         }
         #[cfg(target_family = "wasm")]
@@ -358,7 +409,7 @@ impl GamepadEngine {
         #[cfg(not(target_family = "wasm"))]
         {
             self.slot_ids = [None; MAX_GAMEPAD_SLOTS];
-            self.active_effects.clear();
+            self.effects.still();
         }
         self.tracker.disconnect_all()
     }
@@ -473,6 +524,9 @@ fn work(engine: &mut GamepadEngine, orders: &Receiver<Order>, said: &Mutex<Said>
         let now = match order {
             Some(Order::Session(on)) => {
                 in_session = on;
+                if !on {
+                    engine.still();
+                }
                 None
             }
             Some(Order::Enabled(on)) => {
@@ -594,6 +648,27 @@ mod tests {
         pads.follow(true);
         pads.set_enabled(false);
         assert_eq!(pads.take(), (Vec::new(), None));
+    }
+
+    #[test]
+    fn a_controller_shakes_as_was_said_last_and_no_longer() {
+        let effect = Arc::new(());
+        let playing = || Arc::strong_count(&effect) - 1;
+        let now = Instant::now();
+        let until = |ms| Some((now + Duration::from_millis(ms), Arc::clone(&effect)));
+        let mut shaking = Shaking::default();
+        shaking.play(0, until(2_000));
+        shaking.play(1, until(100));
+        shaking.play(0, until(2_000));
+        assert_eq!(playing(), 2, "one each, and none on top of another");
+        shaking.end(now + Duration::from_millis(100));
+        assert_eq!(playing(), 1);
+        shaking.play(0, None);
+        assert_eq!(playing(), 0, "the server ended it");
+        shaking.play(3, until(2_000));
+        shaking.play(MAX_GAMEPAD_SLOTS, until(2_000));
+        shaking.still();
+        assert_eq!(playing(), 0);
     }
 
     #[test]
