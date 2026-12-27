@@ -14,10 +14,11 @@
 //! [`make_self_signed_cert`]: a P-384 pair for `localhost`, the host's name, and the loopback
 //! addresses under both spellings (a published container port is what most deployments type,
 //! and a certificate naming only `localhost` fails hostname verification at 127.0.0.1),
-//! written to the configured path when its directory is writable and to the user's state
-//! directory otherwise, and reused on the next start so the exception a browser was told to
-//! make survives it. A pair from before the address names were issued is replaced rather than
-//! carried forward.
+//! written to the configured path when one was named and its directory is writable, and to the
+//! user's state directory otherwise, and reused on the next start so the exception a browser was
+//! told to make survives it. A pair from before the address names were issued is replaced rather
+//! than carried forward. The log names the SHA-256 fingerprint of what is served, for whoever is
+//! asked to trust it.
 //!
 //! On Windows no pair is configured by default, the state directory is `%LOCALAPPDATA%\Selkies`, and
 //! a list says who reaches a file: the pair is written so that no other account does, and a key
@@ -39,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use parking_lot::RwLock;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
@@ -106,17 +108,42 @@ pub fn configured_certs(cfg: &TlsConfig) -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 /// Where a generated pair may live, most preferred first: the configured path, so an
-/// operator who pointed at one gets the pair there, then the state directory, which catches a
-/// user install (the default `ssl-cert-snakeoil` path means anyone not running as root).
+/// operator who pointed at one gets the pair there, then the state directory. Where nobody
+/// pointed at any, the state directory comes first: it is in the home, which a container keeps
+/// on a volume and its `/etc` not, and a new pair at each start is a new one to trust.
 pub fn self_signed_candidates(cfg: &TlsConfig) -> Vec<(PathBuf, PathBuf)> {
+    candidates_beside(cfg, state_dir())
+}
+
+/// [`self_signed_candidates`] with `state` as the state directory.
+fn candidates_beside(cfg: &TlsConfig, state: Option<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
     let mut candidates = Vec::new();
     if !cfg.cert.is_empty() && !cfg.key.is_empty() {
         candidates.push((absolute(&cfg.cert), absolute(&cfg.key)));
     }
-    if let Some(state) = state_dir() {
+    if let Some(state) = state {
         candidates.push((state.join("selkies.pem"), state.join("selkies.key")));
     }
+    let default = TlsConfig::default();
+    if cfg.cert == default.cert && cfg.key == default.key {
+        candidates.reverse();
+    }
     candidates
+}
+
+/// The SHA-256 fingerprint of a certificate, as `openssl x509 -fingerprint` and the native
+/// client show it.
+fn fingerprint(cert: &CertificateDer<'_>) -> String {
+    let bytes = digest(&SHA256, cert);
+    let pairs: Vec<String> = bytes.as_ref().iter().map(|b| format!("{b:02X}")).collect();
+    pairs.join(":")
+}
+
+/// Say what is served, for whoever is asked to trust it.
+fn log_fingerprint(key: &CertifiedKey) {
+    if let Some(leaf) = key.cert.first() {
+        log::info!(target: "server", "The certificate's SHA-256 fingerprint is {}", fingerprint(leaf));
+    }
 }
 
 /// `selkies` under `$XDG_STATE_HOME`, else under `~/.local/state`.
@@ -466,6 +493,7 @@ pub fn build(cfg: &TlsConfig) -> Result<Option<Tls>, TlsError> {
              file is yet, and https_key to one beside it.",
             cert.display(), key.as_deref().unwrap_or(&cert).display());
     })?;
+    log_fingerprint(&certified);
     let resolver = Arc::new(CertResolver::new(certified));
     let mut server_config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
@@ -570,9 +598,10 @@ pub async fn watch_and_reload(tls: Arc<Tls>, cfg: TlsConfig) {
         .await;
         match loaded {
             Ok(Ok((key, cert))) => {
-                tls.resolver.swap(key);
                 last = now;
                 log::info!(target: "server", "Serving the reloaded certificate from {}", cert.display());
+                log_fingerprint(&key);
+                tls.resolver.swap(key);
             }
             Ok(Err(exc)) => {
                 log::error!(target: "server", "Failed to create new SSL context, keeping old certificate: {exc}");
@@ -657,6 +686,44 @@ mod tests {
         )
         .unwrap();
         load_certified_key(&combined, None).expect("the key is read from the certificate file");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pair_nobody_named_a_place_for_is_kept_in_the_home() {
+        let state = PathBuf::from("/home/u/.local/state/selkies");
+        let kept = (state.join("selkies.pem"), state.join("selkies.key"));
+        let default = TlsConfig::default();
+        let etc = (PathBuf::from(&default.cert), PathBuf::from(&default.key));
+        assert_eq!(
+            candidates_beside(&default, Some(state.clone())),
+            [kept.clone(), etc]
+        );
+        let named = cfg(Path::new("/srv/s.pem"), Path::new("/srv/s.key"));
+        assert_eq!(
+            candidates_beside(&named, Some(state)),
+            [("/srv/s.pem".into(), "/srv/s.key".into()), kept]
+        );
+    }
+
+    /// The fingerprint is what openssl prints for the same certificate, which is what a user
+    /// compares the client's with.
+    #[test]
+    fn the_fingerprint_is_the_one_openssl_prints() {
+        let work = tempfile_dir("selkies-pem-");
+        let (cert, key) = (work.join("s.pem"), work.join("s.key"));
+        write_localhost_only_pair(&cert, &key);
+        let ours = fingerprint(&leaf(&cert));
+        assert_eq!(ours.len(), 32 * 3 - 1, "{ours}");
+        let Ok(ran) = std::process::Command::new("openssl")
+            .args(["x509", "-noout", "-fingerprint", "-sha256", "-in"])
+            .arg(&cert)
+            .output()
+        else {
+            return;
+        };
+        let theirs = String::from_utf8_lossy(&ran.stdout);
+        assert!(theirs.trim_end().ends_with(&ours), "{theirs} is not {ours}");
     }
 
     #[test]
