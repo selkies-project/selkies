@@ -2620,9 +2620,10 @@ async fn an_nvenc_planned_capture_that_settles_on_software_restores_one_referenc
     {
         let mut st = rig.service.st.lock();
         st.displays.get_mut(PRIMARY_DISPLAY).unwrap().framerate = 8.0;
-        let settings = &mut st.instances.get_mut(PRIMARY_DISPLAY).unwrap().settings;
-        settings.video_reference_frames = 0;
-        settings.target_fps = 8.0;
+        let instance = st.instances.get_mut(PRIMARY_DISPLAY).unwrap();
+        instance.opened_references = 0;
+        instance.settings.video_reference_frames = 0;
+        instance.settings.target_fps = 8.0;
     }
     *capture.reselect_backend.lock() = true;
     let nvenc = settled_encoder("NVENC", true);
@@ -2697,14 +2698,12 @@ async fn an_actual_nvenc_session_keeps_its_reference_window_without_a_restart() 
     let _owner = rig.owner("a").await;
     settle().await;
     let capture = rig.primary_capture();
-    rig.service
-        .st
-        .lock()
-        .instances
-        .get_mut(PRIMARY_DISPLAY)
-        .unwrap()
-        .settings
-        .video_reference_frames = 0;
+    {
+        let mut st = rig.service.st.lock();
+        let instance = st.instances.get_mut(PRIMARY_DISPLAY).unwrap();
+        instance.opened_references = 0;
+        instance.settings.video_reference_frames = 0;
+    }
     let actual = settled_encoder("NVENC", true);
     *capture.info.lock() = Some(actual.clone());
     let starts = capture.count("start");
@@ -2870,6 +2869,37 @@ async fn a_second_page_takes_the_encoders_own_reference_depth() {
             1,
             "{encoder}: its next start takes one reference again"
         );
+    }
+}
+
+/// NVENC takes no depth as it runs. One that opened under the cap, because the startup probe did
+/// not name it, is opened again with its own, once, also where a second page had the setting
+/// changed before the capture described its encoder.
+#[tokio::test]
+async fn nvenc_under_the_cap_is_opened_again_for_its_own_depth() {
+    for early in [false, true] {
+        let rig = Rig::new();
+        let _owner = rig.owner("a").await;
+        settle().await;
+        let capture = rig.primary_capture();
+        let opened = || capture.starts.lock().last().unwrap().video_reference_frames;
+        assert_eq!(opened(), 1, "one page, one reference");
+        let starts = capture.count("start");
+        let mut viewer = rig.viewer().await;
+        if early {
+            viewer.say("SETTINGS,{}").await;
+            settle().await;
+        }
+
+        let actual = settled_encoder("NVENC", true);
+        *capture.info.lock() = Some(actual.clone());
+        for _ in 0..2 {
+            rig.service
+                .reconcile_reference_frames(PRIMARY_DISPLAY)
+                .await;
+            assert_eq!(capture.count("start"), starts + 1, "a page early: {early}");
+            assert_eq!(opened(), 0, "a page early: {early}");
+        }
     }
 }
 

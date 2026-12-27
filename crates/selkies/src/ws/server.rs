@@ -3473,6 +3473,7 @@ impl WsService {
         let fanout = tokio::spawn(self.arc().run_fanout(display_id.to_string(), rx));
         let starting = capture.clone();
         let start_kbps = cs.video_bitrate_kbps;
+        let opened_references = cs.video_reference_frames;
         let start_cs = cs.clone();
         let result = tokio::task::spawn_blocking(move || starting.start(start_cs)).await;
         let registered = {
@@ -3496,6 +3497,7 @@ impl WsService {
                 display_id.to_string(),
                 CaptureInstance {
                     settings: registered,
+                    opened_references,
                 },
             );
             if let Some(old) = st.fanouts.insert(display_id.to_string(), fanout) {
@@ -3685,7 +3687,9 @@ impl WsService {
     /// streams the display (`deepen_references` has the rest). The startup probe is only a
     /// selection hint: a capture can open software for an unsupported format, or demote to it
     /// after hardware errors. Native reference depth is structural, so a changed actual class
-    /// takes the ordinary capture restart and decoder-reset path exactly once.
+    /// takes the ordinary capture restart and decoder-reset path exactly once. NVENC is read by
+    /// the depth it opened with: it takes none as it runs, and a second page may have changed the
+    /// setting before the capture described its encoder.
     pub(crate) async fn reconcile_reference_frames(&self, display_id: &str) {
         let reconfigure = self.reconfigure_lock.lock().await;
         let capture = self.video_capture_lock.lock().await;
@@ -3722,7 +3726,11 @@ impl WsService {
             let st = self.st.lock();
             (
                 st.instances.get(display_id).map(|instance| EncoderPolicy {
-                    reference_frames: instance.settings.video_reference_frames,
+                    reference_frames: if nvenc {
+                        instance.opened_references
+                    } else {
+                        instance.settings.video_reference_frames
+                    },
                     software: instance.settings.use_cpu
                         || instance.settings.encode_node_index == -1,
                 }),
