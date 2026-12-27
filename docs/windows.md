@@ -25,7 +25,7 @@ Open **Windows PowerShell** from the Start menu, paste this line, and press Ente
 irm https://docs.selkies.io/install.ps1 | iex
 ```
 
-It takes the installer of the newest release that has one, or else of the newest pre-release, and says which. It checks the file against the release's `SHA256SUMS` and opens it. Windows asks once whether Windows PowerShell may make changes, which takes an administrator of the computer; without one, [run the server by hand](#run-by-hand). What the installer asks then is [below](#what-it-asks). The same line upgrades.
+It takes the installer of the newest release that has one, or else of the newest pre-release, and says which. It checks the file against the release's `SHA256SUMS` and opens it. Windows asks once whether Windows PowerShell may make changes, which takes an administrator of the computer; without one, [run the server by hand](#run-by-hand). What the installer asks then is [below](#what-it-asks). The same line upgrades. To read it first, open [the script](https://docs.selkies.io/install.ps1).
 
 `SELKIES_VERSION` names another release by its tag, such as a pre-release by its hash:
 
