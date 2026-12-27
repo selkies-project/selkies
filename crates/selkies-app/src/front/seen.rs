@@ -113,7 +113,8 @@ fn matching(hz: f64, least: f64, most: f64) -> f64 {
     if rate >= least {
         rate
     } else {
-        hz.clamp(least, most)
+        // A server may name a least above its most.
+        hz.clamp(least, most.max(least))
     }
 }
 
@@ -268,6 +269,7 @@ mod tests {
         assert_eq!(matching(240.0, 8.0, 60.0), 60.0);
         assert_eq!(matching(50.0, 60.0, 120.0), 60.0);
         assert_eq!(matching(75.0, 50.0, 60.0), 60.0, "no part is allowed");
+        assert_eq!(matching(60.0, 100.0, 50.0), 100.0, "a least above the most");
         assert_eq!(rate_of(60_000), 60.0);
         assert_eq!(rate_of(143_998), 144.0);
         assert!((rate_of(59_940) - 60_000.0 / 1001.0).abs() < 1e-9);
