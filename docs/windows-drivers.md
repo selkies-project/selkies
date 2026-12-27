@@ -5,7 +5,7 @@ description: The drivers that virtual monitors, sound, gamepads, and printing ne
 
 # Windows drivers
 
-The server installs no driver. Each driver below goes on the machine that hosts the session, and only for the feature it serves. Download it from its own project, and check that it is signed: none of them needs test signing or Secure Boot turned off. One needs a certificate that you would have to trust for the whole computer, and we do not advise that; see [SudoVDA](#sudovda). The `SELKIES_OPTIONAL_DRIVERS` option of the PowerShell installer in [Windows streaming](windows.md#install) can install the Virtual Display Driver, VB-CABLE, and ViGEmBus for you; name each one explicitly (`vdd`, `audio`, or `gamepad`), and each still comes from its own project and is subject to the notes below.
+The server installs no driver. Each driver below goes on the machine that hosts the session, and only for the feature it serves. Download it from its own project, and check that it is signed: none of them needs test signing or Secure Boot turned off. One needs a certificate that you would have to trust for the whole computer, and we do not advise that; see [SudoVDA](#sudovda). The [line for PowerShell](windows.md#install) installs the Virtual Display Driver and VB-CABLE for you if you name them; they come from their makers all the same, and what is said of them here holds.
 
 | Feature | Driver |
 | --- | --- |
@@ -27,6 +27,8 @@ With it, each client gamepad is an Xbox 360 controller to Windows, plugged in wh
 ## Sound
 
 The server records what a playback device plays. A machine without sound hardware has no playback device, and the log says `no default audio endpoint`. Install a virtual sound device, make it the default playback device, and restart the server.
+
+[VB-CABLE](https://www.vb-cable.com) is one, by VB-Audio. It is donationware: all participations are welcome, and its [licence](https://vb-audio.com/Services/licensing.htm) asks for a paid one in professional use. Selkies does not contain it. The line for PowerShell downloads it from VB-Audio and runs its setup, if you name `audio`.
 
 The microphone of a client needs a virtual cable, since Windows gives a program no way to make a microphone. The server finds VB-CABLE and Steam's by itself. With VB-CABLE, applications record the voice from **CABLE Output** while the server plays it into **CABLE Input**. Without a cable it plays on the default playback device, where only someone at the machine hears it. `--microphone-enabled` turns the microphone on.
 

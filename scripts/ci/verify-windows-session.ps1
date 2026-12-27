@@ -21,6 +21,8 @@
 #     as a camera of this computer, with the picture that was sent.
 #   - The server says in its log when Windows' firewall keeps other computers out,
 #     and when it does no longer.
+#   - The one line brings a virtual monitor and a sound device, which this machine
+#     has not. Windows asks about the monitor's publisher, and is told no first.
 #
 # Each part runs whatever became of the one before, where it can, and one that
 # fails fails the script at its end. Where Windows gives the second user no
@@ -519,6 +521,60 @@ Invoke-Part 'The server says when no other computer reaches it' {
     } finally {
         $guards | ForEach-Object { Set-NetFirewallProfile -Name $_.Name -Enabled $_.Enabled }
     }
+}
+
+# --- a monitor and a sound device ---
+
+Invoke-Part 'The line brings drivers, and the server finds them' {
+    # A Windows for servers has its sound off
+    Start-Service AudioEndpointBuilder, Audiosrv
+    $env:SELKIES_OPTIONAL_DRIVERS = 'vdd,audio'
+    $line = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install-from-folder.ps1`" `"$installer`""
+    foreach ($answer in 'no', 'yes') {
+        $shell = Start-Process powershell.exe $line -PassThru -RedirectStandardOutput "$Out\line.log" -RedirectStandardError "$Out\line-errors.log"
+        $null = $shell.Handle
+        try {
+            # Selkies is there, so its installer is closed, and the drivers come all the same
+            Press-Button '^Selkies Setup$' '^Cancel$' 90
+            Press-Button '^Selkies Setup$|^Selkies$' '^Yes$' 20
+            Wait-For 'Windows asks about the publisher, or the line ends' 120 {
+                $shell.HasExited -or (Get-Process | Where-Object MainWindowTitle -eq 'Windows Security')
+            } | Out-Null
+            if (-not $shell.HasExited) {
+                Start-Sleep 1
+                Save-Screen "driver-question-$answer"
+                Press-Button '^Windows Security$' $(if ($answer -eq 'yes') { '^Install$' } else { "^(Do not|Don.t) install$" }) 30
+            } else { Write-Host '::warning::Windows did not ask about the publisher of the monitor' }
+            Wait-For 'the line ends' 180 { $shell.HasExited } | Out-Null
+        } finally {
+            "Windows is told $answer, and the line ends with $($shell.ExitCode):"
+            Get-Content "$Out\line.log", "$Out\line-errors.log"
+            if (-not $shell.HasExited) { $shell | Stop-Process -Force }
+        }
+        Assert ($shell.ExitCode -eq $(if ($answer -eq 'yes') { 0 } else { 1 })) 'as it has to'
+    }
+    Remove-Item Env:SELKIES_OPTIONAL_DRIVERS
+    $status = & "$env:ProgramFiles\Selkies\selkies-display-agent.exe" status | Out-String
+    Assert ($status -match 'MttVDD') "the display agent sees the monitor:`n$status"
+    $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore).FriendlyName -join ', '
+    Assert ($sound -match 'CABLE Input') "Windows has a sound device: $sound"
+
+    Restart-Service Selkies
+    Wait-For 'the page answers' 60 {
+        try { Invoke-WebRequest https://127.0.0.1:8080/ -SkipCertificateCheck -Headers @{ Authorization = "Basic $pair" } } catch { $null }
+    } | Out-Null
+    $page = "https://${user}:$([uri]::EscapeDataString($word))@localhost:8080/"
+    $words = "--headless=new --no-first-run --ignore-certificate-errors --user-data-dir=`"$room\page`" $page"
+    $browser = Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" $words -PassThru
+    try {
+        Wait-For 'a page streams' 40 { Select-String -SimpleMatch '[pcmflux] Recording' "$state\server.log" -ErrorAction Ignore } | Out-Null
+        Start-Sleep 5
+        Save-Screen 'with-drivers'
+        $said = Get-Content "$state\server.log" | Select-String 'display|monitor|audio|pcmflux|\[Windows\]' | ForEach-Object Line
+        'the server says:', $said
+        Assert (-not ($said -match 'no default audio endpoint')) 'the server has a sound device to record'
+        Assert ([bool]($said -match 'irtual')) 'the server speaks of the virtual monitor'
+    } finally { $browser | Stop-Process -Force -ErrorAction Ignore }
 }
 
 Copy-Item "$state\server.log", "$room\client\client.log", "$room\fields-*.log" $Out -ErrorAction Ignore

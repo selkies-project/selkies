@@ -291,7 +291,10 @@ Invoke-Part {
         Invoke-Installer "/i $code ADDLOCAL=Camera"
         Assert (Test-Path $camera) "and Windows' settings add a choice"
 
+        $env:SELKIES_OPTIONAL_DRIVERS = 'vdd'
         Invoke-Line pwsh.exe 0 ''
+        Remove-Item Env:SELKIES_OPTIONAL_DRIVERS
+        Assert ($said.Contains('withSELKIES_SILENTnobodyanswers')) 'a driver Windows asks about is left out where nobody answers'
         Assert ((Get-Installed).State -eq 'Running') 'the line in the newer PowerShell leaves the service that is there'
         Assert ((Get-Source) -eq $from) 'and the installer where it was'
         Invoke-Line pwsh.exe 0 '' @() $second
