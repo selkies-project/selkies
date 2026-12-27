@@ -36,6 +36,8 @@ pub(crate) struct Driver {
     pub derive: bool,
     /// Whether `vaCreateImage` refuses.
     pub image_fails: bool,
+    /// Whether `vaEndPicture` refuses a picture to encode.
+    pub picture_fails: bool,
     /// The pipeline color standards the video processor lists.
     pub color_standards: Vec<VAProcColorStandardType>,
     pub configs: Vec<(VAProfile, VAEntrypoint, Vec<VAConfigAttrib>)>,
@@ -620,10 +622,14 @@ unsafe extern "C" fn render_picture(
 unsafe extern "C" fn end_picture(_dpy: VADisplay, _context: VAContextID) -> VAStatus {
     with(|d| {
         if let Some(p) = d.in_picture.take() {
+            let converts = |&i: &usize| d.buffers[i].1 == VAProcPipelineParameterBufferType;
+            if d.picture_fails && !p.2.iter().any(converts) {
+                return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus;
+            }
             d.pictures.push(p);
         }
-    });
-    VA_STATUS_SUCCESS as VAStatus
+        VA_STATUS_SUCCESS as VAStatus
+    })
 }
 
 unsafe extern "C" fn sync_surface(_dpy: VADisplay, _surface: VASurfaceID) -> VAStatus {

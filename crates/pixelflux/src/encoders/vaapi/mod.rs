@@ -1219,12 +1219,12 @@ pub struct VaapiEncoder {
     last_bytes: Option<usize>,
     /// The rate the next frame is coded at, a cleanup frame's (`cap`), where it differs from the session's.
     cleanup_bps: Option<u32>,
-    /// The rate the driver was last told, by a sequence or a cleanup frame, and the frames coded at
-    /// it since and their bytes (`settled`). A key frame at the same rate leaves the rate control
-    /// where it is.
+    /// The rate the driver last coded a frame at, told by a sequence or a cleanup frame, and the
+    /// frames coded at it since and their bytes (`settled`). A key frame at the same rate leaves the
+    /// rate control where it is.
     sent_bps: u32,
     sent_frames: u32,
-    sent_bytes: u64,
+    sent_bytes: usize,
     /// The quality index of the average quantizer the driver reported for it.
     last_quality: Option<u32>,
     /// Whether the next frame is measured, the last measurement (`last_psnr`), and whether
@@ -2227,7 +2227,7 @@ impl VaapiEncoder {
             // A cleanup's comes from the bytes of its cap, a few bits off.
             settled_kbps: self
                 .settled()
-                .then(|| ((self.sent_bps + 500) / 1000) as i32),
+                .then(|| (self.sent_bps.saturating_add(500) / 1000) as i32),
         })
     }
 
@@ -3001,19 +3001,14 @@ impl VaapiEncoder {
             );
             bps = (bits * fps).min(f64::from(u32::MAX)) as u32;
         }
-        if bps != self.sent_bps {
-            (self.sent_frames, self.sent_bytes) = (0, 0);
-        }
-        self.sent_frames = self.sent_frames.saturating_add(1);
+        let told = key || (self.rate.cbr && bps != self.sent_bps);
         if key {
             self.arm.sequence(&self.negotiated, &mut out);
             self.declared_level = self.arm.level();
-            self.rate_control_at(&mut out, bps, false);
-            self.sent_bps = bps;
-        } else if self.rate.cbr && bps != self.sent_bps {
+        }
+        if told {
             // radeonsi's VCE takes a new target with a picture, no new sequence.
-            self.rate_control_at(&mut out, bps, true);
-            self.sent_bps = bps;
+            self.rate_control_at(&mut out, bps, !key);
         }
         self.arm.picture(&self.negotiated, &frame, &mut out)?;
         let refinement = self.refinement.take().filter(|_| !key && held_qp.is_none());
@@ -3027,6 +3022,11 @@ impl VaapiEncoder {
         };
         let mut output = vec![0; header_len];
         self.issue(&out, &mut output)?;
+        if told && bps != self.sent_bps {
+            (self.sent_bps, self.sent_frames, self.sent_bytes) = (bps, 0, 0);
+        }
+        self.sent_frames = self.sent_frames.saturating_add(1);
+        self.sent_bytes = self.sent_bytes.saturating_add(output.len() - header_len);
         if std::mem::take(&mut self.measure) {
             self.last_psnr = self.picture_psnr(recon);
             self.measures = self.last_psnr.is_some();
@@ -3196,7 +3196,6 @@ impl VaapiEncoder {
             strip_zero_padding(out, from);
         }
         self.last_bytes = Some(out.len() - from);
-        self.sent_bytes += (out.len() - from) as u64;
         let quantizer = match &self.arm {
             Arm::H264(_) | Arm::H265(_) => Some(average_qp).filter(|&q| q > 0),
             Arm::Av1(a) => a.coded_qindex(&out[from..]),

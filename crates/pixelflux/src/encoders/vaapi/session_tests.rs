@@ -1629,6 +1629,33 @@ fn a_rate_control_settles_at_the_target_it_keeps() {
     assert_eq!(code(&mut enc, 1, 1), Some(4000), "at 60 fps");
 }
 
+/// A picture the driver refuses is none its rate control has seen: the one kept to stays settled,
+/// and the target it was to bring goes with the next one.
+#[test]
+fn a_refused_picture_brings_no_target() {
+    let mut enc = session_on(VCN, false, &settings(Codec::H264, true));
+    let frames = u64::from(SETTLE_FRAMES);
+    for t in 0..frames {
+        encode(&mut enc, t, t == 0);
+    }
+    enc.cap(400_000);
+    mock::with(|d| d.picture_fails = true);
+    let refused = enc.encode_host(&frame(), (W * 4) as usize, false, frames, 25, false);
+    assert!(refused.is_err());
+    mock::with(|d| d.picture_fails = false);
+    assert_eq!(enc.fine().unwrap().settled_kbps, Some(4000));
+    enc.cap(400_000);
+    encode(&mut enc, frames, false);
+    let told = mock::with(|d| d.last_misc())
+        .into_iter()
+        .find(|m| m.0 == VAEncMiscParameterTypeRateControl)
+        .map(|m| unsafe {
+            ptr::read_unaligned(m.1.as_ptr() as *const VAEncMiscParameterRateControl)
+        });
+    assert_eq!(told.map(|rc| rc.bits_per_second), Some(16_000_000));
+    assert_eq!(enc.fine().unwrap().settled_kbps, None);
+}
+
 /// VCN's rate control has not settled while it has motion to make up for that it coded over the
 /// target (`SETTLED_SHARE`). Motion within the target leaves it settled.
 #[test]
