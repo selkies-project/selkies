@@ -175,17 +175,24 @@ impl Player {
             }
             self.ended = false;
         }
-        if held + samples > self.ceiling() + self.turn() + HEADROOM {
+        if held + samples > self.most_held() {
             self.cut(samples);
         }
         self.queue.extend(&pcm[..samples * self.channels]);
         self.waited = 0;
     }
 
-    /// Takes what stands in for packets that never came, but for as much as was silent meanwhile.
+    /// The most that is held once a packet came.
+    fn most_held(&self) -> usize {
+        self.ceiling() + self.turn() + HEADROOM
+    }
+
+    /// Takes what stands in for packets that never came, but for as much as was silent meanwhile, and
+    /// nothing where enough is held without it: where no device plays, nothing would ever end it.
     pub fn fill(&mut self, pcm: &[f32]) {
         let silent = self.dry.unwrap_or(0) * self.channels;
         if !self.ended
+            && self.held() < self.most_held()
             && let Some(rest) = pcm.get(silent..)
         {
             let whole = rest.len() / self.channels * self.channels;
@@ -693,5 +700,15 @@ mod tests {
             player.push(&[0.1; 2 * 960], false);
         }
         assert!(player.stats().held <= 110, "{:?}", player.stats());
+    }
+
+    #[test]
+    fn what_stands_in_for_lost_packets_has_a_bound_where_nothing_plays() {
+        let mut player = Player::new(8);
+        for _ in 0..2_000 {
+            player.fill(&vec![0.1; ms(60) * 8]);
+            player.push(&vec![0.1; ms(5) / 2 * 8], false);
+        }
+        assert!(player.stats().held < 300, "{} ms", player.stats().held);
     }
 }
