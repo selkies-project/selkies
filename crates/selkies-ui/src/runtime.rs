@@ -30,12 +30,14 @@ use crate::input::{
     PadButton, UiInput, find_next_focus,
 };
 use crate::inspect::InspectTree;
-use crate::layout::{Ground, Placed, Scene, contains};
+use crate::layout::{Ground, Placed, Rect, Scene, contains};
 use crate::look::Look;
 use crate::paint::{Painter, field_box, note_turns, track_of};
 use crate::panels::View;
 use crate::scroll::ScrollAxis;
-use crate::state::{ActivatorEdge, ActivatorState, HubTab, ModalKind, StatsOverlayMode, UiState};
+use crate::state::{
+    ActivatorEdge, ActivatorState, HubTab, ModalKind, StatsOverlayMode, UiState, Unfinished,
+};
 use crate::theme::Color;
 use crate::tree::{Act, What};
 use crate::ui_kit;
@@ -597,6 +599,64 @@ impl SelkiesUi {
         self.tree = tree;
         self.dirty = self.clock.is_active();
         surface.unwrap_or_else(|| CpuSurface::new(self.metrics.width, self.metrics.height))
+    }
+
+    /// The box of text an input method has not finished, for a window of `size` pixels beside the
+    /// interface's own, at `scale` pixels to a point: its picture, and its place there in pixels.
+    pub fn draw_unfinished(
+        &self,
+        writing: &Unfinished,
+        size: (u32, u32),
+        scale: f32,
+    ) -> (CpuSurface, Rect) {
+        let mut look = self.look.clone();
+        look.scale *= scale;
+        let writing = Unfinished {
+            at: writing.at.map(|at| at * scale),
+            line: writing.line * scale,
+            ..writing.clone()
+        };
+        let window = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let mut part = arrange::unfinished(&writing, window, &look);
+        let [left, top, across, down] = part.rect;
+        let corner = [left.floor(), top.floor()];
+        let shift = |rect: &mut Rect| {
+            rect[0] -= corner[0];
+            rect[1] -= corner[1];
+        };
+        shift(&mut part.rect);
+        for item in &mut part.items {
+            shift(&mut item.rect);
+            item.clip.iter_mut().for_each(shift);
+        }
+        let metrics = DisplayMetrics {
+            width: (left + across - corner[0]).ceil().max(1.0) as u32,
+            height: (top + down - corner[1]).ceil().max(1.0) as u32,
+            scale: 1.0,
+            insets: [0.0; 4],
+            ..self.metrics
+        };
+        let mut canvas = Canvas::new_cpu(metrics);
+        Painter {
+            canvas: &mut canvas,
+            look: &look,
+            state: &self.state,
+            scrolled: &|_| (0.0, 0.0),
+            focus: None,
+        }
+        .scene(&Scene {
+            parts: vec![part],
+            ..Scene::default()
+        });
+        let empty = || CpuSurface::new(metrics.width, metrics.height);
+        let drawn = canvas.finish().1.unwrap_or_else(empty);
+        let place = [
+            corner[0],
+            corner[1],
+            metrics.width as f32,
+            metrics.height as f32,
+        ];
+        (drawn, place)
     }
 
     /// Goes over the interface without drawing it.

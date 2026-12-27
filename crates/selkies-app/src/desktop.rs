@@ -71,8 +71,8 @@ use crate::canvas::{BarStripTarget, Canvas, Draws, Small};
 use crate::chrome::{ChromeButton, ChromeClickAction, ChromeHit, ChromeState, ResizeEdge};
 use crate::clickthrough::ClickThrough;
 use crate::front::{
-    FrontController, FrontMode, Linked, Opens, RemoteCursorUpdate, SealSkinLaunchConfig, Seen,
-    WindowAction, rate_of,
+    CursorImage, FrontController, FrontMode, Linked, Opens, RemoteCursorUpdate,
+    SealSkinLaunchConfig, Seen, WindowAction, rate_of,
 };
 use crate::gamepad_io::Gamepads;
 use crate::gpu::{Presenter, VideoZoomState};
@@ -88,6 +88,7 @@ use crate::vault::{ClientVault, resolve_data_dir};
 mod across;
 mod apart;
 mod beside;
+mod composing;
 mod due;
 mod gaming;
 pub(crate) mod hands;
@@ -100,9 +101,6 @@ const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 
 /// Default logical height of the primary desktop window.
 const DEFAULT_WINDOW_HEIGHT: f64 = 800.0;
-
-/// The height of a line of text whose caret nobody told of, in logical pixels.
-const LINE: f32 = 24.0;
 
 /// How often the windows are asked whether they can be seen: not every system says it by itself.
 const LOOK_INTERVAL: Duration = Duration::from_millis(250);
@@ -289,6 +287,12 @@ struct SecondaryWindow {
     /// Whether other windows cover it.
     covered: bool,
     pointer_logical: (f32, f32),
+    /// Where the pointer was last pressed on the display.
+    pressed_at: (f32, f32),
+    /// Where the input method was last told that the text it writes is, in logical pixels.
+    writing_at: Option<[f64; 4]>,
+    /// The picture of what it has not finished, and its place in the window's pixels.
+    unfinished: Option<(Arc<CursorImage>, [f32; 4])>,
     mouse_buttons: u32,
     modifiers: ModifiersState,
     cursor_grabbed: bool,
@@ -506,30 +510,6 @@ impl DesktopApp {
         self.front.mode == FrontMode::Streaming && !self.front.ui.wants_keyboard_capture()
     }
 
-    /// What an input method writes, for the interface's field or the session.
-    fn input_method_wrote(&mut self, ime: Ime) {
-        if !self.types_for_session() {
-            let input = match ime {
-                Ime::Preedit(text, _) => UiInput::Compose(text),
-                Ime::Commit(text) => UiInput::TextInput(text),
-                Ime::Enabled | Ime::Disabled => return,
-            };
-            self.front.handle_ui_input(&input);
-            return;
-        }
-        let text = match ime {
-            Ime::Preedit(text, _) => text,
-            Ime::Commit(text) => {
-                let verbs = self.keys.commit(&text);
-                self.say_all(verbs);
-                String::new()
-            }
-            Ime::Enabled | Ime::Disabled => String::new(),
-        };
-        self.keys.set_composing(!text.is_empty());
-        self.show_unfinished(text);
-    }
-
     /// Takes what Android's keyboard on the screen wrote.
     #[cfg(target_os = "android")]
     fn take_writing(&mut self) {
@@ -566,88 +546,6 @@ impl DesktopApp {
                 let mods = UiModifiers::default();
                 self.front.handle_ui_input(&UiInput::KeyPress { key, mods });
             }
-        }
-    }
-
-    /// Shows what an input method has not finished, or nothing.
-    fn show_unfinished(&mut self, text: String) {
-        let ([x, y, _, line], told) = self.session_line();
-        let state = &mut self.front.ui.state;
-        let unfinished = (!text.is_empty()).then_some(Unfinished {
-            text,
-            at: [x, y + line * 0.5],
-            line,
-            told,
-        });
-        if state.unfinished != unfinished {
-            state.unfinished = unfinished;
-            self.front.ui.rebuild();
-            self.front.ui.mark_dirty();
-        }
-    }
-
-    /// The line the session's text is most likely written on, in logical pixels, and whether the
-    /// session told of it: its caret, or else where the user last pressed the pointer.
-    fn session_line(&self) -> ([f32; 4], bool) {
-        let Some(p) = self.primary.as_ref() else {
-            return ([0.0; 4], false);
-        };
-        let caret = self.front.session_caret.as_ref();
-        let caret = caret.filter(|(display, _)| display == PRIMARY_DISPLAY_ID);
-        if let Some((_, [x, y, w, h])) = caret {
-            let scale = p.window.scale_factor() as f32;
-            let size = surface::size(&p.window).to_logical::<f32>(f64::from(scale));
-            let stream = self.front.topology.primary();
-            let (across, down) = (stream.physical_width, stream.physical_height);
-            let picture = ViewportRect::fit_aspect(size.width, size.height, across, down);
-            let (sx, sy) = (
-                picture.width / across.max(1) as f32,
-                picture.height / down.max(1) as f32,
-            );
-            let line = (h * sy).max(LINE / 3.0);
-            let at = [
-                picture.origin_x + x * sx,
-                picture.origin_y + y * sy,
-                (w * sx).max(1.0),
-                line,
-            ];
-            return (at, true);
-        }
-        let (x, y) = p.pressed_at;
-        ([x, y - LINE * 0.5, 1.0, LINE], false)
-    }
-
-    /// Lets the system's input method write where text is typed, and tells it where that is.
-    fn sync_input_method(&mut self) {
-        let field = self.front.ui.field().map(|field| field.rect);
-        let phone = cfg!(any(target_os = "android", target_os = "ios"));
-        // A phone's method is its on-screen keyboard, which is there when it is asked for.
-        let session = self.types_for_session() && (!phone || self.front.soft_keyboard);
-        let writing = field.is_some() || session;
-        let at = field.or_else(|| session.then(|| self.session_line().0));
-        let at = at.map(|rect| rect.map(f64::from));
-        if !session && self.front.ui.state.unfinished.is_some() {
-            self.keys.set_composing(false);
-            self.show_unfinished(String::new());
-        }
-        let Some(p) = self.primary.as_ref() else {
-            return;
-        };
-        if writing != self.writing {
-            self.writing = writing;
-            self.writing_at = None;
-            #[cfg(not(target_os = "android"))]
-            p.window.set_ime_allowed(writing);
-            #[cfg(target_os = "android")]
-            if let Some(app) = surface::activity() {
-                let secret = self.front.ui.field().is_some_and(|field| field.secret);
-                crate::writing::show(&app, writing, secret);
-            }
-        }
-        if let Some([x, y, w, h]) = at.filter(|_| at != self.writing_at) {
-            self.writing_at = at;
-            p.window
-                .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(w, h));
         }
     }
 
@@ -1486,6 +1384,9 @@ impl DesktopApp {
                 seen: Seen::default(),
                 covered: false,
                 pointer_logical: (0.0, 0.0),
+                pressed_at: (0.0, 0.0),
+                writing_at: None,
+                unfinished: None,
                 mouse_buttons: 0,
                 modifiers: ModifiersState::empty(),
                 cursor_grabbed: false,
@@ -2345,13 +2246,10 @@ impl DesktopApp {
                 self.looked = None;
             }
             WindowEvent::ModifiersChanged(mods) => sec.modifiers = mods.state(),
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                for verb in self.keys.commit(&text) {
-                    self.front.tell(&sec.id, &sec.display, verb);
-                }
-            }
-            WindowEvent::Ime(Ime::Preedit(text, _)) => self.keys.set_composing(!text.is_empty()),
+            WindowEvent::Ime(ime) => self.wrote_beside(win_id, ime),
             WindowEvent::Focused(false) => {
+                self.keys.set_composing(false);
+                sec.show_unfinished(None);
                 self.keys.clear();
                 if let Some(release) = self.front.grab.on_focus_lost() {
                     self.front.tell(&sec.id, &sec.display, release);
@@ -2410,6 +2308,7 @@ impl DesktopApp {
                 if let Some(sec) = self.secondaries.get_mut(&win_id) {
                     let bit = winit_button_to_wire_bit(button);
                     if state == ElementState::Pressed {
+                        sec.pressed_at = (lx, ly);
                         sec.mouse_buttons |= bit;
                     } else {
                         sec.mouse_buttons &= !bit;

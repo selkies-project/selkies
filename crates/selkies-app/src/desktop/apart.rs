@@ -7,6 +7,8 @@
 //! What the window's thread hands to those that draw the windows.
 
 use super::*;
+use selkies_ui::batch::UiFrame;
+
 use crate::canvas::{BarStripTarget, Scene};
 
 impl DesktopApp {
@@ -111,8 +113,15 @@ impl SecondaryWindow {
             bar_crop: if chop { bar_crop } else { None },
             bar_strip: if chop { bar_strip } else { None },
             at_once,
+            // The processor draws a picture over the stream with an interface alone, if an empty one.
+            sheet: (self.unfinished.is_some() && !self.renderer.is_gpu)
+                .then(|| Arc::new(CpuSurface::new(0, 0))),
+            pointer: self.unfinished.clone(),
             ..Scene::default()
         };
-        self.renderer.canvas.hand(scene, None);
+        let Renderer { canvas, is_gpu } = &mut self.renderer;
+        // As does the graphics card.
+        let lacks = *is_gpu && self.unfinished.is_some() && !canvas.has_interface();
+        canvas.hand(scene, lacks.then(UiFrame::new));
     }
 }

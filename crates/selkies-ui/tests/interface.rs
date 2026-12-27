@@ -1017,6 +1017,43 @@ fn written() -> Unfinished {
 }
 
 #[test]
+fn unfinished_text_is_a_picture_for_a_window_without_an_interface() {
+    let ui = open(LOOKS[0], ViewportPreset::Desktop720p.metrics());
+    let (small, at) = ui.draw_unfinished(&written(), (1280, 720), 1.0);
+    let (large, twice) = ui.draw_unfinished(&written(), (2560, 1440), 2.0);
+    // It starts beside the caret, and is as sharp as the window.
+    assert!((300.0..320.0).contains(&at[0]), "{at:?}");
+    assert!((at[1]..at[1] + at[3]).contains(&200.0), "{at:?}");
+    for side in 0..4 {
+        assert!(
+            (twice[side] - at[side] * 2.0).abs() <= 3.0,
+            "{at:?} {twice:?}"
+        );
+    }
+    for (picture, place) in [(&small, at), (&large, twice)] {
+        assert_eq!(
+            [picture.width as f32, picture.height as f32],
+            [place[2], place[3]]
+        );
+        let middle = picture.pixel(picture.width / 2, 2).expect("a ground");
+        let differs = picture
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0].abs_diff(middle.r) > 90);
+        assert!(middle.a == 255 && differs.count() > 20, "text on a ground");
+    }
+    // At the window's end it is whole all the same.
+    let corner = Unfinished {
+        at: [1279.0, 719.0],
+        ..written()
+    };
+    let (_, [x, y, w, h]) = ui.draw_unfinished(&corner, (1280, 720), 1.0);
+    assert!(x >= 0.0 && y >= 0.0 && x + w <= 1280.0 && y + h <= 720.0);
+}
+
+#[test]
 fn a_notice_stands_for_its_time_however_long_the_host_sleeps() {
     let mut ui = open(LOOKS[0], ViewportPreset::Desktop720p.metrics());
     let standing = |ui: &SelkiesUi| ui.state.toasts.len();
