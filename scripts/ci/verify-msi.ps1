@@ -140,7 +140,8 @@ Assert ((Get-Rules).Count -eq 2) 'the rules are there once after the upgrade'
 Assert (Test-Path $camera) 'and the camera'
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
 Invoke-Installer "/i `"$first`"" 1603
-Assert ((Get-Installed).State -eq 'Running') 'an older version is refused and changes nothing'
+Assert ([bool](Select-String -Quiet -SimpleMatch 'has a higher version than this one' $log)) 'an older version is refused, and the log says so'
+Assert ((Get-Installed).State -eq 'Running') 'and changes nothing'
 Invoke-Installer "/i `"$second`" REMOVE=Service"
 Assert ($null -eq (Get-Installed)) 'the service alone is removed'
 Invoke-Installer "/i `"$second`" ADDLOCAL=Service"

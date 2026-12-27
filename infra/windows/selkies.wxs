@@ -86,7 +86,7 @@
                       MigrateFeatures="yes" />
       <UpgradeVersion Property="NEWER" Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" />
     </Upgrade>
-    <Condition Message="A newer version of Selkies is installed. Remove it first to go back to this one.">Installed OR NOT NEWER</Condition>
+    <Condition Message="The Selkies that is installed has a higher version than this one, $(var.FullVersion). Every release has a higher one than a pre-release 0.0.0.dev0. Remove it first, which also takes the service, your password, and the certificate of your server.">Installed OR NOT NEWER</Condition>
     <Condition Message="Selkies needs Windows 10 or later.">Installed OR VersionNT64 &gt;= 603</Condition>
     <!-- msi.sh adds the search for the folder, which wixl has no element for -->
     <Condition Message="The folder [HANDMADE] was not made by this installer. Remove a service that runs from it (&quot;[HANDMADE]selkies.exe&quot; service uninstall, as administrator), move the folder elsewhere, and start again. Passwords in user profiles stay.">Installed OR REPLACED OR NOT HANDMADE</Condition>
