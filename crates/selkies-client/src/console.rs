@@ -13,14 +13,16 @@
 //!
 //! The log goes to the standard error stream and to `client.log` in the program's folder, the one
 //! of the start before it kept as `client.log.old`, from the level `SELKIES_LOG` names (`off`,
-//! `error`, `warn`, `info`, `debug`, or `trace`), `info` without it.
+//! `error`, `warn`, `info`, `debug`, or `trace`), `info` without it. Each line opens with its time in
+//! UTC. The libraries below this program are heard from a warning on, and wholly at `trace` alone.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// What one start of the program writes into its file at most.
 const FILE_BYTES: usize = 4 << 20;
@@ -53,21 +55,41 @@ fn open_file(folder: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Whether a line of `level` from `target` is one of a log kept at `most`.
+///
+/// A target of this program is a short word or a module of its own crates. `tracing` hands its spans
+/// on whatever the level, and the PulseAudio library calls every connection that ends, one for each
+/// look at the devices, an error: what fails there `cpal` tells as well.
+fn is_kept(target: &str, level: Level, most: LevelFilter) -> bool {
+    let own = target.starts_with("selkies") || !target.contains("::");
+    level <= most
+        && (own
+            || most == LevelFilter::Trace
+            || level <= Level::Warn && !target.starts_with("pulseaudio"))
+}
+
+/// The time of day in UTC at `since` the epoch, to the millisecond.
+fn time_of_day(since: Duration) -> String {
+    let (seconds, millis) = (since.as_secs() % 86_400, since.subsec_millis());
+    let (hours, minutes) = (seconds / 3_600, seconds / 60 % 60);
+    format!("{hours:02}:{minutes:02}:{:02}.{millis:03}", seconds % 60)
+}
+
 struct Lines;
 
 impl Log for Lines {
     fn enabled(&self, meta: &Metadata<'_>) -> bool {
-        // The PulseAudio connection calls its own end an error, and the search for devices ends one
-        // every other second. What fails there is told by who asked.
-        !meta.target().starts_with("pulseaudio")
+        is_kept(meta.target(), meta.level(), log::max_level())
     }
 
     fn log(&self, record: &Record<'_>) {
         if !self.enabled(record.metadata()) {
             return;
         }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
         write_line(&format!(
-            "{:<5} {}: {}",
+            "{} {:<5} {}: {}",
+            time_of_day(now.unwrap_or_default()),
             record.level(),
             record.target(),
             record.args()
@@ -141,6 +163,29 @@ pub fn fail(what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_is_the_programs_story_and_not_its_libraries() {
+        let info = LevelFilter::Info;
+        for own in ["front", "decode", "selkies_client_core::carrier"] {
+            assert!(is_kept(own, Level::Info, info), "{own}");
+            assert!(!is_kept(own, Level::Debug, info), "{own}");
+        }
+        for other in ["zbus::connection", "tracing::span", "rtc_ice::agent"] {
+            assert!(!is_kept(other, Level::Info, info), "{other}");
+            assert!(!is_kept(other, Level::Debug, LevelFilter::Debug), "{other}");
+            assert!(is_kept(other, Level::Warn, info), "{other}");
+            assert!(is_kept(other, Level::Trace, LevelFilter::Trace), "{other}");
+        }
+        assert!(!is_kept("tracing::span", Level::Trace, info));
+        assert!(!is_kept("pulseaudio::client", Level::Error, info));
+    }
+
+    #[test]
+    fn a_line_has_the_time_of_day() {
+        let at = Duration::from_millis(86_400_000 * 3 + 3_600_000 * 7 + 60_000 * 5 + 9_042);
+        assert_eq!(time_of_day(at), "07:05:09.042");
+    }
 
     #[test]
     fn the_log_of_the_start_before_is_kept_once() {
