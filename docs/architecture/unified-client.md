@@ -5,11 +5,11 @@ description: Workspace topology, web coexistence, native platforms, file-driven 
 
 # Unified Pure-Rust UI and Native Client Architecture
 
-Selkies shares one pure-Rust UI engine (`selkies-ui`) and one instanced GPU display-list ABI across web browsers (via WebAssembly and WebGL 2) and native clients on Linux, Windows, macOS, Android, and iOS. The server stack remains strictly isolated from client UI and rendering dependencies, and the existing `web/selkies-dashboard` web client stays the default web interface and end-to-end test baseline.
+Selkies shares one pure-Rust UI engine (`selkies-ui`) and one instanced GPU display-list ABI across web browsers (via WebAssembly and WebGL 2) and native clients on Linux, Windows, macOS, Android, and iOS. The server stack remains strictly isolated from client UI and rendering dependencies, and the `web/selkies-dashboard` web client is the default web interface and end-to-end test baseline.
 
 ## Workspace Crate Topology and Server Isolation
 
-The unified client initiative adds six crates under `crates/` alongside the existing server workspace:
+The interface and the client are six crates under `crates/`, beside the server's:
 
 | Crate | Responsibility | Target Platforms |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ The unified client initiative adds six crates under `crates/` alongside the exis
 Server isolation is enforced at the dependency graph boundary:
 
 - `crates/selkies`, `crates/pixelflux`, `crates/pcmflux`, `crates/selkies-rtc`, `crates/selkies-wm`, `crates/selkies-desktop`, and `crates/selkies-draw` do not depend on `selkies-ui`, `selkies-ui-wasm`, `selkies-client-core`, `selkies-sealskin`, `selkies-app`, or `selkies-client`.
-- `default-members` in the workspace `Cargo.toml` remains `["crates/selkies", "crates/selkies-rtc", "crates/selkies-desktop"]`, keeping the server executable headless-first with zero client windowing, GPU UI shader, or mobile SDK dependencies in its build graph or container images.
+- `default-members` in the workspace `Cargo.toml` is `["crates/selkies", "crates/selkies-rtc", "crates/selkies-desktop"]`, keeping the server executable headless-first with zero client windowing, GPU UI shader, or mobile SDK dependencies in its build graph or container images.
 - `crates/selkies-wt`, the wire of a WebTransport session, links neither, and the server and `selkies-client-core` both use it, as they both use `selkies-rtc`.
 - `crates/selkies-ui` depends only on `std`, `serde`, and `serde_json` at the contract, preset, and batch layer so it compiles cleanly on `wasm32` and every native target without system graphics headers.
 
@@ -31,7 +31,7 @@ Server isolation is enforced at the dependency graph boundary:
 
 The browser deployment keeps `web/selkies-dashboard` as the default web UI and the end-to-end suite baseline:
 
-- **Untouched streaming core:** `web/selkies-web-core` remains the single browser transport, WebCodecs decode, audio, gamepad, and input engine. Both `web/selkies-dashboard` and the opt-in Rust WASM UI (`selkies-ui-wasm`) talk to it rather than duplicating browser media code.
+- **One streaming core:** `web/selkies-web-core` is the single browser transport, WebCodecs decode, audio, gamepad, and input engine. Both `web/selkies-dashboard` and the opt-in Rust WASM UI (`selkies-ui-wasm`) talk to it rather than duplicating browser media code.
 - **Opt-in Rust WASM UI:** Deployments opt into `selkies-ui-wasm` explicitly through configuration. When active, `web/selkies-dashboard` mounts it as one more of its layouts (`src/rust-ui`): it reads the state the other layouts read and changes it through the same actions, so what is stored, derived, and sent to `selkies-web-core` is the same under each, and what the interface asks for beyond that arrives as [`UiCommand`](https://github.com/selkies-project/selkies/blob/main/crates/selkies-ui/src/contract.rs) messages.
 - **Zero cross-engine hot-swap:** A browser session boots into either legacy `selkies-dashboard` or Rust `selkies-ui`. Runtime hot-swapping between the two engines is intentionally unsupported to avoid dual DOM/canvas input owners and duplicated state machines.
 - **Allow-listed Rust shell switching:** Inside `selkies-ui`, [`ShellPolicy`](https://github.com/selkies-project/selkies/blob/main/crates/selkies-ui/src/contract.rs) defines `default_shell` and a deduplicated `allowed` list over `UiShellId` (`pulse`, `tactile`, `vector01`, `aura`). Normalization guarantees `default_shell` is always admitted and falls back to `[default_shell]` when `allowed` is empty. `ShellPolicy::can_switch()` returns `true` only when `allowed.len() > 1`; configuring a single allowed shell locks the session and disables live shell switching in every shell and host bridge.
@@ -84,7 +84,7 @@ A native client streams over whichever transport the server is in the mode of, a
 
 ## File-Driven Quality Presets
 
-Quality presets are externalized from Day 1 through [`PresetCatalog`](https://github.com/selkies-project/selkies/blob/main/crates/selkies-ui/src/presets.rs):
+Quality presets are read from a file through [`PresetCatalog`](https://github.com/selkies-project/selkies/blob/main/crates/selkies-ui/src/presets.rs):
 
 - **Placeholder defaults:** `PresetCatalog::placeholders()` provides four concise placeholder presets (`placeholder_crisp`, `placeholder_balanced`, `placeholder_low_bandwidth`, `placeholder_cinema`) used only when no external catalog path is configured.
 - **File override:** Operators point a server or client file path setting at a JSON catalog file loaded via `PresetCatalog::load_file`.
