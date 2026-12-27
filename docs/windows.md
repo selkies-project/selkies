@@ -164,7 +164,7 @@ With a file you downloaded, in a prompt started as administrator:
 msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Selkies,Service,Firewall,Camera /qn
 ```
 
-Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why.
+Add `/l*v selkies.log` for a log. Where the service cannot be installed, nothing is, and the Application log of the Event Viewer says why, at the end of the entry with the source Selkies: the entry begins with a description that is not found, since the program which has it is gone again.
 
 An upgrade keeps them and needs neither `SELKIES_FEATURES` nor `ADDLOCAL`; one that is told some takes back the others. For the version that is installed, `REMOVE=Service`, `REMOVE=Firewall`, or `REMOVE=Camera` takes one back, and `ADDLOCAL=Camera` or another of them adds one. Where the service runs a copy of the program from another folder, the installer stops and says so. For a server with other arguments, leave `Service` out and install the service [with your own](#as-a-service), or change the one that is there: remove it with `service uninstall` and install it again. The rule alone, added to a service that is there, leaves the service answering the same computer only, so install it again with `--public --enable-https`. The installer takes no password, since its log holds what it is given.
 
