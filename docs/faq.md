@@ -3,6 +3,19 @@ title: Troubleshooting and FAQs
 description: Fixes for connection, performance, clipboard, gamepad, and display problems.
 ---
 
+## I cannot open the page, or not from another computer.
+
+<details>
+  <summary>Open Answer</summary>
+
+**From the machine itself**, check that the server runs. It refuses to start with a login and no password, and says so: set one ([Run a session](native.md#run-a-session)). It also has to be the scheme the server serves: `https://` for the container images and for `selkies` run without arguments, `http://` for a server started with arguments, unless `--enable-https=true` is among them.
+
+**From another computer**, the server has to listen for it. Outside the container images it listens on the machine's loopback addresses alone until it is started with `--public` (`SELKIES_PUBLIC=true`), and the port, `8080` by default, has to be open in the machine's firewall. Where you cannot open it, forward it over SSH, `ssh -L 8080:localhost:8080 <machine>`, and open `localhost:8080`.
+
+**Use HTTPS from another computer.** On plain HTTP a page streams nothing over the default transport and has no gamepads, microphone, or webcam, since browsers keep these to HTTPS and `localhost`. The certificate Selkies makes itself brings up a warning, which is expected: accept it, or name one from an authority with `--https-cert` and `--https-key`.
+
+</details>
+
 ## The HTML5 web interface loads and the signaling connection works, but the WebRTC connection fails or the remote desktop does not start.
 
 <details>
@@ -10,13 +23,11 @@ description: Fixes for connection, performance, clipboard, gamepad, and display 
 
 This section applies to the opt-in WebRTC transport (`--mode=webrtc`). The default WebSocket transport streams over a single TCP port and does not use STUN/TURN or UDP hole-punching, so it is unaffected by most of the firewall issues below.
 
-First of all, ensure that there is a running PulseAudio or PipeWire-Pulse session as the interface does not establish without an audio server.
+**When attaching to an existing display, check whether it runs on X.Org or on Wayland (the default in many distributions): a Wayland desktop is captured only where its compositor is named, as [Run a session](native.md#run-a-session) shows. The headless Wayland mode (`--wayland=true` / `SELKIES_WAYLAND=true`) runs its own compositor session and is not affected by this check.**
 
-**Moreover, when attaching to an existing display, check that you are using X.Org instead of Wayland (the default in many distributions); an already-running Wayland session cannot be captured. The headless Wayland mode (`--wayland=true` / `SELKIES_WAYLAND=true`) runs its own compositor session and is not affected by this check.**
+**If you are using WebRTC mode, please read [WebRTC and Firewall Issues](firewall.md).**
 
-**Then, if you are using WebRTC mode, please read [WebRTC and Firewall Issues](firewall.md).**
-
-In WebRTC mode, the browser's own RTP receiver decodes: H.264 and VP8 are taken by every major browser, VP9 and AV1 by Chromium and Firefox, H.265 by Safari and by Chromium where the platform decodes it; a browser that declines the codec is answered with H.264. Firefox before 157 (ESR 153 included) paints WebRTC AV1 with the BT.601 matrix whatever the stream declares, which shifts saturated colors by about twenty levels (red 255 shows as 232); Firefox 157 and later paint it exactly.
+In WebRTC mode, the browser's own RTP receiver decodes: H.264 and VP8 are taken by every major browser, VP9 and AV1 by Chromium and Firefox, H.265 by Safari and by Chromium where the platform decodes it; a browser that declines the codec gets the next one it decodes. Firefox before 157 (ESR 153 included) paints WebRTC AV1 with the BT.601 matrix whatever the stream declares, which shifts saturated colors by about twenty levels (red 255 shows as 232); Firefox 157 and later paint it exactly.
 
 Moreover, if using HTTP but not HTTPS on a remote host that is not `localhost`, use port forwarding to `localhost` as much as possible. Many browsers do not support WebRTC or relevant features including pointer and keyboard lock in HTTP outside localhost.
 
@@ -83,6 +94,17 @@ The copy button beside the rows puts all of it on the clipboard as text, which i
 This is very likely a web browser constraint that is applied because you are using HTTP for an address to the web interface that is not localhost. The clipboard only works when you use HTTPS (with a valid or self-signed certificate), or when accessing localhost (some browsers do not support this as well). You could use port forwarding to access through localhost or obtain an HTTPS certificate.
 
 Copy (`Control/Command + C`) and paste (`Control/Command + V`) work on Chromium, Firefox, and Safari over a secure context. On browsers that block the asynchronous clipboard API, copy-from-session falls back to a synchronous copy automatically, so no browser configuration is needed.
+
+</details>
+
+## There is a picture and no sound.
+
+<details>
+  <summary>Open Answer</summary>
+
+Browsers may play no sound before the first click or key on a page, so click into the stream first, and check that the audio toggle in the side menu is on.
+
+Selkies records the sound from a PulseAudio or PipeWire-Pulse server. The container images, `selkies session`, and `selkies` without arguments start one. A server you start yourself with arguments uses the one that `PULSE_SERVER` or `PULSE_RUNTIME_PATH` names, which has to run, and the applications need the same variables ([Run a session](native.md#run-a-session)). The server's log says when it cannot record.
 
 </details>
 
