@@ -140,8 +140,8 @@ pub trait Host {
     /// Take the monitor of a slot away, where it has one, and give the slot back. The desktop shows
     /// it for a moment longer ([`Self::settle`]).
     fn remove(&mut self, slot: Slot);
-    /// Wait until the display `gone` of a monitor that was taken away has left the desktop, and
-    /// Windows has arranged the others.
+    /// Wait until the display `gone` of a monitor that was taken away has left the desktop. Whoever
+    /// looks at the others from then on finds them as Windows arranged them without it.
     fn settle(&mut self, gone: &str);
     /// Make a monitor and wait until the desktop has it; the name of its display.
     fn add(&mut self, slot: Slot, mode: Mode) -> Result<String, String>;
@@ -200,33 +200,44 @@ impl Own {
     }
 
     /// Put a new monitor in the place of the one there is, which goes only once the new one is the
-    /// primary display, or there. Windows then arranges the monitors that are left as it remembers
-    /// them, so the new one is given its size and its place once more.
+    /// primary display, or there. Windows arranges the monitor that is left as it remembers it, so
+    /// that one, the new one or the one before, is given its size and its place once more.
     fn replace(&mut self, host: &mut impl Host, mode: Mode) -> Result<(u32, u32), String> {
-        let stands = self.name().is_some_and(|name| host.size(name).is_some());
-        if !stands {
+        let stood = self.name().and_then(|name| host.size(name));
+        if stood.is_none() {
             self.remove(host);
         }
         let slot = host.claim()?;
-        let made = host.add(slot, mode).and_then(|name| {
-            self.arrange(host, &name, mode, stands)?;
-            let size = host.size(&name).ok_or("the monitor is gone again")?;
-            Ok((name, size))
-        });
+        let name = host.add(slot, mode).inspect_err(|_| host.remove(slot))?;
+        let made = self
+            .arrange(host, &name, mode, stood.is_some())
+            .and_then(|()| {
+                let size = host.size(&name);
+                size.ok_or_else(|| "the monitor is gone again".to_string())
+            });
+        // Where Windows refuses the second time, the monitor is still the one there is.
         match made {
-            Ok((name, size)) => {
+            Ok(size) => {
                 let before = self.monitor.replace((slot, name.clone(), mode.rate));
                 let Some((old, gone, _)) = before else {
                     return Ok(size);
                 };
                 host.remove(old);
                 host.settle(&gone);
-                // Where Windows refuses, the monitor is still the one there is.
-                let _ = self.arrange(host, &name, mode, stands);
+                let _ = self.arrange(host, &name, mode, true);
                 Ok(host.size(&name).unwrap_or(size))
             }
             Err(error) => {
                 host.remove(slot);
+                host.settle(&name);
+                if let (Some((_, name, rate)), Some((width, height))) = (&self.monitor, stood) {
+                    let before = Mode {
+                        width,
+                        height,
+                        rate: *rate,
+                    };
+                    let _ = self.arrange(host, name, before, true);
+                }
                 Err(error)
             }
         }
@@ -276,7 +287,8 @@ mod tests {
         primary: String,
         did: Vec<String>,
         makes_none: bool,
-        refuses_primary: bool,
+        /// The displays Windows does not take for the primary one.
+        refuses_primary: &'static [&'static str],
         /// The size Windows remembers for every monitor of the driver's.
         remembered: Option<(u32, u32)>,
         /// Windows has yet to arrange the monitors one of them left.
@@ -335,7 +347,7 @@ mod tests {
         }
 
         fn promote(&mut self, name: &str, over_own: bool) -> Result<(), String> {
-            if self.refuses_primary {
+            if self.refuses_primary.contains(&name) {
                 return Err("refused".into());
             }
             if self.primary != name {
@@ -428,7 +440,7 @@ mod tests {
         host.makes_none = true;
         assert_eq!(own.fit(&mut host, wider), Ok((1366, 1024)));
         assert_eq!(host.did(), ["remove 1"], "its slot is free again");
-        (host.makes_none, host.refuses_primary) = (false, true);
+        (host.makes_none, host.refuses_primary) = (false, &["D0", "D1"]);
         assert_eq!(own.fit(&mut host, wider), Ok((1366, 1024)));
         assert_eq!(host.did(), ["add 1", "remove 1"]);
         assert_eq!((own.name(), host.claimed.len()), (Some("D0"), 1));
@@ -444,11 +456,27 @@ mod tests {
         for width in [1366, 1500, 1200] {
             let mode = Mode { width, ..PAGE };
             assert_eq!(own.fit(&mut host, mode), Ok((width, 1024)));
-            host.settle("whatever went last");
+            // What Windows does as the old one goes comes now, where `fit` did not wait for it.
+            host.settle("the old one");
             let name = own.name().unwrap();
             assert_eq!(host.size(name), Some((width, 1024)));
             assert_eq!(host.primary, name);
         }
+    }
+
+    #[test]
+    fn a_page_keeps_its_monitor_as_it_was_where_windows_refuses_the_new_one() {
+        let (mut own, mut host) = (Own::default(), Fake::default());
+        own.fit(&mut host, PAGE).unwrap();
+        (host.remembered, host.refuses_primary) = (Some((1024, 768)), &["D1"]);
+        let wider = Mode {
+            width: 1500,
+            ..PAGE
+        };
+        assert_eq!(own.fit(&mut host, wider), Ok((1366, 1024)));
+        host.settle("the new one");
+        assert_eq!(host.shown, [("D0".to_string(), (1366, 1024))]);
+        assert_eq!(host.primary, "D0");
     }
 
     #[test]
