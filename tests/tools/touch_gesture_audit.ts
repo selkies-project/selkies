@@ -763,7 +763,7 @@ for (const trackpad of [true, false]) {
     advance(16);
     input._handleKeyDown(standIn<KeyboardEvent>({
         type: 'keydown', code: 'ControlLeft', key: 'Control', keyCode: 17, ctrlKey: true, isTrusted: true,
-        preventDefault() {}, stopPropagation() {},
+        getModifierState: () => false, preventDefault() {}, stopPropagation() {},
     }));
     advance(1000);
     const c = sent.filter(([, m]) => m === `kd,${CONTROL_L}` || m === `ku,${CONTROL_L}`).map(([, m]) => m.slice(0, 2));
@@ -784,7 +784,7 @@ for (const trackpad of [true, false]) {
     const from = sent.length;
     const key = (type: string): KeyboardEvent => standIn<KeyboardEvent>({
         type, code: 'KeyC', key: 'c', keyCode: 67, ctrlKey: false, isTrusted: false,
-        preventDefault() {}, stopPropagation() {},
+        getModifierState: () => false, preventDefault() {}, stopPropagation() {},
     });
     input._handleKeyDown(key('keydown'));
     input._handleKeyUp(key('keyup'));
@@ -869,7 +869,7 @@ for (const trackpad of [true, false]) {
     const { input, sent } = makeInput(false);
     const ctrl = (type: string): KeyboardEvent => standIn<KeyboardEvent>({
         type, code: 'ControlLeft', key: 'Control', keyCode: 17, ctrlKey: type === 'keydown', isTrusted: true,
-        preventDefault() {}, stopPropagation() {},
+        getModifierState: () => false, preventDefault() {}, stopPropagation() {},
     });
     const step = (): void => {
         advance(16);
