@@ -1974,6 +1974,9 @@ impl FrontController {
             enabled: false,
             mic_tx: None,
         });
+        // Its user turns it on anew in each session, so the switch goes with it.
+        let settings = &mut self.ui.state.settings;
+        settings.clear_client_override("microphone_enabled");
         self.end_capture();
         self.end_midi();
         self.end_cover();
@@ -5912,6 +5915,8 @@ mod tests {
             assert_eq!(microphone(&mut front), Some(true));
             front.apply_session_update(ending);
             assert_eq!(microphone(&mut front), Some(false), "{said}");
+            let on = front.ui.state.on("microphone_enabled");
+            assert!(!on, "and its switch is off in the next session");
             assert!(!front.has_active_session(), "{said}");
             // The connection's own end is told after why it ended.
             let mode = front.mode.clone();
