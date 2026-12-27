@@ -11,19 +11,20 @@
 //! console. It is never an argument, which other programs can read, and the file is made with a list
 //! that lets this user, SYSTEM, and the Administrators in alone, which the server asks for before it
 //! believes one. The installer offers this as its last step and in the Start menu, where the window
-//! would close on the answer, so a console that is this program's own waits for a key.
+//! would close on the answer, so a console that is this program's own waits for a key. Whoever comes
+//! from there has seen no address yet, so the answer says where the page of the service is.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use selkies_winsec::files::{create_private, state_dir};
 use windows::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
     STD_INPUT_HANDLE, SetConsoleMode,
 };
 
-use selkies_winsec::files::{create_private, state_dir};
-
-use crate::settings::Settings;
+use crate::http::local_page;
+use crate::settings::{Settings, scan_args};
 
 /// The name of the file in the state directory.
 pub(super) const FILE: &str = "password.txt";
@@ -33,13 +34,10 @@ pub(super) fn set() -> Result<String, String> {
     let done = ask().and_then(|password| {
         let dir = state_dir().map_err(|error| format!("no folder for the password: {error}"))?;
         let path = keep(&password, &dir)?;
-        let user = Settings::parse(&[], &|name| std::env::var(name).ok());
-        Ok(format!(
-            "the password is in {}; sign in to the page as {}. A service that waited for it starts the server within \
-             a minute, and a server that runs takes a new one when it is started again",
-            path.display(),
-            user.basic_auth_user()
-        ))
+        let service = super::installed_with();
+        Ok(told(&path, service.as_deref(), &|name| {
+            std::env::var(name).ok()
+        }))
     });
     // SAFETY: the list is as long as said.
     if unsafe { GetConsoleProcessList(&mut [0; 2]) } == 1 {
@@ -51,6 +49,52 @@ pub(super) fn set() -> Result<String, String> {
         let _ = io::stdin().lock().read_line(&mut String::new());
     }
     done
+}
+
+/// What is said once the password is in `path`: where to sign in and as whom, by the arguments of the
+/// service, if there is one, and the user's environment `env`.
+fn told(path: &Path, service: Option<&[String]>, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let settings = Settings::parse(service.unwrap_or_default(), env);
+    let user = settings.basic_auth_user();
+    let kept = format!("the password is in {}", path.display());
+    let Some(args) = service else {
+        return format!(
+            "{kept}; sign in to the page as {user}. A server that runs takes a new one when it is started again"
+        );
+    };
+    let named = scan_args(args).0.remove("basic_auth_password_file");
+    if let Some(named) = named
+        && !env("USERPROFILE")
+            .is_some_and(|home| same_file(&Path::new(&home).join(named.trim()), path))
+    {
+        return format!(
+            "{kept}, and the service reads another file, {}: this one is for a server you start by hand",
+            named.trim()
+        );
+    }
+    let page = if settings.was_provided("addr") && !settings.public().on {
+        String::new()
+    } else {
+        let page = local_page(&settings);
+        let warns = page.starts_with("https:") && settings.https_cert().is_empty();
+        let warns = if warns {
+            ", whose certificate the server made itself, so the browser warns of it"
+        } else {
+            ""
+        };
+        format!(" at {page}{warns}")
+    };
+    format!(
+        "{kept}. The service starts the server within a minute; sign in as {user} to the page{page}. A server \
+         that runs already goes on with the password before: sign out of Windows and in again, or have an \
+         administrator run \"Restart-Service Selkies\" in PowerShell"
+    )
+}
+
+/// Whether two paths are the same to Windows, which does not tell their letters' cases apart.
+fn same_file(one: &Path, other: &Path) -> bool {
+    one.as_os_str().to_string_lossy().to_lowercase()
+        == other.as_os_str().to_string_lossy().to_lowercase()
 }
 
 /// Write `password` to its file in `dir`, in the place of an earlier one.
@@ -76,12 +120,31 @@ fn ask() -> Result<String, String> {
         println!();
         typed
     };
-    let password = prompted("A password for this user's Selkies server: ")?;
-    if prompted("Again: ")? == password {
-        Ok(password)
-    } else {
-        Err("the two were not the same".to_string())
+    twice(prompted)
+}
+
+/// How often a password that was mistyped is asked for.
+const TRIES: usize = 3;
+
+/// The password `prompted` answers twice the same, or why none was in [`TRIES`].
+fn twice(mut prompted: impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
+    let mut prompt = "A password for this user's Selkies server: ".to_string();
+    let mut wrong = String::new();
+    for _ in 0..TRIES {
+        let typed = prompted(&prompt).and_then(|password| {
+            if prompted("Again: ")? == password {
+                Ok(password)
+            } else {
+                Err("the two were not the same".to_string())
+            }
+        });
+        match typed {
+            Ok(password) => return Ok(password),
+            Err(error) => wrong = error,
+        }
+        prompt = format!("Not taken, {wrong}. The password once more: ");
     }
+    Err(wrong)
 }
 
 /// One line of the input, which is not empty.
@@ -130,6 +193,63 @@ impl Drop for Hidden {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mistyped_password_is_asked_for_again() {
+        let ask = |answers: &[&str]| {
+            let mut answers = answers.iter();
+            let mut asked = Vec::new();
+            let password = twice(|prompt| {
+                asked.push(prompt.to_string());
+                match answers.next() {
+                    Some(answer) if !answer.is_empty() => Ok((*answer).to_string()),
+                    _ => Err("the password is empty".to_string()),
+                }
+            });
+            (password, asked)
+        };
+        assert_eq!(ask(&["a", "a"]).0.unwrap(), "a");
+        let (password, asked) = ask(&["a", "b", "", "c", "c"]);
+        assert_eq!(password.unwrap(), "c");
+        assert!(asked[2].contains("the two were not the same"), "{asked:?}");
+        assert!(asked[3].contains("the password is empty"), "{asked:?}");
+        let (password, asked) = ask(&[]);
+        assert_eq!((password.is_err(), asked.len()), (true, TRIES));
+    }
+
+    #[test]
+    fn the_answer_says_where_the_page_of_the_service_is() {
+        let path = Path::new(r"C:\Users\t\AppData\Local\Selkies\password.txt");
+        let env = |name: &str| match name {
+            "USERPROFILE" => Some(r"C:\Users\t".to_string()),
+            "USERNAME" => Some("Tester".to_string()),
+            _ => None,
+        };
+        let of = |args: Option<&[&str]>| {
+            let args: Option<Vec<String>> =
+                args.map(|args| args.iter().map(ToString::to_string).collect());
+            told(path, args.as_deref(), &env)
+        };
+        let file = r"--basic-auth-password-file=appdata\Local\Selkies\password.txt";
+        let alone = of(Some(&[file]));
+        assert!(
+            alone.contains("as Tester to the page at http://localhost:8080. "),
+            "{alone}"
+        );
+        assert!(alone.contains("Restart-Service Selkies"), "{alone}");
+        let reached = of(Some(&["--public", "--enable-https", "--port=9000", file]));
+        assert!(
+            reached.contains("https://localhost:9000, whose certificate"),
+            "{reached}"
+        );
+        let other = of(Some(&[r"--basic-auth-password-file=D:\p.txt"]));
+        assert!(other.contains(r"reads another file, D:\p.txt"), "{other}");
+        let none = of(None);
+        assert!(
+            !none.contains("service") && none.contains("as Tester"),
+            "{none}"
+        );
+    }
 
     #[test]
     fn the_server_believes_the_file_and_takes_the_password_as_typed() {

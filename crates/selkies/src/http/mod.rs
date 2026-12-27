@@ -287,6 +287,21 @@ impl ConfigError {
     }
 }
 
+/// Where a browser on this machine opens the page of a server with the settings `s`: on its HTTPS port
+/// where it has one, since a browser gives a page all its features there.
+pub fn local_page(s: &Settings) -> String {
+    let (scheme, port) = match (s.https_port(), s.enable_https().on) {
+        (0, false) => ("http", s.port()),
+        (0, true) => ("https", s.port()),
+        (port, _) => ("https", port),
+    };
+    let folder = match s.subfolder() {
+        "" => String::new(),
+        folder => format!("{folder}/"),
+    };
+    format!("{scheme}://localhost:{port}{folder}")
+}
+
 /// Refuse to serve a login that nobody chose a password for.
 ///
 /// What counts is that a value was supplied, on the command line or in the environment, not
@@ -689,6 +704,22 @@ mod tests {
             "says both were given"
         );
         sink.remove();
+    }
+
+    #[test]
+    fn the_page_is_where_the_settings_have_the_server_answer() {
+        for (args, page) in [
+            (&[][..], "http://localhost:8080"),
+            (&["--port=9000"], "http://localhost:9000"),
+            (&["--public", "--enable-https"], "https://localhost:8080"),
+            (
+                &["--port=9000", "--https-port=9443"],
+                "https://localhost:9443",
+            ),
+            (&["--subfolder=desk"], "http://localhost:8080/desk/"),
+        ] {
+            assert_eq!(local_page(&testing::parse_settings(args, &[])), page);
+        }
     }
 
     #[test]

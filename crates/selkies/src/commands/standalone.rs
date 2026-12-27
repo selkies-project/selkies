@@ -90,12 +90,7 @@ pub fn defaults(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
 /// the session's server will resolve. It never names the password, since the log is what a user
 /// pastes into a report.
 fn banner(settings: &Settings) -> String {
-    let scheme = if settings.enable_https().on {
-        "https"
-    } else {
-        "http"
-    };
-    let address = format!("{scheme}://localhost:{}", settings.port());
+    let address = crate::http::local_page(settings);
     let reach = if settings.public().on || settings.addr() != "localhost" {
         format!("{address}, and on this machine's other addresses it listens on")
     } else {

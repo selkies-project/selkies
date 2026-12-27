@@ -45,8 +45,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_DOES_NOT_EXIST,
-    ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, HANDLE, HANDLE_FLAG_INHERIT, NO_ERROR,
-    SetHandleInformation, WAIT_TIMEOUT, WIN32_ERROR,
+    ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree,
+    NO_ERROR, SetHandleInformation, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
@@ -64,18 +64,19 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION,
-    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
-    SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_STOP,
-    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-    SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONTROL_INTERROGATE,
-    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_STOP,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW,
-    SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
-    SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatus,
+    RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_SESSIONCHANGE,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG,
+    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SESSIONCHANGE,
+    SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING, SERVICE_STATUS,
+    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOP_PENDING,
+    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
@@ -84,6 +85,7 @@ use windows::Win32::System::Threading::{
     PROCESS_TERMINATE, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::CommandLineToArgvW;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, w};
 
 use selkies_winsec::acl::{Descriptor, SYSTEM, token_user};
@@ -448,6 +450,45 @@ fn uninstall() -> Result<String, String> {
     }
     source::forget();
     Ok("removed".to_string())
+}
+
+/// The arguments the service starts the server with, which every account may read; none where there is
+/// no service.
+fn installed_with() -> Option<Vec<String>> {
+    let manager = manager(SC_MANAGER_CONNECT).ok()?;
+    let mut size = 0;
+    // SAFETY: the handles are open. The first call is told of no room and says how much it needs; the
+    // second fills a buffer of that size, aligned as the structure is, whose strings are read while it
+    // is there.
+    let line = unsafe {
+        let service = Service(OpenServiceW(manager.0, NAME, SERVICE_QUERY_CONFIG).ok()?);
+        let _ = QueryServiceConfigW(service.0, None, 0, &mut size);
+        let mut room = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+        let config = room.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        QueryServiceConfigW(service.0, Some(config), size, &mut size).ok()?;
+        (*config).lpBinaryPathName.to_string().ok()?
+    };
+    Some(server_arguments(&line))
+}
+
+/// The arguments after `service run` in the command line of a service, the reverse of
+/// [`command_line`].
+fn server_arguments(line: &str) -> Vec<String> {
+    let mut count = 0;
+    // SAFETY: the list is the callee's allocation of `count` strings, read and freed here.
+    let words: Vec<String> = unsafe {
+        let words = CommandLineToArgvW(&HSTRING::from(line), &mut count);
+        if words.is_null() {
+            return Vec::new();
+        }
+        let found = std::slice::from_raw_parts(words, count as usize)
+            .iter()
+            .map(|word| word.to_string().unwrap_or_default())
+            .collect();
+        LocalFree(Some(HLOCAL(words.cast())));
+        found
+    };
+    words.into_iter().skip(3).collect()
 }
 
 /// Whether the service is installed and runs.
@@ -1234,10 +1275,15 @@ mod tests {
         assert_eq!(quoted(r"C:\a b\"), r#""C:\a b\\""#);
         assert_eq!(quoted(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quoted(r#"a\" b"#), r#""a\\\" b""#);
+        let program = Path::new(r"C:\Program Files\s.exe");
         assert_eq!(
-            command_line(Path::new(r"C:\Program Files\s.exe"), &["service", "a b"]),
+            command_line(program, &["service", "a b"]),
             r#""C:\Program Files\s.exe" service "a b""#
         );
+        let given = ["--port=1", r"C:\a b\", r#"say "hi""#, ""];
+        let line = command_line(program, &[&["service", "run"], &given[..]].concat());
+        assert_eq!(server_arguments(&line), given);
+        assert!(server_arguments(&command_line(program, &["service", "run"])).is_empty());
     }
 
     #[test]
