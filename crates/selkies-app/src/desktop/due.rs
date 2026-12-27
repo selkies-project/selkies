@@ -18,6 +18,15 @@ const SHORT: Duration = Duration::from_millis(8);
 /// device of the sound that was lost, a clipboard that could not be written.
 const LONG: Duration = Duration::from_millis(500);
 
+/// The milliseconds from `last` to `now`. What is less than one is left for the next time, or a loop
+/// that turns often would lose most of it.
+pub(super) fn whole_ms(last: &mut Instant, now: Instant) -> u32 {
+    let passed = now.saturating_duration_since(*last).as_millis();
+    let passed = u32::try_from(passed).unwrap_or(u32::MAX);
+    *last += Duration::from_millis(u64::from(passed));
+    passed
+}
+
 impl DesktopApp {
     /// Whether something counts on turns a few milliseconds apart.
     fn is_hurried(&self) -> bool {
@@ -45,5 +54,24 @@ impl DesktopApp {
         next.map_or(ControlFlow::Wait, |after| {
             ControlFlow::WaitUntil(now + after)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_that_turns_often_loses_no_time() {
+        let begun = Instant::now();
+        let mut last = begun;
+        let turns = (1..=1_000).map(|turn| begun + Duration::from_micros(turn * 700));
+        let passed: u32 = turns.map(|now| whole_ms(&mut last, now)).sum();
+        assert_eq!(passed, 700);
+        assert_eq!(
+            whole_ms(&mut last, begun + Duration::from_millis(1_200)),
+            500
+        );
+        assert_eq!(whole_ms(&mut last, begun), 0);
     }
 }

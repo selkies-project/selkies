@@ -2627,10 +2627,7 @@ impl ApplicationHandler for DesktopApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         self.front.painter.looks();
-        let dt_ms = u32::try_from(now.saturating_duration_since(self.last_tick).as_millis())
-            .unwrap_or(16)
-            .min(100);
-        self.last_tick = now;
+        let dt_ms = due::whole_ms(&mut self.last_tick, now);
 
         if std::mem::take(&mut self.placed)
             && let Some(p) = self.primary.as_ref()
