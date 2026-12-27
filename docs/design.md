@@ -13,7 +13,7 @@ None of these capabilities have to be behind proprietary walls, the community ca
 
 **Moonlight, Google Stadia, or GeForce NOW in noVNC form factor for Linux X11 and Wayland, in any HTML5 web interface you wish to embed inside, with at least 60 frames per second on Full HD resolution.**
 
-Selkies is an open-source low-latency high-performance Linux-native GPU/CPU-accelerated HTML5 remote desktop streaming platform, for self-hosting, containers, Kubernetes, or Cloud/HPC platforms, [started out first by Google engineers](https://web.archive.org/web/20210310083658/https://cloud.google.com/solutions/gpu-accelerated-streaming-using-webrtc), then open-sourced and developed by academic researchers, [LinuxServer.io](https://www.linuxserver.io), and community contributors. It streams over plain WebSockets by default, with WebRTC available as an opt-in transport.
+Selkies is an open-source low-latency high-performance Linux-native GPU/CPU-accelerated HTML5 remote desktop streaming platform, for self-hosting, containers, Kubernetes, or Cloud/HPC platforms, [started out first by Google engineers](https://web.archive.org/web/20210310083658/https://cloud.google.com/solutions/gpu-accelerated-streaming-using-webrtc), then open-sourced and developed by academic researchers, [LinuxServer.io](https://www.linuxserver.io), and community contributors. It streams over plain WebSockets by default, with WebTransport (experimental) and WebRTC as opt-in transports.
 
 Selkies is designed for researchers studying Agentic AI, Graphical AI, Robotics, Autonomous Driving, Drug Discovery technologies, SLURM supercomputer or HPC system administrators, Jupyter, Kubernetes, Docker®, Coder infrastructure administrators, and Linux cloud gaming enthusiasts.
 
@@ -23,7 +23,7 @@ While designed for clustered or unprivileged containerized environments, Selkies
 
 The Linux operating system (OS) has now become more than a server or enthusiast operating system. It has become the operating system of choice for artificial intelligence (AI), machine learning (ML), and deep learning, together with the cloud computing paradigm. In this era, artificial intelligence, especially including large deep learning models, has rewarded massive scale from clustered computing and supercomputers.
 
-The first step of a user working in a clustered computing environment always tends to be some type of gateway. Many use SSH into a login node, and others can use a web frontend interface such as Jupyter to start and manage their workload. But one sector The Linux operating system landscape lacked a proper successor to VNC. VNC allowed GUI applications from clustered environments to be directly from such clusters.
+The first step of a user working in a clustered computing environment always tends to be some type of gateway. Many use SSH into a login node, and others can use a web frontend interface such as Jupyter to start and manage their workload. But the Linux landscape lacked a proper successor to VNC, which let GUI applications be used directly from such clusters.
 
 However, because RFB, the protocol for VNC, is based on a 30-year-old protocol, several pitfalls exist, like the Tight encoding format, combining "rectangle, palette and gradient filling with zlib and JPEG" being adequate for partial screen refresh, but not fullscreen refresh and 3D graphics. Several alternative solutions exist for Linux that support video codecs including H.264, and even software encoding on video delivers better performance and efficiency with recent hardware.
 
@@ -31,7 +31,7 @@ Although, such solutions are currently primarily proprietary, requiring license 
 
 ## Design
 
-Selkies streams a Linux desktop or Docker®/Kubernetes container to a recent web browser with GPU hardware or CPU software acceleration from the server and the client. By default it delivers the stream over plain WebSockets to a WebCodecs-based web client; WebTransport (`--mode=webtransport`, experimental) carries the same session over QUIC, and WebRTC is available as an opt-in transport (`--mode=webrtc`). The default capture backend attaches to an X.Org X11 display; a native Wayland backend (running a headless Wayland compositor, or capturing from a wlroots-based host compositor) is available through the `pixelflux` capture library (toggled with `--wayland` / `SELKIES_WAYLAND`), while X11 remains the default. A Windows desktop is streamed through Win32, as [Windows streaming](windows.md) describes. Mac server support is planned, but community contribution will always accelerate new features.
+Selkies streams a Linux desktop or Docker®/Kubernetes container to a recent web browser with GPU hardware or CPU software acceleration from the server and the client. By default it delivers the stream over plain WebSockets to a WebCodecs-based web client; WebTransport (`--mode=webtransport`, experimental) carries the same session over QUIC, and WebRTC is available as an opt-in transport (`--mode=webrtc`). The default capture backend attaches to an X.Org X11 display; a native Wayland backend (running a headless Wayland compositor, or capturing the desktop of one that already runs, GNOME's and KDE's among them) is available through the `pixelflux` capture library (toggled with `--wayland` / `SELKIES_WAYLAND`), while X11 remains the default. A Windows desktop is streamed through Win32, as [Windows streaming](windows.md) describes. There is no server for macOS; contributions are welcome.
 
 This project is adequate as a high-performance replacement to most Linux remote desktop solutions, especially VNC, delivering 60 frames per second at 1080p resolution with software encoding on less than 100% CPU consumption or better on an NVIDIA or Intel/AMD GPU. Selkies, overall, achieves comparable performance to proprietary remote desktop platforms and surpasses those of similar open-source applications by incorporating GPU-accelerated screen encoding and latency-eliminating techniques utilized in web-based WebRTC game streaming platforms.
 
@@ -41,7 +41,7 @@ There are several strengths of Selkies compared to other game streaming or remot
 
 **First, Selkies is much more flexible to be used across various types of environments compared to other services or projects.**
 
-Its focus on a single web interface instead of multiple native client implementations allow any operating system with a recent web browser to work as a client.
+Its client is a web page, so any operating system with a recent web browser works as one, with nothing to install. An experimental [native client](client.md) opens the same server in a window of its own.
 
 Either the built-in HTTP basic authentication feature of Selkies or any HTTP web server/reverse proxy may provide protection to the web interface.
 
@@ -53,7 +53,7 @@ The default WebSocket transport needs only a single TCP port. If you opt into th
 
 **Second, Selkies can utilize the hardware video encoders of GPUs, as well as falling back to software encoding.**
 
-Screen capture and video encoding are handled by `pixelflux`, a Rust library the server links, which encodes with hardware NVENC (NVIDIA) or VA-API (Intel/AMD) when available, and otherwise in software; JPEG is the path every browser plays. Audio is captured from PulseAudio and encoded to Opus by `pcmflux`, a companion Rust library. Check the [Components](components/index.md#encoders) section for the current list of encoders and interfaces.
+Screen capture and video encoding are handled by `pixelflux`, a Rust library the server links, which encodes with hardware NVENC (NVIDIA) or VA-API (Intel/AMD) when available, and otherwise in software; JPEG is the path every browser plays. Audio is captured from PulseAudio, or from WASAPI on Windows, by `pcmflux`, a companion Rust library, and encoded to Opus, or sent uncompressed over WebSockets where that is asked for. Check the [Components](components/index.md#encoders) section for the current list of encoders and interfaces.
 
 Both the default WebSocket transport and the opt-in WebRTC transport are engineered for minimum latency from the server to the HTML5 web client. NVIDIA GPUs are supported with NVENC, and Intel and AMD GPUs with VA-API, with progress on supporting other GPU hardware. H.264, H.265, VP8, VP9, and AV1 are all encoded in the capture path, and a frame reaches the encoder without a copy wherever the hardware allows: from the compositor's dmabuf on Wayland, and through DRI3, or NvFBC with an NVIDIA GPU, on X11. Additional encoders, interfaces, or protocols may be contributed from the community easily.
 
@@ -67,7 +67,7 @@ Root permissions are also not required at all, and all components can be install
 
 **Fourth, Selkies is modularized, easy to use, and expand to various usage cases, attracting users and developers from diverse backgrounds.**
 
-The runtime is a single [Rust](https://www.rust-lang.org) executable, `selkies`, built around an [`axum`](https://github.com/tokio-rs/axum) server on the [`tokio`](https://tokio.rs) runtime. Media capture and encoding are delegated to two small, self-contained Rust libraries it links directly — `pixelflux` for screen capture and video encoding, and `pcmflux` for PulseAudio capture and Opus encoding — so the performance-critical code is isolated and reusable, and no interpreter runs in the process. This clean separation lets developers and researchers customize to their own needs, as long as the MPL-2.0 license terms are met.
+The runtime is a single [Rust](https://www.rust-lang.org) executable, `selkies`, built around an [`axum`](https://github.com/tokio-rs/axum) server on the [`tokio`](https://tokio.rs) runtime. Media capture and encoding are delegated to two small, self-contained Rust libraries it links directly — `pixelflux` for screen capture and video encoding, and `pcmflux` for audio capture and Opus encoding — so the performance-critical code is isolated and reusable, and no interpreter runs in the process. This clean separation lets developers and researchers customize to their own needs, as long as the MPL-2.0 license terms are met.
 
 For the opt-in WebRTC transport, Selkies carries its own WebRTC stack, the `selkies-rtc` crate under `crates/selkies-rtc`, built over the sans-IO `rtc-*` crates of [webrtc-rs](https://github.com/webrtc-rs/rtc), rather than depending on any native WebRTC multimedia-framework stack. Input injection into the X11 display uses XTEST and XFixes through [`x11rb`](https://github.com/psychon/x11rb). The web client is a WebCodecs-based application under [`web/selkies-web-core`](https://github.com/selkies-project/selkies/tree/main/web/selkies-web-core).
 
