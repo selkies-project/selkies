@@ -92,7 +92,7 @@ The folder is fixed, because the service runs what is in it as SYSTEM. For the s
 
 A release also has the server as one file, `selkies-<version>-x86_64.exe`, which needs no installation. The commands below call it `selkies.exe`; an installed one is `"C:\Program Files\Selkies\selkies.exe"`.
 
-Open it, and it asks for a password the first time, says where the page is, and streams until you close its window. In a prompt:
+Open it, and it asks for a password the first time, says where the page is, and streams until you close its window. Where [the service](#as-a-service) serves the page already, it says so and starts nothing. In a prompt:
 
 ```
 selkies.exe service password

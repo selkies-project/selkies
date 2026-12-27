@@ -307,6 +307,16 @@ pub fn local_page(s: &Settings) -> String {
     format!("{scheme}://localhost:{port}{folder}")
 }
 
+/// The TCP ports a server with the settings `s` opens ([`Server::start`]).
+pub fn ports(s: &Settings) -> Vec<i64> {
+    let secure = s.https_port();
+    let first = s.was_provided("port") || (secure == 0 && s.unix_socket().trim().is_empty());
+    let mut ports = Vec::new();
+    ports.extend(first.then(|| s.port()));
+    ports.extend((secure != 0).then_some(secure));
+    ports
+}
+
 /// Refuse to serve a login that nobody chose a password for.
 ///
 /// What counts is that a value was supplied, on the command line or in the environment, not
@@ -724,6 +734,23 @@ mod tests {
             (&["--subfolder=desk"], "http://localhost:8080/desk/"),
         ] {
             assert_eq!(local_page(&testing::parse_settings(args, &[])), page);
+        }
+    }
+
+    #[test]
+    fn the_ports_are_the_ones_the_settings_open() {
+        for (args, opened) in [
+            (&[][..], &[8080][..]),
+            (&["--https-port=9443"], &[9443]),
+            (&["--port=9000", "--https-port=9443"], &[9000, 9443]),
+            (&["--unix-socket=/run/s"], &[]),
+            (&["--unix-socket=/run/s", "--port=9000"], &[9000]),
+        ] {
+            assert_eq!(
+                ports(&testing::parse_settings(args, &[])),
+                opened,
+                "{args:?}"
+            );
         }
     }
 

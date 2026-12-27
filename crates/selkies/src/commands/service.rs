@@ -180,14 +180,29 @@ pub fn main(args: &[String], prog: &str) -> i32 {
 }
 
 /// The settings of a server that Explorer started, resolved by `resolve`: a password is asked for
-/// where none is set, and the window says where the page is.
-pub fn from_explorer(resolve: impl Fn() -> Settings) -> Settings {
+/// where none is set, and the window says where the page is. None where the service serves it, which
+/// the window then says until it is closed: a second server would find its port taken.
+pub fn from_explorer(resolve: impl Fn() -> Settings) -> Option<Settings> {
     let mut settings = resolve();
+    let mut set = None;
     if crate::http::lacks_password(&settings) {
         match password::first() {
-            Ok(()) => settings = resolve(),
+            Ok(path) => {
+                settings = resolve();
+                set = Some(path);
+            }
             Err(error) => println!("\nNo password is set: {error}."),
         }
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    if runs()
+        && let Some(args) = installed_with()
+        && let Some(text) =
+            password::left_to_the_service(&args, set.as_deref(), &settings, &env, answers)
+    {
+        println!("\nSelkies: {text}.");
+        crate::server::hold_window();
+        return None;
     }
     if !crate::http::lacks_password(&settings) {
         println!(
@@ -196,7 +211,25 @@ pub fn from_explorer(resolve: impl Fn() -> Settings) -> Settings {
             settings.basic_auth_user()
         );
     }
-    settings
+    Some(settings)
+}
+
+/// Whether something on this computer answers at the TCP port `port`.
+fn answers(port: i64) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    let Ok(port) = u16::try_from(port) else {
+        return false;
+    };
+    [
+        IpAddr::from(Ipv4Addr::LOCALHOST),
+        Ipv6Addr::LOCALHOST.into(),
+    ]
+    .into_iter()
+    .any(|host| {
+        // Windows tries a refused address again for two seconds.
+        let within = Duration::from_millis(500);
+        TcpStream::connect_timeout(&SocketAddr::new(host, port), within).is_ok()
+    })
 }
 
 /// What `error` means to whoever asked for `what`.
@@ -517,7 +550,6 @@ fn server_arguments(line: &str) -> Vec<String> {
 }
 
 /// Whether the service is installed and runs.
-#[cfg(feature = "gamepad-driver")]
 pub(super) fn runs() -> bool {
     let Ok(manager) = manager(SC_MANAGER_CONNECT) else {
         return false;
@@ -1317,6 +1349,15 @@ mod tests {
             |error: WIN32_ERROR| explain("installing the service", error.to_hresult().into());
         assert!(said(ERROR_ACCESS_DENIED).contains("Run as administrator"));
         assert!(said(ERROR_SERVICE_MARKED_FOR_DELETE).contains("close the Services window"));
+    }
+
+    #[test]
+    fn a_port_answers_while_somebody_listens() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = i64::from(listener.local_addr().unwrap().port());
+        assert!(answers(port));
+        drop(listener);
+        assert!(!answers(port));
     }
 
     #[test]

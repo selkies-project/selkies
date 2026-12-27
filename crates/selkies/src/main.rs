@@ -132,7 +132,10 @@ fn main() -> ExitCode {
     let from_explorer = args.is_empty() && selkies::server::owns_console();
     #[cfg(windows)]
     let resolved = if from_explorer {
-        selkies::commands::service::from_explorer(resolve)
+        match selkies::commands::service::from_explorer(resolve) {
+            Some(resolved) => resolved,
+            None => return ExitCode::SUCCESS,
+        }
     } else {
         resolve()
     };

@@ -22,7 +22,7 @@ use windows::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
 };
 
-use crate::http::local_page;
+use crate::http::{local_page, ports};
 use crate::server::{hold_window, owns_console};
 use crate::settings::{Settings, scan_args};
 
@@ -59,33 +59,44 @@ fn told(path: &Path, service: Option<&[String]>, env: &dyn Fn(&str) -> Option<St
             "{kept}; sign in to the page as {user}. A server that runs takes a new one when it is started again"
         );
     };
-    let named = scan_args(args).0.remove("basic_auth_password_file");
-    if let Some(named) = named
-        && !env("USERPROFILE")
-            .is_some_and(|home| same_file(&Path::new(&home).join(named.trim()), path))
-    {
+    if let Some(named) = other_file(path, args, env) {
         return format!(
-            "{kept}, and the service reads another file, {}: this one is for a server you start by hand",
-            named.trim()
+            "{kept}, and the service reads another file, {named}: this one is for a server you start by hand"
         );
     }
-    let page = if settings.was_provided("addr") && !settings.public().on {
-        String::new()
-    } else {
-        let page = local_page(&settings);
-        let warns = page.starts_with("https:") && settings.https_cert().is_empty();
-        let warns = if warns {
-            ", whose certificate the server made itself, so the browser warns of it"
-        } else {
-            ""
-        };
-        format!(" at {page}{warns}")
-    };
+    let page = page(&settings);
     format!(
         "{kept}. The service starts the server within a minute; sign in as {user} to the page{page}. A server \
          that runs already goes on with the password before: sign out of Windows and in again, or have an \
          administrator run \"Restart-Service Selkies\" in PowerShell"
     )
+}
+
+/// The file the service with the arguments `args` reads the password from, where that is not `path`.
+fn other_file(
+    path: &Path,
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let named = scan_args(args).0.remove("basic_auth_password_file")?;
+    let own = env("USERPROFILE")
+        .is_some_and(|home| same_file(&Path::new(&home).join(named.trim()), path));
+    (!own).then(|| named.trim().to_string())
+}
+
+/// Where the page of a server with `settings` is, to be read after the word itself; nothing where it
+/// answers at addresses of its own.
+fn page(settings: &Settings) -> String {
+    if settings.was_provided("addr") && !settings.public().on {
+        return String::new();
+    }
+    let page = local_page(settings);
+    let warns = if page.starts_with("https:") && settings.https_cert().is_empty() {
+        ", whose certificate the server made itself, so the browser warns of it"
+    } else {
+        ""
+    };
+    format!(" at {page}{warns}")
 }
 
 /// Whether two paths are the same to Windows, which does not tell their letters' cases apart.
@@ -94,10 +105,49 @@ fn same_file(one: &Path, other: &Path) -> bool {
         == other.as_os_str().to_string_lossy().to_lowercase()
 }
 
-/// Ask for the password of a server that was started from Explorer without one, and keep it.
-pub(super) fn first() -> Result<(), String> {
+/// Ask for the password of a server that was started from Explorer without one, and keep it; the file
+/// it is in.
+pub(super) fn first() -> Result<PathBuf, String> {
     println!("Nobody has set a password for this server yet, and it does not start without one.");
-    ask().and_then(|password| keep_own(&password)).map(|_| ())
+    ask().and_then(|password| keep_own(&password))
+}
+
+/// What is said in place of starting a server with the settings `own` from Explorer, where the service
+/// with the arguments `args` runs and opens the same port. `set` is the file of a password that was
+/// asked for just now, which the service has waited for unless it reads another. Otherwise it is the
+/// service's page only where something `answers` at the port; where nothing does, the service has no
+/// server there, and one is started by hand.
+pub(super) fn left_to_the_service(
+    args: &[String],
+    set: Option<&Path>,
+    own: &Settings,
+    env: &dyn Fn(&str) -> Option<String>,
+    answers: impl Fn(i64) -> bool,
+) -> Option<String> {
+    // The file is named from the user's profile, where this process is not.
+    let nameless = [args, &["--basic-auth-password-file=".to_string()]].concat();
+    let service = Settings::parse(&nameless, env);
+    let wanted = ports(own);
+    let shared: Vec<i64> = ports(&service)
+        .into_iter()
+        .filter(|port| wanted.contains(port))
+        .collect();
+    if shared.is_empty() {
+        return None;
+    }
+    if let Some(set) = set
+        && other_file(set, args, env).is_none()
+    {
+        return Some(told(set, Some(args), env));
+    }
+    shared.into_iter().any(answers).then(|| {
+        format!(
+            "nothing was started: the service on this computer streams this desktop already. Open its page{} \
+             and sign in as {}. If that is not Selkies, another program has taken the service's port",
+            page(&service),
+            service.basic_auth_user()
+        )
+    })
 }
 
 /// Keep `password` for this user's servers; the file it is in.
@@ -258,6 +308,44 @@ mod tests {
             !none.contains("service") && none.contains("as Tester"),
             "{none}"
         );
+    }
+
+    #[test]
+    fn a_double_click_beside_the_service_leads_to_its_page() {
+        let path = Path::new(r"C:\Users\t\AppData\Local\Selkies\password.txt");
+        let env = |name: &str| match name {
+            "USERPROFILE" => Some(r"C:\Users\t".to_string()),
+            "USERNAME" => Some("Tester".to_string()),
+            _ => None,
+        };
+        let file = r"--basic-auth-password-file=AppData\Local\Selkies\password.txt";
+        let said = |args: &[&str], set, own: &[&str], answers| {
+            let texts =
+                |args: &[&str]| -> Vec<String> { args.iter().map(ToString::to_string).collect() };
+            let own = Settings::parse(&texts(own), &env);
+            left_to_the_service(&texts(args), set, &own, &env, |_| answers)
+        };
+        let reached = ["--public", "--enable-https", file];
+        let runs = said(&reached, None, &[], true).unwrap();
+        assert!(
+            runs.contains("Open its page at https://localhost:8080, whose"),
+            "{runs}"
+        );
+        assert!(runs.contains("sign in as Tester. "), "{runs}");
+        assert_eq!(
+            said(&reached, None, &[], false),
+            None,
+            "nobody serves there"
+        );
+        assert_eq!(said(&reached, None, &["--port=9000"], true), None);
+        let waited = said(&reached, Some(path), &[], false).unwrap();
+        assert!(
+            waited.contains("starts the server within a minute"),
+            "{waited}"
+        );
+        let other = [r"--basic-auth-password-file=D:\p.txt"];
+        assert_eq!(said(&other, Some(path), &[], false), None);
+        assert!(said(&other, Some(path), &[], true).is_some());
     }
 
     #[test]
