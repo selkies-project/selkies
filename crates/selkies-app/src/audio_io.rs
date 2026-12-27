@@ -322,11 +322,8 @@ impl AudioEngine {
         }
         #[cfg(target_os = "ios")]
         self.session.fit(self.mic_tx.is_some());
-        // Looked at once, as the device waits for the player meanwhile.
-        let sound = self
-            .ear
-            .play(|player| player.map(|p| (p.channels(), p.packet())));
-        let (channels, packet) = sound.unwrap_or((self.channels, 0));
+        let channels = self.ear.channels().unwrap_or(self.channels);
+        let packet = self.ear.packet();
         if std::mem::replace(&mut self.channels, channels) != channels {
             self.output.close();
         }
