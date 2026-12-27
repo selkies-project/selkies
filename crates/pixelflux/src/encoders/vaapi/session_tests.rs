@@ -898,6 +898,80 @@ fn a_session_takes_a_deeper_reference_buffer_in_place() {
     }
 }
 
+/// A still screen is refined again once its session has deepened: the key frame a joining page asks
+/// for is the first the new session codes, and starts a cleanup through the rate control as on the
+/// old one.
+#[test]
+fn a_deepened_session_refines_a_still_screen_again() {
+    use crate::encoders::FrameEncoder;
+    use crate::encoders::software::StripeState;
+    use crate::pipeline::{Damage, EncoderQuality, cleanup_frames, decide_hw_fullframe};
+    for codec in [Codec::H264, Codec::H265] {
+        mock::reset(Driver::generous());
+        let deep = settings(codec, true);
+        let one = CaptureSettings {
+            video_reference_frames: 1,
+            ..deep.clone()
+        };
+        let mut enc = FrameEncoder::Vaapi(open(codec, &one).unwrap());
+        let mut st = StripeState::default();
+        let mut next = 0u16;
+        let mut turn = |enc: &mut FrameEncoder, damage: Damage, requested: bool| {
+            let quality = EncoderQuality::of(enc);
+            let d = decide_hw_fullframe(&mut st, &deep, next, damage, false, requested, quality);
+            if d.send
+                && let FrameEncoder::Vaapi(enc) = enc
+            {
+                encode(enc, u64::from(next), d.force_idr);
+            }
+            next += 1;
+            (d.send, d.force_idr, st.h264_burst_frames_remaining)
+        };
+        turn(&mut enc, Damage::Area(1.0), true);
+        let refined = (0..1000).any(|_| turn(&mut enc, Damage::None, false).2 > 0)
+            && (0..1000).any(|_| !turn(&mut enc, Damage::None, false).0);
+        assert!(refined, "{codec:?}: a cleanup, and its end");
+
+        enc.deepen_references(&deep);
+        let whole = cleanup_frames(&deep, EncoderQuality::of(&enc));
+        assert_eq!(
+            turn(&mut enc, Damage::None, true),
+            (true, true, whole),
+            "{codec:?}: the key frame, and a whole cleanup behind it"
+        );
+    }
+}
+
+/// A deeper session says what the one before it did until it has coded a frame of its own: at a low
+/// rate one whose driver reports a quantizer is not taken for one that reports none, whose cleanup
+/// ends on a key frame.
+#[test]
+fn a_deepened_session_says_what_the_one_before_it_said() {
+    for (average_qp, ends_on_key) in [(0, true), (30, false)] {
+        let mut driver = Driver::generous();
+        driver.average_qp = average_qp;
+        mock::reset(driver);
+        let deep = CaptureSettings {
+            video_bitrate_kbps: 80,
+            ..settings(Codec::H264, true)
+        };
+        let one = CaptureSettings {
+            video_reference_frames: 1,
+            ..deep.clone()
+        };
+        let mut enc = open(Codec::H264, &one).unwrap();
+        encode(&mut enc, 0, true);
+        let said = |enc: &VaapiEncoder| {
+            let last = (enc.last_size(), enc.last_quality());
+            (last, enc.ends_cleanup_on_key())
+        };
+        let before = said(&enc);
+        assert_eq!(before.1, ends_on_key, "a quantizer of {average_qp}");
+        enc.deepen_references(&deep);
+        assert_eq!(said(&enc), before, "a quantizer of {average_qp}");
+    }
+}
+
 /// A session goes on as it is where a deeper buffer does it no good or does not open: for a codec
 /// whose buffer `video_reference_frames` does not bound, on a driver that writes the slice headers
 /// itself, and on one that opens no other session.
