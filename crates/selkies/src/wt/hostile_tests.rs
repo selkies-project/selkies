@@ -967,6 +967,48 @@ async fn a_line_dropped_or_a_path_that_stalls_ends_no_session() {
     assert_eq!(*served.rig.input.released.lock(), 0);
 }
 
+/// One ticket opens any number of sockets for as long as its session stands: the session holds two,
+/// and is not told of the end of those that went for newer ones.
+#[tokio::test]
+async fn a_session_holds_no_more_than_two_lines() {
+    let served = served();
+    let offer = served.offered(Role::Viewer, "").await;
+    let ticket = offer["ticket"].as_str().unwrap();
+    let (_, page) = served.connect(&offer, Some(ORIGIN)).await;
+    let mut page = page.unwrap();
+    page.text("server_settings").await;
+    let mut open = std::collections::VecDeque::new();
+    for turn in 0..20 {
+        let (status, socket) = line(&served, ticket).await;
+        assert_eq!(status, 101);
+        open.push_back(socket);
+        if open.len() > 2 {
+            let mut oldest = open.pop_front().unwrap();
+            let mut rest = Vec::new();
+            let over = tokio::io::AsyncReadExt::read_to_end(&mut oldest, &mut rest);
+            let ended = timeout(Duration::from_secs(5), over).await;
+            assert!(ended.is_ok(), "turn {turn}: the oldest still stands");
+            // Behind the ping a line opens with.
+            assert_eq!(rest.get(..3), Some(&[0x89, 0, 0x88][..]), "with a close");
+        }
+    }
+    let session = served.wt.tickets.line(ticket).unwrap().upgrade().unwrap();
+    assert_eq!(session.ended(), None, "nothing told the session");
+    for socket in &mut open {
+        let mut ping = [0; 2];
+        let read = tokio::io::AsyncReadExt::read_exact(socket, &mut ping);
+        assert_eq!(read.await.unwrap(), 2);
+        let read = tokio::io::AsyncReadExt::read(socket, &mut ping);
+        let read = timeout(Duration::from_millis(100), read).await;
+        assert!(read.is_err(), "the last two stand");
+    }
+    // Their end still tells, and leaves room again.
+    drop(open);
+    while session.ended().is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_line_takes_the_ticket_of_a_session() {
     let served = served();
