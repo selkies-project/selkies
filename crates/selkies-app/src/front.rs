@@ -2973,13 +2973,17 @@ impl FrontController {
         });
     }
 
+    /// Whether the form of a host has the one at `endpoint`.
+    fn typed_is(&self, endpoint: &str) -> bool {
+        let typed = typed_host(&self.ui.state);
+        typed["url"].as_str().map(shown) == Some(shown(endpoint))
+    }
+
     /// The name the form of a host gives the one at `endpoint`, which is its address where the form has
     /// none or is another's.
     fn typed_name(&self, endpoint: &str) -> String {
         let name = self.ui.state.text("host:name").trim();
-        let typed = typed_host(&self.ui.state);
-        let is_it = typed["url"].as_str().map(shown) == Some(shown(endpoint));
-        let name = if is_it && !name.is_empty() {
+        let name = if self.typed_is(endpoint) && !name.is_empty() {
             name
         } else {
             endpoint
@@ -2989,13 +2993,20 @@ impl FrontController {
 
     /// Writes the `http://` that `failure` asks for before an address that was typed without either
     /// scheme, for the user to try. Where they wrote `https://` themselves it stays.
+    ///
+    /// Anybody on the way can make a server look like one that speaks no TLS, so this is for the
+    /// user's own network alone. For any other server the typed password is taken away instead: it
+    /// goes out unencrypted only where they type it anew after the address.
     fn write_scheme(&mut self, failure: &Unopened) {
-        let typed = self.ui.state.text("host:url").trim().to_owned();
-        let is_it = !typed.contains("://") && shown(&format!("https://{typed}")) == failure.address;
-        if is_it && failure.says == Unopened::NO_TLS {
-            self.ui
-                .state
-                .set_text("host:url", &format!("http://{typed}"));
+        if failure.says != Unopened::NO_TLS || !self.typed_is(&failure.address) {
+            return;
+        }
+        let state = &mut self.ui.state;
+        let typed = state.text("host:url").trim().to_owned();
+        if !standing::is_near(&failure.address) {
+            state.set_text("host:password", "");
+        } else if !typed.contains("://") {
+            state.set_text("host:url", &format!("http://{typed}"));
         }
     }
 
@@ -6736,6 +6747,21 @@ mod tests {
         front.ui.state.set_text("host:url", "https://10.0.0.7:8080");
         fails(&mut front, "https://10.0.0.7:8080", Unreached::SpeaksNoTls);
         assert_eq!(front.ui.state.text("host:url"), "https://10.0.0.7:8080");
+
+        // Across the internet somebody on the way may only have made it look so.
+        for typed in ["desk.example:8080", "https://desk.example:8080"] {
+            front.ui.state.set_text("host:url", typed);
+            front.ui.state.set_text("host:password", "pw");
+            fails(&mut front, "https://desk.example:8080", Unreached::Refused);
+            assert_eq!(front.ui.state.text("host:password"), "pw");
+            let why = Unreached::SpeaksNoTls;
+            fails(&mut front, "https://other.example:8080", why);
+            assert_eq!(front.ui.state.text("host:password"), "pw", "another's");
+            fails(&mut front, "https://desk.example:8080", why);
+            assert_eq!(front.ui.state.text("host:url"), typed);
+            assert_eq!(front.ui.state.text("host:password"), "", "typed anew");
+            assert_eq!(front.ui.state.text("host:user"), "ann");
+        }
 
         front.ui.state.set_text("host:url", "http://10.0.0.7:8080");
         let endpoint = "http://10.0.0.7:8080".to_owned();

@@ -18,7 +18,7 @@
 //!   the certificate the user trusted does, and what is done by the word is done with the server that
 //!   shows that one and no other ([`Server::alone`]), whatever the system's roots accept.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use selkies_client_core::http::parse_base_endpoint;
 use selkies_client_core::tls::normalize_sha256_pin;
@@ -53,6 +53,33 @@ fn is_loopback(base: &Url) -> bool {
         }
         Some(Host::Ipv4(ip)) => loops(ip.into()),
         Some(Host::Ipv6(ip)) => loops(ip.into()) || mapped(ip).is_some_and(loops),
+    }
+}
+
+/// The ends of names that are given out within a network and lead to nothing outside it.
+const OWN_NAMES: [&str; 4] = [".local", ".lan", ".home.arpa", ".internal"];
+
+/// Whether an address is of this machine or of the network it is in, a private one between machines
+/// included, so that what is sent there does not cross the internet.
+pub fn is_near(address: &str) -> bool {
+    // A provider's own range, which networks between one's own machines use as well.
+    let is_shared = |ip: Ipv4Addr| ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+    let near = |ip: Ipv4Addr| ip.is_private() || ip.is_link_local() || is_shared(ip);
+    let Ok(url) = Url::parse(address) else {
+        return false;
+    };
+    match url.host() {
+        None => false,
+        Some(_) if is_loopback(&url) => true,
+        Some(Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            !name.contains('.') || OWN_NAMES.iter().any(|end| name.ends_with(end))
+        }
+        Some(Host::Ipv4(ip)) => near(ip),
+        Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => near(ip),
+            None => ip.is_unique_local() || ip.is_unicast_link_local(),
+        },
     }
 }
 
@@ -102,6 +129,56 @@ mod tests {
     use selkies_client_core::{MemoryPinStore, TlsPinStore};
 
     use super::*;
+
+    #[test]
+    fn an_address_of_the_users_own_network_is_told_from_one_across_the_internet() {
+        for near in [
+            "localhost",
+            "work.localhost",
+            "127.0.0.1:8080",
+            "127.9.9.9",
+            "[::1]:8080",
+            "[::ffff:127.0.0.1]",
+            "10.0.0.7:8080",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.20",
+            "169.254.3.4",
+            "100.64.0.1",
+            "100.127.255.255",
+            "[fd12:3456::1]",
+            "[fe80::1]",
+            "[::ffff:192.168.1.20]",
+            "workshop",
+            "workshop.:8080",
+            "workshop.local",
+            "Workshop.LAN",
+            "workshop.home.arpa",
+            "workshop.corp.internal/desk",
+        ] {
+            assert!(is_near(&format!("http://{near}")), "{near}");
+        }
+        for far in [
+            "8.8.8.8",
+            "172.15.0.1",
+            "172.32.0.1",
+            "192.169.1.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "[2001:db8::1]",
+            "[::ffff:8.8.8.8]",
+            "desk.example",
+            "desk.example:8080",
+            "local.example",
+            "desk.notlocal",
+            "workshop.local.desk.example",
+            "desk.example/workshop.local",
+            "workshop.local@desk.example",
+        ] {
+            assert!(!is_near(&format!("http://{far}")), "{far}");
+        }
+        assert!(!is_near("workshop"), "what is no address is nobody's");
+    }
 
     /// A session with `endpoint`, whose user trusted `pins` by hand.
     fn session(endpoint: &str, pins: &[(&str, char)]) -> ClientConfig {
