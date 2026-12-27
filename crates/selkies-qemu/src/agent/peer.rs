@@ -22,6 +22,8 @@
 //! none is carried; what the guest copies is then neither asked for nor taken.
 
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -33,10 +35,13 @@ use super::protocol::{
 const CLIPBOARD: u8 = 0;
 /// The selection nobody uses, asked for to hear how far the agent is with a file.
 const SECONDARY: u8 = 2;
-/// How much of a file goes before the agent is asked how far it is, and how many answers may be
-/// out. It logs a line for each. What is copied on the host waits behind as much of the file, so
-/// that is no more than a slow disk writes in a second or two.
-const ASK_AFTER: u64 = 8 * 1024 * 1024;
+/// How often the agent is asked how far it is with a file, and how many answers may be out. What
+/// is copied on the host waits behind as much of the file, so that is counted in time: what the
+/// guest writes between two answers ([`Peer::answered_after`]), within these bounds. A guest takes
+/// a file faster than its disk until its memory is full of it, so the most is what a slow disk
+/// writes in a second or so.
+const ANSWER_EVERY: Duration = Duration::from_millis(200);
+const ASK_AFTER: RangeInclusive<u64> = 64 * 1024..=2 * 1024 * 1024;
 const MOST_ASKED: u8 = 2;
 /// Unwritten messages past which nothing more is read, as the guest is not reading either.
 const CONGESTED: usize = 8;
@@ -97,6 +102,8 @@ pub enum Event {
     Further,
     /// The agent took the host's copy, which was behind the file.
     Offered,
+    /// A program in the guest asked for the host's copy, and the answer is on its way.
+    Given,
     /// The file under way ended: the guest has it, or does not for the reason given.
     File(Result<(), &'static str>),
 }
@@ -134,7 +141,8 @@ struct File {
     begun: bool,
     /// Whether the agent says how far it is.
     says: bool,
-    /// Bytes since it was asked last, and the answers that are out.
+    /// Bytes after which it is asked, those since it was, and the answers that are out.
+    ask_after: u64,
     since: u64,
     out: u8,
 }
@@ -251,6 +259,7 @@ impl Peer {
             } => {
                 let file = self.file.as_mut().filter(|file| file.out > 0);
                 match (self.behind.pop_front(), file) {
+                    (Some(Behind::Copy), _) if self.behind.contains(&Behind::Copy) => {}
                     (Some(Behind::Copy), _) => events.push(Event::Offered),
                     (Some(Behind::File(id)), Some(file)) if id == file.id => {
                         file.out -= 1;
@@ -316,6 +325,9 @@ impl Peer {
                         && self.owner == Owner::Host
                         && copied.kind as u32 == kind
                 });
+                if copied.is_some() {
+                    events.push(Event::Given);
+                }
                 let (kind, data) =
                     copied.map_or((0, Bytes::new()), |copied| (kind, copied.data.clone()));
                 self.about(selection, kind::CLIPBOARD, Some(kind), data);
@@ -472,6 +484,7 @@ impl Peer {
             left: size,
             begun: false,
             says: self.guest.has(Capabilities::SELECTION),
+            ask_after: *ASK_AFTER.start(),
             since: 0,
             out: 0,
         });
@@ -484,7 +497,8 @@ impl Peer {
     /// for it before went. A file without any wants one empty piece.
     pub fn wants(&self) -> Option<u64> {
         let file = self.file.as_ref().filter(|file| file.taken)?;
-        if file.out >= MOST_ASKED {
+        // Nothing more goes before a copy's content, which the guest asks for once it has heard.
+        if file.out >= MOST_ASKED || self.behind.contains(&Behind::Copy) {
             return None;
         }
         (self.writer.is_empty() && (file.left > 0 || !file.begun)).then_some(file.left)
@@ -501,7 +515,7 @@ impl Peer {
         file.begun = true;
         let fields = [&file.id.to_le_bytes()[..], &size.to_le_bytes()].concat();
         file.since += size;
-        let ask = file.says && file.since >= ASK_AFTER;
+        let ask = file.says && file.since >= file.ask_after;
         if ask {
             file.since = 0;
             file.out += 1;
@@ -511,6 +525,16 @@ impl Peer {
         if ask {
             self.ask_behind(Behind::File(id));
         }
+    }
+
+    /// Fits how much of the file goes before the next question to the time the last answer `took`.
+    pub fn answered_after(&mut self, took: Duration) {
+        let Some(file) = self.file.as_mut().filter(|file| file.begun) else {
+            return;
+        };
+        let due = ANSWER_EVERY.as_secs_f64() / took.as_secs_f64().max(0.001);
+        let fits = (file.ask_after as f64 * due.clamp(0.1, 2.0)) as u64;
+        file.ask_after = fits.clamp(*ASK_AFTER.start(), *ASK_AFTER.end());
     }
 
     /// Goes on with the file without the agent's word on how far it is; whether that was what it
@@ -926,7 +950,7 @@ mod tests {
 
     #[test]
     fn a_large_file_goes_no_further_than_the_agent_is() {
-        const PIECE: usize = 1 << 20;
+        const PIECE: usize = 1 << 16;
         let pass = |peer: &mut Peer| {
             let mut passed = 0;
             while passed < 1000 && peer.wants().is_some() {
@@ -945,30 +969,53 @@ mod tests {
             peer
         };
         let mut peer = start(true, LINUX);
-        assert_eq!(pass(&mut peer), 16);
+        assert_eq!(pass(&mut peer), 2);
         // The answer to a paste is another's.
         say(&mut peer, kind::CLIPBOARD, &[0, 0], b"");
         assert_eq!(pass(&mut peer), 0);
-        say(&mut peer, kind::CLIPBOARD, &[2, 0], b"");
-        assert_eq!(pass(&mut peer), 8);
+        // A guest that is quick has more before the next question, but never much.
+        for pieces in [2, 4, 8, 16, 32, 32] {
+            say(&mut peer, kind::CLIPBOARD, &[2, 0], b"");
+            peer.answered_after(Duration::from_millis(5));
+            assert_eq!(pass(&mut peer), pieces);
+        }
+        // Once its disk is what it waits for, what is before a copy is a matter of time.
+        for (took, pieces) in [(2000, 4), (100, 7), (200, 7), (60_000, 1)] {
+            say(&mut peer, kind::CLIPBOARD, &[2, 0], b"");
+            peer.answered_after(Duration::from_millis(took));
+            assert_eq!(pass(&mut peer), pieces, "after {took} ms");
+        }
         // One that never answers does not end it.
         assert!(peer.go_on() && !peer.go_on());
         assert_eq!(pass(&mut peer), 1000);
         // An agent that is one program takes no more than it writes.
         assert_eq!(pass(&mut start(true, WINDOWS)), 1000);
         // Nor is a clipboard that is off a reason to fill a guest's memory.
-        assert_eq!(pass(&mut start(false, LINUX)), 16);
+        assert_eq!(pass(&mut start(false, LINUX)), 2);
 
         // A copy behind it is heard of in its turn, and only there.
         let mut peer = start(true, LINUX);
         assert!(!peer.copied(Some(text("before any of it"))));
         peer.write(&mut Vec::new(), usize::MAX);
-        assert_eq!(pass(&mut peer), 16);
+        assert_eq!(pass(&mut peer), 2);
         assert!(peer.copied(Some(text("behind"))));
-        for expected in [Event::Further, Event::Further, Event::Offered] {
-            assert_eq!(say(&mut peer, kind::CLIPBOARD, &[2, 0], b""), [expected]);
+        assert!(peer.copied(Some(text("and one at once"))));
+        for expected in [Some(Event::Further), Some(Event::Further), None] {
+            assert_eq!(
+                say(&mut peer, kind::CLIPBOARD, &[2, 0], b""),
+                Vec::from_iter(expected)
+            );
+            assert_eq!(pass(&mut peer), 0, "before its content");
         }
+        assert_eq!(
+            say(&mut peer, kind::CLIPBOARD, &[2, 0], b""),
+            [Event::Offered]
+        );
         assert_eq!(say(&mut peer, kind::CLIPBOARD, &[2, 0], b""), []);
+        let asked = say(&mut peer, kind::REQUEST, &[0, Kind::Text as u32], b"");
+        assert_eq!(asked, [Event::Given]);
+        peer.write(&mut Vec::new(), usize::MAX);
+        assert_ne!(pass(&mut peer), 0, "the file goes on after it");
     }
 
     #[test]

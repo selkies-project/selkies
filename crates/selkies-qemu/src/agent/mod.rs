@@ -60,6 +60,9 @@ const MOST_FILES: usize = 64;
 /// How long the guest may take for a file's next step: to take it, a piece of it, or the end. There
 /// is no limit to all of them together.
 const FILE_STALLS: Duration = Duration::from_secs(300);
+/// How long a file waits, once the agent heard of a copy, for the guest to ask for its content: the
+/// key that pastes goes to the guest just then.
+const PASTE_ASKS: Duration = Duration::from_millis(500);
 /// How long the keys wait for the agent to hear of a copy that is behind a file.
 const COPY_WAITS: Duration = Duration::from_secs(3);
 /// How long after the guest closed the port, or wrote what makes no sense, it is served again.
@@ -380,9 +383,20 @@ impl Served<'_> {
                             }
                             Event::Offered => {
                                 agent.copying.send_replace(false);
+                                if let Some(file) = sending.as_mut() {
+                                    file.not_before = Instant::now() + PASTE_ASKS;
+                                }
+                            }
+                            // Its content is before whatever of the file is passed on next.
+                            Event::Given => {
+                                if let Some(file) = sending.as_mut() {
+                                    file.not_before = Instant::now();
+                                }
                             }
                             Event::Further => {
                                 if let Some(file) = sending.as_mut() {
+                                    peer.answered_after(file.answered.elapsed());
+                                    file.answered = Instant::now();
                                     file.went_on();
                                 }
                             }
@@ -466,6 +480,8 @@ struct Sending {
     done: oneshot::Sender<Result<(), String>>,
     /// When the next piece may go.
     not_before: Instant,
+    /// When the agent last said how far it is.
+    answered: Instant,
     /// When the guest will have taken too long for its next step.
     stalls: Instant,
 }
@@ -481,6 +497,7 @@ impl Sending {
             reading: None,
             done: file.done,
             not_before: Instant::now(),
+            answered: Instant::now(),
             stalls: Instant::now() + FILE_STALLS,
         };
         (file.begun, sending)
@@ -547,6 +564,8 @@ mod tests {
         left: Vec<u8>,
         /// How long it waits for the bridge to write.
         patience: Duration,
+        /// Whether it says how far it is, as an agent does once it is there.
+        answers: bool,
     }
 
     impl Guest {
@@ -565,8 +584,11 @@ mod tests {
                 let mut input = left.as_slice();
                 let heard = self.reader.next(&mut input, true).unwrap();
                 self.left = input.to_vec();
-                if let Some((kind, body)) = heard {
-                    return (kind, body.to_vec());
+                if let Some((kind, body)) = heard.map(|(kind, body)| (kind, body.to_vec())) {
+                    if self.answers && kind == kind::REQUEST && body[0] == 2 {
+                        self.say(kind::CLIPBOARD, &[2, 0], b"").await;
+                    }
+                    return (kind, body);
                 }
                 let mut piece = vec![0; 4096];
                 let read = timeout(self.patience, self.stream.read(&mut piece)).await;
@@ -635,6 +657,7 @@ mod tests {
                 reader: Reader::default(),
                 left: Vec::new(),
                 patience: WAIT,
+                answers: true,
             };
             guest.hears(kind::CAPABILITIES).await;
             guest.say(kind::CAPABILITIES, &[0, CAN], b"").await;
@@ -763,13 +786,17 @@ mod tests {
         guest.hears(kind::FILE_START).await;
         guest.say(kind::FILE_STATUS, &[1, 0], b"").await;
         guest.hears(kind::FILE_DATA).await;
+        guest.answers = false;
         bridge.agent.copied(copy());
         let agent = Arc::clone(&bridge.agent);
         let heard = tokio::spawn(async move { agent.heard_of_copy().await });
         guest.hears(kind::GRAB).await;
         guest.hears(kind::REQUEST).await;
         assert!(!heard.is_finished(), "the key overtakes the copy");
-        guest.say(kind::CLIPBOARD, &[2, 0], b"").await;
+        // The file's own question may be before the copy's.
+        for _ in 0..3 {
+            guest.say(kind::CLIPBOARD, &[2, 0], b"").await;
+        }
         timeout(COPY_WAITS / 2, heard)
             .await
             .expect("heard")
@@ -860,6 +887,7 @@ mod tests {
         let mut bridge = Bridge::start();
         let mut guest = bridge.guest().await;
         guest.patience = FILE_STALLS * 2;
+        guest.answers = false;
         let file = tempfile::tempfile().unwrap();
         file.set_len(size).unwrap();
         let files = bridge.files.clone();
