@@ -192,6 +192,9 @@ const NO_WINDOW_MANAGER: &str = "no_window_manager";
 const SECONDARY_DISPLAY: &str = "secondary_display";
 /// [`SUBSCRIBER_LIMIT`] connections are told already.
 const TOO_MANY: &str = "too_many_clients";
+/// The connection's transport carries no mask with its frames (WebRTC), without which a client would
+/// lay an opaque picture over its user's desktop and take every click on it.
+const NO_MASKS: &str = "no_frame_masks";
 
 /// The desktop as a subscriber sees it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -468,7 +471,9 @@ impl Drop for Subscription {
                 host,
                 conn,
                 ..
-            } => host.set_chop(Some(*conn), display_id, false),
+            } => {
+                host.set_chop(Some(*conn), display_id, false);
+            }
         }
     }
 }
@@ -575,6 +580,8 @@ impl Feed {
             Some(NO_WINDOW_MANAGER)
         } else if subscribers.len() >= SUBSCRIBER_LIMIT {
             Some(TOO_MANY)
+        } else if !host.set_chop(Some(conn), display_id, true) {
+            Some(NO_MASKS)
         } else {
             None
         };
@@ -585,7 +592,6 @@ impl Feed {
         }
         info!(target: "wm", "connection {conn} ({display_id}) streams with frame-attached seamless chop");
         apply_panel_seamless(true);
-        host.set_chop(Some(conn), display_id, true);
         send(host, conn, &Message::Chop { available: true });
         subscribers.insert(
             conn,

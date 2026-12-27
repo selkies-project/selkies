@@ -47,6 +47,8 @@ struct Rec {
     layouts: Mutex<Layouts>,
     sender: Mutex<Sender>,
     native_scale: Mutex<Option<(f64, f64)>>,
+    /// Whether the frames of this transport carry masks.
+    masks: std::sync::atomic::AtomicBool,
 }
 
 impl Rec {
@@ -85,6 +87,13 @@ impl InputHost for Rec {
             .push((conn, action.to_string()));
     }
     fn send_cursor(&self, _cursor: &CursorMessage) {}
+    fn set_chop(&self, _conn: Option<ConnId>, display_id: &str, on: bool) -> bool {
+        let carries = self.masks.load(std::sync::atomic::Ordering::Relaxed);
+        if carries {
+            self.call(format!("masks {on} {display_id}"));
+        }
+        carries
+    }
     fn display_layouts(&self) -> Layouts {
         self.layouts.lock().unwrap().clone()
     }
@@ -4188,6 +4197,50 @@ impl crate::seamless::Desktop for OneWindow {
     fn apart(&self, on: bool) {
         self.apart.lock().unwrap().push(on);
     }
+}
+
+/// A client whose frames carry no masks is told so in place of a yes: it would show the opaque
+/// picture over its user's whole desktop. Windows are then not shown apart either.
+#[tokio::test]
+async fn masks_are_promised_only_where_the_frames_carry_them() {
+    let (_, rec) = dispatcher(InputConfig::default(), None);
+    let desktop = Arc::new(OneWindow {
+        x: Mutex::new(Some(0)),
+        asked: Mutex::default(),
+        apart: Mutex::default(),
+    });
+    let feed = crate::seamless::Feed::new(desktop.clone());
+    let host: Arc<dyn InputHost> = rec.clone();
+    let mut answers = Vec::new();
+    for carries in [false, true] {
+        rec.masks
+            .store(carries, std::sync::atomic::Ordering::Relaxed);
+        feed.handle(
+            r#"{"action":"set_mode","data":"chop"}"#,
+            "display2",
+            A,
+            &host,
+        )
+        .await
+        .unwrap();
+        answers.extend(std::mem::take(&mut *rec.sent.lock().unwrap()));
+        // The window manager is told off the runtime's threads.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let apart = desktop.apart.lock().unwrap().last().copied();
+        assert_eq!(apart.unwrap_or(false), carries);
+    }
+    assert_eq!(
+        answers,
+        [
+            (
+                A,
+                r#"windows,{"kind":"unavailable","reason":"no_frame_masks"}"#.to_owned()
+            ),
+            (A, r#"windows,{"kind":"chop","available":true}"#.to_owned())
+        ]
+    );
+    drop(feed);
+    assert_eq!(rec.calls(), ["masks true display2", "masks false display2"]);
 }
 
 /// The session's windows go to the controller that asks, whole and then in changes, until it
