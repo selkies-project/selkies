@@ -153,6 +153,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "The session has your camera now: {name}",
             camRefused: "This server takes no camera from you",
             camSeamless: "There is no camera in seamless mode",
+            midiBusy: "Another program has {name}",
+            midiNone: "This computer has no MIDI for programs to use",
+            midiNowhere: "The session has nowhere to play MIDI devices",
         },
         certificate: {
             newTitle: "Unknown server",
@@ -325,6 +328,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "La sesión tiene ahora su cámara: {name}",
             camRefused: "Este servidor no acepta su cámara",
             camSeamless: "No hay cámara en el modo integrado",
+            midiBusy: "Otro programa está usando {name}",
+            midiNone: "Este equipo no ofrece MIDI a los programas",
+            midiNowhere: "La sesión no tiene dónde reproducir los dispositivos MIDI",
         },
         certificate: {
             newTitle: "Servidor desconocido",
@@ -497,6 +503,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "会话现在正在使用您的摄像头：{name}",
             camRefused: "此服务器不接受您的摄像头",
             camSeamless: "无缝模式下不能使用摄像头",
+            midiBusy: "{name} 正被其他程序使用",
+            midiNone: "此计算机没有可供程序使用的 MIDI",
+            midiNowhere: "会话中没有可播放 MIDI 设备的地方",
         },
         certificate: {
             newTitle: "未知的服务器",
@@ -669,6 +678,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "工作階段現在正在使用您的攝影機：{name}",
             camRefused: "此伺服器不接受您的攝影機",
             camSeamless: "無縫模式下不能使用攝影機",
+            midiBusy: "{name} 正由其他程式使用",
+            midiNone: "此電腦沒有可供程式使用的 MIDI",
+            midiNowhere: "工作階段中沒有可播放 MIDI 裝置的地方",
         },
         certificate: {
             newTitle: "未知的伺服器",
@@ -841,6 +853,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "सत्र के पास अब आपका कैमरा है: {name}",
             camRefused: "यह सर्वर आपका कैमरा स्वीकार नहीं करता",
             camSeamless: "सीमलेस मोड में कैमरा उपलब्ध नहीं है",
+            midiBusy: "कोई दूसरा प्रोग्राम {name} का उपयोग कर रहा है",
+            midiNone: "इस कंप्यूटर में प्रोग्रामों के लिए MIDI नहीं है",
+            midiNowhere: "सत्र में MIDI डिवाइस चलाने की जगह नहीं है",
         },
         certificate: {
             newTitle: "अज्ञात सर्वर",
@@ -1013,6 +1028,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "A sessão está com a sua câmera agora: {name}",
             camRefused: "Este servidor não aceita a sua câmera",
             camSeamless: "Não há câmera no modo integrado",
+            midiBusy: "Outro programa está usando {name}",
+            midiNone: "Este computador não oferece MIDI aos programas",
+            midiNowhere: "A sessão não tem onde tocar os dispositivos MIDI",
         },
         certificate: {
             newTitle: "Servidor desconhecido",
@@ -1185,6 +1203,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "La session a maintenant votre caméra : {name}",
             camRefused: "Ce serveur n'accepte pas votre caméra",
             camSeamless: "Il n'y a pas de caméra en mode intégré",
+            midiBusy: "Un autre programme utilise {name}",
+            midiNone: "Cet ordinateur n’offre pas de MIDI aux programmes",
+            midiNowhere: "La session n’a nulle part où jouer les appareils MIDI",
         },
         certificate: {
             newTitle: "Serveur inconnu",
@@ -1357,6 +1378,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "Сеанс сейчас использует вашу камеру: {name}",
             camRefused: "Этот сервер не принимает вашу камеру",
             camSeamless: "В бесшовном режиме камера недоступна",
+            midiBusy: "{name} занято другой программой",
+            midiNone: "На этом компьютере нет MIDI для программ",
+            midiNowhere: "В сеансе негде воспроизводить MIDI-устройства",
         },
         certificate: {
             newTitle: "Неизвестный сервер",
@@ -1529,6 +1553,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "Die Sitzung hat jetzt Ihre Kamera: {name}",
             camRefused: "Dieser Server nimmt Ihre Kamera nicht an",
             camSeamless: "Im nahtlosen Modus gibt es keine Kamera",
+            midiBusy: "Ein anderes Programm verwendet {name}",
+            midiNone: "Auf diesem Computer gibt es kein MIDI für Programme",
+            midiNowhere: "Die Sitzung kann MIDI-Geräte nirgends wiedergeben",
         },
         certificate: {
             newTitle: "Unbekannter Server",
@@ -1701,6 +1728,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "Oturum şu anda kameranızı kullanıyor: {name}",
             camRefused: "Bu sunucu kameranızı kabul etmiyor",
             camSeamless: "Kesintisiz modda kamera kullanılamaz",
+            midiBusy: "{name} başka bir program tarafından kullanılıyor",
+            midiNone: "Bu bilgisayarda programlar için MIDI yok",
+            midiNowhere: "Oturumda MIDI cihazlarını çalacak bir yer yok",
         },
         certificate: {
             newTitle: "Bilinmeyen sunucu",
@@ -1873,6 +1903,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "La sessione ha ora la sua fotocamera: {name}",
             camRefused: "Questo server non accetta la sua fotocamera",
             camSeamless: "In modalità integrata la fotocamera non è disponibile",
+            midiBusy: "Un altro programma sta usando {name}",
+            midiNone: "Questo computer non offre MIDI ai programmi",
+            midiNowhere: "La sessione non ha dove riprodurre i dispositivi MIDI",
         },
         certificate: {
             newTitle: "Server sconosciuto",
@@ -2045,6 +2078,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "De sessie heeft nu uw camera: {name}",
             camRefused: "Deze server neemt uw camera niet aan",
             camSeamless: "In de naadloze modus is er geen camera",
+            midiBusy: "Een ander programma gebruikt {name}",
+            midiNone: "Deze computer biedt programma's geen MIDI",
+            midiNowhere: "De sessie kan MIDI-apparaten nergens afspelen",
         },
         certificate: {
             newTitle: "Onbekende server",
@@ -2217,6 +2253,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "الجلسة تستخدم كاميرتك الآن: {name}",
             camRefused: "لا يقبل هذا الخادم كاميرتك",
             camSeamless: "لا تتوفر الكاميرا في الوضع السلس",
+            midiBusy: "يستخدم برنامج آخر {name}",
+            midiNone: "لا يوفر هذا الكمبيوتر MIDI للبرامج",
+            midiNowhere: "لا مكان في الجلسة لتشغيل أجهزة MIDI",
         },
         certificate: {
             newTitle: "خادم غير معروف",
@@ -2389,6 +2428,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "세션이 지금 내 카메라를 사용합니다: {name}",
             camRefused: "이 서버는 내 카메라를 받지 않습니다",
             camSeamless: "심리스 모드에서는 카메라를 사용할 수 없습니다",
+            midiBusy: "다른 프로그램이 {name}을(를) 사용 중입니다",
+            midiNone: "이 컴퓨터에는 프로그램이 사용할 MIDI가 없습니다",
+            midiNowhere: "세션에 MIDI 장치를 재생할 곳이 없습니다",
         },
         certificate: {
             newTitle: "알 수 없는 서버",
@@ -2561,6 +2603,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "セッションがカメラを使用中です: {name}",
             camRefused: "このサーバーはカメラを受け付けません",
             camSeamless: "シームレスモードではカメラを使えません",
+            midiBusy: "{name} は別のプログラムが使用中です",
+            midiNone: "このコンピューターにはプログラムが使える MIDI がありません",
+            midiNowhere: "セッションには MIDI デバイスを再生する場所がありません",
         },
         certificate: {
             newTitle: "不明なサーバー",
@@ -2733,6 +2778,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "Phiên hiện đang dùng camera của bạn: {name}",
             camRefused: "Máy chủ này không nhận camera của bạn",
             camSeamless: "Không có camera trong chế độ liền mạch",
+            midiBusy: "Một chương trình khác đang dùng {name}",
+            midiNone: "Máy tính này không có MIDI cho các chương trình",
+            midiNowhere: "Phiên không có nơi nào để phát thiết bị MIDI",
         },
         certificate: {
             newTitle: "Máy chủ lạ",
@@ -2905,6 +2953,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "เซสชันกำลังใช้กล้องของคุณ: {name}",
             camRefused: "เซิร์ฟเวอร์นี้ไม่รับกล้องของคุณ",
             camSeamless: "ใช้กล้องในโหมดไร้รอยต่อไม่ได้",
+            midiBusy: "โปรแกรมอื่นกำลังใช้ {name}",
+            midiNone: "คอมพิวเตอร์นี้ไม่มี MIDI ให้โปรแกรมใช้",
+            midiNowhere: "เซสชันไม่มีที่สำหรับเล่นอุปกรณ์ MIDI",
         },
         certificate: {
             newTitle: "เซิร์ฟเวอร์ที่ไม่รู้จัก",
@@ -3077,6 +3128,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "Nasa session na ngayon ang kamera mo: {name}",
             camRefused: "Hindi tinatanggap ng server na ito ang kamera mo",
             camSeamless: "Walang kamera sa seamless mode",
+            midiBusy: "Ginagamit ng ibang programa ang {name}",
+            midiNone: "Walang MIDI para sa mga programa ang computer na ito",
+            midiNowhere: "Walang mapagtugtugan ng mga MIDI device ang session",
         },
         certificate: {
             newTitle: "Hindi kilalang server",
@@ -3249,6 +3303,9 @@ export const clientTranslations: Record<string, Dictionary> = {
             camOpened: "Sessionen har nu dit kamera: {name}",
             camRefused: "Denne server tager ikke imod dit kamera",
             camSeamless: "Der er intet kamera i sømløs tilstand",
+            midiBusy: "Et andet program bruger {name}",
+            midiNone: "Denne computer har ingen MIDI til programmer",
+            midiNowhere: "Sessionen har ingen steder at afspille MIDI-enheder",
         },
         certificate: {
             newTitle: "Ukendt server",
