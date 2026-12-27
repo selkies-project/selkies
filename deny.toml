@@ -64,6 +64,9 @@ ignore = [
     # carries the same ignore; pixman keeps it in the graph whatever the image
     # features.
     "RUSTSEC-2024-0436",
+    # zbus 5, in the native client alone: accesskit, atspi, mundy, and souvlaki
+    # hold to it, and only zbus 6.9, which the server has, is fixed.
+    "RUSTSEC-2026-0724",
 ]
 
 [bans]
