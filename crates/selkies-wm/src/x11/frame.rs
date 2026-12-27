@@ -164,37 +164,39 @@ impl FrameWindow {
         }
     }
 
-    /// What the client cut its window to, in its own coordinates, where it did.
-    pub fn client_shape(&self) -> Option<&[xproto::Rectangle]> {
-        self.client_bounding.as_deref()
+    /// What shows of the frame and its client, in the frame's coordinates, where that is not all.
+    pub fn shape(&self) -> Option<Vec<xproto::Rectangle>> {
+        let whole = self.decor_shape.is_empty() && self.client_bounding.is_none();
+        (!whole).then(|| self.around(self.client_bounding.as_deref()))
+    }
+
+    /// The decoration's opaque parts and `client`'s, which are in its own coordinates, or its whole
+    /// area.
+    fn around(&self, client: Option<&[xproto::Rectangle]>) -> Vec<xproto::Rectangle> {
+        let (left, top) = (self.extents.left as i16, self.extents.top as i16);
+        let mut parts = self.decor_shape.clone();
+        match client {
+            Some(rects) => parts.extend(rects.iter().map(|r| xproto::Rectangle {
+                x: r.x.saturating_add(left),
+                y: r.y.saturating_add(top),
+                width: r.width,
+                height: r.height,
+            })),
+            None => parts.push(xproto::Rectangle {
+                x: left,
+                y: top,
+                width: self.client.w.max(1) as u16,
+                height: self.client.h.max(1) as u16,
+            }),
+        }
+        parts
     }
 
     /// Set the frame's bounding and input shapes: the decoration's opaque parts, plus the
     /// client's shape of each kind moved by the extents, or the whole client area where it has
     /// none; an input shape is dropped where neither has one, so the bounding one serves.
     fn apply_shape(&self, conn: &RustConnection) {
-        let client_rect = xproto::Rectangle {
-            x: self.extents.left as i16,
-            y: self.extents.top as i16,
-            width: self.client.w.max(1) as u16,
-            height: self.client.h.max(1) as u16,
-        };
-        let moved = |rects: &[xproto::Rectangle]| {
-            rects
-                .iter()
-                .map(|r| xproto::Rectangle {
-                    x: r.x.saturating_add(self.extents.left as i16),
-                    y: r.y.saturating_add(self.extents.top as i16),
-                    width: r.width,
-                    height: r.height,
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut bounding = self.decor_shape.clone();
-        match &self.client_bounding {
-            Some(rects) => bounding.extend(moved(rects)),
-            None => bounding.push(client_rect),
-        }
+        let bounding = self.around(self.client_bounding.as_deref());
         let _ = conn.shape_rectangles(
             shape::SO::SET,
             shape::SK::BOUNDING,
@@ -206,8 +208,7 @@ impl FrameWindow {
         );
         match &self.client_input {
             Some(rects) => {
-                let mut input = self.decor_shape.clone();
-                input.extend(moved(rects));
+                let input = self.around(Some(rects));
                 let _ = conn.shape_rectangles(
                     shape::SO::SET,
                     shape::SK::INPUT,

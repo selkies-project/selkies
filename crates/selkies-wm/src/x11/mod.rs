@@ -1420,15 +1420,15 @@ impl Manager {
             .collect()
     }
 
-    /// What the client of `id` cut its window to, on the layout. One in more pieces than a mask
-    /// takes of a program counts as whole.
+    /// What shows of the window `id`, on the layout. One in more pieces than a mask takes of a
+    /// program counts as whole.
     fn shape_of(&self, id: WindowId) -> Option<Vec<Rect>> {
         let frame = &self.clients.get(self.by_id.get(&id)?)?.frame;
-        let shape = frame.client_shape()?;
+        let shape = frame.shape()?;
         let part = |r: &xproto::Rectangle| {
             self.to_logical(Rect::new(
-                frame.client.x + i32::from(r.x),
-                frame.client.y + i32::from(r.y),
+                frame.rect.x + i32::from(r.x),
+                frame.rect.y + i32::from(r.y),
                 i32::from(r.width),
                 i32::from(r.height),
             ))

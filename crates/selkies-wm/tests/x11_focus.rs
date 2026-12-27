@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pixelflux::wm::Rect;
 use selkies_wm::config::Policy;
 use selkies_wm::session::{SessionControl, SessionEnv, SessionPolicy};
 use x11rb::connection::Connection;
@@ -784,22 +783,36 @@ fn the_frame_accepts_pointer_input_in_the_grown_client_area() {
     manager.stop();
 }
 
-/// A client cuts its window to its top, as a panel does whose window covers the screen: the view
-/// says so in logical coordinates, and no more once it is whole again.
+/// The view says what of a window shows: its frame but for the round corners, and of its client
+/// the part that it cut itself to, or all of it.
 #[test]
-fn the_view_says_what_a_window_is_cut_to() {
+fn the_view_says_what_shows_of_a_window() {
     let (_server, display) = xvfb();
     let client = Client::connect(&display);
     let manager = start_manager(&display, &client);
     let window = client.map("panel", 400, 300);
     client.holds_focus(window, "the panel");
+    // The frame's corner, its title bar, and the client's top and bottom.
     let seen = || {
         let view = manager.remote().view().expect("the manager answers");
         let mut panels = view.windows.into_iter().filter(|w| w.info.title == "panel");
-        panels.next().map(|w| (w.rect, w.shape))
+        let panel = panels.next().expect("the panel is in the view");
+        let (rect, around) = (panel.rect, panel.rect.grown(panel.frame));
+        let shape = panel.shape.unwrap_or_default();
+        [
+            (around.x, around.y),
+            (rect.x + 200, rect.y - 5),
+            (rect.x + 200, rect.y + 10),
+            (rect.x + 200, rect.y + 200),
+        ]
+        .map(|(x, y)| shape.iter().any(|part| part.contains(x, y)))
     };
-    let (rect, shape) = seen().expect("the panel is in the view");
-    assert_eq!(shape, None);
+    let whole = [false, true, true, true];
+    assert!(
+        client.until(Duration::from_secs(3), |_| seen() == whole),
+        "{:?}",
+        seen()
+    );
     let bar = xproto::Rectangle {
         x: 0,
         y: 0,
@@ -814,7 +827,7 @@ fn the_view_says_what_a_window_is_cut_to() {
         .unwrap()
         .check()
         .unwrap();
-    let cut = Some((rect, Some(vec![Rect::new(rect.x, rect.y, 400, 30)])));
+    let cut = [false, true, true, false];
     assert!(
         client.until(Duration::from_secs(3), |_| seen() == cut),
         "{:?}",
@@ -827,7 +840,7 @@ fn the_view_says_what_a_window_is_cut_to() {
         .check()
         .unwrap();
     assert!(
-        client.until(Duration::from_secs(3), |_| seen() == Some((rect, None))),
+        client.until(Duration::from_secs(3), |_| seen() == whole),
         "{:?}",
         seen()
     );

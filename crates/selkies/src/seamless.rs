@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use log::{debug, info};
 use parking_lot::Mutex;
-use pixelflux::wm::{DesktopView, Extents, Rect, WindowType};
+use pixelflux::wm::{DesktopView, Rect, WindowType};
 use serde::{Deserialize, Serialize};
 
 use crate::core::PRIMARY_DISPLAY;
@@ -357,8 +357,8 @@ pub(crate) fn display_chop(display_id: &str) -> Option<bytes::Bytes> {
     view_chop(&crate::wm::desktop_view()?, display_id).map(bytes::Bytes::from)
 }
 
-/// The mask of what `view` has on `display_id`: each window with its frame, one that cut itself
-/// to a shape as that, the popups and menus, and the room the panel has for itself.
+/// The mask of what `view` has on `display_id`: each window with its frame, as far as it
+/// shows, the popups and menus, and the room the panel has for itself.
 fn view_chop(view: &DesktopView, display_id: &str) -> Option<Vec<u8>> {
     let output_index = display_id
         .strip_prefix("display")
@@ -405,12 +405,7 @@ fn view_chop(view: &DesktopView, display_id: &str) -> Option<Vec<u8>> {
         {
             match &win.shape {
                 None => push(&mut rects, win.rect.grown(win.frame)),
-                Some(parts) => {
-                    let sides = sides(win.rect, win.frame);
-                    for part in parts.iter().copied().chain(sides) {
-                        push(&mut rects, part);
-                    }
-                }
+                Some(parts) => parts.iter().for_each(|part| push(&mut rects, *part)),
             }
             ends.push(rects.len());
         }
@@ -433,17 +428,6 @@ fn view_chop(view: &DesktopView, display_id: &str) -> Option<Vec<u8>> {
         [0; 4]
     };
     pixelflux::chop::ChopMask::encode_shapes((w, h), &rects, &ends, insets)
-}
-
-/// The four sides of a frame around `client`, of which one without a width is empty.
-fn sides(client: Rect, frame: Extents) -> [Rect; 4] {
-    let around = client.grown(frame);
-    [
-        Rect::new(around.x, around.y, around.w, frame.top),
-        Rect::new(around.x, client.y + client.h, around.w, frame.bottom),
-        Rect::new(around.x, client.y, frame.left, client.h),
-        Rect::new(client.x + client.w, client.y, frame.right, client.h),
-    ]
 }
 
 /// Moves the `selkies-desktop` panel to `"top"` or `"bottom"` when requested by a seamless client
@@ -506,7 +490,7 @@ fn send(host: &Arc<dyn InputHost>, conn: ConnId, message: &Message) {
 mod tests {
     use super::*;
     use pixelflux::wm::{
-        MenuView, OutputInfo, PopupView, States, WindowId, WindowInfo, WindowView,
+        Extents, MenuView, OutputInfo, PopupView, States, WindowId, WindowInfo, WindowView,
     };
 
     fn window(id: WindowId, rect: Rect) -> WindowView {
@@ -557,7 +541,10 @@ mod tests {
         panel.frame = Extents::default();
         panel.shape = Some(vec![Rect::new(0, 0, 1280, 44), Rect::new(0, 44, 200, 300)]);
         let mut dialog = window(2, Rect::new(500, 300, 100, 80));
-        dialog.shape = Some(vec![Rect::new(510, 300, 80, 80)]);
+        dialog.shape = Some(vec![
+            Rect::new(504, 270, 92, 30),
+            Rect::new(510, 300, 80, 80),
+        ]);
         let mask = mask_of(&desktop(vec![panel, dialog]));
         let is_in = |x: u16, y: u16| {
             let mut all = mask.iter_rects();
@@ -570,6 +557,7 @@ mod tests {
             (550, 340, true, "the dialog"),
             (505, 340, false, "what the dialog cut off"),
             (505, 280, true, "the dialog's title bar"),
+            (500, 271, false, "its round corner"),
         ] {
             assert_eq!(is_in(x, y), shows, "{what}");
         }
