@@ -34,7 +34,7 @@ impl Unopened {
     #[must_use]
     pub fn new(err: &ClientCoreError, endpoint: &str, auth: &AuthConfig) -> Self {
         let says = match err {
-            ClientCoreError::Auth(_) if *auth == AuthConfig::None => "failure.needsLogin",
+            ClientCoreError::Auth(_) if gave_no_login(auth) => "failure.needsLogin",
             ClientCoreError::Auth(_) => "failure.wrongLogin",
             ClientCoreError::Unreached { why, .. } => match why {
                 Unreached::NameNotFound => "failure.name",
@@ -62,6 +62,15 @@ impl Unopened {
             ("reason", self.reason.as_str()),
         ];
         translator.t_fmt(self.says, &vars)
+    }
+}
+
+/// Whether the user gave no password, a user name alone included, as `--username` does.
+fn gave_no_login(auth: &AuthConfig) -> bool {
+    match auth {
+        AuthConfig::None => true,
+        AuthConfig::Basic { password, .. } => password.is_empty(),
+        AuthConfig::Token { .. } | AuthConfig::Cookie { .. } => false,
     }
 }
 
@@ -134,5 +143,12 @@ mod tests {
         let auth = |err| Unopened::new(&err, PLACE, &AuthConfig::None).wants_login;
         assert!(auth(ClientCoreError::Auth(String::new())));
         assert!(!auth(ClientCoreError::Transport(String::new())));
+        let name_alone = AuthConfig::Basic {
+            username: "ann".to_owned(),
+            password: String::new(),
+        };
+        let refused = ClientCoreError::Auth("401".to_owned());
+        let says = Unopened::new(&refused, PLACE, &name_alone).says;
+        assert_eq!(says, "failure.needsLogin");
     }
 }
