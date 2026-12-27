@@ -30,7 +30,8 @@
 #   SELKIES_SESSION_DISPLAYS  the numbers of the two X servers ("91 92")
 #   SELKIES_SESSION_PORT      the server's port (18480)
 #   SELKIES_SESSION_PENDING   what the client cannot do there yet, of "tap", "text", "away",
-#                             "copies", "keyboard", "full", and "link": tried all the same, and a warning where it fails
+#                             "copies", "keyboard", "full", "link", and "camera": tried all the same, and
+#                             a warning where it fails
 set -eu
 
 SERVER="${1:?usage: verify-client-session.sh <server program> <folder> android|x11 [<program>]}"
@@ -62,7 +63,7 @@ end() {
     [ -z "${volume}" ] || hdiutil detach -quiet -force "${volume}" || true
 }
 
-# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", and "link", failed, and with what: $2
+# Says that $1, one of "picture", "away", "tap", "text", "copies", "keyboard", "full", "link", and "camera", failed, and with what: $2
 fail() {
     case " ${SELKIES_SESSION_PENDING:-} " in
         *" $1 "*) echo "::warning::pending: $2" ;;
@@ -188,7 +189,8 @@ else
     "${TOOLS}/x11_fields" "${DESK}" > "${OUT}/desktop.log" &
     started="${started} $!"
     DISPLAY="${DESK}" "${SERVER}" --addr=127.0.0.1 --port="${PORT}" --mode=websockets --wayland=false \
-        --encoder=h264enc --use-cpu=true --basic-auth-user=u --basic-auth-password=p > "${OUT}/server.log" 2>&1 &
+        --encoder=h264enc --use-cpu=true --basic-auth-user=u --basic-auth-password=p \
+        --webcam-enabled=true --webcam-on-start=demand --webcam-socket-path="${OUT}" > "${OUT}/server.log" 2>&1 &
     started="${started} $!"
 fi
 waited=0
@@ -405,6 +407,46 @@ if [ "${WHERE}" = android ]; then
     ! adb logcat -d | grep -q 'the session runs over' || fail link "a link was followed without a question"
     # A file that nobody hands over is one that says nothing, and stops nothing
     link "asks for a file" "-t application/x-selkies-session -d content://org.selkies.nowhere/a.selkies"
+
+    # The camera: a program on the desktop opens the session's, the client asks its user, the system
+    # asks once more, and the program sees the phone's
+    EMULATED="${EMULATED%&fullscreen=1}"
+    launch
+    sleep 15
+    LD_PRELOAD="$(dirname "${SERVER}")/../lib/selkies/preload/selkies_v4l2_interposer.so" \
+        SELKIES_WEBCAM_SOCKET_PATH="${OUT}" ffmpeg -loglevel error -y -t 90 -f v4l2 -i /dev/video0 \
+        -vf fps=1 -update 1 -atomic_writing 1 "${OUT}/camera.png" > "${OUT}/camera.log" 2>&1 &
+    started="${started} $!"
+    sleep 10
+    look "${OUT}/camera-asked"
+    button="$("${HERE}/client-picture.sh" button "${OUT}/camera-asked.raw")"
+    # shellcheck disable=SC2086  # the two numbers, one word each
+    [ -z "${button}" ] || tap ${button}
+    sleep 4
+    look "${OUT}/camera-allowed"
+    adb shell uiautomator dump /sdcard/asked.xml > /dev/null || true
+    allow="$(adb shell cat /sdcard/asked.xml | tr '>' '\n' | grep 'permission_allow_foreground_only_button' |
+        sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')"
+    # shellcheck disable=SC2086  # the four numbers, one word each
+    set -- ${allow:-0 0 0 0}
+    [ -z "${allow}" ] || tap "$((($1 + $3) / 2))" "$((($2 + $4) / 2))"
+    sleep 15
+    look "${OUT}/camera-seen"
+    # The darkest and the brightest of what the program saw: a camera that sends nothing is all one
+    range="$(ffmpeg -loglevel error -i "${OUT}/camera.png" -vf scale=32:18 -f rawvideo -pix_fmt gray - 2>> "${OUT}/camera.log" |
+        od -An -v -tu1 -w1 | sort -n | sed -n '1p;$p' | tr '\n' ' ')"
+    # shellcheck disable=SC2086  # the two numbers, one word each
+    set -- ${range:-0 0}
+    if [ -z "${button}" ]; then
+        fail camera "nobody asked the user for the camera"
+    elif [ -z "${allow}" ]; then
+        fail camera "the system did not ask the user for the camera"
+    elif [ "$(($2 - $1))" -lt 40 ]; then
+        fail camera "the program on the desktop sees no picture of the camera, only ${range:-none}"
+    else
+        echo "ok: the camera is asked for twice, and seen on the desktop: ${range}"
+    fi
+    adb logcat -d | grep -E 'camera (open|closed)|CameraService' | tail -n 20 || true
 fi
 if [ -n "${failed}" ]; then
     echo "the client says:"

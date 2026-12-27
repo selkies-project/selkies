@@ -27,7 +27,7 @@ sudo udevadm trigger --name-match=kvm
     < /dev/null > "${LOG}" 2>&1 || { tail -n 40 "${LOG}"; exit 1; }
 echo no | "${SDK}/cmdline-tools/latest/bin/avdmanager" create avd --name client --package "${IMAGE}" --device pixel_6
 nohup "${SDK}/emulator/emulator" -avd client -no-window -no-audio -no-boot-anim -no-snapshot \
-    -gpu swiftshader_indirect > "${LOG}" 2>&1 &
+    -camera-back emulated -camera-front emulated -gpu swiftshader_indirect > "${LOG}" 2>&1 &
 emulator="$!"
 waited=0
 until [ "$(timeout 10 "${SDK}/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; do

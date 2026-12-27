@@ -14,12 +14,15 @@
 # `fields` prints where the four fields of tests/tools/x11_fields.c are, for
 # verify-client-session.sh: "<field> <left> <top> <right> <bottom>" for each.
 #
+# `button` prints the middle of the first button of the notices in the picture's upper half,
+# "<x> <y>": the uppermost rows that are full of the accent color.
+#
 # Usage: client-picture.sh hub <picture> <file with the program's log>
-#        client-picture.sh fields <picture>
+#        client-picture.sh fields|button <picture>
 #   The picture is a BMP or what Android's `screencap` writes without -p.
 set -eu
 
-WHAT="${1:?usage: client-picture.sh hub|fields <picture> [<log>]}"
+WHAT="${1:?usage: client-picture.sh hub|fields|button <picture> [<log>]}"
 PICTURE="${2:?names no picture}"
 
 # The number of $2 bytes at byte $1 of the picture. Both kinds and all runners are little-endian.
@@ -82,6 +85,19 @@ if [ "${WHAT}" = fields ]; then
                 span(down, names[n], y, 8)
                 if (left >= 0 && first >= 0) print names[n], left, first, far + 4, end + 8
             }
+        }'
+    exit
+fi
+
+if [ "${WHAT}" = button ]; then
+    rows 0 "$((height / 2))" 8 | awk '
+        $3 > 170 && $4 < 100 && $5 > 60 && $5 < 160 { many[$1]++; sum[$1] += $2; if (many[$1] > most) most = many[$1] }
+        { last = $1 }
+        END {
+            for (y = 0; y <= last; y += 8) {
+                if (most > 20 && many[y] * 2 >= most) { n++; down += y; across += sum[y] / many[y] } else if (n) break
+            }
+            if (n) print int(across / n), int(down / n)
         }'
     exit
 fi

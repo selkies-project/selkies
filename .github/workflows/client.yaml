@@ -115,11 +115,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends xvfb libx11-dev xclip
+          sudo apt-get install -y -qq --no-install-recommends xvfb libx11-dev xclip ffmpeg
           scripts/ci/client-test-server.sh "${RUNNER_TEMP}/server"
       - name: Hold a session with it
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: scripts/ci/verify-client-session.sh "${RUNNER_TEMP}/server/server/bin/selkies" session android
+        env:
+          SELKIES_SESSION_PENDING: camera
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
