@@ -81,11 +81,14 @@ before-all = """
     }
 
     # nasm 3.02, checked against the hash pinned here, for an image whose own is
-    # older than x264, dav1d, and SVT-AV1 take.
+    # older than x264, dav1d, and SVT-AV1 take. Fedora keeps the same archive for
+    # good, by its hash, for a day on which nasm's own host does not answer.
     build_nasm() {
-        curl --proto '=https' -fsSL --retry 5 -o /tmp/nasm.tar.xz \
-            https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz && \
-        echo "87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  /tmp/nasm.tar.xz" | sha256sum -c - && \
+        for url in https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz \
+            https://src.fedoraproject.org/repo/pkgs/nasm/nasm-3.02.tar.xz/sha512/dc80d8a9a582423e62703da3cc3f37ee57735939b975faa8a72d061a8b596f763d206c7cc3e48c32d2ad726f38e430dc3b85cffd0c3b32e71e20ad9cc24f4804/nasm-3.02.tar.xz; do
+            curl --proto '=https' -fsSL --connect-timeout 30 --retry 3 -o /tmp/nasm.tar.xz "${url}" && \
+            echo "87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  /tmp/nasm.tar.xz" | sha256sum -c - && break
+        done && \
         mkdir -p /tmp/nasm && tar -xJf /tmp/nasm.tar.xz -C /tmp/nasm --strip-components=1 && \
         (cd /tmp/nasm && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install) && \
         rm -rf /tmp/nasm /tmp/nasm.tar.xz
