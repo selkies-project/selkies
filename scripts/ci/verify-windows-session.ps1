@@ -275,7 +275,11 @@ Invoke-Part 'The line for PowerShell opens the installer, and asks for the passw
     $shell = Start-Process powershell.exe $line -PassThru
     $null = $shell.Handle
     try {
-        Wait-For 'the installer shows its window' 60 { Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle -eq 'Selkies Setup' } | Out-Null
+        Wait-For 'the installer shows its window' 60 {
+            if ($shell.HasExited) { throw "the line ended with $($shell.ExitCode) before it opened the installer; its window read:`n$line_said" }
+            $script:line_said = & $desk read $shell.Id | Out-String
+            Get-Process msiexec -ErrorAction Ignore | Where-Object MainWindowTitle -eq 'Selkies Setup'
+        } | Out-Null
         # The window is there before what is in it
         Start-Sleep 3
         Save-Screen 'one-line'
@@ -434,7 +438,14 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
         if ($apart) { Invoke-Part 'A copy comes and goes' {
             $came = "came $([char]0xfc)ber"
             Set-Clipboard $came
-            Invoke-Seat "Wait-For 'the desktop''s copy' 15 { (Get-Clipboard) -ceq '$came' } | Out-Null"
+            Invoke-Seat ("`$came = '$came'" + @'
+
+try { Wait-For "the desktop's copy" 15 { (Get-Clipboard) -ceq $came } | Out-Null }
+catch {
+    $log = Get-Content "$room\client\client.log" | Where-Object { $_ -notmatch ' is drawn$' } | Select-Object -Last 10
+    throw "$_; the clipboard here holds '$(Get-Clipboard)', and the client says:`n$($log -join "`n")"
+}
+'@)
             "ok: the desktop's copy comes: $came"
             $went = "went $([char]0xfc)ber"
             Invoke-Seat "Set-Clipboard '$went'"
@@ -462,6 +473,9 @@ Assert ($busy -lt 0.05) ('the client takes {0:p1} of a processor and draws {1} f
             'the server takes {0:p1} of a processor meanwhile' -f (($server.TotalProcessorTime - $before).TotalSeconds / $watch.Elapsed.TotalSeconds)
         }
     }
+    # What follows is to be seen on the screen, and has pages of its own
+    if ($fields) { $fields.Kill() }
+    try { Invoke-Seat 'Get-Process selkies-client -ErrorAction Ignore | Stop-Process -Force' } catch { Write-Host "the client stays: $_" }
     $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore)
     if ($sound) { Write-Host "::warning::this machine has $($sound.FriendlyName -join ', '), and sound was not tried" }
     else { Write-Host 'This machine has no sound device, so there was no sound to try' }
@@ -501,23 +515,36 @@ Invoke-Part 'An application sees the webcam of a page' {
 # --- others, and the firewall ---
 
 Invoke-Part 'The server says when no other computer reaches it' {
+    # Asked anew for each change: one made to an object that has the value already is none
+    function Set-Network([string]$kind) {
+        Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory $kind
+        $now = @(Get-NetConnectionProfile).NetworkCategory
+        Assert (-not ($now -ne $kind)) "Windows has the network as $($now -join ', ')"
+    }
     $networks = @(Get-NetConnectionProfile)
     Assert ($networks.Count -gt 0) "this machine is in a network: $($networks.Name -join ', ')"
     $guards = Get-NetFirewallProfile
     try {
         # The installer's rule is for private networks, and Windows has a new one as public
-        $networks | Set-NetConnectionProfile -NetworkCategory Public
+        Set-Network Public
         Set-NetFirewallProfile -Name Private, Public -Enabled True
-        Restart-Service Selkies
+        # The server before this one may have said the same
+        Stop-Service Selkies
+        Wait-For 'the server ends' 30 { -not (Get-Process selkies -ErrorAction Ignore | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId) } | Out-Null
+        Remove-Item "$state\server.log"
+        Start-Service Selkies
         $said = Wait-For 'the server says why others get no answer' 60 {
             Select-String -SimpleMatch 'through the network that Windows has as public: the rule of' "$state\server.log" -ErrorAction Ignore
         }
         "ok: $($said[0].Line)"
-        $networks | Set-NetConnectionProfile -NetworkCategory Private
+        Set-Network Private
         $said = Wait-For 'it says that they reach it' 60 {
             Select-String -SimpleMatch 'lets other computers reach the server now' "$state\server.log" -ErrorAction Ignore
         }
         "ok: $($said[0].Line)"
+    } catch {
+        Get-NetFirewallRule -DisplayName '*selkies*' -ErrorAction Ignore | Format-Table DisplayName, Enabled, Profile, Direction, Action | Out-String | Write-Host
+        throw
     } finally {
         $guards | ForEach-Object { Set-NetFirewallProfile -Name $_.Name -Enabled $_.Enabled }
     }

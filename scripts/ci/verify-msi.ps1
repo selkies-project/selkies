@@ -285,9 +285,14 @@ function Get-Done([string]$msi) {
 }
 Invoke-Part {
     try {
-        # In quotes: a bare one would be a parameter of Invoke-Line, which has none of that name
-        Invoke-Line powershell.exe 1 '' '-Exchange'
-        Assert ($said.Contains('afilechangedafteritwaschecked')) 'a file exchanged after it was checked is refused'
+        foreach ($what in 'installer', 'steps') {
+            # In quotes: a bare one would be a parameter of Invoke-Line, which has none of that name
+            Invoke-Line powershell.exe 1 '' '-Exchange', $what
+            Assert ($said -match '([0-9A-F]{64})isnow([0-9A-F]{64})' -and $Matches[1] -ne $Matches[2]) "the $what became another file after it was checked"
+            Assert ($said.Contains('afilechangedafteritwaschecked')) 'which is refused'
+            Assert (-not (Test-Path "$env:PUBLIC\selkies-exchanged.txt")) 'and did not run'
+            Assert-Gone
+        }
         $env:SELKIES_VERSION = '../../../../someone/else/releases/download/v1'
         Invoke-Line powershell.exe 1 ''
         Remove-Item Env:SELKIES_VERSION

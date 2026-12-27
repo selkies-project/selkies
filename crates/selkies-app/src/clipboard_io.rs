@@ -463,6 +463,10 @@ impl<L: Local> Exchange<L> {
             self.left = (!policy.focused).then(Instant::now);
             self.ours &= !policy.focused;
         }
+        let new = came.is_some();
+        if new && self.ours {
+            log::debug!(target: "clipboard", "a copy of the session's gives way to one made here since it had the focus");
+        }
         if let Some(came) = came.filter(|_| !self.ours) {
             self.kept = Some(came);
         }
@@ -471,6 +475,9 @@ impl<L: Local> Exchange<L> {
         }
         let just_left = self.left.is_some_and(|left| left.elapsed() < LEFT);
         if !(policy.focused || just_left) {
+            if new && self.kept.is_some() {
+                log::debug!(target: "clipboard", "a copy of the session's waits for the focus");
+            }
             return Ok(());
         }
         let Some(came) = self.kept.take() else {
@@ -538,7 +545,9 @@ impl<L: Local> Exchange<L> {
                 Copied::Picture(picture::read(&data).map_err(Failure::PictureNotPut)?)
             }
         };
-        self.put(&copy, false)
+        self.put(&copy, false)?;
+        log::debug!(target: "clipboard", "a copy of the session's is on this device's clipboard");
+        Ok(())
     }
 
     fn put(&mut self, copy: &Copied, secret: bool) -> Result<(), Failure> {
