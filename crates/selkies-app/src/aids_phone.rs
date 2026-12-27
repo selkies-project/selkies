@@ -3,11 +3,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! The place of [`crate::aids`] on a phone, whose picker, wishes, media keys, and screen reader are asked for
-//! through its own frameworks, which the client does not do yet: nothing is picked, and nothing is
-//! told.
+//! The place of [`crate::aids`] on a phone. Files are picked in its own picker
+//! ([`crate::picker_phone`]). Its wishes, media keys, and screen reader are asked for through its own
+//! frameworks, which the client does not do yet: nothing is told.
 
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use selkies_ui::access::Words;
@@ -19,6 +18,9 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
+use crate::picked::PickedFile;
+use crate::picker_phone::{Kind, pick};
+
 /// What files are picked for.
 pub enum Wanted {
     /// To go into this folder of the session.
@@ -29,10 +31,14 @@ pub enum Wanted {
     ToOpen,
 }
 
-/// Answers every question at once with nothing, so that no application waits.
+/// What was picked, and what for.
+type Picked = (Wanted, Vec<PickedFile>);
+
+/// The phone's own picker of files. It has none for a folder, which is answered with nothing at once,
+/// so that no application waits.
 pub struct Picker {
-    tx: Sender<Wanted>,
-    rx: Receiver<Wanted>,
+    tx: Sender<Picked>,
+    rx: Receiver<Picked>,
     wake: EventLoopProxy<()>,
 }
 
@@ -43,16 +49,41 @@ impl Picker {
         Self { tx, rx, wake }
     }
 
-    /// Takes a question.
-    pub fn ask(&self, wanted: Wanted, _window: Option<&Window>, _runtime: &Runtime) {
-        let _ = self.tx.send(wanted);
-        let _ = self.wake.send_event(());
+    /// Asks the user for files, or for a place to save one.
+    pub fn ask(&self, wanted: Wanted, window: Option<&Window>, _runtime: &Runtime) {
+        let (kind, name) = match &wanted {
+            Wanted::Dialog(asked) if asked.save => (place(), asked.name.clone()),
+            Wanted::Dialog(asked) if asked.directory => (None, String::new()),
+            Wanted::Dialog(FilePrompt {
+                multiple: false, ..
+            })
+            | Wanted::ToOpen => (Some(Kind::One), String::new()),
+            Wanted::Dialog(_) | Wanted::Folder(_) => (Some(Kind::Several), String::new()),
+        };
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        let answer = move |files| {
+            let _ = tx.send((wanted, files));
+            let _ = wake.send_event(());
+        };
+        match kind {
+            Some(kind) => pick(kind, &name, window, answer),
+            None => answer(Vec::new()),
+        }
     }
 
-    /// Its answer.
-    pub fn take(&self) -> Option<(Wanted, Vec<PathBuf>)> {
-        self.rx.try_recv().ok().map(|wanted| (wanted, Vec::new()))
+    /// What was picked since the last time.
+    pub fn take(&self) -> Option<Picked> {
+        self.rx.try_recv().ok()
     }
+}
+
+/// The picker of a place to save a file, where the phone has one.
+const fn place() -> Option<Kind> {
+    #[cfg(target_os = "android")]
+    let kind = Some(Kind::Place);
+    #[cfg(target_os = "ios")]
+    let kind = None;
+    kind
 }
 
 /// How the user asked the system to go easy on them.

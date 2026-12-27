@@ -432,14 +432,27 @@ impl SelkiesHttpClient {
     /// Uploads a file of this device through an upload route, in slices the server joins, so that
     /// no more than one of them is in memory.
     pub async fn upload_from(&self, route: &str, path: &str, file: &std::path::Path) -> Result<()> {
+        let from = file.to_owned();
+        let open = move || std::fs::File::open(from);
+        self.upload_open(route, path, &file.display().to_string(), open)
+            .await
+    }
+
+    /// The same for the file `open` gives, which is `named` where it fails.
+    pub async fn upload_open(
+        &self,
+        route: &str,
+        path: &str,
+        named: &str,
+        open: impl FnOnce() -> std::io::Result<std::fs::File> + Send + 'static,
+    ) -> Result<()> {
         use std::io::Read as _;
 
-        let failed = |e: std::io::Error| ClientCoreError::Http(format!("{}: {e}", file.display()));
+        let failed = |e: std::io::Error| ClientCoreError::Http(format!("{named}: {e}"));
         let url = self.api_url(route)?;
         let to = percent_encode_upload_path(&validated_relative_segments(path)?.join("/"));
-        let from = file.to_owned();
         let opened = on_disk(move || {
-            let source = std::fs::File::open(from)?;
+            let source = open()?;
             let total = source.metadata()?.len();
             Ok((source, total))
         });

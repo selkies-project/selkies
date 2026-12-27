@@ -403,8 +403,7 @@ impl UiState {
         self.device.touch && self.on("trackpad_mode")
     }
 
-    /// Whether this is the program on a phone, which has no way to pick files or to show what
-    /// plays yet.
+    /// Whether this is the program on a phone, which has no way to show what plays yet.
     pub const fn is_phone(&self) -> bool {
         let can = self.snapshot.capabilities;
         can.is_native && can.is_mobile

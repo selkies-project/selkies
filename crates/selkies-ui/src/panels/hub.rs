@@ -335,7 +335,7 @@ fn opening(make: &Make<'_>, held: &SealSkinWorkspace) -> Vec<Node> {
         ];
     }
     let link = make.s.text("hub:link");
-    let mut out = vec![
+    vec![
         Node::field(
             "hub:link",
             make.words("client.address"),
@@ -351,18 +351,15 @@ fn opening(make: &Make<'_>, held: &SealSkinWorkspace) -> Vec<Node> {
         )
         .disabled_if(!crate::act::is_link(link.trim()))
         .sharing(110.0),
-    ];
-    if !make.s.is_phone() {
-        out.push(Node {
+        Node {
             width: Width::Full,
             ..Node::button(
                 "hub:choose_file",
                 make.words("client.openFile"),
                 Act::named("hub:choose_file"),
             )
-        });
-    }
-    out
+        },
+    ]
 }
 
 /// Where the next launch keeps its files.

@@ -10,11 +10,13 @@
 //! private folder, and what one saves comes down where the user said. Whatever fails, the dialog
 //! is cancelled, so that the application does not wait for an answer that never comes.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use selkies_client_core::http::SelkiesHttpClient;
 use selkies_ui::state::FilePrompt;
 use serde_json::{Value, json};
+
+use crate::picked::PickedFile;
 
 /// How many files of a folder go up, and how deep in it they are looked for.
 const MOST_FILES: usize = 10_000;
@@ -24,12 +26,13 @@ const DEEPEST: usize = 32;
 const UPLOADS: &str = "/api/upload";
 
 /// A file to send, with the path it is to have there.
-type Sent = (PathBuf, String);
+type Sent = (PickedFile, String);
 
 /// The files under what was picked, each by its path from the folder that holds the pick, and why
 /// some are left out, where any are.
-fn listed(picked: &[PathBuf]) -> (Vec<Sent>, Option<String>) {
-    let mut out = Vec::new();
+fn listed(picked: &[PickedFile]) -> (Vec<Sent>, Option<String>) {
+    let opened = picked.iter().filter(|file| file.path().is_none());
+    let mut out: Vec<Sent> = opened.map(|file| (file.clone(), file.name())).collect();
     let mut left_out = None;
     let mut open = Vec::new();
     let mut take = |open: &mut Vec<_>, path: PathBuf, folder: &str, depth: usize| {
@@ -43,8 +46,8 @@ fn listed(picked: &[PathBuf]) -> (Vec<Sent>, Option<String>) {
             left_out.get_or_insert(why);
         }
     };
-    for path in picked {
-        take(&mut open, path.clone(), "", 0);
+    for path in picked.iter().filter_map(PickedFile::path) {
+        take(&mut open, path.to_owned(), "", 0);
     }
     let mut end = None;
     while let Some((path, name, depth)) = open.pop() {
@@ -57,7 +60,7 @@ fn listed(picked: &[PathBuf]) -> (Vec<Sent>, Option<String>) {
             continue;
         };
         if kind.is_file() || (depth == 0 && path.is_file()) {
-            out.push((path, name));
+            out.push((path.into(), name));
         } else if kind.is_dir() && depth < DEEPEST {
             let inside = std::fs::read_dir(&path).into_iter().flatten().flatten();
             for entry in inside {
@@ -70,33 +73,53 @@ fn listed(picked: &[PathBuf]) -> (Vec<Sent>, Option<String>) {
     (out, end.or(left_out))
 }
 
+/// Sends one file through an upload route.
+async fn send_one(
+    http: &SelkiesHttpClient,
+    route: &str,
+    to: &str,
+    file: &PickedFile,
+) -> Result<(), String> {
+    let name = match file.path() {
+        Some(path) => path.display().to_string(),
+        None => file.name(),
+    };
+    let file = file.clone();
+    http.upload_open(route, to, &name, move || file.open())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The names of what was picked, without those that cannot be sent.
+fn names(picked: &[PickedFile]) -> Vec<String> {
+    let known = picked.iter().filter(|file| {
+        let path = file.path();
+        path.is_none_or(|path| path.file_name().and_then(|name| name.to_str()).is_some())
+    });
+    known.map(PickedFile::name).collect()
+}
+
 /// Sends files and folders into a folder of the session, and returns their names. Where some cannot
 /// go the others do, and it is an error all the same: whoever sent them would count on all.
 pub async fn send(
     http: &SelkiesHttpClient,
     folder: &str,
-    picked: &[PathBuf],
+    picked: &[PickedFile],
 ) -> Result<String, String> {
     let (files, left_out) = listed(picked);
     let folder = folder.trim_matches('/');
-    for (path, name) in &files {
+    for (file, name) in &files {
         let to = if folder.is_empty() {
             name.clone()
         } else {
             format!("{folder}/{name}")
         };
-        http.upload_from(UPLOADS, &to, path)
-            .await
-            .map_err(|e| e.to_string())?;
+        send_one(http, UPLOADS, &to, file).await?;
     }
     if let Some(why) = left_out {
         return Err(why);
     }
-    let names: Vec<&str> = picked
-        .iter()
-        .filter_map(|path| path.file_name()?.to_str())
-        .collect();
-    Ok(names.join(", "))
+    Ok(names(picked).join(", "))
 }
 
 fn route(id: &str, leaf: &str) -> String {
@@ -127,34 +150,30 @@ pub fn asked(message: &Value) -> Option<FilePrompt> {
 pub async fn answer_open(
     http: &SelkiesHttpClient,
     id: &str,
-    picked: &[PathBuf],
+    picked: &[PickedFile],
 ) -> Result<(), String> {
     let sent = async {
         let (files, left_out) = listed(picked);
         if let Some(why) = left_out {
             log::warn!(target: "front", "the application is handed less than was picked: {why}");
         }
-        for (path, name) in &files {
-            http.upload_from(&route(id, "upload"), name, path).await?;
+        for (file, name) in &files {
+            send_one(http, &route(id, "upload"), name, file).await?;
         }
-        let tops: Vec<&str> = picked
-            .iter()
-            .filter_map(|path| path.file_name()?.to_str())
-            .collect();
+        let tops = names(picked);
         if files.is_empty() {
-            return http
-                .post_json(&route(id, "answer"), &json!({"action": "cancel"}))
-                .await;
+            return answer(http, id, "cancel").await;
         }
         http.post_json(
             &route(id, "answer"),
             &json!({"action": "open", "paths": tops}),
         )
         .await
+        .map_err(|e| e.to_string())
     };
     if let Err(err) = sent.await {
         let _ = answer(http, id, "cancel").await;
-        return Err(err.to_string());
+        return Err(err);
     }
     Ok(())
 }
@@ -167,7 +186,11 @@ pub async fn answer(http: &SelkiesHttpClient, id: &str, word: &str) -> Result<()
 }
 
 /// Writes the file an application saved to where the user said.
-pub async fn take_saved(http: &SelkiesHttpClient, id: &str, to: &Path) -> Result<PathBuf, String> {
+pub async fn take_saved(
+    http: &SelkiesHttpClient,
+    id: &str,
+    to: &PickedFile,
+) -> Result<PathBuf, String> {
     if !is_dialog(id) {
         return Err("no such dialog".to_owned());
     }
@@ -175,13 +198,9 @@ pub async fn take_saved(http: &SelkiesHttpClient, id: &str, to: &Path) -> Result
         .fetch(&route(id, "file"))
         .await
         .map_err(|e| e.to_string())?;
-    let to = to.to_owned();
-    let written = tokio::task::spawn_blocking(move || {
-        std::fs::write(&to, bytes)?;
-        crate::keep::mark_as_foreign(&to);
-        Ok(to)
-    });
-    let written: std::io::Result<PathBuf> = written.await.map_err(|e| e.to_string())?;
+    let to = to.clone();
+    let written = tokio::task::spawn_blocking(move || to.write(&bytes));
+    let written = written.await.map_err(|e| e.to_string())?;
     written.map_err(|e| e.to_string())
 }
 
@@ -197,7 +216,7 @@ mod tests {
         std::fs::write(root.join("note.txt"), b"n").expect("written");
         #[cfg(unix)]
         std::os::unix::fs::symlink("/", root.join("trip/all")).expect("linked");
-        let picked = [root.join("trip"), root.join("note.txt")];
+        let picked: [PickedFile; 2] = [root.join("trip").into(), root.join("note.txt").into()];
         let names = || {
             let (files, left_out) = listed(&picked);
             let mut names: Vec<String> = files.into_iter().map(|(_, name)| name).collect();

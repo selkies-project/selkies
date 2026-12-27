@@ -7,7 +7,7 @@
 //! go easy on them, shows what plays in the session among its media controls and passes on its
 //! media keys, and carries a screen reader ([`crate::voice`]).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use tokio::runtime::Runtime;
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
+use crate::picked::PickedFile;
 pub use crate::voice::Voice;
 
 /// What files are picked for.
@@ -37,10 +38,10 @@ pub enum Wanted {
 }
 
 /// What was picked, and for what.
-type Picked = (Wanted, Vec<PathBuf>);
+type Picked = (Wanted, Vec<PickedFile>);
 
 /// A dialog the user has not answered yet.
-type Picking = Pin<Box<dyn Future<Output = Vec<PathBuf>> + Send>>;
+type Picking = Pin<Box<dyn Future<Output = Vec<PickedFile>> + Send>>;
 
 /// The system's own dialogs for files.
 pub struct Picker {
@@ -62,7 +63,7 @@ impl Picker {
         if let Some(window) = window {
             dialog = dialog.set_parent(window);
         }
-        let one = |file: rfd::FileHandle| file.path().to_owned();
+        let one = |file: rfd::FileHandle| PickedFile::At(file.path().to_owned());
         // The dialog is made here, on the thread of the windows, and waited for elsewhere.
         let picking: Picking = match &wanted {
             Wanted::Dialog(asked) if asked.save => {

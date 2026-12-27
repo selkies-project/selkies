@@ -464,7 +464,7 @@ fn files(make: &Make<'_>) -> Dialog {
         .saying_while_empty(make.t.t("client.search"))
         .sharing(120.0),
     ];
-    if r.file_upload && !make.s.is_phone() {
+    if r.file_upload {
         tools.push(
             named("files:upload", "files.upload", icon::UPLOAD)
                 .with_tone(Tone::Primary)

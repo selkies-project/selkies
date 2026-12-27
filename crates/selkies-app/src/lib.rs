@@ -76,6 +76,9 @@ mod opened;
 pub mod painter;
 #[cfg(any(target_os = "android", test))]
 mod permission;
+pub mod picked;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod picker_phone;
 pub mod picture;
 #[cfg(not(target_family = "wasm"))]
 pub mod place;

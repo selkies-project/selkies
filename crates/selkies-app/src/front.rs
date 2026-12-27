@@ -108,6 +108,7 @@ use crate::copied::{self, Asks, CopiedFile, Copies, Taken};
 use crate::failure::{Unopened, shown};
 use crate::keep::{clear_downloads, downloads, keep};
 use crate::painter::{LatestPicture, Painter};
+use crate::picked::PickedFile;
 use crate::place::WindowPlace;
 use crate::printing::{NotTaken, Printing};
 use crate::sent;
@@ -374,7 +375,7 @@ pub enum Opens {
     /// A link.
     Link(String),
     /// A file of this device.
-    File(PathBuf),
+    File(PickedFile),
 }
 
 impl Opens {
@@ -382,10 +383,7 @@ impl Opens {
     fn name(&self) -> String {
         match self {
             Self::Link(url) => url.clone(),
-            Self::File(path) => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                name.to_string_lossy().into_owned()
-            }
+            Self::File(file) => file.name(),
         }
     }
 }
@@ -393,12 +391,15 @@ impl Opens {
 /// Uploads a file of this device for a session to take, and tells of its way.
 async fn upload(
     client: &SealSkinClient,
-    path: &Path,
+    picked: &PickedFile,
     tx: &Tells<SealSkinUpdate>,
 ) -> selkies_sealskin::Result<Uploaded> {
-    let name = Opens::File(path.to_owned()).name();
+    let name = picked.name();
     let unread = |err: std::io::Error| SealSkinError::Protocol(format!("{name}: {err}"));
-    let file = tokio::fs::File::open(path).await.map_err(unread)?;
+    let picked = picked.clone();
+    let opened = tokio::task::spawn_blocking(move || picked.open()).await;
+    let file = opened.map_err(std::io::Error::other).and_then(|file| file);
+    let file = tokio::fs::File::from_std(file.map_err(unread)?);
     let about = file.metadata().await.map_err(unread)?;
     if !about.is_file() {
         return Err(SealSkinError::Protocol(format!("{name}: not a file")));
@@ -574,7 +575,7 @@ enum SessionUpdate {
     /// Where the user wants the file the application of a save dialog writes.
     SaveChosen {
         id: String,
-        to: PathBuf,
+        to: PickedFile,
     },
     AppsCatalogLoaded(std::result::Result<Vec<CatalogAppRecord>, String>),
     AppIconDecoded {
@@ -760,7 +761,7 @@ pub struct FrontController {
     /// What was asked of the server for its stream to be shown here, until it answers.
     settling: Option<Asked>,
     /// Where the files of accepted save dialogs go, by the dialogs' names.
-    saves: BTreeMap<String, PathBuf>,
+    saves: BTreeMap<String, PickedFile>,
 }
 
 impl std::fmt::Debug for FrontController {
@@ -1614,7 +1615,7 @@ impl FrontController {
         self.runtime.spawn(async move {
             let took = match &opens {
                 Opens::Link(url) => client.open_url_in_session(&session_id, url).await,
-                Opens::File(path) => match upload(&client, path, &tx).await {
+                Opens::File(file) => match upload(&client, file, &tx).await {
                     Ok(file) => client.send_file_to_session(&session_id, &file).await,
                     Err(err) => Err(err),
                 },
@@ -1671,7 +1672,7 @@ impl FrontController {
                 }
             };
             let req = match opens {
-                Some(Opens::File(path)) => match upload(&client, &path, &tx).await {
+                Some(Opens::File(file)) => match upload(&client, &file, &tx).await {
                     Ok(file) => LaunchRequest::File(LaunchFileRequest {
                         app_id: app_id.clone(),
                         file,
@@ -2641,7 +2642,7 @@ impl FrontController {
     }
 
     /// Sends files and folders of this device into a folder of the session.
-    pub fn send_files(&self, folder: String, picked: Vec<PathBuf>) {
+    pub fn send_files(&self, folder: String, picked: Vec<PickedFile>) {
         if picked.is_empty() || !self.ui.state.renderable().file_upload {
             return;
         }
@@ -2652,7 +2653,7 @@ impl FrontController {
     }
 
     /// Hands an application's open dialog the files picked for it, or cancels it with none.
-    pub fn answer_dialog(&self, id: &str, picked: Vec<PathBuf>) {
+    pub fn answer_dialog(&self, id: &str, picked: Vec<PickedFile>) {
         let id = id.to_owned();
         self.with_http(|http| async move {
             Some(SessionUpdate::DialogAnswered(
@@ -2662,7 +2663,7 @@ impl FrontController {
     }
 
     /// Lets an application save, for its file to be put at `to` once it is written.
-    pub fn accept_save(&self, id: String, to: PathBuf) {
+    pub fn accept_save(&self, id: String, to: PickedFile) {
         self.with_http(|http| async move {
             Some(match sent::answer(&http, &id, "save").await {
                 Ok(()) => SessionUpdate::SaveChosen { id, to },
@@ -5646,7 +5647,7 @@ mod tests {
             let held = front.ui.state.hub.sealskin.as_ref().expect("a workspace");
             held.opening.clone()
         };
-        front.take_in_hand(Opens::File(dir.0.join("보고서 #1.odt")));
+        front.take_in_hand(Opens::File(dir.0.join("보고서 #1.odt").into()));
         let opening = |name: &str, is_link| {
             Some(Opening {
                 name: name.to_owned(),
@@ -7573,7 +7574,7 @@ include:
         // The server closes a dialog once it is answered, and tells of the file after that.
         front
             .saves
-            .insert(id.to_owned(), PathBuf::from("report.txt"));
+            .insert(id.to_owned(), PathBuf::from("report.txt").into());
         for (event, waits) in [("closed", true), ("saved", false)] {
             let told = json!({"type": "file_dialog", "event": event, "id": id});
             assert!(front.handle_control_text(&told.to_string()));

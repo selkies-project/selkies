@@ -1727,7 +1727,7 @@ impl DesktopApp {
                 } else {
                     String::new()
                 };
-                self.front.send_files(folder, vec![path]);
+                self.front.send_files(folder, vec![path.into()]);
             }
             WindowEvent::Focused(false) => {
                 self.keep_place();

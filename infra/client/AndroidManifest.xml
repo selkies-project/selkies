@@ -32,6 +32,10 @@
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
     </activity>
+    <!-- Starts the system's picker of files and hears its answer; no other program may start it -->
+    <activity android:name="org.selkies.client.Picked" android:exported="false"
+        android:theme="@android:style/Theme.Translucent.NoTitleBar"
+        android:configChanges="mcc|mnc|locale|layoutDirection|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale|colorMode|fontWeightAdjustment|grammaticalGender" />
     <!-- Any program may open a link with it, so it is the only other thing one may start -->
     <activity android:name="org.selkies.client.Opened" android:exported="true"
         android:theme="@android:style/Theme.Translucent.NoTitleBar" android:noHistory="true"

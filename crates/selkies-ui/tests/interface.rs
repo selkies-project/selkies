@@ -247,6 +247,20 @@ fn a_slider_follows_the_pointer_and_the_arrow_keys_by_its_stops() {
 }
 
 #[test]
+fn a_phone_can_give_the_session_files() {
+    let metrics = ViewportPreset::MobilePortrait.metrics();
+    for look in LOOKS {
+        let mut ui = open(look, metrics);
+        ui.state.snapshot.capabilities = ClientCapabilities::mobile_native();
+        assert!(ui.state.is_phone());
+        ui.state.modal = ModalKind::Files;
+        ui.rebuild();
+        assert!(ui.scene().find("files:upload").is_some(), "{look}");
+        assert!(ui.inspect().lints().is_empty(), "{look}");
+    }
+}
+
+#[test]
 fn the_chords_that_are_listed_are_those_the_device_has() {
     let listed = |browser: bool, capabilities: ClientCapabilities| {
         let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());
