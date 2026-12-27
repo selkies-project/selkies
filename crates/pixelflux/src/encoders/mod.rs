@@ -1213,6 +1213,19 @@ mod tests {
     }
 }
 
+/// The rate a still screen's cleanup through a rate control is coded at the least
+/// (`FrameEncoder::fine`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FineRate {
+    pub kbps: i32,
+    /// The target the rate control has settled at, where it refines the picture as far as it can;
+    /// `None` while it has not.
+    pub settled_kbps: Option<i32>,
+    /// Whether it first makes up for what it took over that target, coding empty frames until it
+    /// refines the picture on.
+    pub repaying: bool,
+}
+
 /// One full-frame encoder session, whichever backend produced it, so the render and delivery
 /// code passes "the frame encoder" around without caring which vendor path or library
 /// produced the frames.
@@ -1657,6 +1670,17 @@ impl FrameEncoder {
             FrameEncoder::Vaapi(enc) => enc.follows_cap(),
             FrameEncoder::Vpx(enc) => enc.follows_cap(),
             _ => false,
+        }
+    }
+
+    /// The least rate a still screen's cleanup is coded at through the rate control, however little
+    /// the path carries: where a target under it leaves the picture short of what the rate control
+    /// can make of it, and the session does not say so (`VaapiEncoder::fine`). Elsewhere none.
+    pub fn fine(&self) -> Option<FineRate> {
+        match self {
+            #[cfg(target_os = "linux")]
+            FrameEncoder::Vaapi(enc) => enc.fine(),
+            _ => None,
         }
     }
 

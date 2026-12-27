@@ -1551,6 +1551,140 @@ fn a_capped_cleanup_frame_carries_its_rate_and_the_next_the_sessions() {
     assert!(rate_control().is_none());
 }
 
+/// A session on a device of `vendor`, H.264 on VCE where `vce` says so.
+fn session_on(vendor: &'static CStr, vce: bool, settings: &CaptureSettings) -> VaapiEncoder {
+    let mut driver = Driver::generous();
+    driver.vendor = Some(vendor);
+    mock::reset(driver);
+    let node = std::fs::File::open("/dev/null").unwrap();
+    let mut device = Device::on(&mock::api(), node.into(), "stand-in").unwrap();
+    device.vce = vce;
+    let input = Input::Host { rgba: false };
+    VaapiEncoder::on_device(Arc::new(device), settings, settings.codec, input).unwrap()
+}
+
+const VCN: &CStr = c"Mesa Gallium driver for AMD Ryzen 9 7900X (radeonsi, raphael_mendocino)";
+
+/// The least rate a still screen's cleanup is coded at (`VaapiEncoder::fine`): in H.264 and HEVC at
+/// a constant rate on AMD's VCN alone, by the picture and the frame rate.
+#[test]
+fn a_cleanup_has_a_least_rate_on_vcn() {
+    let vega = c"Mesa Gallium driver for AMD Radeon Pro VII (radeonsi, vega20)";
+    let intel = c"Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()";
+    let rate = |share: f64| Some((share * f64::from(W * H) * 30.0 / 1000.0) as i32);
+    let h264 = rate(FINE_H264_BITS_PER_PIXEL);
+    let h265 = rate(FINE_H265_BITS_PER_PIXEL);
+    for (vendor, vce, codec, cbr, least) in [
+        (VCN, false, Codec::H264, true, h264),
+        (VCN, false, Codec::H265, true, h265),
+        (VCN, false, Codec::H264, false, None),
+        (VCN, false, Codec::Vp9, true, None),
+        (vega, true, Codec::H264, true, None),
+        (vega, true, Codec::H265, true, None),
+        (intel, false, Codec::H264, true, None),
+    ] {
+        let enc = session_on(vendor, vce, &settings(codec, cbr));
+        assert_eq!(
+            enc.fine().map(|fine| fine.kbps),
+            least,
+            "{codec:?} on {vendor:?}, VCE {vce}, a constant rate {cbr}"
+        );
+    }
+}
+
+/// VCN's rate control has settled at a target once `SETTLE_FRAMES` were coded at it, over a key
+/// frame at the same one too. A cleanup's frame at another starts it anew, as the return to the
+/// session's and another frame rate do.
+#[test]
+fn a_rate_control_settles_at_the_target_it_keeps() {
+    let mut enc = session_on(VCN, false, &settings(Codec::H264, true));
+    let mut next = 0;
+    let mut code = |enc: &mut VaapiEncoder, frames: u32, key: u32| {
+        for frame in 0..frames {
+            encode(enc, next, frame == key);
+            next += 1;
+        }
+        enc.fine().unwrap().settled_kbps
+    };
+    let cleanup = (9001.0 * 125.0 * crate::pipeline::CLEANUP_FRAME_S) as usize;
+    assert_eq!(code(&mut enc, SETTLE_FRAMES - 1, 0), None);
+    assert_eq!(code(&mut enc, 1, 1), Some(4000));
+    assert_eq!(code(&mut enc, 1, 0), Some(4000), "a key frame");
+    enc.cap(cleanup);
+    assert_eq!(code(&mut enc, 1, 1), None, "a cleanup's frame at another");
+    assert_eq!(code(&mut enc, SETTLE_FRAMES - 1, u32::MAX), None);
+    assert_eq!(code(&mut enc, 1, 1), Some(4000), "back at the session's");
+    for _ in 0..SETTLE_FRAMES {
+        enc.cap(cleanup);
+        code(&mut enc, 1, 1);
+    }
+    assert_eq!(enc.fine().unwrap().settled_kbps, Some(9001));
+    code(&mut enc, SETTLE_FRAMES, u32::MAX);
+    let faster = CaptureSettings {
+        target_fps: 60.0,
+        ..settings(Codec::H264, true)
+    };
+    enc.reconfigure_rate(&faster).unwrap();
+    assert_eq!(code(&mut enc, SETTLE_FRAMES - 1, u32::MAX), None);
+    assert_eq!(code(&mut enc, 1, 1), Some(4000), "at 60 fps");
+}
+
+/// A picture the driver refuses is none its rate control has seen: the one kept to stays settled,
+/// and the target it was to bring goes with the next one.
+#[test]
+fn a_refused_picture_brings_no_target() {
+    let mut enc = session_on(VCN, false, &settings(Codec::H264, true));
+    let frames = u64::from(SETTLE_FRAMES);
+    for t in 0..frames {
+        encode(&mut enc, t, t == 0);
+    }
+    enc.cap(400_000);
+    mock::with(|d| d.picture_fails = true);
+    let refused = enc.encode_host(&frame(), (W * 4) as usize, false, frames, 25, false);
+    assert!(refused.is_err());
+    mock::with(|d| d.picture_fails = false);
+    assert_eq!(enc.fine().unwrap().settled_kbps, Some(4000));
+    enc.cap(400_000);
+    encode(&mut enc, frames, false);
+    let told = mock::with(|d| d.last_misc())
+        .into_iter()
+        .find(|m| m.0 == VAEncMiscParameterTypeRateControl)
+        .map(|m| unsafe {
+            ptr::read_unaligned(m.1.as_ptr() as *const VAEncMiscParameterRateControl)
+        });
+    assert_eq!(told.map(|rc| rc.bits_per_second), Some(16_000_000));
+    assert_eq!(enc.fine().unwrap().settled_kbps, None);
+}
+
+/// VCN's rate control has not settled while it has motion to make up for that it coded over the
+/// target (`SETTLED_SHARE`). Motion within the target leaves it settled, with a few empty frames due
+/// (`FineRate::repaying`).
+#[test]
+fn a_rate_control_makes_up_for_what_it_coded_over_its_target() {
+    let budget = 4000.0 * 125.0 / 30.0;
+    for (share, settled) in [(1.0, Some(4000)), (1.3, None)] {
+        let mut enc = session_on(VCN, false, &settings(Codec::H264, true));
+        let mut next = 0;
+        let mut code = |frames: u32, bytes: f64| {
+            mock::with(|d| d.coded = Some(vec![0x55; bytes as usize]));
+            for _ in 0..frames {
+                encode(&mut enc, next, next == 0);
+                next += 1;
+            }
+            let fine = enc.fine().unwrap();
+            (fine.settled_kbps, fine.repaying)
+        };
+        let first = code(SETTLE_FRAMES, share * budget);
+        assert_eq!(first, (settled, settled.is_some()), "at {share}");
+        // 241 frames at 1.3 of the target are 89 too many at `SETTLED_SHARE` of it.
+        let owed = 89 - SETTLED_OVER_FRAMES as u32;
+        assert_eq!(code(owed - 5, 93.0), (settled, false), "at {share}");
+        let nearly = code(10, 93.0);
+        assert_eq!(nearly, (Some(4000), settled.is_none()), "at {share}");
+        assert_eq!(code(20, 93.0), (Some(4000), false), "at {share}");
+    }
+}
+
 /// A constant-rate target that moved alone reaches the next picture with its rate control and no
 /// new sequence; a frame-rate change opens a new sequence, a key frame carrying the new rate
 /// control; a quality change in constant-quantizer mode reaches the next frame as it is.

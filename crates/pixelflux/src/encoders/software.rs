@@ -2145,6 +2145,7 @@ pub fn encode_cpu_from(
                 follows_cap: false,
                 finer: 0,
                 ends_on_key: false,
+                fine: None,
             },
         )
     };
@@ -2420,6 +2421,7 @@ pub fn encode_cpu_from(
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let refresh_crf = crate::pipeline::held_refresh_quality(settings, quality) as i32;
         if cleanup != Cleanup::None {

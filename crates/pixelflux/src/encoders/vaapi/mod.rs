@@ -89,6 +89,33 @@ const SLICES: u32 = 4;
 /// (HEVC) on 0.4-0.55 MB.
 const REFINE_BITS_PER_PIXEL: f64 = 0.04;
 
+/// The frame budget, in bits a pixel, a still screen's cleanup is coded at the least on AMD's VCN
+/// where its rate control stops short of the picture (`VaapiEncoder::fine`), in H.264 and in HEVC.
+/// Until it has settled at a target (`SETTLE_FRAMES`), that refines a still picture only as far as
+/// the target goes and codes empty frames from there on. VCN 3.1 (Raphael, Mesa 25.0), a page of text
+/// at 60 fps, H.264: 38.4 dB at 0.05 to 0.07 bits a pixel, 40.2 at 0.11, 42.5 at 0.14, 44.6 at 0.22
+/// and 45.7 at 0.29, for 0.7 to 1.3 MB at 720p. HEVC comes to 45.5 at 0.08, for 0.5 MB. The key frame
+/// VCE's cleanup ends on under `REFINE_BITS_PER_PIXEL` came to 20 to 30 dB there.
+const FINE_H264_BITS_PER_PIXEL: f64 = 0.3;
+const FINE_H265_BITS_PER_PIXEL: f64 = 0.08;
+
+/// The frames VCN's rate control takes to settle at a new target, a session's first among them.
+/// Motion gets three quarters of the target for as long and more than it for some seconds after (720p
+/// text at 4 Mbit/s: 38 dB and then 45), so a cleanup sets no new one where the rate control has
+/// settled.
+const SETTLE_FRAMES: u32 = 241;
+
+/// The share of its target VCN's rate control holds the frames since the last new one to, on average.
+/// It makes up for motion that ran over this with empty frames once the screen stands still: a page
+/// of text after ten seconds of noise in a sixth of the picture, coded at 1.3 of the target, stayed at
+/// 39 dB for 4.5 s.
+const SETTLED_SHARE: f64 = 0.95;
+
+/// The frames' worth over `SETTLED_SHARE` up to which the rate control counts as settled. Motion it
+/// codes within the target and a page that changes leave 12 at the most, which a cleanup waits out
+/// (`FineRate::repaying`).
+const SETTLED_OVER_FRAMES: f64 = 20.0;
+
 /// The bits a pixel a held key frame of a constant rate is given at least (`held_key_bits`):
 /// VCE spends a frame's budget down the picture and codes the rows it runs out on at its
 /// coarsest, so a key frame short of what the picture needs at the paint-over quality comes
@@ -470,6 +497,11 @@ impl Device {
         } else {
             Hardware::Vaapi
         }
+    }
+
+    /// Whether the device encodes on AMD's VCN, through Mesa's radeonsi.
+    fn vcn(&self) -> bool {
+        self.vendor.contains("radeonsi") && !self.vce
     }
 
     /// Whether an H.264 picture of `entrypoint` is left as one slice (`SLICES`): on AMD's VCE,
@@ -1187,8 +1219,12 @@ pub struct VaapiEncoder {
     last_bytes: Option<usize>,
     /// The rate the next frame is coded at, a cleanup frame's (`cap`), where it differs from the session's.
     cleanup_bps: Option<u32>,
-    /// The rate the driver was last told, by a sequence or a cleanup frame.
+    /// The rate the driver last coded a frame at, told by a sequence or a cleanup frame, and the
+    /// frames coded at it since and their bytes (`settled`). A key frame at the same rate leaves the
+    /// rate control where it is.
     sent_bps: u32,
+    sent_frames: u32,
+    sent_bytes: usize,
     /// The quality index of the average quantizer the driver reported for it.
     last_quality: Option<u32>,
     /// Whether the next frame is measured, the last measurement (`last_psnr`), and whether
@@ -1534,6 +1570,8 @@ impl VaapiEncoder {
             last_bytes: None,
             cleanup_bps: None,
             sent_bps: 0,
+            sent_frames: 0,
+            sent_bytes: 0,
             last_quality: None,
             measure: false,
             last_psnr: None,
@@ -2003,6 +2041,9 @@ impl VaapiEncoder {
                 color,
             )?,
         }
+        if !target_only {
+            (self.sent_frames, self.sent_bytes) = (0, 0);
+        }
         if !target_only || self.arm.level() > self.declared_level {
             self.sequence_start = true;
         }
@@ -2157,6 +2198,37 @@ impl VaapiEncoder {
                 self.negotiated.width,
                 self.negotiated.height,
             )
+    }
+
+    /// Whether VCN's rate control has settled at the rate it was last told (`SETTLE_FRAMES`) and has
+    /// made up for what it took over it (`SETTLED_SHARE`), but for `over` frames' worth.
+    fn settled(&self, over: f64) -> bool {
+        let budget = f64::from(self.sent_bps) / 8.0 / self.negotiated.fps.fps().max(1.0);
+        let held = f64::from(self.sent_frames) + over;
+        self.sent_frames >= SETTLE_FRAMES && self.sent_bytes as f64 <= SETTLED_SHARE * budget * held
+    }
+
+    /// The least rate a still screen's cleanup is coded at through the rate control
+    /// (`FrameEncoder::fine`): at a constant rate on AMD's VCN, `FINE_H264_BITS_PER_PIXEL` or HEVC's.
+    /// VCE's goes at the path's, as it was measured (`REFINE_BITS_PER_PIXEL`).
+    pub fn fine(&self) -> Option<super::FineRate> {
+        let share = match self.arm {
+            Arm::H264(_) => FINE_H264_BITS_PER_PIXEL,
+            Arm::H265(_) => FINE_H265_BITS_PER_PIXEL,
+            _ => return None,
+        };
+        if !(self.rate.cbr && self.device.vcn()) {
+            return None;
+        }
+        let n = &self.negotiated;
+        let pixels = f64::from(n.width) * f64::from(n.height);
+        let settled = self.settled(SETTLED_OVER_FRAMES);
+        Some(super::FineRate {
+            kbps: (share * pixels * n.fps.fps() / 1000.0) as i32,
+            // A cleanup's comes from the bytes of its cap, a few bits off.
+            settled_kbps: settled.then(|| (self.sent_bps.saturating_add(500) / 1000) as i32),
+            repaying: settled && !self.settled(0.0),
+        })
     }
 
     /// Whether a still screen's cleanup frame is coded at the rate its cap runs at (`cap`): at
@@ -2929,15 +3001,14 @@ impl VaapiEncoder {
             );
             bps = (bits * fps).min(f64::from(u32::MAX)) as u32;
         }
+        let told = key || (self.rate.cbr && bps != self.sent_bps);
         if key {
             self.arm.sequence(&self.negotiated, &mut out);
             self.declared_level = self.arm.level();
-            self.rate_control_at(&mut out, bps, false);
-            self.sent_bps = bps;
-        } else if self.rate.cbr && bps != self.sent_bps {
+        }
+        if told {
             // radeonsi's VCE takes a new target with a picture, no new sequence.
-            self.rate_control_at(&mut out, bps, true);
-            self.sent_bps = bps;
+            self.rate_control_at(&mut out, bps, !key);
         }
         self.arm.picture(&self.negotiated, &frame, &mut out)?;
         let refinement = self.refinement.take().filter(|_| !key && held_qp.is_none());
@@ -2951,6 +3022,11 @@ impl VaapiEncoder {
         };
         let mut output = vec![0; header_len];
         self.issue(&out, &mut output)?;
+        if told && bps != self.sent_bps {
+            (self.sent_bps, self.sent_frames, self.sent_bytes) = (bps, 0, 0);
+        }
+        self.sent_frames = self.sent_frames.saturating_add(1);
+        self.sent_bytes = self.sent_bytes.saturating_add(output.len() - header_len);
         if std::mem::take(&mut self.measure) {
             self.last_psnr = self.picture_psnr(recon);
             self.measures = self.last_psnr.is_some();

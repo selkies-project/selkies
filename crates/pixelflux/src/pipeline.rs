@@ -18,7 +18,7 @@ use crate::encoders::software::{
     EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
     invalidate_reference, release_input, stripes_held_still, stripes_in_burst,
 };
-use crate::encoders::{self, Codec, FrameEncoder, FrameSource};
+use crate::encoders::{self, Codec, FineRate, FrameEncoder, FrameSource};
 use crate::geometry::{Physical, Rectangle};
 use std::sync::Arc;
 
@@ -100,6 +100,11 @@ pub(crate) const EMPTY_S: f64 = 3.0;
 /// still screen at 36 and finer, x265's padded frames again of one size while it refines.
 const SAME_FRAME_SHARE: f64 = 0.125;
 const SAME_FRAME_QUALITY: u32 = 45;
+
+/// `SAME_FRAME_SHARE` for AMD's VCN (`EncoderQuality::fine`), which says no quantizer: it pads the
+/// frames of a still screen it is done with, most of them within 3 % of each other, and those it
+/// still refines one in at a low frame rate can be as close as 6.5 %.
+const SAME_FINE_FRAME_SHARE: f64 = 0.05;
 
 /// The same for a session that holds no quantizer but says the one it codes at or measures its
 /// pictures, which has no refresh to fall back to and ends its cleanup at the paint-over
@@ -521,6 +526,8 @@ pub struct EncoderQuality {
     /// Whether its cleanup through the rate control ends on a key frame held at the paint-over
     /// quantizer (`FrameEncoder::ends_cleanup_on_key`).
     pub ends_on_key: bool,
+    /// The least rate its cleanup through the rate control is coded at (`FrameEncoder::fine`).
+    pub fine: Option<FineRate>,
 }
 
 impl EncoderQuality {
@@ -540,6 +547,7 @@ impl EncoderQuality {
             follows_cap: encoder.follows_cap(),
             finer: encoder.reach_finer(),
             ends_on_key: encoder.ends_cleanup_on_key(),
+            fine: encoder.fine(),
         }
     }
 
@@ -605,6 +613,16 @@ const CLEANUP_RATE_MAX: i32 = 4;
 /// the session's rate: on one thread its 1080p frames still take under 23 ms to code.
 const COARSE_RATE_MAX: i32 = 16;
 
+/// What AMD's VCN has to code for a page of text to come to 45 dB, in frames of the finest rate
+/// (`EncoderQuality::fine`): 10 to 13 bits a pixel in H.264 and 3 to 4 in HEVC, whatever the size,
+/// the rate and the frame rate. A low rate takes longer for it than `CONVERGE_S`.
+const FINE_FRAMES: f64 = 45.0;
+
+/// The share of the finest rate (`EncoderQuality::fine`) from which a cleanup is done with its first
+/// small frames: AMD's VCN has taken a page of text to 44 dB by then. Once it has settled it would go
+/// on at a budget a frame, 20 s of all the path carries for 3 dB more.
+const DONE_SHARE: f64 = 0.6;
+
 /// The time a first pass that has more than the session's rate takes to cover the picture
 /// (`coarse_steps`), no coarser than that asks. 720p text at 2 Mbit/s over a path of 43 is at 47 dB
 /// 0.75 s after it stops, 31 where the pass keeps to `CLEANUP_RATE_MAX` and its coarsest; half the
@@ -646,6 +664,50 @@ pub fn cleanup_rate(settings: &CaptureSettings) -> i32 {
     settings
         .video_link_kbps
         .clamp(rate, rate.saturating_mul(CLEANUP_RATE_MAX))
+}
+
+/// The least rate (kbps) a cleanup's frames through `encoder`'s rate control are coded at
+/// (`EncoderQuality::fine`), each waited out at what the path carries (`coded_rate`): none where the
+/// rate control has settled at the cleanup's rate and refines a picture there
+/// (`EncoderQuality::ends_on_key`), and none in turbo, which sends every frame and waits none out.
+fn coded_finer(settings: &CaptureSettings, encoder: EncoderQuality) -> Option<i32> {
+    let fine = encoder.fine.filter(|_| !settings.video_streaming_mode)?;
+    let settled = fine.settled_kbps == Some(cleanup_rate(settings));
+    (encoder.ends_on_key || !settled).then_some(fine.kbps)
+}
+
+/// Whether the small frames of a cleanup coded finer (`coded_finer`) say nothing of the picture yet:
+/// under `DONE_SHARE` of the finest rate they leave it short of what the rate control makes of it
+/// once it has settled there.
+fn settling(settings: &CaptureSettings, encoder: EncoderQuality) -> bool {
+    let rate = f64::from(coded_rate(settings, encoder));
+    coded_finer(settings, encoder).is_some_and(|fine| rate < DONE_SHARE * f64::from(fine))
+        && encoder.fine.is_some_and(|fine| fine.settled_kbps.is_none())
+}
+
+/// The rate (kbps) a cleanup's frames through the rate control are coded at: the cleanup's
+/// (`cleanup_rate`), or `encoder`'s least (`coded_finer`) where that is more, each frame then waited
+/// out at the cleanup's rate (`StripeState::cleanup_debt`) and no longer than `CLEANUP_FRAME_S` of
+/// it.
+fn coded_rate(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
+    let rate = cleanup_rate(settings);
+    let most = f64::from(rate) * CLEANUP_FRAME_S * settings.target_fps.max(1.0);
+    coded_finer(settings, encoder).map_or(rate, |fine| rate.max(fine.min(most as i32)))
+}
+
+/// Whether a cleanup through `encoder`'s rate control ends on a key frame held at the paint-over
+/// quantizer (`EncoderQuality::ends_on_key`): not where its frames are coded finer (`coded_finer`),
+/// which refines the picture at any rate.
+fn ends_on_key(settings: &CaptureSettings, encoder: EncoderQuality) -> bool {
+    encoder.ends_on_key && coded_finer(settings, encoder).is_none()
+}
+
+/// The bytes a cleanup's frame through the rate control may come to: `cleanup_cap`, or
+/// `CLEANUP_FRAME_S` of the rate it is coded at (`coded_rate`), which is the rate an encoder that
+/// follows its cap takes (`FrameEncoder::follows_cap`).
+fn coded_cap(settings: &CaptureSettings, encoder: EncoderQuality) -> usize {
+    let bytes = f64::from(coded_rate(settings, encoder)) * 125.0 * CLEANUP_FRAME_S;
+    cleanup_cap(settings).max(bytes as usize)
 }
 
 /// The rate (kbps) the first pass of a sweep of two is paced to: what the path carries, as
@@ -724,12 +786,20 @@ pub fn refine_frames(settings: &CaptureSettings) -> i32 {
     (REFINE_S * settings.target_fps.max(1.0)).round() as i32
 }
 
-/// `converge_frames` for the session `encoder` describes (`REFINE_S`).
+/// `converge_frames` for the session `encoder` describes (`REFINE_S`), on AMD's VCN at least as many
+/// as `FINE_FRAMES` take at the cleanup's rate, or `refine_frames` where its frames are coded finer
+/// than the path carries (`coded_finer`): they come out small once the picture is done, and at
+/// 500 kbit/s a page of text at 720p takes 20 s to be.
 pub fn cleanup_frames(settings: &CaptureSettings, encoder: EncoderQuality) -> i32 {
-    if encoder.holds || (encoder.last.is_none() && !encoder.measures) {
-        converge_frames(settings)
+    let silent = encoder.last.is_none() && !encoder.measures;
+    let longest = refine_frames(settings);
+    if encoder.holds || (silent && coded_finer(settings, encoder).is_none()) {
+        let least = encoder.fine.map_or(0.0, |fine| {
+            FINE_FRAMES * f64::from(fine.kbps) / f64::from(cleanup_rate(settings))
+        });
+        converge_frames(settings).max(least as i32).min(longest)
     } else {
-        refine_frames(settings)
+        longest
     }
 }
 
@@ -1250,8 +1320,11 @@ fn refresh_quality(settings: &CaptureSettings, encoder: EncoderQuality, spent: f
 ///    refine the picture at all (`EncoderQuality::ends_on_key`: radeonsi at a frame budget
 ///    of a few hundredths of a bit a pixel), a key frame held at the paint-over quantizer, with
 ///    a budget of its own, ends it after a large change and a longer stillness, as the key-frame
-///    cleanup of a session that holds its frames does. A fixed burst left such a screen where
-///    the motion did (19 to 27 dB at
+///    cleanup of a session that holds its frames does. Where it refines the picture only as far as
+///    its target goes (`EncoderQuality::fine`: AMD's VCN), the frames are coded at a finer one
+///    than the path carries, waited out at the path's (`coded_finer`), and no key frame follows
+///    them; where the path holds that rate down, small frames end it only once the rate control
+///    has settled (`settling`). A fixed burst left such a screen where the motion did (19 to 27 dB at
 ///    2 Mbit/s at 1080p on iHD, x265, and SVT-AV1, each frame within its budget), and a
 ///    reported quantizer alone ends it early or never: iHD's H.264 average reads 26 through
 ///    a refinement from 23 to 50 dB. That cleanup then counts as settled
@@ -1322,7 +1395,7 @@ pub fn decide_hw_fullframe(
                 settings.paint_over_trigger(),
                 refresh_start(settings.paint_over_trigger(), true),
                 paint_over_improves(settings, encoder),
-                encoder.ends_on_key,
+                ends_on_key(settings, encoder),
             ))
         && !cleanup_room(settings, encoder.bytes.unwrap_or(0))
     {
@@ -1375,7 +1448,7 @@ fn decide_constant_rate(
         refresh_start(settings.paint_over_trigger(), converges),
         improves,
         true,
-        (holds && encoder.keys) || (converges && encoder.ends_on_key),
+        (holds && encoder.keys) || (converges && ends_on_key(settings, encoder)),
         damage,
     );
     let refresh_qp = held_refresh_quality(settings, encoder);
@@ -1501,7 +1574,7 @@ fn decide_constant_rate(
             }
         }
         if converges && (cleanup != Cleanup::None || rerun) && !d.force_idr {
-            d.cap = Some(cleanup_cap(settings));
+            d.cap = Some(coded_cap(settings, encoder));
             st.cleanup_paced = true;
         }
         if converges && (cleanup != Cleanup::None || rerun || (burst > 0 && recovery_idr)) {
@@ -1724,7 +1797,7 @@ fn decide_constant_rate(
     // A frame coded at the cleanup's rate is measured against that rate's budget.
     let budget = frame_budget(
         if encoder.follows_cap {
-            cleanup_rate(settings)
+            coded_rate(settings, encoder)
         } else {
             settings.video_bitrate_kbps
         },
@@ -1755,11 +1828,16 @@ fn decide_constant_rate(
     // A rate control repays a frame it coded far over the target with ones under it at its
     // coarsest, which say nothing of where it stops refining: kvazaar's at 60 fps 0.5 Mbit/s
     // spends 59 budgets on the frame after a scroll and then holds quantizer 51 for a second. One
-    // whose coarsest stays over the target is not repaying.
+    // whose coarsest stays over the target is not repaying. One that has yet to settle is waited for
+    // as well, and so are the empty frames of one that refines on after them (`FineRate::repaying`): at
+    // 8 frames a second it can owe more of them than `STALL_TRIGGERS` leaves it.
     if converges && st.h264_burst_frames_remaining > 0 {
         st.rc_debt = (st.rc_debt + encoder.bytes.unwrap_or(0) as f64 - budget).max(0.0);
     }
-    let repaying = st.rc_debt > budget && encoder.bytes.is_some_and(|b| (b as f64) < budget);
+    let under = |share: f64| encoder.bytes.is_some_and(|b| (b as f64) < budget * share);
+    let waited = settling(settings, encoder)
+        || (encoder.fine.is_some_and(|fine| fine.repaying) && under(CONVERGED_SHARE));
+    let repaying = waited || (st.rc_debt > budget && under(1.0));
     if converges && st.h264_burst_frames_remaining > 0 {
         // The quantizer the rate control's frames come to the paint-over quality at.
         let reach_qp = paint_qp.saturating_sub(encoder.finer);
@@ -1803,8 +1881,12 @@ fn decide_constant_rate(
             d.measure = measure;
             let done = if encoder.measures { level } else { reached };
             let bytes = encoder.bytes.unwrap_or(0);
+            let share = encoder
+                .fine
+                .map_or(SAME_FRAME_SHARE, |_| SAME_FINE_FRAME_SHARE);
             st.same_frames = if bytes > 0
-                && bytes.abs_diff(st.rc_bytes) as f64 <= st.rc_bytes as f64 * SAME_FRAME_SHARE
+                && !waited
+                && bytes.abs_diff(st.rc_bytes) as f64 <= st.rc_bytes as f64 * share
             {
                 st.same_frames.saturating_add(1)
             } else {
@@ -1848,7 +1930,7 @@ fn decide_constant_rate(
             }
         }
         if converges {
-            d.cap = Some(cleanup_cap(settings));
+            d.cap = Some(coded_cap(settings, encoder));
             st.cleanup_paced = true;
         }
         return d;
@@ -3165,6 +3247,7 @@ mod tests {
         follows_cap: false,
         finer: 0,
         ends_on_key: false,
+        fine: None,
     };
 
     /// A settings block for the hardware full-frame policy: a constant rate, whose cleanup holds
@@ -3323,6 +3406,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         for i in 0..3u16 {
@@ -3610,6 +3694,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let converged = EncoderQuality {
             last: Some(8),
@@ -3625,6 +3710,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let window = 1 + 6 * trigger;
         let mut st = StripeState::default();
@@ -3661,7 +3747,11 @@ mod tests {
         let s = hw_settings();
         let budget = frame_budget(s.video_bitrate_kbps, s.target_fps) as usize;
         let paint = s.video_paintover_crf as u32;
-        let encoder = |ends_on_key: bool| EncoderQuality {
+        let turbo = CaptureSettings {
+            video_streaming_mode: true,
+            ..hw_settings()
+        };
+        let encoder = |ends_on_key: bool, fine: Option<FineRate>| EncoderQuality {
             last: None,
             bytes: Some(budget / 2),
             holds: false,
@@ -3675,33 +3765,34 @@ mod tests {
             follows_cap: true,
             finer: 0,
             ends_on_key,
+            fine,
         };
-        let run = |ends_on_key: bool| {
+        let run = |s: &CaptureSettings, ends_on_key: bool, fine: Option<FineRate>| {
             let mut st = StripeState::default();
             decide_hw_fullframe(
                 &mut st,
-                &s,
+                s,
                 0,
                 Damage::Area(1.0),
                 false,
                 false,
-                encoder(true),
+                encoder(true, fine),
             );
             (1..400u16)
                 .map(|i| {
                     decide_hw_fullframe(
                         &mut st,
-                        &s,
+                        s,
                         i,
                         Damage::None,
                         false,
                         false,
-                        encoder(ends_on_key),
+                        encoder(ends_on_key, fine),
                     )
                 })
                 .collect::<Vec<_>>()
         };
-        let keyed = run(true);
+        let keyed = run(&s, true, None);
         let key = keyed.iter().position(|d| d.force_idr).expect("a key frame");
         let trigger = s.paint_over_trigger() as usize;
         assert!(
@@ -3711,7 +3802,15 @@ mod tests {
         assert_eq!(keyed[key].hold_qp, Some(paint));
         assert!(keyed[..key].iter().all(|d| d.send && d.hold_qp.is_none()));
         assert!(keyed[key + 1..].iter().all(|d| !d.send), "nothing after it");
-        assert!(run(false).iter().all(|d| !d.force_idr));
+        assert!(run(&s, false, None).iter().all(|d| !d.force_idr));
+        // Frames coded finer than the path carries refine the picture at any rate. Turbo has none.
+        let fine = Some(FineRate {
+            kbps: 12_000,
+            settled_kbps: None,
+            repaying: false,
+        });
+        assert!(run(&s, true, fine).iter().all(|d| !d.force_idr));
+        assert!(run(&turbo, true, fine).iter().any(|d| d.force_idr));
     }
 
     /// A rate control whose frames need a quantizer finer than the paint-over one to come to its
@@ -3736,6 +3835,7 @@ mod tests {
             follows_cap: false,
             finer: 6,
             ends_on_key: false,
+            fine: None,
         };
         let trigger = s.paint_over_trigger_frames as u16;
         let paint = s.video_paintover_crf as u32;
@@ -3790,6 +3890,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let trigger = s.paint_over_trigger_frames as u16;
         let past = 13 * trigger;
@@ -3908,6 +4009,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let trigger = s.paint_over_trigger_frames;
         let mut st = StripeState::default();
@@ -3957,6 +4059,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         let mut frame = 0u16;
@@ -4164,6 +4267,7 @@ mod tests {
                 follows_cap: true,
                 finer: 0,
                 ends_on_key: s.video_bitrate_kbps < 4000,
+                fine: None,
             };
             (0..frames)
                 .map(|_| {
@@ -4211,6 +4315,7 @@ mod tests {
             follows_cap: true,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         }
     }
 
@@ -4413,6 +4518,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, crawling);
@@ -4465,6 +4571,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, pinned);
@@ -4517,6 +4624,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let refresh = |report: fn(u16) -> ReferenceReport| {
             let mut st = StripeState::default();
@@ -4561,6 +4669,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, pinned);
@@ -4624,6 +4733,7 @@ mod tests {
                 follows_cap: false,
                 finer: 0,
                 ends_on_key: false,
+                fine: None,
             };
             let mut st = StripeState::default();
             decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, encoder);
@@ -4670,6 +4780,7 @@ mod tests {
                 follows_cap,
                 finer: 0,
                 ends_on_key: false,
+                fine: None,
             };
             let mut st = StripeState::default();
             decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, encoder);
@@ -4684,6 +4795,111 @@ mod tests {
             session < 10 && cleanup > 60,
             "{session} frames judged by the session's budget, {cleanup} by the cleanup's"
         );
+    }
+
+    /// A rate control that refines a still picture no further than its target goes
+    /// (`EncoderQuality::fine`) codes the cleanup at a finer rate than the path's. Its frames wait for
+    /// each other, so that the cleanup takes no more of the path, and it ends as they come out small,
+    /// however long that takes on a slow one. A path that carries more has the cleanup at its own
+    /// rate, one so slow that a frame would hold it up for longer than `CLEANUP_FRAME_S` at what that
+    /// time carries. Where that is under `DONE_SHARE` of the finer rate, the small frames of a rate
+    /// control that has yet to settle end nothing, and it refines on once it has. One settled at the
+    /// cleanup's rate goes on at it where that refines a picture, and so does Turbo, which sends every
+    /// frame.
+    #[test]
+    fn a_cleanup_coded_past_the_paths_rate_waits_between_its_frames() {
+        const RATE: i32 = 4000;
+        const FINE: i32 = 12_000;
+        let most = |rate: i32| (f64::from(rate) * CLEANUP_FRAME_S * 60.0) as i32;
+        for (rate, link, turbo, settled, coarse, path, coded) in [
+            (RATE, 0, false, None, false, RATE, FINE),
+            (RATE, 0, false, Some(RATE), false, RATE, RATE),
+            (RATE, 0, false, Some(RATE), true, RATE, FINE),
+            (RATE, 6000, false, Some(RATE), false, 6000, FINE),
+            (RATE, 100_000, false, None, false, 4 * RATE, 4 * RATE),
+            (500, 0, false, None, true, 500, most(500)),
+            (800, 0, false, None, true, 800, most(800)),
+            (RATE, 0, true, None, false, RATE, RATE),
+            (RATE, 6000, true, None, false, 6000, 6000),
+        ] {
+            let plain = turbo || (settled == Some(path) && !coarse);
+            let at = format!("{path} kbit/s, turbo {turbo}, settled at {settled:?}");
+            let s = CaptureSettings {
+                video_bitrate_kbps: rate,
+                video_link_kbps: link,
+                video_streaming_mode: turbo,
+                ..hw_settings()
+            };
+            let mut encoder = EncoderQuality {
+                last: None,
+                bytes: Some(frame_budget(rate, s.target_fps) as usize),
+                holds: false,
+                reopens: false,
+                keys: true,
+                band: None,
+                coarse_pass: 0,
+                measures: false,
+                psnr: None,
+                refit: None,
+                follows_cap: true,
+                finer: 0,
+                ends_on_key: coarse,
+                fine: Some(FineRate {
+                    kbps: FINE,
+                    settled_kbps: settled,
+                    repaying: false,
+                }),
+            };
+            let longest = if plain { CONVERGE_S } else { REFINE_S };
+            let frames = f64::from(cleanup_frames(&s, encoder));
+            assert_eq!(frames, longest * s.target_fps, "{at}");
+            let mut st = StripeState::default();
+            let mut frame = 0u16;
+            // The bytes of a run of still frames where each coded one comes to `size`.
+            let mut still = |encoder: &mut EncoderQuality, frames: usize, size: usize| {
+                (0..frames)
+                    .map(|_| {
+                        let damage = if frame == 0 {
+                            Damage::Area(1.0)
+                        } else {
+                            Damage::None
+                        };
+                        let d =
+                            decide_hw_fullframe(&mut st, &s, frame, damage, false, false, *encoder);
+                        frame += 1;
+                        if let Some(cap) = d.cap {
+                            let kbps = cap as f64 / 125.0 / CLEANUP_FRAME_S;
+                            assert_eq!(kbps.round() as i32, coded, "{at}");
+                        }
+                        if d.send {
+                            encoder.bytes = Some(size);
+                        }
+                        usize::from(d.send) * size
+                    })
+                    .sum::<usize>()
+            };
+            let size = frame_budget(coded, s.target_fps) as usize;
+            still(&mut encoder, 10, size);
+            let second = still(&mut encoder, 60, size) as f64;
+            let carried = f64::from(path) * 125.0;
+            assert!(
+                (second - carried).abs() <= size as f64,
+                "{second} bytes in a second over {at}"
+            );
+            let goes_on = turbo || rate == 500;
+            still(&mut encoder, 300, size / 16);
+            let sent = still(&mut encoder, 60, size / 16) > 0;
+            assert_eq!(sent, goes_on, "after small frames, {at}");
+            encoder.fine = encoder.fine.map(|fine| FineRate {
+                settled_kbps: Some(coded),
+                ..fine
+            });
+            let sent = still(&mut encoder, 60, size) > size;
+            assert_eq!(sent, goes_on, "refining once settled, {at}");
+            still(&mut encoder, 60, size / 16);
+            let sent = still(&mut encoder, 60, size / 16) > 0;
+            assert_eq!(sent, turbo, "done, {at}");
+        }
     }
 
     /// A key frame asked for on a clean still screen comes out at the coarsest quantizer, and the
@@ -4716,6 +4932,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState {
             paint_over_sent: true,
@@ -4794,6 +5011,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, crawling);
@@ -4848,6 +5066,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         let mut last = quality(budget * 60.0, 35);
@@ -4890,6 +5109,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, idle);
@@ -4934,6 +5154,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, idle(0));
@@ -5005,6 +5226,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, over(0));
@@ -5062,6 +5284,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, rc(0, None));
@@ -5118,6 +5341,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         let moving = decide_hw_fullframe(
@@ -5229,6 +5453,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, vp8);
@@ -5257,6 +5482,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, vp8(0));
@@ -5546,6 +5772,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let refresh = held_refresh_quality(&s, idle(0));
         let mut st = StripeState::default();
@@ -5603,6 +5830,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let floor = (3.0 * budget) as usize;
         let mut st = StripeState::default();
@@ -5661,6 +5889,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, level);
@@ -5675,6 +5904,84 @@ mod tests {
             "{sent} frames, not the {} of REFINE_S",
             (REFINE_S * s.target_fps) as usize
         );
+    }
+
+    /// AMD's VCN says no quantizer and has settled at the cleanup's rate. At a low frame rate it
+    /// refines a still screen in frames of nearly one size, which end nothing, for as long as a page
+    /// of text takes at the rate (`FINE_FRAMES`), nor do the empty ones it first makes up in for what
+    /// it took over its target (`FineRate::repaying`). The frames it pads once it is done end the
+    /// cleanup after `EMPTY_S`, as VCE's do that are further apart (`SAME_FRAME_SHARE`).
+    #[test]
+    fn a_cleanup_lasts_as_long_as_vcn_refines_at_any_frame_rate() {
+        /// Each frame's share of the budget, and whether the rate control makes up for others. The
+        /// second number is of the frames of one size that end a cleanup.
+        type Coded = fn(u16, u16) -> (f64, bool);
+        let nearly: Coded = |i, _| (1.0 - 0.07 * f64::from(i % 2), false);
+        let padded: Coded = |i, _| (1.0 - 0.03 * f64::from(i % 2), false);
+        // The last empty one has made up for it, and is what the next frame is decided on.
+        let paused: Coded = |i, run| match i {
+            40.. if i <= 40 + run => (0.01, i < 40 + run),
+            _ => (1.0 - 0.07 * f64::from(i % 2), false),
+        };
+        for fps in [5.0, 8.0, 15.0, 30.0, 60.0] {
+            // The seconds a page of 720p takes, whose finest rate is 276 kbps for a frame a second.
+            for (rate, whole) in [
+                (4000, CONVERGE_S),
+                (1000, 12.42),
+                (500, 24.84),
+                (300, REFINE_S),
+            ] {
+                let s = CaptureSettings {
+                    video_bitrate_kbps: rate,
+                    target_fps: fps,
+                    ..hw_settings()
+                };
+                let vcn = Some(FineRate {
+                    kbps: (276.0 * fps) as i32,
+                    settled_kbps: Some(rate),
+                    repaying: false,
+                });
+                for (what, fine, coded, seconds) in [
+                    ("nearly of one size", vcn, nearly, whole),
+                    ("with empty ones between", vcn, paused, whole),
+                    ("padded", vcn, padded, EMPTY_S),
+                    ("VCE's", None, nearly, EMPTY_S),
+                ] {
+                    let mut st = StripeState::default();
+                    let mut encoder = EncoderQuality {
+                        last: None,
+                        bytes: None,
+                        holds: false,
+                        reopens: false,
+                        keys: true,
+                        band: None,
+                        coarse_pass: 0,
+                        measures: false,
+                        psnr: None,
+                        refit: None,
+                        follows_cap: true,
+                        finer: 0,
+                        ends_on_key: false,
+                        fine,
+                    };
+                    decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, encoder);
+                    let sent = (1..=2400u16)
+                        .filter(|&i| {
+                            let (share, repaying) = coded(i, (EMPTY_S * fps) as u16);
+                            encoder.bytes = Some((share * frame_budget(rate, fps)) as usize);
+                            encoder.fine = fine.map(|fine| FineRate { repaying, ..fine });
+                            decide_hw_fullframe(&mut st, &s, i, Damage::None, false, false, encoder)
+                                .send
+                        })
+                        .count() as f64;
+                    let frames = (seconds * fps).floor();
+                    assert!(
+                        (frames..=frames + 4.0).contains(&sent),
+                        "{sent} frames of {frames} at {fps} fps and {rate} kbps, {what}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -5695,6 +6002,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, idle);
@@ -5746,6 +6054,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let clean = EncoderQuality {
             last: Some(8),
@@ -5761,6 +6070,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         assert!(
@@ -5811,6 +6121,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let coarse = EncoderQuality {
             last: Some(40),
@@ -5826,6 +6137,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         let mut frame = 0u16;
@@ -6025,6 +6337,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         decide_hw_fullframe(&mut st, &cbr, 1, Damage::Area(1.0), false, false, coarse);
@@ -6114,6 +6427,7 @@ mod tests {
                         follows_cap: false,
                         finer: 0,
                         ends_on_key: false,
+                        fine: None,
                     },
                 );
                 if i > 0 && d.send {
@@ -6217,6 +6531,7 @@ mod tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         let mut st = StripeState::default();
         for i in 0..3u16 {
@@ -7289,6 +7604,7 @@ mod tests {
                     follows_cap: false,
                     finer: 0,
                     ends_on_key: false,
+                    fine: None,
                 },
             )
         };
@@ -7549,6 +7865,7 @@ mod refresh_tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         for (bound, cbr, clean) in [
             (true, false, false),
@@ -7655,6 +7972,7 @@ mod refresh_tests {
             follows_cap: false,
             finer: 0,
             ends_on_key: false,
+            fine: None,
         };
         refinement_coded(
             &mut st,
