@@ -44,6 +44,8 @@ use crate::quarantine;
 use crate::server::{self, RunHooks};
 use crate::settings::{self, Settings};
 
+use super::bundle::{self, Bundle};
+
 /// QEMU flags that take a single value (`--flag VALUE` or `--flag=VALUE`).
 const QEMU_VALUE_FLAGS: &[&str] = &[
     "dbus-addr",
@@ -474,6 +476,15 @@ fn run_integrated(
     if explicit_runtime_dir {
         // SAFETY: called single-threaded before creating the Tokio runtime.
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", runtime_dir) };
+    }
+    if let Some(xkb) = Bundle::locate().and_then(|bundle| {
+        bundle.xkb_fallback(
+            bundle::host_xkb(),
+            std::env::var_os(bundle::XKB_VAR).is_some(),
+        )
+    }) {
+        // SAFETY: called single-threaded before creating the Tokio runtime.
+        unsafe { std::env::set_var(bundle::XKB_VAR, xkb) };
     }
 
     // Validate user-supplied server configuration before waiting on QEMU or bringing up the
