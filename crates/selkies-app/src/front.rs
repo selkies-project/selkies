@@ -2983,10 +2983,13 @@ impl FrontController {
             AuthConfig::Basic { username, .. } => username.as_str(),
             _ => "",
         };
+        let is_its_form = self.typed_is(&tried.endpoint);
         let state = &mut self.ui.state;
+        if !is_its_form {
+            state.set_text("host:id", "");
+            state.set_text("host:name", "");
+        }
         for (field, text) in [
-            ("host:id", ""),
-            ("host:name", ""),
             ("host:url", tried.endpoint.as_str()),
             ("host:user", user),
             ("host:password", ""),
@@ -6891,6 +6894,8 @@ mod tests {
         };
 
         front.session = Some(session(&login("wrong")));
+        front.ui.state.set_text("host:url", "host.example:3001");
+        front.ui.state.set_text("host:name", "Workshop");
         let err = ClientCoreError::Auth("401".to_owned());
         let failure = Unopened::new(&err, PLACE, &login("wrong"));
         front.apply_session_update(SessionUpdate::ConnectionFailed(failure));
@@ -6898,6 +6903,7 @@ mod tests {
         let state = &front.ui.state;
         assert!(state.toasts[0].message.contains(PLACE));
         assert_eq!(state.text("host:url"), PLACE);
+        assert_eq!(state.text("host:name"), "Workshop");
         assert_eq!(state.text("host:user"), "ann");
         assert_eq!(state.text("host:password"), "");
         let field = state.editing.as_ref().map(|field| field.id.as_str());
