@@ -227,7 +227,7 @@ QEMU needs its usbredir support, a package of its own on some distributions
 another name, so other USB redirection is left alone.
 
 The camera is plugged in once Selkies has its virtual webcam: when the camera is
-first turned on in the side menu, or from the start with
+first turned on in the side menu, or as the first page opens with
 `SELKIES_WEBCAM_ON_START=demand`, where the browser is asked for its camera only
 while an application in the guest reads it. It has one size and rate, those of
 `SELKIES_WEBCAM_WIDTH` and `SELKIES_WEBCAM_HEIGHT` (1280x720), and whatever the
@@ -309,6 +309,11 @@ qemu-system-x86_64 \
   -chardev dbus,id=vdagent,name=com.redhat.spice.0 \
   -device virtserialport,chardev=vdagent,name=com.redhat.spice.0
 ```
+
+For a Linux guest, `-device virtio-tablet-pci` in place of `usb-tablet` is a
+little quicker: Linux lets the USB one sleep after two seconds without a move,
+and it takes up to 100 ms to wake. With libvirt it is
+`<input type='tablet' bus='virtio'/>`.
 
 On a host with a GPU, `-device virtio-vga-gl` with
 `-display dbus,p2p=yes,gl=on,audiodev=guest-audio` gives the guest 3D graphics

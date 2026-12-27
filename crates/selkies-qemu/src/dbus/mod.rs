@@ -21,6 +21,7 @@ pub mod auth;
 pub mod chardev;
 pub mod clipboard;
 pub mod display;
+mod tablet;
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -50,6 +51,7 @@ use crate::{qmp, usbredir};
 use audio::{AudioInListener, AudioOut, AudioOutListener, Microphone};
 use clipboard::{ClipboardBridge, GUEST_SETTLE};
 use display::{ConsoleState, DisplayListener, Dmabuf2Listener, LISTENER_PATH, MapListener};
+use tablet::Tablet;
 
 /// QEMU's VM object path.
 pub const VM_PATH: &str = "/org/qemu/Display1/VM";
@@ -996,6 +998,7 @@ struct InputDriver {
     /// Owning console slot by pressed QEMU mouse button index.
     buttons: HashMap<u32, u32>,
     last_absolute: [(u32, u32); 2],
+    tablet: Tablet,
     /// The console the last position was on.
     pointed: usize,
     last_surface_pointer: [Option<(f64, f64)>; 2],
@@ -1029,6 +1032,7 @@ impl InputDriver {
             caps_wanted: false,
             buttons: HashMap::new(),
             last_absolute: [(0, 0); 2],
+            tablet: Tablet::default(),
             pointed: 0,
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
@@ -1173,6 +1177,7 @@ impl InputDriver {
                     self.point(0);
                     return Ok(());
                 }
+                self.tablet.button(Instant::now());
                 let method = if pressed { "Press" } else { "Release" };
                 call_noreply(
                     &self.control,
@@ -1434,12 +1439,18 @@ impl InputDriver {
     }
 
     async fn set_absolute(&mut self, console: u32, x: u32, y: u32) -> Result<(), String> {
+        let before = self.last_absolute[self.pointed];
         if let Some(slot) = console_slot(console) {
             self.last_absolute[slot] = (x, y);
             self.pointed = slot;
         }
         if self.point(0) {
             return Ok(());
+        }
+        if before != (x, y)
+            && let Some(told) = self.tablet.moves(Instant::now())
+        {
+            sleep_until(told).await;
         }
         call_noreply(
             &self.control,

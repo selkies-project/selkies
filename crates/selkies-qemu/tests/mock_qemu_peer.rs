@@ -1861,6 +1861,65 @@ async fn a_guest_is_told_how_large_its_screen_is_and_how_fast() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drag_begins_where_the_button_was_pressed() {
+    let peer = MockPeer::start_with(PeerOptions {
+        consoles: vec![(0, "Graphic", true)],
+        with_audio: false,
+        with_clipboard: true,
+        leds: 0,
+        with_webcam: false,
+        agent: None,
+        with_ui_info: false,
+    });
+    let (to_wayland, _copied) = mpsc::channel(8);
+    let client = attach(&peer, to_wayland).await;
+    let (input, events) = mpsc::channel(8);
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(async move { client.run_input(events, stopped).await });
+    let at = |x| InputEvent::PointerAbsolute {
+        console: 0,
+        x: f64::from(x),
+        y: 7.0,
+        surface_width: 0,
+        surface_height: 0,
+        enter: false,
+        delta: None,
+    };
+    let absolute = |x| Observed::Absolute {
+        console: 0,
+        x,
+        y: 7,
+    };
+    let button = |pressed| Observed::Button {
+        console: 0,
+        button: 0,
+        pressed,
+    };
+    let press = |pressed| InputEvent::PointerButton {
+        console: 0,
+        linux_button: 0x110,
+        pressed,
+    };
+    // What the machine sees of `event`, and how long that took.
+    let seen = async |event| {
+        let sent = Instant::now();
+        input.send(event).await.unwrap();
+        (peer.next_input().await, sent.elapsed())
+    };
+    assert_eq!(seen(at(5)).await.0, absolute(5));
+    assert_eq!(seen(press(true)).await.0, button(true));
+    let (moved, waited) = seen(at(20)).await;
+    assert_eq!(moved, absolute(20));
+    let asleep = Duration::from_millis(80);
+    assert!(waited >= asleep, "a tablet that rested: {waited:?}");
+
+    assert_eq!(seen(press(false)).await.0, button(false));
+    let (moved, waited) = seen(at(30)).await;
+    assert_eq!(moved, absolute(30));
+    assert!(waited < asleep, "a tablet that is awake: {waited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_guest_is_told_of_the_size_its_screen_settles_at() {
     let peer = MockPeer::start(&[0]);
     let (to_wayland, _copied) = mpsc::channel(8);
