@@ -14,13 +14,13 @@
 
 ![Selkies streaming Blender, with its sidebar of settings and live statistics](https://raw.githubusercontent.com/selkies-project/selkies/main/docs/assets/screenshot.jpg)
 
-Selkies is an open-source low-latency high-performance Linux-native GPU/CPU-accelerated HTML5 remote desktop streaming platform, for self-hosting, containers, Kubernetes, or Cloud/HPC platforms, [started out first by Google engineers](https://web.archive.org/web/20210310083658/https://cloud.google.com/solutions/gpu-accelerated-streaming-using-webrtc), then open-sourced and developed by academic researchers, [LinuxServer.io](https://www.linuxserver.io), and community contributors. It streams over plain WebSockets by default, with WebRTC available as an opt-in transport.
+Selkies is an open-source low-latency high-performance Linux-native GPU/CPU-accelerated HTML5 remote desktop streaming platform, for self-hosting, containers, Kubernetes, or Cloud/HPC platforms, [started out first by Google engineers](https://web.archive.org/web/20210310083658/https://cloud.google.com/solutions/gpu-accelerated-streaming-using-webrtc), then open-sourced and developed by academic researchers, [LinuxServer.io](https://www.linuxserver.io), and community contributors. It streams over plain WebSockets by default, with WebTransport (experimental) and WebRTC as opt-in transports.
 
 Selkies is designed for researchers studying Agentic AI, Graphical AI, Robotics, Autonomous Driving, Drug Discovery technologies, SLURM supercomputer or HPC system administrators, Jupyter, Kubernetes, Docker®, Coder infrastructure administrators, and Linux cloud gaming enthusiasts.
 
 While designed for clustered or unprivileged containerized environments, Selkies can also be deployed in desktop computers, and any performance issue that would be problematic in cloud gaming platforms is also considered a bug.
 
-The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (text and images), low-latency zero-copy video rendering, automatic GPU selection, resilient keyboard, mouse, and gamepad input, and microphone, webcam, and MIDI device forwarding into the session.
+The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (text and images), low-latency zero-copy video rendering, automatic GPU selection, resilient keyboard, mouse, and gamepad input, and microphone, webcam, and MIDI device forwarding into the session. An experimental [native client](https://docs.selkies.io/main/client) opens the same server in a window of its own on Linux, Windows, and macOS.
 
 ## Quick Start
 
@@ -32,7 +32,7 @@ curl -fsSL https://docs.selkies.io/install.sh | sh
 
 It gives you a desktop of your own at <https://localhost:8080>, for this machine alone until you open it to others. Running it again upgrades. The [packages, the AppImage, and `pip install selkies`](https://docs.selkies.io/native) can be had by hand too.
 
-**Windows** 10 and 11 (experimental): open the `.msi` from the [releases](https://github.com/selkies-project/selkies/releases), whose newest pre-release has one, and follow it. The [Windows guide](https://docs.selkies.io/main/windows) has the rest.
+**Windows** 10 and 11 (experimental): open the `.msi` from the [releases](https://github.com/selkies-project/selkies/releases), of the newest release that has one or else of the newest pre-release, and follow it. The [Windows guide](https://docs.selkies.io/main/windows) has the rest.
 
 **A container**, with nothing to install:
 
@@ -46,8 +46,9 @@ Open <https://localhost:8080>, accept the container's self-signed certificate, a
 Other ways to run it:
 
 - `pip install selkies` (any Python 3) brings the server, with pixelflux and pcmflux linked in, and its web client, and `selkies session` then runs the desktop the host has installed, bringing up what it lacks for a session (a display and a sound server), which is how [Jupyter, Coder, and Open OnDemand](https://docs.selkies.io/platforms) start it.
-- [Native Install](https://docs.selkies.io/native) has the `.deb`, `.rpm`, `.apk`, and Arch packages, which attach Selkies to a display and sound server you run, and the AppImage, which installs nothing and starts a display and a sound server where none is running.
+- [Native Install](https://docs.selkies.io/native) has the `.deb`, `.rpm`, `.apk`, and Arch packages, and the AppImage and the single file, which install nothing. Each runs a desktop of its own, or streams a display and sound server you already run.
 - The [Base Container](https://docs.selkies.io/components/base-image) is the whole session without a desktop, the image to build your own `FROM`, and [`docker-selkies-egl-desktop`](https://github.com/selkies-project/docker-selkies-egl-desktop) and [`docker-selkies-glx-desktop`](https://github.com/selkies-project/docker-selkies-glx-desktop) are KDE Plasma desktops built on it.
+- [`selkies qemu`](https://github.com/selkies-project/selkies/tree/main/crates/selkies-qemu/README.md) streams a virtual machine of QEMU with nothing of Selkies in it, and [`--vnc-url`](https://docs.selkies.io/main/usage#another-machines-screen) the screen of a machine that has a VNC server.
 
 **[Read the Documentation](https://docs.selkies.io/) for the rest.** The [Settings Reference](https://docs.selkies.io/settings) lists every current setting. [Licensing](https://docs.selkies.io/licensing) inventories the third-party components of an installation, with their licenses and where the GPL pieces come from.
 

@@ -17,13 +17,13 @@ description: Open-Source Low-Latency Accelerated Linux WebSocket, WebTransport, 
 
 **We are in need of maintainers and community contributors. Please consider stepping up, as we can never have too much help!**
 
-Selkies is an open-source low-latency high-performance Linux-native GPU/CPU-accelerated HTML5 remote desktop streaming platform, for self-hosting, containers, Kubernetes, or Cloud/HPC platforms, [started out first by Google engineers](https://web.archive.org/web/20210310083658/https://cloud.google.com/solutions/gpu-accelerated-streaming-using-webrtc), then open-sourced and developed by academic researchers, [LinuxServer.io](https://www.linuxserver.io), and community contributors. It streams over plain WebSockets by default, with WebRTC available as an opt-in transport.
+Selkies is an open-source low-latency high-performance Linux-native GPU/CPU-accelerated HTML5 remote desktop streaming platform, for self-hosting, containers, Kubernetes, or Cloud/HPC platforms, [started out first by Google engineers](https://web.archive.org/web/20210310083658/https://cloud.google.com/solutions/gpu-accelerated-streaming-using-webrtc), then open-sourced and developed by academic researchers, [LinuxServer.io](https://www.linuxserver.io), and community contributors. It streams over plain WebSockets by default, with WebTransport (experimental) and WebRTC as opt-in transports.
 
 Selkies is designed for researchers studying Agentic AI, Graphical AI, Robotics, Autonomous Driving, Drug Discovery technologies, SLURM supercomputer or HPC system administrators, Jupyter, Kubernetes, Docker®, Coder infrastructure administrators, and Linux cloud gaming enthusiasts.
 
 While designed for clustered or unprivileged containerized environments, Selkies can also be deployed in desktop computers, and any performance issue that would be problematic in cloud gaming platforms is also considered a bug.
 
-The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (text and images), low-latency zero-copy video rendering, automatic GPU selection, resilient keyboard, mouse, and gamepad input, and microphone, webcam, and MIDI device forwarding into the session.
+The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (text and images), low-latency zero-copy video rendering, automatic GPU selection, resilient keyboard, mouse, and gamepad input, and microphone, webcam, and MIDI device forwarding into the session. An experimental [native client](client.md) opens the same server in a window of its own on Linux, Windows, and macOS.
 
 Video is H.264, H.265, VP8, VP9, or AV1, chosen from the dashboard, encoded on the GPU wherever it carries the codec (NVENC, VA-API, Media Foundation on Windows, the Jetson and V4L2 engines) and in software where it does not, with 4:4:4 chroma where both ends carry it, and Motion JPEG as the path that plays everywhere; the same menu drives every transport, and a codec a browser cannot play is stepped past rather than shown as a black screen. Screen capture and encoding are the work of [pixelflux](components/pixelflux.md) and audio of [pcmflux](components/pcmflux.md), two Rust libraries of the same workspace with references at [pixelflux](/rustdoc/pixelflux/index.html) and [pcmflux](/rustdoc/pcmflux/index.html). [Sealskin](https://github.com/selkies-project/sealskin) orchestrates the desktop containers one per user on a single server, an example of building a service on them.
 
@@ -37,7 +37,7 @@ The [**code signing policy**](code-signing.md) says who may sign the release fil
 
 [**What is Selkies?**](design.md)
 
-[**Getting Started**](start.md)
+[**Getting Started**](start.md) in a container, and [**Native Install**](native.md) without one
 
 [**Usage**](usage.md)
 
@@ -50,6 +50,8 @@ The [**code signing policy**](code-signing.md) says who may sign the release fil
 [**WebRTC and Firewall Issues (cannot connect)**](firewall.md)
 
 [**Secure Mode (token authentication)**](secure-mode.md)
+
+[**Embedding**](embedding.md) an application's own picture and sound
 
 [**Jupyter, Coder, and Open OnDemand**](platforms.md)
 
