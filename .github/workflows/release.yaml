@@ -164,6 +164,21 @@ jobs:
             *) echo "::error::${RELEASE_TAG} is on a commit that is not on main (${status:-unknown})"; exit 1 ;;
           esac
 
+      - name: See whether main's workflows are this commit's
+        # GitHub lets no run's token put a release on a commit whose workflows are not the default
+        # branch's own, a tag that is there already or not
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          workflows() {
+            gh api "repos/${GITHUB_REPOSITORY}/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows").sha'
+          }
+          if [ "$(workflows "${GITHUB_SHA}")" != "$(workflows main)" ]; then
+            echo "::warning::main has other workflows than ${RELEASE_TAG}, so GitHub will not let this run publish: the release is made by hand from its files"
+            printf '### To be published by hand\n\nmain has other workflows than %s, and GitHub lets no run publish a release then.\n' \
+              "${RELEASE_TAG}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
       - name: Tag the commit this run started from
         # The checks above have passed, so a refused run leaves no tag behind. A
         # new tag is cut from main; one that already exists, a pushed one

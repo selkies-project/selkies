@@ -811,7 +811,25 @@ jobs:
       - name: Short SHA
         id: sha
         run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      # GitHub lets no run's token put a release on a commit whose workflows are not the default
+      # branch's own, which they no longer are where a push changed one while this run went on
+      - name: See whether main's workflows are this commit's still
+        id: may
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          workflows() {
+            gh api "repos/${GITHUB_REPOSITORY}/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows").sha'
+          }
+          if [ "$(workflows "${GITHUB_SHA}")" = "$(workflows main)" ]; then
+            echo "publish=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::a workflow changed on main during this run, so GitHub lets it publish no pre-release"
+            printf '### No pre-release\n\nA workflow changed on main during this run, and GitHub lets no run publish then. The next run has the same files.\n' \
+              >> "${GITHUB_STEP_SUMMARY}"
+          fi
       - name: Create the pre-release
+        if: steps.may.outputs.publish == 'true'
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           tag_name: ${{ steps.sha.outputs.short }}
