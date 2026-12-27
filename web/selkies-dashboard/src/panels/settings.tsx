@@ -187,7 +187,7 @@ export function AudioQualitySettings() {
       )}
       {s.show.audioBufferSize && (
         <Field htmlFor="audioBufferSizeSlider" label={tl('sections.audio.bufferSizeLabel', { ms: s.audioBufferSize })} title={t('sections.audio.bufferSizeDetails')}>
-          <RangeSlider id="audioBufferSizeSlider" title={t('sections.audio.bufferSizeDetails')} className={TOUCH_RANGE} min={0} max={s.audioBufferChoices.length - 1} step={1}
+          <RangeSlider id="audioBufferSizeSlider" title={t('sections.audio.bufferSizeDetails')} className={TOUCH_RANGE} min={0} max={s.audioBufferChoices.length - 1} step={1} aria-valuetext={`${s.audioBufferSize} ms`}
             value={Math.max(0, s.audioBufferChoices.indexOf(s.audioBufferSize))}
             onValueChange={(index) => s.setAudioBufferSize(s.audioBufferChoices[index])} />
         </Field>
