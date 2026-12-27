@@ -99,6 +99,10 @@ opt-level = 3
 # openh264-sys2 carries a fix in the OpenH264 it builds, until it lands upstream: a picture the
 # decoder hands over on a flush gives its buffer back
 # (crates/pixelflux/vendor/openh264-sys2/openh264-sys2-selkies.patch).
+#
+# zbus 5, which the native client's libraries hold to, carries the fix of RUSTSEC-2026-0724 that
+# only zbus 6.9 has, until they move to zbus 6: a message whose header has a field or a flag it
+# does not know no longer ends the connection (crates/selkies-app/vendor/zbus/zbus-selkies.patch).
 [patch.crates-io]
 openh264-sys2 = { path = "crates/pixelflux/vendor/openh264-sys2" }
 rtc-dtls = { path = "crates/selkies-rtc/vendor/rtc-dtls" }
@@ -107,6 +111,7 @@ rtc-sctp = { path = "crates/selkies-rtc/vendor/rtc-sctp" }
 rtc-srtp = { path = "crates/selkies-rtc/vendor/rtc-srtp" }
 rtc-turn = { path = "crates/selkies-rtc/vendor/rtc-turn" }
 winit = { path = "crates/selkies-app/vendor/winit" }
+zbus = { path = "crates/selkies-app/vendor/zbus" }
 
 # What CodSpeed builds the benchmarks with (.github/workflows/codspeed.yaml): release's
 # optimization with thin LTO in place of fat. With the debug info `cargo codspeed` adds, fat LTO's
