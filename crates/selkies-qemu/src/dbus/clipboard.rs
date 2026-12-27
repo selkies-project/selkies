@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use log::{debug, warn};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use zbus::Connection;
 
 use crate::agent::peer::GrabSerial;
@@ -48,6 +49,9 @@ struct ClipboardState {
     serial: GrabSerial,
     owners: HashMap<u32, Owner>,
     local_text: HashMap<u32, String>,
+    /// Asks the guest for its last copy. The one before it is given up: a guest that copies and
+    /// never answers would have any number of them wait.
+    fetching: Option<AbortHandle>,
 }
 
 impl ClipboardState {
@@ -245,9 +249,13 @@ impl ClipboardBridge {
             }
         }
         let bridge = self.clone();
-        tokio::spawn(async move {
+        let fetching = tokio::spawn(async move {
             bridge.fetch_guest_selection(selection, serial, mime).await;
         });
+        let before = self.lock().fetching.replace(fetching.abort_handle());
+        if let Some(before) = before {
+            before.abort();
+        }
     }
 
     async fn fetch_guest_selection(&self, selection: u32, serial: u32, mime: String) {

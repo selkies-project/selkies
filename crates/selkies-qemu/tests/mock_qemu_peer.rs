@@ -13,6 +13,7 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use selkies_qemu::agent::protocol::{Capabilities, Reader, Writer, kind};
@@ -95,6 +96,9 @@ struct MockState {
     observed_tx: mpsc::UnboundedSender<Observed>,
     observed_rx: Mutex<mpsc::UnboundedReceiver<Observed>>,
     guest_clipboard: Mutex<String>,
+    /// Whether the guest answers for its clipboard, and how many wait for that.
+    guest_is_silent: AtomicBool,
+    waiting: AtomicUsize,
 }
 
 impl MockState {
@@ -106,6 +110,8 @@ impl MockState {
             observed_tx,
             observed_rx: Mutex::new(observed_rx),
             guest_clipboard: Mutex::new(String::new()),
+            guest_is_silent: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
         })
     }
 
@@ -416,6 +422,10 @@ impl MockClipboard {
         _selection: u32,
         _mimes: Vec<String>,
     ) -> zbus::fdo::Result<(String, Vec<u8>)> {
+        if self.state.guest_is_silent.load(Ordering::Relaxed) {
+            self.state.waiting.fetch_add(1, Ordering::Relaxed);
+            std::future::pending::<()>().await;
+        }
         let text = self.state.guest_clipboard.lock().await.clone();
         Ok((CLIPBOARD_MIME_UTF8.to_owned(), text.into_bytes()))
     }
@@ -2241,4 +2251,51 @@ async fn a_guest_that_floods_its_agents_port_has_its_agent_served() {
     let stream = tokio::time::timeout(Duration::from_secs(9), opened.recv()).await;
     assert!(stream.expect("the port is served").is_some());
     restless.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_that_copies_and_never_answers_is_asked_for_its_last_copy_alone() {
+    let peer = MockPeer::start(&[0]);
+    peer.state.guest_is_silent.store(true, Ordering::Relaxed);
+    let (to_wayland, mut copied) = mpsc::channel(8);
+    let client = attach(&peer, to_wayland).await;
+    let control = peer.state.control.get().unwrap();
+    let grab = async |serial: u32| {
+        let body = (
+            CLIPBOARD_SELECTION_CLIPBOARD,
+            serial,
+            vec![CLIPBOARD_MIME_UTF8],
+        );
+        let (path, interface) = (CLIPBOARD_PATH, Some(CLIPBOARD_INTERFACE));
+        let grab = control.call_method(None::<()>, path, interface, "Grab", &body);
+        grab.await.unwrap();
+    };
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    for serial in 0..1000 {
+        grab(serial).await;
+    }
+    // The mock's own calls wait too, one for each request that reached it.
+    let waiting = peer.state.waiting.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let more = tasks().saturating_sub(before + waiting);
+    assert!(more <= 10, "{more} tasks wait for the guest");
+
+    // One that answers after all is heard.
+    peer.state.guest_is_silent.store(false, Ordering::Relaxed);
+    *peer.state.guest_clipboard.lock().await = "at last".to_owned();
+    grab(1000).await;
+    let heard = tokio::time::timeout(Duration::from_secs(5), copied.recv()).await;
+    assert_eq!(
+        heard.expect("the copy arrives"),
+        Some(ClipboardEvent::SetText {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            text: "at last".to_owned(),
+        })
+    );
+    drop(client);
 }
