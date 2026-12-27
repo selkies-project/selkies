@@ -3734,6 +3734,55 @@ async fn an_agent_takes_its_own_credential_for_as_long_as_it_holds() {
     app.stop().await;
 }
 
+/// A request whose body does not come keeps no other agent out, and ends as its credential does.
+#[tokio::test]
+async fn a_body_that_does_not_come_holds_nothing_past_its_credential() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    crate::settings::install(crate::settings::Settings::parse(&[], &|_| None));
+    let state = AppState::new(HttpConfig::default(), FixedSupervisor::new(None, &[]));
+    let routes = crate::pelorus::agent_routes().with_state(state.clone());
+    let app = TestServer::start(build(state, vec![routes])).await;
+    let let_in = async |name: &str| {
+        let body = json!({"name": name}).to_string();
+        let made = app
+            .call_body("POST", "/api/pelorus/agents", &[], body.as_bytes())
+            .await;
+        let made = parsed(&made);
+        let text = |field: &str| made[field].as_str().unwrap().to_string();
+        (text("id"), text("token"))
+    };
+    let ((id, stalls), (_, other)) = (let_in("Stalls").await, let_in("Other").await);
+    let host = app.origin().replace("http://", "");
+    let mut held = Vec::new();
+    for _ in 0..40 {
+        let mut page = tokio::net::TcpStream::connect(&host).await.unwrap();
+        let head = format!(
+            "POST /api/pelorus/mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {stalls}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             Content-Length: 100\r\n\r\n{{"
+        );
+        page.write_all(head.as_bytes()).await.unwrap();
+        held.push(page);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let r = mcp_call(&app, &other, "", "tools/list", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let revoked = app
+        .call("DELETE", &format!("/api/pelorus/agents/{id}"), &[])
+        .await;
+    assert_eq!(revoked.status, 200);
+    let ended = async {
+        for page in &mut held {
+            let mut head = [0; 12];
+            page.read_exact(&mut head).await.unwrap();
+            assert!(matches!(&head[9..], b"503" | b"401"), "{head:?}");
+        }
+    };
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), ended).await;
+    assert!(ended.is_ok(), "a revoked agent's request still waits");
+    app.stop().await;
+}
+
 /// With no Computer Use token the four paths are 404 for every caller, in every mode, with
 /// or without a web client behind them.
 #[tokio::test]

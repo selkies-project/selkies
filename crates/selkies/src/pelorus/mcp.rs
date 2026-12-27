@@ -21,10 +21,12 @@
 //! credential's to say as well; its address can go without them (`?screenshots=0`), and cannot ask
 //! for them where the credential has none.
 
-use std::sync::Arc;
+use std::error::Error as _;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use ::pelorus::tools::{Capabilities, Definition, Effect, definitions, system_prompt};
-use axum::body::Body;
+use axum::body::{Body, to_bytes};
 use axum::extract::{Extension, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -39,7 +41,6 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Map, Value as Json, json};
-use tokio::sync::Semaphore;
 
 use super::credentials::{self, Granted};
 use super::presence::Agent;
@@ -52,10 +53,45 @@ pub const ROUTE: &str = "/mcp";
 /// The most a request's body may hold; a text to type is the longest thing in one.
 const MAX_BODY: usize = 1024 * 1024;
 
-/// Requests running or waiting their turn; more are answered 503.
-const MAX_PENDING: usize = 16;
+/// How long a request's body may take to arrive.
+const BODY_TIME: Duration = Duration::from_secs(60);
 
-static PENDING: Semaphore = Semaphore::const_new(MAX_PENDING);
+/// Requests running or waiting their turn, of all agents and of any one, which therefore keeps no
+/// other out; more are answered 503.
+const MOST_AT_ONCE: usize = 32;
+const MOST_OF_ONE: usize = 8;
+
+/// The agents whose requests those are, one entry for each.
+static AT_ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// One request's place among them.
+struct Place {
+    among: &'static Mutex<Vec<String>>,
+    agent: String,
+}
+
+impl Place {
+    fn take(among: &'static Mutex<Vec<String>>, agent: &str) -> Option<Place> {
+        let mut taken = among.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = taken.iter().filter(|id| *id == agent).count();
+        (taken.len() < MOST_AT_ONCE && own < MOST_OF_ONE).then(|| {
+            taken.push(agent.to_string());
+            Place {
+                among,
+                agent: agent.to_string(),
+            }
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut taken = self.among.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = taken.iter().position(|id| *id == self.agent) {
+            taken.swap_remove(at);
+        }
+    }
+}
 
 /// One request's view of the session: who asks, and what the session offers them.
 struct Session {
@@ -158,9 +194,29 @@ fn declines_screenshots(query: Option<&str>) -> bool {
 
 /// `POST /api/pelorus/mcp`: one message of the protocol; any other method is answered 405.
 pub async fn handle(Extension(granted): Extension<Granted>, request: Request) -> Response {
-    let Ok(_place) = PENDING.try_acquire() else {
+    let Some(_place) = Place::take(&AT_ONCE, &granted.id) else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "too many requests at once");
     };
+    // A body that does not come would keep the place, past the credential's end as well.
+    let (parts, body) = request.into_parts();
+    let body = tokio::select! {
+        body = to_bytes(body, MAX_BODY) => body,
+        () = credentials::revoked(&granted) => return credentials::unauthorized(),
+        () = tokio::time::sleep(BODY_TIME) => {
+            return json_error(StatusCode::REQUEST_TIMEOUT, "the body did not arrive");
+        }
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(e)
+            if e.source()
+                .is_some_and(|e| e.is::<http_body_util::LengthLimitError>()) =>
+        {
+            return json_error(StatusCode::PAYLOAD_TOO_LARGE, "the body is too long");
+        }
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "the body broke off"),
+    };
+    let request = Request::from_parts(parts, Body::from(body));
     let sees = granted.sees && !declines_screenshots(request.uri().query());
     let capabilities = Capabilities {
         looking: !granted.acts,
@@ -233,6 +289,23 @@ mod tests {
         assert_eq!(result["content"][1]["mimeType"], "image/png");
         let failed = answered(tools::Output::fail("no"));
         assert_eq!(serde_json::to_value(failed).unwrap()["isError"], true);
+    }
+
+    #[test]
+    fn no_agent_keeps_another_out() {
+        static TAKEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let take = |agent: &str| Place::take(&TAKEN, agent);
+        let mut one: Vec<Place> = std::iter::from_fn(|| take("a")).collect();
+        assert_eq!(one.len(), MOST_OF_ONE);
+        assert!(take("b").is_some());
+        one.pop();
+        assert!(take("a").is_some(), "its place is free again");
+        let many: Vec<Place> = (0..100)
+            .filter_map(|n| take(&format!("agent {n}")))
+            .collect();
+        assert_eq!(one.len() + many.len(), MOST_AT_ONCE);
+        drop((one, many));
+        assert!(TAKEN.lock().unwrap().is_empty());
     }
 
     #[test]
