@@ -246,7 +246,11 @@ impl Rig {
 
     /// Establish the association: the peer's INIT, then its COOKIE ECHO of the INIT ACK.
     fn establish(&mut self) {
-        let reply = self.deliver(packet(0, &init()));
+        self.establish_with(&init());
+    }
+
+    fn establish_with(&mut self, init: &[u8]) {
+        let reply = self.deliver(packet(0, init));
         let init_ack = reply
             .iter()
             .find(|c| c.kind == 2)
@@ -568,6 +572,25 @@ fn unfinished_messages_over_many_streams_are_bounded_together() {
     assert!(rig.events().contains(&SctpEvent::Closed));
 }
 
+/// Each chunk held costs its bookkeeping beside its byte, so chunks are bounded too, long before
+/// their bytes fill the window.
+#[test]
+fn a_message_of_one_byte_chunks_that_never_ends_is_aborted() {
+    let mut rig = Rig::new();
+    rig.establish();
+    let mut tsn = 1000;
+    while rig.sctp.state() == TransportState::Connected && tsn < 41_000 {
+        let mut chunks = Vec::new();
+        for _ in 0..50 {
+            let first = if tsn == 1000 { 0x02 } else { 0 };
+            chunks.extend(whole(tsn, 0, 0, 51, b"x", first));
+            tsn += 1;
+        }
+        rig.deliver(packet(rig.tag, &chunks));
+    }
+    assert_eq!(rig.sctp.state(), TransportState::Closed, "{tsn}");
+}
+
 #[test]
 fn and_below_the_bound_they_are_kept() {
     let mut rig = Rig::bounded(64 * 1024);
@@ -575,6 +598,72 @@ fn and_below_the_bound_they_are_kept() {
     fragments(&mut rig, 0..10, 1000);
     assert_eq!(rig.sctp.state(), TransportState::Connected);
     assert_eq!(rig.sctp.stream_ids(), (0..10).collect::<Vec<u16>>());
+}
+
+/// A `DATA_CHANNEL_OPEN` for an ordered, reliable channel.
+fn open(label: &str) -> Vec<u8> {
+    let mut out = vec![3, 0, 0, 0, 0, 0, 0, 0];
+    out.extend_from_slice(&u16::try_from(label.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(label.as_bytes());
+    out
+}
+
+/// The channels a peer opens are held up to a number and a length of their names together;
+/// a stream past either is reset, and the association goes on.
+#[test]
+fn the_channels_a_peer_opens_are_bounded() {
+    for (label, most) in [
+        ("x".repeat(60_000), super::MAX_CHANNEL_NAMES / 60_000),
+        (String::new(), super::MAX_CHANNELS),
+    ] {
+        let mut rig = Rig::new();
+        let mut init = init();
+        init[4 + 8..4 + 12].copy_from_slice(&[0xFF; 4]);
+        rig.establish_with(&init);
+        let count = u32::try_from(most).unwrap() + 20;
+        for i in 0..count {
+            let stream = u16::try_from(i).unwrap();
+            let raw = whole(1000 + i, stream, 0, 50, open(&label).as_slice(), 0x03);
+            rig.deliver(packet(rig.tag, &raw));
+        }
+        let opened = rig
+            .events()
+            .iter()
+            .filter(|e| matches!(e, SctpEvent::ChannelOpened(..)))
+            .count();
+        assert_eq!(opened, most, "names of {} bytes", label.len());
+        assert_eq!(rig.sctp.state(), TransportState::Connected);
+        assert!(rig.answers_heartbeat());
+    }
+}
+
+/// A peer that acknowledges nothing ends its association once the send bound is reached, by
+/// bytes and by small messages alike.
+#[test]
+fn a_peer_that_takes_nothing_is_not_queued_for_without_end() {
+    for size in [65_536, 1] {
+        let mut rig = Rig::new();
+        rig.establish();
+        rig.outstanding(1);
+        let bytes = Bytes::from(vec![0; size]);
+        let mut taken = 0;
+        while taken * (size + super::CHUNK_OVERHEAD) <= 2 * super::MAX_SEND_BUFFER
+            && rig
+                .sctp
+                .send(0, Message::Binary(bytes.clone()), rig.now)
+                .is_ok()
+        {
+            taken += 1;
+        }
+        assert_eq!(rig.sctp.state(), TransportState::Closed, "{size}: {taken}");
+        assert!(
+            taken * (size + super::CHUNK_OVERHEAD) >= super::MAX_SEND_BUFFER * 3 / 4,
+            "{size}: {taken}"
+        );
+        assert!(rig.events().contains(&SctpEvent::Closed));
+        assert!(rig.drain().iter().any(|c| c.kind == 6), "an ABORT went out");
+    }
 }
 
 #[test]

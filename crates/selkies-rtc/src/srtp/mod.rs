@@ -15,6 +15,8 @@
 //! own rollover counter inside the contexts, so one pair of contexts serves every stream the
 //! transport bundles.
 
+use std::collections::HashSet;
+
 use bytes::BytesMut;
 use rtc_dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use rtc_srtp::config::Config;
@@ -28,6 +30,10 @@ use crate::ice::stun::crypto;
 pub const KEYING_LABEL: &str = rtc_srtp::config::LABEL_EXTRACTOR_DTLS_SRTP;
 /// The replay window of the receive contexts.
 pub const RX_REPLAY_WINDOW: usize = 1024;
+
+/// The sources a peer may send from in one session, for RTP and for RTCP each: every one keeps
+/// its rollover count and replay window until the session ends.
+pub const MAX_SOURCES: usize = 1024;
 
 /// What SRTP fails on.
 #[derive(Debug, thiserror::Error)]
@@ -108,9 +114,44 @@ pub fn is_rtcp(data: &[u8]) -> bool {
 /// One direction's contexts: protect and unprotect are never mixed on one context.
 pub struct SrtpContext {
     inner: Context,
+    /// The sources authenticated RTP and RTCP came from.
+    rtp_sources: HashSet<u32>,
+    rtcp_sources: HashSet<u32>,
+}
+
+/// Unprotect a packet of the source named at `at`, a new one within `MAX_SOURCES`.
+fn unprotect(
+    sources: &mut HashSet<u32>,
+    packet: &[u8],
+    at: usize,
+    decrypt: impl FnOnce(&[u8]) -> Result<BytesMut, rtc_shared::error::Error>,
+) -> Result<BytesMut, SrtpError> {
+    let ssrc = packet
+        .get(at..at + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| SrtpError::Unprotect("too short to name a source".into()))?;
+    let known = sources.contains(&ssrc);
+    if !known && sources.len() >= MAX_SOURCES {
+        return Err(SrtpError::Unprotect(format!(
+            "source {ssrc} past the {MAX_SOURCES} a session takes"
+        )));
+    }
+    let clear = decrypt(packet).map_err(|e| SrtpError::Unprotect(e.to_string()))?;
+    if !known {
+        sources.insert(ssrc);
+    }
+    Ok(clear)
 }
 
 impl SrtpContext {
+    fn new(inner: Context) -> SrtpContext {
+        SrtpContext {
+            inner,
+            rtp_sources: HashSet::new(),
+            rtcp_sources: HashSet::new(),
+        }
+    }
+
     /// Protect one RTP packet; the result is the packet plus its tag.
     pub fn protect_rtp(&mut self, packet: &[u8]) -> Result<BytesMut, SrtpError> {
         self.inner
@@ -135,16 +176,16 @@ impl SrtpContext {
 
     /// Unprotect one SRTP packet.
     pub fn unprotect_rtp(&mut self, packet: &[u8]) -> Result<BytesMut, SrtpError> {
-        self.inner
-            .decrypt_rtp(packet)
-            .map_err(|e| SrtpError::Unprotect(e.to_string()))
+        unprotect(&mut self.rtp_sources, packet, 8, |p| {
+            self.inner.decrypt_rtp(p)
+        })
     }
 
     /// Unprotect one SRTCP packet.
     pub fn unprotect_rtcp(&mut self, packet: &[u8]) -> Result<BytesMut, SrtpError> {
-        self.inner
-            .decrypt_rtcp(packet)
-            .map_err(|e| SrtpError::Unprotect(e.to_string()))
+        unprotect(&mut self.rtcp_sources, packet, 4, |p| {
+            self.inner.decrypt_rtcp(p)
+        })
     }
 }
 
@@ -195,8 +236,8 @@ impl SrtpSession {
         .map_err(|e| SrtpError::Keying(e.to_string()))?;
         Ok(SrtpSession {
             profile,
-            rx: SrtpContext { inner: rx },
-            tx: SrtpContext { inner: tx },
+            rx: SrtpContext::new(rx),
+            tx: SrtpContext::new(tx),
         })
     }
 }
@@ -293,6 +334,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each source keeps a replay window for the life of the session, so a peer gets so many.
+    #[test]
+    fn a_peer_s_sources_are_bounded() {
+        let material = vec![7; SrtpProfile::AeadAes128Gcm.keying_material_len()];
+        let session = |client| {
+            SrtpSession::from_keying_material(SrtpProfile::AeadAes128Gcm, &material, client)
+                .unwrap()
+        };
+        let (mut client, mut server) = (session(true), session(false));
+        let (mut rtp, mut rtcp) = (0, 0);
+        for ssrc in 0..2 * MAX_SOURCES as u32 {
+            let mut packet = rtp_packet(1, b"x");
+            packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+            let sealed = client.tx.protect_rtp(&packet).unwrap();
+            rtp += usize::from(server.rx.unprotect_rtp(&sealed).is_ok());
+            let mut report = vec![0x80, 201, 0, 1];
+            report.extend_from_slice(&ssrc.to_be_bytes());
+            let sealed = client.tx.protect_rtcp(&report).unwrap();
+            rtcp += usize::from(server.rx.unprotect_rtcp(&sealed).is_ok());
+        }
+        assert_eq!((rtp, rtcp), (MAX_SOURCES, MAX_SOURCES));
+        let sealed = client.tx.protect_rtp(&rtp_packet(2, b"x")).unwrap();
+        assert!(
+            server.rx.unprotect_rtp(&sealed).is_err(),
+            "a source too many"
+        );
+        let mut known = rtp_packet(2, b"x");
+        known[8..12].copy_from_slice(&0u32.to_be_bytes());
+        let sealed = client.tx.protect_rtp(&known).unwrap();
+        assert!(server.rx.unprotect_rtp(&sealed).is_ok(), "a known source");
     }
 
     fn hex(text: &str) -> Vec<u8> {

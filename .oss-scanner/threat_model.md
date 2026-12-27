@@ -462,18 +462,18 @@ route, verb, or confinement boundary above.
   a uinput shim and a V4L2 probe).
 - The parsers of what a WebRTC peer sends can be called directly from `crates/selkies-rtc`: `ice::stun::parse`,
   `rtp::RtpPacket::parse` and `rtp::RtcpPacket::parse`, `sctp::Sctp::handle_packet`, `sdp::SessionDescription::parse`.
-  `crates/selkies-rtc/fuzz` drives each the way the server does (`cargo fuzz run rtp|sctp|sdp|stun` on a nightly
-  toolchain, seeds in `fuzz/seeds/<target>`).
+  `crates/selkies-rtc/fuzz` drives each the way the server does (`cargo fuzz run
+  dtls|mdns|rtp|sctp|sdp|signaling|srtp|stun|turn` on a nightly toolchain, seeds in `fuzz/seeds/<target>`).
 - The scanner also runs pixelflux with `--features python` and with `--no-default-features --features openh264`,
   and pcmflux with `--features python`. The pixelflux suites cover SPS/webcam decoding, Computer-Use requests, and
   VA-API through a pure-Rust mock driver; pcmflux covers RED parsing and Ogg page construction and round trips.
   GPU, render-node, encoder-device, and physical sound-server tests remain `#[ignore]` without their hardware.
   `crates/pixelflux/fuzz` drives the SPS reads, the frame-kind reads the webcam uplink runs on a client's
   bitstream, the messages of a client's MIDI devices, and what a VNC server sends (`sps`, `keyframe`, `midi`,
-  `vnc`), `crates/selkies/fuzz` the messages a page sends over WebTransport and what the server sends the
-  secure-desktop helper of Windows (`webtransport_frame`, `secure_desktop`), and `crates/pcmflux/fuzz` drives RED,
-  beside the WebRTC targets. DTLS and SRTP are parsed by the pinned `rtc-dtls` and `rtc-srtp` crates, and QUIC and
-  HTTP/3 by `quinn-proto` and `web-transport-proto`, not here, so they have no target of their own.
+  `vnc`), `crates/selkies/fuzz` the window of an upload on credit (`credit`), the messages a page sends over
+  WebTransport (`webtransport_frame`), and what the server sends the secure-desktop helper of Windows
+  (`secure_desktop`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. QUIC and HTTP/3 are parsed by
+  `quinn-proto` and `web-transport-proto`, not here, so they have no target of their own.
 - The full server needs a display, PulseAudio and a GPU or software encoder; reproducers that need no display are
   preferred.
 

@@ -1083,6 +1083,33 @@ async fn a_viewer_back_from_the_background_is_given_its_key_frame() {
     reset_clock();
 }
 
+/// The settings a viewer sends start its own view and nothing else, however often it does.
+#[tokio::test]
+async fn a_viewers_settings_said_again_reach_nobody_else() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say("SETTINGS,{}").await;
+    settle().await;
+    advance(5.0);
+    let capture = rig.primary_capture();
+    let idrs = capture.count("idr");
+    owner.clear().await;
+    viewer.clear().await;
+    for _ in 0..50 {
+        viewer.say("SETTINGS,{}").await;
+        advance(0.01);
+    }
+    settle().await;
+    let told = owner.texts().await;
+    let own = viewer.texts().await;
+    reset_clock();
+    assert!(told.is_empty(), "the owner is told {} times", told.len());
+    assert!(typed(&own, "stream_resolution").is_some(), "{own:?}");
+    let asked = capture.count("idr") - idrs;
+    assert!(asked <= 1, "{asked} key frames in half a second");
+}
+
 #[tokio::test]
 async fn lost_frames_and_key_frames_are_floored() {
     let rig = Rig::new();
@@ -2238,6 +2265,30 @@ async fn a_revoked_page_is_heard_no_more_though_its_socket_stays_open() {
         assert_eq!(page.client().close_code(), Some(4002));
     }
     assert!(rig.input.messages.lock().is_empty());
+}
+
+/// The table changes while the handshake waits on its first text, when no reconciliation can
+/// find the socket yet.
+#[tokio::test]
+async fn a_token_revoked_during_its_handshake_opens_no_session() {
+    let entry = |role: &str| TokenEntry {
+        role: role.into(),
+        slot: Json::Null,
+    };
+    for left in [vec![], vec![("t".to_string(), entry("viewer"))]] {
+        let rig = Rig::new();
+        *rig.tokens.table.lock() = Some(vec![("t".into(), entry("controller"))]);
+        rig.service.st.lock().last_connections.clear();
+        let mut connecting = Box::pin(rig.connect("t", "", None));
+        assert!(futures::poll!(&mut connecting).is_pending());
+        *rig.tokens.table.lock() = Some(left);
+        rig.service.reconcile_clients().await;
+        if let Some(mut page) = connecting.await {
+            page.say("kd,97").await;
+        }
+        assert!(rig.input.messages.lock().is_empty(), "its input is taken");
+        assert!(rig.service.clients().is_empty(), "its socket is served");
+    }
 }
 
 #[tokio::test]

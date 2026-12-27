@@ -118,6 +118,9 @@ mod render_node;
 pub mod report;
 /// Per-display visual change counter and quiet-settling wait shared by Wayland and X11.
 pub mod screen_change;
+/// Reads of a client's shared memory from every thread of an encode.
+#[cfg(target_os = "linux")]
+mod shm_reads;
 /// What a capture hands its consumer, and the traits a consumer implements to receive it.
 pub mod sink;
 /// The exact pixels of a still screen, laid over a 4:2:0 video stream.

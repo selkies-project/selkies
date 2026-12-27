@@ -1,4 +1,5 @@
 use super::{chunk_header::*, chunk_type::*, *};
+use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
 use crate::param::param_supported_extensions::ParamSupportedExtensions;
 use crate::param::{param_header::*, *};
 use crate::util::get_padding_size;
@@ -289,5 +290,24 @@ impl ChunkInit {
         self.params.push(Box::new(ParamSupportedExtensions {
             chunk_types: vec![CT_RECONFIG, CT_FORWARD_TSN],
         }));
+    }
+
+    /// Whether the sender lists `chunk_type` in a Supported Extensions parameter
+    /// (RFC 5061 section 4.2.7).
+    pub(crate) fn lists_extension(&self, chunk_type: ChunkType) -> bool {
+        self.params
+            .iter()
+            .filter_map(|param| param.as_any().downcast_ref::<ParamSupportedExtensions>())
+            .any(|extensions| extensions.chunk_types.contains(&chunk_type))
+    }
+
+    /// Whether the sender announces partial reliability, by the Forward-TSN-Supported
+    /// parameter (RFC 3758 section 3.1) or by listing FORWARD TSN as a supported extension.
+    pub(crate) fn supports_forward_tsn(&self) -> bool {
+        self.lists_extension(CT_FORWARD_TSN)
+            || self
+                .params
+                .iter()
+                .any(|param| param.as_any().is::<ParamForwardTsnSupported>())
     }
 }

@@ -24,7 +24,7 @@ use super::lifecycle::{DisplayGraphs, Release, StopGrace};
 use super::registry::{
     HELD_LINES_MAX, PeerRegistry, SessionAuthority, SignalingOptions, TokenPermissions,
 };
-use super::socket::{Inbound, Outbound, PeerSocket, socket};
+use super::socket::{Inbound, MESSAGE_MAX_BYTES, OUTBOX_MAX_BYTES, Outbound, PeerSocket, socket};
 use super::wire::{ClientType, HELLO_MAX_BYTES, SessionStart, hello_page_size};
 use super::{ClientEvent, RegistryConnector, SignalingClient};
 
@@ -998,6 +998,114 @@ async fn a_page_that_stops_reading_is_cut_not_grown() {
     assert!(peer_socket.is_closed());
     assert!(peer_socket.was_aborted());
     assert_eq!(taken, super::OUTBOX_MAX_BYTES / line.len());
+}
+
+/// Pings from a page that reads none of the answers, before a hello and after one.
+#[tokio::test]
+async fn unread_pongs_count_toward_the_queue_s_bound() {
+    for hello in [None, Some(hello("viewer", -1))] {
+        let registry = PeerRegistry::new(options(true));
+        let (peer_socket, _outbox) = socket();
+        let (feed, inbound) = mpsc::channel(1024);
+        let served = Arc::clone(&registry);
+        let serve_socket = Arc::clone(&peer_socket);
+        let task = tokio::spawn(async move {
+            served
+                .serve(serve_socket, inbound, "page", None, None)
+                .await;
+        });
+        if let Some(hello) = &hello {
+            feed.send(Inbound::Text(hello.clone())).await.unwrap();
+        }
+        for _ in 0..OUTBOX_MAX_BYTES / 125 {
+            if feed.send(Inbound::Ping(vec![0; 125])).await.is_err() {
+                break;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a page past the bound is let go")
+            .unwrap();
+        assert!(peer_socket.was_aborted());
+    }
+}
+
+/// What one page sends never costs another its session: a line no description fills closes its
+/// sender, and lines sent faster than the server peer reads them wait for it.
+#[tokio::test]
+async fn a_page_flooding_the_server_peer_ends_no_other_s_session() {
+    let rig = Rig::start(true, "controller", "").await;
+    let server_id = rig.page.sent()[1]
+        .strip_prefix("SESSION_OK ")
+        .unwrap()
+        .to_owned();
+    let large = rig.join(&[&hello("viewer", -1), "SESSION server"]).await;
+    large
+        .send(&format!("{server_id} {}", "x".repeat(OUTBOX_MAX_BYTES)))
+        .await;
+    settle().await;
+    assert!(
+        !rig.page.closed() && !rig.server.closed(),
+        "the others stay"
+    );
+    assert_eq!(large.close_code(), Some(1009));
+
+    let many = rig.join(&[&hello("viewer", -1), "SESSION server"]).await;
+    let line = format!("{server_id} {}", "x".repeat(MESSAGE_MAX_BYTES / 2));
+    let count = 4 * OUTBOX_MAX_BYTES / line.len();
+    for _ in 0..count {
+        many.send(&line).await;
+    }
+    for _ in 0..200 {
+        settle().await;
+        if rig.server.closed()
+            || rig
+                .server
+                .sent()
+                .iter()
+                .filter(|l| l.len() > line.len() / 2)
+                .count()
+                == count
+        {
+            break;
+        }
+    }
+    assert!(!rig.page.closed() && !many.closed() && !rig.server.closed());
+    assert_eq!(
+        rig.server
+            .sent()
+            .iter()
+            .filter(|l| l.len() > line.len() / 2)
+            .count(),
+        count,
+        "every line arrives"
+    );
+}
+
+/// Viewers superseding one another trip the breaker for viewers, not for the controller.
+#[tokio::test]
+async fn a_viewer_s_takeovers_keep_no_controller_out() {
+    for (sharing, slot) in [(false, -1), (true, 1)] {
+        let registry = PeerRegistry::new(options(sharing));
+        let mut last = None;
+        for _ in 0..6 {
+            last = Some(
+                Sock::join(
+                    &registry,
+                    Some(ClientType::Viewer),
+                    &[&hello("viewer", slot)],
+                )
+                .await,
+            );
+        }
+        assert_eq!(last.unwrap().close_code(), Some(4000), "the viewers' storm");
+        let controller = Sock::join(&registry, None, &[&hello("controller", slot)]).await;
+        assert!(
+            !controller.closed(),
+            "sharing {sharing}: {:?}",
+            controller.close_args()
+        );
+    }
 }
 
 // The server peer's client

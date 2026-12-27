@@ -54,6 +54,12 @@ pub enum DecodeError {
 /// a C int.
 pub const MAX_FRAME_LEN: usize = c_int::MAX as usize;
 
+/// The widest or tallest picture a camera's JPEG may claim, far past any webcam, and the side of
+/// the largest one the other codecs may, whose decoders size their buffers from the header too:
+/// libde265 holds to it itself, and so does the VP9 decoder of our libvpx (`patches/libvpx`) in
+/// every frame, of which only a key frame is asked here.
+const MAX_SIDE: usize = 8192;
+
 /// A frame's length in the integer type a decoder's C interface takes it in, or the frame
 /// refused where it does not fit: cut short, the decoder would read another frame than the one
 /// sent.
@@ -489,8 +495,29 @@ impl VpxBackend {
         })
     }
 
+    /// The width and height the header of a frame gives, 0 where it gives none.
+    fn claims(&self, data: &[u8]) -> Result<(usize, usize), DecodeError> {
+        use codec_sys::vpx::*;
+        let mut info = vpx_codec_stream_info_t {
+            sz: std::mem::size_of::<vpx_codec_stream_info_t>() as u32,
+            ..Default::default()
+        };
+        let len = ffi_len(data)?;
+        unsafe { vpx_codec_peek_stream_info(self.ctx.iface, data.as_ptr(), len, &mut info) };
+        Ok((info.w as usize, info.h as usize))
+    }
+
     fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, DecodeError> {
         use codec_sys::vpx::*;
+        // Asked ahead of the decode, which sizes its buffers from it: a distribution's libvpx has
+        // no bound of its own.
+        let (width, height) = self.claims(data)?;
+        if width * height > MAX_SIDE * MAX_SIDE {
+            return Err(DecodeError::Corrupt(format!(
+                "a {} picture of {width}x{height}",
+                self.codec.name()
+            )));
+        }
         if self.codec == Codec::Vp8
             && let Some((reserved, clamping)) = vp8_color_bits(data)
         {
@@ -503,10 +530,21 @@ impl VpxBackend {
         let res =
             unsafe { vpx_codec_decode(&mut self.ctx, data.as_ptr(), len, ptr::null_mut(), 0) };
         if res != VPX_CODEC_OK {
-            let detail = unsafe { CStr::from_ptr(vpx_codec_err_to_string(res)) }
+            let mut text = unsafe { CStr::from_ptr(vpx_codec_err_to_string(res)) }
                 .to_string_lossy()
                 .into_owned();
-            return Err(DecodeError::Corrupt(detail));
+            let detail = unsafe { vpx_codec_error_detail(&self.ctx) };
+            if !detail.is_null() {
+                let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
+                text = format!("{text}: {detail}");
+            }
+            // The VP9 decoder loses a frame buffer to every damaged key frame before its first
+            // whole one (libvpx 1.17.0), and without one it decodes nothing again.
+            return Err(if res == VPX_CODEC_MEM_ERROR {
+                DecodeError::Fatal(text)
+            } else {
+                DecodeError::Corrupt(text)
+            });
         }
         let mut iter: vpx_codec_iter_t = ptr::null_mut();
         let mut image = None;
@@ -589,6 +627,7 @@ impl Dav1dBackend {
         unsafe { dav1d_default_settings(&mut settings) };
         settings.n_threads = 2;
         settings.max_frame_delay = 1;
+        settings.frame_size_limit = (MAX_SIDE * MAX_SIDE) as u32;
         settings.logger.callback = None;
         let mut ctx: *mut Dav1dContext = ptr::null_mut();
         if unsafe { dav1d_open(&mut ctx, &settings) } != 0 || ctx.is_null() {
@@ -703,6 +742,36 @@ struct De265Backend {
     planes: Vec<u8>,
 }
 
+/// libde265's own picture buffers, refused where the conformance window has a negative offset.
+/// Before commit 956cd8c0 libde265 takes a pair of offsets whose sum wraps, and hands out
+/// planes that start and end past the picture's own.
+unsafe extern "C" fn de265_get_buffer(
+    ctx: *mut codec_sys::de265::de265_decoder_context,
+    spec: *mut codec_sys::de265::de265_image_spec,
+    image: *mut codec_sys::de265::de265_image,
+    userdata: *mut c_void,
+) -> c_int {
+    // SAFETY: libde265 passes the picture's description, and its default functions are static.
+    unsafe {
+        let crop = &*spec;
+        if [
+            crop.crop_left,
+            crop.crop_right,
+            crop.crop_top,
+            crop.crop_bottom,
+        ]
+        .iter()
+        .any(|&offset| offset < 0)
+        {
+            return 0;
+        }
+        let default = &*codec_sys::de265::de265_get_default_image_allocation_functions();
+        default
+            .get_buffer
+            .map_or(0, |get| get(ctx, spec, image, userdata))
+    }
+}
+
 impl Drop for De265Backend {
     fn drop(&mut self) {
         unsafe { codec_sys::de265::de265_free_decoder(self.ctx) };
@@ -718,6 +787,9 @@ impl De265Backend {
         }
         unsafe {
             de265_set_parameter_bool(ctx, DE265_DECODER_PARAM_BOOL_SEI_CHECK_HASH, 0);
+            let mut buffers = *de265_get_default_image_allocation_functions();
+            buffers.get_buffer = Some(de265_get_buffer);
+            de265_set_image_allocation_functions(ctx, &mut buffers, ptr::null_mut());
             let workers = de265_workers(de265_get_version_number());
             if workers > 0 {
                 de265_start_worker_threads(ctx, workers);
@@ -832,8 +904,9 @@ impl De265Backend {
     }
 }
 
-/// TurboJPEG decoder: 4:2:0 JPEGs decode straight into I420 planes; other subsamplings take the
-/// RGB route and are converted.
+/// TurboJPEG decoder: 4:2:0 JPEGs with even sides decode straight into I420 planes; other
+/// subsamplings, and an odd side, for which TurboJPEG pads the luma plane, take the RGB route and
+/// are converted.
 pub struct JpegDecoder {
     dec: Decompressor,
     out: I420Buffer,
@@ -852,9 +925,6 @@ impl JpegDecoder {
     }
 }
 
-/// The widest or tallest picture a camera's JPEG may claim, far past any webcam.
-const MAX_JPEG_SIDE: usize = 8192;
-
 impl Decoder for JpegDecoder {
     fn codec(&self) -> Codec {
         Codec::Jpeg
@@ -871,7 +941,7 @@ impl Decoder for JpegDecoder {
         }
         // The header is the peer's word, and the buffers are sized from it before any
         // pixel decodes.
-        if hdr.width > MAX_JPEG_SIDE || hdr.height > MAX_JPEG_SIDE {
+        if hdr.width > MAX_SIDE || hdr.height > MAX_SIDE {
             return Err(DecodeError::Corrupt(format!(
                 "jpeg of {}x{}",
                 hdr.width, hdr.height
@@ -885,7 +955,8 @@ impl Decoder for JpegDecoder {
             return Err(DecodeError::Corrupt("progressive jpeg".into()));
         }
         self.out.resize(hdr.width, hdr.height);
-        if hdr.subsamp == Subsamp::Sub2x2 {
+        let even = hdr.width % 2 == 0 && hdr.height % 2 == 0;
+        if hdr.subsamp == Subsamp::Sub2x2 && even {
             let img = YuvImage {
                 pixels: &mut self.out.data[..],
                 width: hdr.width,
@@ -1091,7 +1162,39 @@ mod tests {
         assert!((i32::from(cu) - 100).abs() <= 3, "cb {}", cu);
     }
 
-    /// A JPEG whose header claims a picture past `MAX_JPEG_SIDE` is refused before its
+    /// A 4:2:0 picture with an odd side decodes too: TurboJPEG pads its planes to an even one,
+    /// which the I420 buffer here does not.
+    #[test]
+    fn a_jpeg_with_an_odd_side_decodes() {
+        for (w, h) in [(64usize, 49usize), (65, 48), (65, 49), (1, 1)] {
+            let (pw, ph) = (w.next_multiple_of(2), h.next_multiple_of(2));
+            let mut data = vec![200u8; pw * ph];
+            data.resize(pw * ph + pw * ph / 4, 100);
+            data.resize(pw * ph * 3 / 2, 150);
+            let src = YuvImage {
+                pixels: &data[..],
+                width: w,
+                align: 1,
+                height: h,
+                subsamp: Subsamp::Sub2x2,
+            };
+            let jpeg = turbojpeg::compress_yuv(src, 90).unwrap();
+            let mut dec = JpegDecoder::new().unwrap();
+            assert!(dec.decode(&jpeg).unwrap());
+            let v = dec.frame().unwrap();
+            assert_eq!((v.width, v.height), (w, h));
+            let last = (h - 1) * v.y_stride + w - 1;
+            let chroma = (h.div_ceil(2) - 1) * v.uv_stride + w.div_ceil(2) - 1;
+            for (got, want) in [(v.y[last], 200), (v.u[chroma], 100), (v.v[chroma], 150)] {
+                assert!(
+                    (i32::from(got) - want).abs() <= 3,
+                    "{w}x{h}: {got}, not {want}"
+                );
+            }
+        }
+    }
+
+    /// A JPEG whose header claims a picture past `MAX_SIDE` is refused before its
     /// buffers are sized from the claim (65535x65535 would ask 6 GiB of the session host).
     #[test]
     fn a_jpeg_claiming_a_huge_picture_is_refused_before_allocating() {
@@ -1113,6 +1216,165 @@ mod tests {
         assert!(matches!(err, DecodeError::Corrupt(_)), "{err:?}");
         assert!(dec.out.data.len() < 1 << 20, "{} bytes", dec.out.data.len());
         assert!(dec.rgb.len() < 1 << 20, "{} bytes", dec.rgb.len());
+    }
+
+    /// The bits of `fields`, each a value and its width, as bytes, zeros after the last.
+    fn packed(fields: &[(u32, usize)], len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        let mut at = 0;
+        for &(value, width) in fields {
+            for bit in (0..width).rev() {
+                bytes[at / 8] |= ((value >> bit & 1) as u8) << (7 - at % 8);
+                at += 1;
+            }
+        }
+        bytes
+    }
+
+    /// A key frame whose header claims a picture past `MAX_SIDE` squared is refused before
+    /// the decoder allocates it: 18 bytes of VP9 took 12 GiB, and kept them.
+    #[test]
+    fn a_key_frame_claiming_a_huge_picture_is_refused_before_allocating() {
+        // A temporal delimiter, a reduced still picture's sequence header, and its frame.
+        let mut av1 = vec![0x12, 0x00, 0x0a, 0x0c];
+        let sequence = [(0, 3), (0b11, 2), (31, 5), (15, 4), (15, 4)];
+        let size = [(0xffff, 16), (0xffff, 16)];
+        av1.extend(packed(
+            &[&sequence[..], &size, &[(0, 14), (1, 1)]].concat(),
+            12,
+        ));
+        av1.extend([0x32, 0x40]);
+        av1.extend(packed(&[(0, 3), (1, 1)], 64));
+        // Frame marker, profile 0, a shown key frame, the sync code, and an 8-bit 4:2:0 picture.
+        let vp9 = [
+            (0b10, 2),
+            (0, 4),
+            (1, 1),
+            (0, 1),
+            (0x49_8342, 24),
+            (2, 3),
+            (0, 1),
+        ];
+        let vp9 = packed(&[&vp9[..], &size].concat(), 64);
+        // A shown key frame with a first partition of 60 bytes, the start code, and the size.
+        let mut vp8 = vec![0x90, 0x07, 0x00, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f];
+        vp8.resize(200, 0);
+        for (codec, unit, refusal) in [
+            (Codec::Av1, av1, "(-34)"),
+            (Codec::Vp9, vp9, "65536x65536"),
+            (Codec::Vp8, vp8, "16383x16383"),
+        ] {
+            let err = VideoDecoder::new(codec).unwrap().decode(&unit).unwrap_err();
+            assert!(
+                matches!(&err, DecodeError::Corrupt(why) if why.contains(refusal)),
+                "{}: {err:?}",
+                codec.name()
+            );
+        }
+    }
+
+    /// A VP9 profile 2 key frame, 10-bit 4:2:0 at 320x240.
+    const VP9_10_BIT_KEY: [u8; 77] = [
+        0x92, 0x49, 0x83, 0x42, 0x00, 0x09, 0xf8, 0x07, 0x7b, 0x03, 0x1c, 0x12, 0x0e, 0x0c, 0x2c,
+        0x00, 0x00, 0x48, 0x47, 0xa8, 0x3d, 0x8f, 0xc8, 0xc0, 0x0c, 0x30, 0x00, 0x6b, 0x41, 0x13,
+        0x20, 0x95, 0xe2, 0x6a, 0x41, 0xdc, 0xb8, 0x00, 0x11, 0x50, 0x1b, 0x55, 0x82, 0x76, 0x20,
+        0x4f, 0xd6, 0xa9, 0x82, 0x10, 0xc5, 0xe9, 0x8f, 0xe0, 0xa3, 0xf7, 0xcd, 0x66, 0x00, 0xbc,
+        0xd3, 0xeb, 0x11, 0x3a, 0xb5, 0xed, 0x25, 0x7b, 0x25, 0x6d, 0xa9, 0x8e, 0xf7, 0xf7, 0xfa,
+        0x2b, 0x10,
+    ];
+
+    /// The bits of an H.265 parameter set: fixed-width fields and Exp-Golomb codes.
+    #[derive(Default)]
+    struct Bits(Vec<bool>);
+
+    impl Bits {
+        fn u(mut self, width: u32, value: u64) -> Self {
+            self.0
+                .extend((0..width).rev().map(|bit| value >> bit & 1 == 1));
+            self
+        }
+
+        fn ue(self, value: u64) -> Self {
+            let width = (value + 1).ilog2();
+            self.u(width, 0).u(width + 1, value + 1)
+        }
+
+        /// The NAL unit of these bits and `tail`, start code first.
+        fn nal(self, kind: u8, tail: &[u8]) -> Vec<u8> {
+            let mut bits = self.u(1, 1).0;
+            bits.resize(bits.len().next_multiple_of(8), false);
+            let payload = bits
+                .chunks(8)
+                .map(|byte| {
+                    byte.iter()
+                        .fold(0, |value, &bit| value << 1 | u8::from(bit))
+                })
+                .chain(tail.iter().copied());
+            let mut unit = vec![0, 0, 0, 1, kind << 1, 1];
+            let mut zeros = 0;
+            for byte in payload {
+                if zeros >= 2 && byte <= 3 {
+                    unit.push(3);
+                    zeros = 0;
+                }
+                unit.push(byte);
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+            }
+            unit
+        }
+    }
+
+    /// An H.265 key frame of 64x64 whose conformance window has these offsets: left, right, top,
+    /// and bottom, in chroma samples.
+    fn h265_key_frame(window: [u64; 4]) -> Vec<u8> {
+        let profile = |bits: Bits| bits.u(8, 1).u(32, 0x6000_0000).u(4, 9).u(44, 0).u(8, 120);
+        let vps = profile(
+            Bits::default()
+                .u(4, 0)
+                .u(2, 3)
+                .u(9, 0)
+                .u(1, 1)
+                .u(16, 0xffff),
+        );
+        let vps = vps.u(1, 1).ue(0).ue(0).ue(0).u(6, 0).ue(0).u(2, 0);
+        let sps = profile(Bits::default().u(7, 0).u(1, 1));
+        let sps = window
+            .iter()
+            .fold(sps.ue(0).ue(1).ue(64).ue(64).u(1, 1), |sps, &v| sps.ue(v));
+        let sps = sps.ue(0).ue(0).ue(4).u(1, 1).ue(0).ue(0).ue(0);
+        let sps = sps.ue(0).ue(1).ue(0).ue(1).ue(0).ue(0);
+        let sps = sps.u(4, 0).ue(0).u(5, 0);
+        let pps = Bits::default().ue(0).ue(0).u(7, 0).ue(0).ue(0).ue(0);
+        let pps = pps.u(3, 0).ue(0).ue(0).u(10, 0).ue(0).u(2, 0);
+        let slice = Bits::default().u(2, 0b10).ue(0).ue(2).ue(0);
+        [
+            vps.nal(32, &[]),
+            sps.nal(33, &[]),
+            pps.nal(34, &[]),
+            slice.nal(19, &[0x55; 64]),
+        ]
+        .concat()
+    }
+
+    /// An H.265 conformance window whose offsets wrap around 32 bits is refused: libde265 1.1.3
+    /// hands its planes out 20 samples to the right or 62 rows below where they start, and the
+    /// copy reads as far past their end.
+    #[test]
+    fn an_h265_window_past_the_picture_is_refused() {
+        let decode = |window| {
+            let mut decoder = VideoDecoder::new(Codec::H265).unwrap();
+            let decoded = decoder.decode(&h265_key_frame(window));
+            decoded.map(|got| got.then(|| decoder.frame().map(|f| (f.width, f.height))))
+        };
+        assert_eq!(decode([0; 4]).unwrap(), Some(Some((64, 64))));
+        assert_eq!(decode([1, 2, 3, 4]).unwrap(), Some(Some((58, 50))));
+        for window in [[10, (1 << 32) - 10, 0, 0], [0, 0, 31, (1 << 32) - 31]] {
+            let refused = decode(window);
+            assert!(
+                matches!(refused, Err(DecodeError::Corrupt(_))),
+                "{window:?}: {refused:?}"
+            );
+        }
     }
 
     /// A progressive JPEG is refused before its picture is sized or decoded, and the decoder
@@ -1348,19 +1610,22 @@ mod tests {
     /// cannot decode it.
     #[test]
     fn a_10_bit_vp9_frame_never_decodes_as_8_bit() {
-        const KEY: [u8; 77] = [
-            0x92, 0x49, 0x83, 0x42, 0x00, 0x09, 0xf8, 0x07, 0x7b, 0x03, 0x1c, 0x12, 0x0e, 0x0c,
-            0x2c, 0x00, 0x00, 0x48, 0x47, 0xa8, 0x3d, 0x8f, 0xc8, 0xc0, 0x0c, 0x30, 0x00, 0x6b,
-            0x41, 0x13, 0x20, 0x95, 0xe2, 0x6a, 0x41, 0xdc, 0xb8, 0x00, 0x11, 0x50, 0x1b, 0x55,
-            0x82, 0x76, 0x20, 0x4f, 0xd6, 0xa9, 0x82, 0x10, 0xc5, 0xe9, 0x8f, 0xe0, 0xa3, 0xf7,
-            0xcd, 0x66, 0x00, 0xbc, 0xd3, 0xeb, 0x11, 0x3a, 0xb5, 0xed, 0x25, 0x7b, 0x25, 0x6d,
-            0xa9, 0x8e, 0xf7, 0xf7, 0xfa, 0x2b, 0x10,
-        ];
         let mut d = VideoDecoder::new(Codec::Vp9).unwrap();
         assert!(
-            !matches!(d.decode(&KEY), Ok(true)),
+            !matches!(d.decode(&VP9_10_BIT_KEY), Ok(true)),
             "a 10-bit picture was handed on as an 8-bit one"
         );
+    }
+
+    /// Damaged VP9 key frames take the decoder's frame buffers one by one, and once none is left
+    /// it is thrown away rather than kept refusing every whole frame after them.
+    #[test]
+    fn a_vp9_decoder_out_of_frame_buffers_is_replaced() {
+        let mut d = VideoDecoder::new(Codec::Vp9).unwrap();
+        let cut = &VP9_10_BIT_KEY[..VP9_10_BIT_KEY.len() / 2];
+        let ends: Vec<_> = (0..13).map(|_| d.decode(cut).unwrap_err()).collect();
+        assert!(matches!(ends[0], DecodeError::Corrupt(_)), "{ends:?}");
+        assert!(matches!(ends[12], DecodeError::Fatal(_)), "{ends:?}");
     }
 
     #[test]

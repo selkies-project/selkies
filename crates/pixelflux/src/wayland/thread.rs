@@ -103,6 +103,7 @@ use crate::pace::{FramePace, TickTrigger};
 use crate::render_node::{
     first_render_node_index, render_node_index, render_node_name, render_node_path,
 };
+use crate::shm_reads::SharedReads;
 use crate::sink::Delivery;
 use crate::wayland::compositor::{
     ThreadCommand, publish_socket_name, set_wayland_active_codec, set_wayland_capture_err,
@@ -2813,12 +2814,19 @@ fn encode_shm_rows<T>(
         if data.stride.max(0) as usize != stride || offset.saturating_add(needed) > len {
             return Err(SHM_GONE.to_string());
         }
+        // The encoders read the rows on threads of their own, which smithay's guard leaves to die
+        // of the SIGBUS of a pool shrunk under them.
+        let reads = SharedReads::of(ptr, len).ok_or_else(|| SHM_GONE.to_string())?;
         // SAFETY: smithay maps the pool for `len` bytes for the span of this closure and the
-        // rows lie within them. Its guard turns the SIGBUS of a CPU read from a pool shrunk
-        // under it into the error mapped below. The mapping NVENC uploads a registered buffer
-        // from lies outside that guard and is read by the device alone (`ClientPins::claim`).
+        // rows lie within them, and `reads` keeps a page the client's file no longer has
+        // readable. The mapping NVENC uploads a registered buffer from lies outside both guards
+        // and is read by the device alone (`ClientPins::claim`).
         let rows = &unsafe { std::slice::from_raw_parts(ptr, len) }[offset..offset + needed];
-        encode(rows, owner)
+        let encoded = encode(rows, owner);
+        if reads.cut() {
+            return Err(SHM_GONE.to_string());
+        }
+        encoded
     })
     .map_err(|_| SHM_GONE.to_string())?
 }

@@ -486,12 +486,9 @@ impl GamepadSlots {
         #[cfg(windows)]
         pad.enter(motion);
         #[cfg(not(windows))]
-        {
-            pad.want_motion(motion);
-            if motion != pad.has_motion() {
-                let pad = pad.clone();
-                tokio::spawn(async move { pad.apply_motion().await });
-            }
+        if pad.want_motion(motion) {
+            let pad = pad.clone();
+            tokio::spawn(async move { pad.apply_motion().await });
         }
         self.heartbeats.lock().remove(&index);
         let pad = pad.clone();

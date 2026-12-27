@@ -13,21 +13,24 @@
 //! its local username fragment; the connection sees a datagram path and never learns that the
 //! socket is shared.
 //!
-//! Demultiplexing follows the ICE handshake itself. A datagram from a remote address already
-//! known belongs to the connection it was learned for. One from an unknown address is only ever
-//! STUN: a request names its connection in the USERNAME (`local:remote` fragments); a response
-//! answers a transaction that an attachment registered when it sent the request, a connectivity
-//! check or a server-reflexive query. A peer's address is learned from its request once the
-//! connection has authenticated it (`Attachment::learn_peer`), or from its answer to a check,
-//! never from a STUN server's answer, so a STUN server shared by every session maps to none of
-//! them. Anything else is dropped.
+//! Demultiplexing follows the ICE handshake itself. STUN names its connection whatever address it
+//! comes from, since a NAT can hand an address one connection still holds to another's peer: a
+//! request in the USERNAME (`local:remote` fragments); a response by the transaction it answers,
+//! which an attachment registered when it sent the request, a connectivity check or a
+//! server-reflexive query. Everything else, and STUN that names none, belongs to the connection
+//! its remote address was learned for. A peer's address is learned from its request or its answer
+//! to a check once the connection has authenticated it (`Attachment::learn_peer`), never from a
+//! STUN server's answer, so a STUN server shared by every session maps to none of them. Anything
+//! else is dropped.
 //!
 //! ICE-TCP (RFC 6544) rides the TCP port. Each accepted stream carries RFC 4571 frames, a
 //! 16-bit length ahead of every packet, and its first frame must be the peer's STUN binding
 //! request, whose USERNAME hands the stream to the connection it belongs to; from then on the
 //! stream is that connection's datagram path to the peer's address, and losing it while it
 //! carries the nominated pair ends the connection at once rather than after consent expires. A
-//! stream that sends anything else first, or nothing within the first-frame timeout, is closed.
+//! stream that sends anything else first, or nothing within the first-frame timeout, is closed,
+//! as is one past the `MAX_STREAMS` a connection holds, and the oldest where more than
+//! `MAX_UNCLAIMED` have sent nothing.
 //! Writes are bounded: once a stream's send backlog passes `TCP_WRITE_HIGH_WATER`, packets are
 //! dropped the way a full UDP socket drops them, so a slow link costs frames rather than memory,
 //! and the media layers recover from loss as they do on UDP.
@@ -36,7 +39,7 @@
 //! a peer that cannot keep up loses datagrams rather than stalling the socket every session
 //! shares.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -55,6 +58,13 @@ use super::{Inbound, Packet, Protocol};
 
 /// Seconds an accepted TCP stream has to send its STUN binding request.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// The streams one connection holds on a listener. A peer opens one for each address it checks
+/// from, and a stream is given to the connection its first request names before the request is
+/// authenticated.
+pub const MAX_STREAMS: usize = 64;
+/// The accepted streams that have not sent their first frame a listener holds; one more ends the
+/// oldest, since a peer sends its check as soon as its stream is up.
+pub const MAX_UNCLAIMED: usize = 256;
 /// Send backlog, per stream, past which packets are dropped instead of queued.
 pub const TCP_WRITE_HIGH_WATER: usize = 1 << 20;
 /// The most a peer's inbound channel holds before datagrams are dropped.
@@ -92,13 +102,12 @@ struct Route {
 /// Bookkeeping of one shared socket or listener on one local address.
 ///
 /// Attached routes are keyed by their local username fragment, learned peers by remote
-/// address, and STUN transactions in flight by transaction id together with whether their
-/// answer identifies a peer.
+/// address, and STUN transactions in flight by transaction id.
 #[derive(Default)]
 struct Table {
     by_ufrag: HashMap<String, Route>,
     by_addr: HashMap<SocketAddr, Route>,
-    by_tid: HashMap<Tid, (Route, bool)>,
+    by_tid: HashMap<Tid, Route>,
 }
 
 impl Table {
@@ -113,7 +122,7 @@ impl Table {
     fn detach(&mut self, id: u64) {
         self.by_ufrag.retain(|_, r| r.id != id);
         self.by_addr.retain(|_, r| r.id != id);
-        self.by_tid.retain(|_, (r, _)| r.id != id);
+        self.by_tid.retain(|_, r| r.id != id);
     }
 
     fn learn(&mut self, addr: SocketAddr, route: &Route, local: SocketAddr) {
@@ -137,31 +146,18 @@ impl Table {
 
     /// The attached route a datagram from `addr` belongs to, or None.
     ///
-    /// A learned peer's datagrams are routed without a look inside; only STUN from an unknown
-    /// address is parsed, to find the connection it names.
-    fn route(&mut self, data: &[u8], addr: SocketAddr, local: SocketAddr) -> Option<Route> {
-        if let Some(route) = self.by_addr.get(&addr) {
-            return Some(route.clone());
-        }
-        if !stun::is_stun(data) {
-            return None;
-        }
-        let message = stun::parse(data).ok()?;
-        match stun::class(&message) {
-            Class::Success | Class::Error => {
-                let (route, names_peer) = self.by_tid.get(&message.transaction_id.0)?.clone();
-                if names_peer {
-                    self.learn(addr, &route, local);
-                }
-                Some(route)
-            }
-            // Learned only once the connection authenticates it (`learn_peer`).
-            Class::Request => self
-                .by_ufrag
-                .get(&stun::username_fragment(&message)?)
-                .cloned(),
-            Class::Indication => None,
-        }
+    /// STUN goes to the connection it names, and all else to the one its source was learned for.
+    fn route(&self, data: &[u8], addr: SocketAddr) -> Option<Route> {
+        // Learned only once the connection authenticates it (`learn_peer`).
+        let named = stun::is_stun(data)
+            .then(|| stun::parse(data).ok())
+            .flatten()
+            .and_then(|message| match stun::class(&message) {
+                Class::Success | Class::Error => self.by_tid.get(&message.transaction_id.0),
+                Class::Request => self.by_ufrag.get(&stun::username_fragment(&message)?),
+                Class::Indication => None,
+            });
+        named.or_else(|| self.by_addr.get(&addr)).cloned()
     }
 }
 
@@ -225,7 +221,7 @@ impl UdpPoint {
             if data.is_empty() {
                 continue;
             }
-            let route = point.table.lock().unwrap().route(&data, peer, point.local);
+            let route = point.table.lock().unwrap().route(&data, peer);
             let Some(route) = route else {
                 debug!(target: "ice.mux", "{} dropped {} bytes from unknown peer {peer}", point.local, data.len());
                 continue;
@@ -445,6 +441,8 @@ pub struct TcpPoint {
     local: SocketAddr,
     table: Mutex<Table>,
     streams: Mutex<HashMap<(u64, SocketAddr), StreamSender>>,
+    /// What ends each stream no connection has claimed, the oldest first.
+    unclaimed: Mutex<VecDeque<Arc<Notify>>>,
     acceptor: Mutex<Option<JoinHandle<()>>>,
     first_frame_timeout: Duration,
     dropped: AtomicU64,
@@ -464,6 +462,7 @@ impl TcpPoint {
             local,
             table: Mutex::new(Table::default()),
             streams: Mutex::new(HashMap::new()),
+            unclaimed: Mutex::new(VecDeque::new()),
             acceptor: Mutex::new(None),
             first_frame_timeout,
             dropped: AtomicU64::new(0),
@@ -502,6 +501,7 @@ impl TcpPoint {
         let backlog = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(Notify::new());
+        self.hold_unclaimed(&shutdown);
         let mut closing = self.closing.subscribe();
         let writer_backlog = backlog.clone();
         let writer_task = tokio::spawn(async move {
@@ -561,7 +561,10 @@ impl TcpPoint {
                         let Some(route) = self.claim(&frame, peer) else {
                             break 'read;
                         };
-                        self.add_stream(route.id, peer, sender.clone());
+                        if !self.add_stream(route.id, peer, sender.clone()) {
+                            break 'read;
+                        }
+                        self.release_unclaimed(&shutdown);
                         owner = Some(route.clone());
                         route
                     }
@@ -580,6 +583,7 @@ impl TcpPoint {
             }
         }
         writer_task.abort();
+        self.release_unclaimed(&shutdown);
         if let Some(route) = owner {
             let still_ours = {
                 let mut streams = self.streams.lock().unwrap();
@@ -637,11 +641,39 @@ impl TcpPoint {
         owner
     }
 
-    fn add_stream(&self, id: u64, peer: SocketAddr, sender: StreamSender) {
-        let previous = self.streams.lock().unwrap().insert((id, peer), sender);
-        if let Some(previous) = previous {
+    /// Hold a stream no connection has claimed yet, ending the oldest past `MAX_UNCLAIMED`.
+    fn hold_unclaimed(&self, shutdown: &Arc<Notify>) {
+        let mut unclaimed = self.unclaimed.lock().unwrap();
+        unclaimed.push_back(shutdown.clone());
+        if unclaimed.len() > MAX_UNCLAIMED
+            && let Some(oldest) = unclaimed.pop_front()
+        {
+            debug!(target: "ice.mux", "{} ending the oldest of {MAX_UNCLAIMED} streams no connection claimed", self.local);
+            oldest.notify_one();
+        }
+    }
+
+    fn release_unclaimed(&self, shutdown: &Arc<Notify>) {
+        self.unclaimed
+            .lock()
+            .unwrap()
+            .retain(|held| !Arc::ptr_eq(held, shutdown));
+    }
+
+    /// Hold a connection's stream, in place of the one it had from `peer`; false past
+    /// `MAX_STREAMS`.
+    fn add_stream(&self, id: u64, peer: SocketAddr, sender: StreamSender) -> bool {
+        let mut streams = self.streams.lock().unwrap();
+        if !streams.contains_key(&(id, peer))
+            && streams.keys().filter(|(owner, _)| *owner == id).count() >= MAX_STREAMS
+        {
+            info!(target: "ice", "{} closing {peer}: its connection holds {MAX_STREAMS} streams", self.local);
+            return false;
+        }
+        if let Some(previous) = streams.insert((id, peer), sender) {
             previous.close();
         }
+        true
     }
 
     fn close_streams_of(&self, id: u64) {
@@ -866,13 +898,10 @@ impl Attachment {
     }
 
     /// Route the answer to a STUN request this connection sends back to it.
-    ///
-    /// `names_peer` says the request is an ICE check, so the answer's source is the peer and
-    /// is learned; a STUN server's answer is not.
-    pub fn expect_response(&self, transaction_id: Tid, names_peer: bool) {
+    pub fn expect_response(&self, transaction_id: Tid) {
         let mut table = self.table();
         if let Some(route) = table.route_by_id(self.id) {
-            table.by_tid.insert(transaction_id, (route, names_peer));
+            table.by_tid.insert(transaction_id, route);
         }
     }
 
@@ -881,7 +910,8 @@ impl Attachment {
         self.table().by_tid.remove(transaction_id);
     }
 
-    /// Route `addr`'s datagrams to this connection: a check from it authenticated.
+    /// Route `addr`'s datagrams to this connection: a check from it, or its answer to one,
+    /// authenticated.
     pub fn learn_peer(&self, addr: SocketAddr) {
         let local = self.local_addr();
         let mut table = self.table();

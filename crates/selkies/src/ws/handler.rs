@@ -339,6 +339,8 @@ where
             };
             if message.is_pong() {
                 client.note_pong(message.as_payload());
+            } else if message.is_ping() {
+                client.answered_ping();
             } else if let Some((code, _)) = message.as_close() {
                 client.set_closed(Some(code.into()));
                 break;
@@ -622,6 +624,16 @@ impl Connection {
             .lock()
             .clients
             .insert(self.client.id, self.client.clone());
+        // A change of the table since the lookup above reconciled the sockets listed by then,
+        // which this one was not.
+        if secure && !service.holds_role(token, &perms.role) {
+            service.reg.lock().clients.remove(&self.client.id);
+            warn!(target: "ws", "Rejecting connection from {}: its token was revoked as it connected.", self.client.remote);
+            self.client
+                .close(4001, "Invalid authentication token")
+                .await;
+            return false;
+        }
         self.registered = true;
         info!(target: "ws", "Client {} connected ({}, role {}, slot {}).", self.client.remote,
             if secure { "token" } else { "legacy" }, perms.role, perms.slot);
@@ -1030,13 +1042,25 @@ impl Connection {
             pcm: false,
         });
         if self.client.is_viewer() {
+            // Said again, they concern this page alone, and its key frame is everyone's.
+            let joins = !std::mem::replace(&mut self.initial_settings_processed, true);
+            let page = vec![self.client.clone()];
+            if !joins && !service.repair_taken(id, &self.shown_display(), "settings") {
+                service.tell_stream_resolution(page).await;
+                return Flow::Continue(());
+            }
             let display_id = service.reg.lock().seat_viewer(id, &parsed.display_id);
-            info!(target: "ws", "Viewer {} joins the '{display_id}' stream.", self.client.remote);
-            self.initial_settings_processed = true;
+            if joins {
+                info!(target: "ws", "Viewer {} joins the '{display_id}' stream.", self.client.remote);
+            }
             if !service.reg.lock().running.contains(&display_id) {
                 service.ensure_viewer_capture().await;
             }
-            service.broadcast_stream_resolution().await;
+            if joins {
+                service.broadcast_stream_resolution().await;
+            } else {
+                service.tell_stream_resolution(page).await;
+            }
             // Only the joining viewer is reset; the IDR opens its key frame gate now, since an
             // infinite GOP schedules none.
             self.client
@@ -1673,6 +1697,7 @@ impl Connection {
             reg.viewers.remove(&id);
             reg.repair_times.remove(&(id, "keyframe"));
             reg.repair_times.remove(&(id, "lost"));
+            reg.repair_times.remove(&(id, "settings"));
             reg.video_paused.remove(&id);
             reg.stats_subscribers.remove(&id);
             reg.bulk.remove(&id);

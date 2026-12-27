@@ -161,7 +161,8 @@ before-all = """
             cmake --install build)
     }
 
-    # patches/libvpx copies only the blocks a frame's active map leaves active
+    # patches/libvpx copies only the blocks a frame's active map leaves active,
+    # and bounds the picture the VP9 decoder allocates for
     # (scripts/build-libvpx.sh builds the same for every other build).
     build_libvpx() {
         (cd /tmp && \

@@ -15,9 +15,9 @@ use std::io::Cursor;
 use std::ops::Range;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder};
 
-use super::{Entry, Payload, SECRET_HINTS, flavors, secret_hint};
+use super::{Entry, Payload, SECRET_HINTS, flavors, png, secret_hint};
 
 /// The most a text or a markup copy may hold, the X11 monitor's bound on a read.
 pub const MAX_TEXT: usize = 64 << 20;
@@ -536,11 +536,13 @@ fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// A picture as a `CF_DIBV5` with its alpha, from which Windows makes the older bitmap formats for
 /// the programs that ask for those; `None` for a picture nothing here decodes.
 pub fn picture_to_dib(picture: &[u8]) -> Option<Vec<u8>> {
-    let decoded = image::load_from_memory(picture).ok()?.into_rgba8();
-    let (width, height) = decoded.dimensions();
+    // Judged by the header, since the pixels are four bytes each once decoded, whatever they were.
+    let decoder = png::decoder_of(picture).ok()?;
+    let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return None;
     }
+    let decoded = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
     let row = width as usize * 4;
     let size = row * height as usize;
     let mut dib = Vec::with_capacity(V5_HEADER + size);

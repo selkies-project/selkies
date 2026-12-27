@@ -48,7 +48,9 @@ use smithay::wayland::image_copy_capture::{
 };
 use smithay::input::dnd::{DnDGrab, DndFocus, GrabType, Source};
 use std::sync::Arc;
-use crate::wayland::cursor::{Cursor, CursorJob};
+use crate::wayland::cursor::{
+    Cursor, CursorJob, CursorSender, is_sprite_sized, shm_sprite,
+};
 use crate::wayland::keymap::KeymapPolicy;
 use smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
     zwp_virtual_keyboard_manager_v1::{self, ZwpVirtualKeyboardManagerV1},
@@ -111,7 +113,7 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel::State as XdgState,
+        wayland_protocols::xdg::shell::server::{xdg_toplevel::State as XdgState, xdg_wm_base},
         wayland_server::{
             Client, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason, GlobalId, ObjectId},
@@ -1236,7 +1238,7 @@ pub struct AppState {
     /// so sprite resolution is skipped while nobody listens.
     pub cursor_callback_set: bool,
     /// Cursor delivery jobs to the `wl-cursor` worker (PNG encode + sink call off-thread).
-    pub cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+    pub cursor_tx: CursorSender,
     pub clipboard_callback: Option<Arc<dyn crate::sink::ClipboardSink>>,
     /// The mimes of the current client selection staged for one read, delivered together; an
     /// empty list stages the report of a selection a client cleared.
@@ -1562,12 +1564,64 @@ impl WlrLayerShellHandler for AppState {
     }
 }
 
+/// The most subsurfaces one below another a client may nest, itself included: a tree is walked by
+/// recursion on every commit and render, which a chain of thousands overflows the stack of.
+/// Toolkits nest a handful.
+const MAX_SUBSURFACE_DEPTH: usize = 100;
+
+/// Whether the tree `surface` just joined under `parent` runs past [`MAX_SUBSURFACE_DEPTH`].
+fn nests_too_deep(surface: &WlSurface, parent: &WlSurface) -> bool {
+    use smithay::wayland::compositor::{get_children, get_parent};
+    let mut depth = 2;
+    let mut above = get_parent(parent);
+    while let Some(next) = above {
+        depth += 1;
+        above = get_parent(&next);
+    }
+    let mut below = get_children(surface);
+    while depth <= MAX_SUBSURFACE_DEPTH && !below.is_empty() {
+        depth += 1;
+        below = below.iter().flat_map(get_children).collect();
+    }
+    depth > MAX_SUBSURFACE_DEPTH
+}
+
+/// The most popups one below another a client may nest: every one of them is walked through for
+/// each below it, on every commit and render, so a chain of a thousand holds the compositor up for
+/// seconds. Menus nest some ten deep, each opened from the one before by its user.
+const MAX_POPUP_DEPTH: usize = 100;
+
+/// Whether `popup` stands further below its window than [`MAX_POPUP_DEPTH`].
+fn popup_too_deep(popup: &PopupSurface) -> bool {
+    let mut above = popup.get_parent_surface();
+    for _ in 0..MAX_POPUP_DEPTH {
+        let Some(parent) = above.filter(|s| get_role(s) == Some(XDG_POPUP_ROLE)) else {
+            return false;
+        };
+        above = with_states(&parent, |states| {
+            let data = states.data_map.get::<XdgPopupSurfaceData>()?;
+            data.lock().unwrap().parent.clone()
+        });
+    }
+    above.is_some()
+}
+
 /// Core `wl_compositor` protocol: per-surface commit handling plus the window
 /// map/configure/focus state machine.
 impl CompositorHandler for AppState {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
     }
+
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        if nests_too_deep(surface, parent) {
+            surface.post_error(
+                smithay::reexports::wayland_server::protocol::wl_surface::Error::DefunctRoleObject,
+                format!("subsurfaces nested past {MAX_SUBSURFACE_DEPTH}"),
+            );
+        }
+    }
+
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
             return &data.compositor_state;
@@ -2851,48 +2905,34 @@ impl AppState {
 
                 let shm_result = with_buffer_contents(&buffer, |ptr, len, spec| {
                     // SAFETY: smithay maps the pool for `len` bytes for the span of this closure.
-                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let bytes =
+                        shm_sprite(pool, spec.width, spec.height, spec.stride, spec.offset)?;
                     let mut hasher = DefaultHasher::new();
                     spec.width.hash(&mut hasher);
                     spec.height.hash(&mut hasher);
-                    spec.stride.hash(&mut hasher);
-                    spec.offset.hash(&mut hasher);
                     spec.format.hash(&mut hasher);
-                    let start = (spec.offset.max(0) as usize).min(len);
-                    let span =
-                        (spec.stride.max(0) as usize).saturating_mul(spec.height.max(0) as usize);
-                    let end = start.saturating_add(span).min(len);
-                    slice[start..end].hash(&mut hasher);
-                    let hash = hasher.finish();
-                    (
-                        hash,
-                        spec.width,
-                        spec.height,
-                        spec.stride,
-                        spec.format,
-                        spec.offset,
-                        slice.to_vec(),
-                    )
+                    bytes.hash(&mut hasher);
+                    Some(CursorJob::Shm {
+                        hash: hasher.finish(),
+                        width: spec.width,
+                        height: spec.height,
+                        stride: spec.width * 4,
+                        offset: 0,
+                        opaque: spec.format == wl_shm::Format::Xrgb8888,
+                        bytes,
+                        hot_x,
+                        hot_y,
+                    })
                 });
 
                 let job = match shm_result {
-                    Ok((hash, width, height, stride, format, buf_offset, raw_bytes)) => {
-                        Some(CursorJob::Shm {
-                            hash,
-                            width,
-                            height,
-                            stride,
-                            offset: buf_offset,
-                            opaque: format == wl_shm::Format::Xrgb8888,
-                            bytes: raw_bytes,
-                            hot_x,
-                            hot_y,
-                        })
-                    }
+                    Ok(job) => job,
                     Err(BufferAccessError::NotManaged) => {
                         let mut gles_job = None;
                         let dmabuf_opt = get_dmabuf(&buffer).ok().cloned();
                         if let Some(mut dmabuf) = dmabuf_opt
+                            && is_sprite_sized(dmabuf.width() as i32, dmabuf.height() as i32)
                             && let Some(renderer) = self.gles_renderer.as_mut()
                         {
                             let width = dmabuf.width() as i32;
@@ -4651,6 +4691,13 @@ impl AppState {
         if self.popups.find_popup(popup.wl_surface()).is_some() {
             return;
         }
+        if popup_too_deep(&popup) {
+            popup.wl_surface().post_error(
+                xdg_wm_base::Error::InvalidPopupParent,
+                format!("popups nested past {MAX_POPUP_DEPTH}"),
+            );
+            return;
+        }
         self.unconstrain_popup(&popup);
         if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
             eprintln!("[Wayland] Failed to track popup: {err:?}");
@@ -4998,6 +5045,15 @@ impl XdgShellHandler for AppState {
     }
 }
 
+/// The text of a client's keymap, which the protocol hands over NUL-terminated. libxkbcommon
+/// before 1.6 takes a NUL in the text for a syntax error.
+fn keymap_text(mut bytes: Vec<u8>) -> Option<String> {
+    if let Some(end) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(end);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// In-house `zwp_virtual_keyboard_v1` implementation. Smithay's manager swaps the
 /// client-visible seat keymap to the virtual keyboard's keymap on every VK event and never
 /// restores it, leaving every client holding a foreign keymap (and killing the compositor's
@@ -5073,8 +5129,8 @@ impl Dispatch<ZwpVirtualKeyboardV1, PfVirtualKeyboard> for AppState {
                 if format != 1 {
                     return;
                 }
-                // The size is the client's word: mapping past the file's end faults the
-                // compositor thread. A keymap is tens of kilobytes.
+                // The size is the client's word, and so is the file, which it can cut at any
+                // time: a mapping of it would fault this thread. A keymap is tens of kilobytes.
                 const MAX_KEYMAP_BYTES: u64 = 4 << 20;
                 let file = std::fs::File::from(fd);
                 let length = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -5084,18 +5140,20 @@ impl Dispatch<ZwpVirtualKeyboardV1, PfVirtualKeyboard> for AppState {
                     );
                     return;
                 }
-                let fd = std::os::fd::OwnedFd::from(file);
+                let mut text = vec![0u8; size as usize];
                 let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &ctx,
-                        fd,
-                        size as usize,
-                        xkb::KEYMAP_FORMAT_TEXT_V1,
-                        xkb::KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                };
-                let Ok(Some(keymap)) = keymap else {
+                let keymap = std::os::unix::fs::FileExt::read_exact_at(&file, &mut text, 0)
+                    .ok()
+                    .and_then(|()| keymap_text(text))
+                    .and_then(|text| {
+                        xkb::Keymap::new_from_string(
+                            &ctx,
+                            text,
+                            xkb::KEYMAP_FORMAT_TEXT_V1,
+                            xkb::KEYMAP_COMPILE_NO_FLAGS,
+                        )
+                    });
+                let Some(keymap) = keymap else {
                     eprintln!("[Wayland] virtual-keyboard keymap failed to compile; ignoring.");
                     return;
                 };
@@ -5288,6 +5346,23 @@ mod stride_tests {
     #[test]
     fn truncated_buffer_keeps_full_row() {
         assert_eq!(rgba_readback_stride(10, 5, 64), 64 * 4);
+    }
+}
+
+#[cfg(test)]
+mod keymap_text_tests {
+    use super::keymap_text;
+
+    #[test]
+    fn a_keymap_ends_before_its_nul() {
+        let text = |bytes: &[u8]| keymap_text(bytes.to_vec());
+        assert_eq!(text(b"xkb_keymap {};\0").as_deref(), Some("xkb_keymap {};"));
+        assert_eq!(
+            text(b"xkb_keymap {};\0\0\xff").as_deref(),
+            Some("xkb_keymap {};")
+        );
+        assert_eq!(text(b"xkb_keymap {};").as_deref(), Some("xkb_keymap {};"));
+        assert_eq!(text(b"\xff\0"), None);
     }
 }
 

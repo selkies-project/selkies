@@ -21,10 +21,11 @@
 //! beside the newcomer as a page of another tab (`beside`). Each is scoped per display, so
 //! a second display never supersedes the primary. Two live auto-reconnecting pages would
 //! trade a session forever, so past `eviction_storm_limit` takeovers inside
-//! `eviction_storm_window` the newest claimant is refused with 4000 and the holder stays. A
-//! viewer never supersedes a live controller; it reaps a dead one. A viewer of a secondary
-//! display is let in whether or not that display has a controller: the server peer shows it
-//! another while it has none.
+//! `eviction_storm_window` the newest claimant is refused with 4000 and the holder stays; the
+//! takeovers are counted by the claimant's role, or viewers trading a session would keep its
+//! controller out. A viewer never supersedes a live controller; it reaps a dead one. A viewer
+//! of a secondary display is let in whether or not that display has a controller: the server
+//! peer shows it another while it has none.
 //!
 //! A client whose socket was cut with no close frame keeps its session for `session_hold`
 //! when its hello named a resume key: a hello naming that key takes the session over under
@@ -46,7 +47,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::socket::{Inbound, PeerSocket};
+use super::socket::{Inbound, MESSAGE_MAX_BYTES, PeerSocket};
 use super::wire::{ClientType, Hello, Refusal, SessionStart, parse_hello, split_word};
 use crate::sdp::offer::random_id;
 
@@ -54,6 +55,9 @@ use crate::sdp::offer::random_id;
 pub const SESSION_HOLD: Duration = Duration::from_secs(3);
 /// Lines addressed to a held client, kept for its resume.
 pub const HELD_LINES_MAX: usize = 256;
+/// How long a socket has to say its hello. A page asks its decoders what they play between the
+/// two, up to five questions of `DECODER_PROBE_TIMEOUT_MS` (10 s) each where they do not answer.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
 /// The window the takeover-storm breaker counts takeovers in.
 pub const EVICTION_STORM_WINDOW: Duration = Duration::from_secs(5);
 /// The takeovers inside the window that make a storm.
@@ -93,6 +97,8 @@ impl SessionAuthority for OpenAuthority {
 pub struct SignalingOptions {
     /// How long a socket stays quiet before a keepalive ping.
     pub keepalive_timeout: Duration,
+    /// How long a socket has to say its hello.
+    pub hello_timeout: Duration,
     pub enable_sharing: bool,
     pub enable_shared: bool,
     pub enable_player2: bool,
@@ -108,6 +114,7 @@ impl Default for SignalingOptions {
     fn default() -> SignalingOptions {
         SignalingOptions {
             keepalive_timeout: Duration::from_secs(30),
+            hello_timeout: HELLO_TIMEOUT,
             enable_sharing: false,
             enable_shared: true,
             enable_player2: false,
@@ -130,9 +137,9 @@ enum Status {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum StormKey {
-    Client(String),
+    Client(String, Option<ClientType>),
     Controller(String),
-    Slot(String, i64),
+    Slot(String, i64, Option<ClientType>),
     Token(String, Option<String>),
 }
 
@@ -222,6 +229,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// What became of a line a peer sent.
+enum Handled {
+    Done,
+    /// The peer is no longer registered.
+    Gone,
+    /// The server peer's queue has no room for the line, of this length: every page shares it,
+    /// so its sender waits rather than have it cut.
+    Full(Arc<PeerSocket>, usize),
 }
 
 /// The end of a connection's service, run when `serve` returns or is dropped.
@@ -378,9 +395,20 @@ impl PeerRegistry {
         host: Option<&str>,
         ceiling: Option<ClientType>,
     ) {
+        let deadline = tokio::time::Instant::now() + self.options.hello_timeout;
         let text = loop {
-            match inbound.recv().await {
-                Some(Inbound::Ping(data)) => socket.pong(data),
+            let Ok(frame) = tokio::time::timeout_at(deadline, inbound.recv()).await else {
+                info!(target: "signaling", "Closing {raddr}: no hello in {:?}", self.options.hello_timeout);
+                socket.close(1002, "no hello");
+                return;
+            };
+            match frame {
+                Some(Inbound::Ping(data)) => {
+                    socket.pong(data);
+                    if socket.is_closed() {
+                        return;
+                    }
+                }
                 Some(Inbound::Pong(_)) => {}
                 Some(Inbound::Text(text)) => break text,
                 Some(Inbound::Binary) => {
@@ -424,8 +452,24 @@ impl PeerRegistry {
                     socket.ping();
                 }
                 Ok(Some(Inbound::Text(text))) => {
-                    if !self.handle_text(&peer_id, &socket, &text) {
+                    if text.len() > MESSAGE_MAX_BYTES {
+                        warn!(target: "signaling", "Closing peer {peer_id}: a message of {} bytes", text.len());
+                        socket.close(1009, "message too large");
                         return;
+                    }
+                    loop {
+                        match self.handle_text(&peer_id, &socket, &text) {
+                            Handled::Done => break,
+                            Handled::Gone => return,
+                            Handled::Full(server, len) => tokio::select! {
+                                () = server.room(len) => {}
+                                () = server.closed_here() => {}
+                                () = socket.closed_here() => {
+                                    end.cut = socket.was_aborted();
+                                    return;
+                                }
+                            },
+                        }
                     }
                 }
                 Ok(Some(Inbound::Binary)) => {
@@ -759,7 +803,7 @@ impl PeerRegistry {
         };
         const STORM: &str = "Session takeover loop detected; another page holds this session.";
         if !self.options.enable_sharing {
-            let key = StormKey::Client(display.to_owned());
+            let key = StormKey::Client(display.to_owned(), client_type);
             let existing: Vec<String> = state
                 .by_age()
                 .iter()
@@ -798,7 +842,7 @@ impl PeerRegistry {
                 let key = if by_token {
                     StormKey::Token(display.to_owned(), hello.client_token.clone())
                 } else {
-                    StormKey::Slot(display.to_owned(), slot)
+                    StormKey::Slot(display.to_owned(), slot, client_type)
                 };
                 let colliding: Vec<String> = state
                     .by_age()
@@ -913,15 +957,15 @@ impl PeerRegistry {
         Ok(())
     }
 
-    /// Handle one text line from a registered peer. Returns whether the connection goes on.
-    fn handle_text(&self, peer_id: &str, socket: &Arc<PeerSocket>, msg: &str) -> bool {
+    /// Handle one text line from a registered peer.
+    fn handle_text(&self, peer_id: &str, socket: &Arc<PeerSocket>, msg: &str) -> Handled {
         let mut state = self.state();
         let Some(status) = state.peers.get(peer_id).map(|peer| peer.status.clone()) else {
             error!(target: "signaling", "Peer {peer_id} not found in the registry");
-            return false;
+            return Handled::Gone;
         };
         match status {
-            Status::Session => Self::relay_session(&mut state, peer_id, msg),
+            Status::Session => return Self::relay_session(&mut state, peer_id, msg),
             Status::Room(room_id) => Self::relay_room(&state, peer_id, socket, &room_id, msg),
             Status::Idle if msg.starts_with("SESSION") => {
                 Self::start_session(&mut state, peer_id, socket, msg)
@@ -933,19 +977,19 @@ impl PeerRegistry {
                 debug!(target: "signaling", "Ignoring an unknown message from {peer_id}");
             }
         }
-        true
+        Handled::Done
     }
 
     /// Relay `<peer-id> <message>` between session partners, in either direction. What a cut
     /// partner cannot take waits for its resume, up to `HELD_LINES_MAX`.
-    fn relay_session(state: &mut State, peer_id: &str, msg: &str) {
+    fn relay_session(state: &mut State, peer_id: &str, msg: &str) -> Handled {
         let Some((other_id, body)) = split_word(msg) else {
             warn!(target: "signaling", "Malformed session message from {peer_id}");
-            return;
+            return Handled::Done;
         };
         if !state.peers.contains_key(other_id) {
             warn!(target: "signaling", "Peer {other_id} not found for session message relay");
-            return;
+            return Handled::Done;
         }
         let partners = state
             .sessions
@@ -957,20 +1001,24 @@ impl PeerRegistry {
                 .is_some_and(|peer| peer == peer_id);
         if !partners {
             warn!(target: "signaling", "Rejecting session relay {peer_id} -> {other_id}: not session partners");
-            return;
+            return Handled::Done;
         }
         let Some(other) = state.peers.get_mut(other_id) else {
-            return;
+            return Handled::Done;
         };
         if other.status != Status::Session {
             warn!(target: "signaling", "Rejecting session relay {peer_id} -> {other_id}: target not in a session");
-            return;
+            return Handled::Done;
         }
         debug!(target: "signaling", "{peer_id} -> {other_id}: {} bytes", body.len());
         let line = format!("{peer_id} {body}");
+        if other.is_server && !other.socket.is_closed() && !other.socket.has_room(line.len()) {
+            return Handled::Full(Arc::clone(&other.socket), line.len());
+        }
         if other.socket.send_text(line.clone()).is_err() && other.held.len() < HELD_LINES_MAX {
             other.held.push(line);
         }
+        Handled::Done
     }
 
     fn relay_room(

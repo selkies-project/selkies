@@ -683,18 +683,17 @@ impl TwccSender {
         let mut delay_last: Option<f64> = None;
         for &(seq, _, _) in &arrivals {
             let released = self.history.get(&seq).map(|sent| sent.released);
-            self.arrived
-                .entry(seq)
-                .and_modify(|arrived| {
-                    arrived.at = now;
-                    if let Some(released) = released {
-                        arrived.released = released;
-                    }
-                })
-                .or_insert(Arrived {
+            // Reported again it is the same arrival, which adds nothing to what is held.
+            if released.is_none() && self.arrived.contains_key(&seq) {
+                continue;
+            }
+            self.arrived.insert(
+                seq,
+                Arrived {
                     at: now,
                     released: released.flatten(),
-                });
+                },
+            );
             self.arrived_order.push_back((seq, now));
         }
         while let Some(&(seq, at)) = self.arrived_order.front() {
@@ -1369,6 +1368,21 @@ mod tests {
         assert_eq!(tr.missing_len(), 0);
         feedback(&mut tr, 1, &[t(100.0)]);
         assert!(tr.take_window(5.0).is_none());
+    }
+
+    /// A receiver reporting the same packets over and over adds nothing to what is held of them.
+    #[test]
+    fn repeated_feedback_holds_each_arrival_once() {
+        let mut tr = TwccSender::new(0.0);
+        for _ in 0..1000 {
+            let seq = tr.next(100, 0.0);
+            tr.released(seq, 0.0);
+        }
+        let fci = pack_twcc_fci(0, &vec![t(10.0); 2000], 0);
+        for i in 0..100 {
+            tr.process_feedback(&fci, f64::from(i) * 0.01, 12_500.0);
+        }
+        assert_eq!((tr.arrived.len(), tr.arrived_order.len()), (2000, 2000));
     }
 
     #[test]

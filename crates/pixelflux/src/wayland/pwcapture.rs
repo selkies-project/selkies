@@ -38,7 +38,7 @@ use smithay::backend::allocator::{Fourcc, Modifier};
 use smithay::utils::{Physical, Rectangle};
 
 use crate::pipewire::*;
-use crate::wayland::cursor::CursorJob;
+use crate::wayland::cursor::{CursorJob, CursorSender};
 use crate::wayland::host::{CursorSprite, FrameSink, HostCpuFrame, HostFrame, trace};
 
 const FOURCC_XR24: u32 = 0x3432_5258;
@@ -367,7 +367,7 @@ struct Shared {
     api: Api,
     stream: AtomicPtr<c_void>,
     sink: FrameSink,
-    cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+    cursor_tx: CursorSender,
     cfg: Mutex<StreamConfig>,
     negotiated: Mutex<Option<Negotiated>>,
     buffers: Mutex<Vec<BufferSlot>>,
@@ -1046,6 +1046,13 @@ fn header_pts(buf: &SpaBuffer) -> Option<i64> {
         .filter(|pts| *pts > 0)
 }
 
+/// A descriptor of our own for `data`'s memory, or none where it carries none or the process has
+/// none left.
+fn dup_fd(data: &SpaData) -> Option<OwnedFd> {
+    let fd = unsafe { libc::dup(data.fd as c_int) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// Build the slot's import on its first frame: the dmabuf planes as a `Dmabuf` of duplicated
 /// fds, or the memfd mapped whole.
 unsafe fn import_slot(slot: &mut BufferSlot, buf: &SpaBuffer, n: &Negotiated) -> bool {
@@ -1062,21 +1069,18 @@ unsafe fn import_slot(slot: &mut BufferSlot, buf: &SpaBuffer, n: &Negotiated) ->
         );
         for i in 0..buf.n_datas as usize {
             let d = unsafe { &*buf.datas.add(i) };
-            let dup = unsafe { libc::dup(d.fd as c_int) };
-            if dup < 0 {
+            let Some(fd) = dup_fd(d) else {
                 return false;
-            }
+            };
             let chunk = unsafe { &*d.chunk };
-            builder.add_plane(
-                unsafe { OwnedFd::from_raw_fd(dup) },
-                chunk.offset,
-                chunk.stride as u32,
-            );
+            builder.add_plane(fd, chunk.offset, chunk.stride as u32);
         }
         slot.dmabuf = builder.build();
         slot.dmabuf.is_some()
     } else if d0.type_ == SPA_DATA_MEMFD {
-        let file = unsafe { std::fs::File::from_raw_fd(libc::dup(d0.fd as c_int)) };
+        let Some(file) = dup_fd(d0).map(std::fs::File::from) else {
+            return false;
+        };
         let map = unsafe {
             memmap2::MmapOptions::new()
                 .offset(u64::from(d0.mapoffset))
@@ -1262,7 +1266,7 @@ impl PwStream {
         core: &Arc<PwCore>,
         node_id: u32,
         sink: FrameSink,
-        cursor_tx: std::sync::mpsc::Sender<CursorJob>,
+        cursor_tx: CursorSender,
         cfg: StreamConfig,
     ) -> Result<Self, String> {
         let api = core.api;
@@ -1505,6 +1509,32 @@ mod tests {
 
     const PERIOD: i64 = 16_683_333;
     const NOW: i64 = 5_000_000_000_000;
+
+    /// A buffer whose descriptor cannot be duplicated, the process having none left or the
+    /// buffer carrying none, is given back rather than read: this runs in PipeWire's callback,
+    /// where a panic ends the process.
+    #[test]
+    fn a_buffer_with_no_descriptor_is_not_imported() {
+        let mut chunk: SpaChunk = unsafe { std::mem::zeroed() };
+        let format = Negotiated {
+            width: 16,
+            height: 16,
+            fourcc: FOURCC_XR24,
+            modifier: None,
+        };
+        for kind in [SPA_DATA_MEMFD, SPA_DATA_DMABUF] {
+            let mut data: SpaData = unsafe { std::mem::zeroed() };
+            data.type_ = kind;
+            data.fd = -1;
+            data.maxsize = 16 * 16 * 4;
+            data.chunk = &mut chunk;
+            let mut buf: SpaBuffer = unsafe { std::mem::zeroed() };
+            buf.n_datas = 1;
+            buf.datas = &mut data;
+            let mut slot = BufferSlot::default();
+            assert!(!unsafe { import_slot(&mut slot, &buf, &format) }, "{kind}");
+        }
+    }
 
     /// A stream starts unconnected and connecting; only a transition back to unconnected from
     /// a connected or connecting state, or an error while unconnected, is a lost connection.

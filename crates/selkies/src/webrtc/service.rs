@@ -29,6 +29,7 @@
 //! frame, shown until the resized one arrives.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -139,6 +140,69 @@ impl SessionAuthority for TokensAuthority {
     }
 }
 
+/// What one peer's signaling may hold while an earlier event of it is handled, the start of its
+/// session among them: a description at its longest and hundreds of candidates.
+pub(crate) const PEER_QUEUE_MAX_BYTES: usize = 2 * selkies_rtc::sdp::MAX_REMOTE_SDP;
+
+/// The way to a peer's task (`run_peer_events`), which handles its events in order.
+#[derive(Clone)]
+pub(crate) struct PeerQueue {
+    tx: mpsc::UnboundedSender<ClientEvent>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// The task's end of a `PeerQueue`.
+pub(crate) struct PeerEvents {
+    rx: mpsc::UnboundedReceiver<ClientEvent>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// What an event counts toward `PEER_QUEUE_MAX_BYTES`: what a page can send, as often as it likes.
+fn event_weight(event: &ClientEvent) -> usize {
+    match event {
+        ClientEvent::Sdp { kind, sdp, .. } => size_of::<ClientEvent>() + kind.len() + sdp.len(),
+        ClientEvent::Ice { ice, .. } => {
+            let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+            size_of::<ClientEvent>() + text(&ice.candidate) + text(&ice.sdp_mid)
+        }
+        _ => 0,
+    }
+}
+
+impl PeerQueue {
+    pub(crate) fn new() -> (PeerQueue, PeerEvents) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let events = PeerEvents {
+            rx,
+            queued: Arc::clone(&queued),
+        };
+        (PeerQueue { tx, queued }, events)
+    }
+
+    /// Queue an event; false for one past the bound, which is dropped.
+    pub(crate) fn send(&self, event: ClientEvent) -> bool {
+        let weight = event_weight(&event);
+        if self.queued.fetch_add(weight, Ordering::AcqRel) + weight > PEER_QUEUE_MAX_BYTES
+            && weight > 0
+        {
+            self.queued.fetch_sub(weight, Ordering::AcqRel);
+            return false;
+        }
+        let _ = self.tx.send(event);
+        true
+    }
+}
+
+impl PeerEvents {
+    pub(crate) async fn recv(&mut self) -> Option<ClientEvent> {
+        let event = self.rx.recv().await?;
+        self.queued
+            .fetch_sub(event_weight(&event), Ordering::AcqRel);
+        Some(event)
+    }
+}
+
 /// What the service remembers. The lock is taken for short sections and never across an await.
 pub(crate) struct State {
     pub seeds: Seeds,
@@ -183,7 +247,7 @@ pub(crate) struct State {
     pub stop_grace: Option<JoinHandle<()>>,
     /// How often a page left a host's monitors, which only the last leaving puts back.
     pub host_left: u64,
-    pub peer_events: HashMap<String, mpsc::UnboundedSender<ClientEvent>>,
+    pub peer_events: HashMap<String, PeerQueue>,
     /// Whether a page has the cursor composited into the video (`handle_pointer_visible`); a
     /// display's capture starts as this stands.
     pub pointer_visible: bool,
@@ -667,20 +731,22 @@ impl WebRtcService {
                 st.peer_events
                     .entry(peer.clone())
                     .or_insert_with(|| {
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        tokio::spawn(self.clone().run_peer_events(rx));
-                        tx
+                        let (queue, events) = PeerQueue::new();
+                        tokio::spawn(self.clone().run_peer_events(events));
+                        queue
                     })
                     .clone()
             };
-            let _ = queue.send(event);
+            if !queue.send(event) {
+                debug!(target: "webrtc", "Dropping a signaling message of peer {peer}: {PEER_QUEUE_MAX_BYTES} bytes of them wait");
+            }
             if ended {
                 self.st.lock().peer_events.remove(&peer);
             }
         }
     }
 
-    async fn run_peer_events(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<ClientEvent>) {
+    async fn run_peer_events(self: Arc<Self>, mut events: PeerEvents) {
         while let Some(event) = events.recv().await {
             match event {
                 ClientEvent::SessionStart(start) => self.handle_session_start(start).await,
@@ -776,6 +842,18 @@ impl WebRtcService {
         Ok(())
     }
 
+    /// Whether the table still gives `token` the role a page signaled with; without a table, or a
+    /// token, its URL role stands.
+    fn token_stands(&self, token: Option<&str>, client_type: ClientType) -> bool {
+        let Some(token) = token.filter(|t| !t.is_empty() && self.deps.tokens.is_secure()) else {
+            return true;
+        };
+        self.deps
+            .tokens
+            .lookup(token)
+            .is_some_and(|e| client_type != ClientType::Controller || e.role == "controller")
+    }
+
     /// Start an RTC connection for a joining peer, a viewer's on the display it is shown
     /// ([`Self::shown_to_viewer`]). A secondary's controller is gated on the
     /// effective second-screen availability first: the published setting can lag a host-side change,
@@ -804,6 +882,13 @@ impl WebRtcService {
         }
         let info = self.registry.read().as_ref().and_then(|r| r.peer(peer_id));
         let client_token = info.as_ref().map_or(token, |i| i.client_token.clone());
+        // A page may wait as long as it likes between its hello, where its token was looked up,
+        // and this, and no reconciliation sees it before it has a peer.
+        if !self.token_stands(client_token.as_deref(), client_type) {
+            info!(target: "webrtc", "Refusing a session to {peer_id}: its token was revoked before it began");
+            self.close_peer_signaling(peer_id, 4002, "Token revoked");
+            return;
+        }
         let client_slot = info.as_ref().and_then(|i| i.client_slot);
         let tab = info.as_ref().and_then(|i| i.tab_id.clone());
         let entry = info
@@ -877,7 +962,7 @@ impl WebRtcService {
             .start_rtc_connection(PeerRequest {
                 peer_id: peer_id.to_string(),
                 client_type,
-                client_token,
+                client_token: client_token.clone(),
                 display_id: display_id.to_string(),
                 client_slot,
                 fullcolor_codecs,
@@ -885,6 +970,15 @@ impl WebRtcService {
                 entry,
             })
             .await;
+        // Nor does one while it starts, which takes as long as gathering its candidates does.
+        if !self.token_stands(client_token.as_deref(), client_type) {
+            info!(target: "webrtc", "Disconnecting WebRTC peer {peer_id}: its token was revoked as it connected");
+            self.close_peer_signaling(peer_id, 4002, "Token revoked");
+            self.engine
+                .stop_rtc_connection(peer_id, client_type.as_str())
+                .await;
+            return;
+        }
         if client_type == ClientType::Controller {
             self.seed_start_rate(peer_id, display_id, info.and_then(|i| i.cc_start_kbps))
                 .await;

@@ -2154,13 +2154,19 @@ impl WsService {
     /// primary's to every remaining socket. The payload names its display: applying the
     /// primary's resolution on a secondary page rescales that page's canvas and input mapping.
     pub(crate) async fn broadcast_stream_resolution(&self) {
+        let clients = self.clients();
+        self.tell_stream_resolution(clients).await;
+    }
+
+    /// `broadcast_stream_resolution`, to `clients` alone.
+    pub(crate) async fn tell_stream_resolution(&self, clients: Vec<Arc<Client>>) {
         let message_for = |did: &str, d: &DisplayState| {
             json!({"type": "stream_resolution", "width": d.width, "height": d.height, "displayId": did}).to_string()
         };
         let clients: Vec<(Arc<Client>, String)> = {
             let reg = self.reg.lock();
             let shown = |c: &Arc<Client>| reg.shown_to(c.id).to_string();
-            reg.snapshot()
+            clients
                 .into_iter()
                 .map(|c| {
                     let d = shown(&c);
@@ -2635,6 +2641,14 @@ impl WsService {
 
     // ---- token reconciliation ---------------------------------------------------------------
 
+    /// Whether the table still gives `token` the `role` its socket connected with.
+    pub(crate) fn holds_role(&self, token: &str, role: &str) -> bool {
+        self.deps
+            .tokens
+            .lookup(token)
+            .is_some_and(|entry| (entry.role == "controller") == (role == "controller"))
+    }
+
     /// Reconcile live connections against the current token table: a socket whose token
     /// vanished or whose role changed is closed 4002, a slot-only change is pushed as
     /// `ROLE_UPDATE` with the lost slots released, and every surviving tokened socket is
@@ -2649,11 +2663,7 @@ impl WsService {
             let Some(token) = perms.token.as_deref() else {
                 continue;
             };
-            let holds_role =
-                self.deps.tokens.lookup(token).is_some_and(|entry| {
-                    (entry.role == "controller") == (perms.role == "controller")
-                });
-            if !holds_role {
+            if !self.holds_role(token, &perms.role) {
                 client.revoke();
             }
         }

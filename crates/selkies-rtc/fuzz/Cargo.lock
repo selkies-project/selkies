@@ -1288,7 +1288,12 @@ dependencies = [
  "bytes",
  "crc32c",
  "libfuzzer-sys",
+ "rtc-mdns",
  "rtc-sctp",
+ "rtc-shared",
+ "rtc-stun",
+ "rtc-turn",
+ "sansio",
  "selkies-rtc",
 ]
 

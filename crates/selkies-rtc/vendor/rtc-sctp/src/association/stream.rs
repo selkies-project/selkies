@@ -130,7 +130,13 @@ impl Stream<'_> {
         if let Some(s) = self.association.streams.get_mut(&self.stream_identifier)
             && (s.state == RecvSendState::ReadWritable || s.state == RecvSendState::Readable)
         {
+            let before = s.reassembly_queue.get_charge();
             let chunks = s.reassembly_queue.read();
+            self.association.reassembly_charge = self
+                .association
+                .reassembly_charge
+                .saturating_sub(before)
+                .saturating_add(s.reassembly_queue.get_charge());
             if !s.reassembly_queue.is_readable() {
                 self.association
                     .retry_deferred_resets(self.stream_identifier);
@@ -303,6 +309,10 @@ impl Stream<'_> {
             s.state = ((s.state as u8) & 0x2).into();
             // Nothing can read these messages any more. Keeping them would
             // hold receive window and an incoming reset waiting for a drain.
+            self.association.reassembly_charge = self
+                .association
+                .reassembly_charge
+                .saturating_sub(s.reassembly_queue.get_charge());
             s.reassembly_queue = ReassemblyQueue::new(self.stream_identifier);
         }
         // A peer reset already deferred for those messages can complete now.
@@ -642,8 +652,9 @@ impl StreamState {
         old_amount > self.buffered_amount_low && new_amount <= self.buffered_amount_low
     }
 
+    /// The bytes the reassembly queue counts against the receive buffer: each held chunk's
+    /// user data, but at least `MIN_CHUNK_CHARGE` for each.
     pub(crate) fn get_num_bytes_in_reassembly_queue(&self) -> usize {
-        // No lock is required as it reads the size with atomic load function.
-        self.reassembly_queue.get_num_bytes()
+        self.reassembly_queue.get_charge()
     }
 }

@@ -37,6 +37,9 @@ const BLOCK: usize = 16;
 
 /// What the parts on a path may make a message behind them wait, in seconds.
 const QUEUE_S: f64 = 0.015;
+/// The most tiles queued for one page, in bytes: four of the largest refreshes
+/// (`pixelflux::still`).
+const QUEUED_MAX: usize = 16 << 20;
 /// The least one part carries, and the share of the window it is: small, since the time a part
 /// takes to go onto a path reads as a queue.
 const PART_MIN: usize = 1200;
@@ -160,6 +163,8 @@ impl StillTiles {
     ///
     /// [`Self::miss`] clears `held` but leaves the queue in place. The next restart resets
     /// the page and drops any tiles still queued.
+    ///
+    /// A page that has not taken `QUEUED_MAX` of them is left the video in their place.
     fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
         let [x, y, w, h] = rect.map(usize::from);
         let (x0, y0) = (x / BLOCK, y / BLOCK);
@@ -171,6 +176,15 @@ impl StillTiles {
         }
         let ends = !more && queue.begun == Some(stamp);
         if !ends && !fresh.contains(&true) {
+            return;
+        }
+        let queued: usize = queue.tiles.iter().map(|t| t.message.len()).sum();
+        if queued + message.len() > QUEUED_MAX {
+            queue.tiles.clear();
+            queue.open = None;
+            queue.begun = None;
+            queue.held.clear();
+            queue.follows = false;
             return;
         }
         queue.begun = more.then_some(stamp);
@@ -435,6 +449,44 @@ mod tests {
             [message(1, 2500), message(2, 900)],
             "each whole, in order"
         );
+    }
+
+    /// A page that takes its tiles slower than the screen draws new ones is left the video, not
+    /// queued for without end.
+    #[test]
+    fn a_page_far_behind_the_screen_is_queued_a_bounded_amount() {
+        for parts in [false, true] {
+            let tiles = StillTiles::default();
+            if parts {
+                tiles.set_parts();
+            }
+            let update = |stamp: u32| StillUpdate::Tile {
+                stamp,
+                width: 2048,
+                height: 64,
+                rect: [0, 0, 2048, 64],
+                png: vec![1; 1 << 20],
+                more: false,
+            };
+            let changed = |stamp: u32| StillUpdate::Clear {
+                stamp,
+                width: 2048,
+                height: 64,
+                // All but one block, so that no tile is without any.
+                rects: vec![[16, 0, 2032, 64]],
+            };
+            for n in 0..100 {
+                taken(&tiles, &[update(2 * n), changed(2 * n + 1)]);
+                let queued: usize = {
+                    let queue = tiles.queue.lock();
+                    queue.tiles.iter().map(|t| t.message.len()).sum()
+                };
+                assert!(queued <= 17 << 20, "{parts}: {queued} bytes after {n}");
+            }
+            let (sent, _) = taken(&tiles, &[restart(300), update(301)]);
+            assert_eq!(sent, [2], "{parts}: the next restart resets it");
+            assert!(tiles.queue.lock().follows);
+        }
     }
 
     /// What the updates send at once, by kind, and how many tiles they leave queued.

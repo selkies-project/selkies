@@ -125,6 +125,8 @@ pub struct Pad {
     motion: Mutex<Option<Arc<VirtualInputDevice>>>,
     /// Whether the client driving the slot last asked for motion sensors.
     motion_wanted: AtomicBool,
+    /// Whether an [`Self::apply_motion`] is on its way that has yet to read `motion_wanted`.
+    motion_asked: AtomicBool,
     /// Serializes motion changes, each a replug.
     motion_change: tokio::sync::Mutex<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -160,6 +162,7 @@ impl Pad {
             cancel,
             motion: Mutex::new(None),
             motion_wanted: AtomicBool::new(false),
+            motion_asked: AtomicBool::new(false),
             motion_change: tokio::sync::Mutex::new(()),
             tasks: Mutex::new(Vec::new()),
             this: this.clone(),
@@ -176,6 +179,11 @@ impl Pad {
 
     pub fn evdev_path(&self) -> &Path {
         &self.evdev_path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_count(&self) -> usize {
+        self.tasks.lock().len()
     }
 
     /// Whether the servers are up.
@@ -237,6 +245,8 @@ impl Pad {
         }
         let plug = self.plug.lock().clone();
         let mut tasks = self.tasks.lock();
+        // A client chooses how often its pad is replugged.
+        tasks.retain(|task| !task.is_finished());
         for (listener, is_evdev) in [(js, false), (evdev, true)] {
             if let Some(listener) = listener {
                 tasks.push(tokio::spawn(me.clone().accept_loop(
@@ -276,9 +286,12 @@ impl Pad {
     }
 
     /// Ask for motion sensors beside the pad, or for none, as the client now driving the slot
-    /// reports; [`Pad::apply_motion`] makes it so.
-    pub fn want_motion(&self, on: bool) {
+    /// reports; [`Pad::apply_motion`] makes it so. True where the caller has to run it: false once
+    /// one already waits for its turn and will see what was asked, since a client asks as often as
+    /// it likes and a replug takes a while.
+    pub fn want_motion(&self, on: bool) -> bool {
         self.motion_wanted.store(on, Ordering::SeqCst);
+        !self.motion_asked.swap(true, Ordering::SeqCst)
     }
 
     /// Give the slot motion sensors, or take them away, as last asked, replugging the pad when
@@ -286,6 +299,7 @@ impl Pad {
     /// Changes asked for in quick succession settle on the last whatever order these run in.
     pub async fn apply_motion(&self) -> bool {
         let _change = self.motion_change.lock().await;
+        self.motion_asked.store(false, Ordering::SeqCst);
         let on = self.motion_wanted.load(Ordering::SeqCst);
         if on == self.has_motion() {
             return true;

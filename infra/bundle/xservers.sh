@@ -192,14 +192,14 @@ d="$(fetch https://www.x.org/releases/individual/lib/libxshmfence-1.3.3.tar.xz \
 autotools "${d}"
 # FreeType, through which libXfont2 opens the scalable core fonts (Type1, TrueType)
 # a distribution installs for the X11 applications that ask for them
-d="$(fetch https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz \
-    0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289)"
+d="$(fetch https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz \
+    93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5)"
 autotools "${d}" --with-zlib=yes --with-bzip2=no --with-png=no --with-harfbuzz=no --with-brotli=no
-d="$(fetch https://www.x.org/releases/individual/lib/libfontenc-1.1.8.tar.xz \
-    7b02c3d405236e0d86806b1de9d6868fe60c313628b38350b032914aa4fd14c6)"
+d="$(fetch https://www.x.org/releases/individual/lib/libfontenc-1.1.10.tar.xz \
+    daa186a49e3cc2b6fc585ca09971351e6f010f618abc6a164eda82e42e4aa4d6)"
 autotools "${d}"
-d="$(fetch https://www.x.org/releases/individual/lib/libXfont2-2.0.7.tar.xz \
-    8b7b82fdeba48769b69433e8e3fbb984a5f6bf368b0d5f47abeec49de3e58efb)"
+d="$(fetch https://www.x.org/releases/individual/lib/libXfont2-2.0.10.tar.xz \
+    cef1f4ad9cd69f439bb1ac484bdc8f9d7f8e70215b92d8ca86b96e31513e5f9c)"
 autotools "${d}" --disable-devel-docs --disable-selective-werror
 d="$(fetch https://www.x.org/releases/individual/lib/libxkbfile-1.1.3.tar.xz \
     a9b63eea997abb9ee6a8b4fbb515831c841f471af845a09de443b28003874bec)"
@@ -370,7 +370,9 @@ export PKG_CONFIG_PATH="${BUILD}/dri-pc:${PKG_CONFIG_PATH}"
 
 d="$(fetch https://www.x.org/releases/individual/xserver/xwayland-24.1.15.tar.xz \
     7311b4bcda22cfc19cb99680eb1c35cfc1ea885981310639f0429fe2948c122e)"
-patch -d "${d}" -p1 < "${REPO}/infra/bundle/patches/xwayland-relative-xkb.patch"
+for p in "${REPO}"/infra/bundle/patches/xwayland-*.patch; do
+    patch -d "${d}" -p1 < "${p}"
+done
 # shellcheck disable=SC2086  # XKB_ARGS is a list of options
 CFLAGS="${CFLAGS}${MEMFD_CFLAGS}" LDFLAGS="${RUNPATH_FLAGS}${MEMFD_LDFLAGS}" meson setup "${d}/build" "${d}" \
     --buildtype=release -Dprefer_static=true --wrap-mode=nodownload ${XKB_ARGS} -Dxvfb=false \
@@ -380,9 +382,9 @@ own_archives "${d}/build"
 ninja -C "${d}/build" hw/xwayland/Xwayland
 install -Dm755 "${d}/build/hw/xwayland/Xwayland" "${TREE}/libexec/selkies/Xwayland"
 
-XLIBRE_TAG="xlibre-xserver-25.2.2"
+XLIBRE_TAG="xlibre-xserver-25.2.4"
 d="$(fetch "https://github.com/X11Libre/xserver/archive/refs/tags/${XLIBRE_TAG}.tar.gz" \
-    3c1f07f4b5f8a483473097be4b964ee97a2b92adde9de6c0d8d9d7217a382810 xlibre)"
+    e7d73947858b822bad93e331d48d86476fd44c986b274f2363e7bf217511a381 xlibre)"
 for p in "${REPO}"/addons/base/patches/xvfb-*.patch "${REPO}"/infra/bundle/patches/xlibre-*.patch; do
     patch -d "${d}" -p1 < "${p}"
 done

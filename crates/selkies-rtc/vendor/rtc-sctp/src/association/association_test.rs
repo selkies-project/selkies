@@ -2,6 +2,7 @@ use super::stream::ReliabilityType;
 use super::*;
 
 use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
+use crate::queue::reassembly_queue::MIN_CHUNK_CHARGE;
 
 const ACCEPT_CH_SIZE: usize = 16;
 
@@ -445,6 +446,78 @@ fn test_assoc_handle_init_ack_forward_tsn_supported_param() -> Result<()> {
     assert!(
         a.use_forward_tsn,
         "use_forward_tsn should be set from the ForwardTsnSupported parameter"
+    );
+
+    Ok(())
+}
+
+// The same parameter in an INIT must have the same effect: an association that accepts one is
+// otherwise left without partial reliability towards a peer that announced it this way only.
+#[test]
+fn test_assoc_handle_init_forward_tsn_supported_param() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.set_state(AssociationState::Closed);
+
+    let pkt = Packet {
+        common_header: CommonHeader {
+            source_port: 5001,
+            destination_port: 5002,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let init = ChunkInit {
+        initiate_tag: 123,
+        advertised_receiver_window_credit: 1500,
+        num_outbound_streams: 1,
+        num_inbound_streams: 1,
+        initial_tsn: 123,
+        params: vec![Box::new(ParamForwardTsnSupported)],
+        ..Default::default()
+    };
+
+    a.handle_init(&pkt, &init)?;
+
+    assert!(
+        a.use_forward_tsn,
+        "use_forward_tsn should be set from the ForwardTsnSupported parameter"
+    );
+
+    Ok(())
+}
+
+// An INIT ACK for other ports is ignored, so it must not leave its tag, TSN or window behind
+// for the INIT ACK that does arrive on this association's ports to be measured against.
+#[test]
+fn test_assoc_handle_init_ack_port_mismatch_changes_nothing() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    let (peer_tag, peer_last_tsn, rwnd) = (a.peer_verification_tag, a.peer_last_tsn, a.rwnd);
+
+    let pkt = Packet {
+        common_header: CommonHeader {
+            source_port: a.destination_port + 1,
+            destination_port: a.source_port,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let init_ack = ChunkInit {
+        is_ack: true,
+        initiate_tag: 123,
+        advertised_receiver_window_credit: 1500,
+        num_outbound_streams: 1,
+        num_inbound_streams: 1,
+        initial_tsn: 456,
+        params: vec![Box::new(ParamStateCookie::new(crate::config::default_random_fill))],
+    };
+
+    let reply = a.handle_init_ack(&pkt, &init_ack, Instant::now())?;
+
+    assert!(reply.is_empty(), "no COOKIE ECHO for an ignored INIT ACK");
+    assert_eq!(a.state(), AssociationState::CookieWait);
+    assert_eq!(
+        (a.peer_verification_tag, a.peer_last_tsn, a.rwnd),
+        (peer_tag, peer_last_tsn, rwnd)
     );
 
     Ok(())
@@ -1296,7 +1369,7 @@ fn test_timed_abandonment_discards_gap_acked_fragments() -> Result<()> {
             let queue = &receiver.streams.get(&1).unwrap().reassembly_queue;
             assert_eq!(
                 size,
-                queue.get_num_bytes(),
+                queue.get_charge(),
                 "abandoned fragments still occupy rwnd: unordered={unordered}, size={size}, lost_fragment={lost_fragment}"
             );
             let chunks = receiver
@@ -1659,7 +1732,7 @@ fn test_timed_zero_fragment_loss_restores_receive_window() -> Result<()> {
             .get(&1)
             .unwrap()
             .reassembly_queue
-            .get_num_bytes(),
+            .get_charge(),
         "abandoned Timed(0) message must not strand ACKed tail fragments in rwnd"
     );
     Ok(())
@@ -1748,28 +1821,187 @@ fn test_full_buffer_reassembles_message_larger_than_buffer() -> Result<()> {
     Ok(())
 }
 
-/// The in-sequence chunks a full buffer takes are headroom for one message: once a message has
-/// grown past `max_message_size` beyond the buffer without ending, further chunks are refused.
+/// A message that grows past `max_message_size` without ending can never be read, so the next
+/// chunk of it ends the association rather than leaving it to hold the message for good. The
+/// association is drained once, even after a shutdown: the endpoint removes it on each `Drained`.
 #[test]
 fn test_full_buffer_in_sequence_headroom_is_one_message() -> Result<()> {
     let mut a = full_buffer_association();
+    a.set_state(AssociationState::Established);
+    a.shutdown()?;
     let first = a.peer_last_tsn.wrapping_add(1);
     let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
 
-    for i in 0..4 * limit / FULL_BUFFER_CHUNK {
-        // Retransmissions of whatever was refused arrive as the same in-sequence TSN.
-        let tsn = a.peer_last_tsn.wrapping_add(1);
-        a.handle_data(&ordered_fragment(tsn, tsn == first, false))?;
-        assert!(
-            a.bytes_in_reassembly_queues() <= limit,
-            "after chunk {i}: {} bytes queued, limit {limit}",
-            a.bytes_in_reassembly_queues()
-        );
+    for i in 0..limit / FULL_BUFFER_CHUNK {
+        let tsn = first.wrapping_add(i as u32);
+        a.handle_data(&ordered_fragment(tsn, i == 0, false))?;
     }
-
     assert_eq!(limit, a.bytes_in_reassembly_queues());
     assert_eq!(0, a.get_my_receiver_window_credit());
+
+    let next = ordered_fragment(a.peer_last_tsn.wrapping_add(1), false, false);
+    assert!(a.handle_data(&next)?.is_empty());
+    assert_aborted_out_of_resource(&a);
     Ok(())
+}
+
+/// A message that never ends is bounded by the receive buffer in chunks as well as in bytes, and
+/// ends the association. A peer that starts a new SSN with every fragment, so that no one message
+/// grows, is held to one more message past the headroom.
+#[test]
+fn test_endless_message_of_one_byte_chunks_is_bounded() -> Result<()> {
+    let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
+    let ceiling = FULL_BUFFER_RECV_BUFFER as usize
+        + 2 * (FULL_BUFFER_MAX_MESSAGE as usize + MIN_CHUNK_CHARGE);
+    for (unordered, ssn_per_chunk) in [(false, false), (true, false), (false, true)] {
+        let case = format!("unordered={unordered} ssn_per_chunk={ssn_per_chunk}");
+        let mut a = full_buffer_association();
+        let first = a.peer_last_tsn.wrapping_add(1);
+
+        let mut aborted = false;
+        for i in 0..4 * limit {
+            let tsn = first.wrapping_add(i as u32);
+            let chunk = ChunkPayloadData {
+                user_data: Bytes::from_static(b"x"),
+                unordered,
+                stream_sequence_number: if ssn_per_chunk { i as u16 } else { 0 },
+                ..ordered_fragment(tsn, i == 0, false)
+            };
+            a.handle_data(&chunk)?;
+            if !a.endpoint_events.is_empty() {
+                aborted = true;
+                break;
+            }
+            assert!(
+                a.bytes_in_reassembly_queues() <= ceiling,
+                "{case}: chunk {i}: {} held, ceiling {ceiling}",
+                a.bytes_in_reassembly_queues()
+            );
+        }
+
+        assert!(
+            aborted,
+            "{case}: the endless message should end the association"
+        );
+        assert_aborted_out_of_resource(&a);
+    }
+    Ok(())
+}
+
+/// Gap fills may spend the headroom on small messages that wait behind a lost fragment. The lost
+/// fragment, once it arrives, continues a message within `max_message_size`: it is taken, and
+/// the association goes on.
+#[test]
+fn test_full_buffer_takes_the_fragment_that_continues_a_message_past_the_headroom() -> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
+    let tiny = |tsn: u32, ssn: u16| ChunkPayloadData {
+        stream_sequence_number: ssn,
+        user_data: Bytes::from_static(b"x"),
+        ..ordered_fragment(tsn, true, true)
+    };
+
+    // SSN 0 spans `first` to `first + 3`, and `first + 1` is lost.
+    a.handle_data(&ordered_fragment(first, true, false))?;
+    a.handle_data(&ordered_fragment(first.wrapping_add(2), false, false))?;
+    a.handle_data(&ordered_fragment(first.wrapping_add(3), false, true))?;
+    // Small messages behind it, arriving out of order so that all but the last fill a gap.
+    let n = 2 * limit / MIN_CHUNK_CHARGE;
+    a.handle_data(&tiny(first.wrapping_add(4 + n as u32), 1 + n as u16))?;
+    for i in 0..n {
+        a.handle_data(&tiny(first.wrapping_add(4 + i as u32), 1 + i as u16))?;
+    }
+    assert!(
+        a.bytes_in_reassembly_queues() + MIN_CHUNK_CHARGE > limit,
+        "the gap fills should spend the headroom"
+    );
+    assert!(!a.has_readable_data());
+
+    let mut lost = ordered_fragment(first.wrapping_add(1), false, false);
+    lost.user_data = Bytes::from(vec![0u8; FULL_BUFFER_CHUNK]);
+    a.handle_data(&lost)?;
+
+    assert_ne!(AssociationState::Closed, a.state());
+    assert!(
+        a.has_readable_data(),
+        "SSN 0 should be complete and readable"
+    );
+    Ok(())
+}
+
+/// What a FORWARD TSN skips is no longer charged, ordered or unordered.
+#[test]
+fn test_forward_tsn_releases_the_charge() -> Result<()> {
+    for unordered in [false, true] {
+        let mut a = full_buffer_association();
+        a.use_forward_tsn = true;
+        let first = a.peer_last_tsn.wrapping_add(1);
+        for i in 0..3u32 {
+            a.handle_data(&ChunkPayloadData {
+                unordered,
+                user_data: Bytes::from_static(b"x"),
+                ..ordered_fragment(first.wrapping_add(i), i == 0, false)
+            })?;
+        }
+        assert_eq!(3 * MIN_CHUNK_CHARGE, a.bytes_in_reassembly_queues());
+
+        // The message's last fragment, at `first + 3`, was abandoned.
+        a.handle_forward_tsn(&ChunkForwardTsn {
+            new_cumulative_tsn: first.wrapping_add(3),
+            streams: vec![ChunkForwardTsnStream {
+                identifier: 0,
+                sequence: 0,
+            }],
+        })?;
+        assert_eq!(0, a.bytes_in_reassembly_queues(), "unordered={unordered}");
+    }
+    Ok(())
+}
+
+/// A message read beyond a gap releases its charge, and its bytes with it: the payload queue,
+/// which keeps the TSN until the gap fills, does not keep the bytes.
+#[test]
+fn test_message_read_beyond_a_gap_is_not_held() -> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    let payload = Bytes::from(vec![0u8; 16384]);
+    // `first` never arrives; unordered messages behind it are readable all the same.
+    for i in 1..=4u32 {
+        let tsn = first.wrapping_add(i);
+        a.handle_data(&ChunkPayloadData {
+            unordered: true,
+            user_data: payload.clone(),
+            ..ordered_fragment(tsn, true, true)
+        })?;
+        assert!(a.stream(0)?.read_sctp()?.is_some());
+        assert!(
+            !a.payload_queue
+                .can_push(&ordered_fragment(tsn, true, true), a.peer_last_tsn)
+        );
+    }
+    assert_eq!(0, a.bytes_in_reassembly_queues());
+    assert!(payload.is_unique(), "a read message's bytes are released");
+    Ok(())
+}
+
+fn assert_aborted_out_of_resource(a: &Association) {
+    assert_eq!(AssociationState::Closed, a.state());
+    let abort = a
+        .control_queue
+        .back()
+        .and_then(|p| p.chunks.first())
+        .and_then(|c| c.as_any().downcast_ref::<ChunkAbort>())
+        .expect("an ABORT should be queued");
+    assert_eq!(OUT_OF_RESOURCE, abort.error_causes[0].code);
+    assert_eq!(
+        1,
+        a.endpoint_events
+            .iter()
+            .filter(|e| **e == EndpointEventInner::Drained)
+            .count(),
+        "the association should be drained once, so that what it held is dropped"
+    );
 }
 
 /// Chunks filling a gap below the highest TSN received are subject to the same headroom.
@@ -1835,6 +2067,15 @@ mod stream_scheduler_test;
 
 #[path = "transmit_reset_test.rs"]
 mod transmit_reset_test;
+
+#[path = "handshake_collision_test.rs"]
+mod handshake_collision_test;
+
+#[path = "reset_bounds_test.rs"]
+mod reset_bounds_test;
+
+#[path = "many_streams_test.rs"]
+mod many_streams_test;
 
 #[path = "stopped_receive_test.rs"]
 mod stopped_receive_test;

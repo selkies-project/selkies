@@ -34,8 +34,8 @@ TOOLCHAIN="${SELKIES_TOOLCHAIN:-${SELKIES_BUILD_DIR:-/build}}"
 BUILD="${TOOLCHAIN}/cups"
 CACHE="${SELKIES_SOURCE_CACHE:-${BUILD}/sources}"
 DEPS="${TOOLCHAIN}/xservers/deps"
-VERSION=2.4.20
-SHA256=ab4d9cd7f3e58060091d2b24972223d6401675f11c49b65abf4f6ef31dea22ff
+VERSION=2.4.21
+SHA256=7ec48cf2a818266a31f8c38cb4c986c689f7776605de83b352a55e7281bea70f
 XCRYPT_VERSION=4.5.2
 XCRYPT_SHA256=71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071
 OUT="${TREE}/libexec/selkies/cups"
@@ -53,8 +53,9 @@ echo "${SHA256}  ${CACHE}/${name}" | sha256sum -c -
 rm -rf "${BUILD}/src" "${BUILD}/stage"
 mkdir -p "${BUILD}/src"
 tar -xzf "${CACHE}/${name}" -C "${BUILD}/src" --strip-components=1
-# A build without DNS-SD lacks the local-queue fields the enumeration fills
-patch -d "${BUILD}/src" -p1 < "${REPO}/infra/bundle/patches/cups/without-dnssd.patch"
+for p in "${REPO}"/infra/bundle/patches/cups/*.patch; do
+    patch -d "${BUILD}/src" -p1 < "${p}"
+done
 CRYPT_LIBS=""
 CRYPT_CPPFLAGS=""
 if ! ldd --version 2>&1 | grep -qi musl; then

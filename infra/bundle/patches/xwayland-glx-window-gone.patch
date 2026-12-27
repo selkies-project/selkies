@@ -1,0 +1,94 @@
+Xwayland: free the GLX window that goes, not another of the same X window
+
+Each GLX window is filed under its own id and under the X window's. Where a
+client made two of one X window, destroying the first took the second's entry
+out of the X window's list and left its own there, freed: destroying the X
+window then used it again. The entry is matched by its value now.
+
+From X11Libre/xserver 0a18bb02d9ee0689f41aa71a1bb5d0a36c6fb74e, by Kiyoshi
+Spreclerg; X.Org has not fixed it.
+
+diff --git a/dix/resource.c b/dix/resource.c
+index 9fae208..6ea0d79 100644
+--- a/dix/resource.c
++++ b/dix/resource.c
+@@ -958,6 +958,40 @@ FreeResourceByType(XID id, RESTYPE type, Bool skipFree)
+     }
+ }
+ 
++/*
++ * Like FreeResourceByType(), for one of several resources that share an id and
++ * a type: the one of this value.
++ */
++void
++FreeResourceByTypeValue(XID id, RESTYPE type, void *value, Bool skipFree)
++{
++    int cid;
++    ResourcePtr res;
++    ResourcePtr *prev, *head;
++
++    if (((cid = CLIENT_ID(id)) < LimitClients) && clientTable[cid].buckets) {
++        head = &clientTable[cid].resources[HashResourceID(id, clientTable[cid].hashsize)];
++
++        prev = head;
++        while ((res = *prev)) {
++            if (res->id == id && res->type == type && res->value == value) {
++#ifdef XSERVER_DTRACE
++                XSERVER_RESOURCE_FREE(res->id, res->type,
++                                      res->value, TypeNameString(res->type));
++#endif
++                *prev = res->next;
++                clientTable[cid].elements--;
++
++                doFreeResource(res, skipFree);
++
++                break;
++            }
++            else
++                prev = &res->next;
++        }
++    }
++}
++
+ /*
+  * Change the value associated with a resource id.  Caller
+  * is responsible for "doing the right thing" with the old
+diff --git a/glx/glxext.c b/glx/glxext.c
+index c3f67a5..ca3754f 100644
+--- a/glx/glxext.c
++++ b/glx/glxext.c
+@@ -97,12 +97,15 @@ DrawableGone(__GLXdrawable * glxPriv, XID xid)
+     __GLXcontext *c, *next;
+ 
+     if (glxPriv->type == GLX_DRAWABLE_WINDOW) {
+-        /* If this was created by glXCreateWindow, free the matching resource */
++        /* If this was created by glXCreateWindow, free the matching resource:
++         * the window can have several, one for each GLX window made of it */
+         if (glxPriv->drawId != glxPriv->pDraw->id) {
+             if (xid == glxPriv->drawId)
+-                FreeResourceByType(glxPriv->pDraw->id, __glXDrawableRes, TRUE);
++                FreeResourceByTypeValue(glxPriv->pDraw->id, __glXDrawableRes,
++                                        glxPriv, TRUE);
+             else
+-                FreeResourceByType(glxPriv->drawId, __glXDrawableRes, TRUE);
++                FreeResourceByTypeValue(glxPriv->drawId, __glXDrawableRes,
++                                        glxPriv, TRUE);
+         }
+         /* otherwise this window was implicitly created by MakeCurrent */
+     }
+diff --git a/include/resource.h b/include/resource.h
+index 6caf846..37e4d86 100644
+--- a/include/resource.h
++++ b/include/resource.h
+@@ -200,6 +200,11 @@ extern _X_EXPORT void FreeResourceByType(XID /*id */ ,
+                                          RESTYPE /*type */ ,
+                                          Bool /*skipFree */ );
+ 
++extern void FreeResourceByTypeValue(XID /*id */ ,
++                                    RESTYPE /*type */ ,
++                                    void * /*value */ ,
++                                    Bool /*skipFree */ );
++
+ extern _X_EXPORT Bool ChangeResourceValue(XID id,
+                                           RESTYPE rtype,
+                                           void *value);

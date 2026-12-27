@@ -38,9 +38,9 @@
 //!
 //! Close codes: 1000 a client removed or a stale socket a resume replaced; 1001 the server
 //! going away, or a viewer moved to another display, which a page reconnects from; 1002 a
-//! hello that is no hello; 1009 a hello past `HELLO_MAX_BYTES`; 4000 a verdict at the
-//! handshake, with its reason, which a page does not retry; 4001 a bad token, or a page a
-//! newer one superseded.
+//! hello that is no hello, or none within `HELLO_TIMEOUT`; 1009 a hello past `HELLO_MAX_BYTES`
+//! or a message past `MESSAGE_MAX_BYTES`; 4000 a verdict at the handshake, with its reason,
+//! which a page does not retry; 4001 a bad token, or a page a newer one superseded.
 
 pub mod client;
 pub mod lifecycle;
@@ -51,11 +51,12 @@ pub mod wire;
 pub use client::{ClientEvent, Connector, RegistryConnector, SignalingClient, SignalingError};
 pub use lifecycle::{DisplayGraphs, NoGraph, RECONNECT_GRACE, Release, StopGrace};
 pub use registry::{
-    HELD_LINES_MAX, OpenAuthority, PeerInfo, PeerRegistry, SESSION_HOLD, SessionAuthority,
-    SignalingOptions, TokenPermissions,
+    HELD_LINES_MAX, HELLO_TIMEOUT, OpenAuthority, PeerInfo, PeerRegistry, SESSION_HOLD,
+    SessionAuthority, SignalingOptions, TokenPermissions,
 };
 pub use socket::{
-    Inbound, OUTBOX_MAX_BYTES, Outbound, PeerSocket, SocketGone, SocketOutbox, socket,
+    Inbound, MESSAGE_MAX_BYTES, OUTBOX_MAX_BYTES, Outbound, PeerSocket, SocketGone, SocketOutbox,
+    socket,
 };
 pub use wire::{
     ClientType, HELLO_MAX_BYTES, Hello, HelloMetadata, IceBody, IceMessage, MAX_PAGE_SIZE, SdpBody,

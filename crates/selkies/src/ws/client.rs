@@ -163,7 +163,12 @@ pub enum Frame {
     Text(Utf8Bytes),
     Binary(Bytes),
     Ping(Bytes),
-    Close { code: u16, reason: String },
+    /// Nothing of its own: what the socket has queued, the answers to the page's pings, goes out.
+    Flush,
+    Close {
+        code: u16,
+        reason: String,
+    },
 }
 
 impl Frame {
@@ -177,6 +182,7 @@ impl Frame {
         match self {
             Frame::Text(t) => t.len(),
             Frame::Binary(b) | Frame::Ping(b) => b.len(),
+            Frame::Flush => 0,
             Frame::Close { reason, .. } => reason.len() + 2,
         }
     }
@@ -185,14 +191,16 @@ impl Frame {
         self.len() == 0
     }
 
-    /// The WebSocket message this frame is; a payload goes out as the `Bytes` it is.
-    pub fn into_message(self) -> Message {
-        match self {
+    /// The WebSocket message this frame is, none for a flush; a payload goes out as the `Bytes`
+    /// it is.
+    pub fn into_message(self) -> Option<Message> {
+        Some(match self {
             Frame::Text(t) => Message::text(t.0),
             Frame::Binary(b) => Message::binary(b),
             Frame::Ping(b) => Message::ping(b),
+            Frame::Flush => return None,
             Frame::Close { code, reason } => close_message(code, &reason),
-        }
+        })
     }
 }
 
@@ -638,15 +646,16 @@ impl Client {
         first
     }
 
-    /// The message a frame leaves as: a clock's ping as the text `_ping,<n>` where the page
-    /// answers those. A proxy that ends the WebSocket answers a protocol ping itself, and
-    /// the clocks would read the way to that proxy as the page's.
-    fn ping_message(&self, frame: Frame) -> Message {
+    /// The message a frame leaves as, none for a flush: a clock's ping as the text `_ping,<n>`
+    /// where the page answers those. A proxy that ends the WebSocket answers a protocol ping
+    /// itself, and the clocks would read the way to that proxy as the page's.
+    fn ping_message(&self, frame: Frame) -> Option<Message> {
         if let Frame::Ping(payload) = &frame
             && self.answers_pings.load(Ordering::Relaxed)
             && let Ok(counter) = <[u8; 8]>::try_from(payload.as_ref())
         {
-            return Message::text(format!("_ping,{}", u64::from_be_bytes(counter)));
+            let ping = format!("_ping,{}", u64::from_be_bytes(counter));
+            return Some(Message::text(ping));
         }
         frame.into_message()
     }
@@ -1106,6 +1115,12 @@ impl Client {
                 let _ = me.watch_send(done_rx, "Reply").await;
             }));
         }
+    }
+
+    /// Count the answer to a ping of the page's, which the socket queues by itself, as a reply:
+    /// a peer that pings and reads none of the answers would grow that queue without end.
+    pub fn answered_ping(&self) {
+        self.reply(Frame::Flush);
     }
 
     /// Send one frame, waiting unbounded for the socket to take it.
@@ -1576,14 +1591,15 @@ fn ends_sound(frame: &Frame) -> bool {
     matches!(frame, Frame::Binary(data) if matches!(data[..], [0x01, flags, ..] if flags & AUDIO_QUIET != 0))
 }
 
-/// Write one message, or fail with the socket's end or the abort. What is queued meanwhile is
-/// taken into `lanes`, where audio that goes stale is let go: a peer that takes a long frame
-/// slowly, but takes it, leaves the audio behind it no longer than any other.
+/// Write one message, or without one what the socket has queued, or fail with the socket's end
+/// or the abort. What is queued meanwhile is taken into `lanes`, where audio that goes stale is
+/// let go: a peer that takes a long frame slowly, but takes it, leaves the audio behind it no
+/// longer than any other.
 async fn write_message<S>(
     sink: &mut S,
     abort: &mut watch::Receiver<bool>,
     client: &Client,
-    message: Message,
+    message: Option<Message>,
     rx: &mut mpsc::UnboundedReceiver<Outgoing>,
     lanes: &mut Lanes,
 ) -> Result<(), SendError>
@@ -1591,10 +1607,16 @@ where
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let mut send = sink.send(message);
+    let write = async {
+        match message {
+            Some(message) => sink.send(message).await,
+            None => sink.flush().await,
+        }
+    };
+    tokio::pin!(write);
     let result = loop {
         tokio::select! {
-            sent = &mut send => break sent.map_err(|e| {
+            sent = &mut write => break sent.map_err(|e| {
                 debug!(target: "ws", "Socket write to {} failed: {e}", client.remote);
                 SendError::Closed
             }),
@@ -1667,9 +1689,16 @@ pub async fn run_writer<S>(
                 continue;
             }
             let (message, len, last) = cut.next();
-            if write_message(&mut sink, &mut abort, &client, message, &mut rx, &mut lanes)
-                .await
-                .is_err()
+            if write_message(
+                &mut sink,
+                &mut abort,
+                &client,
+                Some(message),
+                &mut rx,
+                &mut lanes,
+            )
+            .await
+            .is_err()
             {
                 break;
             }
@@ -1993,7 +2022,7 @@ pub(crate) mod testing {
                     let head: Vec<u8> = match &out.frame {
                         Frame::Text(t) => t.as_bytes().iter().take(4).copied().collect(),
                         Frame::Binary(b) | Frame::Ping(b) => b.iter().take(4).copied().collect(),
-                        Frame::Close { .. } => vec![],
+                        Frame::Flush | Frame::Close { .. } => vec![],
                     };
                     task_writes.lock().push((now(), head, len));
                     task_link.pending.fetch_add(len as i64, Ordering::Relaxed);

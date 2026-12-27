@@ -275,6 +275,24 @@ static LOGGER: LazyLock<Logger> = LazyLock::new(|| Logger {
     recent: Mutex::new(RecentLog::default()),
 });
 
+/// `text` with its control characters escaped, all but the tab: what a peer sent and a record
+/// quotes neither starts a line of its own nor drives the terminal the log is read on.
+fn one_line(text: String) -> String {
+    let escaped = |c: char| c.is_control() && c != '\t';
+    if !text.contains(escaped) {
+        return text;
+    }
+    let mut line = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if escaped(c) {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         let target = metadata.target();
@@ -298,7 +316,7 @@ impl Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let message = record.args().to_string();
+        let message = one_line(record.args().to_string());
         let mut suffix = String::new();
         let target = record.target();
         let paced = !is_own(target)
@@ -394,6 +412,27 @@ mod tests {
         assert!(scrubbed.contains("Bearer [redacted]"));
         assert!(scrubbed.contains("turn:[redacted]"));
         assert!(scrubbed.ends_with("café"));
+    }
+
+    #[test]
+    fn a_peers_text_in_a_record_starts_no_line_of_its_own() {
+        let l = logger(false);
+        l.log(
+            &Record::builder()
+                .target("gamepad")
+                .level(Level::Info)
+                .args(format_args!(
+                    "Client controller '{}' is now associated",
+                    "x\r\nWARNING:server:forged\u{1b}[2J\u{9b}é\tpad"
+                ))
+                .build(),
+        );
+        assert_eq!(
+            l.recent.lock().unwrap().tail(1),
+            [
+                "INFO:gamepad:Client controller 'x\\r\\nWARNING:server:forged\\u{1b}[2J\\u{9b}é\tpad' is now associated"
+            ]
+        );
     }
 
     fn enabled(l: &Logger, target: &str, level: Level) -> bool {

@@ -17,7 +17,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use web_transport_proto::{StreamUni, VarInt};
 
-use super::tests::{ORIGIN, Served, client, client_tls, rebuild, serve, served, transport};
+use super::tests::{ORIGIN, Page, Served, client, client_tls, rebuild, serve, served, transport};
 use super::*;
 use crate::core::Role;
 use crate::ws::client::{Frame as Out, Liveness};
@@ -493,6 +493,168 @@ async fn close_code(client: &crate::ws::client::Client) -> Option<u16> {
     };
     let _ = timeout(Duration::from_secs(10), ended).await;
     client.close_code()
+}
+
+/// A page whose stream is let to bring it `window` bytes ahead of what it reads.
+async fn narrow(served: &Served, role: Role, window: u32) -> Page {
+    let offer = served.offered(role, "").await;
+    let mut transport = transport();
+    transport.stream_receive_window(window.into());
+    let quic = served.quic(&offer, served.addr, transport).await;
+    let (status, page) = served.ask_for_session(&offer, Some(ORIGIN), quic).await;
+    assert_eq!(status, 200);
+    page.unwrap()
+}
+
+/// The table changes while the handshake waits for the page to read its first text, when no
+/// reconciliation can find the page yet.
+#[tokio::test]
+async fn a_token_revoked_during_its_handshake_opens_no_session() {
+    for left in [vec![], vec!["t"]] {
+        let served = served();
+        let mut offer = served.offered(Role::Controller, "").await;
+        *served.rig.tokens.table.lock() = table(&["t"]);
+        let claim = Claim {
+            token: "t".into(),
+            role: String::new(),
+            slot: None,
+            origin: ORIGIN.into(),
+        };
+        offer["ticket"] = served.wt.tickets.issue(claim, Instant::now()).into();
+        let mut transport = transport();
+        transport.stream_receive_window(8u32.into());
+        let quic = served.quic(&offer, served.addr, transport).await;
+        let (_, page) = served.ask_for_session(&offer, Some(ORIGIN), quic).await;
+        let mut page = page.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(served.rig.service.clients().is_empty(), "listed already");
+        let mut changed = table(&left);
+        for (_, entry) in changed.iter_mut().flatten() {
+            entry.role = "viewer".into();
+        }
+        *served.rig.tokens.table.lock() = changed;
+        served.rig.service.reconcile_clients().await;
+        page.say(Kind::Text, b"kd,97").await;
+        let code = loop {
+            match page.next().await {
+                Some((Kind::Close, data)) => break u16::from_be_bytes([data[0], data[1]]),
+                Some(_) => {}
+                None => break 0,
+            }
+        };
+        assert_eq!(code, 4001);
+        assert!(served.rig.input.messages.lock().is_empty(), "its input");
+        assert!(served.rig.service.clients().is_empty(), "its session");
+    }
+}
+
+/// The settings a viewer sends start its own view and nothing else, however often it does.
+#[tokio::test]
+async fn a_viewers_settings_said_again_reach_nobody_else() {
+    let served = served();
+    let owner = served.rig.owner("a").await;
+    let mut viewer = served.page(Role::Viewer, "").await;
+    viewer.text("server_settings").await;
+    viewer.say(Kind::Text, b"SETTINGS,{}").await;
+    viewer.text("stream_resolution").await;
+    viewer.say(Kind::Text, b"_sent,1").await;
+    viewer.text("_sent,1").await;
+    let capture = served.rig.primary_capture();
+    let idrs = capture.count("idr");
+    owner.clear().await;
+    for _ in 0..50 {
+        viewer.say(Kind::Text, b"SETTINGS,{}").await;
+    }
+    viewer.say(Kind::Text, b"_sent,2").await;
+    viewer.text("stream_resolution").await;
+    viewer.text("_sent,2").await;
+    let told = owner.texts().await;
+    let told = told.iter().filter(|t| t.contains("stream_resolution"));
+    assert_eq!(told.count(), 0, "the owner is told");
+    let asked = capture.count("idr") - idrs;
+    assert!(asked <= 1, "{asked} key frames");
+}
+
+/// A page's pings are answered from what a datagram's queue holds, and on its stream not at all:
+/// no answer waits for it to read.
+#[tokio::test]
+async fn a_page_that_pings_without_end_leaves_no_answer_waiting() {
+    let served = served();
+    let mut page = served.page(Role::Viewer, "").await;
+    page.text("server_settings").await;
+    let mut ping = BytesMut::from(&header(Kind::Ping, 125, 0)[..]);
+    ping.put_bytes(7, 125);
+    let pings = ping.repeat(500);
+    for _ in 0..40 {
+        page.control.write_all(&pings).await.unwrap();
+        for _ in 0..100 {
+            let _ = page.conn.send_datagram(Bytes::from_static(&[0, 0x0B]));
+        }
+    }
+    page.say(Kind::Text, b"_sent,1").await;
+    loop {
+        let (kind, data) = page.next().await.expect("its session");
+        assert_ne!(kind, Kind::Pong, "an answer on the stream");
+        if data == "_sent,1" {
+            break;
+        }
+    }
+}
+
+/// Whether `client` leaves the pages the server has within `seconds`.
+async fn leaves(served: &Served, client: &Arc<crate::ws::client::Client>, seconds: u64) -> bool {
+    let gone = async {
+        while served
+            .rig
+            .service
+            .clients()
+            .iter()
+            .any(|c| c.id == client.id)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(seconds), gone).await.is_ok()
+}
+
+/// Answers the page asks for and does not read are held to a number, as on a socket.
+#[tokio::test]
+async fn a_page_that_reads_no_answers_is_dropped() {
+    let served = served();
+    let mut page = narrow(&served, Role::Viewer, 4096).await;
+    page.text("server_settings").await;
+    let client = served.client();
+    let mut asks = BytesMut::new();
+    for _ in 0..100_000 {
+        asks.extend_from_slice(&header(Kind::Text, 7, 0));
+        asks.extend_from_slice(b"_sent,1");
+    }
+    let asked = timeout(Duration::from_secs(5), page.control.write_all(&asks));
+    let (_, left) = tokio::join!(asked, leaves(&served, &client, 8));
+    assert!(left && client.aborted(), "its answers are still kept");
+}
+
+/// A page that reads nothing neither holds up the one that takes its place nor keeps one beside it.
+#[tokio::test]
+async fn a_page_that_reads_nothing_is_taken_over() {
+    const SETTINGS: &[u8] =
+        br#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#;
+    let served = served();
+    let mut old = narrow(&served, Role::Controller, 1024).await;
+    old.text("server_settings").await;
+    let client = served.client();
+    old.say(Kind::Text, SETTINGS).await;
+    client.fire(Out::text("x".repeat(1 << 20)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    served.rig.service.st.lock().last_connections.clear();
+    let mut new = served.page(Role::Controller, "").await;
+    new.text("server_settings").await;
+    new.say(Kind::Text, SETTINGS).await;
+    let shown = timeout(Duration::from_secs(4), new.text("stream_resolution"));
+    let (shown, left) = tokio::join!(shown, leaves(&served, &client, 4));
+    assert!(shown.is_ok(), "the new page waits for the old one");
+    assert!(left, "the old page keeps its place");
+    assert_eq!(served.rig.service.clients().len(), 1);
 }
 
 /// A close reaches the page, with its code, though frames were on their way, and the server takes

@@ -105,7 +105,7 @@ va-sys = { path = "va-sys" }
 # Selkies' fork: upstream 928d4a9b with the commits of its `selkies` branch on top.
 [target.'cfg(target_os = "linux")'.dependencies.smithay]
 git = "https://github.com/selkies-project/smithay"
-rev = "58744067e6e5d975f1e62a6616e4e59020fe2eb2"
+rev = "98b3bbb742bb1ec804ec4bf886c15e534e53be66"
 default-features = false
 features = [
     "backend_drm",

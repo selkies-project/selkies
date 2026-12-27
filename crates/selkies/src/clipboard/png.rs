@@ -4,13 +4,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The PNG offered beside a client's picture in another format.
+//! The PNG offered beside a client's picture in another format, and how much of a client's picture
+//! is decoded at all ([`decoder_of`]).
 
 use std::io::Cursor;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::metadata::Orientation;
-use image::{ColorType, DynamicImage, ImageDecoder, ImageReader};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits};
 use log::debug;
 
 /// A PNG of an image a client sent in another format, to offer beside it.
@@ -35,10 +36,20 @@ pub fn png_beside(mime: &str, data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Decode `data`, apply its orientation, and encode it as a PNG.
-fn convert(data: &[u8]) -> Result<Vec<u8>, image::ImageError> {
+/// The decoder of the picture `data`, its header read, refused where the pixels that header claims
+/// take more than [`Limits::default`] allows: a client says what it likes there, and a decode sizes
+/// its buffer from it before it reads a pixel. `ImageReader::decode` asks the same, which a decoder
+/// taken out of the reader does not.
+pub fn decoder_of(data: &[u8]) -> ImageResult<impl ImageDecoder> {
     let reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
-    let mut decoder = reader.into_decoder()?;
+    let decoder = reader.into_decoder()?;
+    Limits::default().reserve(decoder.total_bytes())?;
+    Ok(decoder)
+}
+
+/// Decode `data`, apply its orientation, and encode it as a PNG.
+fn convert(data: &[u8]) -> ImageResult<Vec<u8>> {
+    let mut decoder = decoder_of(data)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut frame = DynamicImage::from_decoder(decoder)?;
     frame.apply_orientation(orientation);
@@ -59,4 +70,28 @@ fn convert(data: &[u8]) -> Result<Vec<u8>, image::ImageError> {
         PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
     frame.write_with_encoder(encoder)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture of a few dozen bytes whose header claims 1.2 GB of pixels.
+    #[test]
+    fn a_picture_claiming_too_much_is_refused_by_its_header() {
+        let mut picture = Cursor::new(Vec::new());
+        image::RgbImage::new(1, 1)
+            .write_to(&mut picture, image::ImageFormat::Bmp)
+            .unwrap();
+        let mut picture = picture.into_inner();
+        assert!(convert(&picture).is_ok());
+        for side in [18..22, 22..26] {
+            picture[side].copy_from_slice(&20_000i32.to_le_bytes());
+        }
+        let refused = convert(&picture).map(|png| png.len());
+        assert!(
+            matches!(refused, Err(image::ImageError::Limits(_))),
+            "{refused:?}"
+        );
+    }
 }

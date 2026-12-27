@@ -519,7 +519,7 @@ impl LiteAgent {
         request: &Message,
         error: (u16, &str),
     ) {
-        match stun::binding_error(request, error.0, error.1, &self.local_pwd) {
+        match stun::binding_error(request, error.0, error.1, Some(&self.local_pwd)) {
             Ok(data) => self.send(local_index, peer, data),
             Err(e) => {
                 debug!(target: "ice.agent", "{} cannot answer check from {peer}: {e}", self.name)

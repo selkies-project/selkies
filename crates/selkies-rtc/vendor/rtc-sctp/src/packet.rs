@@ -144,7 +144,10 @@ impl PartialDecode {
                 CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&chunk_buf)?),
                 CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&chunk_buf)?),
                 CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&chunk_buf)?),
-                CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&chunk_buf)?),
+                CT_PAYLOAD_DATA => Box::new(unmarshal_data(
+                    &chunk_buf,
+                    PACKET_HEADER_SIZE + self.remaining.len(),
+                )?),
                 CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&chunk_buf)?),
                 CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&chunk_buf)?),
                 CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&chunk_buf)?),
@@ -241,7 +244,7 @@ impl Packet {
                 CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&chunk_buf)?),
                 CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&chunk_buf)?),
                 CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&chunk_buf)?),
-                CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&chunk_buf)?),
+                CT_PAYLOAD_DATA => Box::new(unmarshal_data(&chunk_buf, raw.len())?),
                 CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&chunk_buf)?),
                 CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&chunk_buf)?),
                 CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&chunk_buf)?),
@@ -398,6 +401,26 @@ impl Packet {
 
         Ok(())
     }
+}
+
+/// DATA user data stays a view into its packet only while the packet is at most this many times
+/// as long, so a held chunk keeps at most this multiple of its bytes alive.
+///
+/// The packet is the `Bytes` handed to `Endpoint::handle`: a caller that hands over a slice of a
+/// larger buffer pins that buffer whatever this rule does.
+const MAX_PACKET_PER_VIEWED_DATA: usize = 4;
+
+/// User data shorter than this is always copied: as a view it would keep up to four times its
+/// size alive behind a charge of `MIN_CHUNK_CHARGE`.
+const COPY_DATA_BELOW: usize = 1024;
+
+fn unmarshal_data(chunk_buf: &Bytes, packet_len: usize) -> Result<ChunkPayloadData> {
+    let mut d = ChunkPayloadData::unmarshal(chunk_buf)?;
+    let len = d.user_data.len();
+    if len < COPY_DATA_BELOW || len.saturating_mul(MAX_PACKET_PER_VIEWED_DATA) < packet_len {
+        d.user_data = Bytes::copy_from_slice(&d.user_data);
+    }
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -684,6 +707,61 @@ mod test {
         assert_eq!(data.stream_identifier, 1);
         assert_eq!(data.payload_type, PayloadProtocolIdentifier::Binary);
         assert_eq!(&data.user_data[..], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_small_data_is_copied_out_of_its_packet() -> Result<()> {
+        // User data lengths in one packet, and the one, if any, that stays a view.
+        for (lengths, viewed) in [
+            (vec![1024, 60_000], Some(1)),
+            (vec![256, 600], None),
+            (vec![1024], Some(0)),
+        ] {
+            let raw = Packet {
+                common_header: CommonHeader {
+                    source_port: 5000,
+                    destination_port: 5000,
+                    verification_tag: 0,
+                },
+                chunks: lengths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &len)| -> Box<dyn Chunk> {
+                        Box::new(ChunkPayloadData {
+                            tsn: i as u32,
+                            beginning_fragment: true,
+                            ending_fragment: true,
+                            user_data: Bytes::from(vec![0u8; len]),
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+            }
+            .marshal()?;
+
+            let decoded = PartialDecode::unmarshal(&raw)?.finish()?;
+            let mut user_data: Vec<Bytes> = decoded
+                .chunks
+                .iter()
+                .map(|c| {
+                    c.as_any()
+                        .downcast_ref::<ChunkPayloadData>()
+                        .expect("DATA")
+                        .user_data
+                        .clone()
+                })
+                .collect();
+            drop(decoded);
+            let view = viewed.map(|i| user_data.remove(i));
+            assert_eq!(
+                view.is_some(),
+                !raw.is_unique(),
+                "{lengths:?}: only chunks of 1 KiB and a quarter of the packet stay views"
+            );
+            drop(view);
+            assert!(raw.is_unique(), "{lengths:?}");
+        }
         Ok(())
     }
 }

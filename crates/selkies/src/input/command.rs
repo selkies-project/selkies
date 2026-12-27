@@ -284,10 +284,10 @@ pub async fn run_watched<F>(
             format!(" -- {reason}")
         };
         warn!(target: "input", "Command '{command}' exited with status {code}{hint} after {runtime:.1}s{detail}");
-        if !tail.is_empty() {
-            // The whole captured tail, not just the quoted line: a launch that fails has no
-            // window left to read its output in.
-            debug!(target: "input", "Output of '{command}':\n{}", Vec::from(tail).join("\n"));
+        // The whole captured tail, not just the quoted line: a launch that fails has no window
+        // left to read its output in.
+        for line in &tail {
+            debug!(target: "input", "Output of '{command}': {line}");
         }
         on_end(CommandOutcome::Error(format!(
             "exited with status {code}{hint} after {runtime:.1}s{detail}: {command}"

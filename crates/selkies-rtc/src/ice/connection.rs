@@ -170,9 +170,9 @@ impl LocalPoint {
         }
     }
 
-    fn expect_response(&self, tid: [u8; 12], names_peer: bool) {
+    fn expect_response(&self, tid: [u8; 12]) {
         if let Sender::Mux(attachment) = &self.sender {
-            attachment.expect_response(tid, names_peer);
+            attachment.expect_response(tid);
         }
     }
 
@@ -645,7 +645,7 @@ impl IceConnection {
             let Ok(request) = stun::plain_binding_request() else {
                 continue;
             };
-            point.expect_response(request.transaction_id.0, false);
+            point.expect_response(request.transaction_id.0);
             let _ = point.send(server, &request.raw);
             self.srflx_queries.push(SrflxQuery {
                 point: point.clone(),
@@ -906,8 +906,15 @@ impl IceConnection {
         }
         let packet = match inbound {
             Inbound::TcpStreamLost { peer, .. } => {
-                self.agent.peer_stream_lost(Instant::now(), peer);
-                self.drain();
+                // A UDP pair can hold the same address and port.
+                if self
+                    .agent
+                    .selected_pair()
+                    .is_some_and(|(local, _)| local.transport == Protocol::Tcp)
+                {
+                    self.agent.peer_stream_lost(Instant::now(), peer);
+                    self.drain();
+                }
                 return None;
             }
             Inbound::MuxClosed { local } => {
@@ -969,7 +976,7 @@ impl IceConnection {
             Class::Request => {
                 let point = self.points[local_index].clone();
                 if !stun::is_binding(&message) {
-                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST);
+                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST, None);
                     return None;
                 }
                 let remote_ufrag = self.remote.as_ref().map(|r| r.username_fragment.as_str());
@@ -980,7 +987,7 @@ impl IceConnection {
                     remote_ufrag,
                 ) {
                     debug!(target: "ice.agent", "{} check from {} refused: {e:?}", self.name, packet.peer);
-                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST);
+                    self.answer_error(&point, packet.peer, &message, stun::BAD_REQUEST, None);
                     return None;
                 }
                 self.last_received = packet.now;
@@ -989,7 +996,14 @@ impl IceConnection {
                 if !self.started {
                     if self.agent.is_lite() && stun::has(&message, stun::attrs::ATTR_ICE_CONTROLLED)
                     {
-                        self.answer_error(&point, packet.peer, &message, stun::ROLE_CONFLICT);
+                        let password = Some(self.local_password.as_str());
+                        self.answer_error(
+                            &point,
+                            packet.peer,
+                            &message,
+                            stun::ROLE_CONFLICT,
+                            password,
+                        );
                         return None;
                     }
                     match stun::binding_success(&message, packet.peer, &self.local_password) {
@@ -1047,8 +1061,9 @@ impl IceConnection {
         peer: SocketAddr,
         request: &rtc_stun::message::Message,
         error: (u16, &str),
+        password: Option<&str>,
     ) {
-        if let Ok(data) = stun::binding_error(request, error.0, error.1, &self.local_password) {
+        if let Ok(data) = stun::binding_error(request, error.0, error.1, password) {
             let _ = point.send(peer, &data);
         }
     }
@@ -1135,7 +1150,7 @@ impl IceConnection {
         if let Ok(message) = stun::parse(data)
             && stun::class(&message) == Class::Request
         {
-            point.expect_response(message.transaction_id.0, true);
+            point.expect_response(message.transaction_id.0);
             self.outstanding
                 .push_back((now, index, message.transaction_id.0));
         }

@@ -18,7 +18,7 @@ use super::config::{IceConfig, IceMuxes, IceServer, IceTopology, open_muxes};
 use super::connection::{ConnectionEvent, IceConnection, IceParameters, MAX_AUTHENTICATED};
 use super::gather::{bind_udp, host_addresses};
 use super::lite::LiteTimings;
-use super::mux::{TcpMux, UdpMux, inbound_channel};
+use super::mux::{MAX_STREAMS, MAX_UNCLAIMED, TcpMux, UdpMux, inbound_channel};
 use super::stun::{self, Class, Role};
 use super::{IceState, Inbound, Packet, Protocol};
 
@@ -1203,6 +1203,10 @@ async fn checks_need_credentials() {
             "a check {label} is refused with 400"
         );
         assert!(
+            !message.contains(rtc_stun::attributes::ATTR_MESSAGE_INTEGRITY),
+            "by an answer not signed as the session's"
+        );
+        assert!(
             !mux.learned_peers(LOOPBACK).contains(&stranger_addr),
             "and not learned"
         );
@@ -1226,6 +1230,86 @@ async fn checks_need_credentials() {
         "and learned"
     );
     server.conn.close();
+    mux.close().await;
+}
+
+/// An answer that names a check in flight and does not authenticate teaches the mux nothing,
+/// however many addresses send one.
+#[tokio::test]
+async fn an_unauthenticated_answer_names_no_peer() {
+    let mux = Arc::new(UdpMux::new(free_udp_port()));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut server = Harness::new(mux_config(&mux, true)).await;
+    let addr = server_addr(&server);
+    let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+    let client_addr = client.local_addr().unwrap();
+    server.conn.set_remote_parameters(IceParameters {
+        username_fragment: "clientfrag".into(),
+        password: "clientpasswordclientpassword".into(),
+        ice_lite: false,
+    });
+    server.conn.add_remote_candidate(
+        Instant::now(),
+        Some(
+            Candidate::from_sdp(&format!(
+                "1 1 udp 2113937151 {LOOPBACK} {} typ host",
+                client_addr.port()
+            ))
+            .unwrap(),
+        ),
+    );
+    server.start();
+    let mut buf = [0u8; 1500];
+    let (checked, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf)),
+        server.run_for(Duration::from_millis(500))
+    );
+    let (n, _) = checked.expect("the server checks").unwrap();
+    let check = stun::parse(&buf[..n]).unwrap();
+    let forged = stun::binding_success(&check, client_addr, "not-the-password").unwrap();
+    let mut strangers = Vec::new();
+    for _ in 0..100 {
+        let stranger = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        stranger.send_to(&forged, addr).await.unwrap();
+        strangers.push(stranger);
+    }
+    server.run_for(Duration::from_millis(300)).await;
+    assert_eq!(mux.learned_peers(LOOPBACK), Vec::<SocketAddr>::new());
+    let answer =
+        stun::binding_success(&check, client_addr, "clientpasswordclientpassword").unwrap();
+    client.send_to(&answer, addr).await.unwrap();
+    server.run_for(Duration::from_millis(300)).await;
+    assert_eq!(mux.learned_peers(LOOPBACK), vec![client_addr]);
+    server.conn.close();
+    mux.close().await;
+}
+
+/// A NAT hands one peer's address to another while the first's session is still held: the
+/// second's checks reach the session they name.
+#[tokio::test]
+async fn a_check_from_another_session_s_address_reaches_the_one_it_names() {
+    let mux = Arc::new(UdpMux::new(free_udp_port()));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut first = Harness::new(mux_config(&mux, false)).await;
+    let mut second = Harness::new(mux_config(&mux, false)).await;
+    let addr = server_addr(&first);
+    let mut peer = FakePeer::new(&first.conn).await;
+    let (answer, ()) = tokio::join!(
+        peer.check(addr, false, true),
+        first.run_for(Duration::from_millis(300))
+    );
+    assert_eq!(stun::class(&answer.expect("answered")), Class::Success);
+    let params = second.conn.local_parameters();
+    peer.server_ufrag = params.username_fragment;
+    peer.server_pwd = params.password;
+    let (answer, (), ()) = tokio::join!(
+        peer.check(addr, false, true),
+        first.run_for(Duration::from_millis(300)),
+        second.run_for(Duration::from_millis(300))
+    );
+    assert_eq!(stun::class(&answer.expect("answered")), Class::Success);
+    first.conn.close();
+    second.conn.close();
     mux.close().await;
 }
 
@@ -1641,6 +1725,125 @@ async fn peer_data(
             _ = tokio::time::sleep_until(until) => return None,
         }
     }
+}
+
+/// Streams that name one connection without a word of its password are held up to a bound.
+#[tokio::test]
+async fn the_streams_of_one_connection_are_bounded() {
+    let port = free_tcp_port();
+    let mux = Arc::new(TcpMux::new(port));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let server = Harness::new(tcp_config(&mux, false, false)).await;
+    let request = stun::binding_request(
+        &server.conn.local_parameters().username_fragment,
+        "peerfragment",
+        1,
+        Role::Controlling(1),
+        false,
+        "wrongpassword",
+    )
+    .unwrap();
+    let mut frame = u16::try_from(request.raw.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    frame.extend_from_slice(&request.raw);
+    let mut streams = Vec::new();
+    for _ in 0..2 * MAX_STREAMS {
+        let mut stream = TcpStream::connect((LOOPBACK, port)).await.unwrap();
+        stream.write_all(&frame).await.unwrap();
+        streams.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut held = 0;
+    for stream in &mut streams {
+        let mut byte = [0u8; 1];
+        held += usize::from(
+            tokio::time::timeout(Duration::from_millis(5), stream.read(&mut byte))
+                .await
+                .is_err(),
+        );
+    }
+    assert_eq!(held, MAX_STREAMS);
+    drop(server);
+    mux.close().await;
+}
+
+/// A TCP stream from the address and port of a peer connected over UDP ends without it.
+#[tokio::test]
+async fn a_closed_stream_leaves_a_udp_pair_of_its_address() {
+    let _no_fork = FORK.read().await;
+    let port = free_tcp_port();
+    let mux = Arc::new(TcpMux::new(port));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut server = Harness::new(tcp_config(&mux, false, true)).await;
+    let peer = FakePeer::new(&server.conn).await;
+    server.conn.set_remote_parameters(peer.parameters());
+    server
+        .conn
+        .add_remote_candidate(Instant::now(), Some(peer.candidate()));
+    server.conn.add_remote_candidate(Instant::now(), None);
+    server.start();
+    let addr = server_addr(&server);
+    let (answer, ()) = tokio::join!(
+        peer.check(addr, true, true),
+        server.run_for(Duration::from_millis(300))
+    );
+    assert_eq!(stun::class(&answer.expect("answered")), Class::Success);
+    assert!(server.completed());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(peer.socket.local_addr().unwrap()).unwrap();
+    let mut stream = socket
+        .connect(SocketAddr::new(LOOPBACK, port))
+        .await
+        .unwrap();
+    let request = stun::binding_request(
+        &peer.server_ufrag,
+        &peer.ufrag,
+        1,
+        Role::Controlling(12345),
+        false,
+        &peer.server_pwd,
+    )
+    .unwrap();
+    let mut frame = u16::try_from(request.raw.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    frame.extend_from_slice(&request.raw);
+    stream.write_all(&frame).await.unwrap();
+    server.run_for(Duration::from_millis(300)).await;
+    drop(stream);
+    server.run_for(Duration::from_millis(300)).await;
+    assert!(server.completed(), "{:?}", server.conn.state());
+    drop(server);
+    mux.close().await;
+}
+
+/// Streams that never say what they are for keep no peer out, however many are open.
+#[tokio::test]
+async fn idle_streams_keep_no_peer_out() {
+    let port = free_tcp_port();
+    let mux = Arc::new(TcpMux::new(port));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut server = Harness::new(tcp_config(&mux, false, true)).await;
+    let mut idle = Vec::new();
+    for _ in 0..MAX_UNCLAIMED + 64 {
+        idle.push(TcpStream::connect((LOOPBACK, port)).await.unwrap());
+    }
+    let peer = connected_over_tcp(&mut server, port, "among idle streams").await;
+    let mut held = 0;
+    for stream in &mut idle {
+        let mut byte = [0u8; 1];
+        held += usize::from(
+            tokio::time::timeout(Duration::from_millis(2), stream.read(&mut byte))
+                .await
+                .is_err(),
+        );
+    }
+    assert!(held <= MAX_UNCLAIMED, "{held} held");
+    drop((peer, server));
+    mux.close().await;
 }
 
 #[tokio::test]

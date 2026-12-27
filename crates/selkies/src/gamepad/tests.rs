@@ -225,6 +225,24 @@ fn mapper_event_semantics() {
             "client {index} = {value}"
         );
     }
+    let script: [(ClientChange, i32); 9] = [
+        ((0, 1e9, false), ABS_MAX_VAL),
+        ((0, -1e9, false), ABS_MIN_VAL),
+        ((6, 1e9, true), ABS_MAX_VAL),
+        ((6, -5.0, true), ABS_MIN_VAL),
+        ((6, f64::NAN, true), ABS_MIN_VAL),
+        ((0, f64::NAN, false), 0),
+        ((0, 1e9, true), 1),
+        ((0, -3.0, true), 0),
+        ((12, -1e30, true), 0),
+    ];
+    for ((index, value, is_button), want) in script {
+        assert_eq!(
+            map_event(index, value, is_button).unwrap().ev_value,
+            want,
+            "client {index} = {value} is held to what the control can report"
+        );
+    }
     assert!(map_event(7, 1.0, false).is_none(), "an axis the pad lacks");
     assert!(map_event(17, 1.0, true).is_none(), "a button the pad lacks");
     let hat = map_event(14, 1.0, true).unwrap();
@@ -1841,4 +1859,51 @@ fn a_host_without_gamepads_takes_no_pad() {
     assert!(slots.associations().is_empty());
     assert_eq!(slots.pad(0).unwrap().held_count(), 0);
     assert!(!slots.motion_available());
+}
+
+/// A page may bring its pad with motion and without over and over: what each replug ended is
+/// not kept.
+#[tokio::test]
+async fn a_pad_replugged_again_and_again_keeps_no_ended_tasks() {
+    let slots = GamepadSlots::new(&scratch("replugs"), false);
+    slots.start().await;
+    let pad = slots.pad(0).unwrap().clone();
+    let at_first = pad.task_count();
+    for round in 0..100 {
+        pad.want_motion(round % 2 == 0);
+        assert!(pad.apply_motion().await);
+    }
+    assert!(
+        pad.task_count() <= at_first + 2,
+        "{} tasks kept, {at_first} at first",
+        pad.task_count()
+    );
+    slots.close().await;
+}
+
+/// Nor does each ask wait for its turn: one that has yet to look sees what came after it.
+#[tokio::test]
+async fn a_page_that_swaps_its_pad_without_pause_queues_one_replug() {
+    let slots = GamepadSlots::new(&scratch("swaps"), false);
+    slots.start().await;
+    let alive = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let at_first = alive();
+    for _ in 0..100 {
+        slots.handle_message(7, "js,c,0,UFJPQkU=,4,17");
+        slots.handle_message(7, "js,c,0,UFJPQkU=,4,17,m");
+    }
+    assert!(alive() <= at_first + 1, "{} tasks wait", alive() - at_first);
+    let pad = slots.pad(0).unwrap();
+    for _ in 0..100 {
+        if pad.has_motion() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pad.has_motion(), "the last ask is what the pad became");
+    slots.close().await;
 }

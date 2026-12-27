@@ -361,6 +361,17 @@ pub struct Compositor {
     wake_tx: smithay::reexports::calloop::channel::Sender<()>,
 }
 
+/// Refuse a clipboard offer of a type with a NUL byte: a Wayland string holds none, and the event
+/// that offers the type panics on one.
+pub(crate) fn check_clipboard_types(entries: &[(String, Vec<u8>)]) -> Result<(), Error> {
+    match entries.iter().find(|(mime, _)| mime.contains('\0')) {
+        Some((mime, _)) => Err(Error::Settings(format!(
+            "clipboard type {mime:?} holds a NUL byte"
+        ))),
+        None => Ok(()),
+    }
+}
+
 impl Compositor {
     pub(crate) fn send(&self, cmd: ThreadCommand) -> Result<(), String> {
         self.tx.send(cmd).map_err(|e| e.to_string())?;
@@ -756,6 +767,7 @@ impl Compositor {
     /// the text the source itself wrote, instead of both taking whichever flavor was
     /// picked for them.
     pub fn set_clipboard(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
+        check_clipboard_types(&entries)?;
         self.send(ThreadCommand::SetClipboard { entries })
             .map_err(|e| Error::Compositor(format!("Failed to set clipboard: {e}")))?;
         Ok(())

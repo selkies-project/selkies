@@ -1,0 +1,64 @@
+Xwayland: check the lengths of three requests before reading past them
+
+- GLX CreateContextAttribsARB multiplied its count of attributes in 32 bits,
+  so one that wraps passed the length check and the server read attributes
+  from beyond the request.
+- GLX RenderLarge asked a command for its size before the fixed part of the
+  command was known to be in the request.
+- XISelectEvents read the length of a mask before its header was known to be
+  in the request.
+
+From X11Libre/xserver 777d8a770673653c15ae6cb16f01faf2afe51907,
+06e1870554451381012db6d171cfcf5b985c84b7, and
+5b6c586aab9031a1efe53c9565b663df9a63f60d, by Enrico Weigelt; X.Org has not
+fixed them.
+
+diff --git a/Xi/xiselectev.c b/Xi/xiselectev.c
+index ac14949..d742887 100644
+--- a/Xi/xiselectev.c
++++ b/Xi/xiselectev.c
+@@ -170,6 +170,9 @@ ProcXISelectEvents(ClientPtr client)
+     evmask = (xXIEventMask *) &stuff[1];
+     num_masks = stuff->num_masks;
+     while (num_masks--) {
++        if (bytes_to_int32(len + sizeof(xXIEventMask)) > client->req_len)
++            return BadLength;
++
+         len += sizeof(xXIEventMask) + evmask->mask_len * 4;
+ 
+         if (bytes_to_int32(len) > stuff->length)
+diff --git a/glx/createcontext.c b/glx/createcontext.c
+index 37d14fe..fa55c5a 100644
+--- a/glx/createcontext.c
++++ b/glx/createcontext.c
+@@ -114,8 +114,12 @@ __glXDisp_CreateContextAttribsARB(__GLXclientState * cl, GLbyte * pc)
+     int profile = GLX_CONTEXT_CORE_PROFILE_BIT_ARB;
+ 
+     /* Verify that the size of the packet matches the size inferred from the
+-     * sizes specified for the various fields.
++     * sizes specified for the various fields, none of them past what the
++     * inferred size can hold.
+      */
++    if (req->numAttribs > (UINT32_MAX >> 3))
++        return BadLength;
++
+     const unsigned expected_size = (sz_xGLXCreateContextAttribsARBReq
+                                     + (req->numAttribs * 8)) / 4;
+ 
+diff --git a/glx/glxcmds.c b/glx/glxcmds.c
+index 2085f3e..c71ad6a 100644
+--- a/glx/glxcmds.c
++++ b/glx/glxcmds.c
+@@ -2175,8 +2175,11 @@ __glXDisp_RenderLarge(__GLXclientState * cl, GLbyte * pc)
+             /*
+              ** If it's a variable-size command (a command whose length must
+              ** be computed from its parameters), all the parameters needed
+-             ** will be in the 1st request, so it's okay to do this.
++             ** will be in the 1st request, so it's okay to do this
++             ** once the command's fixed part is known to be in it.
+              */
++            if (left < entry.bytes + 4)
++                return BadLength;
+             extra = (*entry.varsize) (pc + __GLX_RENDER_LARGE_HDR_SIZE,
+                                       client->swapped,
+                                       left - __GLX_RENDER_LARGE_HDR_SIZE);

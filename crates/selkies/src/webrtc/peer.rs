@@ -867,7 +867,8 @@ async fn run_demux(
     }
 }
 
-/// Forward an association's events to the service, and open the two channels on it.
+/// Forward an association's events to the service, and open the two channels on it. The end of
+/// one that was up fails its peer.
 async fn run_sctp_events(
     peer_id: String,
     events: Arc<dyn PeerEvents>,
@@ -896,9 +897,13 @@ async fn run_sctp_events(
             None
         }
     };
+    let mut established = false;
     while let Some(event) = rx.recv().await {
         match event {
-            SctpEvent::Connected => debug!(target: "webrtc", "SCTP established for peer {peer_id}"),
+            SctpEvent::Connected => {
+                debug!(target: "webrtc", "SCTP established for peer {peer_id}");
+                established = true;
+            }
             SctpEvent::ChannelState(id, state) => {
                 let Some(kind) = kind_of(id) else { continue };
                 match state {
@@ -927,6 +932,11 @@ async fn run_sctp_events(
             SctpEvent::Closed => {
                 for kind in [ChannelKind::Input, ChannelKind::Pointer] {
                     events.channel_closed(&peer_id, kind);
+                }
+                // Nothing opens the channels again on this connection, and a page that goes on
+                // seeing video has no reason to make another: without one it does.
+                if established {
+                    events.state(&peer_id, PeerState::Failed);
                 }
                 return;
             }
@@ -1643,6 +1653,53 @@ mod tests {
     use selkies_rtc::rtp::packet::{ABS_SEND_TIME_URI, MID_URI};
     use selkies_rtc::rtp::rtcp::{RTCP_PSFB_PLI, RTCP_RTPFB_NACK};
     use selkies_rtc::sdp::offer::RemoteEncoding;
+
+    /// Forwards the state and drops the rest.
+    #[derive(Default)]
+    struct States(parking_lot::Mutex<Vec<PeerState>>);
+
+    impl PeerEvents for States {
+        fn state(&self, _peer: &str, state: PeerState) {
+            self.0.lock().push(state);
+        }
+        fn channel_open(&self, _peer: &str, _kind: ChannelKind, _channel: DataChannel) {}
+        fn channel_closed(&self, _peer: &str, _kind: ChannelKind) {}
+        fn message(&self, _peer: &str, _kind: ChannelKind, _message: Message) {}
+        fn uplink_frame(&self, _peer: &str, _uplink: Uplink, _frame: ReceivedFrame) {}
+    }
+
+    /// The end of an association that was up ends its peer: video going on without input or
+    /// clipboard is a session no page starts again.
+    #[tokio::test]
+    async fn an_association_that_ends_takes_its_peer_along() {
+        struct Wire(mpsc::Sender<Bytes>);
+        impl DtlsDatagrams for Wire {
+            fn send(&self, packet: &[u8]) {
+                let _ = self.0.try_send(Bytes::copy_from_slice(packet));
+            }
+        }
+        let (to_page, page_in) = mpsc::channel(256);
+        let (to_server, server_in) = mpsc::channel(256);
+        let (server, events) = SctpTransport::spawn(
+            Side::Client,
+            false,
+            None,
+            Arc::new(Wire(to_page)),
+            server_in,
+        );
+        let (page, mut page_events) =
+            SctpTransport::spawn(Side::Server, true, None, Arc::new(Wire(to_server)), page_in);
+        let states = Arc::new(States::default());
+        let served = tokio::spawn(run_sctp_events("p".into(), states.clone(), server, events));
+        while !matches!(page_events.recv().await, Some(SctpEvent::ChannelOpened(..))) {}
+        assert!(states.0.lock().is_empty());
+        page.stop();
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the abort is heard")
+            .unwrap();
+        assert_eq!(*states.0.lock(), [PeerState::Failed]);
+    }
 
     #[test]
     fn audio_moves_once_a_standing_queue_drains_and_not_more_often_than_the_interval() {

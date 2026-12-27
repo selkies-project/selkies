@@ -12,9 +12,9 @@
 //! truncated attribute, a length that does not match, a fingerprint that does not check.
 //! `authenticate_request` is the short-term credential rule of RFC 5389 10.1.2: a request needs
 //! both USERNAME and MESSAGE-INTEGRITY, its USERNAME must open with the local fragment, and its
-//! HMAC must be the local password's; one that fails any of these is answered 400 and its source is
-//! never learned as a peer. The messages built here carry MESSAGE-INTEGRITY and FINGERPRINT, in
-//! that order, as every check and answer on the wire does.
+//! HMAC must be the local password's; one that fails any of these is answered 400, unsigned, and its
+//! source is never learned as a peer. The checks built here and the
+//! answers to authenticated ones carry MESSAGE-INTEGRITY and FINGERPRINT, in that order.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -245,28 +245,34 @@ pub fn binding_success(
     Ok(message.raw)
 }
 
-/// A binding error response to `request` carrying `code` and `reason`.
+/// A binding error response to `request` carrying `code` and `reason`, under `local_pwd` where the
+/// request was authenticated: one that was not is answered without MESSAGE-INTEGRITY, as its
+/// sender shares no secret (RFC 8489 9.1.3), and a peer takes no such answer for its agent's.
 pub fn binding_error(
     request: &Message,
     code: u16,
     reason: &str,
-    local_pwd: &str,
+    local_pwd: Option<&str>,
 ) -> Result<Vec<u8>, IceError> {
     let provider = crypto();
-    let message = build(&[
+    let mut setters: Vec<Box<dyn Setter + '_>> = vec![
         Box::new(request.transaction_id),
         Box::new(BINDING_ERROR),
         Box::new(ErrorCodeAttribute {
             code: ErrorCode(code),
             reason: reason.as_bytes().to_vec(),
         }),
-        Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
-            local_pwd.to_string(),
-            provider.crypto(),
-        )),
-        Box::new(FINGERPRINT),
-    ])?;
-    Ok(message.raw)
+    ];
+    if let Some(local_pwd) = local_pwd {
+        setters.push(Box::new(
+            MessageIntegrity::new_short_term_integrity_with_provider(
+                local_pwd.to_string(),
+                provider.crypto(),
+            ),
+        ));
+    }
+    setters.push(Box::new(FINGERPRINT));
+    Ok(build(&setters)?.raw)
 }
 
 /// The role a binding request claims.
@@ -520,7 +526,13 @@ mod tests {
         assert_eq!(mapped_address(&success), Some(peer));
         assert_eq!(success.transaction_id, parsed.transaction_id);
         let error = parse(
-            &binding_error(&parsed, 487, "Role Conflict", "serverpasswordserverpass").unwrap(),
+            &binding_error(
+                &parsed,
+                487,
+                "Role Conflict",
+                Some("serverpasswordserverpass"),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(class(&error), Class::Error);

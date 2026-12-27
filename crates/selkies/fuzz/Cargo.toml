@@ -23,6 +23,13 @@ selkies-pads = { path = "../../selkies-pads" }
 selkies-wt = { path = "../../selkies-wt" }
 
 [[bin]]
+name = "credit"
+path = "fuzz_targets/credit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "secure_desktop"
 path = "fuzz_targets/secure_desktop.rs"
 test = false

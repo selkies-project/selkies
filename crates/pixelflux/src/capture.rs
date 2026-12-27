@@ -22,9 +22,9 @@ use crate::stream_info::{StreamInfo, StreamStats};
 use crate::vnc::{Remote, VncCapture};
 use crate::wayland::compositor::{
     CURSOR_REGISTRATIONS, OutputDesc, PENDING_CURSOR_CALLBACK, ThreadCommand, WAYLAND_BACKEND,
-    WindowDesc, ensure_compositor, running_compositor, wayland_active_codec, wayland_alive,
-    wayland_capture_state, wayland_owners, wayland_update_link_rate, wayland_update_rate,
-    wayland_update_tunables,
+    WindowDesc, check_clipboard_types, ensure_compositor, running_compositor, wayland_active_codec,
+    wayland_alive, wayland_capture_state, wayland_owners, wayland_update_link_rate,
+    wayland_update_rate, wayland_update_tunables,
 };
 use crate::wayland::thread::node_gpu_name;
 use crate::{
@@ -979,6 +979,7 @@ impl ScreenCapture {
         display: &str,
         entries: Vec<(String, Vec<u8>)>,
     ) -> Result<(), Error> {
+        check_clipboard_types(&entries)?;
         if let Some(hub) = session_hub(display) {
             return hub.write(entries).map_err(Error::Capture);
         }

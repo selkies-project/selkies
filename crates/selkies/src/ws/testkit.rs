@@ -588,6 +588,8 @@ impl Supervisor for FakeSupervisor {
 #[derive(Default)]
 pub struct FakeTokens {
     pub table: Mutex<Option<Vec<(String, TokenEntry)>>>,
+    /// The table that replaces it once an entry was next looked up.
+    pub next: Mutex<Option<Vec<(String, TokenEntry)>>>,
     pub mk: Mutex<Option<String>>,
 }
 
@@ -598,12 +600,16 @@ impl Tokens for FakeTokens {
     }
     async fn wait_config_gate(&self) {}
     fn lookup(&self, token: &str) -> Option<TokenEntry> {
-        self.table
-            .lock()
+        let mut table = self.table.lock();
+        let entry = table
             .as_ref()?
             .iter()
             .find(|(t, _)| t == token)
-            .map(|(_, e)| e.clone())
+            .map(|(_, e)| e.clone());
+        if let Some(next) = self.next.lock().take() {
+            *table = Some(next);
+        }
+        entry
     }
     fn active_mk_token(&self) -> Option<String> {
         self.mk.lock().clone()

@@ -585,10 +585,8 @@ impl Rig {
         logged(&self.log)
     }
 
-    /// A real peer of the service's engine, stopping at its offer; `begin` gives it a signaling
-    /// client, whose relay finds no such peer and drops the offer. That client connects in its own
-    /// time, and an offer it cannot take ends the peer, so one it can is waited for.
-    async fn peer(&self, id: &str, client_type: ClientType, display: &str) {
+    /// Wait for the service's signaling client to take an offer to `id`.
+    async fn signaling_up(&self, id: &str) {
         for _ in 0..1000 {
             if EngineHost::send_sdp(&*self.service, "offer", "", id)
                 .await
@@ -598,6 +596,13 @@ impl Rig {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// A real peer of the service's engine, stopping at its offer; `begin` gives it a signaling
+    /// client, whose relay finds no such peer and drops the offer. That client connects in its own
+    /// time, and an offer it cannot take ends the peer, so one it can is waited for.
+    async fn peer(&self, id: &str, client_type: ClientType, display: &str) {
+        self.signaling_up(id).await;
         self.service
             .engine
             .start_rtc_connection(PeerRequest::new(id, client_type, display))
@@ -4144,4 +4149,67 @@ async fn the_host_is_arranged_before_its_first_resize() {
     rig.service.apply_hello_size(Some((1280, 720))).await;
     assert!(rig.steps().iter().any(|s| s == "root 1280 720"));
     assert!(arranged(&rig), "{:?}", rig.steps());
+}
+
+/// A page whose token goes after its hello, before its session starts or while it does, when no
+/// reconciliation finds a peer of it, is given no stream.
+#[tokio::test]
+async fn a_token_revoked_before_its_session_runs_opens_none() {
+    let entry = |role: &str| crate::ws::host::TokenEntry {
+        role: role.into(),
+        slot: Json::Null,
+    };
+    for left in [vec![], vec![("tok".to_string(), entry("viewer"))]] {
+        for during in [false, true] {
+            let rig = Rig::new((1920, 1080), quick());
+            rig.service.begin().await.unwrap();
+            rig.signaling_up("p").await;
+            *rig.tokens.table.lock() = Some(vec![("tok".into(), entry("controller"))]);
+            let start = selkies_rtc::signaling::SessionStart {
+                client_token: Some("tok".into()),
+                ..session_start("p", "primary", "")
+            };
+            if during {
+                *rig.tokens.next.lock() = Some(left.clone());
+            } else {
+                *rig.tokens.table.lock() = Some(left.clone());
+                rig.service.reconcile_webrtc_peers().await;
+            }
+            rig.service.handle_session_start(start).await;
+            assert!(
+                rig.service.engine.peers.lock().get("p").is_none(),
+                "during {during}, left {}: it is streamed to",
+                left.len()
+            );
+            rig.service.shutdown().await;
+        }
+    }
+}
+
+/// What a page signals while its peer's task is busy is held up to a bound, and the end of its
+/// session reaches the task all the same.
+#[tokio::test]
+async fn a_page_s_waiting_signaling_is_bounded() {
+    use crate::webrtc::service::{PEER_QUEUE_MAX_BYTES, PeerQueue};
+    use selkies_rtc::signaling::{ClientEvent, IceBody};
+
+    let (queue, mut events) = PeerQueue::new();
+    let answer = || ClientEvent::Sdp {
+        peer_id: "p".into(),
+        kind: "answer".into(),
+        sdp: "x".repeat(64 * 1024),
+    };
+    let candidate = || ClientEvent::Ice {
+        peer_id: "p".into(),
+        ice: IceBody::default(),
+    };
+    let taken = (0..1000).filter(|_| queue.send(answer())).count();
+    assert_eq!(taken, PEER_QUEUE_MAX_BYTES / (64 * 1024) - 1);
+    assert!((0..10_000).filter(|_| queue.send(candidate())).count() < 1000);
+    assert!(queue.send(ClientEvent::SessionEnd {
+        peer_id: "p".into(),
+        client_type: "viewer".into(),
+    }));
+    assert!(matches!(events.recv().await, Some(ClientEvent::Sdp { .. })));
+    assert!(queue.send(candidate()), "room again");
 }

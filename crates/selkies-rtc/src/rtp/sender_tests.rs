@@ -835,6 +835,36 @@ fn a_retransmission_is_wrapped_as_rtx_under_its_own_transport_number() {
     assert_eq!(s.packet_count(), 1, "the report counts media alone");
 }
 
+/// Under an AEAD profile the nonce is the SSRC and the sequence number: a copy that differs in
+/// one header extension would be a second message under one nonce.
+#[test]
+fn a_retransmission_to_a_peer_without_rtx_is_the_packet_it_repeats() {
+    let mut s = RtpSender::new(Kind::Video, Box::new(NoHooks));
+    s.start(&parameters("video/H264", false)).unwrap();
+    s.rtx_payload_type = None;
+    s.set_ssrcs(11, 22, 33);
+    let mut tr = FakeTransport::new(1000.0);
+    let frame = EncodedFrame {
+        data: h264_frame(),
+        keyframe: true,
+        ..Default::default()
+    };
+    s.push_frame(frame, &mut tr, 1000.0);
+    let map = s.header_extensions().clone();
+    let original = tr.rtp[0].clone();
+    let lost = RtpPacket::parse(&Bytes::from(original.clone()), &map).unwrap();
+    assert!(lost.extensions.transport_sequence_number.is_some());
+    let sent = tr.rtp.len();
+    s.handle_rtcp(
+        &RtcpPacket::Rtpfb(RtpfbPacket::nack(1, 11, vec![lost.sequence_number])),
+        &mut tr,
+        1000.1,
+    );
+    let copies = &tr.rtp[sent..];
+    assert!(!copies.is_empty());
+    assert!(copies.iter().all(|copy| *copy == original));
+}
+
 // ---- padding: the sender's side
 
 #[test]
@@ -937,6 +967,7 @@ fn padding_resends_the_newest_large_packets_on_the_rtx_stream() {
 #[test]
 fn an_abandoned_gop_is_gone_from_the_repairs() {
     let mut h = Harness::new(true, None, true, "video/H264");
+    h.s.rtx_payload_type = Some(97);
     h.nack(&[1, 2]);
     assert_eq!(h.tr.attempts.len(), 4, "a first NACK's each sent twice");
     assert!((1..6).all(|s| !h.s.history.abandoned(s)));
