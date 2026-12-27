@@ -74,23 +74,22 @@ impl Toplevel {
 /// Whether a window class belongs to a Chromium-family browser that hosts PWAs / `--app=` windows
 /// under its own `WM_CLASS` class while giving each app window a distinct `instance` and icon.
 fn is_browser_host(app_id: &str) -> bool {
-    matches!(
-        app_id.to_ascii_lowercase().as_str(),
-        "google-chrome"
-            | "google-chrome-beta"
-            | "google-chrome-unstable"
-            | "google-chrome-canary"
-            | "chromium"
-            | "chromium-browser"
-            | "brave-browser"
-            | "brave-browser-beta"
-            | "microsoft-edge"
-            | "microsoft-edge-beta"
-            | "microsoft-edge-dev"
-            | "vivaldi-stable"
-            | "vivaldi-snapshot"
-            | "opera"
-    )
+    let lower = app_id.to_ascii_lowercase();
+    [
+        "google-chrome",
+        "chromium",
+        "brave-browser",
+        "microsoft-edge",
+        "vivaldi",
+        "opera",
+    ]
+    .iter()
+    .any(|prefix| {
+        lower == *prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('-'))
+    })
 }
 
 /// Size and scale of one surface.
@@ -1411,6 +1410,7 @@ impl Desktop {
         crate::wmtheme::apply(&self.config);
         self.update_appearance();
         self.refresh_apps();
+        self.load_desktop_items();
         self.wallpapers.clear();
         self.repaint_wallpapers();
     }
@@ -1420,12 +1420,15 @@ impl Desktop {
         self.icons = Icons::new(self.config.icon_theme.as_deref());
         self.apps = load_apps(&self.config);
         seed_favorites(&mut self.config, &self.apps);
-        self.load_desktop_items();
         for toplevel in &mut self.toplevels {
             toplevel.icon = None;
         }
         self.menu.invalidate();
+        self.menu.selected = None;
+        self.menu.context = None;
+        self.menu.favorite_drag = None;
         self.launcher.invalidate();
+        self.launcher.selected = 0;
         self.panel_dirty = true;
     }
 
@@ -4224,6 +4227,39 @@ mod tests {
         });
         assert_eq!(pixel(&d.toplevel_icon(3).expect("calc icon")), (0, 0, 255));
         assert!(is_browser_host("microsoft-edge-beta"));
+        assert!(is_browser_host("brave-browser-nightly"));
+        assert!(is_browser_host("opera-beta"));
+        assert!(is_browser_host("vivaldi"));
+        assert!(is_browser_host("chromium-freeworld"));
         assert!(!is_browser_host("firefox"));
+    }
+
+    #[test]
+    fn refresh_apps_clears_stale_menu_launcher_and_preserves_desktop_press() {
+        let mut d = Desktop::load(false);
+        d.menu.selected = Some(2);
+        d.menu.context = Some((0, 10, 20));
+        d.menu.favorite_drag = Some(crate::ui::menu::FavoriteDrag {
+            from: 0,
+            start: (1.0, 2.0),
+            at: (3.0, 4.0),
+            dragging: true,
+        });
+        d.launcher.selected = 3;
+        d.desktop_press = Some(super::DesktopPress {
+            index: 0,
+            start: (5.0, 6.0),
+            at: (5.0, 6.0),
+            dragging: false,
+            narrow: false,
+        });
+
+        d.refresh_apps();
+
+        assert_eq!(d.menu.selected, None);
+        assert_eq!(d.menu.context, None);
+        assert!(d.menu.favorite_drag.is_none());
+        assert_eq!(d.launcher.selected, 0);
+        assert!(d.desktop_press.is_some());
     }
 }
