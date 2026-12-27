@@ -122,6 +122,7 @@ for (const [what, set, top] of [
 for (const [what, set] of [
   ['scaling lists', { profile: 100, scaling: true }],
   ['separate color planes', { profile: 244, chroma: 3, separate: true }],
+  ['numbers of 17 bits, one more than there can be', { profile: 100, numberBits: 17 }],
 ] as const) {
   const got = steps(set, [[true, 0], [false, 1]]);
   check(`${what}: the pictures are not counted`, got.every((step) => step === undefined), got);

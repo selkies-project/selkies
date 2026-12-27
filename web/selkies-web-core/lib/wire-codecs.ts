@@ -160,7 +160,8 @@ const expGolomb = (r: RbspReader): number => {
  * @param sps An H.264 SPS.
  * @returns The bits of `frame_num` in the slices under it; 0 where what comes
  * before it, there or in a slice, is not read here (scaling lists, separate
- * color planes), which no encoder of ours writes.
+ * color planes), which no encoder of ours writes, and where they are more than
+ * the 16 the standard allows, which is no SPS or one read wrongly.
  */
 const pictureNumberBits = (sps: Uint8Array): number => {
   const r = rbspReader(sps, 1, 64);
@@ -174,7 +175,8 @@ const pictureNumberBits = (sps: Uint8Array): number => {
     r.skip(1);
     if (r.u(1)) return 0;
   }
-  return expGolomb(r) + 4;
+  const bits = expGolomb(r) + 4;
+  return bits <= 16 ? bits : 0;
 };
 
 /**
