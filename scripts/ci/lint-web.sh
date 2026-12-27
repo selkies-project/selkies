@@ -71,9 +71,9 @@ fi
 # The Node audits, the browser suites, the BrowserStack smoke, the site's
 # scripts and configs, the image tier's tester pages and this config itself:
 # eslint.config.mts at the root, with the same ESLint.
-echo "eslint: tests/tools tests/lib tests/*/*.spec.ts tests/image tests/browserstack website eslint.config.mts"
+echo "eslint: tests/tools scripts/ci tests/lib tests/*/*.spec.ts tests/image tests/browserstack website eslint.config.mts"
 web/selkies-dashboard/node_modules/.bin/eslint --flag "${flag}" --max-warnings 0 \
-    'tests/tools/**/*.ts' 'tests/lib/**/*.ts' 'tests/*/*.spec.ts' 'tests/image/*.ts' 'tests/image/items/*.ts' \
+    'tests/tools/**/*.ts' 'scripts/ci/*.ts' 'tests/lib/**/*.ts' 'tests/*/*.spec.ts' 'tests/image/*.ts' 'tests/image/items/*.ts' \
     tests/playwright.config.ts 'tests/browserstack/*.ts' 'website/scripts/**/*.ts' \
     website/next.config.ts website/postcss.config.ts 'tests/image/site/**/*.ts' eslint.config.mts
 
@@ -87,7 +87,7 @@ echo "tsc: web/selkies-web-core"
 
 # The Node audits check themselves and the web-core modules they import
 # against Node's types beside the DOM's, with the dashboard's TypeScript.
-echo "tsc: tests/tools"
+echo "tsc: tests/tools scripts/ci"
 "${pkg}/node_modules/.bin/tsc" -p tests/tools
 "${pkg}/node_modules/.bin/tsc" -p tests/tools/tsconfig.browser.json
 

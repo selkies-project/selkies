@@ -328,6 +328,19 @@ pub fn owns(name: &str) -> bool {
     NAMES.lock().iter().any(named)
 }
 
+/// How many monitors made for this server are not among the displays `shown`, with a driver there
+/// to make them again. It takes them away where nobody called it for some seconds, as while this
+/// process stood still.
+pub fn missing(shown: &[&str]) -> usize {
+    let gone = |own: &&String| !shown.iter().any(|name| own.eq_ignore_ascii_case(name));
+    let missing = NAMES.lock().iter().flatten().filter(gone).count();
+    if missing > 0 && available() {
+        missing
+    } else {
+        0
+    }
+}
+
 /// Whether there is a monitor made to be the primary display.
 pub fn has_primary() -> bool {
     let [own, _] = &*NAMES.lock();

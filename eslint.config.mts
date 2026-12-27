@@ -43,6 +43,7 @@ export default [
     // touch, the site's build scripts and configs, and this config.
     files: [
       'tests/tools/**/*.ts',
+      'scripts/ci/*.ts',
       'website/scripts/**/*.ts',
       'website/next.config.ts',
       'website/postcss.config.ts',

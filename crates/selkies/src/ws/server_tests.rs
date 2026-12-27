@@ -4292,6 +4292,33 @@ async fn a_kept_capture_of_a_monitor_is_told_its_new_size() {
     );
 }
 
+/// A page stays whose monitor is made again by a pass that takes long enough for its capture to
+/// count as ended: the capture is started anew on it.
+#[tokio::test]
+async fn a_capture_that_ended_while_its_monitor_was_made_again_is_started_anew() {
+    let rig = monitors(2);
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let capture = rig.captures.of("display2").expect("a capture of its own");
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *rig.display.hold_layout.lock() = Some(hold.clone());
+    let service = rig.service.clone();
+    let pass = tokio::spawn(async move { service.refresh_after_display_change().await });
+    while rig.display.hold_layout.lock().is_some() {
+        settle().await;
+    }
+    *capture.capturing.lock() = false;
+    hold.notify_one();
+    pass.await.unwrap();
+    settle().await;
+    let told = second.texts().await;
+    assert!(!told.iter().any(|t| t.starts_with("KILL ")), "{told:?}");
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+}
+
 /// Three monitors stream at once, each beside the one before, and the pages are told how many
 /// there are to choose from.
 #[tokio::test]

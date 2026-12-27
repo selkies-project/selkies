@@ -69,9 +69,9 @@ fn told(path: &Path, service: Option<&[String]>, env: &dyn Fn(&str) -> Option<St
             "{kept}, and the service reads another file, {named}: this one is for a server you start by hand"
         );
     }
-    let page = page(&settings);
+    let (page, warns) = page(&settings);
     format!(
-        "{kept}. The service starts the server within a minute; sign in as {user} to the page{page}. A server \
+        "{kept}. The service starts the server within a minute; sign in as {user} to the page{page}.{warns} A server \
          that runs already goes on with the password before: sign out of Windows and in again, or have an \
          administrator run \"Restart-Service Selkies\" in PowerShell"
     )
@@ -89,19 +89,20 @@ fn other_file(
     (!own).then(|| named.trim().to_string())
 }
 
-/// Where the page of a server with `settings` is, to be read after the word itself; nothing where it
-/// answers at addresses of its own.
-fn page(settings: &Settings) -> String {
+/// Where the page of a server with `settings` is, to be read after the word itself, and the sentence
+/// behind it on what the browser says of its certificate. Nothing where it answers at addresses of its
+/// own, and no sentence where the certificate is the user's.
+fn page(settings: &Settings) -> (String, &'static str) {
     if settings.was_provided("addr") && !settings.public().on {
-        return String::new();
+        return (String::new(), "");
     }
     let page = local_page(settings);
     let warns = if page.starts_with("https:") && settings.https_cert().is_empty() {
-        ", whose certificate the server made itself, so the browser warns of it"
+        " The browser warns of its certificate, which the server made itself."
     } else {
         ""
     };
-    format!(" at {page}{warns}")
+    (format!(" at {page}"), warns)
 }
 
 /// Whether two paths are the same to Windows, which does not tell their letters' cases apart.
@@ -146,10 +147,10 @@ pub(super) fn left_to_the_service(
         return Some(told(set, Some(args), env));
     }
     shared.into_iter().any(answers).then(|| {
+        let (page, warns) = page(&service);
         format!(
-            "nothing was started: the service on this computer streams this desktop already. Open its page{} \
-             and sign in as {}. If that is not Selkies, another program has taken the service's port",
-            page(&service),
+            "nothing was started: the service on this computer streams this desktop already. Sign in as {} to \
+             its page{page}.{warns} If that is not Selkies, another program has taken the service's port",
             service.basic_auth_user()
         )
     })
@@ -298,13 +299,13 @@ mod tests {
         let file = r"--basic-auth-password-file=appdata\Local\Selkies\password.txt";
         let alone = of(Some(&[file]));
         assert!(
-            alone.contains("as Tester to the page at http://localhost:8080. "),
+            alone.contains("as Tester to the page at http://localhost:8080. A server that runs"),
             "{alone}"
         );
         assert!(alone.contains("Restart-Service Selkies"), "{alone}");
         let reached = of(Some(&["--public", "--enable-https", "--port=9000", file]));
         assert!(
-            reached.contains("https://localhost:9000, whose certificate"),
+            reached.contains("at https://localhost:9000. The browser warns of its certificate"),
             "{reached}"
         );
         let other = of(Some(&[r"--basic-auth-password-file=D:\p.txt"]));
@@ -334,10 +335,12 @@ mod tests {
         let reached = ["--public", "--enable-https", file];
         let runs = said(&reached, None, &[], true).unwrap();
         assert!(
-            runs.contains("Open its page at https://localhost:8080, whose"),
+            runs.contains(
+                "Sign in as Tester to its page at https://localhost:8080. The browser warns of its \
+                 certificate, which the server made itself. If that is not"
+            ),
             "{runs}"
         );
-        assert!(runs.contains("sign in as Tester. "), "{runs}");
         assert_eq!(
             said(&reached, None, &[], false),
             None,

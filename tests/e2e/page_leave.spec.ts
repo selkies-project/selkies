@@ -56,6 +56,8 @@ for (const mode of ['websockets', 'webtransport', 'webrtc'] as const) for (const
             try {
                 const page = await (await browser.newContext({ viewport: { width: 1280, height: 720 } })).newPage();
                 const video = (): Promise<unknown> => mode === 'webrtc' ? waitWrVideo(page) : waitWsVideo(page, 45);
+                // The page is told its transport: one that has to find it out reloads into it, under the first question asked.
+                await page.addInitScript((m) => { Reflect.set(window, '__SELKIES_STREAMING_MODE__', m); }, mode);
                 await page.goto(server.url);
                 res.check('the client streams', await video() !== null && await sessions(server.url) === 1);
 

@@ -13,6 +13,12 @@
   version before are read (SERVICEKEPT, FIREWALLKEPT), so a rule an administrator
   narrowed or a service they removed is left as it is.
 
+  Two rules let private networks in, over TCP and UDP, and two keep public ones out, as those
+  Windows makes itself where somebody answers its question with no. Without them Windows asks
+  on the desktop as the service starts its server in a public network, has public networks
+  ticked, and opens them with one click. A single rule for every protocol would stand in
+  Windows' list of allowed apps as one that lets public networks in.
+
   The folder has no property to move it by: what the service runs as SYSTEM has
   to be where administrators alone write. A folder of that name that no installer
   made is refused (HANDMADE), since the installer would take over its list of
@@ -207,7 +213,7 @@
                   Execute="deferred" Impersonate="no" Return="ignore" />
 
     <CustomAction Id="UndoRule" Property="NetshExe"
-                  ExeCommand="advfirewall firewall delete rule name=&quot;Selkies&quot; program=&quot;[#selkies.exe]&quot;"
+                  ExeCommand="advfirewall firewall delete rule name=all program=&quot;[#selkies.exe]&quot;"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveRule" Property="NetshExe"
                   ExeCommand="advfirewall firewall delete rule name=all program=&quot;[#selkies.exe]&quot;"
@@ -217,6 +223,12 @@
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="AddUdpRule" Property="NetshExe"
                   ExeCommand="advfirewall firewall add rule name=&quot;Selkies&quot; dir=in action=allow program=&quot;[#selkies.exe]&quot; profile=private protocol=UDP"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="AddPublicTcpRule" Property="NetshExe"
+                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies in public networks&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; profile=public protocol=TCP"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="AddPublicUdpRule" Property="NetshExe"
+                  ExeCommand="advfirewall firewall add rule name=&quot;Selkies in public networks&quot; dir=in action=block program=&quot;[#selkies.exe]&quot; profile=public protocol=UDP"
                   Execute="deferred" Impersonate="no" Return="check" />
 
     <CustomAction Id="ForgetUser" FileKey="selkies.exe" ExeCommand="service forget"
@@ -264,10 +276,12 @@
       <Custom Action="RemoveRule" Sequence="6402">(&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT) OR ((&amp;Firewall=2 OR REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="AddTcpRule" Sequence="6403">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
       <Custom Action="AddUdpRule" Sequence="6404">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
-      <Custom Action="UndoService" Sequence="6405">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
-      <Custom Action="InstallService" Sequence="6406">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
-      <Custom Action="RemoveService" Sequence="6407">Installed AND &amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
-      <Custom Action="StartService" Sequence="6408">SERVICEFOUND AND (NOT Installed OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")))</Custom>
+      <Custom Action="AddPublicTcpRule" Sequence="6405">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="AddPublicUdpRule" Sequence="6406">&amp;Firewall=3 AND !Firewall&lt;&gt;3 AND NOT FIREWALLKEPT</Custom>
+      <Custom Action="UndoService" Sequence="6407">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
+      <Custom Action="InstallService" Sequence="6408">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
+      <Custom Action="RemoveService" Sequence="6409">Installed AND &amp;Service=2 AND SERVICEFOUND AND NOT REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="StartService" Sequence="6410">SERVICEFOUND AND (NOT Installed OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")))</Custom>
     </InstallExecuteSequence>
     <UIRef Id="SetupUI" />
   </Product>

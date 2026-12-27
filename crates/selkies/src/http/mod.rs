@@ -47,6 +47,8 @@ pub mod computer_use;
 #[cfg(windows)]
 mod displays;
 pub mod embedded;
+#[cfg(windows)]
+mod firewall_win;
 pub mod listen;
 #[cfg(windows)]
 pub(crate) mod pinned_entry;
@@ -646,6 +648,17 @@ impl Server {
         };
         if let Some(tls) = tls {
             watchers.push(tokio::spawn(tls::watch_and_reload(tls, config.tls.clone())));
+        }
+        #[cfg(windows)]
+        {
+            let others = listener.local_addrs().iter();
+            let others = others.filter(|addr| !addr.ip().is_loopback());
+            let ports: std::collections::BTreeSet<u16> = others.map(SocketAddr::port).collect();
+            if !ports.is_empty() {
+                watchers.push(tokio::spawn(firewall_win::watch(
+                    ports.into_iter().collect(),
+                )));
+            }
         }
         Ok(Server { listener, watchers })
     }
