@@ -113,6 +113,7 @@ impl Type for PageType {
             top: top as i32,
             advance,
             alpha,
+            color: None,
         }
     }
 }

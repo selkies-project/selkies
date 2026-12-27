@@ -30,6 +30,12 @@ use crate::batch::{UiTextureFormat, UiTextureId, UiTextureUpload};
 /// The texture of the atlas.
 pub const GLYPH_ATLAS_TEX_ID: UiTextureId = 1;
 
+/// The texture of the atlas of what has colors of its own, which there is once something has.
+pub const COLOR_ATLAS_TEX_ID: UiTextureId = 2;
+
+/// The height of that one in pixels; it is as wide as the other.
+const COLOR_ATLAS_HEIGHT: u32 = 512;
+
 /// The atlas's width and height in pixels, enough for a screen's text at three pixels to one.
 pub const ATLAS_SIZE: u32 = 2048;
 
@@ -89,6 +95,32 @@ pub struct RasterizedGlyph {
     pub advance: f32,
     /// Tightly packed `width * height` alpha coverage bytes (`0..=255`).
     pub alpha: Vec<u8>,
+    /// What is drawn over that in colors of its own, as emoji are: straight RGBA of the same size.
+    pub color: Option<Vec<u8>>,
+}
+
+/// One bitmap of a piece of text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawn {
+    /// Its left edge from the pen.
+    pub left: i32,
+    /// Its top edge above the baseline.
+    pub top: i32,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// Its pixels.
+    pub ink: Ink,
+}
+
+/// What a bitmap is drawn with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ink {
+    /// The color of the text, by how much of each pixel it covers.
+    Text(Vec<u8>),
+    /// Colors of its own, as straight RGBA.
+    Own(Vec<u8>),
 }
 
 /// Where a piece of text is in the atlas.
@@ -96,6 +128,8 @@ pub struct RasterizedGlyph {
 pub struct AtlasGlyph {
     /// Normalized atlas coordinates `[u0, v0, u1, v1]`.
     pub uv: [f32; 4],
+    /// The same in the atlas of colors ([`COLOR_ATLAS_TEX_ID`]), where it has some of its own.
+    pub color: Option<[f32; 4]>,
     /// Bitmap width in pixels (`0` for whitespace glyphs).
     pub width: u32,
     /// Bitmap height in pixels (`0` for whitespace glyphs).
@@ -118,21 +152,50 @@ pub trait Type: Send {
     fn raster(&mut self, face: Face, size: f32, text: &str, from_right: bool) -> RasterizedGlyph;
 }
 
-/// One bitmap of several, each with its left, its top above the baseline, its width, and its
-/// height, for a pen that moves by `advance`.
-pub fn together(advance: f32, drawn: &[(i32, i32, u32, u32, Vec<u8>)]) -> RasterizedGlyph {
-    let seen = || drawn.iter().filter(|(_, _, w, h, _)| *w > 0 && *h > 0);
-    let left = seen().map(|d| d.0).min().unwrap_or(0);
-    let top = seen().map(|d| d.1).max().unwrap_or(0);
-    let right = seen().map(|d| d.0 + d.2 as i32).max().unwrap_or(0);
-    let foot = seen().map(|d| d.1 - d.3 as i32).min().unwrap_or(0);
+/// One bitmap of several, for a pen that moves by `advance`.
+pub fn together(advance: f32, drawn: &[Drawn]) -> RasterizedGlyph {
+    let whole = |one: &&Drawn| {
+        let count = one.width as usize * one.height as usize;
+        let has = match &one.ink {
+            Ink::Text(alpha) => alpha.len(),
+            Ink::Own(color) => color.len() / 4,
+        };
+        count > 0 && has == count
+    };
+    let seen = || drawn.iter().filter(whole);
+    let left = seen().map(|d| d.left).min().unwrap_or(0);
+    let top = seen().map(|d| d.top).max().unwrap_or(0);
+    let right = seen().map(|d| d.left + d.width as i32).max().unwrap_or(0);
+    let foot = seen().map(|d| d.top - d.height as i32).min().unwrap_or(0);
     let (width, height) = ((right - left).max(0) as u32, (top - foot).max(0) as u32);
-    let mut alpha = vec![0; width as usize * height as usize];
-    for (x, y, w, _, pixels) in seen() {
-        for (row, line) in pixels.chunks_exact(*w as usize).enumerate() {
-            let from = ((top - y) as usize + row) * width as usize + (x - left) as usize;
-            for (to, from) in alpha[from..from + line.len()].iter_mut().zip(line) {
-                *to = (*to).max(*from);
+    let count = width as usize * height as usize;
+    let (mut alpha, mut color) = (vec![0; count], None);
+    for one in seen() {
+        let across = one.width as usize;
+        let from = |row: usize| {
+            ((top - one.top) as usize + row) * width as usize + (one.left - left) as usize
+        };
+        match &one.ink {
+            Ink::Text(pixels) => {
+                for (row, line) in pixels.chunks_exact(across).enumerate() {
+                    let from = from(row);
+                    for (to, pixel) in alpha[from..from + across].iter_mut().zip(line) {
+                        *to = (*to).max(*pixel);
+                    }
+                }
+            }
+            Ink::Own(pixels) => {
+                let color = color.get_or_insert_with(|| vec![0; count * 4]);
+                for (row, line) in pixels.chunks_exact(across * 4).enumerate() {
+                    let from = from(row) * 4;
+                    let into = &mut color[from..from + across * 4];
+                    let into = into.as_chunks_mut::<4>().0.iter_mut();
+                    let pairs = into.zip(line.as_chunks::<4>().0);
+                    // What stands beside it may overlap it by a clear edge.
+                    for (to, pixel) in pairs.filter(|(to, pixel)| pixel[3] > to[3]) {
+                        *to = *pixel;
+                    }
+                }
             }
         }
     }
@@ -143,6 +206,7 @@ pub fn together(advance: f32, drawn: &[(i32, i32, u32, u32, Vec<u8>)]) -> Raster
         top,
         advance,
         alpha,
+        color,
     }
 }
 
@@ -253,25 +317,128 @@ impl Store {
     }
 }
 
-/// Persistent `Alpha8` shelf-packed GPU glyph atlas with epoch invalidation.
-struct GlyphAtlas {
-    current_epoch: u64,
-    initialized_epoch: Option<u64>,
+/// A texture that bitmaps are laid into in rows, from the top.
+struct Shelves {
+    id: UiTextureId,
+    height: u32,
+    format: UiTextureFormat,
     cursor_x: u32,
     cursor_y: u32,
     row_h: u32,
+}
+
+impl Shelves {
+    const fn new(id: UiTextureId, height: u32, format: UiTextureFormat) -> Self {
+        Self {
+            id,
+            height,
+            format,
+            cursor_x: ATLAS_PADDING,
+            cursor_y: ATLAS_PADDING,
+            row_h: 0,
+        }
+    }
+
+    const fn bytes(&self) -> usize {
+        match self.format {
+            UiTextureFormat::Alpha8 => 1,
+            UiTextureFormat::Rgba8 => 4,
+        }
+    }
+
+    /// Begins at the top again, of an empty texture.
+    fn clear(&mut self, uploads: &mut Vec<UiTextureUpload>) {
+        self.restart();
+        uploads.push(UiTextureUpload::Full {
+            id: self.id,
+            width: ATLAS_SIZE,
+            height: self.height,
+            format: self.format,
+            pixels: vec![0; ATLAS_SIZE as usize * self.height as usize * self.bytes()],
+        });
+    }
+
+    const fn restart(&mut self) {
+        self.cursor_x = ATLAS_PADDING;
+        self.cursor_y = ATLAS_PADDING;
+        self.row_h = 0;
+    }
+
+    /// Whether a bitmap of this size has no room left below the others.
+    const fn is_full(&self, w: u32, h: u32) -> bool {
+        let below = self.cursor_x + w + ATLAS_PADDING > ATLAS_SIZE;
+        let y = if below {
+            self.cursor_y + self.row_h + ATLAS_PADDING
+        } else {
+            self.cursor_y
+        };
+        y + h + ATLAS_PADDING > self.height
+    }
+
+    /// Lays a bitmap down that has room, and returns where in the texture it is.
+    fn lay(
+        &mut self,
+        [w, h]: [u32; 2],
+        pixels: Vec<u8>,
+        uploads: &mut Vec<UiTextureUpload>,
+    ) -> [f32; 4] {
+        if self.cursor_x + w + ATLAS_PADDING > ATLAS_SIZE {
+            self.cursor_x = ATLAS_PADDING;
+            self.cursor_y += self.row_h + ATLAS_PADDING;
+            self.row_h = 0;
+        }
+        let (x, y) = (self.cursor_x, self.cursor_y);
+        self.cursor_x += w + ATLAS_PADDING;
+        self.row_h = self.row_h.max(h);
+        uploads.push(UiTextureUpload::SubRect {
+            id: self.id,
+            x,
+            y,
+            width: w,
+            height: h,
+            format: self.format,
+            pixels,
+        });
+        let (across, down) = (1.0 / ATLAS_SIZE as f32, 1.0 / self.height as f32);
+        [
+            x as f32 * across,
+            y as f32 * down,
+            (x + w) as f32 * across,
+            (y + h) as f32 * down,
+        ]
+    }
+}
+
+/// The first `w` by `h` pixels of a bitmap that is `across` wide, of `bytes` each.
+fn cut_to(pixels: &[u8], across: u32, [w, h]: [u32; 2], bytes: usize) -> Vec<u8> {
+    let rows = pixels.chunks_exact(across as usize * bytes);
+    let rows = rows.take(h as usize);
+    rows.flat_map(|row| &row[..w as usize * bytes])
+        .copied()
+        .collect()
+}
+
+/// What was drawn of the device's letters on the graphics card, until that forgets it.
+struct GlyphAtlas {
+    current_epoch: u64,
+    initialized_epoch: Option<u64>,
+    letters: Shelves,
+    /// Those with colors of their own, and whether the graphics card has their texture.
+    colors: Shelves,
+    has_colors: bool,
     uvs: HashMap<PieceKey, AtlasGlyph>,
 }
 
 impl GlyphAtlas {
     /// Creates an uninitialized atlas starting at epoch `1`.
     fn new() -> Self {
+        let (alpha, color) = (UiTextureFormat::Alpha8, UiTextureFormat::Rgba8);
         Self {
             current_epoch: 1,
             initialized_epoch: None,
-            cursor_x: ATLAS_PADDING,
-            cursor_y: ATLAS_PADDING,
-            row_h: 0,
+            letters: Shelves::new(GLYPH_ATLAS_TEX_ID, ATLAS_SIZE, alpha),
+            colors: Shelves::new(COLOR_ATLAS_TEX_ID, COLOR_ATLAS_HEIGHT, color),
+            has_colors: false,
             uvs: HashMap::new(),
         }
     }
@@ -280,32 +447,25 @@ impl GlyphAtlas {
     fn invalidate(&mut self) {
         self.current_epoch = self.current_epoch.saturating_add(1);
         self.initialized_epoch = None;
-        self.reset_packing();
-    }
-
-    /// Resets shelf cursors and drops all cached UV placements.
-    fn reset_packing(&mut self) {
-        self.cursor_x = ATLAS_PADDING;
-        self.cursor_y = ATLAS_PADDING;
-        self.row_h = 0;
         self.uvs.clear();
     }
 
-    /// Emits a zeroed `Full` `Alpha8` texture upload when the atlas is uninitialized
-    /// for the current epoch or after a full-atlas eviction reset.
+    /// Begins the atlas anew where the graphics card has none, or not this one.
     fn ensure_initialized(&mut self, uploads: &mut Vec<UiTextureUpload>) {
-        if self.initialized_epoch == Some(self.current_epoch) {
-            return;
+        if self.initialized_epoch != Some(self.current_epoch) {
+            self.initialized_epoch = Some(self.current_epoch);
+            self.has_colors = false;
+            self.begin(uploads);
         }
-        self.reset_packing();
-        self.initialized_epoch = Some(self.current_epoch);
-        uploads.push(UiTextureUpload::Full {
-            id: GLYPH_ATLAS_TEX_ID,
-            width: ATLAS_SIZE,
-            height: ATLAS_SIZE,
-            format: UiTextureFormat::Alpha8,
-            pixels: vec![0_u8; (ATLAS_SIZE as usize) * (ATLAS_SIZE as usize)],
-        });
+    }
+
+    /// Forgets every place, as the letters begin at the top again.
+    fn begin(&mut self, uploads: &mut Vec<UiTextureUpload>) {
+        self.uvs.clear();
+        self.letters.clear(uploads);
+        if self.has_colors {
+            self.colors.clear(uploads);
+        }
     }
 
     /// Packs a piece that is not in the atlas yet, queuing its [`UiTextureUpload::SubRect`].
@@ -315,87 +475,43 @@ impl GlyphAtlas {
         raster: &RasterizedGlyph,
         uploads: &mut Vec<UiTextureUpload>,
     ) -> AtlasGlyph {
-        if raster.width == 0 || raster.height == 0 {
-            let empty = AtlasGlyph {
-                uv: [0.0; 4],
-                width: 0,
-                height: 0,
-                left: raster.left,
-                top: raster.top,
-                advance: raster.advance,
-            };
-            self.uvs.insert(key, empty);
-            return empty;
-        }
-
-        let w = raster.width.min(ATLAS_SIZE - ATLAS_PADDING * 2);
-        let h = raster.height.min(ATLAS_SIZE - ATLAS_PADDING * 2);
-
-        if self.cursor_x + w + ATLAS_PADDING > ATLAS_SIZE {
-            self.cursor_x = ATLAS_PADDING;
-            self.cursor_y = self
-                .cursor_y
-                .saturating_add(self.row_h)
-                .saturating_add(ATLAS_PADDING);
-            self.row_h = 0;
-        }
-
-        if self.cursor_y + h + ATLAS_PADDING > ATLAS_SIZE {
-            self.reset_packing();
-            uploads.push(UiTextureUpload::Full {
-                id: GLYPH_ATLAS_TEX_ID,
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
-                format: UiTextureFormat::Alpha8,
-                pixels: vec![0_u8; (ATLAS_SIZE as usize) * (ATLAS_SIZE as usize)],
-            });
-        }
-
-        let x = self.cursor_x;
-        let y = self.cursor_y;
-        self.cursor_x = self
-            .cursor_x
-            .saturating_add(w)
-            .saturating_add(ATLAS_PADDING);
-        self.row_h = self.row_h.max(h);
-
-        let pixels = if w == raster.width && h == raster.height {
-            raster.alpha.clone()
+        let most = |side: u32| side - ATLAS_PADDING * 2;
+        let colored = raster.color.as_ref();
+        let down = if colored.is_some() {
+            COLOR_ATLAS_HEIGHT
         } else {
-            let mut cropped = vec![0_u8; (w as usize) * (h as usize)];
-            for row in 0..(h as usize) {
-                let src_off = row * (raster.width as usize);
-                let dst_off = row * (w as usize);
-                cropped[dst_off..(dst_off + w as usize)]
-                    .copy_from_slice(&raster.alpha[src_off..(src_off + w as usize)]);
-            }
-            cropped
+            ATLAS_SIZE
         };
-
-        uploads.push(UiTextureUpload::SubRect {
-            id: GLYPH_ATLAS_TEX_ID,
-            x,
-            y,
-            width: w,
-            height: h,
-            format: UiTextureFormat::Alpha8,
-            pixels,
-        });
-
-        let inv = 1.0 / (ATLAS_SIZE as f32);
-        let entry = AtlasGlyph {
-            uv: [
-                (x as f32) * inv,
-                (y as f32) * inv,
-                ((x + w) as f32) * inv,
-                ((y + h) as f32) * inv,
-            ],
-            width: w,
-            height: h,
+        let size = [
+            raster.width.min(most(ATLAS_SIZE)),
+            raster.height.min(most(down)),
+        ];
+        let mut entry = AtlasGlyph {
+            uv: [0.0; 4],
+            color: None,
+            width: size[0],
+            height: size[1],
             left: raster.left,
             top: raster.top,
             advance: raster.advance,
         };
+        if size[0] > 0 && size[1] > 0 {
+            if colored.is_some() && !self.has_colors {
+                self.has_colors = true;
+                self.colors.clear(uploads);
+            }
+            let [w, h] = size;
+            if self.letters.is_full(w, h) || (colored.is_some() && self.colors.is_full(w, h)) {
+                self.begin(uploads);
+            }
+            let across = raster.width;
+            let alpha = cut_to(&raster.alpha, across, size, 1);
+            entry.uv = self.letters.lay(size, alpha, uploads);
+            entry.color = colored.map(|color| {
+                let color = cut_to(color, across, size, 4);
+                self.colors.lay(size, color, uploads)
+            });
+        }
         self.uvs.insert(key, entry);
         entry
     }
@@ -679,5 +795,86 @@ mod tests {
             uploads.any(|upload| matches!(upload, UiTextureUpload::Full { .. }))
         });
         assert!(anew);
+    }
+
+    /// A text of one gray and one red pixel, beside each other.
+    fn mixed() -> RasterizedGlyph {
+        let one = |left, ink| Drawn {
+            left,
+            top: 1,
+            width: 1,
+            height: 1,
+            ink,
+        };
+        together(
+            2.0,
+            &[
+                one(0, Ink::Text(vec![128])),
+                one(1, Ink::Own(vec![255, 0, 0, 200])),
+                one(9, Ink::Own(vec![1, 2, 3])),
+            ],
+        )
+    }
+
+    #[test]
+    fn what_has_colors_of_its_own_is_kept_apart_from_what_takes_the_texts() {
+        let glyph = mixed();
+        assert_eq!(
+            (glyph.width, glyph.height),
+            (2, 1),
+            "one was no whole bitmap"
+        );
+        assert_eq!(glyph.alpha, [128, 0]);
+        assert_eq!(glyph.color, Some(vec![0, 0, 0, 0, 255, 0, 0, 200]));
+        assert_eq!(together(1.0, &[]).color, None);
+    }
+
+    #[test]
+    fn the_atlas_of_colors_is_there_once_one_needs_it_and_begins_anew_when_full() {
+        let mut atlas = GlyphAtlas::new();
+        let key = |nth: u32| (Face::Regular, 28, false, nth.to_string());
+        let whole = |uploads: &[UiTextureUpload], of| {
+            let full =
+                |up: &&UiTextureUpload| matches!(up, UiTextureUpload::Full { id, .. } if *id == of);
+            uploads.iter().filter(full).count()
+        };
+        let mut uploads = Vec::new();
+        atlas.ensure_initialized(&mut uploads);
+        let letter = RasterizedGlyph {
+            color: None,
+            ..mixed()
+        };
+        assert_eq!(atlas.resolve(key(0), &letter, &mut uploads).color, None);
+        assert_eq!(whole(&uploads, COLOR_ATLAS_TEX_ID), 0);
+
+        let side = 100_u32;
+        let count = (side * side) as usize;
+        let emoji = RasterizedGlyph {
+            width: side,
+            height: side,
+            alpha: vec![0; count],
+            color: Some(vec![7; count * 4]),
+            ..mixed()
+        };
+        let mut drawn = 0;
+        while whole(&uploads, COLOR_ATLAS_TEX_ID) < 2 {
+            drawn += 1;
+            let [left, top, right, foot] = atlas
+                .resolve(key(drawn), &emoji, &mut uploads)
+                .color
+                .expect("colors");
+            assert!(left > 0.0 && top > 0.0 && right < 1.0 && foot < 1.0);
+        }
+        // Twenty in a row and five rows, and all the places before are forgotten.
+        assert_eq!((drawn, atlas.uvs.len()), (101, 1));
+        assert_eq!(whole(&uploads, GLYPH_ATLAS_TEX_ID), 2);
+        atlas.invalidate();
+        uploads.clear();
+        atlas.ensure_initialized(&mut uploads);
+        assert_eq!(
+            whole(&uploads, COLOR_ATLAS_TEX_ID),
+            0,
+            "nobody needs it yet"
+        );
     }
 }

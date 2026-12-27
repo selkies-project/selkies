@@ -13,7 +13,7 @@ use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 use swash::{Charmap, FontRef, GlyphMetrics};
 
-use crate::font::{Face, FontMetrics, RasterizedGlyph, Type, together};
+use crate::font::{Drawn, Face, FontMetrics, Ink, RasterizedGlyph, Type, together};
 
 static TEXT_FACES: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
@@ -141,13 +141,13 @@ impl Type for Bundled {
                 .render(&mut scaler, id)
             {
                 let at = image.placement;
-                drawn.push((
-                    at.left + pen as i32,
-                    at.top,
-                    at.width,
-                    at.height,
-                    image.data,
-                ));
+                drawn.push(Drawn {
+                    left: at.left + pen as i32,
+                    top: at.top,
+                    width: at.width,
+                    height: at.height,
+                    ink: Ink::Text(image.data),
+                });
             }
             pen += cut.widths(size).advance_width(id);
         }

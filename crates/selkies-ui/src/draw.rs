@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{UiFrame, UiGrad, UiTextureId};
-use crate::font::{self, Face, GLYPH_ATLAS_TEX_ID};
+use crate::font::{self, COLOR_ATLAS_TEX_ID, Face, GLYPH_ATLAS_TEX_ID};
 use crate::input::DisplayMetrics;
 use crate::inspect::{ElementRole, ElementSpec, InspectCollector, InspectTree, RegionKind};
 use crate::theme::Color;
@@ -51,6 +51,11 @@ pub struct CpuSurface {
     pub height: u32,
     /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
     pub pixels: Vec<u8>,
+}
+
+/// `part` of `whole`, both of 255.
+const fn share(whole: u8, part: u8) -> u8 {
+    ((whole as u32 * part as u32 + 127) / 255) as u8
 }
 
 impl CpuSurface {
@@ -430,22 +435,20 @@ impl CpuSurface {
 
     /// Blits a single antialiased `Alpha8` glyph bitmap at integer destination `origin = [x, y]`
     /// with dimensions `size = [width, height]`.
-    fn blit_alpha_bitmap(
+    fn blit_bitmap(
         &mut self,
         origin: [i32; 2],
         size: [u32; 2],
-        alpha: &[u8],
-        color: Color,
+        pixel: impl Fn(usize) -> Color,
         clip: Option<[f32; 4]>,
     ) {
         let [dst_x, dst_y] = origin;
         let [width, height] = size;
-        if width == 0 || height == 0 || color.a == 0 {
+        if width == 0 || height == 0 {
             return;
         }
         let w = width as usize;
         let h = height as usize;
-        let color_a = u32::from(color.a);
         for row in 0..h {
             let py = dst_y + (row as i32);
             if py < 0 || py >= (self.height as i32) {
@@ -459,8 +462,8 @@ impl CpuSurface {
             }
             let row_off = row * w;
             for col in 0..w {
-                let cov = alpha[row_off + col];
-                if cov == 0 {
+                let color = pixel(row_off + col);
+                if color.a == 0 {
                     continue;
                 }
                 let px = dst_x + (col as i32);
@@ -473,12 +476,22 @@ impl CpuSurface {
                         continue;
                     }
                 }
-                let blended_a = ((color_a * u32::from(cov) + 127) / 255) as u8;
-                if blended_a > 0 {
-                    self.blend_pixel_unchecked(px as u32, py as u32, color.with_alpha(blended_a));
-                }
+                self.blend_pixel_unchecked(px as u32, py as u32, color);
             }
         }
+    }
+
+    /// Draws a bitmap by how much of each pixel `color` covers.
+    fn blit_alpha_bitmap(
+        &mut self,
+        origin: [i32; 2],
+        size: [u32; 2],
+        alpha: &[u8],
+        color: Color,
+        clip: Option<[f32; 4]>,
+    ) {
+        let covered = |at: usize| color.with_alpha(share(color.a, alpha[at]));
+        self.blit_bitmap(origin, size, covered, clip);
     }
 
     /// Rasterizes antialiased TrueType text in `Face::Regular` at `pos = [x, y]` (top-left of the
@@ -525,6 +538,14 @@ impl CpuSurface {
                         color,
                         clip,
                     );
+                    if let Some(own) = &glyph.color {
+                        let own = own.as_chunks::<4>().0;
+                        let pixel = |at: usize| {
+                            let [r, g, b, a] = own[at];
+                            Color::rgba(r, g, b, share(color.a, a))
+                        };
+                        self.blit_bitmap([gx, gy], [glyph.width, glyph.height], pixel, clip);
+                    }
                 }
                 pen_x += glyph.advance;
             }
@@ -1447,7 +1468,13 @@ impl Canvas {
                             let gx = ((pen_x + (entry.left as f32) * inv) * dpr).round() * inv;
                             let gy = ((baseline_y - (entry.top as f32) * inv) * dpr).round() * inv;
                             let (w, h) = (entry.width as f32 * inv, entry.height as f32 * inv);
-                            frame.push_glyph([gx, gy, w, h], entry.uv, BUILTIN_FONT_ATLAS_ID, rgba);
+                            let place = [gx, gy, w, h];
+                            frame.push_glyph(place, entry.uv, BUILTIN_FONT_ATLAS_ID, rgba);
+                            if let Some(uv) = entry.color {
+                                let faint = [255, 255, 255, color.a];
+                                let atlas = COLOR_ATLAS_TEX_ID;
+                                frame.push_image(place, uv, 0.0, faint, atlas, false, [0.0; 4]);
+                            }
                         }
                         pen_x += entry.advance * inv;
                     }
