@@ -8,8 +8,9 @@
  * The frame rate a decoder that cannot keep up asks the server for. A decoder
  * behind for ENGAGE_S seconds in a row asks for CAP_SHARE of the frames it
  * turned out, and less again while it stays behind; one keeping up asks for
- * LIFT_STEP more after LIFT_S seconds, takes a rise back when it falls behind
- * within REGRET_S of it, and waits twice as long before the next.
+ * SEARCH_STEP times that after LIFT_S seconds, takes a rise back when it falls
+ * behind within REGRET_S of it, and then waits twice as long before the next,
+ * which goes by LIFT_STEP.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -17,7 +18,7 @@
 
 import vm from 'node:vm';
 import {
-  CAP_CEILING, CAP_FLOOR, CAP_SHARE, DecodePace, ENGAGE_S, LIFT_S, LIFT_STEP, REGRET_S,
+  CAP_CEILING, CAP_FLOOR, CAP_SHARE, DecodePace, ENGAGE_S, LIFT_S, LIFT_STEP, REGRET_S, SEARCH_STEP,
 } from '../../web/selkies-web-core/lib/decode-pace.ts';
 import { isRecord } from '../../web/selkies-web-core/lib/narrow.ts';
 import {
@@ -106,20 +107,56 @@ function run(pace: DecodePace, seconds: number, { fps = 60, backlog = 0, drops =
   const capped = pace.cap!;
   const waiting = run(pace, LIFT_S - 1, { fps: capped, backlog: 0 });
   const rise = run(pace, 1, { fps: capped, backlog: 0 });
-  const raised = Math.ceil(capped * LIFT_STEP);
-  check(`${LIFT_S} s keeping up raises the pace by ${LIFT_STEP}`, waiting.length === 0 && rise[0] === raised,
-    `${capped} -> ${JSON.stringify(rise)} want ${raised}`);
-  const regret = run(pace, ENGAGE_S, { fps: raised, backlog: 6 });
+  check(`${LIFT_S} s keeping up raises the pace ${SEARCH_STEP} times`,
+    waiting.length === 0 && rise[0] === SEARCH_STEP * capped, `${capped} -> ${JSON.stringify(rise)}`);
+  const regret = run(pace, ENGAGE_S, { fps: 45, backlog: 6 });
   check(`falling behind within ${REGRET_S} s of a rise takes it back`, regret.length === 1 && regret[0] === capped,
     JSON.stringify(regret));
   const patient = run(pace, 2 * LIFT_S - 1, { fps: capped, backlog: 0 });
   const next = run(pace, 1, { fps: capped, backlog: 0 });
-  check('and the next rise waits twice as long', patient.length === 0 && next.length === 1 && next[0] === raised,
-    `${JSON.stringify(patient)} ${JSON.stringify(next)}`);
+  const raised = Math.ceil(capped * LIFT_STEP);
+  check(`and the next rise waits twice as long and goes by ${LIFT_STEP}`,
+    patient.length === 0 && next.length === 1 && next[0] === raised,
+    `${JSON.stringify(patient)} ${JSON.stringify(next)} want ${raised}`);
   run(pace, REGRET_S + 1, { fps: raised, backlog: 0 });
   const late = run(pace, ENGAGE_S, { fps: 40, backlog: 6 });
   check(`falling behind later than ${REGRET_S} s after a rise asks for a pace of its own`,
     late.length === 1 && late[0] === Math.floor(CAP_SHARE * 40), JSON.stringify(late));
+}
+
+{
+  const pace = new DecodePace();
+  run(pace, ENGAGE_S, { fps: 12, backlog: 9 });
+  const low = pace.cap;
+  const paces: Array<number | null> = [];
+  for (let s = 0; s < 60; s++) paces.push(...run(pace, 1, { fps: Math.min(60, pace.cap!), backlog: 0 }));
+  check('a pace from a machine that was busy for a moment lets a stream of 60 fps through again within a minute',
+    low === CAP_FLOOR + 1 && pace.cap! >= 60, `${low} -> ${JSON.stringify(paces)}`);
+}
+
+{
+  const pace = new DecodePace();
+  run(pace, ENGAGE_S, { fps: 12, backlog: 9 });
+  run(pace, 2 * LIFT_S, { fps: 20, backlog: 0 });
+  const before = pace.cap!;
+  const settled = run(pace, ENGAGE_S, { fps: 40, backlog: 6 });
+  check('a rise that went too far leaves the pace at what the decoder turned out there',
+    before === 44 && settled.length === 1 && settled[0] === Math.floor(CAP_SHARE * 40), `${before} -> ${JSON.stringify(settled)}`);
+  run(pace, 2 * LIFT_S, { fps: 37, backlog: 0 });
+  check(`and the rises after it go by ${LIFT_STEP}`, pace.cap === Math.ceil(settled[0]! * LIFT_STEP), pace.cap);
+}
+
+{
+  const pace = new DecodePace();
+  run(pace, ENGAGE_S, { fps: 25, backlog: 6 });
+  const before = pace.cap!;
+  run(pace, LIFT_S, { fps: before, backlog: 0 });
+  run(pace, 2 * REGRET_S, { fps: 0 });
+  const regret = run(pace, ENGAGE_S, { fps: 25, backlog: 6 });
+  run(pace, 2 * LIFT_S, { fps: before, backlog: 0 });
+  check('a rise is taken back as well where a still screen came between',
+    regret.length === 1 && regret[0] === before && pace.cap === Math.ceil(before * LIFT_STEP),
+    `${before} -> ${JSON.stringify(regret)}, then ${String(pace.cap)}`);
 }
 
 {
@@ -160,15 +197,15 @@ function run(pace: DecodePace, seconds: number, { fps = 60, backlog = 0, drops =
   pace.seed(40);
   const opening = run(pace, LIFT_S - 1, { fps: 40, backlog: 0 });
   const rise = run(pace, 1, { fps: 40, backlog: 0 });
-  const raised = Math.ceil(40 * LIFT_STEP);
   check('a seeded pace holds through the opening without drops, then lifts after LIFT_S',
-    opening.length === 0 && rise.length === 1 && rise[0] === raised,
-    `opening=${JSON.stringify(opening)} rise=${JSON.stringify(rise)} want=${raised}`);
-  const regret = run(pace, ENGAGE_S, { fps: raised, backlog: 6 });
+    opening.length === 0 && rise.length === 1 && rise[0] === SEARCH_STEP * 40,
+    `opening=${JSON.stringify(opening)} rise=${JSON.stringify(rise)}`);
+  const regret = run(pace, ENGAGE_S, { fps: 43, backlog: 6 });
   check('falling behind within REGRET_S of a seeded lift regrets back to the seeded pace',
     regret.length === 1 && regret[0] === 40, JSON.stringify(regret));
   const waiting = run(pace, 2 * LIFT_S - 1, { fps: 40, backlog: 0 });
   const retry = run(pace, 1, { fps: 40, backlog: 0 });
+  const raised = Math.ceil(40 * LIFT_STEP);
   check('and the next lift after regret waits twice as long',
     waiting.length === 0 && retry.length === 1 && retry[0] === raised,
     `${JSON.stringify(waiting)} ${JSON.stringify(retry)}`);
@@ -474,7 +511,7 @@ function run(pace: DecodePace, seconds: number, { fps = 60, backlog = 0, drops =
     }
     for (const tick of ticks) tick();
   }
-  const expectedLift = Math.ceil(21 * LIFT_STEP);
+  const expectedLift = 21 * SEARCH_STEP;
   check('video worker keeps a seeded pace across a takeover size change and lifts after LIFT_S',
     dims.join(',') === '960x540,1280x720' && paces.length === 1 && paces[0] === expectedLift,
     `dims=${JSON.stringify(dims)} paces=${JSON.stringify(paces)} want=[${expectedLift}]`);
