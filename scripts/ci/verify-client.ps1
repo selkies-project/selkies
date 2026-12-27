@@ -4,7 +4,8 @@
 #
 # Prove the native client's program for Windows on a machine that has none of the tools it was built
 # with: it says its version and answers its interface's checks into a pipe, states its product and
-# publisher, and puts its window up without a console beside it. Then the installer puts it in for
+# publisher, puts its window up without a console beside it, and leaves the processor alone while
+# nothing moves in it. Then the installer puts it in for
 # this user, without taking selkies:// links unless they are asked for, is upgraded with that choice
 # kept, refuses to go back, and is removed with nothing left behind.
 #
@@ -45,7 +46,10 @@ Assert ($null -ne [Drawing.Icon]::ExtractAssociatedIcon((Get-Item $Program).Full
 
 $data = Join-Path ([IO.Path]::GetTempPath()) 'selkies-client-check'
 $log = "$data.log"
+# So that it writes down each frame it draws
+$env:SELKIES_LOG = 'debug'
 $client = Start-Process $Program -ArgumentList '--data-dir', $data -RedirectStandardError $log -PassThru
+Remove-Item Env:SELKIES_LOG
 # Taken while it runs, or its exit code is not to be had afterwards
 $null = $client.Handle
 try {
@@ -54,7 +58,15 @@ try {
         $client.Refresh()
     }
     Assert (-not $client.HasExited -and $client.MainWindowTitle -like 'Selkies*') "its window is up: $($client.MainWindowTitle)"
-    Start-Sleep 5
+    Start-Sleep 10
+    $before = $client.TotalProcessorTime, @(Select-String 'frame \d+ is drawn$' "$data/client.log").Count
+    Start-Sleep 20
+    $client.Refresh()
+    $busy = ($client.TotalProcessorTime - $before[0]).TotalSeconds / 20
+    $frames = @(Select-String 'frame \d+ is drawn$' "$data/client.log").Count - $before[1]
+    $threads = $client.Threads | Sort-Object TotalProcessorTime -Descending | Select-Object -First 3 |
+        ForEach-Object { '{0:n1} s' -f $_.TotalProcessorTime.TotalSeconds }
+    Assert ($busy -lt 0.05) ('at rest it takes {0:p1} of a processor and draws {1} frames in 20 s; its busiest threads since it started: {2}' -f $busy, $frames, ($threads -join ', '))
     if ($Picture) {
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
         $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds

@@ -14,7 +14,7 @@
 #   - The ordinary user installs the native client from its installer and
 #     connects: four fields of color stand in its picture, a click and keys
 #     arrive, also where one or both have a German keyboard, and a copy comes and
-#     goes.
+#     goes. While the desktop stands still, the client leaves the processor alone.
 #
 # Each part runs whatever became of the one before, where it can, and one that
 # fails fails the script at its end. Where Windows gives the second user no
@@ -335,7 +335,8 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
         Show-Fields
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $words = "--connect https://localhost:8080 --username $user --password `"$word`" --fingerprint $pin --data-dir `"$room\client`" --fullscreen"
-        Invoke-Seat "Start-Process `"`$env:LOCALAPPDATA\Programs\Selkies Client\selkies-client.exe`" '$words'"
+        # Its log then has a line for each frame it draws
+        Invoke-Seat "`$env:SELKIES_LOG = 'debug'; Start-Process `"`$env:LOCALAPPDATA\Programs\Selkies Client\selkies-client.exe`" '$words'"
         # The desktop may take the size of the client's window a moment after its first picture, so
         # the fields are looked at until they stand still
         $script:last = ''
@@ -377,6 +378,26 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
             Invoke-Seat "Set-Clipboard '$went'"
             Wait-For "the client's copy" 15 { (Get-Clipboard) -ceq $went } | Out-Null
             "ok: the client's copy goes: $went"
+        }
+        Invoke-Part 'Both rest while the desktop stands still' {
+            $server = Get-Process selkies | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId | Select-Object -First 1
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $before = $server.TotalProcessorTime
+            Invoke-Seat @'
+$client = Get-Process selkies-client | Select-Object -First 1
+function Get-Frames { @(Select-String 'frame \d+ is drawn$' "$room\client\client.log").Count }
+Start-Sleep 10
+$client.Refresh()
+$before, $drawn = $client.TotalProcessorTime, (Get-Frames)
+Start-Sleep 20
+$client.Refresh()
+$busy, $frames = (($client.TotalProcessorTime - $before).TotalSeconds / 20), ((Get-Frames) - $drawn)
+$threads = $client.Threads | Sort-Object TotalProcessorTime -Descending | Select-Object -First 3 |
+    ForEach-Object { '{0:n1} s' -f $_.TotalProcessorTime.TotalSeconds }
+Assert ($busy -lt 0.05) ('the client takes {0:p1} of a processor and draws {1} frames in 20 s; its busiest threads since it started: {2}' -f $busy, $frames, ($threads -join ', '))
+'@
+            $server.Refresh()
+            'the server takes {0:p1} of a processor meanwhile' -f (($server.TotalProcessorTime - $before).TotalSeconds / $watch.Elapsed.TotalSeconds)
         }
     }
     $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore)

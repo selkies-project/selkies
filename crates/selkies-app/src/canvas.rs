@@ -496,6 +496,7 @@ fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>
     if whole {
         carried.0.keep_whole();
     }
+    let mut frames = 0_u64;
     loop {
         let shows = shown.scene.pictures.is_some();
         if !desk.next(shows, || carried.0.finish()) {
@@ -507,7 +508,11 @@ fn work<D: Draws>(desk: &Desk, mut carried: Carried<D>, give: &Sender<Carried<D>
             continue;
         };
         match shown.draw(&mut carried.0, waiting) {
-            Ok(()) => desk.drawn(),
+            Ok(()) => {
+                desk.drawn();
+                frames += 1;
+                log::debug!(target: "desktop", "frame {frames} is drawn");
+            }
             Err(why) => {
                 if desk.failed() {
                     log::warn!(target: "desktop", "the graphics card does not draw: {why}");
