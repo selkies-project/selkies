@@ -1,6 +1,6 @@
 ---
 title: Web Client and Dashboards
-description: The bundled HTML5 client, the dashboard and its three layouts, the on-screen touch gamepad, and the settings that shape what the interface shows.
+description: The bundled HTML5 client, the dashboard and its three layouts, the interface of the native client in the browser, the on-screen touch gamepad, and the settings that shape what the interface shows.
 ---
 
 ## Web Client
@@ -31,7 +31,27 @@ Every layout carries a toggle that steps to the next, beside the dark and light 
 
 What the shipped interface *shows* is a server setting rather than a build: `--ui-title` and `--ui-show-logo` name and brand the dashboard's header, `--ui-app-name` names the installed app and the browser tab apart from it, `--ui-show-sidebar` and `--ui-show-core-buttons` drop the chrome or its device toggles entirely, and one `--ui-sidebar-show-<section>` flag per panel — video, screen, and audio settings, stats, shortcuts, clipboard, files, apps, sharing, gamepads, webcam, fullscreen, gaming mode, trackpad, keyboard button, soft buttons — hides just that one in any layout. These govern the page only: the capability behind a hidden control keeps working, so the feature's own setting (`--webcam-enabled`, `--file-transfers`, `--enable-sharing`) is what actually turns it off. The [Settings Reference](../settings.md#client-interface) lists them.
 
+A deployment's own look goes further: `--ui-icon` names an image for the tab and the installed app, `--ui-unfocused-image` what covers the page while its window is in the background, for users who turn that on, and `--ui-show-connection-indicator=false` takes away the mark of a poor connection.
+
 The apps panel is backed by [proot-apps](https://github.com/linuxserver/proot-apps) in the container images, which [Desktop Container](desktop-image.md) describes.
+
+## The native client's interface in the browser
+
+`--ui-rust=true` (`SELKIES_UI_RUST`) shows the page with the interface of the [native client](../client.md) in place of the dashboard. It is off by default. The streaming core under it is the same. It has four looks, `pulse`, `tactile`, `vector01`, and `aura`: `--ui-rust-shell` lists those its user may change between, the first of them to start with, and a single one fixes it.
+
+Its quality presets come from a file that `--ui-presets-file` names, up to 32 of them. Every field but `id` and `label` may be left out:
+
+```json
+{
+  "version": 1,
+  "presets": [
+    {"id": "text", "label": "Text", "summary": "Sharp letters", "encoder": "h264enc", "crf": 18, "framerate": 60, "chroma_444": true},
+    {"id": "slow", "label": "Slow line", "video_bitrate_kbps": 2000, "framerate": 30}
+  ]
+}
+```
+
+[Its architecture](../architecture/unified-client.md) is described for developers.
 
 ## Universal Touch Gamepad
 
