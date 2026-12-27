@@ -87,8 +87,9 @@ fn refusal(network: Network, rules: &[Rule], port: u16) -> Option<String> {
     let mut here = named
         .iter()
         .filter(|rule| rule.profiles & network.profile.0 != 0);
-    let allow =
-        "Allow it as administrator, in Windows' settings under \"Allow an app through firewall\"";
+    // Windows makes the rules that refuse a program as it asks about it, not as it is answered.
+    let allow = "Answer the question of Windows if it still stands open, or allow the program as administrator, in \
+                 Windows' settings under \"Allow an app through firewall\"";
     // The installer's rules let private networks in and keep public ones out.
     let is_for_private = network.profile == NET_FW_PROFILE2_PUBLIC
         && named
@@ -99,8 +100,8 @@ fn refusal(network: Network, rules: &[Rule], port: u16) -> Option<String> {
         "Windows' firewall is set to refuse every connection there".to_string()
     } else if refused && !is_for_private {
         format!(
-            "a rule of Windows' firewall refuses this program there, as Windows makes one where its question is \
-             answered with Cancel. {allow}"
+            "a rule of Windows' firewall refuses this program there, as Windows makes one when it asks about a \
+             program and keeps it after a Cancel. {allow}"
         )
     } else if !refused && (network.open || here.any(|rule| rule.lets_in)) {
         return None;
@@ -110,10 +111,7 @@ fn refusal(network: Network, rules: &[Rule], port: u16) -> Option<String> {
          internet\""
             .to_string()
     } else {
-        format!(
-            "no rule of Windows' firewall lets this program in there. Answer the question of Windows if it still \
-             stands open. {allow}"
-        )
+        format!("no rule of Windows' firewall lets this program in there. {allow}")
     };
     Some(format!(
         "Other computers get no answer at port {port} through the network that Windows has as {kind}: {why}."
@@ -313,7 +311,7 @@ mod tests {
         assert!(refusal(HOME, &ports, 8091).is_some());
         let none = refusal(HOME, &[], 8080).unwrap();
         assert!(
-            none.contains("has as private: no rule") && none.contains("Allow it as administrator"),
+            none.contains("has as private: no rule") && none.contains("still stands open"),
             "{none}"
         );
     }
@@ -323,7 +321,10 @@ mod tests {
         let all = i32::MAX;
         let cancelled = [rule(true, all, "*"), rule(false, all, "*")];
         let said = refusal(HOME, &cancelled, 8080).unwrap();
-        assert!(said.contains("answered with Cancel"), "{said}");
+        assert!(
+            said.contains("after a Cancel") && said.contains("still stands open"),
+            "{said}"
+        );
         let shut = Network { shut: true, ..HOME };
         let said = refusal(shut, &[rule(true, all, "")], 8080).unwrap();
         assert!(said.contains("refuse every connection"), "{said}");
