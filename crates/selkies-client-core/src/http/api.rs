@@ -433,8 +433,7 @@ impl SelkiesHttpClient {
     /// Uploads a file of this device through an upload route, in slices the server joins, so that
     /// no more than one of them is in memory.
     pub async fn upload_from(&self, route: &str, path: &str, file: &std::path::Path) -> Result<()> {
-        let from = file.to_owned();
-        let open = move || std::fs::File::open(from);
+        let open = opens(file.to_owned());
         let sent = AtomicU64::new(0);
         self.upload_open(route, path, &file.display().to_string(), open, &sent)
             .await
@@ -922,6 +921,11 @@ async fn on_disk<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(std::io::Error::other)?
+}
+
+/// Opens a file of this device, on whichever thread it is called.
+fn opens(file: std::path::PathBuf) -> impl FnOnce() -> std::io::Result<std::fs::File> + Send {
+    move || std::fs::File::open(file)
 }
 
 /// Percent-encodes a root-relative path for Selkies' `X-Upload-Path` header, keeping RFC 3986

@@ -46,13 +46,13 @@ public final class Picked extends Activity {
     private static final String ASKED = "asked";
 
     /** The question that is open, and its answer once there is one. */
-    private static long question;
+    private static long current;
     private static String[] answer;
 
     /** Asks, in place of a question that is still open, which is answered with nothing. */
     public static void ask(Activity from, long id, int kind, String name) {
         synchronized (Picked.class) {
-            question = id;
+            current = id;
             answer = null;
             Picked.class.notifyAll();
         }
@@ -69,15 +69,15 @@ public final class Picked extends Activity {
      * close, or -1 where it could not be opened, a space, and its name.
      */
     public static synchronized String[] await(long id) throws InterruptedException {
-        while (question == id && answer == null) {
+        while (current == id && answer == null) {
             Picked.class.wait();
         }
-        return question == id ? answer : new String[0];
+        return current == id ? answer : new String[0];
     }
 
     /** Whether somebody waits for this answer still, who has the files from now on. */
     private static synchronized boolean answer(long id, String[] files) {
-        if (question != id || answer != null) {
+        if (current != id || answer != null) {
             return false;
         }
         answer = files;
