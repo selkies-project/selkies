@@ -614,7 +614,9 @@ jobs:
   client-android:
     name: Native client, signed for Android
     needs: client
-    if: github.repository == 'selkies-project/selkies' && github.event_name == 'push'
+    if: >-
+      ${{ !cancelled() && github.repository == 'selkies-project/selkies' && github.event_name == 'push'
+      && needs.client.outputs.android == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: android-signing
@@ -793,9 +795,10 @@ jobs:
         id: client
         env:
           VERSION: 0.0.0.dev0
-          CLIENT: ${{ needs.client.result }}
+          CLIENT_LINUX: ${{ needs.client.result == 'skipped' && 'skipped' || needs.client.outputs.linux }}
+          CLIENT_WINDOWS: ${{ needs.client.result == 'skipped' && 'skipped' || needs.client.outputs.windows }}
           CLIENT_MACOS: ${{ needs.client-macos-programs.result }}
-          CLIENT_ANDROID: ${{ needs.client-android.result }}
+          CLIENT_ANDROID: ${{ needs.client.outputs.android == 'failure' && 'failure' || needs.client-android.result }}
         run: source/scripts/ci/collect-client.sh client-artifacts pre-release "${VERSION}"
       - name: List the checksums
         run: |
@@ -820,6 +823,7 @@ jobs:
             ${{ env.PRERELEASE_NOTICE }}
 
             ${{ steps.client.outputs.carried && format('**The native client (`selkies-client-*`) is experimental.** It is there for {0}.', steps.client.outputs.carried) || '' }}
+            ${{ steps.client.outputs.missing && format('The native client is left out for {0}, whose jobs did not pass in this run.', steps.client.outputs.missing) || '' }}
 
             ${{ github.event.head_commit.message }}
           prerelease: true

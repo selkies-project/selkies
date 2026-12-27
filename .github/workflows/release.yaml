@@ -257,6 +257,7 @@ jobs:
   client-android:
     name: Native client, signed for Android
     needs: client
+    if: ${{ !cancelled() && needs.client.outputs.android == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: android-signing
@@ -432,9 +433,10 @@ jobs:
         id: client
         env:
           VERSION: ${{ needs.check.outputs.version }}
-          CLIENT: ${{ needs.client.result }}
+          CLIENT_LINUX: ${{ needs.client.outputs.linux }}
+          CLIENT_WINDOWS: ${{ needs.client.outputs.windows }}
           CLIENT_MACOS: ${{ needs.client-macos-programs.result }}
-          CLIENT_ANDROID: ${{ needs.client-android.result }}
+          CLIENT_ANDROID: ${{ needs.client.outputs.android == 'failure' && 'failure' || needs.client-android.result }}
         run: source/scripts/ci/collect-client.sh client-artifacts release "${VERSION}"
       - name: List the checksums
         run: |
@@ -458,6 +460,7 @@ jobs:
           PRERELEASE: ${{ needs.check.outputs.prerelease }}
           WINDOWS: ${{ needs.windows.result }}
           CLIENT: ${{ steps.client.outputs.carried }}
+          CLIENT_MISSING: ${{ steps.client.outputs.missing }}
         run: |
           set -eu
           printf '<!-- selkies-release: latest=%s --><!-- selkies-release: pypi=%s -->\n' "${LATEST}" "${PYPI}" > release-body.md
@@ -478,6 +481,9 @@ jobs:
           fi
           if [ -n "${CLIENT}" ]; then
             printf '\n%s It is there for %s.\n' "${CLIENT_NOTICE}" "${CLIENT}" >> release-body.md
+          fi
+          if [ -n "${CLIENT_MISSING}" ]; then
+            printf '\nThis release carries no files of the native client for %s.\n' "${CLIENT_MISSING}" >> release-body.md
           fi
       - name: Publish the release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3

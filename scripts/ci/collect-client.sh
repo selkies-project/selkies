@@ -10,19 +10,22 @@
 # every file.
 #
 # Usage: collect-client.sh <folder of artifacts> <release folder> <version>
-#   CLIENT          how client.yaml ended: Linux and Windows
+#   CLIENT_LINUX    how the jobs of client.yaml ended that lint, test, build, and
+#   CLIENT_WINDOWS  try the client on that system
 #   CLIENT_MACOS    how client-macos.yaml ended with `programs`
 #   CLIENT_ANDROID  how the signing ended. A package that is not there was not
 #                   signed for want of the key, which is said and is no failure
 #   Each is `success`, `skipped` where nothing of the client changed, or a failure.
 #
-# Writes `carried`, the systems whose files are there, to GITHUB_OUTPUT.
+# Writes `carried`, the systems whose files are there, and `missing`, those whose
+# jobs did not pass, to GITHUB_OUTPUT.
 set -euo pipefail
 FROM="${1:?usage: collect-client.sh <artifacts> <release folder> <version>}"
 TO="${2:?names no release folder}"
 VERSION="${3:?names no version}"
 NAME="selkies-client-${VERSION}"
 carried=()
+missing=()
 
 say() {
   echo "::$1::$2"
@@ -36,7 +39,11 @@ take() {
   case "${result}" in
     success) ;;
     skipped) echo "nothing was built for ${system}"; return ;;
-    *) say warning "the job for ${system} ended as ${result:-nothing}, so its files are left out"; return ;;
+    *)
+      say warning "the jobs for ${system} ended as ${result:-nothing}, so its files are left out"
+      missing+=("${system}")
+      return
+      ;;
   esac
   for file in "$@"; do
     at="$(find "${FROM}" -type f -name "${file}" -print -quit)"
@@ -48,9 +55,9 @@ take() {
 }
 
 mkdir -p "${TO}"
-take Linux "${CLIENT:-}" "${NAME}-x86_64-linux-gnu.tar.gz" "${NAME}-aarch64-linux-gnu.tar.gz" \
+take Linux "${CLIENT_LINUX:-}" "${NAME}-x86_64-linux-gnu.tar.gz" "${NAME}-aarch64-linux-gnu.tar.gz" \
   "${NAME}-x86_64.AppImage" "${NAME}-aarch64.AppImage"
-take Windows "${CLIENT:-}" "${NAME}-x86_64.msi" "${NAME}-x86_64.exe"
+take Windows "${CLIENT_WINDOWS:-}" "${NAME}-x86_64.msi" "${NAME}-x86_64.exe"
 take macOS "${CLIENT_MACOS:-}" "${NAME}-macos.dmg"
 if [[ "${CLIENT_ANDROID:-}" = success && -z "$(find "${FROM}" -type f -name "${NAME}-android.apk" -print -quit)" ]]; then
   say notice "the package for Android is left out until its permanent key exists"
@@ -58,6 +65,15 @@ else
   take Android "${CLIENT_ANDROID:-}" "${NAME}-android.apk"
 fi
 
-list="$(printf '%s, ' "${carried[@]}")"
-echo "the native client is there for: ${list%, }"
-echo "carried=${list%, }" >> "${GITHUB_OUTPUT:-/dev/null}"
+# "Linux, Windows" of its arguments
+list() {
+  local all
+  all="$(printf '%s, ' "$@")"
+  echo "${all%, }"
+}
+
+echo "the native client is there for: $(list "${carried[@]}")"
+{
+  echo "carried=$(list "${carried[@]}")"
+  echo "missing=$(list "${missing[@]}")"
+} >> "${GITHUB_OUTPUT:-/dev/null}"

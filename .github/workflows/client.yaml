@@ -26,6 +26,18 @@ on:
         description: Version string stamped into the programs
         type: string
         default: 0.0.0.dev0
+    # How the jobs of each system ended, whatever became of the others: `success` where all of its
+    # own passed, its lints and tests among them
+    outputs:
+      linux:
+        description: How Linux's jobs ended
+        value: ${{ jobs.systems.outputs.linux }}
+      windows:
+        description: How Windows' jobs ended
+        value: ${{ jobs.systems.outputs.windows }}
+      android:
+        description: How Android's job ended
+        value: ${{ jobs.systems.outputs.android }}
   workflow_dispatch:
   # By itself on the branch it is made on, without the server's CI around it
   push:
@@ -43,6 +55,9 @@ jobs:
     name: Lint and test (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    outputs:
+      linux: ${{ steps.passed.outputs.Linux }}
+      windows: ${{ steps.passed.outputs.Windows }}
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +102,11 @@ jobs:
             bar_strut::win::tests::a_window_covers_the_room_there_is_and_clicks_beside_its_mask_go_past \
             clipboard_local::tests::files_take_the_place_of_all_that_was_there | tee desktop-tests.log
           grep -q '^test result: ok. 2 passed' desktop-tests.log
+      - name: Say that this system passed
+        id: passed
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: echo "${SYSTEM}=success" >> "${GITHUB_OUTPUT}"
 
   android:
     name: Android package
@@ -293,3 +313,21 @@ jobs:
           path: windows.png
           if-no-files-found: ignore
           retention-days: 14
+
+  # What the pre-release and the release ask, which take the files of each system by itself
+  systems:
+    name: What each system came to
+    needs: [tests, linux, windows-check, android]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      linux: ${{ needs.tests.outputs.linux == 'success' && needs.linux.result == 'success' && 'success' || 'failure' }}
+      windows: ${{ needs.tests.outputs.windows == 'success' && needs.windows-check.result == 'success' && 'success' || 'failure' }}
+      android: ${{ needs.android.result == 'success' && 'success' || 'failure' }}
+    steps:
+      - name: Say it
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq 'map_values({result, outputs})' <<< "${NEEDS}"
