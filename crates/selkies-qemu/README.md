@@ -151,6 +151,28 @@ has the SPICE agent and the drivers for the agent's port and the display.
   later resize it needs `vgpusrv.exe` and `viogpuap.exe` from `viogpudo` on the
   driver ISO, in one folder, and `vgpusrv.exe -i` run there as an administrator.
 
+With the experimental [vgpu3d](https://github.com/fastchain/vgpu3d) driver,
+use the service and helper from the same 3D package instead. When the service
+is running but no helper appears on the signed-in desktop, the
+[PowerShell example](examples/VirtioResize.ps1) can start one for that
+session. Run it from this directory in a regular desktop PowerShell window.
+Set `$helperHash` to the SHA-256 of `viogpuap.exe` from the trusted package.
+
+```powershell
+. .\examples\VirtioResize.ps1
+$helper = Start-VirtioResize -Sha256 $helperHash
+try {
+    Read-Host 'Resize the browser and check the new Windows display mode. Press Enter to finish'
+} finally {
+    Stop-VirtioResize -Process $helper
+}
+```
+
+The example keeps the helper's input open and sends it `q` on exit.
+If the service already supplied a matching helper, the example leaves it
+running. Check the resolution in Windows and click in the newly exposed
+area. A browser can show a larger frame while the desktop keeps its old size.
+
 On macOS nothing has to be installed, and there is no agent, so no clipboard and
 no uploads. From a browser on a Mac, `SELKIES_MAC_CMD_AS_CTRL=false` leaves the
 Command key what it is.
