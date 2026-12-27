@@ -552,7 +552,7 @@ pub(super) fn run(
                     "[Windows] {device}: {:.2} frames a second",
                     f64::from(std::mem::take(&mut run.count)) / since.as_secs_f64()
                 );
-                match follow.moved(&device, &monitors::names(), now) {
+                match follow.moved(&device, &monitors::names(), Instant::now()) {
                     Some(_) => Err(Lost::source("another monitor has its place")),
                     None => run.source.as_mut().map_or(Ok(()), Source::check),
                 }
