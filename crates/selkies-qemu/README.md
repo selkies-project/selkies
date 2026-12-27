@@ -322,12 +322,16 @@ with `egl: no drm render node available`.
 
 With NVIDIA, the [GPU launcher](examples/with-venus-gpu.sh) looks up the
 render node by PCI address. Use the full GPU UUID assigned to this VM. Run
-the launcher on Linux with Bash, `nvidia-smi` and access to the matching
+the launcher on Linux with Bash 4 or later, `nvidia-smi`, and access to the matching
 `/dev/dri/renderD*` device. To check the selection from this directory run
 
 ```sh
 examples/with-venus-gpu.sh "$gpu" printenv SELKIES_RENDER_DRI SELKIES_ENCODE_DRI CUDA_VISIBLE_DEVICES
 ```
+
+If `CUDA_VISIBLE_DEVICES` is set, it must contain the same full UUID. A
+mask of `0` also works when `nvidia-smi` lists only that GPU. On a host
+with several GPUs, CUDA and `nvidia-smi` can number them differently.
 
 Prefix the command that starts the session with `examples/with-venus-gpu.sh "$gpu"`.
 Its children inherit the two DRM paths and the CUDA UUID. In the session
@@ -339,7 +343,7 @@ can initialize even if the compositor cannot import the picture.
 
 If a separate [Lupine](https://github.com/lupinemachines/lupine) worker
 provides CUDA, start it with the same environment and verify the device
-UUID in the guest application. The launcher leaves transport, authentication
+UUID in the guest application. The launcher leaves transport, authentication,
 and resource isolation to the operator. It accepts a single physical GPU.
 Running CUDA alongside Direct3D does not establish texture sharing.
 

@@ -13,17 +13,21 @@ fail() {
 gpu=$1
 shift
 
-# nvidia-smi reports eight digits for the PCI domain, sysfs uses four.
-row=$(nvidia-smi --id="$gpu" --query-gpu=index,uuid,pci.bus_id --format=csv,noheader,nounits)
-[[ $row =~ ^([0-9]+),[[:blank:]]*([^,]+),[[:blank:]]*0000([[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7])$ ]] ||
-    fail "Expected one NVIDIA GPU with a PCI address"
-index=${BASH_REMATCH[1]}
-actual=${BASH_REMATCH[2]}
-pci=${BASH_REMATCH[3],,}
-[[ $actual == "$gpu" ]] || fail "GPU identity mismatch"
-if [[ -n ${CUDA_VISIBLE_DEVICES+x} && $CUDA_VISIBLE_DEVICES != "$gpu" && $CUDA_VISIBLE_DEVICES != "$index" ]]; then
-    fail "Expected a single, matching CUDA allocation"
+# CUDA ordinals can differ from nvidia-smi indices. Accept 0 only when
+# the whole inventory is the requested GPU. Keep an empty mask empty.
+if [[ -n ${CUDA_VISIBLE_DEVICES+x} && $CUDA_VISIBLE_DEVICES != "$gpu" ]]; then
+    [[ $CUDA_VISIBLE_DEVICES == 0 ]] || fail "Expected a single, matching CUDA allocation"
+    inventory=$(nvidia-smi --query-gpu=uuid --format=csv,noheader,nounits)
+    [[ $inventory == "$gpu" ]] || fail "Use the full CUDA UUID on a multi-GPU host"
 fi
+
+# nvidia-smi reports eight digits for the PCI domain, sysfs uses four.
+row=$(nvidia-smi --id="$gpu" --query-gpu=uuid,pci.bus_id --format=csv,noheader,nounits)
+[[ $row =~ ^([^,]+),[[:blank:]]*0000([[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7])$ ]] ||
+    fail "Expected one NVIDIA GPU with a PCI address"
+actual=${BASH_REMATCH[1]}
+[[ $actual == "$gpu" ]] || fail "GPU identity mismatch"
+pci=${BASH_REMATCH[2],,}
 
 nodes=()
 for entry in /sys/bus/pci/devices/"$pci"/drm/renderD[0-9]*; do
