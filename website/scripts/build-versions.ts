@@ -198,7 +198,7 @@ async function latestRelease(): Promise<string | undefined> {
 async function github(path: string): Promise<unknown> {
   const headers: Record<string, string> = process.env.GITHUB_TOKEN ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {};
   try {
-    const res = await fetch(`https://api.github.com/repos/${repository}${path}`, { headers });
+    const res = await fetch(`https://api.github.com/repos/${repository}${path}`, { headers, signal: AbortSignal.timeout(30_000) });
     return res.ok ? ((await res.json()) as unknown) : undefined;
   } catch {
     return undefined;

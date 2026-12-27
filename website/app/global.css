@@ -17,7 +17,7 @@
 
 /* Roboto is the wordmark's typeface, and was the previous site's as well. */
 @theme inline {
-  --font-sans: var(--font-roboto);
+  --font-sans: var(--font-roboto-math), var(--font-roboto);
   --font-mono: var(--font-roboto-mono);
 }
 

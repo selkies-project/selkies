@@ -7,7 +7,9 @@ export default defineConfig({
   mdxOptions: {
     remarkPlugins: (plugins) => [remarkDocsCompat, ...plugins, remarkSiteImages],
     // Images are served from public/ by address (`remarkSiteImages`), not imported.
-    remarkImageOptions: { useImport: false },
+    // The size of one on another host is not asked for (components/mdx.tsx): a
+    // badge that does not answer would end the build.
+    remarkImageOptions: { useImport: false, external: false },
     // Pages are plain Markdown, where inline HTML is a string rather than a
     // component. Without this the `<details>` blocks the FAQ is built from,
     // and everything inside them, are dropped from the page.
