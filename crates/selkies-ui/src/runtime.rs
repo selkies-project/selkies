@@ -223,6 +223,11 @@ impl SelkiesUi {
             let at = |id: &str| scrolls.get(id).map_or(0.0, ScrollAxis::visual_offset);
             self.scene = arrange::scene(&self.state, &self.metrics, &self.look, &at);
         }
+        // A question that came over the control of an open list, or in its place, has taken the list
+        // away, and is not to share the keys with it.
+        if !self.scene.parts.iter().any(|part| part.id == "list") {
+            self.state.open_list.clear();
+        }
         self.settle_layers();
     }
 

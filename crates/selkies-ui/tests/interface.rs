@@ -774,6 +774,21 @@ fn an_address_longer_than_a_line_is_asked_about_to_its_end() {
     }
 }
 
+#[test]
+fn a_question_takes_the_place_of_an_open_list() {
+    let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop720p.metrics());
+    ui.state.modal = ModalKind::Apps;
+    ui.rebuild();
+    let _ = press(&mut ui, "list:apps");
+    assert_eq!(ui.state.open_list, "list:apps");
+    ui.state.certificate = asked(UiShellId::Tactile, ui.metrics, true)
+        .state
+        .certificate;
+    ui.rebuild();
+    assert_eq!(ui.focused_id.as_deref(), Some("certificate:cancel"));
+    assert_eq!(answers(&key(&mut ui, KeyCode::Escape)), [json!("cancel")]);
+}
+
 /// The answers to the question among the commands.
 fn answers(commands: &[UiCommand]) -> Vec<Value> {
     set(commands, "certificate").into_iter().collect()
