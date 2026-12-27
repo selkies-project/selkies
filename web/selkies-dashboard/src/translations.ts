@@ -5664,7 +5664,7 @@ const tr: Dictionary = {
         agentAddress: "Adres",
         agentKey: "Anahtar",
         agentKeyOnce: "Anahtarı şimdi kopyalayın. Bir daha gösterilmez.",
-        agentRevoke: "İptal et",
+        agentRevoke: "Anahtarı geri al",
         agentCopy: "Kopyala",
         agentLast: "Son çalışması: {when}",
         agentNever: "Henüz çalışmadı",
