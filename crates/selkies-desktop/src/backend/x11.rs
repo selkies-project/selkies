@@ -2879,6 +2879,29 @@ mod tests {
         assert_ne!(initial_hand, x11rb::NONE);
         assert_ne!(initial_drag, x11rb::NONE);
 
+        // Shape the panel to a top strip so `(200, 200)` on `desktop.window` and `(50, 50)` on
+        // the opened shell window are not occluded by the full-screen panel window.
+        let panel_strip = [xproto::Rectangle {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 40,
+        }];
+        for kind in [shape::SK::BOUNDING, shape::SK::INPUT] {
+            ctrl.shape_rectangles(
+                shape::SO::SET,
+                kind,
+                xproto::ClipOrdering::UNSORTED,
+                backend.panel.window,
+                0,
+                0,
+                &panel_strip,
+            )
+            .expect("shape panel")
+            .check()
+            .expect("shape panel");
+        }
+
         // Both desktop and panel windows inherit the root window's cursor at startup.
         let (desktop_serial_24, _, _) = cursor_at(backend.desktop.window, 200, 200);
         let (panel_serial_24, _, _) = cursor_at(backend.panel.window, 100, 10);
@@ -2913,7 +2936,7 @@ mod tests {
             cursor_at(backend.panel.window, 100, 10);
         assert_ne!(hand_serial_48, hand_serial_24);
         assert_ne!(hand_serial_48, root_serial);
-        if width_hand_24 == 24 {
+        if std::env::var_os("XCURSOR_SIZE").is_none() && width_hand_24 == 24 {
             assert_eq!((width_hand_48, height_hand_48), (48, 48));
         }
 

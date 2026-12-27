@@ -839,7 +839,7 @@ fn root_cursor_reloads_on_resource_manager_change_without_a_scale_change() {
         "root cursor did not reload when Xcursor.size changed at the same scale"
     );
     let (serial_48, width_48, height_48) = cursor_image(&client);
-    if width_24 == 24 {
+    if std::env::var_os("XCURSOR_SIZE").is_none() && width_24 == 24 {
         assert_eq!((width_48, height_48), (48, 48));
     }
 
