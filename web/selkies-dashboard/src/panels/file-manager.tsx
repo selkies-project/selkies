@@ -38,7 +38,7 @@ import { onCoreMessage } from "@/utils"
 import { tn } from "@/i18n"
 
 import { fields, messageOf } from "../../../selkies-web-core/lib/narrow.ts"
-import { type FileManagerItem, downloadSessionFile, listSessionFiles, request } from "@/lib/session-files"
+import { type FileManagerItem, downloadSessionFile, listSessionFiles, request, trimSlashes } from "@/lib/session-files"
 
 /** How the pane lays a directory out, chosen by the view switcher. */
 type FileManagerView = "details" | "list" | "cards"
@@ -53,20 +53,15 @@ const without = (failures: Failures, dir: string): Failures =>
 /** Listings by directory path, `""` being the file-manager root; one still on its way, or that failed, has none. */
 type Listings = Record<string, FileManagerItem[]>
 
-function normalizePath(path: string): string {
-  if (!path || path === "/") return ""
-  return path.replace(/^\/+|(?<!\/)\/+$/g, "")
-}
-
 function getParentPath(path: string): string {
-  const normalized = normalizePath(path)
+  const normalized = trimSlashes(path)
   if (!normalized) return ""
   const parts = normalized.split("/")
   return parts.slice(0, -1).join("/")
 }
 
 function getPathParts(path: string): string[] {
-  const normalized = normalizePath(path)
+  const normalized = trimSlashes(path)
   return normalized ? normalized.split("/") : []
 }
 

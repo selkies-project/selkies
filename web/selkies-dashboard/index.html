@@ -52,7 +52,7 @@
               early.at = performance.now();
               var session = new WebTransport('https://' + (o.port ? page.hostname + ':' + o.port : page.host) + '/' + o.ticket, {
                 serverCertificateHashes: o.hashes.map(function (h) {
-                  return { algorithm: 'sha-256', value: Uint8Array.from(h.match(/../g), function (b) { return parseInt(b, 16); }) };
+                  return { algorithm: 'sha-256', value: Uint8Array.from(h.match(/../g), function (b) { return Number.parseInt(b, 16); }) };
                 }), congestionControl: 'low-latency' });
               session.ready.catch(function () {});
               session.closed.catch(function () {});

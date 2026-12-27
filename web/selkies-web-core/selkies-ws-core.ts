@@ -3935,8 +3935,8 @@ const updateCanvasImageRendering = (): void => {
   }
   const dpr = window.devicePixelRatio || 1;
   const box = canvas.getBoundingClientRect();
-  const cssWidth = box.width > 0 ? box.width : (parseFloat(canvas.style.width) || 0);
-  const cssHeight = box.height > 0 ? box.height : (parseFloat(canvas.style.height) || 0);
+  const cssWidth = box.width > 0 ? box.width : (Number.parseFloat(canvas.style.width) || 0);
+  const cssHeight = box.height > 0 ? box.height : (Number.parseFloat(canvas.style.height) || 0);
   const isOneToOne = !isSharedMode && !window.manual_resolution
     && Math.abs(streamDensity() - dpr) <= 1e-6
     && canvas.width > 0 && canvas.height > 0

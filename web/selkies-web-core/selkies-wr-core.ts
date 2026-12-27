@@ -1068,7 +1068,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	const HEALED_WATCHDOG_MS = 1500;
 	/** The video packets the healed connection had taken as the resend went out. */
-	let packetsAtResend: Promise<number> = Promise.resolve(NaN);
+	let packetsAtResend: Promise<number> = Promise.resolve(Number.NaN);
 
 	/** Cancels the resume watchdog. */
 	function clearResumeWatchdog(): void {
@@ -1101,7 +1101,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		try {
 			return videoPacketsReceived(await webrtc!.peerConnection!.getStats());
 		} catch (_) {
-			return NaN;
+			return Number.NaN;
 		}
 	}
 

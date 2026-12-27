@@ -20,7 +20,7 @@
  * @module
  */
 import { copyText } from '@/lib/copy-text';
-import { listSessionFiles, request as fileManagerRequest } from '@/lib/session-files';
+import { listSessionFiles, request as fileManagerRequest, trimSlashes } from '@/lib/session-files';
 import { controlMedia } from '@/state/media-player';
 import { t } from '@/i18n';
 import {
@@ -93,7 +93,7 @@ function textScale(): number {
   const probe = document.createElement('span');
   probe.style.cssText = 'position:absolute;visibility:hidden;font:medium sans-serif';
   document.body.append(probe);
-  const size = parseFloat(getComputedStyle(probe).fontSize);
+  const size = Number.parseFloat(getComputedStyle(probe).fontSize);
   probe.remove();
   return size > 0 ? size / 16 : 1;
 }
@@ -549,7 +549,7 @@ export class CoreBridge {
       case 'download_folder': this.downloadFolder(word('path')); break;
       case 'create_folder': void this.createFolder(word('path')); break;
       case 'upload_file_to': {
-        const directory = word('directory').replace(/^\/+|\/+$/g, '');
+        const directory = trimSlashes(word('directory'));
         window.dispatchEvent(new CustomEvent('requestFileUpload', { detail: { directory } }));
         break;
       }
@@ -637,7 +637,7 @@ export class CoreBridge {
   }
 
   private async browseFiles(path: string): Promise<void> {
-    const normalized = path.replace(/^\/+|\/+$/g, '');
+    const normalized = trimSlashes(path);
     this.filesCwd = normalized;
     try {
       const items = await listSessionFiles(normalized);
@@ -668,7 +668,7 @@ export class CoreBridge {
   }
 
   private async createFolder(path: string): Promise<void> {
-    const normalized = path.replace(/^\/+|\/+$/g, '');
+    const normalized = trimSlashes(path);
     if (!normalized) return;
     const folderName = normalized.split('/').pop() ?? normalized;
     try {
@@ -704,7 +704,7 @@ export class CoreBridge {
   }
 
   private downloadFolder(path: string): void {
-    const normalized = path.replace(/^\/+|\/+$/g, '');
+    const normalized = trimSlashes(path);
     const url = withSessionToken(`api/file-manager/zip?path=${encodeURIComponent(normalized)}`);
     this.triggerDownload(url);
   }

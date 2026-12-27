@@ -3756,7 +3756,7 @@ export class Input {
         box.textContent = text;
         const rect = el.getBoundingClientRect();
         const scale = rect.width / (el.offsetWidth || rect.width || 1) || 1;
-        const px = (value: string): number => (parseFloat(value) || 0) * scale;
+        const px = (value: string): number => (Number.parseFloat(value) || 0) * scale;
         const line = px(el.style.lineHeight) || COMPOSITION_LINE_PX;
         const font = Math.min(Math.max(line * 2 / 3, COMPOSITION_FONT_PX[0]), COMPOSITION_FONT_PX[1]);
         box.style.maxWidth = `${rect.width}px`;

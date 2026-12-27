@@ -26,6 +26,11 @@ export type FileManagerItem = {
   mtime: string
 }
 
+/** A path without the slashes at its ends, which is how the file manager's API takes one. */
+export function trimSlashes(path: string): string {
+  return path.replace(/^\/+|(?<!\/)\/+$/g, "")
+}
+
 /** A reply of the file manager's API: its verdict, and what the route answers with. */
 interface ApiReply {
   status?: string
