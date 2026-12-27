@@ -115,15 +115,15 @@ Selkies records the sound from a PulseAudio or PipeWire-Pulse server. The contai
 
 In the order of what they gain:
 
-- **Let the application play through JACK or PipeWire**, not the PulseAudio interface, which adds about 20 ms. The two are equally fast. The container images carry `pipewire-jack`: start the application with `pw-jack`, and select JACK in its audio settings.
+- **Let the application play through native PipeWire or JACK**, not the PulseAudio interface, which adds about 20 ms. The two are equally fast. The container images carry `pipewire-jack`: start the application with `pw-jack`, and select JACK in its audio settings.
 - **Turn on Low Latency Hint** under Audio Settings in the menu. The page then asks the browser for its smallest output buffer, which Chromium-based browsers grant on Linux, on macOS, and on Windows where the audio driver has a shorter one; Firefox and Safari ignore that request. It is off by default, since the sound drops out sooner on a busy client. It applies to that browser alone.
 - **Set Audio Codec to PCM** there, on a fast wired network. The sound is then sent uncompressed, which needs about 3 Mbit/s for stereo for every connected page. It gains a few milliseconds. PCM is a deliberate choice: it stays PCM where the network cannot carry it, and the sound drops out.
 - **Lower Target Buffer to 5 ms** there, or to 2.5 ms with Firefox and JACK, for less delay than the default of 10 ms: the packets and the sound the browser holds in reserve both get shorter. The cost is less room for a packet that is late, more packets and, with Opus, a little less quality at the same bitrate.
-- **Set `PIPEWIRE_LATENCY` to `128/48000`** in place of the images' `256/48000`, about 2 ms less. Raise it again if the sound crackles.
+- **Let Target Buffer shorten PipeWire's blocks too**, about 2 ms less at 2.5 ms. Give PipeWire realtime priority first, as below, or the applications' own sound may break up. Start Selkies with `PULSE_PROP=pulse.min.quantum=128/48000` in its environment, and put `jack.properties = { node.lock-quantum = false }` in `~/.config/pipewire/jack.conf.d/selkies.conf` in the session, so that JACK applications already playing follow. The blocks are then 128 frames at 2.5 and 5 ms and 256 at 10 ms, for every application. One that forces a block size of its own, as some DAWs can, overrides this.
 - **Give PipeWire realtime priority on the server.** In a container it has none by default: start Docker with `--ulimit rtprio=95` and `--ulimit nice=40`. PipeWire needs both. Without it the sound is the first to suffer when the CPU is busy.
 - **Use a wired network and wired headphones.** The playback buffer grows on an uneven connection such as Wi-Fi, and Bluetooth often adds 100 ms or more.
 
-**If the sound crackles or drops out, turn Low Latency Hint off if it is on, then raise Target Buffer.** The browser aims to hold that much sound in reserve. Where packets arrive late it holds more, and it goes back to that size once they come on time, no lower. From 20 ms up, it rides out interruptions a little shorter than the size, at the price of that much delay. Start with 20 or 40 ms; 160 ms suits music on an unreliable connection. It takes effect at once and changes nothing for other viewers, while Audio Codec and the sizes up to 10 ms apply to everyone connected.
+**If the sound crackles or drops out, turn Low Latency Hint off if it is on, then raise Target Buffer.** The browser aims to hold that much sound in reserve. Where packets arrive late it holds more, and it goes back to that size, no lower, after half a minute to two minutes without a gap. From 20 ms up, it rides out interruptions a little shorter than the size, at the price of that much delay. Start with 20 or 40 ms; 160 ms suits music on an unreliable connection. It takes effect at once and changes nothing for other viewers, while Audio Codec and the sizes up to 10 ms apply to everyone connected.
 
 Heavy background jobs, such as backups or builds, on the server or the client may also cause crackles while they run. Run them at another time or at a low priority.
 
@@ -140,7 +140,7 @@ To change what users start with, set `--audio-codec` (`SELKIES_AUDIO_CODEC`), `-
 <details>
   <summary>Open Answer</summary>
 
-Firefox where it plays through JACK, about 25 ms less than Chromium. Without JACK it is Chromium, by up to 10 ms. Chromium has no JACK output, and its ALSA output asks for a buffer of at least 40 ms.
+Firefox where it plays through JACK, about 25 ms less than Chromium. Without JACK it is Chromium with Low Latency Hint on, by up to 10 ms; with it off, the two are about equal. Chromium has no JACK output, and its ALSA output asks for a buffer of at least 40 ms.
 
 Firefox needs `pipewire-jack` or JACK on the client and a build with JACK in it, which Arch Linux's package is and Mozilla's own builds are not by default. In a profile of its own, add `media.cubeb.backend` in `about:config` as a string with the value `jack`, and set `media.cubeb.sandbox` to `false`. That takes away a layer of protection around Firefox's audio, so keep the profile for Selkies alone. Then start it with the buffer of your sound card:
 
