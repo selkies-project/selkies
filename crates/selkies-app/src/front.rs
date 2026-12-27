@@ -110,7 +110,7 @@ use crate::clipboard_io::{
 use crate::consent;
 use crate::copied::{self, Asks, CopiedFile, Copies, Taken};
 use crate::failure::{Unopened, shown};
-use crate::keep::{clear_downloads, downloads, keep};
+use crate::keep::{clear_downloads, cut, downloads, keep};
 use crate::painter::{LatestPicture, Painter};
 use crate::picked::PickedFile;
 use crate::place::WindowPlace;
@@ -892,6 +892,8 @@ const MOST_APPS: usize = 4_096;
 const MOST_PLAYERS: usize = 64;
 /// How many of its jobs are, the newest where there are more.
 const MOST_JOBS: usize = 256;
+/// How many bytes of each line and word of a job are kept.
+const LONGEST_LINE: usize = 1_000;
 /// How many pictures of a SealSkin server are fetched at once, and how many of a list at most.
 const PICTURES_AT_ONCE: usize = 4;
 const MOST_PICTURES: usize = 1_024;
@@ -4597,10 +4599,11 @@ impl FrontController {
         } else if let Some(idx) = existing_idx {
             let job = &mut self.ui.state.apps.jobs[idx];
             if let Some(state) = obj.get("state").and_then(Value::as_str) {
-                state.clone_into(&mut job.state);
+                cut(state, LONGEST_LINE).clone_into(&mut job.state);
             }
             if obj.contains_key("phase") {
-                job.phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+                let phase = obj.get("phase").and_then(Value::as_str);
+                job.phase = phase.map(|phase| cut(phase, LONGEST_LINE).to_owned());
             }
             if obj.contains_key("progress") {
                 job.progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
@@ -4620,7 +4623,7 @@ impl FrontController {
             }
             if let Some(append) = obj.get("append").and_then(Value::as_array) {
                 for line in append.iter().filter_map(Value::as_str) {
-                    job.lines.push(line.to_owned());
+                    job.lines.push(cut(line, LONGEST_LINE).to_owned());
                 }
                 if job.lines.len() > MAX_CONSOLE_LINES {
                     let drop_n = job.lines.len() - MAX_CONSOLE_LINES;
@@ -4628,7 +4631,7 @@ impl FrontController {
                 }
             }
             if let Some(current) = obj.get("current").and_then(Value::as_str) {
-                current.clone_into(&mut job.current);
+                cut(current, LONGEST_LINE).clone_into(&mut job.current);
             }
         }
         self.sync_running_job_badges();
@@ -4713,18 +4716,11 @@ impl FrontController {
 fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
     let obj = val.as_object()?;
     let id = u32::try_from(obj.get("id")?.as_u64()?).ok()?;
-    let app = obj.get("app")?.as_str()?.to_owned();
-    let op = obj
-        .get("op")
-        .and_then(Value::as_str)
-        .unwrap_or("install")
-        .to_owned();
-    let state = obj
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("queued")
-        .to_owned();
-    let phase = obj.get("phase").and_then(Value::as_str).map(str::to_owned);
+    let kept = |word: &str| cut(word, LONGEST_LINE).to_owned();
+    let app = kept(obj.get("app")?.as_str()?);
+    let op = obj.get("op").and_then(Value::as_str).unwrap_or("install");
+    let state = obj.get("state").and_then(Value::as_str).unwrap_or("queued");
+    let phase = obj.get("phase").and_then(Value::as_str).map(kept);
     let progress = obj.get("progress").and_then(Value::as_f64).map(|p| {
         let f = p as f32;
         if f > 1.0 {
@@ -4740,12 +4736,7 @@ fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
     let mut lines: Vec<String> = obj
         .get("lines")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(kept).collect())
         .unwrap_or_default();
     if lines.len() > 200 {
         let drop_n = lines.len() - 200;
@@ -4754,18 +4745,17 @@ fn parse_app_job_value(val: &Value) -> Option<AppJobInfo> {
     let current = obj
         .get("current")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
     Some(AppJobInfo {
         id,
         app,
-        op,
-        state,
+        op: kept(op),
+        state: kept(state),
         phase,
         progress,
         code,
         lines,
-        current,
+        current: kept(current),
     })
 }
 
@@ -6440,6 +6430,19 @@ mod tests {
             .collect();
         front.hear(&json!({"type": "media_player", "players": players}));
         assert_eq!(front.ui.state.media_players.len(), MOST_PLAYERS);
+
+        let long = "é".repeat(100_000);
+        for appends in [false, true] {
+            let mut job =
+                json!({"id": 7, "app": "a", "state": long, "phase": long, "current": long});
+            job[if appends { "append" } else { "lines" }] = json!([long, long]);
+            assert!(front.apply_apps_job_json(&job.to_string()));
+            let job = &front.ui.state.apps.jobs[0];
+            assert_eq!(job.lines.len(), if appends { 4 } else { 2 });
+            let words = [&job.state, &job.current].into_iter().chain(&job.phase);
+            let longest = words.chain(&job.lines).map(String::len).max();
+            assert_eq!(longest, Some(LONGEST_LINE));
+        }
 
         for round in 0..3 {
             let names: Vec<String> = (0..50_000).map(|n| format!("app{round}-{n}")).collect();

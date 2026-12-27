@@ -26,6 +26,8 @@ pub const LONGEST_TEXT: usize = 400;
 pub fn clean(text: &str) -> String {
     let mut out: String = text
         .chars()
+        // Where nothing of it shows, no more is looked through with every frame.
+        .take(LONGEST_TEXT * 4)
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .filter(|&c| {
             !c.is_control()
@@ -535,6 +537,8 @@ mod tests {
             "reportgpj.exe now"
         );
         assert_eq!(clean("한국어 نص"), "한국어 نص");
+        let unseen = "\u{7}".repeat(LONGEST_TEXT * 4);
+        assert_eq!(clean(&format!("{unseen}x")), "", "nor is it looked through");
         let long = clean(&"x".repeat(5_000));
         assert_eq!(long.chars().count(), LONGEST_TEXT);
         assert!(long.ends_with('\u{2026}'));
