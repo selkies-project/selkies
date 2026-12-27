@@ -1597,15 +1597,22 @@ impl WsService {
     /// lock with it, and a reconfiguration would set every display's encoder up again each time,
     /// a hardware encoder showing broken frames until its references refill. A capture that
     /// cannot take it live is reconfigured as before.
-    pub async fn set_native_cursor_rendering(&self, enabled: bool) {
-        let running: Vec<String> = {
+    /// The cursor stays in the picture while any page asks for it.
+    pub async fn set_native_cursor_rendering(&self, page: ClientId, asked: bool) {
+        let (enabled, running): (bool, Vec<String>) = {
             let mut st = self.st.lock();
+            if asked {
+                st.cursor_pages.insert(page);
+            } else {
+                st.cursor_pages.remove(&page);
+            }
+            let enabled = !st.cursor_pages.is_empty();
             if st.capture_cursor == enabled {
                 debug!(target: "ws", "Native cursor rendering: value {enabled} is already set.");
                 return;
             }
             st.capture_cursor = enabled;
-            st.instances.keys().cloned().collect()
+            (enabled, st.instances.keys().cloned().collect())
         };
         let mut failed = false;
         for display_id in running {

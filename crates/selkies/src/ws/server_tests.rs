@@ -15,6 +15,8 @@ use serde_json::{Value as Json, json};
 
 use crate::audio::AudioDecodes;
 use crate::core::PRIMARY_DISPLAY;
+use crate::input::InputHost;
+use crate::session_screens::SessionScreens;
 #[cfg(target_os = "linux")]
 use crate::ws::app::PushAudioHost;
 use crate::ws::client::Frame;
@@ -28,6 +30,7 @@ use crate::ws::server::Timings;
 use crate::ws::steer::CongestionSteer;
 use crate::ws::testkit::*;
 use crate::ws::trains::{PathTrains, TrainTick};
+use crate::ws::wiring::WsInputHost;
 
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2799,6 +2802,53 @@ async fn native_cursor_rendering_switches_live() {
     settle().await;
     assert!(!composited(&rig), "and back to the page's overlay");
     assert_eq!(since(before), ["tunables"], "as a live tunable alone");
+}
+
+/// The cursor a page had composited goes back to the overlay with its socket, since the next page
+/// says nothing of one it draws itself; a page that already asked again on a new socket keeps it.
+#[tokio::test]
+async fn a_composited_cursor_ends_with_the_page_that_asked() {
+    let rig = Rig::new();
+    let mut phone = rig.owner("a").await;
+    settle().await;
+    phone.say("SET_NATIVE_CURSOR_RENDERING,1").await;
+    phone.client().set_closed(Some(1000));
+    phone.conn.teardown().await;
+    assert!(!rig.service.st.lock().capture_cursor, "ended with its page");
+
+    let mut old = rig.owner("a").await;
+    old.say("SET_NATIVE_CURSOR_RENDERING,1").await;
+    let mut new = rig.owner("a").await;
+    new.say("SET_NATIVE_CURSOR_RENDERING,1").await;
+    old.client().set_closed(Some(1006));
+    old.conn.teardown().await;
+    assert!(rig.service.st.lock().capture_cursor, "asked for again");
+}
+
+/// `p,N` asks for the same cursor and ends the same way, and a page that takes its request back or
+/// goes leaves the cursor to another that still asks.
+#[tokio::test]
+async fn a_composited_cursor_stays_while_any_page_asks() {
+    let rig = Rig::new();
+    let mut locked = rig.owner("a").await;
+    let mut other = rig.owner("a").await;
+    settle().await;
+    let input = WsInputHost {
+        service: rig.service.clone(),
+        screens: SessionScreens::new(None, false, None),
+    };
+    let composited = || rig.service.st.lock().capture_cursor;
+    input.pointer_visible(Some(locked.client().id), true).await;
+    other.say("SET_NATIVE_CURSOR_RENDERING,1").await;
+    other.say("SET_NATIVE_CURSOR_RENDERING,0").await;
+    assert!(composited(), "one page still asks");
+    other.say("SET_NATIVE_CURSOR_RENDERING,1").await;
+    other.client().set_closed(Some(1000));
+    other.conn.teardown().await;
+    assert!(composited(), "one page still asks");
+    locked.client().set_closed(Some(1006));
+    locked.conn.teardown().await;
+    assert!(!composited(), "the last one is gone");
 }
 
 /// A second page on a display whose encoder keeps one reference has the encoder take its own

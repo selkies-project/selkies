@@ -749,8 +749,12 @@ impl InputHost for WsInputHost {
     /// The plane consumes `REQUEST_KEYFRAME` itself, ahead of the dialect.
     async fn request_keyframe(&self, _display_id: &DisplayId) {}
 
-    async fn pointer_visible(&self, visible: bool) {
-        self.service.set_native_cursor_rendering(visible).await;
+    async fn pointer_visible(&self, conn: Option<ConnId>, visible: bool) {
+        if let Some(page) = conn {
+            self.service
+                .set_native_cursor_rendering(page, visible)
+                .await;
+        }
     }
 
     async fn rate_control_mode(&self, mode: &str, display_id: &DisplayId) {

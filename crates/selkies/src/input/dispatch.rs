@@ -514,7 +514,7 @@ impl Dispatcher {
                 let on = toks.get(1).is_some_and(|t| t.trim() == "1");
                 self.set_pointer_echo(conn, on).await;
             }
-            "p" => self.host.pointer_visible(int(1)? != 0).await,
+            "p" => self.host.pointer_visible(conn, int(1)? != 0).await,
             "vp" => {
                 let mut values = [0.0f64; 4];
                 for (i, v) in values.iter_mut().enumerate() {
@@ -696,7 +696,7 @@ impl Dispatcher {
                     .get(1)
                     .map(|t| t.trim().to_lowercase())
                     .is_some_and(|t| t == "1" || t == "true");
-                self.host.pointer_visible(on).await;
+                self.host.pointer_visible(conn, on).await;
             }
             "REQUEST_KEYFRAME" => self.host.request_keyframe(&display).await,
             "vnc" => self.host.connect_machine_again().await,

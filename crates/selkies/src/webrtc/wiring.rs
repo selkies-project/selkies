@@ -319,7 +319,7 @@ impl InputHost for RtcInputHost {
             .await;
     }
 
-    async fn pointer_visible(&self, visible: bool) {
+    async fn pointer_visible(&self, _conn: Option<ConnId>, visible: bool) {
         self.service.handle_pointer_visible(visible).await;
     }
 

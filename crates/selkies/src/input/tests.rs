@@ -121,7 +121,7 @@ impl InputHost for Rec {
     async fn request_keyframe(&self, display_id: &DisplayId) {
         self.call(format!("keyframe {display_id}"));
     }
-    async fn pointer_visible(&self, visible: bool) {
+    async fn pointer_visible(&self, _conn: Option<ConnId>, visible: bool) {
         self.call(format!("visible {visible}"));
     }
     async fn connect_machine_again(&self) {
