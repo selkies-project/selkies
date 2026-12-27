@@ -585,9 +585,26 @@ if [ "${WHERE}" = android ]; then
         for _ in $(seq 15); do
             got="$(adb shell "head -c 100 /sdcard/Download/$1" 2> /dev/null | tr -d '\r\0')"
             [ "${got}" != 'written by the application' ] || return 0
+            # As another program of the phone reads it: the path may show an older state of a file
+            # that was opened by its address
+            got="$(adb shell content read --uri "$(address "$1")" 2> /dev/null | head -c 100 | tr -d '\r\0')"
+            [ "${got}" != 'written by the application' ] || return 0
             sleep 2
         done
+        echo "$1 on the phone, by its path, by its address, and on the disk:"
+        adb shell ls -l "/sdcard/Download/$1" || true
+        adb shell content query --uri "$(address "$1")" --projection _size:date_modified:is_pending:owner_package_name || true
+        adb root > /dev/null 2>&1 || true
+        adb wait-for-device
+        adb shell ls -l "/data/media/0/Download/$1" || true
+        look "${OUT}/saved-$1"
         return 1
+    }
+    # The address of the phone's file $1
+    address() {
+        id="$(adb shell "content query --uri content://media/external/file --projection _id --where \"_display_name='$1'\"" |
+            sed -n 's/.*_id=\([0-9]*\).*/\1/p' | head -n 1)"
+        echo "content://media/external/file/${id}"
     }
     asks save --save --filename=report.txt
     look "${OUT}/picker-save"
