@@ -42,6 +42,14 @@
         Stop-Install "could not download ${what}: $($failed.Exception.Message) The releases are at $repo/releases"
     }
 
+    # By .NET: Get-FileHash is in a module, which Windows PowerShell does not find where it was started
+    # with the module path of PowerShell 7
+    function Get-Sha256([string]$path) {
+        $stream = [IO.File]::OpenRead($path)
+        try { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-', '') }
+        finally { $stream.Dispose() }
+    }
+
     # The lines of a release's SHA256SUMS, kept in memory, where no other program changes them
     function Get-Sums([string]$tag) {
         try { $list = Invoke-RestMethod "$repo/releases/download/$tag/SHA256SUMS" -UseBasicParsing }
@@ -156,7 +164,7 @@
         function Get-File([string]$as, [string]$from, [string]$sum) {
             try { Invoke-WebRequest $from -OutFile (Join-Path $folder $as) -UseBasicParsing }
             catch { Stop-Download $from $_ }
-            if ((Get-FileHash (Join-Path $folder $as) -Algorithm SHA256).Hash -ne $sum) { Stop-Install "$from is not the file it is known as" }
+            if ((Get-Sha256 (Join-Path $folder $as)) -ne $sum) { Stop-Install "$from is not the file it is known as" }
             $files[$as] = $sum
         }
         Get-File $file "$repo/releases/download/$version/$file" $sum
@@ -303,7 +311,7 @@ try {
 $code
 '@
             [IO.File]::WriteAllText((Join-Path $folder 'steps.ps1'), $steps)
-            $sum = (Get-FileHash (Join-Path $folder 'steps.ps1') -Algorithm SHA256).Hash
+            $sum = Get-Sha256 (Join-Path $folder 'steps.ps1')
 
             # The server's service runs as SYSTEM what is installed here, and any program of this
             # user can exchange a file in their folder while Windows asks. So the steps are copied to
