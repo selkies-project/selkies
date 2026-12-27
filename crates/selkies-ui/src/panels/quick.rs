@@ -9,7 +9,7 @@
 use super::{Make, session, stream};
 use crate::contract::{ConnectionStatus, DisplayMode, SessionRole, TransportKind, UiCommand};
 use crate::icons::ui as icon;
-use crate::state::{DOWNLOADS, ToastLevel, UPLOADS, UiState};
+use crate::state::{AGENTS_NOTICE, DOWNLOADS, ToastLevel, UPLOADS, UiState};
 use crate::tree::{Act, Node, Tone, What, Width, clean};
 
 /// The streams' switches as buttons.
@@ -337,6 +337,11 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
             node.children
                 .push(button.with_tone(Tone::Primary).sharing(100.0));
         }
+        if !notice.other.is_empty() {
+            let act = Act::Run(UiCommand::OtherPageNotice(notice.id.clone()));
+            let button = Node::button(format!("{id}:other"), clean(&notice.other), act);
+            node.children.push(button.sharing(100.0));
+        }
         if !notice.always.is_empty() {
             let act = Act::Run(UiCommand::AlwaysUsePageNotice(notice.id.clone()));
             // A switch shows its words whole, however long they are.
@@ -352,7 +357,11 @@ pub fn notices(state: &UiState) -> Vec<(&'static str, Node)> {
         }
         ("toast", node)
     }));
-    let over = out.len().saturating_sub(super::MOST_NOTICES);
+    let agents = |(_, node): &(&str, Node)| node.id.strip_prefix("notice:") == Some(AGENTS_NOTICE);
+    let standing = out.iter().position(agents).map(|at| out.remove(at));
+    let most = super::MOST_NOTICES - usize::from(standing.is_some());
+    let over = out.len().saturating_sub(most);
     out.drain(..over);
+    out.extend(standing);
     out
 }

@@ -18,14 +18,14 @@ use crate::front::{ActiveSession, FrontMode, SessionCommand, SessionUpdate, Wind
 use crate::vault::ClientVault;
 
 /// A session, and what its server is told.
-struct Desk {
-    front: FrontController,
-    told: mpsc::Receiver<SessionCommand>,
+pub struct Desk {
+    pub front: FrontController,
+    pub told: mpsc::Receiver<SessionCommand>,
     _dir: TempDirGuard,
 }
 
 impl Desk {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let dir = TempDirGuard::new(name);
         let vault = ClientVault::open(&dir.0).expect("a vault");
         let metrics = ViewportPreset::Desktop720p.metrics();

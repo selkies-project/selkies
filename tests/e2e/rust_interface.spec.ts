@@ -298,6 +298,28 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
         await sleep(5000);
         res.check('and goes by itself', await said.count() === 0);
 
+        // As a core tells of them (lib/agents.ts)
+        const tell = (state: string, names: string[]): Promise<unknown> => ev(page,
+            `window.postMessage(${JSON.stringify({ type: 'agents', state, names })}, location.origin)`);
+        const atWork = page.locator('.selkies-ui-words [data-id="notice:agents"]');
+        const agents = (): Promise<string> => atWork.textContent({ timeout: 5000 }).then((words) => words ?? '', () => '');
+        await tell('working', ['Helper']);
+        res.check('an agent at work is named over the picture', /Helper/.test(await agents()), await agents());
+        await press(page, 'notice:agents:use');
+        res.check('one press pauses it', await sent(page, 'agent,pause'));
+        await sleep(600);
+        res.check('and the notice stays until the server says so', await atWork.count() === 1);
+        await tell('paused', ['Helper']);
+        await until(async () => /paused/.test(await agents()));
+        await press(page, 'notice:agents:use');
+        res.check('one lets it go on', await sent(page, 'agent,resume'));
+        await tell('working', ['Helper']);
+        await until(async () => /Helper/.test(await agents()));
+        await press(page, 'notice:agents:other');
+        res.check('and one stops it', await sent(page, 'agent,stop'));
+        await tell('none', []);
+        res.check('it goes with the agent', await until(async () => await atWork.count() === 0));
+
         await page.keyboard.press('Control+Shift+KeyM');
         res.check('Ctrl+Shift+M opens it', await shows(page, 'close_dashboard'));
         await page.mouse.click(20, 20);

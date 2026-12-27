@@ -531,6 +531,8 @@ pub enum UiCommand {
     PageTool(String),
     /// Presses the button of one of the page's own notices, by its id.
     UsePageNotice(String),
+    /// Presses its other button.
+    OtherPageNotice(String),
     /// Turns on the switch of one that answers all later ones as well.
     AlwaysUsePageNotice(String),
     /// Takes one of them away.

@@ -264,6 +264,8 @@ export interface WasmPageNotice {
   message: string;
   /** What its button is called, or empty where it has none. */
   action: string;
+  /** What its other button is called, or empty where it has none. */
+  other: string;
   /** Whether the user can take it away. */
   closable: boolean;
 }

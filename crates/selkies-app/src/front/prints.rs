@@ -170,6 +170,7 @@ impl FrontController {
             action: words.t("sections.printing.openButton").to_owned(),
             always: always.to_owned(),
             closable: true,
+            ..PageNotice::default()
         });
         let notices = &mut self.ui.state.page_notices;
         let before = notices.iter().find(|notice| notice.id.starts_with(NOTICE));

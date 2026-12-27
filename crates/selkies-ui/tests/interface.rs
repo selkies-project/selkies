@@ -263,6 +263,36 @@ fn a_phone_can_give_the_session_files() {
 }
 
 #[test]
+fn the_agents_can_be_held_back_at_any_time() {
+    for look in LOOKS {
+        for preset in [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait] {
+            let mut ui = open(look, preset.metrics());
+            ui.state.dashboard_open = false;
+            ui.state.page_notices = vec![PageNotice {
+                id: "agents".to_owned(),
+                message: "An agent is at work: Helper".to_owned(),
+                action: "Pause".to_owned(),
+                other: "Stop".to_owned(),
+                ..PageNotice::default()
+            }];
+            for at in 0..8 {
+                ui.state
+                    .push_toast(ToastLevel::Info, format!("notice {at}"), 5_000);
+            }
+            ui.rebuild();
+            let _ = ui.tick(2_000, false);
+            assert!(ui.inspect().lints().is_empty(), "{look}");
+            let id = || "agents".to_owned();
+            // What else is said makes no room for itself there.
+            let paused = press(&mut ui, "notice:agents:use");
+            assert_eq!(paused, [UiCommand::UsePageNotice(id())], "{look}");
+            let stopped = press(&mut ui, "notice:agents:other");
+            assert_eq!(stopped, [UiCommand::OtherPageNotice(id())], "{look}");
+        }
+    }
+}
+
+#[test]
 fn the_chords_that_are_listed_are_those_the_device_has() {
     let listed = |browser: bool, capabilities: ClientCapabilities| {
         let mut ui = open(UiShellId::Tactile, ViewportPreset::Desktop1080p.metrics());

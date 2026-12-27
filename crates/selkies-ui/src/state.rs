@@ -1041,6 +1041,10 @@ pub struct TransportUse {
     pub mode: String,
 }
 
+/// What the notice of the agents at work is known by, on the page as in the client. Whoever is at the
+/// desktop can hold them back at any time, so it is on top of the others and never makes room.
+pub const AGENTS_NOTICE: &str = "agents";
+
 impl TransportUse {
     /// Whether the one that was picked is another than the server offers.
     #[must_use]
@@ -1061,6 +1065,8 @@ pub struct PageNotice {
     pub message: String,
     /// What its button is called, or empty where it has none.
     pub action: String,
+    /// What its other button is called, or empty where it has none.
+    pub other: String,
     /// What the switch says that also answers all later ones, or empty where it has none.
     pub always: String,
     /// Whether the user can take it away.

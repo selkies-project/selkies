@@ -70,10 +70,11 @@ use selkies_ui::rules::seamless_key;
 use selkies_ui::runtime::SelkiesUi;
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt, HomeAsk, Homes,
-    HubTab, HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk, MediaPlayerInfo,
-    ModalKind, Opening, RunningSessionCard, SavedHost, SealSkinAppCard, SealSkinAuthKind,
-    SealSkinWorkspace, StatsOverlayMode, TelemetrySample, ToastLevel, TransportUse, UiState,
+    AGENTS_NOTICE, AppEntry, AppJobInfo, AudioDeviceEntry, CertificateAsk, FileEntry, FilePrompt,
+    HomeAsk, Homes, HubTab, HubTransitionKind, LaunchProgress as UiLaunchProgress, LinkAsk,
+    MediaPlayerInfo, ModalKind, Opening, RunningSessionCard, SavedHost, SealSkinAppCard,
+    SealSkinAuthKind, SealSkinWorkspace, StatsOverlayMode, TelemetrySample, ToastLevel,
+    TransportUse, UiState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -121,6 +122,7 @@ use crate::vault::{
 };
 use prints::Said;
 
+mod agents;
 mod capture;
 mod coming;
 mod cover;
@@ -782,6 +784,8 @@ pub struct FrontController {
     saves: BTreeMap<String, PickedFile>,
     downloads: Underway,
     uploads: Underway,
+    /// Whether the agents are paused or stopped.
+    agents_held: bool,
 }
 
 impl std::fmt::Debug for FrontController {
@@ -1091,6 +1095,7 @@ impl FrontController {
             saves: BTreeMap::new(),
             downloads: Underway::new(),
             uploads: Underway::new(),
+            agents_held: false,
         };
         if !front.vault.keeps() {
             let words = front.ui.state.translator().t("client.notKept").to_owned();
@@ -2015,6 +2020,7 @@ impl FrontController {
         self.ui.state.say_lost(false);
         self.drop_offers();
         self.end_downloads();
+        self.end_agents();
         self.ui.state.snapshot.input_ownership = InputOwnership::Hub;
         self.ui.state.dashboard_open = false;
         self.ui.state.recording.active = false;
@@ -2355,6 +2361,9 @@ impl FrontController {
                 }
             }
             UiCommand::PageTool(id) => self.use_tool(&id),
+            UiCommand::UsePageNotice(id) if id == AGENTS_NOTICE => self.control_agents(false),
+            UiCommand::OtherPageNotice(id) if id == AGENTS_NOTICE => self.control_agents(true),
+            UiCommand::OtherPageNotice(_) => {}
             UiCommand::UsePageNotice(id) => self.answer_print_notice(&id, "open"),
             UiCommand::AlwaysUsePageNotice(id) => self.answer_print_notice(&id, "always"),
             UiCommand::ClosePageNotice(id) => self.answer_print_notice(&id, "later"),
@@ -2794,6 +2803,7 @@ impl FrontController {
             }
             "stream_info" => self.hear_stream_info(message),
             "display_settings" => self.hear_display_settings(message),
+            "agents" => self.hear_agents(message),
             "clipboard_files" => self.offer_copied_files(copied::copied(message)),
             "media_player" => {
                 self.ui.state.media_player = player_of(message);
