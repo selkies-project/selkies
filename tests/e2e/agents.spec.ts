@@ -98,6 +98,7 @@ interface Round { mode: 'websockets' | 'webrtc'; wayland: boolean }
 async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Round): Promise<void> {
     const dir = mkdtempSync(join(tmpdir(), 'selkies-agents-'));
     const typed = join(dir, 'typed');
+    let program = 0;
     try {
         const { url } = await host.start({
             label: tag, mode, wayland,
@@ -117,7 +118,8 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
             const looker = await letIn('Looker', false, true);
             const agent = new Agent(`${api}/mcp?screenshots=1`, helper.token);
             const watcher = new Agent(`${api}/mcp?screenshots=0`, looker.token);
-            const started = await agent.call('shell', { command: `xterm -T Notes -e sh -c 'cat > ${typed}' >/dev/null 2>&1 &` });
+            const started = await agent.call('shell', { command: `xterm -T Notes -e sh -c 'cat > ${typed}' >/dev/null 2>&1 & echo $!` });
+            program = Number(/^\d+$/m.exec(started.text)?.[0] ?? 0);
             res.check(`[${tag}] an agent starts a program`, !started.failed, started);
             let seen = await agent.call('look');
             for (let i = 0; i < 40 && !seen.text.includes('Notes'); i++) {
@@ -192,6 +194,8 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland }: Ro
         }
     } finally {
         await host.stop();
+        // What an agent leaves in the background outlives the server; on the display it would cover the next suite's picture
+        if (program) try { process.kill(program); } catch { /* it ended with its display */ }
         rmSync(dir, { recursive: true, force: true });
     }
 }
