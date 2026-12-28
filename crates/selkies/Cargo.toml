@@ -148,6 +148,7 @@ windows = { version = '0.62', features = [
     'Win32_Graphics_Gdi',
     'Win32_Graphics_Printing',
     'Win32_NetworkManagement_WindowsFirewall',
+    'Win32_Networking_NetworkListManager',
     'Win32_Networking_WinSock',
     'Win32_Security',
     'Win32_Storage_FileSystem',

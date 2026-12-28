@@ -12,7 +12,9 @@
 //! user's answer to a question that may be behind another window, or was answered with Cancel.
 //!
 //! The rules are read as Windows applies them: one that refuses goes before one that lets in, and
-//! without either the network's default stands. A firewall of another maker is not seen.
+//! without either the network's default stands. A firewall of another maker is not seen. Only the
+//! networks count that Windows shows its user: the firewall also has a public one for the switch of
+//! virtual machines and containers, which nobody can set to private and no other computer is in.
 
 use std::path::Path;
 use std::time::Duration;
@@ -23,9 +25,13 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
     NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN,
     NetFwPolicy2,
 };
+use windows::Win32::Networking::NetworkListManager::{
+    INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED,
+    NLM_NETWORK_CATEGORY_PRIVATE, NetworkListManager,
+};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    IDispatch,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize, IDispatch,
 };
 use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Variant::VARIANT;
@@ -178,14 +184,52 @@ fn rule_for(rule: &INetFwRule, program: &str) -> windows::core::Result<Option<Ru
     }
 }
 
+/// The kinds of the networks this computer is in, as Windows shows them, each by its bit in the profiles
+/// of a rule. COM is started on this thread.
+fn shown() -> windows::core::Result<i32> {
+    let mut kinds = 0;
+    // SAFETY: every interface is this function's, and the list writes no more than the one it is given.
+    unsafe {
+        let manager: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)?;
+        let networks = manager.GetNetworks(NLM_ENUM_NETWORK_CONNECTED)?;
+        loop {
+            let mut next = [None];
+            let mut count = 0;
+            if networks.Next(&mut next, Some(&mut count)).is_err() || count == 0 {
+                return Ok(kinds);
+            }
+            let Some(network) = next[0].take() else {
+                return Ok(kinds);
+            };
+            kinds |= match network.GetCategory()? {
+                NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED => NET_FW_PROFILE2_DOMAIN,
+                NLM_NETWORK_CATEGORY_PRIVATE => NET_FW_PROFILE2_PRIVATE,
+                _ => NET_FW_PROFILE2_PUBLIC,
+            }
+            .0;
+        }
+    }
+}
+
+/// The kinds of `current`, which the firewall guards by now, that count: those `shown`, or all where
+/// Windows shows none.
+fn counted(current: i32, shown: i32) -> i32 {
+    if shown == 0 { current } else { current & shown }
+}
+
 /// Why other computers reach none or not all of `ports`, a sentence for each port and network; empty
-/// where they may, and `None` while this computer is in no network.
+/// where they may, and `None` while this computer is in no network, or the firewall has not followed a
+/// change of one yet.
 fn look(ports: &[u16], program: &Path) -> windows::core::Result<Option<Vec<String>>> {
     let _com = Com::start()?;
     // SAFETY: COM is started on this thread, and every interface goes before it ends.
     unsafe {
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
-        let current = policy.CurrentProfileTypes()?;
+        let shown = shown().unwrap_or_else(|error| {
+            log::debug!(target: "server", "Windows' networks could not be listed: {error}");
+            0
+        });
+        let current = counted(policy.CurrentProfileTypes()?, shown);
         let is = VARIANT_BOOL::as_bool;
         let mut networks = Vec::new();
         for profile in [
@@ -325,6 +369,22 @@ mod tests {
     }
 
     #[test]
+    fn a_network_that_windows_does_not_show_counts_for_nothing() {
+        let (private, public) = (NET_FW_PROFILE2_PRIVATE.0, NET_FW_PROFILE2_PUBLIC.0);
+        assert_eq!(counted(private | public, private), private);
+        assert_eq!(
+            counted(private | public, private | public),
+            private | public
+        );
+        assert_eq!(
+            counted(public, private),
+            0,
+            "the firewall has yet to follow"
+        );
+        assert_eq!(counted(public, 0), public);
+    }
+
+    #[test]
     fn what_refuses_goes_before_what_lets_in() {
         let all = i32::MAX;
         let cancelled = [rule(true, all, "*"), rule(false, all, "*")];
@@ -374,6 +434,10 @@ mod tests {
     #[test]
     fn the_rules_of_this_windows_are_read() {
         let begun = std::time::Instant::now();
+        {
+            let _com = Com::start().unwrap();
+            println!("the kinds of the networks shown: {:?}", shown());
+        }
         match look(&[8080], &std::env::current_exe().unwrap()) {
             Ok(found) => println!("{found:?}, read in {:?}", begun.elapsed()),
             Err(error) => println!("skipped: no firewall to read: {error}"),
