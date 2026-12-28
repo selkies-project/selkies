@@ -295,6 +295,22 @@ fn the_camera_is_closed_in_the_hub_and_comes_back_with_the_session() {
 }
 
 #[test]
+fn a_connection_that_is_found_again_brings_nobody_back_from_the_hub() {
+    let mut stage = Stage::new();
+    stage.flip(true);
+    stage.camera(true);
+    stage.front.return_to_hub();
+    stage.camera(false);
+    for status in [ConnectionStatus::Reconnecting, ConnectionStatus::Connected] {
+        stage.hears(SessionUpdate::ConnectionChanged(status));
+    }
+    assert_eq!(stage.front.mode, FrontMode::Hub);
+    stage.never_opened_again();
+    stage.front.resume_active_session();
+    stage.camera(true);
+}
+
+#[test]
 fn the_camera_stays_open_while_the_connection_is_found_again() {
     let mut stage = Stage::new();
     stage.flip(true);

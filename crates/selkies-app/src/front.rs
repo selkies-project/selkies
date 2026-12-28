@@ -3971,7 +3971,10 @@ impl FrontController {
                     ConnectionStatus::Connected => {
                         self.met_anew();
                         self.seamless.lost = None;
-                        self.mode = FrontMode::Streaming;
+                        // One behind the hub stays there, its camera closed.
+                        if self.mode != FrontMode::Hub {
+                            self.mode = FrontMode::Streaming;
+                        }
                     }
                     ConnectionStatus::Disconnected => self.disconnect(),
                     // Where the session is gone already, it was said why.
