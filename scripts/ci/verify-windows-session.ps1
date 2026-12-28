@@ -421,6 +421,10 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
         }
         "ok: the desktop is in the client's picture: $(($seen.Values.Line | Sort-Object) -join '; ')"
         $script:streams = $true
+        # The second session is 768 high, and its taskbar is at the bottom. The client opens maximized
+        # on a screen this small, above the taskbar, before it goes full screen
+        $low = [Math]::Min($seen.blue.Bottom, $seen.yellow.Bottom)
+        Assert ($low -ge 752) "full screen, the picture reaches the bottom of the screen: $low of 768"
     }
     if ($streams) {
         Invoke-Part 'A click and keys arrive' {

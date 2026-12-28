@@ -21,8 +21,9 @@ use windows_sys::Win32::Foundation::{
     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    GetMonitorInfoW, IntersectRect, MonitorFromRect, MonitorFromWindow, RedrawWindow,
+    ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT,
+    SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -1177,7 +1178,24 @@ unsafe fn public_window_callback_inner(
                 // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/2549
                 let monitor = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) };
                 if let Ok(monitor_info) = monitor::get_monitor_info(monitor) {
-                    params.rgrc[0] = monitor_info.monitorInfo.rcWork;
+                    let monitor_info = monitor_info.monitorInfo;
+                    // Selkies: a window that goes full screen stays maximized, and is to cover the
+                    // taskbar as well. Until it has the monitor's size, what lies outside is cut off
+                    if window_flags.intersects(
+                        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                            | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+                    ) {
+                        let window_rect = params.rgrc[0];
+                        unsafe {
+                            IntersectRect(
+                                &mut params.rgrc[0],
+                                &window_rect,
+                                &monitor_info.rcMonitor,
+                            )
+                        };
+                    } else {
+                        params.rgrc[0] = monitor_info.rcWork;
+                    }
                 }
             } else if window_flags.contains(WindowFlags::MARKER_UNDECORATED_SHADOW) {
                 // Extend the client area to cover the whole non-client area.
