@@ -151,6 +151,19 @@ Assert ([bool](Select-String -Quiet -SimpleMatch 'the Event Viewer has the reaso
 sc.exe delete Selkies | Out-Null
 Assert-Gone
 
+# A file where the folder has to be, in place of a full disk
+Set-Content $setup 'x'
+Invoke-Part {
+    try {
+        Invoke-Installer "/i `"$first`""
+        Assert ([bool](Select-String -Quiet -SimpleMatch 'could not keep a copy of itself' $log)) 'an installer that cannot keep itself is told, and Selkies is installed'
+        $from = Get-Source
+        Assert ($from -eq $first) "Windows still has the file that was opened: $from"
+    } finally { Start-Process msiexec.exe "/x `"$first`" /qn" -Wait }
+}
+Remove-Item -Recurse $setup -ErrorAction Ignore
+Assert-Gone
+
 Invoke-Installer "/i `"$first`""
 $listed = Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Selkies'
 Assert ($null -ne $listed -and $listed.NoModify -ne 1) "Windows' settings offer to change the choices"

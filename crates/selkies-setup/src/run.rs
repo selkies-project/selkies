@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use windows::Win32::Foundation::{ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::{
     DuplicateTokenEx, RevertToSelf, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
     TOKEN_IMPERSONATE, TOKEN_QUERY, TokenPrimary,
@@ -23,13 +23,17 @@ use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWi
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentThread,
     GetExitCodeProcess, INFINITE, OpenThreadToken, PROCESS_INFORMATION, STARTUPINFOW,
-    SetThreadToken, WaitForSingleObject,
+    SetThreadToken, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// What went wrong, for the installer's log.
 pub type Done = Result<(), String>;
+
+/// How long a program of the user's may take, in milliseconds. Its user can halt it, and Windows
+/// carries out no other installation until this one ends.
+const PATIENCE: u32 = 120_000;
 
 /// The folder of the machine's programs.
 pub fn programs() -> Result<PathBuf, String> {
@@ -69,26 +73,51 @@ fn ended(program: &Path, code: Option<u32>) -> Done {
     match code {
         Some(0) => Ok(()),
         Some(code) => Err(format!("{} ended with {code}", program.display())),
-        None => Err(format!("{} did not end", program.display())),
+        None => Err(format!("{} did not end in time", program.display())),
+    }
+}
+
+/// The exit code of `process`, or `None` where it runs on after `limit` milliseconds, which ends it.
+fn wait(process: HANDLE, limit: u32) -> windows::core::Result<Option<u32>> {
+    let mut code = 0;
+    // SAFETY: the caller has the handle open, and the number is this function's.
+    unsafe {
+        match WaitForSingleObject(process, limit) {
+            WAIT_OBJECT_0 => {
+                GetExitCodeProcess(process, &mut code)?;
+                Ok(Some(code))
+            }
+            WAIT_TIMEOUT => {
+                TerminateProcess(process, 1)?;
+                Ok(None)
+            }
+            _ => Err(windows::core::Error::from_thread()),
+        }
     }
 }
 
 /// Run `program` as the installer itself, and wait for it to end well.
 pub fn run(program: &Path, arguments: &[&str]) -> Done {
-    let status = Command::new(program)
+    run_within(program, arguments, INFINITE)
+}
+
+fn run_within(program: &Path, arguments: &[&str], limit: u32) -> Done {
+    let started = Command::new(program)
         .args(arguments)
         .current_dir(system()?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW.0)
-        .status()
+        .spawn()
         .map_err(|error| format!("{} did not start: {error}", program.display()))?;
-    ended(program, status.code().map(i32::cast_unsigned))
+    let code = wait(HANDLE(started.as_raw_handle()), limit)
+        .map_err(|error| format!("{}: {error}", program.display()))?;
+    ended(program, code)
 }
 
 /// Run `program`, whose arguments are single words, as the user this thread speaks for, and wait for
-/// it to end well. Without one the process is the user's already.
+/// it to end well, two minutes at most. Without one the process is the user's already.
 pub fn run_as_user(program: &Path, arguments: &[&str]) -> Done {
     let mut spoken = HANDLE::default();
     // SAFETY: the token is this function's.
@@ -105,10 +134,12 @@ pub fn run_as_user(program: &Path, arguments: &[&str]) -> Done {
             // SAFETY: the call gave this handle, which nothing else has.
             let spoken = unsafe { OwnedHandle::from_raw_handle(spoken.0) };
             let code = start_as(&spoken, program, arguments)
-                .map_err(|error| format!("{} did not start: {error}", program.display()))?;
+                .map_err(|error| format!("{} as the user: {error}", program.display()))?;
             ended(program, code)
         }
-        Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => run(program, arguments),
+        Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => {
+            run_within(program, arguments, PATIENCE)
+        }
         Err(error) => Err(format!("no token of the user: {error}")),
     }
 }
@@ -170,15 +201,13 @@ fn start_as(
         });
         let again = SetThreadToken(None, Some(user));
         let _ = DestroyEnvironmentBlock(block);
-        made?;
-        let process = OwnedHandle::from_raw_handle(started.hProcess.0);
-        drop(OwnedHandle::from_raw_handle(started.hThread.0));
-        let process = HANDLE(process.as_raw_handle());
-        let mut code = 0;
-        let ended = WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0;
-        GetExitCodeProcess(process, &mut code)?;
+        let process = made.map(|()| {
+            drop(OwnedHandle::from_raw_handle(started.hThread.0));
+            OwnedHandle::from_raw_handle(started.hProcess.0)
+        });
+        // First: a thread that is still the installer's is worse than a program that did not start
         again?;
-        Ok(ended.then_some(code))
+        wait(HANDLE(process?.as_raw_handle()), PATIENCE)
     }
 }
 
@@ -196,6 +225,15 @@ mod tests {
         assert!(failed.ends_with("cmd.exe ended with 3"), "{failed}");
         let missing = run(Path::new(r"C:\no such folder\none.exe"), &[]).expect_err("none");
         assert!(missing.contains("did not start"), "{missing}");
+    }
+
+    #[test]
+    fn a_program_that_does_not_end_is_ended() {
+        let ping = system().expect("a system folder").join("ping.exe");
+        let begun = std::time::Instant::now();
+        let failed = run_within(&ping, &["-n", "30", "127.0.0.1"], 500).expect_err("it runs on");
+        assert!(failed.ends_with("ping.exe did not end in time"), "{failed}");
+        assert!(begun.elapsed().as_secs() < 15);
     }
 
     #[test]

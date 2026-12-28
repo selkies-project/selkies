@@ -56,7 +56,7 @@ On some computers with Windows 11 **Smart App Control** blocks the installer, wh
 
 ### By hand
 
-Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. Once Selkies is installed you can delete the file: the installer keeps a copy of itself. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
+Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. Once Selkies is installed you can delete the file: the installer keeps a copy of itself, and says so where it could not. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
 
 The installer is not signed yet, so you are asked more than once:
 

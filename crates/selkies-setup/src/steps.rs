@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_INSTALL_FAILURE, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
-    INSTALLMESSAGE, INSTALLMESSAGE_ERROR, INSTALLMESSAGE_INFO, MSIHANDLE, MsiCloseHandle,
-    MsiCreateRecord, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetInteger, MsiRecordSetStringW,
+    INSTALLMESSAGE, INSTALLMESSAGE_ERROR, INSTALLMESSAGE_INFO, INSTALLMESSAGE_WARNING, MSIHANDLE,
+    MsiCloseHandle, MsiCreateRecord, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetInteger,
+    MsiRecordSetStringW,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
@@ -23,8 +24,9 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use crate::keep::{folder, keep};
 use crate::run::{Done, programs, run, run_as_user, system};
 
-/// The error of the installer's own that `infra/windows/msi.sh` gives its text.
+/// The errors of the installer's own that `infra/windows/msi.sh` gives their texts.
 const UNFINISHED: i32 = 25001;
+const NOT_KEPT: i32 = 25002;
 /// `SERVICE_START` and `DELETE`, the one right each step asks for.
 const START: u32 = 0x10;
 const DELETE: u32 = 0x1_0000;
@@ -33,8 +35,8 @@ const SERVED: &str = "Selkies";
 const PUBLIC: &str = "Selkies in public networks";
 const REFUSED: &str = "Selkies from other computers";
 
-/// Write to the installer's log, and with [`INSTALLMESSAGE_ERROR`] tell the user, whose text is the
-/// one of the error `number`.
+/// Write to the installer's log, and with [`INSTALLMESSAGE_ERROR`] or [`INSTALLMESSAGE_WARNING`] tell
+/// the user, whose text is the one of the error `number`.
 fn say(install: MSIHANDLE, kind: INSTALLMESSAGE, number: Option<i32>, words: [&str; 2]) {
     // SAFETY: the record is this function's, and the strings outlive the calls.
     unsafe {
@@ -247,13 +249,22 @@ pub extern "system" fn RemovePads(install: MSIHANDLE) -> u32 {
     end(install, "RemovePads", false, itself(&["pads", "uninstall"]))
 }
 
-/// Keep the installer that is running, handed as its product's code and the path of the package.
+/// Keep the installer that is running, handed as its product's code and the path of the package. Where
+/// that fails the user is told that Windows needs the file they opened.
 #[unsafe(no_mangle)]
 pub extern "system" fn KeepSetup(install: MSIHANDLE) -> u32 {
     let done = handed(install).and_then(|handed| {
         let (code, package) = handed.split_once('|').ok_or("no installer to keep")?;
         keep(code, Path::new(package))
     });
+    if let Err(error) = &done {
+        say(
+            install,
+            INSTALLMESSAGE_WARNING,
+            Some(NOT_KEPT),
+            ["KeepSetup", error],
+        );
+    }
     end(install, "KeepSetup", false, done)
 }
 

@@ -74,7 +74,11 @@ pub fn keep(code: &str, package: &Path) -> Done {
     };
     std::fs::create_dir_all(&own).map_err(io(&own))?;
     let file = own.join(&name);
-    std::fs::copy(package, &file).map_err(io(&file))?;
+    if let Err(error) = std::fs::copy(package, &file) {
+        // No half of one, as a full disk leaves it
+        let _ = std::fs::remove_dir_all(&own);
+        return Err(io(&file)(error));
+    }
 
     let told = |error| format!("the sources of the product: {error}");
     let nets = sources.create("Net").map_err(told)?;
