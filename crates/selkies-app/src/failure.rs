@@ -57,12 +57,24 @@ impl Unopened {
     /// The sentence in the user's language.
     #[must_use]
     pub fn words(&self, translator: Translator) -> String {
+        let address = in_short(&self.address);
         let vars = [
-            ("address", self.address.as_str()),
+            ("address", address.as_str()),
             ("reason", self.reason.as_str()),
         ];
         translator.t_fmt(self.says, &vars)
     }
+}
+
+/// An address that leaves room for the reason after it in a notice: a long one loses its middle, as its
+/// start and its end tell it from another.
+fn in_short(address: &str) -> String {
+    let letters: Vec<char> = address.chars().collect();
+    if letters.len() <= 64 {
+        return address.to_owned();
+    }
+    let (start, end) = (&letters[..31], &letters[letters.len() - 32..]);
+    start.iter().chain(['\u{2026}'].iter()).chain(end).collect()
 }
 
 /// Whether the user gave no password, a user name alone included, as `--username` does.
@@ -150,5 +162,25 @@ mod tests {
         let refused = ClientCoreError::Auth("401".to_owned());
         let says = Unopened::new(&refused, PLACE, &name_alone).says;
         assert_eq!(says, "failure.needsLogin");
+    }
+
+    #[test]
+    fn a_long_address_leaves_the_reason_its_room() {
+        let address = format!("https://{}example.org:3001", "department.".repeat(12));
+        let failure = Unopened {
+            says: "failure.name",
+            address: address.clone(),
+            reason: String::new(),
+            wants_login: false,
+        };
+        for locale in Locale::ALL {
+            let words = failure.words(Translator::new(locale));
+            assert!(!words.contains(&address) && words.contains("example.org:3001"));
+            assert!(words.chars().count() <= 170, "{locale:?}: {words}");
+        }
+        assert_eq!(
+            in_short("https://desk.example.org"),
+            "https://desk.example.org"
+        );
     }
 }
