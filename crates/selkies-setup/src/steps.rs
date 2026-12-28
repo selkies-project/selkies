@@ -22,7 +22,8 @@ use windows::Win32::System::Services::{
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::keep::{folder, keep};
-use crate::run::{Done, programs, run, run_as_user, system};
+use crate::links::drop_links;
+use crate::run::{Done, menu, programs, run, run_as_user, system};
 
 /// The errors of the installer's own that `infra/windows/msi.sh` gives their texts.
 const UNFINISHED: i32 = 25001;
@@ -278,4 +279,17 @@ pub extern "system" fn RemoveSetup(install: MSIHANDLE) -> u32 {
         _ => Ok(()),
     });
     end(install, "RemoveSetup", false, done)
+}
+
+/// Remove the links of an installation that broke off, where Windows Installer did not find them.
+#[unsafe(no_mangle)]
+pub extern "system" fn UndoLinks(install: MSIHANDLE) -> u32 {
+    let done = menu().and_then(|menu| drop_links(&menu, &selkies()?));
+    if let Ok(names) = &done
+        && !names.is_empty()
+    {
+        let removed = format!("removed {}", names.join(", "));
+        say(install, INSTALLMESSAGE_INFO, None, ["UndoLinks", &removed]);
+    }
+    end(install, "UndoLinks", false, done.map(drop))
 }

@@ -5,9 +5,10 @@
  */
 
 //! The steps of the Windows installer (`infra/windows/selkies.wxs`) that its tables have no word for:
-//! the firewall's rules, and what `selkies.exe` does itself for its service, its printer, its driver,
-//! and its user, and the copy of the installer that Windows repairs from. `infra/windows/build.sh` makes the library, `msi.sh` puts it into the installer, and
-//! Windows Installer calls a function of it for each step, as SYSTEM but for `ForgetUser`.
+//! the firewall's rules, what `selkies.exe` does itself for its service, its printer, its driver, and
+//! its user, the copy of the installer that Windows repairs from, and links that are left behind.
+//! `infra/windows/build.sh` makes the library, `msi.sh` puts it into the installer, and Windows
+//! Installer calls a function of it for each step, as SYSTEM but for `ForgetUser`.
 //!
 //! A program runs without a console window, so nothing of SYSTEM's stands on the user's desktop, and
 //! with its arguments as they are, past no shell. Whatever it runs is named by its full path, in the
@@ -18,6 +19,8 @@
 
 #[cfg(windows)]
 mod keep;
+#[cfg(windows)]
+mod links;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]

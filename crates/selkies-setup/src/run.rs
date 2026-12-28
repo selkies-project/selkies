@@ -25,8 +25,10 @@ use windows::Win32::System::Threading::{
     GetExitCodeProcess, INFINITE, OpenThreadToken, PROCESS_INFORMATION, STARTUPINFOW,
     SetThreadToken, TerminateProcess, WaitForSingleObject,
 };
-use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
 /// What went wrong, for the installer's log.
 pub type Done = Result<(), String>;
@@ -37,9 +39,18 @@ const PATIENCE: u32 = 120_000;
 
 /// The folder of the machine's programs.
 pub fn programs() -> Result<PathBuf, String> {
+    known(&FOLDERID_ProgramFiles)
+}
+
+/// The programs in the Start menu of all users.
+pub fn menu() -> Result<PathBuf, String> {
+    known(&FOLDERID_CommonPrograms)
+}
+
+fn known(folder: &GUID) -> Result<PathBuf, String> {
     // SAFETY: the name is the callee's allocation, read and freed here.
     unsafe {
-        let name = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)
+        let name = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None)
             .map_err(|error| format!("no folder of the programs: {error}"))?;
         let folder = PathBuf::from(std::ffi::OsString::from_wide(name.as_wide()));
         CoTaskMemFree(Some(name.0.cast()));

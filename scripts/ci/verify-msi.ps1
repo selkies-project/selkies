@@ -8,8 +8,9 @@
 # firewall rule, and is removed; puts them in with both, repairs them, is
 # upgraded with the arguments of the service kept, and is removed with nothing
 # left behind but the user's own files. The programs state one product, version,
-# and publisher. Then it takes the place of pre-releases that are out. Last, the
-# one line of the docs (scripts/install.ps1) installs it.
+# and publisher. It breaks off at two places, which leaves things as they were,
+# and takes the place of pre-releases that are out. Last, the one line of the
+# docs (scripts/install.ps1) installs it.
 #
 # Usage: verify-msi.ps1 <folder of the program and the installer> <folder of the later installers>
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
@@ -416,17 +417,24 @@ Assert (@(Get-NetFirewallRule -DisplayName selkies.exe -ErrorAction SilentlyCont
 Assert (-not (Test-Path "$kept\password.txt")) 'the password is gone'
 Assert (Test-Path "$kept\rtc.json") "the user's own file stays"
 
-# An installer whose last step fails where it is told to, after which Windows Installer rolls back
-Invoke-Part {
-    $breaks = Join-Path ([IO.Path]::GetTempPath()) 'selkies-breaks.msi'
-    Copy-Item $first $breaks -Force
+# A copy of the installer $from that fails where it is told to, after which Windows Installer rolls back:
+# with BREAKS=1 as its last step, with BREAKSEARLY=1 once the links in the Start menu are made
+function New-Breaking([string]$from, [string]$name) {
+    $breaks = Join-Path ([IO.Path]::GetTempPath()) $name
+    Copy-Item $from $breaks -Force
     pwsh -NoProfile -Command {
         $tables = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($args[0], 1)
-        $tables.OpenView('INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''BreakOff'', 3122, ''BreakWith'', ''/d /c exit 1'')').Execute()
         $tables.OpenView("INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('BreakWith', '$env:windir\System32\cmd.exe')").Execute()
-        $tables.OpenView('INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (''BreakOff'', ''BREAKS'', 6450)').Execute()
+        foreach ($step in @('BreakOff', 'BREAKS', 6450), @('BreakEarly', 'BREAKSEARLY', 4501)) {
+            $tables.OpenView("INSERT INTO ``CustomAction`` (``Action``, ``Type``, ``Source``, ``Target``) VALUES ('$($step[0])', 3122, 'BreakWith', '/d /c exit 1')").Execute()
+            $tables.OpenView("INSERT INTO ``InstallExecuteSequence`` (``Action``, ``Condition``, ``Sequence``) VALUES ('$($step[0])', '$($step[1])', $($step[2]))").Execute()
+        }
         $tables.Commit()
     } -args $breaks
+    $breaks
+}
+Invoke-Part {
+    $breaks = New-Breaking $first 'selkies-breaks.msi'
     function Get-Kept {
         $rules = Get-Rules | ForEach-Object { "$($_.DisplayName) from $(($_ | Get-NetFirewallAddressFilter).RemoteAddress)" } | Sort-Object
         ((sc.exe qfailure Selkies) + (sc.exe qprivs Selkies) + $rules | ForEach-Object Trim | Where-Object { $_ }) -join ', '
@@ -446,6 +454,28 @@ Invoke-Part {
         # By its top feature again, with the rules there
         Invoke-Installer "/i `"$breaks`" REMOVE=Selkies"
     } finally { Start-Process msiexec.exe "/x `"$breaks`" /qn" -Wait }
+    Assert-Gone
+}
+
+# Between the links in the Start menu and the first registry value Windows Installer leaves the links
+Invoke-Part {
+    $breaks = New-Breaking $first 'selkies-breaks.msi'
+    $later = New-Breaking $second 'selkies-breaks-later.msi'
+    function Assert-Broken([string]$words) {
+        Invoke-Installer "$words BREAKSEARLY=1" 1603
+        Assert (@(Select-String 'ShortcutCreate\(.*Selkies (server|password)' $log).Count -ge 2) 'it broke off after both links were made'
+    }
+    try {
+        Assert-Broken "/i `"$breaks`""
+        if (-not (Select-String -Quiet -SimpleMatch 'Step UndoLinks: removed ' $log)) { Write-Host '::warning::this Windows left no links, so the step that takes them had nothing to do' }
+        Assert-Gone
+        Invoke-Installer "/i `"$breaks`""
+        foreach ($words in "/i `"$breaks`" REINSTALL=ALL REINSTALLMODE=ecmus", "/i `"$later`"") {
+            Assert-Broken $words
+            foreach ($shortcut in $shortcuts) { Assert (Test-Path $shortcut) "$shortcut of the one before is there" }
+            Assert-Fields "$folder\selkies.exe"
+        }
+    } finally { foreach ($msi in $breaks, $later) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait } }
     Assert-Gone
 }
 
