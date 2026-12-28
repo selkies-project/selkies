@@ -20,8 +20,10 @@ Two processes run on the host for each virtual machine:
 
 They are apart because whoever holds QEMU's control socket (QMP) controls that
 QEMU, which runs as root on Proxmox, and whoever holds libvirt's socket on
-TrueNAS controls every virtual machine there. Both processes stay up while the
-machine is off, and an open page returns by itself when it starts again.
+TrueNAS controls every virtual machine there. For the same reason each machine
+has a user and a password of its own here: processes of one user reach each
+other. Both processes stay up while the machine is off, and an open page returns
+by itself when it starts again.
 
 The relay is a guard for the host and its other machines, not for the machine
 itself. Whoever takes over Selkies' process has what the page gives its user: the
@@ -70,12 +72,12 @@ it takes for the sound.
 **3. Add the user, the relay, and a password:**
 
 ```bash
-useradd --system --user-group --no-create-home --shell /usr/sbin/nologin selkies-vm
+useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "selkies-vm-$VMID"
 VERSION=$(selkies --version | awk 'NR == 1 {print $2}')
 curl -fsSL -o /usr/local/lib/qmp-relay.py \
   "https://raw.githubusercontent.com/selkies-project/selkies/$VERSION/infra/qemu/qmp-relay.py"
 install -d -m 700 /etc/selkies-vm
-(umask 077; tr -dc A-Za-z0-9 < /dev/urandom | head -c 40 > /etc/selkies-vm/password)
+(umask 077; tr -dc A-Za-z0-9 < /dev/urandom | head -c 40 > "/etc/selkies-vm/$VMID.password")
 ```
 
 **4. Add the two services**, which serve any number of machines. The relay, as
@@ -86,7 +88,7 @@ install -d -m 700 /etc/selkies-vm
 Description=QMP relay for the Selkies console of VM %i
 
 [Service]
-ExecStart=/usr/bin/python3 -I /usr/local/lib/qmp-relay.py /run/selkies-relay-%i/vm.sock qmp:/run/qemu-server/%i-selkies.qmp selkies-vm
+ExecStart=/usr/bin/python3 -I /usr/local/lib/qmp-relay.py /run/selkies-relay-%i/vm.sock qmp:/run/qemu-server/%i-selkies.qmp selkies-vm-%i
 RuntimeDirectory=selkies-relay-%i
 Restart=always
 RestartSec=2
@@ -112,11 +114,11 @@ Wants=selkies-relay@%i.service
 After=selkies-relay@%i.service
 
 [Service]
-User=selkies-vm
+User=selkies-vm-%i
 StateDirectory=selkies-vm/%i
 RuntimeDirectory=selkies-vm-%i
 RuntimeDirectoryMode=0700
-LoadCredential=password:/etc/selkies-vm/password
+LoadCredential=password:/etc/selkies-vm/%i.password
 Environment=HOME=%S/selkies-vm/%i XDG_RUNTIME_DIR=%t/selkies-vm-%i
 Environment=SELKIES_PUBLIC=true SELKIES_HTTPS_PORT=8443
 Environment=SELKIES_HTTPS_CERT=%S/selkies-vm/%i/tls.pem SELKIES_HTTPS_KEY=%S/selkies-vm/%i/tls.key
@@ -143,8 +145,8 @@ systemctl enable --now selkies-relay@100 selkies-vm@100
 ```
 
 The console is at `https://HOST:8443`, for the user `admin` with the password in
-`/etc/selkies-vm/password`. Each further machine needs a port of its own, in
-`/etc/selkies-vm/VMID.env`:
+`/etc/selkies-vm/100.password`. For each further machine, repeat steps 1, 3, and 5
+with its number, and give it a port of its own, in `/etc/selkies-vm/VMID.env`:
 
 ```ini
 SELKIES_HTTPS_PORT=8444
@@ -249,7 +251,10 @@ in the file. Docker starts both again with TrueNAS.
 
 - `pid: host` lets QEMU see who connects to its display. Without it the sign-in
   to the display fails.
-- For another machine, use a folder, UUID, and port of its own.
+- For another machine, use a folder, UUID, password, and port of its own. Also
+  write another number in place of `64802`, and another name in the `image`
+  lines: with the same number, whoever takes over the Selkies of one machine
+  reaches the other through `pid: host`.
 
 ## Good to know
 
@@ -358,7 +363,7 @@ in place of `demo`:
 Description=Desktop size of VM %i for Selkies
 
 [Service]
-ExecStart=/usr/bin/python3 -I /usr/local/lib/guest-size.py /run/selkies-size-%i/fifo %i demo 1920x1200 selkies-vm
+ExecStart=/usr/bin/python3 -I /usr/local/lib/guest-size.py /run/selkies-size-%i/fifo %i demo 1920x1200 selkies-vm-%i
 RuntimeDirectory=selkies-size-%i
 Restart=always
 
