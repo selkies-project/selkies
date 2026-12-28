@@ -32,7 +32,7 @@
 //! one serves the next handshake with no window in which nothing listens.
 
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
@@ -102,8 +102,27 @@ fn existing(path: &str) -> Option<PathBuf> {
     Path::new(path).is_file().then(|| absolute(path))
 }
 
-/// The configured certificate and key, each none when unset or missing on disk.
+/// Whether nobody pointed at a pair, so that the settings name the default one.
+fn unnamed(cfg: &TlsConfig) -> bool {
+    let default = TlsConfig::default();
+    cfg.cert == default.cert && cfg.key == default.key
+}
+
+/// The configured certificate and key, each none when unset or missing on disk. Both are none for
+/// the default pair where this user may not read its key: the `ssl-cert` package of Debian and
+/// Ubuntu puts that pair there and keeps the key for a group of its own.
 pub fn configured_certs(cfg: &TlsConfig) -> (Option<PathBuf>, Option<PathBuf>) {
+    pair_on_disk(cfg, unnamed(cfg))
+}
+
+/// [`configured_certs`], where `unnamed` says that the pair is the default one.
+fn pair_on_disk(cfg: &TlsConfig, unnamed: bool) -> (Option<PathBuf>, Option<PathBuf>) {
+    let closed = |path: &str| {
+        fs::File::open(path).is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+    };
+    if unnamed && closed(&cfg.key) {
+        return (None, None);
+    }
     (existing(&cfg.cert), existing(&cfg.key))
 }
 
@@ -124,8 +143,7 @@ fn candidates_beside(cfg: &TlsConfig, state: Option<PathBuf>) -> Vec<(PathBuf, P
     if let Some(state) = state {
         candidates.push((state.join("selkies.pem"), state.join("selkies.key")));
     }
-    let default = TlsConfig::default();
-    if cfg.cert == default.cert && cfg.key == default.key {
+    if unnamed(cfg) {
         candidates.reverse();
     }
     candidates
@@ -348,7 +366,7 @@ pub fn make_self_signed_cert(cfg: &TlsConfig) -> Result<(PathBuf, PathBuf), TlsE
             .chain(addresses.iter().map(|a| a.to_string()))
             .collect();
         log::warn!(target: "server",
-            "No certificate at the configured path, so HTTPS runs on a self-signed one written to {}, issued for {} \
+            "No certificate the server can use at the configured path, so HTTPS runs on a self-signed one written to {}, issued for {} \
              and no other address. Browsers will warn once until it is trusted; a certificate from an authority, or \
              a reverse proxy terminating TLS, avoids that.",
             cert_path.display(), names.join(", "));
@@ -704,6 +722,28 @@ mod tests {
             candidates_beside(&named, Some(state)),
             [("/srv/s.pem".into(), "/srv/s.key".into()), kept]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_pair_whose_key_this_user_may_not_read_is_no_pair() {
+        let work = tempfile_dir("selkies-closed-");
+        let private = work.join("private");
+        let (cert, key) = (work.join("s.pem"), private.join("s.key"));
+        write_localhost_only_pair(&cert, &key);
+        let pair = cfg(&cert, &key);
+        let both = (Some(cert.clone()), Some(key.clone()));
+        assert_eq!(pair_on_disk(&pair, true), both);
+
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        if fs::read(&key).is_ok() {
+            eprintln!("SKIP a key nobody may read: this process reads through the mode");
+        } else {
+            assert_eq!(pair_on_disk(&pair, true), (None, None));
+            let named = pair_on_disk(&pair, false);
+            assert_eq!(named, (Some(cert), None), "a named one is not passed over");
+        }
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// The fingerprint is what openssl prints for the same certificate, which is what a user
