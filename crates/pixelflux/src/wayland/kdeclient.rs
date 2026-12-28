@@ -27,8 +27,10 @@
 //! screen against the output devices and refuses the display with that
 //! reason.
 //!
-//! Arrangement rides `kde_output_management_v2` over the per-output
-//! `kde_output_device_v2` globals. Unlike `zwlr_output_management_v1` there
+//! Arrangement rides `kde_output_management_v2` over the `kde_output_device_v2`
+//! objects, one per output: KWin 6.7 and later announce them through a
+//! `kde_output_device_registry_v2` global, earlier ones as a global each, and
+//! both are read. Unlike `zwlr_output_management_v1` there
 //! is no state serial and a configuration is a delta — a device left out
 //! keeps its state — and modes come from the advertised list only, never
 //! custom, so [`set_screen_layout`] positions screens and leaves their size
@@ -45,6 +47,7 @@ use std::time::Instant;
 
 use crate::wayland::kdeproto::output_device::{
     kde_output_device_mode_v2::{self, KdeOutputDeviceModeV2},
+    kde_output_device_registry_v2::{self, KdeOutputDeviceRegistryV2},
     kde_output_device_v2::{self, KdeOutputDeviceV2},
 };
 use crate::wayland::kdeproto::output_management::{
@@ -64,6 +67,9 @@ use crate::wayland::wlclient::{IO_TIMEOUT, SyncState, bounded_roundtrip, impl_sy
 /// `zkde_screencast_unstable_v1.pointer` value asking for no cursor in the
 /// stream nobody consumes.
 const POINTER_HIDDEN: u32 = 1;
+
+/// The first version of `kde_output_device_registry_v2`; binding a lower one is a protocol error.
+const DEVICE_REGISTRY_VERSION: u32 = 21;
 
 /// A grown screen's keep-alive: the connection whose lifetime is the screen's.
 struct HeldScreen {
@@ -167,6 +173,8 @@ fn connect(socket_path: &str) -> Result<(Connection, EventQueue<CastState>, Cast
 
 /// Grow a screen named `name` on the compositor at `socket_path` and return
 /// its keep-alive; the screen lives until that is dropped or its stream closed.
+/// The stream's verdict is the PipeWire stream's, so the screen is confirmed
+/// against the output devices whatever it said.
 fn grow(
     socket_path: &str,
     name: &str,
@@ -196,8 +204,6 @@ fn grow(
     while state.outcome.is_none() && Instant::now() < deadline {
         bounded_roundtrip(&conn, &mut queue, &mut state).map_err(GrowError::Unreachable)?;
     }
-    // The stream's verdict is the PipeWire stream's; the screen is confirmed
-    // against the output-device globals whatever it said.
     if !screen_present(socket_path, name).map_err(GrowError::Unreachable)? {
         return Err(GrowError::Refused(match state.outcome.take() {
             Some(Err(e)) => format!("virtual screen '{name}' refused: {e}"),
@@ -233,7 +239,7 @@ pub fn screen_control_offered(socket_path: &str) -> Result<bool, String> {
 /// `size` and `scale` only seed the screen: a nested KWin output follows the
 /// host window a capture output adopts. The stream's verdict is not the
 /// screen's (see the module docstring), so a refusal is confirmed against the
-/// output-device globals before it is reported.
+/// output devices before it is reported.
 pub fn add_screen(
     socket_path: &str,
     name: &str,
@@ -274,7 +280,7 @@ pub fn remove_screen(name: &str) -> bool {
     true
 }
 
-/// One `kde_output_device_v2` global with the state its events carried.
+/// One `kde_output_device_v2` with the state its events carried.
 struct Device {
     dev: KdeOutputDeviceV2,
     name: Option<String>,
@@ -282,6 +288,20 @@ struct Device {
     pos: (i32, i32),
     scale: f64,
     current: Option<KdeOutputDeviceModeV2>,
+}
+
+impl Device {
+    /// A device just announced, whose events are still to come.
+    fn new(dev: KdeOutputDeviceV2) -> Self {
+        Self {
+            dev,
+            name: None,
+            enabled: false,
+            pos: (0, 0),
+            scale: 1.0,
+            current: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -321,20 +341,41 @@ impl Dispatch<wl_registry::WlRegistry, ()> for KdeOutState {
                 state.manager = Some(registry.bind(name, version.min(1), qh, ()));
             } else if interface == "kde_output_device_v2" {
                 // Version 2 carries the name event screens are addressed by.
-                let dev: KdeOutputDeviceV2 = registry.bind(name, version.min(2), qh, ());
-                state.devices.push(Device {
-                    dev,
-                    name: None,
-                    enabled: false,
-                    pos: (0, 0),
-                    scale: 1.0,
-                    current: None,
-                });
+                let dev = registry.bind(name, version.min(2), qh, ());
+                state.devices.push(Device::new(dev));
+            } else if interface == "kde_output_device_registry_v2"
+                && version >= DEVICE_REGISTRY_VERSION
+            {
+                registry.bind::<KdeOutputDeviceRegistryV2, _, _>(
+                    name,
+                    DEVICE_REGISTRY_VERSION,
+                    qh,
+                    (),
+                );
             }
         }
     }
 }
 delegate_noop!(KdeOutState: KdeOutputManagementV2);
+
+impl Dispatch<KdeOutputDeviceRegistryV2, ()> for KdeOutState {
+    fn event(
+        state: &mut Self,
+        _: &KdeOutputDeviceRegistryV2,
+        event: kde_output_device_registry_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let kde_output_device_registry_v2::Event::Output { output } = event {
+            state.devices.push(Device::new(output));
+        }
+    }
+
+    wayland_client::event_created_child!(KdeOutState, KdeOutputDeviceRegistryV2, [
+        kde_output_device_registry_v2::EVT_OUTPUT_OPCODE => (KdeOutputDeviceV2, ()),
+    ]);
+}
 
 impl Dispatch<KdeOutputDeviceV2, ()> for KdeOutState {
     fn event(
@@ -345,6 +386,11 @@ impl Dispatch<KdeOutputDeviceV2, ()> for KdeOutState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let kde_output_device_v2::Event::Removed = event {
+            state.devices.retain(|d| &d.dev != dev);
+            dev.release();
+            return;
+        }
         let Some(entry) = state.devices.iter_mut().find(|d| &d.dev == dev) else {
             return;
         };
@@ -397,8 +443,8 @@ impl Dispatch<KdeOutputConfigurationV2, ()> for KdeOutState {
     }
 }
 
-/// Connect to `socket_path` and read the output-device globals to a settled
-/// state: one round-trip announces them, a second delivers their events.
+/// Connect to `socket_path` and read the output devices to a settled state: one
+/// round-trip announces the globals, a second delivers the devices' events.
 fn read_devices(
     socket_path: &str,
 ) -> Result<(Connection, EventQueue<KdeOutState>, KdeOutState), String> {
@@ -430,7 +476,7 @@ fn enabled_sorted(state: &KdeOutState) -> Vec<usize> {
 
 /// The session's enabled screens as `(name, x, y, width, height)` in screen
 /// order; the size is the current mode's, `(0, 0)` where none was announced.
-/// Empty when the compositor serves no `kde_output_device_v2` globals.
+/// Empty when the compositor announces no `kde_output_device_v2`.
 pub fn list_screens(socket_path: &str) -> Result<Vec<super::AppScreen>, String> {
     let (_conn, _queue, state) = read_devices(socket_path)?;
     let screens = enabled_sorted(&state)
@@ -521,3 +567,6 @@ fn apply_configuration(
         None => Err("timed out waiting for the configuration".to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests;
