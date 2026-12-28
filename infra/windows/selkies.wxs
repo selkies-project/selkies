@@ -89,6 +89,12 @@
   takes the copy that Windows runs it from and not the file somebody opened.
   Removing the product takes that folder as well, which is there for no other way to install.
 
+  Whoever opens an installer has Windows look beside that file, for one with the name the first had,
+  and nowhere else: SourceDir is no property a step can set. A second download has another name. So
+  where the first is gone the dialogs are handed on to Windows, by the product, as its settings open it
+  (HandOn), which goes to the installer that is kept. Without dialogs the installer cannot start
+  another, and says what name it takes (NeedName).
+
   An installation that breaks off after the links in the Start menu and before the first registry value
   leaves the links: on the way back Windows Installer learns too late that they are all users', and
   looks for them in the menu of the user. UndoLinks, which runs after that, takes them. It is for a
@@ -252,6 +258,8 @@
     <CustomAction Id="StartService" BinaryKey="Steps" DllEntry="StartService" Execute="deferred" Impersonate="no" Return="ignore" />
 
     <CustomAction Id="UndoLinks" BinaryKey="Steps" DllEntry="UndoLinks" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="HandOn" BinaryKey="Steps" DllEntry="HandOn" Return="ignore" />
+    <CustomAction Id="NeedName" BinaryKey="Steps" DllEntry="NeedName" Return="check" />
 
     <CustomAction Id="UndoRules" BinaryKey="Steps" DllEntry="DropRules" Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveRules" BinaryKey="Steps" DllEntry="DropRules" Execute="deferred" Impersonate="no" Return="ignore" />
@@ -308,6 +316,8 @@
            (1400), before which REMOVE does not say ALL where the whole product goes by its features' names -->
       <Custom Action="NoteServiceTaken" Sequence="1401">(&amp;Service=2 AND !Service=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND SERVICEKEPT AND NOT &amp;Service=3)</Custom>
       <Custom Action="NoteRulesTaken" Sequence="1402">(&amp;Firewall=2 AND !Firewall=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND FIREWALLKEPT AND NOT &amp;Firewall=3)</Custom>
+      <!-- Only for what takes files out of the installer: every program written anew, or the camera added -->
+      <Custom Action="NeedName" Sequence="1403">Installed AND ((REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")) OR (&amp;Camera=3 AND !Camera&lt;&gt;3))</Custom>
       <Custom Action="RemovePrinter" Sequence="3497">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
@@ -447,6 +457,9 @@
         <!-- gamepads -->
         <Custom Action="TickGamepads" After="CostFinalize">Installed AND !Gamepads=3</Custom>
         <!-- end of gamepads -->
+        <!-- Before a dialog asks anything, and only where no choice was made on the command line, which would be
+             lost. install.ps1 waits for the end of the installer it opened, and so for no other -->
+        <Custom Action="HandOn" Sequence="1201">Installed AND NOT RESUME AND NOT Preselected AND NOT PASSWORDLATER</Custom>
         <!-- Behind the ticks and MigrateFeatureStates (1200): before ProgressDlg (1299) alone, wixl puts it on
              either side of that, from one build to the next -->
         <Show Dialog="ChoiceDlg" Sequence="1297">NOT Installed AND NOT RESUME</Show>

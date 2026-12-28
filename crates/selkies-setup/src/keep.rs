@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows_registry::LOCAL_MACHINE;
+use windows_registry::{Key, LOCAL_MACHINE};
 
 use crate::run::{Done, programs, windows};
 
@@ -42,19 +42,15 @@ fn packed(code: &str) -> Option<String> {
     Some(name.to_ascii_uppercase())
 }
 
-/// Keep `package`, the copy Windows runs, as the source of the product `code`, in place of the file
-/// it was opened from, and remove the installers kept of other versions.
-pub fn keep(code: &str, package: &Path) -> Done {
-    let cache = windows()?.join("Installer");
-    let is = package.parent().unwrap_or(package).as_os_str();
-    if !is.eq_ignore_ascii_case(&cache) {
-        return Err(format!("{} is not Windows' own copy", package.display()));
+/// What Windows has as the sources of the product with the key `key`, to write there too or not, and
+/// the name every installer of it has to have.
+fn sources(key: &str, write: bool) -> Result<(Key, String), String> {
+    let mut options = LOCAL_MACHINE.options();
+    options.read();
+    if write {
+        options.write();
     }
-    let key = packed(code).ok_or_else(|| format!("{code} is no product"))?;
-    let sources = LOCAL_MACHINE
-        .options()
-        .read()
-        .write()
+    let sources = options
         .open(format!(
             r"SOFTWARE\Classes\Installer\Products\{key}\SourceList"
         ))
@@ -65,6 +61,47 @@ pub fn keep(code: &str, package: &Path) -> Done {
     if Path::new(&name).file_name() != Some(name.as_ref()) {
         return Err(format!("{name} is no name of a file"));
     }
+    Ok((sources, name))
+}
+
+/// Whether Windows Installer, which was given the file `opened`, finds the files of the product `code`:
+/// it looks for its installer in the folder of that file alone, by the name the first one had, and not
+/// where one is kept. A browser gives a second download another name.
+///
+/// `None` where it does, and else that name and whether an installer is kept.
+pub fn wanted(code: &str, opened: &Path) -> Result<Option<(String, bool)>, String> {
+    let Some(beside) = opened.parent().filter(|_| opened.is_absolute()) else {
+        return Ok(None);
+    };
+    // Opened by the product, as Windows' settings do it: then it goes by the sources
+    let cache = windows()?.join("Installer");
+    if beside.as_os_str().eq_ignore_ascii_case(&cache) {
+        return Ok(None);
+    }
+    let key = packed(code).ok_or_else(|| format!("{code} is no product"))?;
+    let (_, name) = sources(&key, false)?;
+    if !is_missing(&beside.join(&name)) {
+        return Ok(None);
+    }
+    let kept = folder()?.join(&key[..16]).join(&name).is_file();
+    Ok(Some((name, kept)))
+}
+
+/// Whether there is no such file for sure: one that cannot be asked about may be there.
+fn is_missing(file: &Path) -> bool {
+    matches!(file.try_exists(), Ok(false))
+}
+
+/// Keep `package`, the copy Windows runs, as the source of the product `code`, in place of the file
+/// it was opened from, and remove the installers kept of other versions.
+pub fn keep(code: &str, package: &Path) -> Done {
+    let cache = windows()?.join("Installer");
+    let is = package.parent().unwrap_or(package).as_os_str();
+    if !is.eq_ignore_ascii_case(&cache) {
+        return Err(format!("{} is not Windows' own copy", package.display()));
+    }
+    let key = packed(code).ok_or_else(|| format!("{code} is no product"))?;
+    let (sources, name) = sources(&key, true)?;
 
     let all = folder()?;
     let own = all.join(&key[..16]);
@@ -125,5 +162,18 @@ mod tests {
         let code = "{90160000-008C-0409-1000-0000000FF1CE}";
         let other = keep(code, Path::new(r"C:\Users\one\Downloads\selkies.msi"));
         assert!(other.expect_err("a file of a user").contains("own copy"));
+    }
+
+    #[test]
+    fn one_that_windows_opened_itself_is_not_looked_for() {
+        // No product has this code, so asking for its sources would be an error
+        let code = "{90160000-008C-0409-1000-0000000FF1CE}";
+        let own = windows()
+            .expect("a folder of Windows")
+            .join(r"INSTALLER\1a2b.msi");
+        assert_eq!(wanted(code, &own), Ok(None));
+        assert_eq!(wanted(code, Path::new("selkies.msi")), Ok(None));
+        let other = wanted(code, Path::new(r"C:\Users\one\Downloads\selkies (1).msi"));
+        assert!(other.expect_err("no such product").contains("no sources"));
     }
 }

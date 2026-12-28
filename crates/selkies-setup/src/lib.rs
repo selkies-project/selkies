@@ -8,7 +8,8 @@
 //! the firewall's rules, what `selkies.exe` does itself for its service, its printer, its driver, and
 //! its user, the copy of the installer that Windows repairs from, and links that are left behind.
 //! `infra/windows/build.sh` makes the library, `msi.sh` puts it into the installer, and Windows
-//! Installer calls a function of it for each step, as SYSTEM but for `ForgetUser`.
+//! Installer calls a function of it for each step, as SYSTEM but for `ForgetUser` and the two that look
+//! for the installer Windows wants.
 //!
 //! A program runs without a console window, so nothing of SYSTEM's stands on the user's desktop, and
 //! with its arguments as they are, past no shell. Whatever it runs is named by its full path, in the

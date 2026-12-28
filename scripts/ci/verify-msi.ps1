@@ -9,8 +9,9 @@
 # upgraded with the arguments of the service kept, and is removed with nothing
 # left behind but the user's own files. The programs state one product, version,
 # and publisher. It breaks off at two places, which leaves things as they were,
-# and takes the place of pre-releases that are out. Last, the one line of the
-# docs (scripts/install.ps1) installs it.
+# and is opened under the name of a second download. Then it takes the place of
+# pre-releases that are out. Last, the one line of the docs (scripts/install.ps1)
+# installs it.
 #
 # Usage: verify-msi.ps1 <folder of the program and the installer> <folder of the later installers>
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
@@ -476,6 +477,50 @@ Invoke-Part {
             Assert-Fields "$folder\selkies.exe"
         }
     } finally { foreach ($msi in $breaks, $later) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait } }
+    Assert-Gone
+}
+
+# A second download, as a browser names it, with the first one gone
+Invoke-Part {
+    $again = Join-Path ([IO.Path]::GetTempPath()) 'selkies-again'
+    New-Item -ItemType Directory -Force $again | Out-Null
+    $name = Split-Path -Leaf $first
+    $other = Join-Path $again ($name -replace '\.msi$', ' (1).msi')
+    Copy-Item $first $other
+    $run = $next = $null
+    try {
+        Invoke-Installer "/i `"$first`""
+        foreach ($words in "/i `"$other`" ADDLOCAL=Camera", "/fecmus `"$other`"") {
+            Invoke-Installer $words 1603
+            Assert (@(Select-String -SimpleMatch 'Give the one that was opened this name' $log | Where-Object Line -Like "*$name*").Count -gt 0) 'one under another name says which it has to have'
+        }
+        Assert (-not (Test-Path $camera) -and (Test-Path "$folder\selkies.exe")) 'and changes nothing'
+
+        $code = (Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Selkies').PSChildName
+        $run = Start-Process msiexec.exe "/i `"$other`" /l*v `"$log`"" -PassThru
+        $ended = $run.WaitForExit(60000)
+        if (-not $ended) { Get-Content $log | Select-Object -Last 100 | Write-Host }
+        Assert $ended 'with dialogs it hands on and ends'
+        $until = [DateTime]::Now.AddSeconds(30)
+        do {
+            Start-Sleep 1
+            $next = Get-CimInstance Win32_Process -Filter "Name='msiexec.exe'" | Where-Object CommandLine -Like "*/i*$code*" | Select-Object -First 1
+            $title = if ($next) { (Get-Process -Id $next.ProcessId -ErrorAction Ignore).MainWindowTitle }
+        } until ($title -or [DateTime]::Now -gt $until)
+        Assert ($null -ne $next) "to the product, as Windows' settings open it: $($next.CommandLine)"
+        if ($title -ne 'Selkies Setup') { Write-Host "::warning::no dialog of it was seen, but '$title'" }
+        Stop-Process -Id $next.ProcessId
+        $next = $null
+
+        Rename-Item $other $name
+        Invoke-Installer "/i `"$again\$name`" ADDLOCAL=Camera"
+        Assert (Test-Path $camera) 'and under its first name it adds a choice'
+    } finally {
+        if ($run -and -not $run.HasExited) { Stop-Process -Id $run.Id }
+        if ($next) { Stop-Process -Id $next.ProcessId -ErrorAction Ignore }
+        Start-Process msiexec.exe "/x `"$first`" /qn" -Wait
+        Remove-Item -Recurse $again
+    }
     Assert-Gone
 }
 

@@ -112,6 +112,16 @@ pub fn run(program: &Path, arguments: &[&str]) -> Done {
     run_within(program, arguments, INFINITE)
 }
 
+/// Start `program`, which has windows of its own, and do not wait for it.
+pub fn open(program: &Path, arguments: &[&str]) -> Done {
+    Command::new(program)
+        .args(arguments)
+        .current_dir(system()?)
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("{} did not start: {error}", program.display()))
+}
+
 fn run_within(program: &Path, arguments: &[&str], limit: u32) -> Done {
     let started = Command::new(program)
         .args(arguments)

@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{ERROR_INSTALL_FAILURE, ERROR_MORE_DATA, ERROR_S
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLMESSAGE, INSTALLMESSAGE_ERROR, INSTALLMESSAGE_INFO, INSTALLMESSAGE_WARNING, MSIHANDLE,
     MsiCloseHandle, MsiCreateRecord, MsiGetPropertyW, MsiProcessMessage, MsiRecordSetInteger,
-    MsiRecordSetStringW,
+    MsiRecordSetStringW, MsiSetPropertyW,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
@@ -21,13 +21,14 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::keep::{folder, keep};
+use crate::keep::{folder, keep, wanted};
 use crate::links::drop_links;
-use crate::run::{Done, menu, programs, run, run_as_user, system};
+use crate::run::{Done, menu, open, programs, run, run_as_user, system};
 
 /// The errors of the installer's own that `infra/windows/msi.sh` gives their texts.
 const UNFINISHED: i32 = 25001;
 const NOT_KEPT: i32 = 25002;
+const OTHER_NAME: i32 = 25003;
 /// `SERVICE_START` and `DELETE`, the one right each step asks for.
 const START: u32 = 0x10;
 const DELETE: u32 = 0x1_0000;
@@ -74,7 +75,10 @@ fn end(install: MSIHANDLE, name: &str, told: bool, done: Done) -> u32 {
 
 /// What `infra/windows/selkies.wxs` hands the step that is running.
 fn handed(install: MSIHANDLE) -> Result<String, String> {
-    let name = w!("CustomActionData");
+    property(install, w!("CustomActionData"))
+}
+
+fn property(install: MSIHANDLE, name: PCWSTR) -> Result<String, String> {
     let mut length = 0;
     let mut data = [0; 1];
     // SAFETY: the buffer is as long as the call is told, here and below.
@@ -87,7 +91,7 @@ fn handed(install: MSIHANDLE) -> Result<String, String> {
         )
     };
     if known != ERROR_MORE_DATA.0 && known != ERROR_SUCCESS.0 {
-        return Err(format!("no arguments: error {known}"));
+        return Err(format!("no property: error {known}"));
     }
     length += 1;
     let mut data = vec![0; length as usize];
@@ -101,7 +105,7 @@ fn handed(install: MSIHANDLE) -> Result<String, String> {
         )
     };
     if read != ERROR_SUCCESS.0 {
-        return Err(format!("no arguments: error {read}"));
+        return Err(format!("no property: error {read}"));
     }
     Ok(String::from_utf16_lossy(&data[..length as usize]))
 }
@@ -292,4 +296,45 @@ pub extern "system" fn UndoLinks(install: MSIHANDLE) -> u32 {
         say(install, INSTALLMESSAGE_INFO, None, ["UndoLinks", &removed]);
     }
     end(install, "UndoLinks", false, done.map(drop))
+}
+
+/// The product that is changed, and what [`wanted`] says of the installer that was opened for it.
+fn other_name(install: MSIHANDLE) -> Result<(String, Option<(String, bool)>), String> {
+    let code = property(install, w!("ProductCode"))?;
+    let opened = property(install, w!("OriginalDatabase"))?;
+    let name = wanted(&code, Path::new(&opened))?;
+    Ok((code, name))
+}
+
+/// Have Windows open the product as its settings do, by which it finds the installer that is kept, and
+/// set `HandedOn`, with which this one ends before a dialog asks anything (`infra/windows/msi.sh`). Where
+/// that cannot be, the dialogs come up as ever: a removal needs no installer, and [`NeedName`] says what
+/// the rest does.
+#[unsafe(no_mangle)]
+pub extern "system" fn HandOn(install: MSIHANDLE) -> u32 {
+    let done = other_name(install).and_then(|(code, name)| {
+        if matches!(name, Some((_, true))) {
+            open(&system()?.join("msiexec.exe"), &["/i", &code])?;
+            // SAFETY: the strings are literals.
+            unsafe { MsiSetPropertyW(install, w!("HandedOn"), w!("1")) };
+        }
+        Ok(())
+    });
+    end(install, "HandOn", false, done)
+}
+
+/// End before anything is changed where Windows would not find the files it needs, and say what helps.
+#[unsafe(no_mangle)]
+pub extern "system" fn NeedName(install: MSIHANDLE) -> u32 {
+    match other_name(install) {
+        Ok((_, None)) => ERROR_SUCCESS.0,
+        Ok((_, Some((name, _)))) => {
+            say(install, INSTALLMESSAGE_ERROR, Some(OTHER_NAME), [&name, ""]);
+            ERROR_INSTALL_FAILURE.0
+        }
+        Err(error) => {
+            say(install, INSTALLMESSAGE_INFO, None, ["NeedName", &error]);
+            ERROR_SUCCESS.0
+        }
+    }
 }
