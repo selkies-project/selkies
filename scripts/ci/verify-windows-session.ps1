@@ -21,8 +21,8 @@
 #     as a camera of this computer, with the picture that was sent.
 #   - The server says in its log when Windows' firewall keeps other computers out,
 #     and when it does no longer.
-#   - The one line brings a virtual monitor and a sound device, which this machine
-#     has not. Windows asks about the monitor's publisher, and is told no first.
+#   - The one line brings a virtual monitor. Windows asks about its publisher, and
+#     is told no first. Of VB-CABLE the download alone is tried.
 #
 # Each part runs whatever became of the one before, where it can, and one that
 # fails fails the script at its end. Where Windows gives the second user no
@@ -554,18 +554,28 @@ Invoke-Part 'The server says when no other computer reaches it' {
     }
 }
 
-# --- a monitor and a sound device ---
+# --- a monitor ---
 
-Invoke-Part 'The line brings drivers, and the server finds them' {
-    # A Windows for servers has its sound off
-    Start-Service AudioEndpointBuilder, Audiosrv
-    $env:SELKIES_OPTIONAL_DRIVERS = 'vdd,audio'
+# Professional use of VB-CABLE takes a licence, so its setup does not run here: its download is looked at
+Invoke-Part 'VB-CABLE is the file that the line knows' {
+    $script = Get-Content -Raw "$PSScriptRoot\..\install.ps1"
+    Assert ($script -match "'(https://download\.vb-audio\.com/[^']+)',\s+'([0-9a-f]{64})'") 'the line has its address and its sum'
+    $from, $sum = $Matches[1], $Matches[2]
+    try { Invoke-WebRequest $from -OutFile "$room\cable.zip" }
+    catch { Write-Host "::warning::$from was not reached: $_"; return }
+    $got = (Get-FileHash "$room\cable.zip").Hash
+    Remove-Item "$room\cable.zip"
+    Assert ($got -eq $sum) "the sum of $from is ${got}, and the line has $sum"
+}
+
+Invoke-Part 'The line brings a monitor, and the server finds it' {
+    $env:SELKIES_OPTIONAL_DRIVERS = 'vdd'
     $line = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install-from-folder.ps1`" `"$installer`""
     foreach ($answer in 'no', 'yes') {
         $shell = Start-Process powershell.exe $line -PassThru -RedirectStandardOutput "$Out\line.log" -RedirectStandardError "$Out\line-errors.log"
         $null = $shell.Handle
         try {
-            # Selkies is there, so its installer is closed, and the drivers come all the same
+            # Selkies is there, so its installer is closed, and the driver comes all the same
             Press-Button '^Selkies Setup$' '^Cancel$' 90
             Press-Button '^Selkies Setup$|^Selkies$' '^Yes$' 20
             Press-Button '^Selkies Setup$' '^Finish$' 60
@@ -588,8 +598,6 @@ Invoke-Part 'The line brings drivers, and the server finds them' {
     Remove-Item Env:SELKIES_OPTIONAL_DRIVERS
     $status = & "$env:ProgramFiles\Selkies\selkies-display-agent.exe" status | Out-String
     Assert ($status -match 'MttVDD') "the display agent sees the monitor:`n$status"
-    $sound = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Ignore).FriendlyName -join ', '
-    Assert ($sound -match 'CABLE Input') "Windows has a sound device: $sound"
 
     Restart-Service Selkies
     Wait-For 'the page answers' 60 {
@@ -599,12 +607,11 @@ Invoke-Part 'The line brings drivers, and the server finds them' {
     $words = "--headless=new --no-first-run --ignore-certificate-errors --user-data-dir=`"$room\page`" $page"
     $browser = Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" $words -PassThru
     try {
-        Wait-For 'a page streams' 40 { Get-Said '[pcmflux] Recording' } | Out-Null
+        Wait-For 'a page streams' 40 { Get-Said "Capture started for 'primary'" } | Out-Null
         Start-Sleep 5
-        Save-Screen 'with-drivers'
-        $said = Get-Content "$state\server.log" | Select-String 'display|monitor|audio|pcmflux|\[Windows\]' | ForEach-Object Line
+        Save-Screen 'with-monitor'
+        $said = Get-Content "$state\server.log" | Select-String 'display|monitor|\[Windows\]' | ForEach-Object Line
         'the server says:', $said
-        Assert (-not ($said -match 'no default audio endpoint')) 'the server has a sound device to record'
         Assert ([bool]($said -match 'irtual')) 'the server speaks of the virtual monitor'
     } finally { $browser | Stop-Process -Force -ErrorAction Ignore }
 }
