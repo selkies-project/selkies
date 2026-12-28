@@ -616,7 +616,8 @@ Invoke-Part 'The line brings a monitor, and the server finds it' {
         Save-Screen 'with-monitor'
         $said = Get-Content "$state\server.log" | Select-String 'display|monitor|\[Windows\]' | ForEach-Object Line
         'the server says:', $said
-        Assert ([bool]($said -match 'irtual')) 'the server speaks of the virtual monitor'
+        $status = & "$env:ProgramFiles\Selkies\selkies-display-agent.exe" status | Out-String
+        Assert ($status -match ' PRIMARY \[virtual-display-driver\]') "the page has the virtual monitor for its primary display:`n$status"
     } finally { $browser | Stop-Process -Force -ErrorAction Ignore }
 }
 
