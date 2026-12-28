@@ -244,6 +244,34 @@ async fn stop_recording_audio(audio: &mut Option<pcmflux::AudioCapture>) {
     }
 }
 
+/// Crop `png` to the streamed user desktop bounding box when `--agent-screen` is active on X11.
+fn crop_screenshot_for_agent_screen(
+    png: Vec<u8>,
+    agent: Option<crate::display::Rect>,
+) -> Result<Vec<u8>, String> {
+    let Some(agent_rect) = agent else {
+        return Ok(png);
+    };
+    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .map_err(|e| format!("decode screenshot png: {e}"))?;
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let (cw, ch) = crate::display::crop_root_for_agent_screen((w, h), Some(agent_rect));
+    if (cw, ch) == (w, h) || cw <= 0 || ch <= 0 {
+        return Ok(png);
+    }
+    let cropped = img.crop_imm(0, 0, cw as u32, ch as u32);
+    let mut out = Vec::new();
+    cropped
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| format!("encode cropped screenshot png: {e}"))?;
+    Ok(out)
+}
+
+enum ScreenshotTaskError {
+    Capture(pixelflux::Error),
+    Crop(String),
+}
+
 /// `GET /api/screenshot?display=<name>` (module docs).
 pub async fn handle_screenshot(
     State(state): State<Arc<FilesState>>,
@@ -261,10 +289,19 @@ pub async fn handle_screenshot(
     } else {
         0
     };
-    let shot = tokio::task::spawn_blocking(move || pixelflux::screenshot_png(output)).await;
+    let agent_rect = if state.config.wayland {
+        None
+    } else {
+        crate::display::agent_screen_rect().map(|r| (r.x, r.y, r.w, r.h))
+    };
+    let shot = tokio::task::spawn_blocking(move || {
+        let png = pixelflux::screenshot_png(output).map_err(ScreenshotTaskError::Capture)?;
+        crop_screenshot_for_agent_screen(png, agent_rect).map_err(ScreenshotTaskError::Crop)
+    })
+    .await;
     let png = match shot {
         Ok(Ok(png)) => png,
-        Ok(Err(e)) => {
+        Ok(Err(ScreenshotTaskError::Capture(e))) => {
             log::warn!(target: "server", "Screenshot of display {display:?} refused: {e}");
             let reason = e.to_string();
             if reason.starts_with("Unknown display") || reason == "Screenshot output was removed" {
@@ -278,6 +315,10 @@ pub async fn handle_screenshot(
                 )
                     .into_response();
             }
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "Screenshot failed");
+        }
+        Ok(Err(ScreenshotTaskError::Crop(e))) => {
+            log::warn!(target: "server", "Screenshot crop for {display:?} failed: {e}");
             return text(StatusCode::INTERNAL_SERVER_ERROR, "Screenshot failed");
         }
         Err(e) => {
@@ -323,5 +364,36 @@ mod tests {
             "a traversal past a directory that does not exist yet, which would lead out once it does"
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn screenshot_crop_excludes_agent_screen_rectangle() {
+        let mut img = image::RgbaImage::from_pixel(200, 120, image::Rgba([0, 0, 255, 255]));
+        // Paint the agent-screen rectangle (starting at 100 + 8 = 108, 60 + 8 = 68) red.
+        for y in 68..120 {
+            for x in 108..200 {
+                img.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let uncropped = crop_screenshot_for_agent_screen(png.clone(), None).expect("no-op crop");
+        assert_eq!(uncropped, png);
+
+        let cropped_bytes =
+            crop_screenshot_for_agent_screen(png, Some((108, 68, 92, 52))).expect("crop agent");
+        let cropped = image::load_from_memory_with_format(&cropped_bytes, image::ImageFormat::Png)
+            .expect("decode cropped")
+            .to_rgba8();
+        assert_eq!(cropped.dimensions(), (100, 60));
+        assert!(
+            cropped
+                .pixels()
+                .all(|p| *p == image::Rgba([0, 0, 255, 255])),
+            "cropped screenshot must exclude the agent screen"
+        );
     }
 }

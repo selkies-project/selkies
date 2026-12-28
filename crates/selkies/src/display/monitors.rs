@@ -403,6 +403,10 @@ fn replace_selkies_monitors_sync(
                 "stale selkies monitor(s) remained after clear: {names:?}"
             )));
         }
+        if mode.is_none() && drop_monitors && x.read_agent_screen_prop()?.is_some() {
+            let user_rects: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
+            x.update_pointer_barriers(&user_rects, true)?;
+        }
         return Ok(());
     }
     let names = monitor_names(layouts, &live);
@@ -446,7 +450,12 @@ fn replace_selkies_monitors_sync(
         Ok(())
     })?;
     x.sync()?;
-    verify_monitors(x, &desired)
+    verify_monitors(x, &desired)?;
+    if mode.is_none() && x.read_agent_screen_prop()?.is_some() {
+        let user_rects: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
+        x.update_pointer_barriers(&user_rects, true)?;
+    }
+    Ok(())
 }
 
 /// Tell the toolkits already running that the monitor set changed. The grab-protected
@@ -529,7 +538,10 @@ async fn replace_selkies_monitors_at(
             replace_selkies_monitors_sync(x, &owned, Some(&set))?;
             Ok(set)
         })?;
-        x.mode_set_realized(&set)
+        let realized = x.mode_set_realized(&set)?;
+        let user_rects: Vec<Rect> = owned.values().map(|l| l.rect()).collect();
+        x.update_pointer_barriers(&user_rects, set.has_agent())?;
+        Ok(realized)
     })
     .await;
     match done {

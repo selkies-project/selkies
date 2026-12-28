@@ -209,6 +209,9 @@ pub type WindowRect = (Window, i32, i32, i32, i32);
 /// One connection to the X server named by `DISPLAY`, with the atoms it interned.
 pub struct X11 {
     conn: RustConnection<TimedStream>,
+    /// Dedicated non-retained (`CloseDown::DESTROY_ALL`) connection that owns XFixes pointer
+    /// barriers so the X server destroys them automatically when the process exits.
+    barrier_conn: Option<RustConnection<TimedStream>>,
     /// The default screen's root window.
     pub root: Window,
     atoms: HashMap<String, Atom>,
@@ -218,6 +221,17 @@ pub struct X11 {
     pointer_barriers: Vec<u32>,
     /// Cached outcome of probing XFixes pointer barrier support.
     xfixes_barriers_ready: Option<bool>,
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        if let Some(bconn) = self.barrier_conn.take() {
+            for barrier in self.pointer_barriers.drain(..) {
+                let _ = bconn.xfixes_delete_pointer_barrier(barrier);
+            }
+            let _ = bconn.flush();
+        }
+    }
 }
 
 /// Parameters for realizing an output CRTC at a rectangle via [`X11::realize_output_at`].
@@ -293,14 +307,18 @@ impl ModeSet {
     pub fn output(&self) -> u32 {
         self.output
     }
+
+    /// Whether this mode set includes a reserved `--agent-screen` output.
+    pub(super) fn has_agent(&self) -> bool {
+        self.agent.is_some()
+    }
 }
 
 type Result<T> = std::result::Result<T, DisplayError>;
 
 impl X11 {
-    /// Connect to the display `DISPLAY` names, with the blocking timeout. The server drops
-    /// what the connection made as it closes, and its client slot with it.
-    fn connect(timeout: Duration) -> Result<X11> {
+    /// Open a raw X11 connection to `DISPLAY` with the blocking timeout (default `DestroyAll`).
+    fn connect_raw(timeout: Duration) -> Result<(RustConnection<TimedStream>, Window)> {
         let parsed = parse_display::parse_display(None)
             .map_err(|e| DisplayError::Connection(format!("DISPLAY: {e}")))?;
         let screen_index = parsed.screen as usize;
@@ -327,14 +345,7 @@ impl X11 {
                         .get(screen_index)
                         .ok_or_else(|| DisplayError::Connection("no such screen".into()))?
                         .root;
-                    return Ok(X11 {
-                        conn,
-                        root,
-                        atoms: HashMap::new(),
-                        grab_depth: 0,
-                        pointer_barriers: Vec::new(),
-                        xfixes_barriers_ready: None,
-                    });
+                    return Ok((conn, root));
                 }
                 Err(e) => last = Some(e),
             }
@@ -343,6 +354,21 @@ impl X11 {
             last.map(|e| e.to_string())
                 .unwrap_or_else(|| "no address to connect to".into()),
         ))
+    }
+
+    /// Connect to the display `DISPLAY` names, with the blocking timeout. The server drops
+    /// what the connection made as it closes, and its client slot with it.
+    fn connect(timeout: Duration) -> Result<X11> {
+        let (conn, root) = Self::connect_raw(timeout)?;
+        Ok(X11 {
+            conn,
+            barrier_conn: None,
+            root,
+            atoms: HashMap::new(),
+            grab_depth: 0,
+            pointer_barriers: Vec::new(),
+            xfixes_barriers_ready: None,
+        })
     }
 
     /// Keep what this connection makes past its close, at the price of a client slot until
@@ -697,34 +723,89 @@ impl X11 {
         self.output_crtc_rect(agent_out, ts)
     }
 
+    /// If the virtual core pointer lies outside every active user output (e.g. stranded in dead
+    /// space or clamped onto `--agent-screen` after a page shrink), warp it back to the nearest
+    /// point inside `user_rects`.
+    fn confine_pointer_to_user_outputs(&self, user_rects: &[Rect]) -> Result<()> {
+        let ptr = self.conn.query_pointer(self.root)?.reply()?;
+        let (px, py) = (i32::from(ptr.root_x), i32::from(ptr.root_y));
+        let inside = user_rects.iter().any(|&(rx, ry, rw, rh)| {
+            rw > 0 && rh > 0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh
+        });
+        if inside {
+            return Ok(());
+        }
+        let target = user_rects
+            .iter()
+            .filter(|&&(_, _, rw, rh)| rw > 0 && rh > 0)
+            .map(|&(rx, ry, rw, rh)| {
+                let cx = px.clamp(rx, rx + rw - 1);
+                let cy = py.clamp(ry, ry + rh - 1);
+                let dx = i64::from(cx - px);
+                let dy = i64::from(cy - py);
+                (dx * dx + dy * dy, cx, cy)
+            })
+            .min_by_key(|&(d2, _, _)| d2);
+        if let Some((_, cx, cy)) = target {
+            self.conn
+                .warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, cx as i16, cy as i16)?
+                .check()?;
+            let _ = self.conn.flush();
+        }
+        Ok(())
+    }
+
     /// Replace any active XFixes pointer barriers with barriers along the outer edges of
     /// `user_rects` when the agent screen is active (or clear them when inactive).
     ///
-    /// Barrier capability is probed directly via `xfixes_create_pointer_barrier` on the first
-    /// active request after negotiating XFixes on the connection, caching the outcome per
-    /// connection without gating on reported version numbers.
-    fn update_pointer_barriers(&mut self, user_rects: &[Rect], agent_active: bool) -> Result<()> {
-        for barrier in self.pointer_barriers.drain(..) {
-            let _ = self.conn.xfixes_delete_pointer_barrier(barrier);
+    /// Barriers are owned by a dedicated non-retained (`CloseDown::DESTROY_ALL`) connection so
+    /// they never outlive the server process, and the pointer is warped back inside `user_rects`
+    /// if a shrink left it outside.
+    pub(super) fn update_pointer_barriers(
+        &mut self,
+        user_rects: &[Rect],
+        agent_active: bool,
+    ) -> Result<()> {
+        if let Some(bconn) = self.barrier_conn.as_ref() {
+            for barrier in self.pointer_barriers.drain(..) {
+                let _ = bconn.xfixes_delete_pointer_barrier(barrier);
+            }
+            let _ = bconn.flush();
+        } else {
+            self.pointer_barriers.clear();
         }
-        if !agent_active || user_rects.is_empty() || self.xfixes_barriers_ready == Some(false) {
+        if !agent_active || user_rects.is_empty() {
+            self.barrier_conn = None;
             return Ok(());
         }
-        if self.xfixes_barriers_ready.is_none() {
-            let _ = self
-                .conn
+        self.confine_pointer_to_user_outputs(user_rects)?;
+        if self.xfixes_barriers_ready == Some(false) {
+            return Ok(());
+        }
+        if self.barrier_conn.is_none() {
+            let (bconn, _) = Self::connect_raw(BLOCKING_TIMEOUT)?;
+            let _ = bconn
                 .xfixes_query_version(5, 0)
                 .ok()
                 .and_then(|c| c.reply().ok());
+            self.barrier_conn = Some(bconn);
         }
+        let root = self.root;
         for (x1, y1, x2, y2, dir) in super::geometry::outer_edge_barriers(user_rects) {
-            let id = self
-                .conn
-                .generate_id()
-                .map_err(|e| DisplayError::Connection(e.to_string()))?;
-            let cookie = match self.conn.xfixes_create_pointer_barrier(
+            let Some(bconn) = self.barrier_conn.as_ref() else {
+                break;
+            };
+            let id = match bconn.generate_id() {
+                Ok(id) => id,
+                Err(e) => {
+                    self.barrier_conn = None;
+                    self.pointer_barriers.clear();
+                    return Err(DisplayError::Connection(e.to_string()));
+                }
+            };
+            let check_res = match bconn.xfixes_create_pointer_barrier(
                 id,
-                self.root,
+                root,
                 x1.clamp(0, i32::from(u16::MAX)) as u16,
                 y1.clamp(0, i32::from(u16::MAX)) as u16,
                 x2.clamp(0, i32::from(u16::MAX)) as u16,
@@ -732,7 +813,11 @@ impl X11 {
                 u32::from(dir).into(),
                 &[],
             ) {
-                Ok(cookie) => cookie,
+                Ok(cookie) => Ok(cookie.check()),
+                Err(e) => Err(e),
+            };
+            let reply_res = match check_res {
+                Ok(r) => r,
                 Err(x11rb::errors::ConnectionError::UnsupportedExtension) => {
                     if self.xfixes_barriers_ready.is_none() {
                         self.xfixes_barriers_ready = Some(false);
@@ -740,9 +825,14 @@ impl X11 {
                     warn!(target: "display", "XFixes extension is unavailable; skipping pointer barriers");
                     break;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let err: DisplayError = e.into();
+                    self.barrier_conn = None;
+                    self.pointer_barriers.clear();
+                    return Err(err);
+                }
             };
-            match cookie.check() {
+            match reply_res {
                 Ok(()) => {
                     self.xfixes_barriers_ready = Some(true);
                     self.pointer_barriers.push(id);
@@ -755,6 +845,9 @@ impl X11 {
                     break;
                 }
             }
+        }
+        if let Some(bconn) = self.barrier_conn.as_ref() {
+            let _ = bconn.flush();
         }
         Ok(())
     }
@@ -2815,5 +2908,274 @@ mod tests {
             Ok(())
         })
         .expect("verify operator screen_2 preservation");
+    }
+
+    fn spawn_xvfb_for_test(display: &str, extra_args: &[&str]) -> impl Drop {
+        let xvfb_bin = std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|p| p.join("Xvfb"))
+                    .find(|p| p.is_file())
+            })
+            .expect("Xvfb binary on PATH");
+        let num = display.trim_start_matches(':');
+        let sock = format!("/tmp/.X11-unix/X{num}");
+        let lock = format!("/tmp/.X{num}-lock");
+        assert!(
+            std::os::unix::net::UnixStream::connect(&sock).is_err(),
+            "display {display} is already live"
+        );
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(&lock);
+        struct Guard {
+            child: std::process::Child,
+            sock: String,
+            lock: String,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                drop_connection();
+                let pid = nix::unistd::Pid::from_raw(self.child.id() as i32);
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+                for _ in 0..40 {
+                    if let Ok(Some(_)) = self.child.try_wait() {
+                        let _ = std::fs::remove_file(&self.sock);
+                        let _ = std::fs::remove_file(&self.lock);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_file(&self.sock);
+                let _ = std::fs::remove_file(&self.lock);
+            }
+        }
+        let mut args = vec![display, "-screen", "0", "8192x4096x24", "-nolisten", "tcp"];
+        args.extend_from_slice(extra_args);
+        let child = std::process::Command::new(&xvfb_bin)
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn Xvfb");
+        for _ in 0..60 {
+            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            std::os::unix::net::UnixStream::connect(&sock).is_ok(),
+            "Xvfb {display} did not start"
+        );
+        // SAFETY: test runs in an isolated process via rerun_alone.
+        unsafe { std::env::set_var("DISPLAY", display) };
+        Guard { child, sock, lock }
+    }
+
+    #[test]
+    #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
+    fn pointer_barriers_destroyed_when_connection_drops_on_xvfb_96() {
+        if crate::http::testing::rerun_alone(
+            "display::x11::tests::pointer_barriers_destroyed_when_connection_drops_on_xvfb_96",
+        ) {
+            return;
+        }
+        let _xvfb = spawn_xvfb_for_test(":96", &[]);
+        with_x11(|x| x.resize_on_display(1280, 720, Some(60.0), None)).expect("initial resize");
+        with_x11(|x| x.configure_agent_screen(Some((640, 480)))).expect("enable agent screen");
+        // Verify barrier blocks motion past x=1280 while connection is alive.
+        with_x11(|x| {
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            x.conn
+                .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1270, 360)?;
+            x.sync()?;
+            for _ in 0..20 {
+                x.conn.xtest_fake_input(
+                    x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                    1,
+                    x11rb::CURRENT_TIME,
+                    x.root,
+                    5,
+                    0,
+                    0,
+                )?;
+            }
+            x.sync()?;
+            let qp = x.conn.query_pointer(x.root)?.reply()?;
+            assert!(
+                qp.root_x < 1280,
+                "barrier should confine pointer below 1280, got {}",
+                qp.root_x
+            );
+            Ok(())
+        })
+        .expect("verify active barrier");
+
+        // Drop the X11 connection (simulates server exit): DestroyAll barrier_conn must release
+        // all barriers so enlarging the screen afterwards allows free pointer motion past 1280.
+        drop_connection();
+        with_x11(|x| {
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            x.resize_on_display(1600, 900, Some(60.0), None)?;
+            x.conn
+                .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1270, 360)?;
+            x.sync()?;
+            for _ in 0..20 {
+                x.conn.xtest_fake_input(
+                    x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                    1,
+                    x11rb::CURRENT_TIME,
+                    x.root,
+                    5,
+                    0,
+                    0,
+                )?;
+            }
+            x.sync()?;
+            let qp = x.conn.query_pointer(x.root)?.reply()?;
+            assert!(
+                qp.root_x >= 1300,
+                "stale barrier survived connection drop at x={}",
+                qp.root_x
+            );
+            Ok(())
+        })
+        .expect("verify no stale barrier after drop");
+    }
+
+    #[test]
+    #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
+    fn pointer_warped_inside_user_output_on_shrink_xvfb_95() {
+        if crate::http::testing::rerun_alone(
+            "display::x11::tests::pointer_warped_inside_user_output_on_shrink_xvfb_95",
+        ) {
+            return;
+        }
+        let _xvfb = spawn_xvfb_for_test(":95", &[]);
+        with_x11(|x| x.resize_on_display(1600, 900, Some(60.0), None)).expect("initial 1600x900");
+        with_x11(|x| x.configure_agent_screen(Some((640, 480)))).expect("enable agent screen");
+        // Park pointer near the old bottom-right edge of the user output.
+        with_x11(|x| {
+            x.conn
+                .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1580, 880)?;
+            x.sync()
+        })
+        .expect("warp near edge");
+
+        // Shrink user output to 1280x720 while agent screen stays active.
+        with_x11(|x| x.resize_on_display(1280, 720, Some(60.0), None)).expect("shrink to 1280x720");
+        with_x11(|x| {
+            let qp = x.conn.query_pointer(x.root)?.reply()?;
+            assert!(
+                qp.root_x >= 0 && qp.root_x < 1280 && qp.root_y >= 0 && qp.root_y < 720,
+                "pointer escaped user output on shrink to ({}, {})",
+                qp.root_x,
+                qp.root_y
+            );
+            Ok(())
+        })
+        .expect("verify pointer clamped inside user output");
+    }
+
+    #[test]
+    #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
+    fn pointer_barriers_renewed_on_resize_with_one_spare_output_xvfb_94() {
+        if crate::http::testing::rerun_alone(
+            "display::x11::tests::pointer_barriers_renewed_on_resize_with_one_spare_output_xvfb_94",
+        ) {
+            return;
+        }
+        let _xvfb = spawn_xvfb_for_test(":94", &[]);
+        with_x11(|x| x.resize_on_display(1024, 768, Some(60.0), None)).expect("initial resize");
+        with_x11(|x| x.configure_agent_screen(Some((640, 480)))).expect("enable agent screen");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            // Logical-monitor layout (the path taken when only 1 spare output exists and is
+            // reserved for --agent-screen).
+            let mut l1 = std::collections::BTreeMap::new();
+            l1.insert(
+                PRIMARY_DISPLAY.to_string(),
+                crate::display::Layout {
+                    x: 0,
+                    y: 0,
+                    w: 1024,
+                    h: 768,
+                },
+            );
+            l1.insert(
+                "display2".to_string(),
+                crate::display::Layout {
+                    x: 1024,
+                    y: 0,
+                    w: 640,
+                    h: 768,
+                },
+            );
+            assert!(
+                crate::display::monitors::apply_monitor_layout(&mut l1, 1664, 768, Some(60.0))
+                    .await,
+                "first dual layout"
+            );
+
+            // Resize wider to 1920x720: barriers must renew to the new x=1920 edge (not stay at 1664).
+            let mut l2 = std::collections::BTreeMap::new();
+            l2.insert(
+                PRIMARY_DISPLAY.to_string(),
+                crate::display::Layout {
+                    x: 0,
+                    y: 0,
+                    w: 1280,
+                    h: 720,
+                },
+            );
+            l2.insert(
+                "display2".to_string(),
+                crate::display::Layout {
+                    x: 1280,
+                    y: 0,
+                    w: 640,
+                    h: 720,
+                },
+            );
+            assert!(
+                crate::display::monitors::apply_monitor_layout(&mut l2, 1920, 720, Some(60.0))
+                    .await,
+                "resized dual layout"
+            );
+        });
+
+        with_x11(|x| {
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            // Pointer must cross the old x=1664 edge freely and be stopped at the new x=1920 edge.
+            x.conn
+                .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1650, 360)?;
+            x.sync()?;
+            for _ in 0..70 {
+                x.conn.xtest_fake_input(
+                    x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                    1,
+                    x11rb::CURRENT_TIME,
+                    x.root,
+                    5,
+                    0,
+                    0,
+                )?;
+            }
+            x.sync()?;
+            let qp = x.conn.query_pointer(x.root)?.reply()?;
+            assert!(
+                qp.root_x >= 1664 && qp.root_x < 1920,
+                "expected pointer past old 1664 edge and confined below 1920, got {}",
+                qp.root_x
+            );
+            Ok(())
+        })
+        .expect("verify barriers renewed on resize with 1 spare output");
     }
 }
