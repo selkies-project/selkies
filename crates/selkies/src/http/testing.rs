@@ -61,11 +61,17 @@ pub(crate) fn ensure_settings() {
 /// Run the named test by itself in a child process, for a test that touches what a process
 /// has one of: the global logger, which another module's tests may claim first and may refuse
 /// to share, the environment, the settings other modules' tests read, or a socket it closes
-/// and needs gone at once, which a test forking beside it holds until its exec. True in the parent,
-/// which has asserted the child's result and has nothing left to do; false in the child, where
-/// the test goes on.
+/// and needs gone at once, which a test forking beside it holds until its exec. The child finds
+/// the user's state directory empty, where a server may have kept a certificate, which is served
+/// in place of one that a test has minted. True in the parent, which has asserted the child's
+/// result and has nothing left to do; false in the child, where the test goes on.
 pub(crate) fn rerun_alone(test: &str) -> bool {
     const CHILD: &str = "SELKIES_HTTP_TEST_ALONE";
+    const STATE: &str = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "XDG_STATE_HOME"
+    };
     if std::env::var_os(CHILD).is_some() {
         return false;
     }
@@ -73,11 +79,14 @@ pub(crate) fn rerun_alone(test: &str) -> bool {
     let exe = "/proc/self/exe";
     #[cfg(not(target_os = "linux"))]
     let exe = std::env::current_exe().expect("the test binary");
+    let state = tempfile_dir("selkies-alone-state-");
     let output = std::process::Command::new(exe)
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
+        .env(STATE, &state)
         .output()
         .expect("the test binary runs");
+    let _ = std::fs::remove_dir_all(&state);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),

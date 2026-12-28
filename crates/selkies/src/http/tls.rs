@@ -841,6 +841,11 @@ mod tests {
         use crate::http::{AppState, HttpConfig, Server, build};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        if crate::http::testing::rerun_alone(
+            "http::tls::tests::server_serves_https_and_reloads_in_place",
+        ) {
+            return;
+        }
         let work = tempfile_dir("selkies-https-server-");
         let (cert, key) = (work.join("s.pem"), work.join("s.key"));
         let mut config = HttpConfig {
