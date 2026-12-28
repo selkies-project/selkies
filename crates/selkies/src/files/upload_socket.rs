@@ -58,7 +58,7 @@ use super::delivery::{self, Delivery};
 use super::pacing::{Segments, monotonic, segments};
 use super::upload::{
     Target, Unsettled, finished, open_staging, proxied, record_failure, settle, staging_leaf_name,
-    sweep_beside, takes,
+    takes,
 };
 use super::{FilesState, RequestAuth};
 use crate::http::auth::Grant;
@@ -310,7 +310,8 @@ where
         .map_err(|(status, message)| Some((status, message.to_string())))?;
     takes(state, &state.root).map_err(Some)?;
     let dir_fd = target.open(&state.root).await.map_err(Some)?;
-    sweep_beside(state, &target.dest, &dir_fd);
+    #[cfg(target_os = "linux")]
+    state.swept.beside(&target.dest, &dir_fd);
     let staging = staging_leaf_name();
     let _unsettled = Unsettled {
         state,

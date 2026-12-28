@@ -26,8 +26,8 @@
 //!   atomically. Transfers idle past [`UPLOAD_PART_TTL_SECONDS`] are expired on the next
 //!   chunked request.
 //!
-//! A server that is killed leaves its staging files behind. An upload that begins in their folder
-//! removes them once they are a day old and no server has them open ([`sweep`]).
+//! A server that is killed leaves its staging files behind, which on Linux go with a later upload
+//! to their folder ([`super::left`]).
 //!
 //! The write lands in a directory descriptor the confinement walked and verified
 //! ([`FileRoot::open_dir_fd`](super::FileRoot::open_dir_fd)): every component down to it was
@@ -79,12 +79,6 @@ use crate::http::listen::ConnInfo;
 /// Idle chunked transfers older than this are reaped; generous relative to one 64 MiB slice,
 /// so only a transfer whose client is truly gone expires.
 pub const UPLOAD_PART_TTL_SECONDS: f64 = 3600.0;
-/// A staging file last written longer ago than this, in seconds, is one a server left that was killed
-/// ([`sweep`]): no upload goes a day without a byte, and a chunked one between two slices is reaped
-/// long before.
-const LEFT_SECONDS: i64 = 24 * 3600;
-/// How long a folder is not looked through again for those, in seconds.
-const SWEPT_SECONDS: f64 = 3600.0;
 /// Hidden staging sibling an upload is renamed from, so a destination is only ever replaced by
 /// a complete file.
 pub const UPLOAD_STAGING_PREFIX: &str = ".selkies-upload-";
@@ -95,67 +89,6 @@ pub const UPLOAD_STAGING_PREFIX: &str = ".selkies-upload-";
 /// FIFO where the upload will open it.
 pub fn staging_leaf_name() -> String {
     format!("{UPLOAD_STAGING_PREFIX}{:016x}.part", rand::random::<u64>())
-}
-
-/// Whether `name` is one [`staging_leaf_name`] gives.
-fn is_staging_leaf(name: &str) -> bool {
-    let random = name
-        .strip_prefix(UPLOAD_STAGING_PREFIX)
-        .and_then(|rest| rest.strip_suffix(".part"));
-    random.is_some_and(|random| {
-        random.len() == 16
-            && random
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
-}
-
-/// Remove the staging files in `dir` that a killed server left, seen at `now` (seconds since the
-/// Unix epoch): last written over [`LEFT_SECONDS`] ago, and locked by none, as each server's are
-/// while it writes them ([`open_staging`]), another's of the same folder too.
-fn sweep(dir: &Handle, now: i64) {
-    let Ok(entries) = dir::entries(dir) else {
-        return;
-    };
-    let left = |status: &dir::Status| {
-        status.kind == dir::Kind::File && now - status.mtime.0 > LEFT_SECONDS
-    };
-    for (name, status) in entries {
-        let Some(leaf) = name.to_str().filter(|name| is_staging_leaf(name)) else {
-            continue;
-        };
-        if !left(&status) {
-            continue;
-        }
-        // Asked again of the file itself, which is what the lock is on.
-        let unused = dir::open_file(dir, &name)
-            .is_ok_and(|(file, status)| left(&status) && file.try_lock().is_ok());
-        if unused {
-            remove_quietly(dir, leaf);
-            log::debug!(target: "server", "Removed {leaf}, which an earlier upload left");
-        }
-    }
-}
-
-/// [`sweep`] the folder an upload to `dest` goes in, held as `dir`, beside the upload and once in
-/// [`SWEPT_SECONDS`].
-pub(super) fn sweep_beside(state: &FilesState, dest: &Path, dir: &Arc<Handle>) {
-    let (Some(folder), now) = (dest.parent(), monotonic()) else {
-        return;
-    };
-    {
-        let mut swept = state.swept.lock();
-        swept.retain(|_, at| now - *at < SWEPT_SECONDS);
-        if swept.contains_key(folder) {
-            return;
-        }
-        swept.insert(folder.to_path_buf(), now);
-    }
-    let dir = dir.clone();
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    if let Some(now) = since.ok().and_then(|s| i64::try_from(s.as_secs()).ok()) {
-        tokio::task::spawn_blocking(move || sweep(&dir, now));
-    }
 }
 
 /// Rename the complete staged upload `staging` onto `dest`, both relative to `dir_fd`, the
@@ -526,7 +459,8 @@ pub async fn upload_into(
         Ok(fd) => fd,
         Err((status, message)) => return failed(state, &rel, &message, status),
     };
-    sweep_beside(state, &target.dest, &parent_fd);
+    #[cfg(target_os = "linux")]
+    state.swept.beside(&target.dest, &parent_fd);
     let Target {
         dest,
         dirs,
@@ -731,8 +665,7 @@ fn expire_stale_chunked_uploads(state: &FilesState) {
 }
 
 /// Open the staging file `leaf` in `dir_fd`: a new one, or to `append` to the one there. It is
-/// locked while it is open, where its file system has locks, so that no server takes it for left
-/// ([`sweep`]).
+/// locked while it is open on Linux, so that no server takes it for left ([`super::left`]).
 pub(super) async fn open_staging(
     dir_fd: &Arc<Handle>,
     leaf: &str,
@@ -745,6 +678,7 @@ pub(super) async fn open_staging(
         } else {
             dir::create_file(&fd, &leaf_name)
         }?;
+        #[cfg(target_os = "linux")]
         let _ = file.try_lock();
         Ok::<_, std::io::Error>(file)
     })
@@ -1076,85 +1010,6 @@ mod tests {
         assert_eq!(upload(Who::Controller, &[]).await, (503, json!("away")));
         assert!(!root.join("dir").exists());
         assert_eq!(guest.got.lock().len(), 4);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn what_a_killed_server_left_goes_and_nothing_else() {
-        use super::super::testing::{Recorder, Who, call, scratch, state};
-        use std::time::{Duration, SystemTime};
-        let root = scratch("selkies-upload-left");
-        let folder = root.join("sub");
-        std::fs::create_dir(&folder).unwrap();
-        let hours = |hours: u64| SystemTime::now() - Duration::from_secs(hours * 3600);
-        let put = |name: &str, at| {
-            let file = std::fs::File::create(folder.join(name)).unwrap();
-            file.set_modified(at).unwrap();
-            file
-        };
-        put(".selkies-upload-00112233445566aa.part", hours(25));
-        put(".selkies-upload-00112233445566bb.part", hours(23));
-        let used = put(".selkies-upload-00112233445566cc.part", hours(25));
-        used.try_lock().unwrap();
-        put(".selkies-upload-notes.part", hours(25));
-        put("old.txt", hours(25));
-        let state = state(&root, Arc::new(Recorder::default()));
-        let upload = async |name: &'static str| {
-            let post = axum::http::Method::POST;
-            let headers = [("x-upload-path", name)];
-            let (status, ..) = call(&state, Who::Controller, post, "/upload", &headers, "a").await;
-            assert_eq!(status.as_u16(), 200);
-        };
-        let names = || {
-            let entries = std::fs::read_dir(&folder).unwrap();
-            let mut names: Vec<_> = entries
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            names.sort();
-            names
-        };
-        let kept = [
-            ".selkies-upload-00112233445566bb.part",
-            ".selkies-upload-00112233445566cc.part",
-            ".selkies-upload-notes.part",
-            "new.txt",
-            "old.txt",
-        ];
-        upload("sub/new.txt").await;
-        for _ in 0..200 {
-            if names() == kept {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(names(), kept);
-        // The folder is not looked through at every file.
-        drop(used);
-        upload("sub/new.txt").await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(names(), kept);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_upload_under_way_is_locked() {
-        use super::super::testing::scratch;
-        let root = scratch("selkies-upload-locked");
-        let files = FileRoot::new(root.clone());
-        let dir = Arc::new(files.open_dir_fd(&[], false).unwrap());
-        let leaf = staging_leaf_name();
-        assert!(is_staging_leaf(&leaf));
-        for append in [false, true] {
-            let writing = open_staging(&dir, &leaf, append).await.unwrap();
-            let later = i64::MAX / 2;
-            sweep(&dir, later);
-            assert!(root.join(&leaf).exists(), "it is being written");
-            drop(writing);
-            if append {
-                sweep(&dir, later);
-                assert!(!root.join(&leaf).exists());
-            }
-        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
