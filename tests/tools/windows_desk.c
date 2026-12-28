@@ -19,6 +19,7 @@
  *   click X Y           moves the pointer there and clicks
  *   keys CHORD ...      presses each chord: virtual keys in hexadecimal with a
  *                       plus between them, "a5+51" for AltGr+Q
+ *   front               prints the process and the title of the window in front
  *   layout LAYOUT       has the window in front change to this layout
  *   read PID            prints what stands in the console of a process
  *   type PID TEXT       types TEXT and Enter into it
@@ -274,6 +275,18 @@ static int keys(int count, wchar_t **chords)
     return 0;
 }
 
+static int front(void)
+{
+    wchar_t title[128];
+    HWND window = GetForegroundWindow();
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    printf("%lu ", process);
+    put_text(stdout, title, GetWindowText(window, title, 128));
+    printf("\n");
+    return 0;
+}
+
 static int change_layout(const wchar_t *name)
 {
     HKL layout = LoadKeyboardLayout(name, 0);
@@ -373,6 +386,8 @@ int wmain(int argc, wchar_t **argv)
         return click(_wtoi(argv[2]), _wtoi(argv[3]));
     if (!wcscmp(what, L"keys") && argc > 2)
         return keys(argc - 2, argv + 2);
+    if (!wcscmp(what, L"front") && argc == 2)
+        return front();
     if (!wcscmp(what, L"layout") && argc == 3)
         return change_layout(argv[2]);
     if (!wcscmp(what, L"read") && argc == 3)

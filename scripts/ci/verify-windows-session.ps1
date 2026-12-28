@@ -445,13 +445,19 @@ Assert ($run.ExitCode -eq 0) "the client's installer ends with $($run.ExitCode) 
         # Without the first part, a copy may have come another way
         if ($apart) { Invoke-Part 'A copy comes and goes' {
             $came = "came $([char]0xfc)ber"
+            # The client takes a copy while its window is in front, so nothing here may take its place
+            Invoke-Seat @'
+$client = (Get-Process selkies-client | Select-Object -First 1).Id
+$front = Wait-For 'the client is in front' 10 { Invoke-Desk front | Where-Object { $_ -match "^$client " } }
+"in front, before the copy: $front"
+'@
             Set-Clipboard $came
             Invoke-Seat ("`$came = '$came'" + @'
 
 try { Wait-For "the desktop's copy" 15 { (Get-Clipboard) -ceq $came } | Out-Null }
 catch {
     $log = Get-Content "$room\client\client.log" | Where-Object { $_ -notmatch ' is drawn$' } | Select-Object -Last 10
-    throw "$_; the clipboard here holds '$(Get-Clipboard)', and the client says:`n$($log -join "`n")"
+    throw "$_; the clipboard here holds '$(Get-Clipboard)', in front is $(Invoke-Desk front), and the client says:`n$($log -join "`n")"
 }
 '@)
             "ok: the desktop's copy comes: $came"
@@ -528,6 +534,7 @@ Invoke-Part 'The server says when no other computer reaches it' {
         Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory $kind
         $now = @(Get-NetConnectionProfile).NetworkCategory
         Assert (-not ($now -ne $kind)) "Windows has the network as $($now -join ', ')"
+        "the firewall's kinds of network, 2 private and 4 public: $((New-Object -ComObject HNetCfg.FwPolicy2).CurrentProfileTypes)"
     }
     $networks = @(Get-NetConnectionProfile)
     Assert ($networks.Count -gt 0) "this machine is in a network: $($networks.Name -join ', ')"
@@ -551,6 +558,9 @@ Invoke-Part 'The server says when no other computer reaches it' {
         }
         "ok: $($said[0].Line)"
     } catch {
+        "the firewall's kinds of network by now: $((New-Object -ComObject HNetCfg.FwPolicy2).CurrentProfileTypes)" | Write-Host
+        Get-NetAdapter -IncludeHidden | Where-Object Status -eq 'Up' | Format-Table Name, InterfaceDescription, ifIndex | Out-String | Write-Host
+        if (Test-Path "$state\server.log") { Get-Content "$state\server.log" | Select-String 'server:' | ForEach-Object Line | Write-Host }
         Get-NetFirewallRule -DisplayName '*selkies*' -ErrorAction Ignore | Format-Table DisplayName, Enabled, Profile, Direction, Action | Out-String | Write-Host
         throw
     } finally {
