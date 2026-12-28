@@ -532,12 +532,14 @@ Invoke-Part {
         $have = @($all | Where-Object { -not $_.draft } | Sort-Object created_at -Descending | ForEach-Object {
             # One of a higher version is not replaced
             $file = $_.assets | Where-Object { $_.name -match '^selkies-(\d+\.\d+\.\d+)[^-]*-x86_64\.msi$' -and [version]$Matches[1] -le $mine }
-            if ($file) { [pscustomobject]@{ Tag = $_.tag_name; Url = $file.browser_download_url; Sum = $file.digest -replace '^sha256:' } }
+            if ($file) { [pscustomobject]@{ Tag = $_.tag_name; Name = $file.name; Url = $file.browser_download_url; Sum = $file.digest -replace '^sha256:' } }
         })
     } catch { Write-Host "::warning::GitHub does not list the releases, so no upgrade from one was tried: $_"; return }
     if (-not $have) { Write-Host '::warning::no release has an installer to upgrade from'; return }
-    $earlier = Join-Path ([IO.Path]::GetTempPath()) 'selkies-earlier.msi'
+    $folders = Join-Path ([IO.Path]::GetTempPath()) 'selkies-earlier'
     foreach ($one in @($have[0], $have[-1]) | Sort-Object Tag -Unique) {
+        # Under its own name: it may be the very one that is checked here, which Windows wants by that
+        $earlier = Join-Path (New-Item -ItemType Directory -Force (Join-Path $folders $one.Tag)) $one.Name
         Invoke-WebRequest $one.Url -OutFile $earlier
         Assert ((Get-FileHash $earlier).Hash -eq $one.Sum) "the installer of $($one.Tag) is the one GitHub has"
         try {
@@ -556,6 +558,7 @@ Invoke-Part {
             Assert-Gone
         } finally { foreach ($msi in $earlier, $first) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait } }
     }
+    Remove-Item -Recurse $folders
 }
 
 # The one line, in the PowerShell that every Windows has and in the newer one
