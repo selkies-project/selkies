@@ -114,6 +114,7 @@
  "client.micNotAllowed": "Micrô đang tắt: thiết bị này không cho phép máy khách dùng micrô. Bạn có thể thay đổi trong cài đặt hệ thống.",
  "client.micWanted": "Một chương trình trong phiên đang nghe micrô. Cho nó dùng micrô của bạn trong lúc đó?",
  "client.microphone": "Micrô",
+ "client.microphoneOpen": "Phiên đang nghe micrô của bạn.",
  "client.midiBusy": "Một chương trình khác đang dùng {name}",
  "client.midiNone": "Máy tính này không có MIDI cho các chương trình",
  "client.midiNowhere": "Phiên không có nơi nào để phát thiết bị MIDI",

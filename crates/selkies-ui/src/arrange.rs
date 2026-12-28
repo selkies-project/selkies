@@ -594,11 +594,13 @@ impl Stage<'_> {
                 Width::Own(if self.look.touch { 48.0 } else { 40.0 })
             })
         }));
+        let mut head = vec![
+            Node::bar("hub_header", row),
+            Node::group("hub_tabs", hub::tabs(state)),
+        ];
+        head.extend(hub::microphone(state));
         let rows = Rows {
-            head: vec![
-                Node::bar("hub_header", row),
-                Node::group("hub_tabs", hub::tabs(state)),
-            ],
+            head,
             body: hub::body(state),
             foot: if self.state.moved_by_pad {
                 vec![self.prompts()]

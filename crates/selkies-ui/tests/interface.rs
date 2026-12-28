@@ -9,7 +9,8 @@
 use std::collections::BTreeSet;
 
 use selkies_ui::contract::{
-    ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, UiCommand, UiShellId,
+    ClientCapabilities, ConnectionStatus, InputOwnership, SessionRole, StreamKind, UiCommand,
+    UiShellId,
 };
 use selkies_ui::font::{Face, measure_text};
 use selkies_ui::i18n::Locale;
@@ -723,6 +724,37 @@ fn a_running_session_is_not_said_to_run_and_another_state_is() {
         other => panic!("{other:?}"),
     });
     assert_eq!(says, ["", "paused"]);
+}
+
+#[test]
+fn the_hub_says_that_the_session_behind_it_hears_the_microphone() {
+    for preset in [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait] {
+        for locale in Locale::ALL {
+            let mut ui = hub_of(UiShellId::Pulse, preset.metrics());
+            ui.state.locale = locale;
+            ui.state.snapshot.status = ConnectionStatus::Connected;
+            ui.rebuild();
+            assert!(ui.scene().find("hub:microphone").is_none());
+            let settings = &mut ui.state.settings;
+            settings.set_client_override("microphone_enabled", json!(true), true);
+            for tab in 0..4 {
+                click(&mut ui, &format!("hub:tab:{tab}"));
+                assert!(ui.scene().find("hub:microphone").is_some(), "{tab}");
+            }
+            // The page's own two buttons that wait for an address are pale, as what cannot be pressed is.
+            let mut lints = ui.inspect().lints().into_iter();
+            let own = lints.find(|lint| lint.detail.contains("hub:microphone"));
+            assert!(own.is_none(), "{locale:?}: {own:?}");
+            let done = press(&mut ui, "hub:microphone_off");
+            let off = UiCommand::ToggleStream {
+                kind: StreamKind::Microphone,
+                enabled: false,
+            };
+            assert_eq!(done, [off]);
+            ui.rebuild();
+            assert!(ui.scene().find("hub:microphone").is_none());
+        }
+    }
 }
 
 #[test]

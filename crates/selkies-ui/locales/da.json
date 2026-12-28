@@ -114,6 +114,7 @@
  "client.micNotAllowed": "Mikrofonen er slået fra: Denne enhed tillader den ikke for klienten. Det kan ændres i systemets indstillinger.",
  "client.micWanted": "Et program i sessionen lytter efter en mikrofon. Skal det have din, så længe det gør?",
  "client.microphone": "Mikrofon",
+ "client.microphoneOpen": "Sessionen hører din mikrofon.",
  "client.midiBusy": "Et andet program bruger {name}",
  "client.midiNone": "Denne computer har ingen MIDI til programmer",
  "client.midiNowhere": "Sessionen har ingen steder at afspille MIDI-enheder",

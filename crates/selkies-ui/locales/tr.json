@@ -114,6 +114,7 @@
  "client.micNotAllowed": "Mikrofon kapalı: bu cihaz istemciye izin vermiyor. Bunu sistem ayarlarından değiştirebilirsiniz.",
  "client.micWanted": "Oturumdaki bir program mikrofon dinliyor. Dinlediği sürece sizinki verilsin mi?",
  "client.microphone": "Mikrofon",
+ "client.microphoneOpen": "Oturum mikrofonunuzu duyuyor.",
  "client.midiBusy": "{name} başka bir program tarafından kullanılıyor",
  "client.midiNone": "Bu bilgisayarda programlar için MIDI yok",
  "client.midiNowhere": "Oturumda MIDI cihazlarını çalacak bir yer yok",

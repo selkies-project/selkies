@@ -114,6 +114,7 @@
  "client.micNotAllowed": "Das Mikrofon ist aus: Dieses Gerät erlaubt es dem Client nicht. Sie können das in den Einstellungen des Systems ändern.",
  "client.micWanted": "Ein Programm in der Sitzung wartet auf Ton von einem Mikrofon. Soll es Ihres bekommen, solange es zuhört?",
  "client.microphone": "Mikro",
+ "client.microphoneOpen": "Die Sitzung hört Ihr Mikrofon.",
  "client.midiBusy": "Ein anderes Programm verwendet {name}",
  "client.midiNone": "Auf diesem Computer gibt es kein MIDI für Programme",
  "client.midiNowhere": "Die Sitzung kann MIDI-Geräte nirgends wiedergeben",

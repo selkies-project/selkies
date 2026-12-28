@@ -114,6 +114,7 @@
  "client.micNotAllowed": "마이크가 꺼져 있습니다. 이 기기가 클라이언트에 마이크를 허용하지 않습니다. 시스템 설정에서 바꿀 수 있습니다.",
  "client.micWanted": "세션의 프로그램이 마이크를 듣고 있습니다. 듣는 동안 내 마이크를 제공할까요?",
  "client.microphone": "마이크",
+ "client.microphoneOpen": "세션이 마이크 소리를 듣고 있습니다.",
  "client.midiBusy": "다른 프로그램이 {name}을(를) 사용 중입니다",
  "client.midiNone": "이 컴퓨터에는 프로그램이 사용할 MIDI가 없습니다",
  "client.midiNowhere": "세션에 MIDI 장치를 재생할 곳이 없습니다",

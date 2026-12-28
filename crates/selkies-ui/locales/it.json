@@ -114,6 +114,7 @@
  "client.micNotAllowed": "Il microfono è spento: questo dispositivo non lo consente al client. È possibile cambiarlo nelle impostazioni del sistema.",
  "client.micWanted": "Un programma della sessione ascolta un microfono. Vuoi dargli il tuo finché lo fa?",
  "client.microphone": "Micro",
+ "client.microphoneOpen": "La sessione sente il tuo microfono.",
  "client.midiBusy": "Un altro programma sta usando {name}",
  "client.midiNone": "Questo computer non offre MIDI ai programmi",
  "client.midiNowhere": "La sessione non ha dove riprodurre i dispositivi MIDI",

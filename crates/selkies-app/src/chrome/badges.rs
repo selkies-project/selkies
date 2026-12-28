@@ -19,11 +19,11 @@ const GAP: f32 = 6.0;
 
 impl ChromeState {
     /// The badges there are to show, with the bar or without, from the window's buttons on. The hub
-    /// closes the camera, but the session behind it goes on hearing the microphone.
+    /// closes the camera, and says of the microphone itself that it is open.
     fn badges(&self) -> impl Iterator<Item = ChromeButton> {
         let shown = self.enabled || self.overlay;
         let camera = (shown && self.camera).then_some(ChromeButton::CameraOff);
-        let microphone = self.microphone.then_some(ChromeButton::MicrophoneOff);
+        let microphone = (shown && self.microphone).then_some(ChromeButton::MicrophoneOff);
         camera.into_iter().chain(microphone)
     }
 
@@ -178,11 +178,10 @@ mod tests {
         for (camera, width) in [(false, W), (true, W), (true, 390.0), (true, 200.0)] {
             let mut chrome = chrome(camera);
             chrome.microphone = true;
-            // In a session, over the desktop in seamless mode, and in the hub.
-            for (session, overlay) in [(true, false), (false, true), (false, false)] {
+            // In a session, and over the desktop in seamless mode.
+            for (session, overlay) in [(true, false), (false, true)] {
                 chrome.set_in_session(session);
                 chrome.overlay = overlay;
-                let camera = camera && (session || overlay);
                 let rects: Vec<_> = chrome.badge_rects(width).collect();
                 assert_eq!(rects.len(), 1 + usize::from(camera));
                 let [x, y, w, h] = rects[rects.len() - 1];
@@ -212,6 +211,7 @@ mod tests {
     fn nothing_is_shown_where_the_session_has_no_camera() {
         assert_eq!(drawn(&chrome(false), 1.0), [0.0; 0]);
         let mut hub = chrome(true);
+        hub.microphone = true;
         hub.set_in_session(false);
         assert_eq!(drawn(&hub, 1.0), [0.0; 0], "the hub closes it");
     }

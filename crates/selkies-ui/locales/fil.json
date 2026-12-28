@@ -114,6 +114,7 @@
  "client.micNotAllowed": "Naka-off ang mikropono: hindi ito pinapayagan ng device na ito sa client. Mababago mo iyon sa mga setting ng system.",
  "client.micWanted": "May programa sa session na nakikinig sa mikropono. Ibigay ang sa iyo habang nakikinig ito?",
  "client.microphone": "Mic",
+ "client.microphoneOpen": "Naririnig ng session ang iyong mikropono.",
  "client.midiBusy": "Ginagamit ng ibang programa ang {name}",
  "client.midiNone": "Walang MIDI para sa mga programa ang computer na ito",
  "client.midiNowhere": "Walang mapagtugtugan ng mga MIDI device ang session",

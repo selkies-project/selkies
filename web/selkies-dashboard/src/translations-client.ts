@@ -72,6 +72,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "The session hears your microphone.",
             bufferRisk: "Can break the sound up without realtime priority.",
             controlsHere: "The controls are here",
             idle: "idle",
@@ -292,6 +293,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "La sesión oye su micrófono.",
             bufferRisk: "El sonido puede cortarse sin prioridad en tiempo real.",
             controlsHere: "Los controles están aquí",
             idle: "inactivo",
@@ -512,6 +514,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "会话正在接收您的麦克风声音。",
             bufferRisk: "没有实时优先级时，声音可能会断续。",
             controlsHere: "控制面板在这里",
             idle: "空闲",
@@ -732,6 +735,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "工作階段正在接收您的麥克風聲音。",
             bufferRisk: "沒有即時優先權時，聲音可能會斷續。",
             controlsHere: "控制面板在這裡",
             idle: "閒置",
@@ -952,6 +956,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "सत्र आपका माइक्रोफ़ोन सुन रहा है।",
             bufferRisk: "रीयलटाइम प्राथमिकता के बिना आवाज़ टूट सकती है।",
             controlsHere: "नियंत्रण यहाँ हैं",
             idle: "निष्क्रिय",
@@ -1172,6 +1177,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "A sessão está ouvindo seu microfone.",
             bufferRisk: "O som pode falhar sem prioridade em tempo real.",
             controlsHere: "Os controles estão aqui",
             idle: "inativo",
@@ -1392,6 +1398,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "La session entend votre microphone.",
             bufferRisk: "Le son peut être haché sans priorité temps réel.",
             controlsHere: "Les commandes sont ici",
             idle: "inactif",
@@ -1612,6 +1619,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "Сеанс слышит ваш микрофон.",
             bufferRisk: "Без приоритета реального времени звук может прерываться.",
             controlsHere: "Управление здесь",
             idle: "простой",
@@ -1832,6 +1840,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "Die Sitzung hört Ihr Mikrofon.",
             bufferRisk: "Ohne Echtzeitpriorität kann der Ton aussetzen.",
             controlsHere: "Hier ist die Steuerung",
             idle: "inaktiv",
@@ -2052,6 +2061,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "Oturum mikrofonunuzu duyuyor.",
             bufferRisk: "Gerçek zamanlı öncelik olmadan ses kesilebilir.",
             controlsHere: "Denetimler burada",
             idle: "boşta",
@@ -2272,6 +2282,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "La sessione sente il tuo microfono.",
             bufferRisk: "Senza priorità in tempo reale l'audio può interrompersi.",
             controlsHere: "I controlli sono qui",
             idle: "inattivo",
@@ -2492,6 +2503,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "De sessie hoort uw microfoon.",
             bufferRisk: "Zonder realtimeprioriteit kan het geluid haperen.",
             controlsHere: "De bediening zit hier",
             idle: "inactief",
@@ -2712,6 +2724,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "الجلسة تسمع الميكروفون لديك.",
             bufferRisk: "قد يتقطع الصوت من دون أولوية الوقت الحقيقي.",
             controlsHere: "عناصر التحكم هنا",
             idle: "خامل",
@@ -2932,6 +2945,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "세션이 마이크 소리를 듣고 있습니다.",
             bufferRisk: "실시간 우선순위가 없으면 소리가 끊길 수 있습니다.",
             controlsHere: "제어판은 여기에 있습니다",
             idle: "유휴",
@@ -3152,6 +3166,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "セッションがマイクの音声を受け取っています。",
             bufferRisk: "リアルタイム優先度がないと音が途切れることがあります。",
             controlsHere: "操作パネルはここです",
             idle: "アイドル",
@@ -3372,6 +3387,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "Phiên đang nghe micrô của bạn.",
             bufferRisk: "Âm thanh có thể bị ngắt quãng nếu không có quyền ưu tiên thời gian thực.",
             controlsHere: "Bảng điều khiển ở đây",
             idle: "nhàn rỗi",
@@ -3592,6 +3608,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "เซสชันกำลังรับเสียงจากไมโครโฟนของคุณ",
             bufferRisk: "เสียงอาจขาดเป็นช่วง ๆ หากไม่มีลำดับความสำคัญแบบเรียลไทม์",
             controlsHere: "แผงควบคุมอยู่ที่นี่",
             idle: "ว่าง",
@@ -3812,6 +3829,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "Naririnig ng session ang iyong mikropono.",
             bufferRisk: "Maaaring maputol-putol ang tunog kung walang realtime na priyoridad.",
             controlsHere: "Narito ang mga kontrol",
             idle: "nakatigil",
@@ -4032,6 +4050,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            microphoneOpen: "Sessionen hører din mikrofon.",
             bufferRisk: "Uden realtidsprioritet kan lyden hakke.",
             controlsHere: "Betjeningen er her",
             idle: "inaktiv",

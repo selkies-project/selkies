@@ -114,6 +114,7 @@
  "client.micNotAllowed": "マイクはオフです。このデバイスはクライアントにマイクの使用を許可していません。システムの設定で変更できます。",
  "client.micWanted": "セッション内のプログラムがマイクを使用しています。使用中はこのデバイスのマイクを渡しますか？",
  "client.microphone": "マイク",
+ "client.microphoneOpen": "セッションがマイクの音声を受け取っています。",
  "client.midiBusy": "{name} は別のプログラムが使用中です",
  "client.midiNone": "このコンピューターにはプログラムが使える MIDI がありません",
  "client.midiNowhere": "セッションには MIDI デバイスを再生する場所がありません",

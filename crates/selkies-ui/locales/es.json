@@ -114,6 +114,7 @@
  "client.micNotAllowed": "El micrófono está desactivado: este dispositivo no se lo permite al cliente. Puede cambiarlo en los ajustes del sistema.",
  "client.micWanted": "Un programa de la sesión escucha un micrófono. ¿Darle el suyo mientras lo haga?",
  "client.microphone": "Micro",
+ "client.microphoneOpen": "La sesión oye su micrófono.",
  "client.midiBusy": "Otro programa está usando {name}",
  "client.midiNone": "Este equipo no ofrece MIDI a los programas",
  "client.midiNowhere": "La sesión no tiene dónde reproducir los dispositivos MIDI",

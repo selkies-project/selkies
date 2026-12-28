@@ -9,7 +9,7 @@
 use serde_json::json;
 
 use super::Make;
-use crate::contract::{ConnectionStatus, UiCommand};
+use crate::contract::{ConnectionStatus, StreamKind, UiCommand};
 use crate::icons::ui as icon;
 use crate::state::{Homes, HubTab, SavedHost, SealSkinAppCard, SealSkinWorkspace, UiState};
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, Width, clean};
@@ -59,6 +59,32 @@ pub fn tabs(state: &UiState) -> Vec<Node> {
         .sharing(64.0)
     })
     .collect()
+}
+
+/// That the session behind the hub goes on hearing the microphone, with the button that ends it.
+pub fn microphone(state: &UiState) -> Option<Node> {
+    let make = Make::new(state);
+    let own = state.settings.client_override("microphone_enabled");
+    let is_heard = state.snapshot.status == ConnectionStatus::Connected
+        && own.and_then(serde_json::Value::as_bool) == Some(true);
+    is_heard.then(|| {
+        let mut says = Node::notice(
+            "hub:microphone",
+            make.words("client.microphoneOpen"),
+            Some(false),
+        );
+        let off = Act::Stream(StreamKind::Microphone, false);
+        says.children.push(
+            Node::button(
+                "hub:microphone_off",
+                make.words("buttons.microphoneDisableTitle"),
+                off,
+            )
+            .with_icon(icon::MIC_SLASH)
+            .sharing(180.0),
+        );
+        says
+    })
 }
 
 /// The buttons at the end of the hub's header.
