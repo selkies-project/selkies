@@ -190,6 +190,8 @@ async function openPage(engine: Engine, url: string, mode: string): Promise<[() 
     await page.goto(`${url}/`, { waitUntil: 'load' });
     // The clipboard needs the session's settings, which carry its clipboard policy.
     const connected = await waitUntil(async () => (await js(page, 'window.clipboard_enabled === true')) === true, 60, 0.5);
+    // The dashboard, whose pane is read, comes after the first picture.
+    await page.locator('#root > *').first().waitFor({ state: 'attached', timeout: 20_000 });
     const b = browser;
     return [() => (b ?? ctx).close(), page, connected, browser];
 }
