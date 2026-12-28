@@ -305,6 +305,19 @@ A change is ready when four questions have answers, and the commit or pull reque
 4. Is the change stripped to what makes it work? Every line the first two answers do not need is noise the maintainers
    have to sift; drop it, or say why it stays.
 
+**The release notes are kept in the same commit.** `release-notes/<version>.md`, of the version after the last tag, is
+written as the work happens and not at release time. A commit that changes what somebody who runs or uses Selkies sees
+adds a line there, or amends or removes the one it makes untrue: a feature, a setting or its default, a mend of what a
+release had, something removed, something to do at an upgrade, a known limitation that came or went. Name the settings,
+and give what an operator has to do its line under the heading on upgrading. These need no line: a mend of what no
+release has had, tests, workflows, comments, and refactoring. A commit that needs none says nothing about it. The mend of
+a flaw that is still private gets its line on the day of the release. Whoever lands somebody else's pull request adds the
+line it lacks, and the notes of a version that is tagged are changed no more.
+
+**A default asks for no more than the last release did.** A new function that needs something a plain host may lack (a
+domain, a certificate, another image, a kernel's feature, a published port) is off until it is asked for, or falls back
+by itself to what was there before.
+
 A change in an area a maintainer has said they are working on goes to a branch and a pull request carrying those
 answers, never straight to `main`, whatever standing permission to push `main` exists. An issue is closed by a
 maintainer, never by you. A pull request's `Closes` keyword is not you closing it; the maintainer's merge
