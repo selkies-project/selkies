@@ -378,24 +378,36 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
    * Shows the pointer the interface asks for while it is over the interface, and gives the stream its
    * own back after. The canvas takes no events, so the pointer is the one of the stream's element
    * below, which the core sets inline and `!important`: none at all where it paints the remote one
-   * itself. What the core sets meanwhile is taken for the one to give back.
+   * itself. The core also sets it with the mouse at rest, as the remote pointer changes, so the
+   * element is watched meanwhile and what the core set is kept as the one to give back. The core's
+   * plain `default` and `auto` are not `!important`, which tells them from the interface's.
    */
   let shownCursor = '';
   let streamCursor: [value: string, priority: string] = ['', ''];
+  const streamInput = (): HTMLElement | null => document.getElementById('overlayInput');
+  const showsOurs = (style: CSSStyleDeclaration): boolean => shownCursor !== ''
+    && style.getPropertyValue('cursor') === shownCursor && style.getPropertyPriority('cursor') === 'important';
+  const showCursor = (style: CSSStyleDeclaration, next: string): void => {
+    if (!showsOurs(style)) streamCursor = [style.getPropertyValue('cursor'), style.getPropertyPriority('cursor')];
+    shownCursor = next;
+    style.setProperty('cursor', next, 'important');
+  };
+  const cursorWatch = new MutationObserver(() => {
+    const style = streamInput()?.style;
+    if (style && shownCursor !== '' && !showsOurs(style)) showCursor(style, shownCursor);
+  });
   const syncCursor = (hit: number): void => {
-    const style = document.getElementById('overlayInput')?.style;
-    if (!style) return;
     const next = hit === HIT_PASS_THROUGH ? '' : hit === HIT_UI_CONTROL ? CURSOR_CSS[bridge.cursor()] : 'default';
-    const current = style.getPropertyValue('cursor');
-    const ours = shownCursor !== '' && current === shownCursor;
-    if (next === '' ? !ours : ours && next === shownCursor) {
-      shownCursor = next;
+    const input = streamInput();
+    if (!input || next === shownCursor) return;
+    if (next === '') {
+      cursorWatch.disconnect();
+      if (showsOurs(input.style)) input.style.setProperty('cursor', ...streamCursor);
+      shownCursor = '';
       return;
     }
-    if (!ours) streamCursor = [current, style.getPropertyPriority('cursor')];
-    shownCursor = next;
-    if (next === '') style.setProperty('cursor', ...streamCursor);
-    else style.setProperty('cursor', next, 'important');
+    if (shownCursor === '') cursorWatch.observe(input, { attributes: true, attributeFilter: ['style'] });
+    showCursor(input.style, next);
   };
 
   let activePointerId: number | null = null;
