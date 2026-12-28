@@ -7,6 +7,8 @@
 //! What Windows Installer calls, each by its name in `infra/windows/selkies.wxs`, which says when and
 //! what follows from a step that fails.
 
+use std::path::{Path, PathBuf};
+
 use windows::Win32::Foundation::{ERROR_INSTALL_FAILURE, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLMESSAGE, INSTALLMESSAGE_ERROR, INSTALLMESSAGE_INFO, MSIHANDLE, MsiCloseHandle,
@@ -18,6 +20,7 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
+use crate::keep::{folder, keep};
 use crate::run::{Done, programs, run, run_as_user, system};
 
 /// The error of the installer's own that `infra/windows/msi.sh` gives its text.
@@ -100,7 +103,7 @@ fn handed(install: MSIHANDLE) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&data[..length as usize]))
 }
 
-fn selkies() -> Result<std::path::PathBuf, String> {
+fn selkies() -> Result<PathBuf, String> {
     Ok(programs()?.join("Selkies").join("selkies.exe"))
 }
 
@@ -244,17 +247,24 @@ pub extern "system" fn RemovePads(install: MSIHANDLE) -> u32 {
     end(install, "RemovePads", false, itself(&["pads", "uninstall"]))
 }
 
-/// Remove the folder in which the installer is kept, where there is one.
+/// Keep the installer that is running, handed as its product's code and the path of the package.
+#[unsafe(no_mangle)]
+pub extern "system" fn KeepSetup(install: MSIHANDLE) -> u32 {
+    let done = handed(install).and_then(|handed| {
+        let (code, package) = handed.split_once('|').ok_or("no installer to keep")?;
+        keep(code, Path::new(package))
+    });
+    end(install, "KeepSetup", false, done)
+}
+
+/// Remove the folder in which installers are kept, where there is one.
 #[unsafe(no_mangle)]
 pub extern "system" fn RemoveSetup(install: MSIHANDLE) -> u32 {
-    let done = programs().and_then(|programs| {
-        let folder = programs.join("Selkies Setup");
-        match std::fs::remove_dir_all(&folder) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{} stays: {error}", folder.display()))
-            }
-            _ => Ok(()),
+    let done = folder().and_then(|folder| match std::fs::remove_dir_all(&folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{} stays: {error}", folder.display()))
         }
+        _ => Ok(()),
     });
     end(install, "RemoveSetup", false, done)
 }

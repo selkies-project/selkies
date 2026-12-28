@@ -60,6 +60,45 @@ function Assert-Refused {
 }
 function Get-Installed { Get-CimInstance Win32_Service -Filter "Name='Selkies'" }
 
+# The path Windows Installer copies from for a repair or another choice, as SYSTEM
+function Get-Source {
+    $product = Get-ChildItem HKLM:\SOFTWARE\Classes\Installer\Products | Where-Object { $_.GetValue('ProductName') -eq 'Selkies' }
+    $list = Get-ItemProperty "$($product.PSPath)\SourceList"
+    Join-Path ($list.LastUsedSource -replace '^n;\d+;') $list.PackageName
+}
+# What an account without rights can do to the installer at $msi: the names of all it was let do
+function Get-Done([string]$msi) {
+    $try = "$env:PUBLIC\selkies-try.ps1"
+    Set-Content $try @"
+`$msi, `$setup = '$msi', '$setup'
+`$own = [IO.Path]::GetDirectoryName(`$msi)
+`$tries = [ordered]@{
+    read = { [IO.File]::OpenRead(`$msi).Dispose() }
+    write = { [IO.File]::OpenWrite(`$msi).Dispose() }
+    delete = { [IO.File]::Delete(`$msi) }
+    add = { [IO.File]::WriteAllText("`$own\other.msi", 'x') }
+    'add beside it' = { [void][IO.Directory]::CreateDirectory("`$setup\other") }
+    'move the folder' = { [IO.Directory]::Move(`$setup, "`$setup 2") }
+    'make another' = { [void][IO.Directory]::CreateDirectory("`$setup 3") }
+    'take rights' = { icacls.exe `$msi /grant 'Users:F' | Out-Null; if (`$LASTEXITCODE) { throw 'no' } }
+}
+`$done = foreach (`$name in `$tries.Keys) { try { & `$tries[`$name]; `$name } catch { } }
+[IO.File]::WriteAllText('$env:PUBLIC\selkies-done.txt', (`$done -join ', '))
+"@
+    # net.exe asks about a password of more than 14 characters, and nobody answers
+    $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+    net.exe user selkies-plain $password /add | Out-Null
+    try {
+        $who = [pscredential]::new("$env:COMPUTERNAME\selkies-plain", (ConvertTo-SecureString $password -AsPlainText -Force))
+        $words = "-NoProfile -ExecutionPolicy Bypass -File `"$try`""
+        Start-Process powershell.exe $words -Credential $who -WorkingDirectory $env:windir -Wait
+        Get-Content -Raw "$env:PUBLIC\selkies-done.txt"
+    } finally {
+        net.exe user selkies-plain /delete | Out-Null
+        Remove-Item $try, "$env:PUBLIC\selkies-done.txt" -ErrorAction Ignore
+    }
+}
+
 function Assert-Gone {
     Assert (-not (Test-Path $folder)) 'the folder is gone'
     Assert (-not (Test-Path $setup)) 'nor is the one of the installer left'
@@ -120,6 +159,16 @@ foreach ($shortcut in $shortcuts) { Assert (Test-Path $shortcut) "$shortcut is t
 Assert ($null -eq (Get-Installed)) 'nobody asked for the service'
 Assert ((Get-Rules).Count -eq 0) 'nobody asked for the firewall rule'
 Assert (-not (Test-Path $camera) -and -not (Test-Path "$folder\selkies-camera.dll")) 'nobody asked for the camera'
+Invoke-Part {
+    $from = Get-Source
+    Assert ($from.StartsWith("$setup\") -and (Test-Path $from)) "Windows has the installer at $from, and not where it was opened"
+    Assert ((Get-FileHash $from).Hash -eq (Get-FileHash $first).Hash) 'which is the one that was opened'
+    $done = Get-Done $from
+    Assert ($done -eq 'read') "an account without rights reads it, and that is all: $done"
+    Remove-Item (Join-Path $folder 'LICENSE.txt')
+    Invoke-Installer "/fomus $($listed.PSChildName)"
+    Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a repair brings a file back out of it'
+}
 Invoke-Installer "/i `"$first`" ADDLOCAL=Service"
 $path = (Get-Installed).PathName
 Assert ($path -notmatch '--public') "the service alone answers this computer alone: $path"
@@ -217,6 +266,10 @@ foreach ($next in $candidate, $second) {
 }
 Assert ((Get-Rules).Count -eq 4) 'the rules are there once after the upgrade'
 Assert (Test-Path $camera) 'and the camera'
+Invoke-Part {
+    $from = Get-Source
+    Assert ((Get-FileHash $from).Hash -eq (Get-FileHash $second).Hash -and @(Get-ChildItem $setup).Count -eq 1) "an upgrade keeps its own installer, and that one alone: $from"
+}
 Assert ('192.0.2.1' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) 'a rule that was narrowed stays narrow'
 # These programs have a version, by which Windows Installer goes and not by the hash
 Invoke-Part { Assert-Repair $second }
@@ -280,14 +333,12 @@ Invoke-Part {
         Invoke-Installer "/i `"$breaks`" ADDLOCAL=Selkies,Service,Firewall"
         Get-NetFirewallRule -DisplayName Selkies | Set-NetFirewallRule -RemoteAddress 192.0.2.7
         $before = Get-Kept
-        # As the line for PowerShell keeps it, for Windows to repair the product from
-        New-Item -ItemType Directory $setup | Out-Null
-        Copy-Item $breaks $setup
         foreach ($words in "/x `"$breaks`"", "/i `"$breaks`" REMOVE=Firewall") {
             Invoke-Installer "$words BREAKS=1" 1603
             $after = Get-Kept
             Assert ($after -eq $before) "the service and the rules are as they were, an administrator's change among them: $after"
-            Assert (Test-Path "$setup\selkies-breaks.msi") 'and the installer is where Windows has it'
+            $from = Get-Source
+            Assert ($from.StartsWith("$setup\") -and (Test-Path $from)) "and the installer is where Windows has it: $from"
         }
         Assert ((Get-Installed).State -eq 'Running') 'and the service runs'
         # By its top feature again, with the rules there
@@ -304,44 +355,6 @@ function Invoke-Line([string]$shell, [int]$expected, [string]$features, [string[
     Assert ($LASTEXITCODE -eq $expected) "$shell runs the line, which ends with ${LASTEXITCODE}:`n$said"
     # A long message is broken by the width of the window, in the middle of a word too
     $script:said = $said -replace '\s'
-}
-# The path Windows Installer copies from for a repair or another choice, as SYSTEM
-function Get-Source {
-    $product = Get-ChildItem HKLM:\SOFTWARE\Classes\Installer\Products | Where-Object { $_.GetValue('ProductName') -eq 'Selkies' }
-    $list = Get-ItemProperty "$($product.PSPath)\SourceList"
-    Join-Path ($list.LastUsedSource -replace '^n;\d+;') $list.PackageName
-}
-# What an account without rights can do to the installer at $msi: the names of all it was let do
-function Get-Done([string]$msi) {
-    $try = "$env:PUBLIC\selkies-try.ps1"
-    Set-Content $try @"
-`$msi, `$setup = '$msi', '$setup'
-`$own = [IO.Path]::GetDirectoryName(`$msi)
-`$tries = [ordered]@{
-    read = { [IO.File]::OpenRead(`$msi).Dispose() }
-    write = { [IO.File]::OpenWrite(`$msi).Dispose() }
-    delete = { [IO.File]::Delete(`$msi) }
-    add = { [IO.File]::WriteAllText("`$own\other.msi", 'x') }
-    'add beside it' = { [void][IO.Directory]::CreateDirectory("`$setup\other") }
-    'move the folder' = { [IO.Directory]::Move(`$setup, "`$setup 2") }
-    'make another' = { [void][IO.Directory]::CreateDirectory("`$setup 3") }
-    'take rights' = { icacls.exe `$msi /grant 'Users:F' | Out-Null; if (`$LASTEXITCODE) { throw 'no' } }
-}
-`$done = foreach (`$name in `$tries.Keys) { try { & `$tries[`$name]; `$name } catch { } }
-[IO.File]::WriteAllText('$env:PUBLIC\selkies-done.txt', (`$done -join ', '))
-"@
-    # net.exe asks about a password of more than 14 characters, and nobody answers
-    $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
-    net.exe user selkies-plain $password /add | Out-Null
-    try {
-        $who = [pscredential]::new("$env:COMPUTERNAME\selkies-plain", (ConvertTo-SecureString $password -AsPlainText -Force))
-        $words = "-NoProfile -ExecutionPolicy Bypass -File `"$try`""
-        Start-Process powershell.exe $words -Credential $who -WorkingDirectory $env:windir -Wait
-        Get-Content -Raw "$env:PUBLIC\selkies-done.txt"
-    } finally {
-        net.exe user selkies-plain /delete | Out-Null
-        Remove-Item $try, "$env:PUBLIC\selkies-done.txt" -ErrorAction Ignore
-    }
 }
 Invoke-Part {
     try {
@@ -399,7 +412,7 @@ Invoke-Part {
         Invoke-Installer "/x `"$second`""
         Assert-Gone
 
-        # One that was installed from elsewhere, as the line did it before it kept the installer
+        # One that was opened by hand, and is gone since
         $before = New-Item -ItemType Directory -Force "$env:windir\Temp\selkies-before"
         # Under its own name, by which Windows Installer looks for it in the next folder
         Copy-Item $first $before
@@ -407,8 +420,7 @@ Invoke-Part {
         Remove-Item -Recurse $before
         Invoke-Line powershell.exe 0 ''
         $from = Get-Source
-        if ($from.StartsWith("$setup\")) { Write-Host "ok: the line takes the source of the same version over: $from" }
-        else { Write-Host "::warning::the same version once more leaves the source where it was: $from" }
+        Assert ($from.StartsWith("$setup\") -and (Test-Path $from) -and @(Get-ChildItem $setup).Count -eq 1) "the line leaves the installer that Windows knows: $from"
     } finally {
         foreach ($msi in $first, $candidate, $second) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait }
     }

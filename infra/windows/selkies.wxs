@@ -50,8 +50,8 @@
   where a policy has rollback off (RollbackDisabled): there DeleteServices and RemoveRules take
   the two on the way, and with no rule that refuses Windows asks after all.
 
-  What the line for PowerShell keeps of the installer (scripts/install.ps1) goes last too: it
-  is the source Windows has for the product, for as long as the product can come back.
+  The installer that is kept (below) comes and goes last too: it is the source Windows has for
+  the product, for as long as the product can come back.
 
   The gamepad driver is a feature of its own as well, only in an installer that is given
   one, which no release is (crates/selkies-pads/README.md): msi.sh cuts out what lies
@@ -83,8 +83,10 @@
   makes one: a printer is one user's, and an installer that runs as SYSTEM, or was let
   through by another account, does not know whose.
 
-  scripts/install.ps1 keeps the installer in Program Files\Selkies Setup, since Windows
-  copies from where a product came from, as SYSTEM, to repair it or to add a choice.
+  Windows copies from where a product came from, as SYSTEM, to repair it or to add a choice. So
+  the installer is kept in Program Files\Selkies Setup, where administrators alone write: by
+  scripts/install.ps1, which opens it there, or else by the installer itself (KeepSetup), which
+  takes the copy that Windows runs it from and not the file somebody opened.
   Removing the product takes that folder as well, which is there for no other way to install.
 
   No password is a property here, since the installer's log holds every property.
@@ -253,8 +255,14 @@
 
     <CustomAction Id="ForgetUser" BinaryKey="Steps" DllEntry="ForgetUser" Execute="deferred" Impersonate="yes" Return="ignore" />
     <CustomAction Id="RemovePrinter" BinaryKey="Steps" DllEntry="RemovePrinter" Execute="deferred" Impersonate="no" Return="ignore" />
-    <!-- Last of all, since a removal that is taken back needs its source again. The second is for where a
-         policy has rollback off -->
+    <!-- The product and the package that runs, for the steps of the same name. Those that end with Now are for
+         where a policy has rollback off -->
+    <CustomAction Id="NameSetup" Property="KeepSetup" Value="[ProductCode]|[DATABASE]" />
+    <CustomAction Id="NameSetupNow" Property="KeepSetupNow" Value="[ProductCode]|[DATABASE]" />
+    <CustomAction Id="NameKept" Property="SetupKept" Value="[ProgramFiles64Folder]Selkies Setup\" />
+    <CustomAction Id="KeepSetup" BinaryKey="Steps" DllEntry="KeepSetup" Execute="commit" Impersonate="no" Return="ignore" />
+    <CustomAction Id="KeepSetupNow" BinaryKey="Steps" DllEntry="KeepSetup" Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- Last of all, since a removal that is taken back needs its source again -->
     <CustomAction Id="RemoveSetup" BinaryKey="Steps" DllEntry="RemoveSetup" Execute="commit" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveSetupNow" BinaryKey="Steps" DllEntry="RemoveSetup" Execute="deferred" Impersonate="no" Return="ignore" />
 
@@ -285,6 +293,9 @@
       <DeleteServices>RollbackDisabled AND NOT UPGRADINGPRODUCTCODE</DeleteServices>
       <Custom Action="PassOverGoing" Sequence="51">SERVICEGOING</Custom>
       <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
+      <Custom Action="NameSetup" Sequence="1004" />
+      <Custom Action="NameSetupNow" Sequence="1005" />
+      <Custom Action="NameKept" Sequence="1006" />
       <!-- Behind MigrateFeatureStates (1200), which has an upgrade keep its choices, and InstallValidate
            (1400), before which REMOVE does not say ALL where the whole product goes by its features' names -->
       <Custom Action="NoteServiceTaken" Sequence="1401">(&amp;Service=2 AND !Service=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND SERVICEKEPT AND NOT &amp;Service=3)</Custom>
@@ -303,11 +314,13 @@
       <Custom Action="InstallService" Sequence="6408">&amp;Service=3 AND !Service&lt;&gt;3 AND NOT SERVICEFOUND AND NOT SERVICEKEPT</Custom>
       <Custom Action="RemoveService" Sequence="6409">ServiceTaken AND SERVICEFOUND</Custom>
       <Custom Action="StartService" Sequence="6410">SERVICEFOUND AND NOT ServiceTaken AND (NOT Installed OR (REINSTALL AND (REINSTALLMODE~&gt;&lt;"e" OR REINSTALLMODE~&gt;&lt;"a")))</Custom>
+      <Custom Action="KeepSetupNow" Sequence="6411">RollbackDisabled AND NOT Installed AND NOT OriginalDatabase~&lt;&lt;SetupKept</Custom>
       <Custom Action="DropService" Sequence="6412">REMOVE~="ALL" AND SERVICEFOUND AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="DropRules" Sequence="6413">RulesTaken OR (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="RefuseOthers" Sequence="6414">RulesTaken AND SERVICEFOUND AND NOT ServiceTaken</Custom>
       <Custom Action="StopRefusing" Sequence="6415">ServiceTaken AND NOT RulesTaken</Custom>
       <Custom Action="RemoveSetup" Sequence="6416">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="KeepSetup" Sequence="6417">NOT Installed AND NOT OriginalDatabase~&lt;&lt;SetupKept</Custom>
     </InstallExecuteSequence>
     <UIRef Id="SetupUI" />
   </Product>

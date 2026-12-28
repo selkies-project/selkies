@@ -19,7 +19,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentThread,
     GetExitCodeProcess, INFINITE, OpenThreadToken, PROCESS_INFORMATION, STARTUPINFOW,
@@ -45,9 +45,19 @@ pub fn programs() -> Result<PathBuf, String> {
 
 /// Windows' own folder of programs.
 pub fn system() -> Result<PathBuf, String> {
-    let mut name = [0; 260];
     // SAFETY: the buffer is as long as the call is told.
-    let length = unsafe { GetSystemDirectoryW(Some(&mut name)) } as usize;
+    named(|name| unsafe { GetSystemDirectoryW(Some(name)) })
+}
+
+/// The folder of Windows.
+pub fn windows() -> Result<PathBuf, String> {
+    // SAFETY: as above.
+    named(|name| unsafe { GetSystemWindowsDirectoryW(Some(name)) })
+}
+
+fn named(ask: impl Fn(&mut [u16]) -> u32) -> Result<PathBuf, String> {
+    let mut name = [0; 260];
+    let length = ask(&mut name) as usize;
     match name.get(..length) {
         Some(name) if length > 0 => Ok(PathBuf::from(std::ffi::OsString::from_wide(name))),
         _ => Err("no folder of the system".to_owned()),

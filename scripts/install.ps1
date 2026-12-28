@@ -303,10 +303,20 @@ try {
 
     $code = Invoke-Program $installer "/i `"$([IO.Path]::Combine($own, $msi))`" $how"
 
-    # The version that is there keeps its installer, and no other does
+    # The version that is there keeps its installer, and no other does. Where it was installed by hand,
+    # it has kept one itself, which stays the one that Windows knows
     if (-not [IO.File]::Exists($selkies)) { Remove-Folder $kept }
-    elseif ($code -in 0, 3010) { foreach ($other in [IO.Directory]::GetDirectories($kept)) { if ($other -ne $own) { Remove-Folder $other } } }
-    elseif ($isNew) { Remove-Folder $own }
+    elseif ($code -in 0, 3010) {
+        $known = $own
+        $products = $machine.OpenSubKey('SOFTWARE\Classes\Installer\Products')
+        foreach ($name in $products.GetSubKeyNames()) {
+            $product = $products.OpenSubKey($name)
+            if ($product.GetValue('ProductName') -ne 'Selkies') { continue }
+            $source = "$($product.OpenSubKey('SourceList').GetValue('LastUsedSource'))" -replace '^n;\d+;' -replace '\\$'
+            if ($source -and [IO.Path]::GetDirectoryName($source) -eq $kept -and [IO.Directory]::Exists($source)) { $known = $source }
+        }
+        foreach ($other in [IO.Directory]::GetDirectories($kept)) { if ($other -ne $known) { Remove-Folder $other } }
+    } elseif ($isNew) { Remove-Folder $own }
 
     # Somebody who has Selkies closes its installer, and wants the drivers
     if ($code -eq 1602 -and $drivers -and [IO.File]::Exists($selkies)) { $code = 0 }

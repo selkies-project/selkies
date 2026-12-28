@@ -6615,6 +6615,7 @@ name = "selkies-setup"
 version = "0.0.0"
 dependencies = [
  "windows",
+ "windows-registry",
 ]
 
 [[package]]
