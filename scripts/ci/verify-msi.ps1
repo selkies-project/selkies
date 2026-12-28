@@ -8,7 +8,8 @@
 # firewall rule, and is removed; puts them in with both, repairs them, is
 # upgraded with the arguments of the service kept, and is removed with nothing
 # left behind but the user's own files. The programs state one product, version,
-# and publisher. Last, the one line of the docs (scripts/install.ps1) installs it.
+# and publisher. Then it takes the place of pre-releases that are out. Last, the
+# one line of the docs (scripts/install.ps1) installs it.
 #
 # Usage: verify-msi.ps1 <folder of the program and the installer> <folder of the later installers>
 param([Parameter(Mandatory)][string]$Media, [Parameter(Mandatory)][string]$Later)
@@ -446,6 +447,40 @@ Invoke-Part {
         Invoke-Installer "/i `"$breaks`" REMOVE=Selkies"
     } finally { Start-Process msiexec.exe "/x `"$breaks`" /qn" -Wait }
     Assert-Gone
+}
+
+# From what people have: the newest pre-release with an installer, and the oldest that is still there
+Invoke-Part {
+    $mine = [version]($expected -replace '^(\d+\.\d+\.\d+).*', '$1')
+    try {
+        $all = Invoke-RestMethod 'https://api.github.com/repos/selkies-project/selkies/releases?per_page=100'
+        $have = @($all | Where-Object { -not $_.draft } | Sort-Object created_at -Descending | ForEach-Object {
+            # One of a higher version is not replaced
+            $file = $_.assets | Where-Object { $_.name -match '^selkies-(\d+\.\d+\.\d+)[^-]*-x86_64\.msi$' -and [version]$Matches[1] -le $mine }
+            if ($file) { [pscustomobject]@{ Tag = $_.tag_name; Url = $file.browser_download_url; Sum = $file.digest -replace '^sha256:' } }
+        })
+    } catch { Write-Host "::warning::GitHub does not list the releases, so no upgrade from one was tried: $_"; return }
+    if (-not $have) { Write-Host '::warning::no release has an installer to upgrade from'; return }
+    $earlier = Join-Path ([IO.Path]::GetTempPath()) 'selkies-earlier.msi'
+    foreach ($one in @($have[0], $have[-1]) | Sort-Object Tag -Unique) {
+        Invoke-WebRequest $one.Url -OutFile $earlier
+        Assert ((Get-FileHash $earlier).Hash -eq $one.Sum) "the installer of $($one.Tag) is the one GitHub has"
+        try {
+            Invoke-Installer "/i `"$earlier`" ADDLOCAL=ALL"
+            Get-NetFirewallRule -DisplayName Selkies | Set-NetFirewallRule -RemoteAddress 192.0.2.9
+            $path, $count = (Get-Installed).PathName, (Get-Rules).Count
+            Invoke-Installer "/i `"$first`""
+            $after = Get-Installed
+            Assert ($after.State -eq 'Running' -and $after.PathName -eq $path) "from $($one.Tag) the service runs on with its arguments: $path"
+            Assert ((Get-Rules).Count -eq $count -and '192.0.2.9' -in (Get-Rules | Get-NetFirewallAddressFilter).RemoteAddress) "the $count rules are as they were"
+            Assert-Fields "$folder\selkies.exe"
+            Assert ((Get-FileHash "$folder\selkies.exe").Hash -eq (Get-FileHash (Get-Item "$Media/*.exe")).Hash) 'the program is the new one'
+            $from = Get-Source
+            Assert ($from.StartsWith("$setup\") -and (Test-Path $from)) "and Windows has the new installer at $from"
+            Invoke-Installer "/x `"$first`""
+            Assert-Gone
+        } finally { foreach ($msi in $earlier, $first) { Start-Process msiexec.exe "/x `"$msi`" /qn" -Wait } }
+    }
 }
 
 # The one line, in the PowerShell that every Windows has and in the newer one
