@@ -1787,7 +1787,10 @@ impl RtcEngine {
 
     /// Broadcast a cursor update, remembering it for late-joining peers.
     pub fn send_cursor_data(&self, data: Json) {
-        self.broadcast("cursor", &data);
+        let message: Arc<str> = json!({"type": "cursor", "data": data}).to_string().into();
+        for channel in self.open_channels() {
+            channel.send_cursor(&message);
+        }
         *self.last_cursor.lock() = Some(data);
     }
 

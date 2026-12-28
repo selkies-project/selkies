@@ -39,6 +39,7 @@ use tokio_websockets::{CloseCode, Message};
 
 use crate::capture::still::StillTiles;
 use crate::files::pacing::{SessionPing, UplinkClock};
+use crate::input::cursor::CursorTurn;
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
 use crate::ws::audio::{AUDIO_QUIET, RedShed};
 use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame, opens_stream};
@@ -475,6 +476,8 @@ pub struct Client {
     primary: AtomicBool,
     /// The still screen's tiles waiting for room on the path (`WsService::run_still_tiles`).
     pub still_tiles: StillTiles,
+    /// The pointer's images (`WsService::send_cursor_data`).
+    pub cursor: CursorTurn,
     /// The answers of the pings written by `ping_behind_answered`, by counter, and when each
     /// went.
     pong_answers: Mutex<Vec<(u64, f64, PongAnswer)>>,
@@ -580,6 +583,7 @@ impl Client {
             steered: Mutex::new(None),
             primary: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
+            cursor: CursorTurn::default(),
             pong_answers: Mutex::new(Vec::new()),
             opening_rtt_ms: Mutex::new(None),
             resting_rtt_ms: Mutex::new(None),

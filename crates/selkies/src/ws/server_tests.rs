@@ -5950,6 +5950,29 @@ async fn a_reply_the_socket_cannot_take_holds_up_no_input() {
     );
 }
 
+/// A pointer that changes faster than a page's path takes its images, as another machine or a guest
+/// can have it do for as long as it likes, leaves nothing piled up, and the page has the last one.
+#[tokio::test]
+async fn a_pointer_that_never_rests_does_not_pile_up_for_a_slow_page() {
+    let rig = Rig::new();
+    let liveness = crate::ws::client::Liveness::default();
+    let slow = FakeSocket::new(rig.service.next_client_id(), 1024.0, 0, liveness);
+    let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), slow.client.clone());
+    assert!(conn.handshake("", "", None, false).await);
+    let fast = rig.viewer().await;
+    let image = "x".repeat(4096);
+    for n in 0..1000 {
+        rig.service
+            .send_cursor_data(json!({"curdata": image, "handle": n}));
+        tokio::task::yield_now().await;
+    }
+    settle().await;
+    let owed = slow.client.write_backlog().unwrap();
+    assert!(owed < 100_000, "{owed} bytes wait for the slow page");
+    let last = fast.texts().await.pop().expect("the other page is told");
+    assert!(last.contains("\"handle\":999"), "{}", &last[4000..]);
+}
+
 /// A page that reads, but slower than it asks for replies, is dropped once its unwritten
 /// replies pass the bound rather than growing the outbox.
 #[tokio::test]

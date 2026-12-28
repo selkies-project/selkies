@@ -16,10 +16,12 @@
 //! path dedupe one shape to one client cache entry.
 
 use std::io::Cursor as IoCursor;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage};
+use parking_lot::Mutex;
 use serde::Serialize;
 
 use super::x11_link::XCursorImage;
@@ -38,6 +40,31 @@ pub struct CursorMessage {
     pub hoty: u32,
     /// Content handle; 0 means hide.
     pub handle: u32,
+}
+
+/// The pointer's images on their way to one page. One is sent at a time, and of those that come
+/// meanwhile the newest alone is kept: another machine or a guest may change its pointer faster than
+/// the page's path takes the images, for as long as it likes.
+#[derive(Debug, Default)]
+pub struct CursorTurn(Mutex<Option<Option<Arc<str>>>>);
+
+impl CursorTurn {
+    /// Whether the caller is to send `cursor`, and after it what [`Self::next`] gives; else whoever
+    /// sends one now does.
+    pub fn begin(&self, cursor: &Arc<str>) -> bool {
+        let mut turn = self.0.lock();
+        let sends = turn.is_none();
+        *turn = Some((!sends).then(|| cursor.clone()));
+        sends
+    }
+
+    /// The image that came while the last one was sent; without one the turn is over.
+    pub fn next(&self) -> Option<Arc<str>> {
+        let mut turn = self.0.lock();
+        let next = turn.take().flatten();
+        *turn = next.is_some().then_some(None);
+        next
+    }
 }
 
 /// Convert premultiplied RGBA to straight alpha, the integer math pixelflux uses:

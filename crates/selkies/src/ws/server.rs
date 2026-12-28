@@ -2522,15 +2522,30 @@ impl WsService {
     }
 
     /// Broadcast a cursor change from pixelflux's cursor thread, cached for late joiners.
+    /// A page still being sent one gets the newest after it ([`CursorTurn`]).
+    ///
+    /// [`CursorTurn`]: crate::input::cursor::CursorTurn
     pub fn send_cursor_data(&self, payload: Json) {
-        self.st.lock().last_cursor = Some(payload.clone());
-        if self.reg.lock().clients.is_empty() {
-            return;
+        let cursor: Arc<str> = format!("cursor,{payload}").into();
+        self.st.lock().last_cursor = Some(payload);
+        for client in self.clients() {
+            if !client.cursor.begin(&cursor) {
+                continue;
+            }
+            let (service, mut next) = (self.arc(), Some(cursor.clone()));
+            self.runtime.spawn(async move {
+                while let Some(cursor) = next {
+                    if crate::ws::client::send_text_to(&client, &cursor, true)
+                        .await
+                        .is_err()
+                    {
+                        service.discard(&[client.id]);
+                        return;
+                    }
+                    next = client.cursor.next();
+                }
+            });
         }
-        let service = self.arc();
-        self.runtime.spawn(async move {
-            service.tell_everyone(&format!("cursor,{payload}")).await;
-        });
     }
 
     /// Send a system action to one connection, or to every one for none (`command_error,...`,

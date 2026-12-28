@@ -31,6 +31,7 @@ use serde_json::{Value as Json, json};
 use tokio::sync::mpsc;
 
 use crate::capture::still::{StillTiles, StillWindow};
+use crate::input::cursor::CursorTurn;
 
 /// The bytes a message must reach before it is worth compressing.
 pub const GZIP_MIN_BYTES: usize = 512;
@@ -38,6 +39,9 @@ pub const GZIP_MIN_BYTES: usize = 512;
 /// How long a still tile waits for the peer to acknowledge what the channel sent before it goes
 /// anyway.
 const STILL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the pointer's next image waits for the peer to acknowledge what went before it.
+const CURSOR_DRAIN: Duration = Duration::from_secs(5);
 
 /// How often what the peer acknowledged of the still tiles' parts is read while any is out.
 const STILL_POLL: Duration = Duration::from_millis(2);
@@ -77,6 +81,10 @@ pub struct ChannelTx {
     /// The page lays the still screen's exact pixels over its video (`_still,1`), and the tiles
     /// waiting for the channel to drain.
     still: Arc<(AtomicBool, StillTiles)>,
+    /// The pointer's images (`send_cursor`).
+    cursor: Arc<CursorTurn>,
+    /// Where the channel's tasks run, for a sender on a thread of its own.
+    runtime: tokio::runtime::Handle,
 }
 
 /// Compress for the wire at gzip's default level.
@@ -125,6 +133,8 @@ impl ChannelTx {
             gz: Arc::new(AtomicBool::new(false)),
             open,
             still: Arc::default(),
+            cursor: Arc::default(),
+            runtime: tokio::runtime::Handle::current(),
         }
     }
 
@@ -139,6 +149,8 @@ impl ChannelTx {
                 gz: Arc::new(AtomicBool::new(false)),
                 open: Arc::new(AtomicBool::new(true)),
                 still: Arc::default(),
+                cursor: Arc::default(),
+                runtime: tokio::runtime::Handle::current(),
             },
             rx,
         )
@@ -181,6 +193,29 @@ impl ChannelTx {
     pub fn send_typed(&self, msg_type: &str, data: &Json) {
         let payload = json!({"type": msg_type, "data": data}).to_string();
         self.send_prepared(payload, None);
+    }
+
+    /// Send the pointer's image, a `cursor` message, from any thread. The association takes whatever
+    /// it is handed, so the next one waits until the peer has acknowledged most of what went before,
+    /// and the newest alone does ([`CursorTurn`]).
+    pub fn send_cursor(&self, message: &Arc<str>) {
+        if !self.is_open() || !self.cursor.begin(message) {
+            return;
+        }
+        self.send_prepared(message.to_string(), None);
+        let channel = self.clone();
+        self.runtime.spawn(async move {
+            loop {
+                // A path that stands still is sent one each time all the same.
+                channel.drain(CURSOR_DRAIN).await;
+                match channel.cursor.next() {
+                    Some(next) if channel.is_open() => {
+                        channel.send_prepared(next.to_string(), None)
+                    }
+                    _ => return,
+                }
+            }
+        });
     }
 
     /// Send a serialized message, compressed where the channel takes it; `gz` reuses a compression
@@ -359,4 +394,79 @@ pub enum MessageRefused {
     Undecodable,
     /// A binary frame: every verb is text.
     Binary,
+}
+
+#[cfg(test)]
+mod tests {
+    use selkies_rtc::sctp::{
+        ChannelState, DataChannelParameters, DtlsDatagrams, SctpEvent, SctpTransport, Side,
+    };
+
+    use super::*;
+
+    /// A path to the other association, until it stands still.
+    struct Wire(mpsc::Sender<Bytes>, Arc<AtomicBool>);
+
+    impl DtlsDatagrams for Wire {
+        fn send(&self, packet: &[u8]) {
+            if !self.1.load(Ordering::SeqCst) {
+                let _ = self.0.try_send(Bytes::copy_from_slice(packet));
+            }
+        }
+    }
+
+    /// Wait for the event `pick` takes something of.
+    async fn told<T>(
+        events: &mut mpsc::UnboundedReceiver<SctpEvent>,
+        pick: impl Fn(SctpEvent) -> Option<T>,
+    ) -> T {
+        let wait = async {
+            loop {
+                let event = events.recv().await.expect("the association runs");
+                if let Some(found) = pick(event) {
+                    return found;
+                }
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        told.expect("told in time")
+    }
+
+    /// The pointer of another machine or a guest changes for as long as that likes. A path that takes
+    /// none of the images leaves none piled up, and the page has the last one once it does again.
+    #[tokio::test]
+    async fn a_pointer_that_never_rests_does_not_pile_up_on_a_path_that_stands_still() {
+        let still = Arc::new(AtomicBool::new(false));
+        let (to_page, page_in) = mpsc::channel(4096);
+        let (to_server, server_in) = mpsc::channel(4096);
+        let wire = |to| Arc::new(Wire(to, still.clone()));
+        let (_page, mut heard) =
+            SctpTransport::spawn(Side::Client, false, None, wire(to_server), page_in);
+        let (server, mut events) =
+            SctpTransport::spawn(Side::Server, true, None, wire(to_page), server_in);
+        let input = DataChannelParameters::new("input", true);
+        let input = server.open_channel(input).await.expect("opens");
+        told(&mut events, |event| {
+            matches!(event, SctpEvent::ChannelState(0, ChannelState::Open)).then_some(())
+        })
+        .await;
+        let channel = ChannelTx::spawn(input.clone());
+
+        still.store(true, Ordering::SeqCst);
+        channel.send_text("x".repeat(100_000));
+        let image = "x".repeat(4096);
+        for n in 0..1000 {
+            channel.send_cursor(&format!("{n} {image}").into());
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let owed = input.unacknowledged_amount().await;
+        assert!(owed < 150_000, "{owed} bytes wait for the page");
+        still.store(false, Ordering::SeqCst);
+        told(&mut heard, |event| match event {
+            SctpEvent::Message(0, Message::Text(text)) if text.starts_with("999 ") => Some(()),
+            _ => None,
+        })
+        .await;
+    }
 }
