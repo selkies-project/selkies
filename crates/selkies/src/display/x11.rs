@@ -897,7 +897,14 @@ impl X11 {
 
     /// Best-effort renewal (or clearing) of XFixes pointer barriers from live `_SELKIES_AGENT_SCREEN`
     /// state so post-apply error paths and `xrandr` fallbacks never leave barriers stale or absent.
+    ///
+    /// Skips while `self.conn` holds an X server grab (`grab_depth > 0`): `update_pointer_barriers`
+    /// talks to the server over the separate `barrier_conn` client, which would deadlock until the
+    /// outer `grabbed` block unwinds (and the outer caller refreshes on `Err` after ungrabbing).
     pub(super) fn refresh_pointer_barriers(&mut self, user_rects: &[Rect]) {
+        if self.grab_depth > 0 {
+            return;
+        }
         let active = self.read_agent_screen_prop().ok().flatten().is_some();
         let _ = self.update_pointer_barriers(user_rects, active);
     }
