@@ -83,8 +83,8 @@
 //! first, which a key frame asked for later waits behind. So the path to the page a display
 //! belongs to is opened as TCP opens one (`Flight::open`): `FLIGHT_OPENING_BYTES` in flight, and
 //! as many more as the page has counted since, which doubles with each round trip of a path that
-//! carries the stream. A path read late ends it, as do `FLIGHT_UNANSWERED_S` and an ack that
-//! stamps nothing.
+//! carries the stream. One frame goes with none in flight, however large. A path read late ends
+//! it, as do `FLIGHT_UNANSWERED_S` and an ack that stamps nothing.
 //!
 //! A queue that builds slowly, under a path carrying most of the stream, is left to the
 //! display's congestion steer, which reads it over its own windows.
@@ -387,11 +387,16 @@ impl Flight {
         self.opening = None;
     }
 
-    /// Whether the opening allowance has no room for `more` bytes at `now`.
+    /// Whether the opening allowance has no room for `more` bytes at `now`. With no bulk frame in
+    /// flight one goes whatever its size: nothing would be counted meanwhile, so no wait would
+    /// make room for it.
     fn opening_full(&self, now: f64, more: usize) -> bool {
         let Some((from, Some(began))) = self.opening else {
             return false;
         };
+        if self.delivered >= self.bulk_written {
+            return false;
+        }
         let counted = from.max(self.delivered);
         now - began <= FLIGHT_UNANSWERED_S
             && self.written - counted + more as u64 > FLIGHT_OPENING_BYTES + (counted - from)
@@ -2332,6 +2337,23 @@ mod tests {
             flight.clear(2.0, FLIGHT_LATE_S, true),
             "acks without a stamp"
         );
+    }
+
+    #[test]
+    fn a_large_frame_behind_a_small_first_picture_finds_room_on_an_empty_path() {
+        // 100 Mbit/s: a first picture of 8 KiB, a still screen, then a window of 150 KB.
+        let mut path = Path::new(12_500_000.0, 0.02);
+        let mut flight = Flight::default();
+        flight.open();
+        path.write_key(&mut flight, 8_192, 10.0);
+        let mut now = 10.0;
+        while now < 11.0 {
+            now += 0.001;
+            path.deliver(&mut flight, now);
+        }
+        assert_eq!(flight.in_flight(), 0);
+        assert!(flight.would_clear(now, 150_000));
+        assert!(!flight.bulk_pacing(now, 0.1, 150_000).paced);
     }
 
     #[test]

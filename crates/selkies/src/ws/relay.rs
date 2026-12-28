@@ -2656,6 +2656,32 @@ mod tests {
         assert!(!r.relay.waits(), "until none was left out for a while");
     }
 
+    /// A window that opens over a still screen goes out at once on a path being opened that has
+    /// nothing in flight, whatever its size.
+    #[tokio::test]
+    async fn a_large_frame_over_a_still_screen_goes_while_its_path_is_opened() {
+        reset_clock();
+        let r = rig(true, true, 1_000_000, None);
+        let mut flight = crate::ws::flight::Flight::default();
+        flight.open();
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        flight.wrote(414, now(), true, Some(1), true, false);
+        advance(0.05);
+        let said = crate::ws::flight::Said {
+            received: 414,
+            frame: 1,
+            held: 0.0,
+        };
+        assert!(flight.note_stamp(now() + 5_000.0, said, now()));
+        advance(1.0);
+        let window = chunk(2, 1, false, 150_000, 0, WIRE_H264, false);
+        let pacing = flight.bulk_pacing(now(), VIDEO_RELAY_PACED_SECONDS, window.data.len());
+        let asked = r.relay.offer_paced(window, pacing);
+        assert_eq!((asked, r.ids()), (false, vec![2]));
+    }
+
     #[tokio::test]
     async fn a_frame_predicting_past_a_run_waits_as_any_other_for_the_paced_owners_room() {
         reset_clock();
