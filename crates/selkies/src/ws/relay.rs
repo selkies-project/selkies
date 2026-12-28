@@ -64,7 +64,8 @@
 //! the newest there is, and the frame coded on the relay's word goes. At 3840x2160 software H.264
 //! keeps five references, and a page of 4:4:4 text that is flung comes to 390 kB a frame at its
 //! coarsest: 20 Mbit/s took six a second of the fifteen coded, and runs as long as the references
-//! were left out, each answered with a key frame larger still.
+//! were left out, each answered with a key frame larger still. A page whose messages go apart is not
+//! waited for: beside short stalls of its path the picture stood still for seconds.
 //!
 //! Where the encoder names the frame each one predicts from (a whole-frame session; the wire
 //! header's last field), a page that does not own its display is served as a selective
@@ -1173,8 +1174,13 @@ impl VideoRelay {
     /// Whether a frame like `last`, captured now, finds room on this page's path once it is coded
     /// (`CaptureSettings::frame_room`), those after `last` that are not coded yet going ahead of
     /// it. The frame captured on this word goes (`Inner::told_room`), and is counted in
-    /// what must clear for the next. A `gated` owner is sent nothing, so it has none.
+    /// what must clear for the next. A `gated` owner is sent nothing, so it has none. A page whose
+    /// messages go apart is not waited for, and no word is given: its frames find room or are left
+    /// out once coded.
     pub fn frame_room(&self, last: CodedFrame, gated: bool) -> bool {
+        if self.client.sends_apart() {
+            return true;
+        }
         if gated {
             return false;
         }
@@ -2436,6 +2442,17 @@ mod tests {
             "3 is on its way"
         );
         assert!(!r.relay.frame_room(last(2, 0.3, 0), true), "gated");
+        r.relay.inner.lock().told_room.clear();
+        r.page.apart.store(true, Ordering::Relaxed);
+        assert!(
+            r.relay.frame_room(last(2, 0.1, 0), false) && r.relay.frame_room(last(2, 0.1, 0), true),
+            "no frame waits for a link whose messages go apart"
+        );
+        assert!(
+            r.relay.inner.lock().told_room.is_empty(),
+            "nor goes on a word"
+        );
+        r.page.apart.store(false, Ordering::Relaxed);
         r.relay.inner.lock().tracked = false;
         assert!(r.relay.frame_room(last(2, 0.0, 0), false), "none left out");
         r.relay.inner.lock().tracked = true;

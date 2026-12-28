@@ -2146,11 +2146,13 @@ pub(crate) mod testing {
     pub struct Page {
         pub client: Arc<Client>,
         pub unsent: Arc<AtomicI64>,
+        /// Whether the link's messages go apart (`SocketLink::sends_apart`).
+        pub apart: Arc<AtomicBool>,
         pub sent: Arc<Mutex<Vec<Frame>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
-    pub struct PageLink(pub Arc<AtomicI64>);
+    pub struct PageLink(pub Arc<AtomicI64>, pub Arc<AtomicBool>);
 
     impl SocketLink for PageLink {
         fn unsent_bytes(&self) -> Option<i64> {
@@ -2160,11 +2162,16 @@ pub(crate) mod testing {
         fn bytes_acked(&self) -> Option<i64> {
             None
         }
+
+        fn sends_apart(&self) -> bool {
+            self.1.load(Ordering::Relaxed)
+        }
     }
 
     impl Page {
         pub fn new(id: ClientId, role: &str) -> Page {
             let unsent = Arc::new(AtomicI64::new(0));
+            let apart = Arc::new(AtomicBool::new(false));
             let perms = Perms {
                 token: None,
                 role: role.into(),
@@ -2176,7 +2183,7 @@ pub(crate) mod testing {
                 id,
                 "127.0.0.1:1".parse().unwrap(),
                 perms,
-                Box::new(PageLink(unsent.clone())),
+                Box::new(PageLink(unsent.clone(), apart.clone())),
                 Liveness::default(),
             );
             let sent = Arc::new(Mutex::new(Vec::new()));
@@ -2194,6 +2201,7 @@ pub(crate) mod testing {
             Page {
                 client,
                 unsent,
+                apart,
                 sent,
                 task,
             }
@@ -2204,6 +2212,7 @@ pub(crate) mod testing {
         /// late path is held from this page too.
         pub fn over_a_writer(id: ClientId, role: &str) -> Page {
             let unsent = Arc::new(AtomicI64::new(0));
+            let apart = Arc::new(AtomicBool::new(false));
             let perms = Perms {
                 token: None,
                 role: role.into(),
@@ -2215,7 +2224,7 @@ pub(crate) mod testing {
                 id,
                 "127.0.0.1:1".parse().unwrap(),
                 perms,
-                Box::new(PageLink(unsent.clone())),
+                Box::new(PageLink(unsent.clone(), apart.clone())),
                 Liveness::default(),
             );
             let sent = Arc::new(Mutex::new(Vec::new()));
@@ -2238,6 +2247,7 @@ pub(crate) mod testing {
             Page {
                 client,
                 unsent,
+                apart,
                 sent,
                 task,
             }
