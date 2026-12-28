@@ -57,8 +57,8 @@ use bytes::Bytes;
 
 use super::codecs::{self, Codec};
 use super::packet::{
-    HeaderExtensionsMap, RTP_HISTORY_SIZE, RtpPacket, uint16_add, uint16_gt, uint32_add, uint32_gt,
-    unwrap_rtx,
+    Described, HeaderExtensionsMap, RTP_HISTORY_SIZE, RtpPacket, read_dependency_descriptor,
+    uint16_add, uint16_gt, uint32_add, uint32_gt, unwrap_rtx,
 };
 use super::params::{CodecParameters, ReceiveParameters};
 use super::rate::RemoteBitrateEstimator;
@@ -92,6 +92,9 @@ const NACK_RETRY_STRAY: f64 = 4.0;
 const PLI_INTERVAL_S: f64 = 0.2;
 /// `VIDEO_WAIT_S` on the clock every video codec's RTP timestamps run on.
 const VIDEO_WAIT_TICKS: i64 = 90_000;
+/// How far back the frames let out are known by their numbers: as far as a descriptor names one, since
+/// a frame may predict from one a server keeps for its slowest viewer.
+const LET_OUT: usize = 4096;
 
 /// Deduces the packets missing from what arrives, and when to ask for each.
 #[derive(Default)]
@@ -169,6 +172,12 @@ impl NackGenerator {
         }
         self.sort(&mut due);
         due
+    }
+
+    /// Forget the packets missing before `sequence_number`.
+    fn passed(&mut self, sequence_number: u16) {
+        self.missing
+            .retain(|seq, _| !uint16_gt(sequence_number, *seq));
     }
 
     /// Limit the missing packets tracked, or the RTCP feedback grows indefinitely: to the last
@@ -319,6 +328,8 @@ struct Buffered {
     codec: Codec,
     /// It came on the RTX stream.
     retransmitted: bool,
+    /// What it says of its frame, to a receiver that goes by it ([`RtpReceiver::selective`]).
+    described: Option<Described>,
 }
 
 /// A frame the jitter buffer completed.
@@ -329,6 +340,8 @@ pub struct JitterFrame {
     pub timestamp: u32,
     /// Frames before it were dropped, so it may predict from one the decoder never saw.
     after_loss: bool,
+    /// Whether the decoder has what it predicts from, where its packets say what that is.
+    decodable: Option<bool>,
 }
 
 /// Holds packets by sequence number until a frame is whole: every packet of it is in, the last
@@ -337,6 +350,11 @@ pub struct JitterFrame {
 /// arrives: a hole is passed over in its turn, since nothing repairs it but the packets behind it
 /// (RED), and waiting on longer would only silence them and leave the track that much later. With a
 /// `prefetch` of none a packet is let out as it arrives, and one that comes behind a later one is not.
+///
+/// A video frame waits for the packets missing before it, as it may predict from their frames. Where
+/// the packets say what their frame predicts from, a whole one that predicts from none, or from one
+/// let out already, waits for nothing: the sender has gone on past the frames before it, and may send
+/// nothing of them any more.
 pub struct JitterBuffer {
     capacity: u16,
     origin: Option<u16>,
@@ -345,6 +363,11 @@ pub struct JitterBuffer {
     is_video: bool,
     /// Frames of a video track were dropped since the last one let out.
     dropped: bool,
+    /// The numbers of the frames let out that the decoder could take, each in the place that it is
+    /// the remainder for; empty before the first.
+    let_out: Vec<Option<u16>>,
+    /// The newest packet held.
+    newest: u16,
 }
 
 impl JitterBuffer {
@@ -358,7 +381,43 @@ impl JitterBuffer {
             prefetch,
             is_video,
             dropped: false,
+            let_out: Vec::new(),
+            newest: 0,
         }
+    }
+
+    /// Whether the decoder has what the frame described predicts from.
+    fn decodable(&self, frame: Described) -> bool {
+        frame.back.is_none_or(|back| {
+            let number = frame.number.wrapping_sub(back);
+            self.let_out.get(usize::from(number) % LET_OUT) == Some(&Some(number))
+        })
+    }
+
+    /// The place, counted from the origin, of the first whole frame behind a hole that waits for
+    /// nothing before it.
+    fn past_the_hole(&self) -> Option<u16> {
+        let origin = self.origin?;
+        let mut start: Option<(u16, u32)> = None;
+        let mut holes = false;
+        for count in 0..=self.newest.wrapping_sub(origin).min(self.capacity - 1) {
+            let Some(packet) = self.slot(origin.wrapping_add(count)) else {
+                (start, holes) = (None, true);
+                continue;
+            };
+            if start.is_some_and(|(_, timestamp)| timestamp != packet.timestamp) {
+                start = None;
+            }
+            if let Some(frame) = packet.described.filter(|frame| holes && frame.first)
+                && self.decodable(frame)
+            {
+                start = Some((count, packet.timestamp));
+            }
+            if let Some((place, _)) = start.filter(|_| packet.marker) {
+                return Some(place);
+            }
+        }
+        None
     }
 
     /// Take a packet; whether it dropped frames, and those let out, oldest first.
@@ -403,8 +462,17 @@ impl JitterBuffer {
         let pos = (seq % self.capacity) as usize;
         let newest = packet.timestamp;
         self.packets[pos] = Some(packet);
+        if delta == 0 || uint16_gt(seq, self.newest) {
+            self.newest = seq;
+        }
         self.dropped |= dropped;
         let mut frames = self.remove_frames();
+        if frames.is_empty()
+            && let Some(place) = self.past_the_hole()
+        {
+            self.remove(place);
+            frames = self.remove_frames();
+        }
         // A video frame a second behind is not coming whole any more.
         while let Some(missing) = self.overdue(newest) {
             self.smart_remove(missing + 1);
@@ -479,6 +547,7 @@ impl JitterBuffer {
         let end = end?;
         let first = self.slot(origin)?;
         let (codec, timestamp) = (first.codec, first.timestamp);
+        let described = first.described;
         let parts: Vec<Bytes> = (0..end)
             .filter_map(|count| Some(self.slot(origin.wrapping_add(count))?.data.clone()))
             .collect();
@@ -488,11 +557,18 @@ impl JitterBuffer {
             codecs::assemble(codec, &parts)
         };
         self.remove(end);
+        // What is left of a frame whose first packets were given up is none for the decoder.
+        let decodable = described.map(|frame| frame.first && self.decodable(frame));
+        if let Some(frame) = described.filter(|_| decodable == Some(true)) {
+            self.let_out.resize(LET_OUT, None);
+            self.let_out[usize::from(frame.number) % LET_OUT] = Some(frame.number);
+        }
         Some(JitterFrame {
             codec,
             data,
             timestamp,
             after_loss: false,
+            decodable,
         })
     }
 
@@ -548,6 +624,7 @@ fn sounds(packets: impl IntoIterator<Item = Buffered>) -> Vec<JitterFrame> {
             data: packet.data,
             timestamp: packet.timestamp,
             after_loss: false,
+            decodable: None,
         })
         .collect()
 }
@@ -568,6 +645,7 @@ pub struct ReceivedFrame {
 pub struct RtpReceiver {
     is_audio: bool,
     enabled: bool,
+    selective: bool,
     codecs: HashMap<u8, CodecParameters>,
     jitter: JitterBuffer,
     /// Frames were dropped and no key frame came since: those that come predict from pictures
@@ -593,6 +671,7 @@ impl RtpReceiver {
         Self {
             is_audio,
             enabled: true,
+            selective: false,
             codecs: HashMap::new(),
             jitter: if is_audio {
                 JitterBuffer::new(AUDIO_CAPACITY, AUDIO_PREFETCH, false)
@@ -620,6 +699,14 @@ impl RtpReceiver {
         if self.is_audio {
             self.jitter = JitterBuffer::new(AUDIO_CAPACITY, 0, false);
         }
+        self
+    }
+
+    /// Goes by what the packets say of their frames ([`JitterBuffer`]), for the video of a sender of
+    /// this crate, which goes on past a frame it holds for lost where it negotiated to say so.
+    #[must_use]
+    pub fn selective(mut self) -> Self {
+        self.selective = true;
         self
     }
 
@@ -761,11 +848,11 @@ impl RtpReceiver {
             }
             packet = unwrap_rtx(&packet, apt, original_ssrc);
             codec = media;
-        }
-        if let Some(nack) = self.nack.as_mut() {
-            if retransmitted {
+            if let Some(nack) = self.nack.as_mut() {
                 nack.answered(packet.sequence_number, now);
             }
+        }
+        if let Some(nack) = self.nack.as_mut() {
             nack.add(packet.sequence_number, now);
             let lost = nack.due(now);
             if let Some(ssrc) = self.rtcp_ssrc.filter(|_| !lost.is_empty()) {
@@ -786,6 +873,9 @@ impl RtpReceiver {
                 Bytes::new()
             })
         };
+        let described = packet.extensions.dependency_descriptor.as_ref();
+        let described = described.filter(|_| self.selective);
+        let described = described.and_then(|raw| read_dependency_descriptor(raw));
         let (dropped, mut frames) = self.jitter.add(Buffered {
             sequence_number: packet.sequence_number,
             timestamp: packet.timestamp,
@@ -793,9 +883,18 @@ impl RtpReceiver {
             data,
             codec: kind,
             retransmitted,
+            described,
         });
+        // What was missing before the frames let out is waited for no more.
+        if let (Some(nack), Some(origin)) = (self.nack.as_mut(), self.jitter.origin) {
+            nack.passed(origin);
+        }
         let let_out = frames.len();
         frames.retain(|frame| {
+            if let Some(decodable) = frame.decodable {
+                self.needs_key = !decodable;
+                return decodable;
+            }
             self.needs_key |= frame.after_loss;
             self.needs_key &= !codecs::is_keyframe(frame.codec, &frame.data);
             !self.needs_key
@@ -1316,6 +1415,131 @@ mod tests {
             "a jump keeps the reach only"
         );
         assert!(lost.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+    }
+
+    /// A frame one packet long, numbered as the packet is, predicting from the one `back` before it.
+    fn described(number: u16, back: Option<u16>) -> RtpPacket {
+        let mut p = packet(
+            96,
+            number,
+            3000 * u32::from(number),
+            Bytes::from_static(&[0x90, 1, 2]),
+        );
+        p.marker = true;
+        let raw =
+            super::super::packet::dependency_descriptor(true, true, number, back, back.is_none());
+        p.extensions.dependency_descriptor = Some(raw);
+        p
+    }
+
+    /// The numbers of the frames let out of `packets`, a packet each hundredth of a second, and
+    /// what was asked for: packets, and key frames.
+    fn numbers(r: &mut RtpReceiver, packets: Vec<RtpPacket>) -> (Vec<u32>, Vec<u16>, usize) {
+        let mut twcc = TwccReceiver::new();
+        let (mut out, mut asked, mut plis) = (Vec::new(), Vec::new(), 0);
+        for (i, p) in packets.into_iter().enumerate() {
+            let frames = r.handle_rtp(p, 0, i as f64 * 0.01, &mut twcc);
+            out.extend(frames.iter().map(|f| f.rtp_timestamp / 3000));
+            for c in r.take_rtcp() {
+                match &RtcpPacket::parse(&c).unwrap()[0] {
+                    RtcpPacket::Rtpfb(fb) => asked.extend(&fb.lost),
+                    _ => plis += 1,
+                }
+            }
+        }
+        (out, asked, plis)
+    }
+
+    /// The sender holds frame 2 for lost and predicts the fifth from the first: it and what follows
+    /// are let out at once, and nothing is asked for again of what came between.
+    #[test]
+    fn a_frame_the_sender_predicts_past_is_not_waited_for() {
+        let one = Some(1);
+        let sent = || {
+            let backs = [None, one, one, one, one, Some(4), one, one];
+            let frames = (0..).zip(backs).filter(|(number, _)| *number != 2);
+            frames
+                .map(|(n, back)| described(n, back))
+                .collect::<Vec<_>>()
+        };
+        let mut r = receiver("video/VP8", 96, 90000, "video").selective();
+        assert_eq!(numbers(&mut r, sent()), (vec![0, 1, 5, 6, 7], vec![2], 0));
+        assert!(r.nack.as_ref().unwrap().missing_sorted().is_empty());
+        // The answer that comes after all is a frame passed, and disturbs nothing.
+        let mut late = RtpPacket::new(120, 5000, 6000, 8);
+        late.payload = Payload::one(Bytes::from_static(&[0, 2, 0x90, 1, 2]));
+        let more = vec![late, described(8, one)];
+        assert_eq!(numbers(&mut r, more), (vec![8], vec![], 0));
+        let mut waits = receiver("video/VP8", 96, 90000, "video");
+        assert_eq!(
+            numbers(&mut waits, sent()).0,
+            [0, 1],
+            "one that does not go by it"
+        );
+    }
+
+    #[test]
+    fn a_key_frame_waits_for_nothing_and_a_frame_not_whole_is_waited_for() {
+        let one = Some(1);
+        let mut r = receiver("video/VP8", 96, 90000, "video").selective();
+        let sent = vec![
+            described(0, None),
+            described(2, one),
+            described(3, None),
+            described(4, one),
+        ];
+        assert_eq!(numbers(&mut r, sent), (vec![0, 3, 4], vec![1], 0));
+        // Two packets of one frame past the hole, the first of which says that it can be taken.
+        let mut open = described(7, Some(3));
+        open.marker = false;
+        assert!(numbers(&mut r, vec![described(6, one), open]).0.is_empty());
+        let mut end = described(8, one);
+        end.timestamp = 3000 * 7;
+        let raw = super::super::packet::dependency_descriptor(false, true, 7, Some(3), false);
+        end.extensions.dependency_descriptor = Some(raw);
+        assert_eq!(numbers(&mut r, vec![end]).0, [7]);
+        // What the lost frame was needed for after all comes in its turn.
+        assert!(numbers(&mut r, vec![described(10, one)]).0.is_empty());
+        assert_eq!(numbers(&mut r, vec![described(9, Some(2))]).0, [9, 10]);
+    }
+
+    /// What is left of a frame whose first packet never came says what the frame predicts from as
+    /// its first did, and is no frame for the decoder.
+    #[test]
+    fn what_is_left_of_a_frame_without_its_first_packet_is_not_let_out() {
+        for lost in [Some(1), None] {
+            let half = |seq: u16| {
+                let number = seq / 2;
+                let back = [None, lost].get(usize::from(number)).copied();
+                let mut p = described(number, None);
+                (p.sequence_number, p.marker) = (seq, seq % 2 == 1);
+                p.extensions.dependency_descriptor =
+                    Some(super::super::packet::dependency_descriptor(
+                        seq.is_multiple_of(2),
+                        true,
+                        number,
+                        back.unwrap_or(Some(1)),
+                        false,
+                    ));
+                p
+            };
+            let mut r = receiver("video/VP8", 96, 90000, "video").selective();
+            let sent = (0..80).filter(|seq| *seq != 2).map(half).collect();
+            let (out, _, plis) = numbers(&mut r, sent);
+            assert_eq!((out, plis > 0), (vec![0], true), "{lost:?}");
+        }
+    }
+
+    /// A server predicts past what one of its viewers lost from a frame that all of them have, which
+    /// may be hundreds of frames back for one that lost nothing.
+    #[test]
+    fn a_frame_that_predicts_from_far_back_is_let_out() {
+        let mut r = receiver("video/VP8", 96, 90000, "video").selective();
+        let mut sent: Vec<_> = (0..400)
+            .map(|n| described(n, (n > 0).then_some(1)))
+            .collect();
+        sent.extend([described(400, Some(384)), described(401, Some(1))]);
+        assert_eq!(numbers(&mut r, sent), ((0..402).collect(), vec![], 0));
     }
 
     /// Asked for again a little past the time an answer takes on the path, neither with every

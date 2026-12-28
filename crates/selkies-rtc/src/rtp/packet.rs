@@ -789,6 +789,59 @@ pub fn dependency_descriptor(
     Bytes::copy_from_slice(&all[16 - bytes..])
 }
 
+/// What a packet says of its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Described {
+    /// Whether the packet opens its frame.
+    pub first: bool,
+    /// The frame's number, one more than that of the frame sent before it.
+    pub number: u16,
+    /// How many frames back the one it predicts from is, `None` where it predicts from none.
+    pub back: Option<u16>,
+}
+
+/// Read a descriptor that [`dependency_descriptor`] wrote; one of another structure is `None`.
+pub fn read_dependency_descriptor(raw: &[u8]) -> Option<Described> {
+    let [flags, high, low, rest @ ..] = raw else {
+        return None;
+    };
+    let mut described = Described {
+        first: flags & 0x80 != 0,
+        number: u16::from_be_bytes([*high, *low]),
+        back: match flags & 0x3F {
+            0 => None,
+            1 => Some(1),
+            _ => return None,
+        },
+    };
+    let Some(extended) = rest.first() else {
+        return Some(described);
+    };
+    let mut bits = rest
+        .iter()
+        .fold(0u128, |all, byte| (all << 8) | u128::from(*byte));
+    bits <<= 128 - 8 * rest.len().min(16);
+    match (extended >> 3, described.back) {
+        // The structure, on a key frame's first packet.
+        (0b10000, None) => {
+            let structure = (bits << 5 >> 100) as u32;
+            (structure == DEPENDENCY_STRUCTURE).then_some(described)
+        }
+        // Its own diff: its size in nibbles, one less than itself, and none after it.
+        (0b00010, Some(_)) => {
+            let size = (bits << 5 >> 126) as u32;
+            if size == 0 {
+                return None;
+            }
+            let less = bits << 7 >> (128 - 4 * size);
+            let after = bits << (7 + 4 * size) >> 126;
+            described.back = Some(u16::try_from(less).ok()? + 1);
+            (after == 0).then_some(described)
+        }
+        _ => None,
+    }
+}
+
 pub fn uint16_add(a: u16, b: i32) -> u16 {
     (i32::from(a) + b) as u16
 }
@@ -1121,6 +1174,50 @@ mod tests {
             .2,
             3
         );
+    }
+
+    #[test]
+    fn what_a_descriptor_says_is_read_back() {
+        for number in [0, 5, 65_535] {
+            for first in [true, false] {
+                let read = |raw: &Bytes| read_dependency_descriptor(raw);
+                let of = |back| {
+                    Some(Described {
+                        first,
+                        number,
+                        back,
+                    })
+                };
+                let key = dependency_descriptor(first, true, number, None, true);
+                assert_eq!(read(&key), of(None));
+                for back in [1, 2, 16, 17, 256, 257, 4096] {
+                    let raw = dependency_descriptor(first, false, number, Some(back), false);
+                    assert_eq!(read(&raw), of(Some(back)), "{}", hex(&raw));
+                }
+            }
+        }
+    }
+
+    /// Another sender's structure is its own, whose templates say something else.
+    #[test]
+    fn a_descriptor_of_another_structure_is_none() {
+        let key = dependency_descriptor(true, true, 5, None, true);
+        for at in 4..key.len() - 1 {
+            let mut other = key.to_vec();
+            other[at] ^= 0x40;
+            assert_eq!(read_dependency_descriptor(&other), None, "{at}");
+        }
+        for raw in [
+            &[][..],
+            &[0x80, 0],
+            &[0x82, 0, 5],
+            &[0x81, 0, 5, 0x10],
+            &[0x81, 0, 5, 0x08],
+            &[0x80, 0, 5, 0x10],
+            &[0xFF; 40],
+        ] {
+            assert_eq!(read_dependency_descriptor(raw), None, "{raw:?}");
+        }
     }
 
     #[test]

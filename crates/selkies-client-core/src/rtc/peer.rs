@@ -505,7 +505,7 @@ impl Peer {
                     .collect(),
                 mux_id: transceiver.mid.clone(),
             };
-            let mut receiver = RtpReceiver::new(kind).prompt();
+            let mut receiver = RtpReceiver::new(kind).prompt().selective();
             receiver.start(&parameters);
             receiver.set_rtcp_ssrc(transceiver.ssrc);
             let encodings = parameters.encodings.iter();
