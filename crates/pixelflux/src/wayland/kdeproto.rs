@@ -22,8 +22,8 @@
 //! well), so those two interfaces are described here in pixelflux's own words
 //! from their wire facts (names, opcode order, since-versions, argument types).
 
-/// `kde-output-device-v2.xml`: the per-output `kde_output_device_v2` globals
-/// and their `kde_output_device_mode_v2` children.
+/// `kde-output-device-v2.xml`: the per-output `kde_output_device_v2` objects,
+/// their `kde_output_device_mode_v2` children, and the registry announcing them.
 #[allow(missing_docs, non_upper_case_globals, unused_imports, clippy::all)]
 pub mod output_device {
     use wayland_client;
