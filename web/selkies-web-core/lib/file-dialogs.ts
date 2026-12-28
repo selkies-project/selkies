@@ -29,6 +29,13 @@
  *   there fails, as a download.
  * - `closed`: another page answered, the application gave up, or nobody
  *   answered in time; passed on as `fileDialogClosed` so the prompt goes.
+ *
+ * A session can have its applications ask without end. Once its user has said
+ * no to `ENOUGH` dialogs in a row, `fileDialogLimits` (`{offered, refused}`)
+ * has the dashboards offer an end to them: the answer `never` cancels the
+ * dialog, and from then on this page declines each, which leaves it to another
+ * controlling page. That holds until `fileDialogsAllow`, or until the page is
+ * loaded anew.
  * @module
  */
 import type { FileUploader } from './file-upload.ts';
@@ -56,6 +63,12 @@ export interface FileDialogs {
     receive: (message: unknown) => void;
 }
 
+/** After how many refusals in a row the user is offered an end to the dialogs. */
+const ENOUGH = 2;
+
+/** How many dialogs are declined at a time: a server that asks faster gets no answer. */
+const MOST_DECLINES = 16;
+
 /** The ids the server gives its dialogs, the only ones a route of theirs is built from. */
 const DIALOG_ID = /^[0-9a-f]{32}$/;
 
@@ -76,7 +89,7 @@ function isSaveTarget(value: unknown): value is SaveTarget {
 /** What a dashboard's answer may carry. */
 interface Answer {
     id: string;
-    action: 'open' | 'save' | 'cancel';
+    action: 'open' | 'save' | 'cancel' | 'never';
     files?: File[];
     handle?: SaveTarget;
     /** Session files picked instead: the paths an open takes, or the folder a save goes in. */
@@ -117,6 +130,11 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
     const accepted = new Map<string, SaveTarget | undefined>();
     /** Whether the dashboard's prompt listens. */
     let ready = false;
+    /** How many dialogs in a row the user said no to. */
+    let refusals = 0;
+    /** Whether the user takes no more of them. */
+    let refused = false;
+    let declining = 0;
 
     const toDashboards = (body: Record<string, unknown>): void => window.postMessage(body, window.location.origin);
     const route = (id: string, leaf: string): string => `api/file-dialog/${encodeURIComponent(id)}/${leaf}`;
@@ -131,6 +149,36 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
     }
 
+    /** Says to the dashboards whether an end to the dialogs is offered, and whether it came. */
+    const tellLimits = (): void => toDashboards({ type: 'fileDialogLimits', offered: refusals >= ENOUGH, refused });
+
+    /**
+     * Leaves a dialog to another controlling page.
+     * @param id The dialog.
+     */
+    function decline(id: string): void {
+        if (declining >= MOST_DECLINES) return;
+        declining++;
+        post(id, { action: 'decline' }).catch(() => {}).finally(() => { declining--; });
+    }
+
+    /**
+     * Counts an answer, and ends the dialogs where it says so, those that wait too.
+     * @param action The answer.
+     */
+    function count(action: Answer['action']): void {
+        refusals = action === 'open' || action === 'save' ? 0 : refusals + 1;
+        if (action === 'never') {
+            refused = true;
+            for (const id of asked.keys()) {
+                decline(id);
+                toDashboards({ type: 'fileDialogClosed', id });
+            }
+            asked.clear();
+        }
+        tellLimits();
+    }
+
     /**
      * Answers a dialog as a dashboard asked; a failure cancels it, so the
      * application is never left waiting on this page.
@@ -140,6 +188,7 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
         const request = asked.get(id);
         if (!request) return;
         asked.delete(id);
+        count(action);
         try {
             if (action === 'open' && request.mode === 'open' && Array.isArray(session) && session.length > 0) {
                 await post(id, { action: 'open', session });
@@ -206,12 +255,19 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
         if (!isRecord(event.data)) return;
         if (event.data.type === 'fileDialogReady') {
             ready = true;
+            tellLimits();
             for (const request of asked.values()) toDashboards({ type: 'fileDialog', request });
+            return;
+        }
+        if (event.data.type === 'fileDialogsAllow') {
+            refusals = 0;
+            refused = false;
+            tellLimits();
             return;
         }
         if (event.data.type !== 'fileDialogAnswer') return;
         const { id, action, files, handle, session, name } = event.data;
-        if (typeof id !== 'string' || !DIALOG_ID.test(id) || (action !== 'open' && action !== 'save' && action !== 'cancel')) return;
+        if (typeof id !== 'string' || !DIALOG_ID.test(id) || (action !== 'open' && action !== 'save' && action !== 'cancel' && action !== 'never')) return;
         const picked = Array.isArray(files) ? files.filter((f): f is File => f instanceof File) : undefined;
         const inSession = Array.isArray(session) ? session.filter((p): p is string => typeof p === 'string') : session;
         void answer({
@@ -238,8 +294,8 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
                     name: typeof message.name === 'string' ? message.name : '',
                 };
                 if (asked.has(id)) return;
-                if (!canPrompt()) {
-                    post(id, { action: 'decline' }).catch(() => {});
+                if (refused || !canPrompt()) {
+                    decline(id);
                     return;
                 }
                 asked.set(id, request);

@@ -355,7 +355,7 @@ fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
                 .sharing(100.0),
             ),
             (make.s.file_refusals >= ENOUGH).then(|| {
-                let name = make.words("client.filesNever");
+                let name = make.words("fileDialog.noMore");
                 Node::button("prompt:never", name, answer("never")).sharing(200.0)
             }),
             Some(
@@ -631,9 +631,14 @@ fn files(make: &Make<'_>) -> Dialog {
     let mut head = vec![crumbs(make), Node::group("files:tools", tools)];
     if s.files_refused {
         let again = Act::Run(UiCommand::AllowFilePrompts);
-        let mut says = Node::notice("files:refused", make.words("client.filesRefused"), None);
+        let mut says = Node::notice("files:refused", make.words("fileDialog.refused"), None);
         says.children.push(
-            Node::button("files:ask_again", make.words("client.filesAllow"), again).sharing(120.0),
+            Node::button(
+                "files:ask_again",
+                make.words("fileDialog.allowAgain"),
+                again,
+            )
+            .sharing(120.0),
         );
         head.push(says);
     }

@@ -397,6 +397,11 @@ pub enum CoreEvent {
         #[serde(default)]
         secret: bool,
     },
+    /// Whether the user lets the session ask for no more files.
+    FilesRefused {
+        /// Whether that is so.
+        refused: bool,
+    },
     /// Directory listing result from `/api/file-manager/browse`.
     FilesList {
         /// Remote directory path that was browsed.
@@ -1062,6 +1067,11 @@ impl WasmUi {
                     truncated,
                     secret,
                 };
+                self.ui.mark_dirty();
+                true
+            }
+            CoreEvent::FilesRefused { refused } => {
+                self.ui.state.files_refused = refused;
                 self.ui.mark_dirty();
                 true
             }

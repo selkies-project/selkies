@@ -428,6 +428,9 @@ const en: Dictionary = {
         empty: "This folder is empty.",
         replace: "Replace",
         replaceWarning: "{name} is already here. Saving replaces it.",
+        noMore: "No more from this session",
+        refused: "You let this session ask for no more files.",
+        allowAgain: "Let it ask again",
     },
     files: {
         subtitle: "Download and manage files",
@@ -995,6 +998,9 @@ const es: Dictionary = {
         empty: "Esta carpeta está vacía.",
         replace: "Reemplazar",
         replaceWarning: "{name} ya existe aquí. Guardar lo reemplaza.",
+        noMore: "No más de esta sesión",
+        refused: "Usted no permite que esta sesión pida más archivos.",
+        allowAgain: "Permitir que pida de nuevo",
     },
     files: {
         subtitle: "Descarga y administra archivos",
@@ -1562,6 +1568,9 @@ const zh_cn: Dictionary = {
         empty: "此文件夹为空。",
         replace: "替换",
         replaceWarning: "此处已有 {name}。保存将替换它。",
+        noMore: "不再接受此会话的请求",
+        refused: "您已禁止此会话再请求文件。",
+        allowAgain: "重新允许请求",
     },
     files: {
         subtitle: "下载和管理文件",
@@ -2129,6 +2138,9 @@ const zh_tw: Dictionary = {
         empty: "此資料夾是空的。",
         replace: "取代",
         replaceWarning: "這裡已有 {name}。儲存會取代它。",
+        noMore: "不再接受此工作階段的請求",
+        refused: "您已禁止此工作階段再要求檔案。",
+        allowAgain: "重新允許要求",
     },
     files: {
         subtitle: "下載和管理檔案",
@@ -2696,6 +2708,9 @@ const hi: Dictionary = {
         empty: "यह फ़ोल्डर खाली है।",
         replace: "बदलें",
         replaceWarning: "{name} यहाँ पहले से है। सहेजने पर यह बदल जाएगी।",
+        noMore: "इस सत्र से और नहीं",
+        refused: "आपने इस सत्र को और फ़ाइलें माँगने से रोका है।",
+        allowAgain: "फिर से माँगने दें",
     },
     files: {
         subtitle: "फ़ाइलें डाउनलोड और प्रबंधित करें",
@@ -3263,6 +3278,9 @@ const pt: Dictionary = {
         empty: "Esta pasta está vazia.",
         replace: "Substituir",
         replaceWarning: "{name} já existe aqui. Salvar o substitui.",
+        noMore: "Chega desta sessão",
+        refused: "Você não permite que esta sessão peça mais arquivos.",
+        allowAgain: "Permitir que peça de novo",
     },
     files: {
         subtitle: "Baixe e gerencie arquivos",
@@ -3830,6 +3848,9 @@ const fr: Dictionary = {
         empty: "Ce dossier est vide.",
         replace: "Remplacer",
         replaceWarning: "{name} existe déjà ici. L'enregistrer le remplace.",
+        noMore: "Plus aucune de cette session",
+        refused: "Vous ne laissez plus cette session demander de fichiers.",
+        allowAgain: "Autoriser à nouveau",
     },
     files: {
         subtitle: "Téléchargez et gérez des fichiers",
@@ -4397,6 +4418,9 @@ const ru: Dictionary = {
         empty: "Эта папка пуста.",
         replace: "Заменить",
         replaceWarning: "{name} уже есть здесь. Сохранение заменит его.",
+        noMore: "Больше не для этого сеанса",
+        refused: "Вы запретили этому сеансу запрашивать файлы.",
+        allowAgain: "Снова разрешить",
     },
     files: {
         subtitle: "Скачивание файлов и управление ими",
@@ -4967,6 +4991,9 @@ const de: Dictionary = {
         empty: "Dieser Ordner ist leer.",
         replace: "Ersetzen",
         replaceWarning: "{name} ist hier bereits vorhanden. Speichern ersetzt die Datei.",
+        noMore: "Keine mehr von dieser Sitzung",
+        refused: "Diese Sitzung darf nicht mehr nach Dateien fragen.",
+        allowAgain: "Wieder fragen lassen",
     },
     files: {
         subtitle: "Dateien herunterladen und verwalten",
@@ -5534,6 +5561,9 @@ const tr: Dictionary = {
         empty: "Bu klasör boş.",
         replace: "Değiştir",
         replaceWarning: "{name} burada zaten var. Kaydetmek onun yerine geçer.",
+        noMore: "Bu oturumdan artık istemiyorum",
+        refused: "Bu oturumun daha fazla dosya istemesine izin vermiyorsunuz.",
+        allowAgain: "Yeniden istemesine izin ver",
     },
     files: {
         subtitle: "Dosyaları indirin ve yönetin",
@@ -6101,6 +6131,9 @@ const it: Dictionary = {
         empty: "Questa cartella è vuota.",
         replace: "Sostituisci",
         replaceWarning: "{name} è già qui. Salvare lo sostituisce.",
+        noMore: "Basta da questa sessione",
+        refused: "Questa sessione non può più chiedere file.",
+        allowAgain: "Consenti di nuovo",
     },
     files: {
         subtitle: "Scarica e gestisci file",
@@ -6668,6 +6701,9 @@ const nl: Dictionary = {
         empty: "Deze map is leeg.",
         replace: "Vervangen",
         replaceWarning: "{name} staat hier al. Opslaan vervangt het.",
+        noMore: "Geen meer van deze sessie",
+        refused: "Deze sessie mag niet meer om bestanden vragen.",
+        allowAgain: "Weer laten vragen",
     },
     files: {
         subtitle: "Bestanden downloaden en beheren",
@@ -7235,6 +7271,9 @@ const ar: Dictionary = {
         empty: "هذا المجلد فارغ.",
         replace: "استبدال",
         replaceWarning: "{name} موجود هنا بالفعل. الحفظ يستبدله.",
+        noMore: "لا مزيد من هذه الجلسة",
+        refused: "لم تعد تسمح لهذه الجلسة بطلب الملفات.",
+        allowAgain: "السماح بالطلب مجددًا",
     },
     files: {
         subtitle: "تنزيل الملفات وإدارتها",
@@ -7810,6 +7849,9 @@ const ko: Dictionary = {
         empty: "이 폴더는 비어 있습니다.",
         replace: "바꾸기",
         replaceWarning: "{name}이(가) 이미 여기에 있습니다. 저장하면 바뀝니다.",
+        noMore: "이 세션의 요청 그만 받기",
+        refused: "이 세션이 더 이상 파일을 요청하지 못하게 했습니다.",
+        allowAgain: "다시 요청 허용",
     },
     files: {
         subtitle: "파일 다운로드 및 관리",
@@ -8377,6 +8419,9 @@ const ja: Dictionary = {
         empty: "このフォルダーは空です。",
         replace: "置き換える",
         replaceWarning: "{name} は既にここにあります。保存すると置き換わります。",
+        noMore: "このセッションからは以後拒否",
+        refused: "このセッションによるファイルの要求を拒否しています。",
+        allowAgain: "再び許可する",
     },
     files: {
         subtitle: "ファイルのダウンロードと管理",
@@ -8944,6 +8989,9 @@ const vi: Dictionary = {
         empty: "Thư mục này trống.",
         replace: "Thay thế",
         replaceWarning: "{name} đã có ở đây. Lưu sẽ thay thế tệp này.",
+        noMore: "Không nhận thêm từ phiên này",
+        refused: "Bạn không cho phiên này hỏi thêm tệp.",
+        allowAgain: "Cho hỏi lại",
     },
     files: {
         subtitle: "Tải xuống và quản lý tệp",
@@ -9511,6 +9559,9 @@ const th: Dictionary = {
         empty: "โฟลเดอร์นี้ว่างเปล่า",
         replace: "แทนที่",
         replaceWarning: "มี {name} อยู่ที่นี่แล้ว การบันทึกจะแทนที่ไฟล์นั้น",
+        noMore: "ไม่รับจากเซสชันนี้อีก",
+        refused: "คุณไม่อนุญาตให้เซสชันนี้ขอไฟล์อีก",
+        allowAgain: "อนุญาตให้ขออีกครั้ง",
     },
     files: {
         subtitle: "ดาวน์โหลดและจัดการไฟล์",
@@ -10078,6 +10129,9 @@ const fil: Dictionary = {
         empty: "Walang laman ang folder na ito.",
         replace: "Palitan",
         replaceWarning: "Mayroon nang {name} dito. Papalitan ito kapag nag-save.",
+        noMore: "Wala nang mula sa session na ito",
+        refused: "Hindi mo na pinapayagan ang session na ito na humingi ng mga file.",
+        allowAgain: "Payagan muling humingi",
     },
     files: {
         subtitle: "Mag-download at mag-manage ng mga file",
@@ -10645,6 +10699,9 @@ const da: Dictionary = {
         empty: "Denne mappe er tom.",
         replace: "Erstat",
         replaceWarning: "{name} findes allerede her. Gem erstatter den.",
+        noMore: "Ikke flere fra denne session",
+        refused: "Denne session må ikke bede om flere filer.",
+        allowAgain: "Lad den spørge igen",
     },
     files: {
         subtitle: "Download og administrer filer",

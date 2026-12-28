@@ -16,7 +16,8 @@
 // open hands the application the file there, a save the path picked there.
 // A dialog waiting while the page reloads shows on the reloaded page. A
 // taken save's folder goes; an opened file's stays for its application until
-// the next run, which clears it. A page with no dashboard declines, so its
+// the next run, which clears it. After two refusals in a row an end to the
+// dialogs is offered, and the Files dialog takes it back. A page with no dashboard declines, so its
 // dialogs are cancelled at once rather than left to the timeouts.
 //
 // websockets: the window manager's portal, on X11, the sidebar layout, a
@@ -39,6 +40,7 @@ import { test } from '@playwright/test';
 
 import { isRecord } from '../../web/selkies-web-core/lib/narrow.ts';
 import { Checks } from '../lib/checks.ts';
+import { sidebarSection } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin } from '../lib/host.ts';
 import { launchClient } from '../lib/page.ts';
@@ -225,6 +227,40 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
             await (await button(page, 'Cancel')).click();
             const reloaded = await within(reload.answer, 'the portal', 30);
             res.check(`[${tag}] a dialog waiting through a reload shows on the reloaded page`, reloaded.code === 1, reloaded);
+
+            const never = 'No more from this session';
+            const offers: number[] = [];
+            for (const [name, press] of [['again1', 'Cancel'], ['again2', never]]) {
+                const asks = application(bus.address, ['OpenFile', name]);
+                apps.push(asks.process);
+                await within(asks.asked, 'the application', 15);
+                await button(page, 'Cancel');
+                offers.push(await page.getByRole('dialog').getByRole('button', { name: never }).count());
+                await (await button(page, press)).click();
+                await within(asks.answer, 'the portal', 30);
+            }
+            res.check(`[${tag}] an end to the dialogs is offered after two refusals in a row`, JSON.stringify(offers) === '[0,1]', offers);
+            const ended = application(bus.address, ['OpenFile', 'ended1']);
+            apps.push(ended.process);
+            const unasked = await within(ended.answer, 'the portal', 30);
+            res.check(`[${tag}] and once taken the next is answered cancelled without a prompt`,
+                unasked.code === 1 && (await page.getByRole('dialog').count()) === 0, unasked);
+
+            // The sidebar's Files section opens the Files dialog, which takes it back.
+            if (!('SELKIES_UI_LAYOUT' in ui) && !('SELKIES_UI_SHOW_SIDEBAR' in ui)) {
+                await sidebarSection(page, 'Files');
+                await page.locator('#files-content button:has-text("Download Files")').click();
+                await (await button(page, 'Let it ask again')).click();
+                const says = page.getByText('You let this session ask for no more files.');
+                const gone = await says.waitFor({ state: 'detached', timeout: 5000 }).then(() => true, () => false);
+                await page.keyboard.press('Escape');
+                const anew = application(bus.address, ['OpenFile', 'anew1']);
+                apps.push(anew.process);
+                await within(anew.asked, 'the application', 15);
+                await (await button(page, 'Cancel')).click();
+                const asked = await within(anew.answer, 'the portal', 30);
+                res.check(`[${tag}] the Files dialog says that it is so and takes it back`, gone && asked.code === 1, asked);
+            }
         } finally {
             await client.browser.close();
         }

@@ -72,9 +72,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Let it ask again",
-            filesRefused: "You let this session ask for no more files.",
-            filesNever: "No more from this session",
             bufferRisk: "Can break the sound up without realtime priority.",
             controlsHere: "The controls are here",
             idle: "idle",
@@ -295,9 +292,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Permitir que pida de nuevo",
-            filesRefused: "Usted no permite que esta sesión pida más archivos.",
-            filesNever: "No más de esta sesión",
             bufferRisk: "El sonido puede cortarse sin prioridad en tiempo real.",
             controlsHere: "Los controles están aquí",
             idle: "inactivo",
@@ -518,9 +512,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "重新允许请求",
-            filesRefused: "您已禁止此会话再请求文件。",
-            filesNever: "不再接受此会话的请求",
             bufferRisk: "没有实时优先级时，声音可能会断续。",
             controlsHere: "控制面板在这里",
             idle: "空闲",
@@ -741,9 +732,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "重新允許要求",
-            filesRefused: "您已禁止此工作階段再要求檔案。",
-            filesNever: "不再接受此工作階段的請求",
             bufferRisk: "沒有即時優先權時，聲音可能會斷續。",
             controlsHere: "控制面板在這裡",
             idle: "閒置",
@@ -964,9 +952,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "फिर से माँगने दें",
-            filesRefused: "आपने इस सत्र को और फ़ाइलें माँगने से रोका है।",
-            filesNever: "इस सत्र से और नहीं",
             bufferRisk: "रीयलटाइम प्राथमिकता के बिना आवाज़ टूट सकती है।",
             controlsHere: "नियंत्रण यहाँ हैं",
             idle: "निष्क्रिय",
@@ -1187,9 +1172,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Permitir que peça de novo",
-            filesRefused: "Você não permite que esta sessão peça mais arquivos.",
-            filesNever: "Chega desta sessão",
             bufferRisk: "O som pode falhar sem prioridade em tempo real.",
             controlsHere: "Os controles estão aqui",
             idle: "inativo",
@@ -1410,9 +1392,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Autoriser à nouveau",
-            filesRefused: "Vous ne laissez plus cette session demander de fichiers.",
-            filesNever: "Plus aucune de cette session",
             bufferRisk: "Le son peut être haché sans priorité temps réel.",
             controlsHere: "Les commandes sont ici",
             idle: "inactif",
@@ -1633,9 +1612,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Снова разрешить",
-            filesRefused: "Вы запретили этому сеансу запрашивать файлы.",
-            filesNever: "Больше не для этого сеанса",
             bufferRisk: "Без приоритета реального времени звук может прерываться.",
             controlsHere: "Управление здесь",
             idle: "простой",
@@ -1856,9 +1832,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Wieder fragen lassen",
-            filesRefused: "Diese Sitzung darf nicht mehr nach Dateien fragen.",
-            filesNever: "Keine mehr von dieser Sitzung",
             bufferRisk: "Ohne Echtzeitpriorität kann der Ton aussetzen.",
             controlsHere: "Hier ist die Steuerung",
             idle: "inaktiv",
@@ -2079,9 +2052,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Yeniden istemesine izin ver",
-            filesRefused: "Bu oturumun daha fazla dosya istemesine izin vermiyorsunuz.",
-            filesNever: "Bu oturumdan artık istemiyorum",
             bufferRisk: "Gerçek zamanlı öncelik olmadan ses kesilebilir.",
             controlsHere: "Denetimler burada",
             idle: "boşta",
@@ -2302,9 +2272,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Consenti di nuovo",
-            filesRefused: "Questa sessione non può più chiedere file.",
-            filesNever: "Basta da questa sessione",
             bufferRisk: "Senza priorità in tempo reale l'audio può interrompersi.",
             controlsHere: "I controlli sono qui",
             idle: "inattivo",
@@ -2525,9 +2492,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Weer laten vragen",
-            filesRefused: "Deze sessie mag niet meer om bestanden vragen.",
-            filesNever: "Geen meer van deze sessie",
             bufferRisk: "Zonder realtimeprioriteit kan het geluid haperen.",
             controlsHere: "De bediening zit hier",
             idle: "inactief",
@@ -2748,9 +2712,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "السماح بالطلب مجددًا",
-            filesRefused: "لم تعد تسمح لهذه الجلسة بطلب الملفات.",
-            filesNever: "لا مزيد من هذه الجلسة",
             bufferRisk: "قد يتقطع الصوت من دون أولوية الوقت الحقيقي.",
             controlsHere: "عناصر التحكم هنا",
             idle: "خامل",
@@ -2971,9 +2932,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "다시 요청 허용",
-            filesRefused: "이 세션이 더 이상 파일을 요청하지 못하게 했습니다.",
-            filesNever: "이 세션의 요청 그만 받기",
             bufferRisk: "실시간 우선순위가 없으면 소리가 끊길 수 있습니다.",
             controlsHere: "제어판은 여기에 있습니다",
             idle: "유휴",
@@ -3194,9 +3152,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "再び許可する",
-            filesRefused: "このセッションによるファイルの要求を拒否しています。",
-            filesNever: "このセッションからは以後拒否",
             bufferRisk: "リアルタイム優先度がないと音が途切れることがあります。",
             controlsHere: "操作パネルはここです",
             idle: "アイドル",
@@ -3417,9 +3372,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Cho hỏi lại",
-            filesRefused: "Bạn không cho phiên này hỏi thêm tệp.",
-            filesNever: "Không nhận thêm từ phiên này",
             bufferRisk: "Âm thanh có thể bị ngắt quãng nếu không có quyền ưu tiên thời gian thực.",
             controlsHere: "Bảng điều khiển ở đây",
             idle: "nhàn rỗi",
@@ -3640,9 +3592,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "อนุญาตให้ขออีกครั้ง",
-            filesRefused: "คุณไม่อนุญาตให้เซสชันนี้ขอไฟล์อีก",
-            filesNever: "ไม่รับจากเซสชันนี้อีก",
             bufferRisk: "เสียงอาจขาดเป็นช่วง ๆ หากไม่มีลำดับความสำคัญแบบเรียลไทม์",
             controlsHere: "แผงควบคุมอยู่ที่นี่",
             idle: "ว่าง",
@@ -3863,9 +3812,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Payagan muling humingi",
-            filesRefused: "Hindi mo na pinapayagan ang session na ito na humingi ng mga file.",
-            filesNever: "Wala nang mula sa session na ito",
             bufferRisk: "Maaaring maputol-putol ang tunog kung walang realtime na priyoridad.",
             controlsHere: "Narito ang mga kontrol",
             idle: "nakatigil",
@@ -4086,9 +4032,6 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
-            filesAllow: "Lad den spørge igen",
-            filesRefused: "Denne session må ikke bede om flere filer.",
-            filesNever: "Ikke flere fra denne session",
             bufferRisk: "Uden realtidsprioritet kan lyden hakke.",
             controlsHere: "Betjeningen er her",
             idle: "inaktiv",

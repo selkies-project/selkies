@@ -476,6 +476,7 @@ export class CoreBridge {
   /** Takes what the core says that the dashboard's state does not hold. */
   private hear(message: Record<string, unknown>): void {
     switch (message.type) {
+      case 'fileDialogLimits': this.happen({ type: 'files_refused', refused: message.refused === true }); break;
       case 'toggleDashboard':
         this.happen({ type: 'toggle_dashboard' });
         this.settle();
@@ -581,6 +582,7 @@ export class CoreBridge {
       case 'set_stats_overlay':
         safeSetStorage(getPrefixedKey(PREF_STATS_OVERLAY_KEY), JSON.stringify({ mode: given.mode, x: given.x_frac, y: given.y_frac }));
         break;
+      case 'allow_file_prompts': postToCore({ type: 'fileDialogsAllow' }); break;
       case 'handle_told': safeSetStorage(getPrefixedKey(PREF_HANDLE_TOLD_KEY), 'true'); break;
       case 'save_activator_position':
         safeSetStorage(getPrefixedKey(PREF_ACTIVATOR_KEY), JSON.stringify({ x: given.x_frac, y: given.y_frac, edge: given.edge }));

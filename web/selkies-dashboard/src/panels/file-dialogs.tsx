@@ -19,7 +19,8 @@
  * dialog, and `fileDialogClosed` withdraws one answered elsewhere. *Session
  * files* answers from the session's own files instead, those the file manager
  * lists: the files or folder an open takes, or the folder and name a save
- * writes to, which then stays in the session.
+ * writes to, which then stays in the session. After two refusals in a row an end to
+ * them all is offered beside the no, which the Files dialog takes back.
  * @module
  */
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
@@ -28,6 +29,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { useFileDialogLimits } from "@/state/file-dialog-limits";
 import { type FileManagerItem, listSessionFiles } from "@/lib/session-files";
 import { onCoreMessage } from "@/utils";
 import type { FileDialogRequest } from "../../../selkies-web-core/lib/file-dialogs.ts";
@@ -43,7 +45,7 @@ function isRequest(value: unknown): value is FileDialogRequest {
 
 /** What the prompt answers a dialog with, as the core takes it. */
 interface Reply {
-  action: "open" | "save" | "cancel";
+  action: "open" | "save" | "cancel" | "never";
   files?: File[];
   handle?: FileSystemFileHandle;
   session?: string[] | string;
@@ -142,7 +144,7 @@ function SessionFiles({ request, onAnswer, footer }: {
       </div>
       {saving && <Input aria-label={t("fileDialog.fileName")} value={name} onChange={(e) => setName(e.target.value)} />}
       {replacing && <p role="alert" className="text-sm text-destructive">{t("fileDialog.replaceWarning", { name: named })}</p>}
-      <DialogFooter>
+      <DialogFooter className="sm:flex-wrap">
         {footer}
         <Button disabled={!ready} onClick={finish}>{action}</Button>
       </DialogFooter>
@@ -155,6 +157,7 @@ export function FileDialogPrompt() {
   const [queue, setQueue] = useState<FileDialogRequest[]>([]);
   const [sessionFor, setSessionFor] = useState("");
   const picker = useRef<HTMLInputElement>(null);
+  const { offered } = useFileDialogLimits();
 
   useEffect(() => {
     const stop = onCoreMessage((message) => {
@@ -203,7 +206,12 @@ export function FileDialogPrompt() {
   let action = t("fileDialog.save");
   if (opening) action = request.directory ? t("fileDialog.chooseFolder") : t("fileDialog.choose");
 
-  const cancel = <Button variant="outline" onClick={() => answer({ action: "cancel" })}>{t("fileDialog.cancel")}</Button>;
+  const cancel = (
+    <>
+      <Button variant="outline" onClick={() => answer({ action: "cancel" })}>{t("fileDialog.cancel")}</Button>
+      {offered && <Button variant="outline" onClick={() => answer({ action: "never" })}>{t("fileDialog.noMore")}</Button>}
+    </>
+  );
   return (
     <Dialog open onOpenChange={(open) => { if (!open) answer({ action: "cancel" }); }}>
       <DialogContent className="allow-native-input">
@@ -232,7 +240,7 @@ export function FileDialogPrompt() {
           }}
         />
         {!inSession && (
-          <DialogFooter>
+          <DialogFooter className="sm:flex-wrap">
             {cancel}
             <Button variant="outline" onClick={() => setSessionFor(request.id)}>{t("fileDialog.sessionFiles")}</Button>
             <Button onClick={() => (opening ? picker.current?.click() : void save())}>

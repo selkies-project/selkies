@@ -2433,7 +2433,7 @@ impl FrontController {
                 if answer == "never" {
                     self.ui.state.files_refused = true;
                     for waiting in std::mem::take(&mut self.ui.state.file_prompts) {
-                        self.hand_over(waiting.id, Vec::new());
+                        self.refuse_files(waiting.id);
                     }
                 }
                 self.ui.rebuild();
@@ -2826,15 +2826,15 @@ impl FrontController {
         }
     }
 
-    /// Tells a session that may ask for no more files that there is none. One that asks faster than it
-    /// takes the answers gets no more of them.
+    /// Leaves a question for files to another of the session's controllers, as this one takes no more.
+    /// A session that asks faster than it takes the answers gets no more of them.
     fn refuse_files(&self, id: String) {
         let underway = Arc::clone(&self.refusing);
         if Arc::strong_count(&underway) > MOST_PROMPTS {
             return;
         }
         self.with_http(|http| async move {
-            let told = sent::answer_open(&http, &id, &[], &sent::Way::default()).await;
+            let told = sent::answer(&http, &id, "decline").await;
             drop(underway);
             Some(SessionUpdate::DialogAnswered(told))
         });

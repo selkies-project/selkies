@@ -5,10 +5,12 @@
  */
 
 import { useState, useEffect } from "react";
+import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { computeRenderableSettings, getLastServerSettings, isViewerUrlMode, onCoreMessage, serverSettingsOf } from "@/utils";
 import { t } from "@/i18n";
 import { FileManager } from "@/panels/file-manager";
+import { allowFileDialogs, useFileDialogLimits } from "@/state/file-dialog-limits";
 
 /**
  * The file manager dialog, and the overflow menu's entry to it.
@@ -44,6 +46,7 @@ export function FilesDialog({ open, onOpenChange }: FilesDialogProps) {
         }
     }), []);
 
+    const { refused } = useFileDialogLimits();
     const canUpload = (renderableSettings.fileUpload ?? true) && !isViewerUrlMode;
     const allowDownload = (renderableSettings.fileDownload ?? true) && !isViewerUrlMode;
 
@@ -62,6 +65,12 @@ export function FilesDialog({ open, onOpenChange }: FilesDialogProps) {
                         {t('files.subtitle')}
                     </DialogDescription>
                 </DialogHeader>
+                {refused && (
+                    <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-sm">
+                        {t('fileDialog.refused')}
+                        <Button variant="outline" size="sm" onClick={allowFileDialogs}>{t('fileDialog.allowAgain')}</Button>
+                    </div>
+                )}
                 <div className="flex-1 min-h-0 overflow-hidden p-2">
                     <FileManager
                         canUpload={canUpload}

@@ -10,7 +10,8 @@
  * declined by a page with none; their answer goes to the server (an open's
  * files uploaded first, through the upload path); a save this page accepted is
  * written into the file picked for it, or comes down as a download, and no
- * other does; and a dialog closed elsewhere takes no answer from here.
+ * other does; a dialog closed elsewhere takes no answer from here; and once
+ * the user ended the dialogs, this page declines each until that is taken back.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -274,6 +275,53 @@ const ask = (id: string, fields: Record<string, unknown>): void =>
     dashboard({ id: dialog('g'), action: 'open', files: [picked('one.txt')] });
     await settle();
     check('an answer the dialog cannot take cancels it', JSON.stringify(answers(dialog('g'))) === '[{"action":"cancel"}]' && uploads.length === 0, answers(dialog('g')));
+}
+
+/** What the page said last of an end to the dialogs. */
+const limits = (): unknown => {
+    const last = posted.filter((m) => m.type === 'fileDialogLimits').at(-1);
+    return last && [last.offered, last.refused];
+};
+
+{
+    message({ type: 'fileDialogsAllow' });
+    reset();
+    const said: unknown[] = [];
+    for (const [name, action] of [['r1', 'cancel'], ['r2', 'save'], ['r3', 'cancel'], ['r4', 'cancel']]) {
+        ask(dialog(name), { mode: 'save', name: 'out.txt' });
+        dashboard({ id: dialog(name), action });
+        said.push(limits());
+    }
+    await settle();
+    check('two refusals in a row offer an end to the dialogs, and an answer in between starts the count anew',
+        JSON.stringify(said) === '[[false,false],[false,false],[false,false],[true,false]]', said);
+
+    reset();
+    ask(dialog('n1'), { mode: 'open' });
+    ask(dialog('n2'), { mode: 'open' });
+    dashboard({ id: dialog('n1'), action: 'never' });
+    ask(dialog('n3'), { mode: 'open' });
+    await settle();
+    check('an end cancels the dialog it answers, and leaves the one that waits and the next to another page',
+        JSON.stringify([answers(dialog('n1')), answers(dialog('n2')), answers(dialog('n3'))])
+            === '[[{"action":"cancel"}],[{"action":"decline"}],[{"action":"decline"}]]', fetched);
+    check('and neither shows any more', posted.some((m) => m.type === 'fileDialogClosed' && m.id === dialog('n2'))
+        && !shownIds().includes(dialog('n3')) && JSON.stringify(limits()) === '[true,true]', posted);
+
+    reset();
+    for (let i = 0; i < 40; i++) ask(i.toString(16).padStart(32, 'f'), { mode: 'open' });
+    check('a session that asks faster than it is answered gets no more answers', fetched.length === 16, fetched.length);
+    await settle();
+
+    reset();
+    message({ type: 'fileDialogReady' });
+    check('a dashboard that mounts later hears that it is so', JSON.stringify(limits()) === '[true,true]', limits());
+    message({ type: 'fileDialogsAllow' });
+    ask(dialog('n4'), { mode: 'open' });
+    check('and once it is taken back a dialog shows again', JSON.stringify(limits()) === '[false,false]'
+        && shownIds().includes(dialog('n4')), posted);
+    dashboard({ id: dialog('n4'), action: 'cancel' });
+    await settle();
 }
 
 process.exit(failed ? 1 : 0);
