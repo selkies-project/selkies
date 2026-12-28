@@ -722,20 +722,27 @@ impl X11 {
                 .conn
                 .generate_id()
                 .map_err(|e| DisplayError::Connection(e.to_string()))?;
-            match self
-                .conn
-                .xfixes_create_pointer_barrier(
-                    id,
-                    self.root,
-                    x1.clamp(0, i32::from(u16::MAX)) as u16,
-                    y1.clamp(0, i32::from(u16::MAX)) as u16,
-                    x2.clamp(0, i32::from(u16::MAX)) as u16,
-                    y2.clamp(0, i32::from(u16::MAX)) as u16,
-                    u32::from(dir).into(),
-                    &[],
-                )?
-                .check()
-            {
+            let cookie = match self.conn.xfixes_create_pointer_barrier(
+                id,
+                self.root,
+                x1.clamp(0, i32::from(u16::MAX)) as u16,
+                y1.clamp(0, i32::from(u16::MAX)) as u16,
+                x2.clamp(0, i32::from(u16::MAX)) as u16,
+                y2.clamp(0, i32::from(u16::MAX)) as u16,
+                u32::from(dir).into(),
+                &[],
+            ) {
+                Ok(cookie) => cookie,
+                Err(x11rb::errors::ConnectionError::UnsupportedExtension) => {
+                    if self.xfixes_barriers_ready.is_none() {
+                        self.xfixes_barriers_ready = Some(false);
+                    }
+                    warn!(target: "display", "XFixes extension is unavailable; skipping pointer barriers");
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match cookie.check() {
                 Ok(()) => {
                     self.xfixes_barriers_ready = Some(true);
                     self.pointer_barriers.push(id);

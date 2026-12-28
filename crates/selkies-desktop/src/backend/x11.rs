@@ -2172,7 +2172,11 @@ impl X11Backend {
                 {
                     self.screen_w = i32::from(e.width);
                     self.screen_h = i32::from(e.height);
-                    self.monitors = self.read_monitors();
+                    let monitors = self.read_monitors();
+                    if monitors != self.monitors {
+                        self.monitors = monitors;
+                        self.sync_all_displays();
+                    }
                     self.apply_geometry();
                 } else if let SurfaceId::Window(id) = self.surface_of(e.window)
                     && let Some(window) = self.windows.iter_mut().find(|w| w.id == id)
