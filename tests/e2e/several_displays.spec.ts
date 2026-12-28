@@ -232,11 +232,11 @@ test('windows', async () => {
             await waitWsVideo(page, 40);
             const second = await opened('#display2-right');
             const third = await opened('#display3-right');
-            // Each opens under the pointer.
+            // Each opens under the pointer, and keeps its name: a shell's prompt may set the title of its terminal.
             for (const [at, title] of ['win-first', 'win-second', 'win-third'].entries()) {
                 await host.warp(at * W + 300, 300);
                 await sleep(300);
-                windows.push(spawn('xterm', ['-T', title, '-geometry', '50x12'], { env, stdio: 'ignore' }));
+                windows.push(spawn('xterm', ['-T', title, '-geometry', '50x12', '-xrm', '*allowTitleOps: false'], { env, stdio: 'ignore' }));
                 res.check(`${title} is on its display`, await on(title, at * W), frame(title));
                 wmctrl('-r', title, '-b', 'remove,maximized_vert,maximized_horz');
             }
