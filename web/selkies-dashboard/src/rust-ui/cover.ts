@@ -52,6 +52,12 @@ export class CoverFeed {
     this.changed();
   }
 
+  /**
+   * Loads a picture and hands it over no larger than it may be shown, which
+   * bounds what the interface keeps. One that comes after another was asked
+   * for is dropped, and one that does not load shows none.
+   * @param address The address.
+   */
   private async load(address: string): Promise<void> {
     const image = new Image();
     image.src = address;

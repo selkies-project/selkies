@@ -1709,8 +1709,8 @@ pub unsafe extern "C" fn selkies_ui_set_cover(
     rgba_ptr: *const u8,
     rgba_len: usize,
 ) -> u32 {
-    let expected = u64::from(width) * u64::from(height) * 4;
-    if u64::try_from(rgba_len) != Ok(expected) || (rgba_len > 0 && rgba_ptr.is_null()) {
+    let expected = (u64::from(width) * u64::from(height)).checked_mul(4);
+    if u64::try_from(rgba_len).ok() != expected || (rgba_len > 0 && rgba_ptr.is_null()) {
         return 0;
     }
     let pixels = if rgba_len == 0 {
@@ -2652,6 +2652,7 @@ mod tests {
         unsafe {
             assert_eq!(selkies_ui_set_cover(2, 2, rgba.as_ptr(), 4), 0);
             assert_eq!(selkies_ui_set_cover(2, 2, ptr::null(), 16), 0);
+            assert_eq!(selkies_ui_set_cover(1 << 31, 1 << 31, ptr::null(), 0), 0);
             assert_eq!(cover(), None);
             assert_eq!(selkies_ui_set_cover(2, 2, rgba.as_ptr(), rgba.len()), 1);
             assert_eq!(cover().map(|(_, size)| size), Some([2, 2]));

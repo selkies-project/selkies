@@ -222,14 +222,6 @@ const fn is_beside(node: &Node) -> bool {
 /// How much of a card's width its cover takes at most.
 const COVER_MOST: f32 = 0.4;
 
-/// What is in a card under its title, without its cover.
-fn without_cover(children: &[Node]) -> &[Node] {
-    match children {
-        [cover, rest @ ..] if matches!(cover.what, What::Cover(..)) => rest,
-        all => all,
-    }
-}
-
 /// How many of the nodes are words before the first that is not.
 fn words_first(nodes: &[Node]) -> usize {
     let words = |node: &&Node| matches!(node.what, What::Text(_));
@@ -603,7 +595,11 @@ impl<'a> Flow<'a> {
                 } else {
                     look.px(26.0)
                 };
-                let rows = without_cover(&node.children);
+                // A cover stands beside the first rows and has none of its own.
+                let rows = match node.children.as_slice() {
+                    [cover, rest @ ..] if matches!(cover.what, What::Cover(..)) => rest,
+                    all => all,
+                };
                 look.pad() * 2.0 + title + self.stack_height(rows, width - look.pad() * 2.0)
             }
             // Its card places it beside what is there without it.
@@ -799,7 +795,7 @@ impl<'a> Flow<'a> {
             None
         };
         if let Some([wide, _]) = cover {
-            // Nor how much of a card's title its cover takes.
+            // The painter does not see how much of a card's title line its cover takes.
             node.width = Width::Own(wide + look.gap());
         }
         self.out.push(Placed {
