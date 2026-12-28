@@ -5,7 +5,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { defineConfig, transformWithOxc, type Plugin } from 'vite';
+import { defineConfig, minify as minifyScript, transformWithOxc, type Plugin } from 'vite';
 import { codecovRollupPlugin } from '@codecov/rollup-plugin';
 import { minify } from 'html-minifier-next';
 import { pageReload } from './lib/page-reload.ts';
@@ -46,8 +46,11 @@ function minifyHtml(): Plugin {
 // (`?raw`): a bundler rename would leave the stringified copy's bindings
 // unresolved. Vite hands back the raw file, so a TypeScript source would
 // land in the worker verbatim and fail to parse; run it through the OXC
-// transform and hand the worker the emitted JavaScript instead. Only those
-// are inlined this way.
+// transform and hand the worker the emitted JavaScript instead, without its
+// comments and indentation, which the bundler's minifier leaves in a string.
+// The lines and the modules' own names stay: the workers' sources find each
+// `export` and `import` at the start of a line, and call them by name. Only
+// those are inlined this way.
 const RAW_TS_MODULES = new Set([
   'lib/decode-gate.ts',
   'lib/decode-pace.ts',
@@ -66,7 +69,8 @@ function stripRawTs(): Plugin {
       const rel = file.split(/[\\/]/).join('/').replace(/^.*selkies-web-core\//, '');
       if (!RAW_TS_MODULES.has(rel)) return;
       const source = readFileSync(file, 'utf8');
-      const { code } = await transformWithOxc(source, file);
+      const script = await transformWithOxc(source, file);
+      const { code } = await minifyScript(file, script.code, { module: true, compress: false, mangle: { toplevel: false }, codegen: { removeWhitespace: false } });
       return { code: `export default ${JSON.stringify(code)};`, map: null };
     },
   };
