@@ -171,6 +171,10 @@ const HEARD: &[(&str, Arm)] = &[
     ("caret", Does),
     ("command_error", Does),
     ("light", Missing("the color of a gamepad's light")),
+    (
+        "machine_pointer",
+        Missing("a pointer drawn away from the mouse, where another machine has its own"),
+    ),
     ("mk_access", Does),
     ("pointer", Does),
     ("resolution", Does),
