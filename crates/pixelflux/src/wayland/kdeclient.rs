@@ -173,6 +173,8 @@ fn connect(socket_path: &str) -> Result<(Connection, EventQueue<CastState>, Cast
 
 /// Grow a screen named `name` on the compositor at `socket_path` and return
 /// its keep-alive; the screen lives until that is dropped or its stream closed.
+/// The stream's verdict is the PipeWire stream's, so the screen is confirmed
+/// against the output devices whatever it said.
 fn grow(
     socket_path: &str,
     name: &str,
@@ -202,8 +204,6 @@ fn grow(
     while state.outcome.is_none() && Instant::now() < deadline {
         bounded_roundtrip(&conn, &mut queue, &mut state).map_err(GrowError::Unreachable)?;
     }
-    // The stream's verdict is the PipeWire stream's; the screen is confirmed
-    // against the output devices whatever it said.
     if !screen_present(socket_path, name).map_err(GrowError::Unreachable)? {
         return Err(GrowError::Refused(match state.outcome.take() {
             Some(Err(e)) => format!("virtual screen '{name}' refused: {e}"),

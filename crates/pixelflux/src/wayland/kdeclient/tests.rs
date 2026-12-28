@@ -161,6 +161,7 @@ impl GlobalDispatch<KdeOutputDeviceV2, usize> for Kwin {
     }
 }
 
+/// Each binding is also told of an output that is unplugged while the client reads the devices.
 impl GlobalDispatch<KdeOutputDeviceRegistryV2, ()> for Kwin {
     fn bind(
         state: &mut Self,
@@ -184,14 +185,13 @@ impl GlobalDispatch<KdeOutputDeviceRegistryV2, ()> for Kwin {
                 announce(index, output);
             }
         }
-        // Unplugged while the client reads the devices.
-        let leaving = Output {
+        let unplugged = Output {
             name: "HDMI-A-1".to_string(),
             pos: (0, 0),
             size: (800, 600),
             global: None,
         };
-        announce(usize::MAX, &leaving).removed();
+        announce(usize::MAX, &unplugged).removed();
     }
 }
 
