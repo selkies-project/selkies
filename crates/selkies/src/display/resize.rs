@@ -147,7 +147,16 @@ pub async fn resize_display(
         }
         Err(e) => {
             info!(target: "display", "Native RandR resize for '{res_str}' failed ({e}); falling back to xrandr.");
-            xrandr::resize_display_xrandr(res_str, refresh).await
+            let realized = xrandr::resize_display_xrandr(res_str, refresh).await;
+            if let Some((w, h)) = realized {
+                let _ = on_x11(move |x| {
+                    let rects = x.live_user_rects_for_barriers(Some((w, h)));
+                    x.refresh_pointer_barriers(&rects);
+                    Ok(())
+                })
+                .await;
+            }
+            realized
         }
     }
 }
@@ -159,7 +168,16 @@ pub async fn grow_framebuffer(w: i32, h: i32) -> bool {
         Ok(()) => true,
         Err(e) => {
             info!(target: "display", "Native framebuffer grow failed ({e}); using xrandr fallback.");
-            run_xrandr(&["--fb", &format!("{w}x{h}")], "grow framebuffer").await
+            let ok = run_xrandr(&["--fb", &format!("{w}x{h}")], "grow framebuffer").await;
+            if ok {
+                let _ = on_x11(|x| {
+                    let rects = x.live_user_rects_for_barriers(None);
+                    x.refresh_pointer_barriers(&rects);
+                    Ok(())
+                })
+                .await;
+            }
+            ok
         }
     }
 }

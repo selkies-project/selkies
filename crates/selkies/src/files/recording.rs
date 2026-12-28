@@ -26,11 +26,12 @@
 //! encodes silence rather than gating it, so the track spans the recording instead of stopping
 //! at every silence. A capture that does not start leaves the recording video-only.
 //!
-//! A screenshot is a PNG of one display by pixelflux: on X11 the root, which holds every
-//! display, with the cursor drawn in; on Wayland the output, with the cursor where the stream
+//! A screenshot is a PNG of one display by pixelflux: on X11 the root (cropped to the user
+//! desktop bounding box when `--agent-screen` is active so the reserved agent screen is
+//! excluded), with the cursor drawn in; on Wayland the output, with the cursor where the stream
 //! draws it into the picture. A display pixelflux does not know is not found; a screenshot it is
-//! too busy for or that timed out is a 503 to retry. A screenshot handed out is on the audit
-//! trail with the role that took it; the refusals are not.
+//! too busy for (including a concurrent resize) or that timed out is a 503 to retry. A
+//! screenshot handed out is on the audit trail with the role that took it; the refusals are not.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -244,32 +245,90 @@ async fn stop_recording_audio(audio: &mut Option<pcmflux::AudioCapture>) {
     }
 }
 
+enum ScreenshotTaskError {
+    Capture(pixelflux::Error),
+    Busy,
+    Crop(String),
+}
+
 /// Crop `png` to the streamed user desktop bounding box when `--agent-screen` is active on X11.
-fn crop_screenshot_for_agent_screen(
+/// Fails closed if `agent` does not fit the captured PNG or `expected_root` mismatches.
+fn crop_screenshot_for_agent_screen_checked(
     png: Vec<u8>,
     agent: Option<crate::display::Rect>,
-) -> Result<Vec<u8>, String> {
-    let Some(agent_rect) = agent else {
+    expected_root: Option<(i32, i32)>,
+) -> Result<Vec<u8>, ScreenshotTaskError> {
+    let Some(agent_rect @ (ax, ay, aw, ah)) = agent else {
         return Ok(png);
     };
     let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-        .map_err(|e| format!("decode screenshot png: {e}"))?;
+        .map_err(|e| ScreenshotTaskError::Crop(format!("decode screenshot png: {e}")))?;
     let (w, h) = (img.width() as i32, img.height() as i32);
+    if expected_root.is_some_and(|er| er != (w, h)) {
+        return Err(ScreenshotTaskError::Busy);
+    }
+    let dead_zone = crate::display::AGENT_SCREEN_DEAD_ZONE;
+    if ax <= dead_zone
+        || ay <= dead_zone
+        || aw <= 0
+        || ah <= 0
+        || w < ax.saturating_add(aw)
+        || h < ay.saturating_add(ah)
+    {
+        return Err(ScreenshotTaskError::Crop(format!(
+            "agent screen {agent_rect:?} does not fit screenshot {w}x{h}"
+        )));
+    }
     let (cw, ch) = crate::display::crop_root_for_agent_screen((w, h), Some(agent_rect));
-    if (cw, ch) == (w, h) || cw <= 0 || ch <= 0 {
-        return Ok(png);
+    if cw <= 0 || ch <= 0 || cw >= w || ch >= h || cw > ax - dead_zone || ch > ay - dead_zone {
+        return Err(ScreenshotTaskError::Crop(format!(
+            "agent screen crop {cw}x{ch} from {w}x{h} failed to exclude {agent_rect:?}"
+        )));
     }
     let cropped = img.crop_imm(0, 0, cw as u32, ch as u32);
     let mut out = Vec::new();
     cropped
         .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .map_err(|e| format!("encode cropped screenshot png: {e}"))?;
+        .map_err(|e| ScreenshotTaskError::Crop(format!("encode cropped screenshot png: {e}")))?;
     Ok(out)
 }
 
-enum ScreenshotTaskError {
-    Capture(pixelflux::Error),
-    Crop(String),
+#[cfg(test)]
+fn crop_screenshot_for_agent_screen(
+    png: Vec<u8>,
+    agent: Option<crate::display::Rect>,
+) -> Result<Vec<u8>, String> {
+    crop_screenshot_for_agent_screen_checked(png, agent, None).map_err(|e| match e {
+        ScreenshotTaskError::Crop(msg) => msg,
+        ScreenshotTaskError::Busy => "screenshot busy".into(),
+        ScreenshotTaskError::Capture(err) => err.to_string(),
+    })
+}
+
+/// Capture and (on X11) crop a screenshot against the live `_SELKIES_AGENT_SCREEN` X property.
+fn capture_screenshot_blocking(output: u32, wayland: bool) -> Result<Vec<u8>, ScreenshotTaskError> {
+    #[cfg(target_os = "linux")]
+    if !wayland {
+        for _ in 0..3 {
+            let before = crate::display::x11::live_screenshot_bounds()
+                .map_err(|e| ScreenshotTaskError::Crop(format!("read live X11 bounds: {e}")))?;
+            let png = pixelflux::screenshot_png(output).map_err(ScreenshotTaskError::Capture)?;
+            let after = crate::display::x11::live_screenshot_bounds()
+                .map_err(|e| ScreenshotTaskError::Crop(format!("read live X11 bounds: {e}")))?;
+            if before != after {
+                continue;
+            }
+            match crop_screenshot_for_agent_screen_checked(png, after.agent_rect, Some(after.root))
+            {
+                Ok(out) => return Ok(out),
+                Err(ScreenshotTaskError::Busy) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        return Err(ScreenshotTaskError::Busy);
+    }
+    let _ = wayland;
+    pixelflux::screenshot_png(output).map_err(ScreenshotTaskError::Capture)
 }
 
 /// `GET /api/screenshot?display=<name>` (module docs).
@@ -279,7 +338,8 @@ pub async fn handle_screenshot(
     request: Request,
 ) -> Response {
     let display = query_param(request.uri(), "display").unwrap_or_else(|| "primary".to_string());
-    let output = if state.config.wayland && display != "primary" {
+    let wayland = state.config.wayland;
+    let output = if wayland && display != "primary" {
         state
             .hooks
             .lock()
@@ -289,16 +349,8 @@ pub async fn handle_screenshot(
     } else {
         0
     };
-    let agent_rect = if state.config.wayland {
-        None
-    } else {
-        crate::display::agent_screen_rect().map(|r| (r.x, r.y, r.w, r.h))
-    };
-    let shot = tokio::task::spawn_blocking(move || {
-        let png = pixelflux::screenshot_png(output).map_err(ScreenshotTaskError::Capture)?;
-        crop_screenshot_for_agent_screen(png, agent_rect).map_err(ScreenshotTaskError::Crop)
-    })
-    .await;
+    let shot =
+        tokio::task::spawn_blocking(move || capture_screenshot_blocking(output, wayland)).await;
     let png = match shot {
         Ok(Ok(png)) => png,
         Ok(Err(ScreenshotTaskError::Capture(e))) => {
@@ -316,6 +368,14 @@ pub async fn handle_screenshot(
                     .into_response();
             }
             return text(StatusCode::INTERNAL_SERVER_ERROR, "Screenshot failed");
+        }
+        Ok(Err(ScreenshotTaskError::Busy)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                "Screenshot busy",
+            )
+                .into_response();
         }
         Ok(Err(ScreenshotTaskError::Crop(e))) => {
             log::warn!(target: "server", "Screenshot crop for {display:?} failed: {e}");
@@ -383,8 +443,8 @@ mod tests {
         let uncropped = crop_screenshot_for_agent_screen(png.clone(), None).expect("no-op crop");
         assert_eq!(uncropped, png);
 
-        let cropped_bytes =
-            crop_screenshot_for_agent_screen(png, Some((108, 68, 92, 52))).expect("crop agent");
+        let cropped_bytes = crop_screenshot_for_agent_screen(png.clone(), Some((108, 68, 92, 52)))
+            .expect("crop agent");
         let cropped = image::load_from_memory_with_format(&cropped_bytes, image::ImageFormat::Png)
             .expect("decode cropped")
             .to_rgba8();
@@ -395,5 +455,27 @@ mod tests {
                 .all(|p| *p == image::Rgba([0, 0, 255, 255])),
             "cropped screenshot must exclude the agent screen"
         );
+
+        // Mismatched/stale rectangles must fail closed rather than returning the uncropped root.
+        assert!(
+            crop_screenshot_for_agent_screen(png.clone(), Some((250, 150, 92, 52))).is_err(),
+            "root smaller than stale agent offset must fail closed"
+        );
+        assert!(
+            crop_screenshot_for_agent_screen(png.clone(), Some((108, 68, 120, 52))).is_err(),
+            "agent rect extending past root width must fail closed"
+        );
+        assert!(
+            crop_screenshot_for_agent_screen(png.clone(), Some((4, 68, 92, 52))).is_err(),
+            "agent rect inside dead zone must fail closed"
+        );
+        assert!(matches!(
+            crop_screenshot_for_agent_screen_checked(
+                png,
+                Some((108, 68, 92, 52)),
+                Some((300, 200)),
+            ),
+            Err(ScreenshotTaskError::Busy)
+        ));
     }
 }

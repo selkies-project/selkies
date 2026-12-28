@@ -206,6 +206,19 @@ impl Stream for TimedStream {
 /// A manager's client window with its rectangle in root coordinates: `(window, x, y, w, h)`.
 pub type WindowRect = (Window, i32, i32, i32, i32);
 
+/// Live X11 root size and validated `_SELKIES_AGENT_SCREEN` rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X11ScreenshotBounds {
+    pub root: (i32, i32),
+    pub agent_rect: Option<Rect>,
+}
+
+/// Read the live root window size and `_SELKIES_AGENT_SCREEN` property directly from the X server.
+/// Fails closed if `_SELKIES_AGENT_SCREEN` is present on the root window but invalid against `root`.
+pub fn live_screenshot_bounds() -> Result<X11ScreenshotBounds> {
+    with_x11(|x| x.screenshot_bounds())
+}
+
 /// One connection to the X server named by `DISPLAY`, with the atoms it interned.
 pub struct X11 {
     conn: RustConnection<TimedStream>,
@@ -852,6 +865,43 @@ impl X11 {
         Ok(())
     }
 
+    /// Collect the live user display rectangles on this X server for pointer-barrier updates.
+    pub(super) fn live_user_rects_for_barriers(
+        &mut self,
+        fallback: Option<(i32, i32)>,
+    ) -> Vec<Rect> {
+        if let Ok(rects) = super::monitors::selkies_monitor_rects(self)
+            && !rects.is_empty()
+        {
+            return rects;
+        }
+        let mut rects = Vec::new();
+        if let Ok(state) = self.connected_output_state() {
+            let ts = state.res.config_timestamp;
+            if let Ok(Some(prect)) = self.output_crtc_rect(state.out_id, ts) {
+                rects.push(prect);
+            } else if let Some((pw, ph)) = fallback.or_else(|| self.root_size().ok()) {
+                rects.push((0, 0, pw, ph));
+            }
+            let tracked = output_of().clone();
+            if !tracked.is_empty()
+                && let Ok(extra) = self.output_rects(ts, &tracked)
+            {
+                rects.extend(extra.values().copied());
+            }
+        } else if let Some((pw, ph)) = fallback.or_else(|| self.root_size().ok()) {
+            rects.push((0, 0, pw, ph));
+        }
+        rects
+    }
+
+    /// Best-effort renewal (or clearing) of XFixes pointer barriers from live `_SELKIES_AGENT_SCREEN`
+    /// state so post-apply error paths and `xrandr` fallbacks never leave barriers stale or absent.
+    pub(super) fn refresh_pointer_barriers(&mut self, user_rects: &[Rect]) {
+        let active = self.read_agent_screen_prop().ok().flatten().is_some();
+        let _ = self.update_pointer_barriers(user_rects, active);
+    }
+
     /// Plug `target.out_id` if requested, pick an unused CRTC, create/find an exact mode for
     /// `target.rect`, and set the CRTC to `(target.rect.0, target.rect.1)`.
     fn realize_output_at(&mut self, pool: &mut ModePool, target: &OutputTarget<'_>) -> Result<u32> {
@@ -960,6 +1010,29 @@ impl X11 {
         let vals = self.prop32(self.root, atom, AtomEnum::CARDINAL)?;
         let (root_w, root_h) = self.root_size()?;
         Ok(validate_agent_screen_prop(&vals, root_w, root_h))
+    }
+
+    /// Live root size and `_SELKIES_AGENT_SCREEN` rectangle read directly from the X server,
+    /// failing closed if `_SELKIES_AGENT_SCREEN` is present yet invalid for the current root.
+    pub fn screenshot_bounds(&mut self) -> Result<X11ScreenshotBounds> {
+        let root = self.root_size()?;
+        let atom = self.atom(AGENT_SCREEN_PROP)?;
+        let vals = self.prop32(self.root, atom, AtomEnum::CARDINAL)?;
+        if vals.is_empty() {
+            return Ok(X11ScreenshotBounds {
+                root,
+                agent_rect: None,
+            });
+        }
+        let Some(rect) = validate_agent_screen_prop(&vals, root.0, root.1) else {
+            return Err(DisplayError::Refused(format!(
+                "invalid _SELKIES_AGENT_SCREEN property {vals:?} for root {root:?}"
+            )));
+        };
+        Ok(X11ScreenshotBounds {
+            root,
+            agent_rect: Some(rect),
+        })
     }
 
     /// Effective `(aw, ah)` of the reserved agent screen: configured `settings().agent_screen()`
@@ -1073,7 +1146,7 @@ impl X11 {
             .collect();
         let root = self.root;
         let clear_monitors = output_of().is_empty();
-        self.grabbed(|x| {
+        if let Err(e) = self.grabbed(|x| {
             if clear_monitors {
                 super::monitors::drop_selkies_monitors(x)?;
             }
@@ -1096,10 +1169,23 @@ impl X11 {
                 .check()?;
             x.stamp_agent_screen_prop(agent_rect)?;
             Ok(())
-        })?;
-        self.sync()?;
-        let got = self.output_crtc_rect(agent_out, ts)?;
+        }) {
+            self.refresh_pointer_barriers(&user_rect_list);
+            return Err(e);
+        }
+        if let Err(e) = self.sync() {
+            self.refresh_pointer_barriers(&user_rect_list);
+            return Err(e);
+        }
+        let got = match self.output_crtc_rect(agent_out, ts) {
+            Ok(got) => got,
+            Err(e) => {
+                self.refresh_pointer_barriers(&user_rect_list);
+                return Err(e);
+            }
+        };
         if got != Some(agent_rect) {
+            self.refresh_pointer_barriers(&user_rect_list);
             return Err(DisplayError::Refused(format!(
                 "agent screen realized as {got:?}, wanted {agent_rect:?}"
             )));
@@ -1256,12 +1342,26 @@ impl X11 {
         output_size: Option<(i32, i32)>,
     ) -> Result<(i32, i32, f64)> {
         let windows = self.client_windows().unwrap_or_default();
-        let set = self.grabbed(|x| {
+        let set = match self.grabbed(|x| {
             let set = x.prepare_mode_set(w_req, h_req, refresh, output_size)?;
             x.apply_mode_set(&set)?;
             Ok(set)
-        })?;
-        let realized = self.mode_set_realized(&set)?;
+        }) {
+            Ok(set) => set,
+            Err(e) => {
+                let rects = self.live_user_rects_for_barriers(output_size);
+                self.refresh_pointer_barriers(&rects);
+                return Err(e);
+            }
+        };
+        let realized = match self.mode_set_realized(&set) {
+            Ok(realized) => realized,
+            Err(e) => {
+                let rects = self.live_user_rects_for_barriers(output_size);
+                self.refresh_pointer_barriers(&rects);
+                return Err(e);
+            }
+        };
         let mut user_rects = vec![(0, 0, realized.0, realized.1)];
         let tracked = output_of().clone();
         if !tracked.is_empty()
@@ -2043,7 +2143,7 @@ impl X11 {
         }
         let had_agent_prop = self.read_agent_screen_prop()?.is_some();
         let root = self.root;
-        self.grabbed(|x| {
+        if let Err(e) = self.grabbed(|x| {
             super::monitors::drop_selkies_monitors(x)?;
             let (geom_w, geom_h) = x.root_size()?;
             x.size_screen_if_changed(geom_w.max(final_w), geom_h.max(final_h))?;
@@ -2112,19 +2212,45 @@ impl X11 {
                 .randr_set_output_primary(root, primary_out)?
                 .check()?;
             Ok(())
-        })?;
-        self.sync()?;
+        }) {
+            let rects = self.live_user_rects_for_barriers(None);
+            self.refresh_pointer_barriers(&rects);
+            return Err(e);
+        }
+        if let Err(e) = self.sync() {
+            let rects = self.live_user_rects_for_barriers(None);
+            self.refresh_pointer_barriers(&rects);
+            return Err(e);
+        }
         for (out_id, did, l) in &assigned {
-            let got = self.output_crtc_rect(*out_id, ts)?;
+            let got = match self.output_crtc_rect(*out_id, ts) {
+                Ok(got) => got,
+                Err(e) => {
+                    let rects = self.live_user_rects_for_barriers(None);
+                    self.refresh_pointer_barriers(&rects);
+                    return Err(e);
+                }
+            };
             if got != Some(l.rect()) {
+                let rects = self.live_user_rects_for_barriers(None);
+                self.refresh_pointer_barriers(&rects);
                 return Err(DisplayError::Refused(format!(
                     "display '{did}' realized as {got:?}"
                 )));
             }
         }
         if let Some(plan) = agent_plan {
-            let got = self.output_crtc_rect(plan.output, ts)?;
+            let got = match self.output_crtc_rect(plan.output, ts) {
+                Ok(got) => got,
+                Err(e) => {
+                    let rects = self.live_user_rects_for_barriers(None);
+                    self.refresh_pointer_barriers(&rects);
+                    return Err(e);
+                }
+            };
             if got != Some(plan.rect) {
+                let rects = self.live_user_rects_for_barriers(None);
+                self.refresh_pointer_barriers(&rects);
                 return Err(DisplayError::Refused(format!(
                     "agent screen realized as {got:?}"
                 )));
@@ -2229,7 +2355,7 @@ impl X11 {
         output_of().clear();
         let poi = state.oi;
         let mut realized_agent: Option<Rect> = None;
-        self.grabbed(|x| {
+        if let Err(e) = self.grabbed(|x| {
             if let Some(plan) = agent_plan {
                 let (cur_w, cur_h) = x.root_size()?;
                 x.size_screen_if_changed(cur_w.max(plan.root.0), cur_h.max(plan.root.1))?;
@@ -2285,8 +2411,16 @@ impl X11 {
                 }
             }
             Ok(())
-        })?;
-        self.sync()?;
+        }) {
+            let rects = self.live_user_rects_for_barriers(primary_dims);
+            self.refresh_pointer_barriers(&rects);
+            return Err(e);
+        }
+        if let Err(e) = self.sync() {
+            let rects = self.live_user_rects_for_barriers(primary_dims);
+            self.refresh_pointer_barriers(&rects);
+            return Err(e);
+        }
         let user_rects: Vec<Rect> = primary_dims
             .map(|(w, h)| (0, 0, w, h))
             .into_iter()
@@ -2984,10 +3118,15 @@ mod tests {
         }
         let _xvfb = spawn_xvfb_for_test(":96", &[]);
         with_x11(|x| x.resize_on_display(1280, 720, Some(60.0), None)).expect("initial resize");
-        with_x11(|x| x.configure_agent_screen(Some((640, 480)))).expect("enable agent screen");
-        // Verify barrier blocks motion past x=1280 while connection is alive.
+        let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
+            .expect("enable agent screen")
+            .expect("agent screen must be realized on Xvfb :96");
+        assert_eq!(agent_rect, (1288, 728, 640, 480));
+        // Verify barrier blocks motion past x=1280 while connection is alive, and that the
+        // root itself extends past 1280 so root bounds alone cannot explain confinement.
         with_x11(|x| {
             use x11rb::protocol::xtest::ConnectionExt as _;
+            assert_eq!(x.root_size()?, (1928, 1208));
             x.conn
                 .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1270, 360)?;
             x.sync()?;
@@ -3013,12 +3152,20 @@ mod tests {
         })
         .expect("verify active barrier");
 
-        // Drop the X11 connection (simulates server exit): DestroyAll barrier_conn must release
-        // all barriers so enlarging the screen afterwards allows free pointer motion past 1280.
-        drop_connection();
+        // Drop barrier_conn directly without sending DeletePointerBarrier and without dropping
+        // or reconnecting the retained X11 session (no Drop::drop cleanup, no reap_retained_predecessors).
+        // The X server's DestroyAll close-down mode must destroy the barriers on socket close so
+        // motion across x=1280 succeeds immediately within the existing 1928x1208 root.
         with_x11(|x| {
             use x11rb::protocol::xtest::ConnectionExt as _;
-            x.resize_on_display(1600, 900, Some(60.0), None)?;
+            let bconn = x
+                .barrier_conn
+                .take()
+                .expect("dedicated barrier connection must exist");
+            x.pointer_barriers.clear();
+            drop(bconn);
+            std::thread::sleep(Duration::from_millis(50));
+            x.sync()?;
             x.conn
                 .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1270, 360)?;
             x.sync()?;
@@ -3037,12 +3184,12 @@ mod tests {
             let qp = x.conn.query_pointer(x.root)?.reply()?;
             assert!(
                 qp.root_x >= 1300,
-                "stale barrier survived connection drop at x={}",
+                "stale barrier survived DestroyAll socket close at x={}",
                 qp.root_x
             );
             Ok(())
         })
-        .expect("verify no stale barrier after drop");
+        .expect("verify DestroyAll destroyed barriers on barrier_conn close");
     }
 
     #[test]
@@ -3055,7 +3202,10 @@ mod tests {
         }
         let _xvfb = spawn_xvfb_for_test(":95", &[]);
         with_x11(|x| x.resize_on_display(1600, 900, Some(60.0), None)).expect("initial 1600x900");
-        with_x11(|x| x.configure_agent_screen(Some((640, 480)))).expect("enable agent screen");
+        let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
+            .expect("enable agent screen")
+            .expect("agent screen must be realized on Xvfb :95");
+        assert_eq!(agent_rect, (1608, 908, 640, 480));
         // Park pointer near the old bottom-right edge of the user output.
         with_x11(|x| {
             x.conn
@@ -3067,6 +3217,12 @@ mod tests {
         // Shrink user output to 1280x720 while agent screen stays active.
         with_x11(|x| x.resize_on_display(1280, 720, Some(60.0), None)).expect("shrink to 1280x720");
         with_x11(|x| {
+            assert_eq!(x.read_agent_screen_prop()?, Some((1288, 728, 640, 480)));
+            let (rw, rh) = x.root_size()?;
+            assert!(
+                rw >= 1928 && rh >= 1208,
+                "root {rw}x{rh} must still span agent screen so only pointer warp clamps to 1280x720"
+            );
             let qp = x.conn.query_pointer(x.root)?.reply()?;
             assert!(
                 qp.root_x >= 0 && qp.root_x < 1280 && qp.root_y >= 0 && qp.root_y < 720,
@@ -3089,7 +3245,10 @@ mod tests {
         }
         let _xvfb = spawn_xvfb_for_test(":94", &[]);
         with_x11(|x| x.resize_on_display(1024, 768, Some(60.0), None)).expect("initial resize");
-        with_x11(|x| x.configure_agent_screen(Some((640, 480)))).expect("enable agent screen");
+        let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
+            .expect("enable agent screen")
+            .expect("agent screen must be realized on Xvfb :94");
+        assert_eq!(agent_rect, (1032, 776, 640, 480));
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3152,6 +3311,8 @@ mod tests {
 
         with_x11(|x| {
             use x11rb::protocol::xtest::ConnectionExt as _;
+            assert_eq!(x.read_agent_screen_prop()?, Some((1928, 728, 640, 480)));
+            assert_eq!(x.root_size()?, (2568, 1208));
             // Pointer must cross the old x=1664 edge freely and be stopped at the new x=1920 edge.
             x.conn
                 .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1650, 360)?;

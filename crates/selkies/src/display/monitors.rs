@@ -222,6 +222,11 @@ fn selkies_monitors(x: &X11) -> Result<BTreeMap<String, LiveMonitor>> {
     Ok(monitors)
 }
 
+/// Rectangles of all currently defined `selkies-*` logical monitors.
+pub(super) fn selkies_monitor_rects(x: &X11) -> Result<Vec<Rect>> {
+    Ok(selkies_monitors(x)?.into_values().map(|m| m.rect).collect())
+}
+
 /// Verify every expected logical monitor is defined with its geometry: a request that was
 /// carried out is not one the server honored.
 fn verify_monitors(x: &X11, expected: &BTreeMap<String, Rect>) -> Result<()> {
@@ -372,13 +377,14 @@ fn replace_selkies_monitors_sync(
         None => x.first_connected_output()?,
     };
     let live = selkies_monitors(x)?;
+    let user_rects: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
     if uses_native_output(layouts, out_id.is_some()) {
         let drop_monitors = !live.is_empty();
         let set_primary = out_id.is_some_and(|out| x.output_primary().ok() != Some(out));
         if !drop_monitors && !set_primary && mode.is_none() {
             return Ok(());
         }
-        x.grabbed(|x| {
+        if let Err(e) = x.grabbed(|x| {
             if let Some(set) = mode {
                 x.apply_mode_set(set)?;
             }
@@ -394,17 +400,29 @@ fn replace_selkies_monitors_sync(
                 announce_monitor_change_sync(x, out_id);
             }
             Ok(())
-        })?;
-        x.sync()?;
-        let remaining = selkies_monitors(x)?;
+        }) {
+            x.refresh_pointer_barriers(&user_rects);
+            return Err(e);
+        }
+        if let Err(e) = x.sync() {
+            x.refresh_pointer_barriers(&user_rects);
+            return Err(e);
+        }
+        let remaining = match selkies_monitors(x) {
+            Ok(remaining) => remaining,
+            Err(e) => {
+                x.refresh_pointer_barriers(&user_rects);
+                return Err(e);
+            }
+        };
         if !remaining.is_empty() {
+            x.refresh_pointer_barriers(&user_rects);
             let names: Vec<&str> = remaining.keys().map(String::as_str).collect();
             return Err(DisplayError::Refused(format!(
                 "stale selkies monitor(s) remained after clear: {names:?}"
             )));
         }
         if mode.is_none() && drop_monitors && x.read_agent_screen_prop()?.is_some() {
-            let user_rects: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
             x.update_pointer_barriers(&user_rects, true)?;
         }
         return Ok(());
@@ -420,7 +438,7 @@ fn replace_selkies_monitors_sync(
     if !swap && mode.is_none() {
         return Ok(());
     }
-    x.grabbed(|x| {
+    if let Err(e) = x.grabbed(|x| {
         if let Some(set) = mode {
             x.apply_mode_set(set)?;
         }
@@ -448,11 +466,19 @@ fn replace_selkies_monitors_sync(
         }
         announce_monitor_change_sync(x, out_id);
         Ok(())
-    })?;
-    x.sync()?;
-    verify_monitors(x, &desired)?;
+    }) {
+        x.refresh_pointer_barriers(&user_rects);
+        return Err(e);
+    }
+    if let Err(e) = x.sync() {
+        x.refresh_pointer_barriers(&user_rects);
+        return Err(e);
+    }
+    if let Err(e) = verify_monitors(x, &desired) {
+        x.refresh_pointer_barriers(&user_rects);
+        return Err(e);
+    }
     if mode.is_none() && x.read_agent_screen_prop()?.is_some() {
-        let user_rects: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
         x.update_pointer_barriers(&user_rects, true)?;
     }
     Ok(())
@@ -489,12 +515,18 @@ pub async fn replace_selkies_monitors(layouts: &Layouts, screen_name: Option<&st
         }
     }
     clear_selkies_monitors().await;
+    let user_rects: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
     if uses_native_output(layouts, screen_name.is_some()) {
         let cleared = list_selkies_monitors().await.is_empty();
         if cleared {
             designate_primary_output(screen_name).await;
             announce_monitor_change().await;
         }
+        let _ = on_x11(move |x| {
+            x.refresh_pointer_barriers(&user_rects);
+            Ok(())
+        })
+        .await;
         return cleared;
     }
     let mut ok = true;
@@ -506,6 +538,11 @@ pub async fn replace_selkies_monitors(layouts: &Layouts, screen_name: Option<&st
     }
     designate_primary_output(screen_name).await;
     announce_monitor_change().await;
+    let _ = on_x11(move |x| {
+        x.refresh_pointer_barriers(&user_rects);
+        Ok(())
+    })
+    .await;
     ok
 }
 
@@ -533,13 +570,25 @@ async fn replace_selkies_monitors_at(
     }
     let owned = layouts.clone();
     let done = on_x11(move |x| {
-        let set = x.grabbed(|x| {
+        let user_rects: Vec<Rect> = owned.values().map(|l| l.rect()).collect();
+        let set = match x.grabbed(|x| {
             let set = x.prepare_mode_set(w, h, refresh, output_size)?;
             replace_selkies_monitors_sync(x, &owned, Some(&set))?;
             Ok(set)
-        })?;
-        let realized = x.mode_set_realized(&set)?;
-        let user_rects: Vec<Rect> = owned.values().map(|l| l.rect()).collect();
+        }) {
+            Ok(set) => set,
+            Err(e) => {
+                x.refresh_pointer_barriers(&user_rects);
+                return Err(e);
+            }
+        };
+        let realized = match x.mode_set_realized(&set) {
+            Ok(realized) => realized,
+            Err(e) => {
+                x.refresh_pointer_barriers(&user_rects);
+                return Err(e);
+            }
+        };
         x.update_pointer_barriers(&user_rects, set.has_agent())?;
         Ok(realized)
     })
