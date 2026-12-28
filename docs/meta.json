@@ -6,6 +6,7 @@
     "start",
     "native",
     "platforms",
+    "proxmox-truenas",
     "windows",
     "windows-drivers",
     "usage",
