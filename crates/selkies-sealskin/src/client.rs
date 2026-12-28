@@ -418,7 +418,8 @@ const CHUNK: u64 = 1024 * 1024;
 #[derive(Clone)]
 pub struct SealSkinClient {
     http: Client<HttpsConnector<Ways>, Full<Bytes>>,
-    /// The address the server answered from last.
+    /// The address the last answer that named sessions came from. Whoever has the server's name lead
+    /// elsewhere afterwards gets some other answer from there, and none that counts.
     answered_from: Arc<parking_lot::Mutex<Option<IpAddr>>>,
     base_url: Url,
     base_prefix: String,
@@ -705,7 +706,7 @@ impl SealSkinClient {
     /// Lists active sessions via `GET /api/sessions`.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
         let wire: SessionsWire = self
-            .request_json::<(), _>(Method::GET, "/api/sessions", None, &[])
+            .request_sessions::<(), _>(Method::GET, "/api/sessions", None, &[])
             .await?;
         Ok(match wire {
             SessionsWire::List(sessions) => sessions,
@@ -725,19 +726,19 @@ impl SealSkinClient {
 
     /// Launches a simple application session via `POST /api/launch/simple`.
     pub async fn launch_simple(&self, req: &LaunchSimpleRequest) -> Result<LaunchResponse> {
-        self.request_json(Method::POST, "/api/launch/simple", Some(req), &[])
+        self.request_sessions(Method::POST, "/api/launch/simple", Some(req), &[])
             .await
     }
 
     /// Launches an application session to open a URL via `POST /api/launch/url`.
     pub async fn launch_url(&self, req: &LaunchUrlRequest) -> Result<LaunchResponse> {
-        self.request_json(Method::POST, "/api/launch/url", Some(req), &[])
+        self.request_sessions(Method::POST, "/api/launch/url", Some(req), &[])
             .await
     }
 
     /// Launches an application session to open a file via `POST /api/launch/file`.
     pub async fn launch_file(&self, req: &LaunchFileRequest) -> Result<LaunchResponse> {
-        self.request_json(Method::POST, "/api/launch/file", Some(req), &[])
+        self.request_sessions(Method::POST, "/api/launch/file", Some(req), &[])
             .await
     }
 
@@ -768,15 +769,20 @@ impl SealSkinClient {
         let launch_resp: LaunchResponse = loop {
             let res = match request {
                 LaunchRequest::Simple(r) => {
-                    self.request_json(Method::POST, "/api/launch/simple", Some(r), &extra_headers)
-                        .await
+                    self.request_sessions(
+                        Method::POST,
+                        "/api/launch/simple",
+                        Some(r),
+                        &extra_headers,
+                    )
+                    .await
                 }
                 LaunchRequest::Url(r) => {
-                    self.request_json(Method::POST, "/api/launch/url", Some(r), &extra_headers)
+                    self.request_sessions(Method::POST, "/api/launch/url", Some(r), &extra_headers)
                         .await
                 }
                 LaunchRequest::File(r) => {
-                    self.request_json(Method::POST, "/api/launch/file", Some(r), &extra_headers)
+                    self.request_sessions(Method::POST, "/api/launch/file", Some(r), &extra_headers)
                         .await
                 }
             };
@@ -1055,11 +1061,39 @@ impl SealSkinClient {
         body: Option<&Req>,
         extra_headers: &[(&str, &str)],
     ) -> Result<Resp> {
+        let answer = self.request_told(method, route, body, extra_headers).await;
+        answer.map(|(answer, _)| answer)
+    }
+
+    /// [`Self::request_json`] for an answer that names sessions, whose sender's address says what it
+    /// may name ([`Reach::of`]).
+    async fn request_sessions<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<&Req>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Resp> {
+        let (answer, from) = self
+            .request_told(method, route, body, extra_headers)
+            .await?;
+        *self.answered_from.lock() = from;
+        Ok(answer)
+    }
+
+    /// [`Self::request_json`], and the address the answer came from.
+    async fn request_told<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<&Req>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(Resp, Option<IpAddr>)> {
         let plaintext_body = match body {
             Some(payload) => Some(serde_json::to_vec(payload)?),
             None => None,
         };
-        let raw = self
+        let (raw, from) = self
             .request_authenticated_bytes(
                 method,
                 route,
@@ -1069,7 +1103,7 @@ impl SealSkinClient {
                 true,
             )
             .await?;
-        Ok(serde_json::from_slice(&raw)?)
+        Ok((serde_json::from_slice(&raw)?, from))
     }
 
     /// Variant of [`Self::request_json`] accepting an empty `200`/`204` response body as `{}`.
@@ -1084,7 +1118,7 @@ impl SealSkinClient {
             Some(payload) => Some(serde_json::to_vec(payload)?),
             None => None,
         };
-        let raw = self
+        let (raw, _) = self
             .request_authenticated_bytes(
                 method,
                 route,
@@ -1104,9 +1138,11 @@ impl SealSkinClient {
     async fn request_binary(&self, method: Method, route: &str) -> Result<Bytes> {
         self.request_authenticated_bytes(method, route, None, &[], MAX_BINARY_RESPONSE_BYTES, false)
             .await
+            .map(|(bytes, _)| bytes)
     }
 
-    /// Dispatches one authenticated HTTP call according to [`ServerProfile::auth`].
+    /// Dispatches one authenticated HTTP call according to [`ServerProfile::auth`], and gives back the
+    /// address the answer came from with it.
     async fn request_authenticated_bytes(
         &self,
         method: Method,
@@ -1115,7 +1151,7 @@ impl SealSkinClient {
         extra_headers: &[(&str, &str)],
         max_response_bytes: usize,
         expect_json: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, Option<IpAddr>)> {
         match &self.profile.auth {
             SealSkinAuth::None => {
                 let (ct, body) = match plaintext_json_body {
@@ -1125,7 +1161,7 @@ impl SealSkinClient {
                 let resp = self
                     .send_raw_http(method, route, ct, body, extra_headers, max_response_bytes)
                     .await?;
-                Ok(resp.body)
+                Ok((resp.body, resp.from))
             }
             SealSkinAuth::ApplicationKey(app_key) => {
                 let auth_header = app_key.authorization_header();
@@ -1141,7 +1177,7 @@ impl SealSkinClient {
                 let resp = self
                     .send_raw_http(method, route, ct, body, &headers, max_response_bytes)
                     .await?;
-                Ok(resp.body)
+                Ok((resp.body, resp.from))
             }
             SealSkinAuth::KeyFile(key_file) => {
                 let mut force_refresh = false;
@@ -1178,12 +1214,13 @@ impl SealSkinClient {
                         .await
                     {
                         Ok(resp) => {
-                            return unwrap_e2ee_response(
+                            let opened = unwrap_e2ee_response(
                                 &session,
                                 &resp.body,
                                 resp.content_type.as_deref(),
                                 expect_json,
                             );
+                            return opened.map(|bytes| (bytes, resp.from));
                         }
                         Err(err) if attempt == 0 && is_session_expired_error(&err) => {
                             force_refresh = true;
@@ -1274,9 +1311,8 @@ impl SealSkinClient {
             }
         })?;
 
-        if let Some(connection) = response.extensions().get::<HttpInfo>() {
-            *self.answered_from.lock() = Some(connection.remote_addr().ip());
-        }
+        let connection = response.extensions().get::<HttpInfo>();
+        let from = connection.map(|connection| connection.remote_addr().ip());
         let status = response.status();
         let resp_ct = response
             .headers()
@@ -1328,6 +1364,7 @@ impl SealSkinClient {
         Ok(RawHttpResponse {
             body: resp_bytes,
             content_type: resp_ct,
+            from,
         })
     }
 }
@@ -1335,6 +1372,7 @@ impl SealSkinClient {
 struct RawHttpResponse {
     body: Bytes,
     content_type: Option<String>,
+    from: Option<IpAddr>,
 }
 
 /// Opens the AES-256-GCM [`Envelope`] a server's JSON comes in, or passes on what is no JSON: a
@@ -1564,10 +1602,21 @@ mod tests {
                 let mut request = [0; 4096];
                 let length = stream.read(&mut request).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..length]).into_owned();
-                let _ = tell.send(request.lines().next().unwrap_or_default().to_owned());
-                let answer = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                    content-length: 2\r\nconnection: close\r\n\r\n[]";
-                let _ = stream.write_all(answer).await;
+                let request = request.lines().next().unwrap_or_default().to_owned();
+                // Whatever is at home knows none of the server's pictures.
+                let status = if request.contains("logo") { 404 } else { 200 };
+                let said = if request.contains("homedirs") {
+                    r#"{"home_dirs":[]}"#
+                } else {
+                    "[]"
+                };
+                let _ = tell.send(request);
+                let length = said.len();
+                let answer = format!(
+                    "HTTP/1.1 {status} So\r\ncontent-type: application/json\r\n\
+                    content-length: {length}\r\nconnection: close\r\n\r\n{said}"
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
             }
         });
         let profile = ServerProfile::new("home", format!("http://{address}"));
@@ -1588,6 +1637,15 @@ mod tests {
             Reach::Abroad,
             "nor does its session open there"
         );
+
+        // Its name leads home by now, where something answers, but not with its sessions.
+        assert!(client.fetch_asset("/api/app_logo/x").await.is_err());
+        assert_eq!(client.list_homedirs().await.expect("none"), [""; 0]);
+        for _ in 0..2 {
+            asked.recv().await.expect("it was asked");
+        }
+        let named = client.prepare_session_config(&handoff).await.expect("one");
+        assert_eq!(named.reach, Reach::Abroad);
 
         // Once it has answered from there it is at home itself.
         client.list_sessions().await.expect("an answer");
