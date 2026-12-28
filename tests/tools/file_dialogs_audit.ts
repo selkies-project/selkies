@@ -173,6 +173,14 @@ const ask = (id: string, fields: Record<string, unknown>): void =>
 
 {
     reset();
+    ask(dialog('m'), { mode: 'open', directory: true });
+    dashboard({ id: dialog('m'), action: 'open', files: [picked('Makefile', 'src/Makefile'), picked('makefile', 'src/makefile')] });
+    await settle();
+    check('the files of a picked folder keep their names', JSON.stringify(uploads.map((u) => u.path)) === JSON.stringify(['src/Makefile', 'src/makefile']), uploads);
+}
+
+{
+    reset();
     ask(dialog('c'), { mode: 'open', directory: true });
     dashboard({ id: dialog('c'), action: 'open', files: [picked('x.txt', 'docs/x.txt'), picked('y.txt', 'docs/sub/y.txt')] });
     await settle();

@@ -93,7 +93,9 @@ interface Answer {
  * @returns A path for each.
  */
 function pickedPaths(files: readonly File[]): string[] {
-    return distinctNames(files.map((file) => file.webkitRelativePath || file.name));
+    // A folder's own names are apart as they are, "Makefile" and "makefile" too.
+    if (files.every((file) => file.webkitRelativePath)) return files.map((file) => file.webkitRelativePath);
+    return distinctNames(files.map((file) => file.name));
 }
 
 /**
