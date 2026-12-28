@@ -142,11 +142,14 @@ pub async fn render_node(path: &Path) -> Option<PathBuf> {
     if gl == "off" {
         return None;
     }
-    let node = match options.get("rendernode").and_then(Value::as_str) {
+    let named = options.get("rendernode").and_then(Value::as_str);
+    let named = named.map(PathBuf::from);
+    let look = move || match named {
         // It may be named by a link of `/dev/dri/by-path`.
-        Some(named) => std::fs::canonicalize(named).ok()?,
-        None => held_node(Path::new(&format!("/proc/{}/fd", qemu?)))?,
+        Some(named) => std::fs::canonicalize(named).ok(),
+        None => held_node(Path::new(&format!("/proc/{}/fd", qemu?))),
     };
+    let node = tokio::task::spawn_blocking(look).await.ok()??;
     is_render_node(&node).then_some(node)
 }
 

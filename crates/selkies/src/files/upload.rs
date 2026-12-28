@@ -678,8 +678,10 @@ pub(super) async fn open_staging(
         } else {
             dir::create_file(&fd, &leaf_name)
         }?;
+        // The file holds the lock itself. Without one, as on some network file systems, it is written
+        // all the same.
         #[cfg(target_os = "linux")]
-        let _ = file.try_lock();
+        drop(file.try_lock());
         Ok::<_, std::io::Error>(file)
     })
     .await
