@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use selkies_client_core::decode::StillOverlayCompositor;
 use selkies_client_core::monitors::ViewportRect;
 
-mod camera;
+mod badges;
 
 /// Top-edge hover trigger sliver height in logical pixels when the floating bar is hidden.
 pub const TRIGGER_H: f32 = 10.0;
@@ -83,6 +83,8 @@ pub enum ChromeButton {
     Close,
     /// Turn off the camera while the session has it, which stays in sight without the bar.
     CameraOff,
+    /// Turn off the microphone, in the same way.
+    MicrophoneOff,
 }
 
 /// Borderless 8-way resize edge or corner direction.
@@ -162,6 +164,8 @@ pub struct ChromeState {
     pub dragging: bool,
     /// Whether the session has the user's camera.
     pub camera: bool,
+    /// Whether the session has the user's microphone.
+    pub microphone: bool,
     /// Whether the window lies over the desktop in seamless mode, without a bar of its own.
     pub overlay: bool,
     last_title_click: Option<(Instant, f32, f32)>,
@@ -192,6 +196,7 @@ impl ChromeState {
             grabbed: false,
             dragging: false,
             camera: false,
+            microphone: false,
             overlay: false,
             last_title_click: None,
             held_at: None,
@@ -229,7 +234,7 @@ impl ChromeState {
 
         if !self.enabled || !x.is_finite() || !y.is_finite() || win_w <= 0.0 {
             self.visible = false;
-            self.hovered_button = self.camera_at(x, y, win_w);
+            self.hovered_button = self.badge_at(x, y, win_w);
             return prev_visible != self.visible || prev_hover != self.hovered_button;
         }
 
@@ -243,9 +248,9 @@ impl ChromeState {
 
         self.hovered_button = if self.is_bar_shown() && (0.0..=BAR_H).contains(&y) {
             self.button_at(x, win_w)
-                .or_else(|| self.camera_at(x, y, win_w))
+                .or_else(|| self.badge_at(x, y, win_w))
         } else {
-            self.camera_at(x, y, win_w)
+            self.badge_at(x, y, win_w)
         };
 
         prev_visible != self.visible || prev_hover != self.hovered_button
@@ -275,13 +280,13 @@ impl ChromeState {
             return ChromeHit::Resize(edge);
         }
         if self.is_bar_shown() && (0.0..=BAR_H).contains(&y) {
-            let camera = || self.camera_at(x, y, win_w);
-            if let Some(btn) = self.button_at(x, win_w).or_else(camera) {
+            let badge = || self.badge_at(x, y, win_w);
+            if let Some(btn) = self.button_at(x, win_w).or_else(badge) {
                 return ChromeHit::Button(btn);
             }
             return ChromeHit::DragTitleBar;
         }
-        self.camera_at(x, y, win_w)
+        self.badge_at(x, y, win_w)
             .map_or(ChromeHit::None, ChromeHit::Button)
     }
 
@@ -377,7 +382,7 @@ impl ChromeState {
     /// Renders the floating dark translucent top bar directly into `out_rgba` (`width * bar_h * 4`
     /// bytes) without reallocating once `out_rgba` has sufficient capacity.
     ///
-    /// Without the bar the badge of the camera is drawn alone, over nothing.
+    /// Without the bar the badges of the camera and the microphone are drawn alone, over nothing.
     ///
     /// Returns `(width, height)` in physical pixels of the rendered bar (`(0, 0)` when hidden).
     pub fn render_bar_rgba(
@@ -387,7 +392,7 @@ impl ChromeState {
         out_rgba: &mut Vec<u8>,
     ) -> (u32, u32) {
         let shown = self.is_bar_shown();
-        if !(shown || self.shows_camera()) || win_width_px == 0 {
+        if !(shown || self.has_badge()) || win_width_px == 0 {
             out_rgba.clear();
             return (0, 0);
         }
@@ -408,7 +413,7 @@ impl ChromeState {
         out_rgba.clear();
         out_rgba.resize(len, 0);
         if !shown {
-            self.draw_camera(out_rgba, win_width_px, bar_h, scale);
+            self.draw_badges(out_rgba, win_width_px, bar_h, scale);
             return (win_width_px, bar_h);
         }
 
@@ -517,9 +522,9 @@ impl ChromeState {
         // Session title text beside brand dot.
         let title_x = left_pad + dot_r * 2 + (10.0 * scale).round() as i32;
         let text_y = cy - (7 * glyph_scale as i32) / 2;
-        let camera_w = (self.camera_width() * scale).round() as i32;
+        let badges_w = (self.badges_width() * scale).round() as i32;
         let right_text_limit =
-            (win_width_px as i32 - btn_strip_w - camera_w - (12.0 * scale).round() as i32)
+            (win_width_px as i32 - btn_strip_w - badges_w - (12.0 * scale).round() as i32)
                 .max(title_x);
         let title_end_x = draw_bitmap_text(
             out_rgba,
@@ -604,7 +609,9 @@ impl ChromeState {
             let cx = bx + bw / 2;
             let s = (5.0 * scale).round().max(4.0) as i32;
             match btn {
-                ChromeButton::ReturnToHub | ChromeButton::CameraOff => {}
+                ChromeButton::ReturnToHub
+                | ChromeButton::CameraOff
+                | ChromeButton::MicrophoneOff => {}
                 ChromeButton::Minimize => {
                     draw_rect(
                         out_rgba,
@@ -752,7 +759,7 @@ impl ChromeState {
             }
         }
 
-        self.draw_camera(out_rgba, win_width_px, bar_h, scale);
+        self.draw_badges(out_rgba, win_width_px, bar_h, scale);
         (win_width_px, bar_h)
     }
 }

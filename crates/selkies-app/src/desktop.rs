@@ -868,9 +868,8 @@ impl DesktopApp {
                     let ph = ((f64::from(h) + pad * 2.0) * scale).ceil() as i32;
                     rects.push((px, py, pw, ph));
                 }
-                if let Some([x, y, w, h]) =
-                    p.chrome.camera_rect((f64::from(size.width) / scale) as f32)
-                {
+                let logical = (f64::from(size.width) / scale) as f32;
+                for [x, y, w, h] in p.chrome.badge_rects(logical) {
                     let px = |logical: f32| (f64::from(logical) * scale).round() as i32;
                     rects.push((px(x), px(y), px(w), px(h)));
                 }
@@ -2091,6 +2090,7 @@ impl DesktopApp {
                         event_loop.exit();
                     }
                     ChromeButton::CameraOff => self.front.turn_camera(false),
+                    ChromeButton::MicrophoneOff => self.front.close_microphone(),
                 }
                 true
             }
@@ -2529,7 +2529,9 @@ impl DesktopApp {
                 sec.window.set_maximized(next);
                 sec.chrome.maximized = next;
             }
-            ChromeClickAction::Button(ChromeButton::ReturnToHub | ChromeButton::CameraOff) => {}
+            ChromeClickAction::Button(
+                ChromeButton::ReturnToHub | ChromeButton::CameraOff | ChromeButton::MicrophoneOff,
+            ) => {}
             ChromeClickAction::Button(ChromeButton::Close) => self.close_display(win_id),
             ChromeClickAction::Button(ChromeButton::Minimize) => sec.window.set_minimized(true),
             ChromeClickAction::Button(ChromeButton::Fullscreen) => {
@@ -2868,6 +2870,7 @@ impl ApplicationHandler for DesktopApp {
         if let Some(p) = &mut self.primary
             && p.chrome.camera != self.front.has_camera()
         {
+        let open = (self.front.has_camera(), self.front.has_microphone());
             p.chrome.camera = self.front.has_camera();
             p.window.request_redraw();
         }

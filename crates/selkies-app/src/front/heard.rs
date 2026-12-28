@@ -134,6 +134,19 @@ impl FrontController {
         self.heard.demand = demand;
     }
 
+    /// Whether the session has the microphone now, which the window's own bar shows.
+    #[must_use]
+    pub fn has_microphone(&self) -> bool {
+        let own = self.ui.state.settings.client_override("microphone_enabled");
+        self.session.is_some() && own == Some(&Value::Bool(true))
+    }
+
+    /// The user turns the microphone off, with its badge.
+    pub fn close_microphone(&mut self) {
+        self.turn_microphone(false);
+        self.microphone_is_the_users();
+    }
+
     /// Closes the microphone where the server takes none any more, and has the interface show its switch
     /// as it is: one the server locks or hides would leave it open out of its user's sight.
     pub(super) fn tend_microphone(&mut self) -> bool {
