@@ -494,6 +494,19 @@ fn origin_text(headers: &HeaderMap) -> String {
         .unwrap_or_default()
 }
 
+/// The log's line for a refused WebSocket. A proxy that puts the server's own address in the Host
+/// header brings every page here, which then loads and never shows a picture.
+fn refused_upgrade(headers: &HeaderMap) -> String {
+    let host = headers.get(header::HOST).map(HeaderValue::as_bytes);
+    format!(
+        "Rejected WebSocket upgrade from disallowed Origin: {:?}, asked of Host {:?}. If that is \
+         your own page behind a reverse proxy, have the proxy pass on the Host header the browser \
+         sent, or name the origin in allowed_origins.",
+        origin_text(headers),
+        String::from_utf8_lossy(host.unwrap_or_default())
+    )
+}
+
 fn forbidden_origin() -> Response {
     (StatusCode::FORBIDDEN, "Forbidden origin").into_response()
 }
@@ -651,7 +664,7 @@ fn authorize(state: &AppState, request: &Request, access: Access) -> Verdict {
         };
     }
     if is_ws_upgrade && !is_origin_allowed(headers, allowed_origins) {
-        log::warn!(target: "server", "Rejected WebSocket upgrade from disallowed Origin: {:?}", origin_text(headers));
+        log::warn!(target: "server", "{}", refused_upgrade(headers));
         return Verdict::Refused(forbidden_origin());
     }
     if access == Access::Open {
@@ -876,6 +889,25 @@ mod tests {
             handshake_session_token(&h, None),
             Err(HandshakeTokenError("Undecodable session token subprotocol"))
         );
+    }
+
+    #[test]
+    fn a_refused_upgrade_names_the_host_a_proxy_asked_for() {
+        let behind = headers(&[
+            ("origin", "https://desk.example"),
+            ("host", "10.0.0.2:8080"),
+        ]);
+        assert!(!is_origin_allowed(&behind, ""));
+        let line = refused_upgrade(&behind);
+        for part in [
+            "\"https://desk.example\"",
+            "\"10.0.0.2:8080\"",
+            "allowed_origins",
+        ] {
+            assert!(line.contains(part), "{part} in {line}");
+        }
+        let odd = headers(&[("origin", "https://a\tb")]);
+        assert!(!refused_upgrade(&odd).contains('\t'));
     }
 
     #[test]

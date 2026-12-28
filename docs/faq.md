@@ -16,6 +16,20 @@ description: Fixes for connection, performance, clipboard, gamepad, and display 
 
 </details>
 
+## Behind a reverse proxy the page loads and no picture comes.
+
+<details>
+  <summary>Open Answer</summary>
+
+The page says *WebSocket disconnected* and loads again every few seconds. The proxy has to carry two things:
+
+- **The browser's `Host` header.** Selkies refuses a WebSocket whose origin is not the name it was asked for, and its log then says `Rejected WebSocket upgrade from disallowed Origin`. In nginx it is `proxy_set_header Host $http_host;`. Caddy passes the header on by itself to an `http://` address, and from version 2.11 on puts the server's address there for an `https://` one, as the container images serve: add `header_up Host {hostport}` to its `reverse_proxy`. Where the proxy cannot be changed, name the page's origin in `--allowed-origins`, as `https://desk.example.com`.
+- **The WebSocket upgrade.** Caddy does it by itself. nginx needs `proxy_http_version 1.1;`, `proxy_set_header Upgrade $http_upgrade;`, and `proxy_set_header Connection "upgrade";`, for everything under `/api/`.
+
+nginx also refuses a posted file over 1 MB until `client_max_body_size 0;` is set.
+
+</details>
+
 ## The HTML5 web interface loads and the signaling connection works, but the WebRTC connection fails or the remote desktop does not start.
 
 <details>
