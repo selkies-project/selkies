@@ -1993,14 +1993,17 @@ impl FrontController {
     }
 
     /// Asks the user about a certificate ([`UiState::certificate`]), and says the same to who
-    /// started the program from a terminal.
+    /// started the program from a terminal. A session that goes on behind the hub stays as it is,
+    /// whatever is answered: it may hear the microphone, and the hub says so.
     fn ask_about(&mut self, question: CertificateQuestion) {
         let why = question.certificate.to_string();
         log::warn!(target: "front", "{why}");
         let known = &question.certificate.fingerprint;
         let says = format!("{why}\nTo trust it, pass --fingerprint {known}\n");
         let _ = std::io::Write::write_all(&mut std::io::stderr(), says.as_bytes());
-        self.mode = FrontMode::Error(why);
+        if self.session.is_none() {
+            self.mode = FrontMode::Error(why);
+        }
         self.certificate_question = Some(question);
         self.ui.mark_dirty();
     }
@@ -2013,7 +2016,9 @@ impl FrontController {
         };
         self.pin_store
             .set_pin(&certificate.host_key(), certificate.fingerprint);
-        self.mode = FrontMode::Hub;
+        if self.session.is_none() {
+            self.mode = FrontMode::Hub;
+        }
         self.ui.mark_dirty();
         match (waits, self.sealskin_client.clone()) {
             (Waiting::Session(config), _) => self.connect_direct(*config),
@@ -2028,8 +2033,10 @@ impl FrontController {
     /// Leaves the certificate asked about untrusted, and what waited for it undone.
     pub fn refuse_certificate(&mut self) {
         if self.certificate_question.take().is_some() {
-            self.mode = FrontMode::Hub;
-            self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
+            if self.session.is_none() {
+                self.mode = FrontMode::Hub;
+                self.ui.state.snapshot.status = ConnectionStatus::Disconnected;
+            }
             self.ui.mark_dirty();
         }
     }
@@ -3742,7 +3749,13 @@ impl FrontController {
                     ws.connected = false;
                     ws.active_launch = None;
                 }
-                self.ask_about(question);
+                // Not over the session's picture, whose user has left the hub: that asks its server
+                // again when it is opened.
+                if self.mode == FrontMode::Streaming {
+                    log::warn!(target: "front", "{}", question.certificate);
+                } else {
+                    self.ask_about(question);
+                }
                 true
             }
             SealSkinUpdate::LaunchReady {

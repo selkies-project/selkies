@@ -7,14 +7,17 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use selkies_client_core::ClientConfig;
+use selkies_client_core::{ClientConfig, UntrustedCertificate};
 use selkies_ui::contract::ClientCapabilities;
 use selkies_ui::input::ViewportPreset;
 use tokio::sync::mpsc;
 
 use super::*;
 use crate::front::tests::TempDirGuard;
-use crate::front::{ActiveSession, FrontMode, SessionCommand, SessionUpdate, WindowAction};
+use crate::front::{
+    ActiveSession, CertificateQuestion, FrontMode, SealSkinUpdate, SessionCommand, SessionUpdate,
+    Waiting, WindowAction,
+};
 use crate::vault::ClientVault;
 
 /// A session, and what its server is told.
@@ -367,4 +370,44 @@ fn a_machine_without_an_agent_is_told_of_once_in_the_users_language() {
         desk.front.in_words("the disk is full").0,
         "the disk is full"
     );
+}
+
+/// The workspace's server asks for a certificate to be trusted while a session goes on.
+#[test]
+fn a_question_of_the_workspace_leaves_the_session_and_its_microphone_as_they_are() {
+    let asks = |desk: &mut Desk| {
+        let certificate = UntrustedCertificate {
+            host: "desk.example".to_owned(),
+            port: 443,
+            fingerprint: format!("sha256:{}", "a".repeat(64)),
+            changed: true,
+        };
+        let waits = Waiting::SealSkinWorkspace;
+        let question = CertificateQuestion { certificate, waits };
+        let update = SealSkinUpdate::UntrustedCertificate(question);
+        desk.front.apply_sealskin_update(update);
+        desk.front.poll_session_events();
+        desk.front.certificate_question.is_some()
+    };
+    for trusts in [false, true] {
+        let mut desk = Desk::new("asked-behind");
+        desk.front.turn_microphone(true);
+        assert!(!asks(&mut desk), "nobody is in the hub to ask");
+        assert_eq!(desk.front.mode, FrontMode::Streaming, "with its badges");
+
+        desk.front.return_to_hub();
+        assert!(asks(&mut desk));
+        if trusts {
+            desk.front.trust_certificate();
+        } else {
+            desk.front.refuse_certificate();
+        }
+        desk.front.poll_session_events();
+        desk.front.ui.rebuild();
+        assert_eq!(desk.front.mode, FrontMode::Hub);
+        assert!(desk.front.session.is_some() && desk.front.has_microphone());
+        for id in ["hub:microphone", "hub:resume"] {
+            assert!(desk.front.ui.scene().find(id).is_some(), "{id}, {trusts}");
+        }
+    }
 }
