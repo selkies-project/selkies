@@ -423,7 +423,9 @@ Assert (Test-Path "$kept\rtc.json") "the user's own file stays"
 function New-Breaking([string]$from, [string]$name) {
     $breaks = Join-Path ([IO.Path]::GetTempPath()) $name
     Copy-Item $from $breaks -Force
+    # What its calls answer would come back with the path
     pwsh -NoProfile -Command {
+        $ErrorActionPreference = 'Stop'
         $tables = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($args[0], 1)
         $tables.OpenView("INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('BreakWith', '$env:windir\System32\cmd.exe')").Execute()
         foreach ($step in @('BreakOff', 'BREAKS', 6450), @('BreakEarly', 'BREAKSEARLY', 4501)) {
@@ -431,7 +433,8 @@ function New-Breaking([string]$from, [string]$name) {
             $tables.OpenView("INSERT INTO ``InstallExecuteSequence`` (``Action``, ``Condition``, ``Sequence``) VALUES ('$($step[0])', '$($step[1])', $($step[2]))").Execute()
         }
         $tables.Commit()
-    } -args $breaks
+    } -args $breaks | Out-Null
+    if ($LASTEXITCODE) { throw "$name was not made" }
     $breaks
 }
 Invoke-Part {
@@ -486,15 +489,21 @@ Invoke-Part {
     New-Item -ItemType Directory -Force $again | Out-Null
     $name = Split-Path -Leaf $first
     $other = Join-Path $again ($name -replace '\.msi$', ' (1).msi')
-    Copy-Item $first $other
+    Copy-Item $first $again
     $run = $next = $null
     try {
-        Invoke-Installer "/i `"$first`""
-        foreach ($words in "/i `"$other`" ADDLOCAL=Camera", "/fecmus `"$other`"") {
+        Invoke-Installer "/i `"$again\$name`""
+        Rename-Item "$again\$name" (Split-Path -Leaf $other)
+        foreach ($words in "/i `"$other`" ADDLOCAL=Camera", "/i `"$other`" REINSTALL=ALL REINSTALLMODE=ecmus") {
             Invoke-Installer $words 1603
             Assert (@(Select-String -SimpleMatch 'Give the one that was opened this name' $log | Where-Object Line -Like "*$name*").Count -gt 0) 'one under another name says which it has to have'
         }
         Assert (-not (Test-Path $camera) -and (Test-Path "$folder\selkies.exe")) 'and changes nothing'
+        # This way Windows opens the product and not the file, and so goes to the installer that is kept
+        Remove-Item "$folder\LICENSE.txt"
+        Invoke-Installer "/fecmus `"$other`""
+        Assert (Test-Path "$folder\LICENSE.txt") 'a repair asked for by /f brings a file back'
+        Assert ((Get-FileHash "$folder\selkies.exe").Hash -eq (Get-FileHash (Get-Item "$Media/*.exe")).Hash) 'and the program is the one it was'
 
         $code = (Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Selkies').PSChildName
         $run = Start-Process msiexec.exe "/i `"$other`" /l*v `"$log`"" -PassThru
@@ -506,20 +515,21 @@ Invoke-Part {
             Start-Sleep 1
             $next = Get-CimInstance Win32_Process -Filter "Name='msiexec.exe'" | Where-Object CommandLine -Like "*/i*$code*" | Select-Object -First 1
             $title = if ($next) { (Get-Process -Id $next.ProcessId -ErrorAction Ignore).MainWindowTitle }
-        } until ($title -or [DateTime]::Now -gt $until)
+        } until ($title -eq 'Selkies Setup' -or [DateTime]::Now -gt $until)
+        if (-not $next) { Get-CimInstance Win32_Process -Filter "Name='msiexec.exe'" | ForEach-Object CommandLine | Write-Host }
         Assert ($null -ne $next) "to the product, as Windows' settings open it: $($next.CommandLine)"
         if ($title -ne 'Selkies Setup') { Write-Host "::warning::no dialog of it was seen, but '$title'" }
-        Stop-Process -Id $next.ProcessId
+        Stop-Process -Force -Id $next.ProcessId
         $next = $null
 
         Rename-Item $other $name
         Invoke-Installer "/i `"$again\$name`" ADDLOCAL=Camera"
         Assert (Test-Path $camera) 'and under its first name it adds a choice'
     } finally {
-        if ($run -and -not $run.HasExited) { Stop-Process -Id $run.Id }
-        if ($next) { Stop-Process -Id $next.ProcessId -ErrorAction Ignore }
+        if ($run -and -not $run.HasExited) { Stop-Process -Force -Id $run.Id }
+        if ($next) { Stop-Process -Force -Id $next.ProcessId -ErrorAction Ignore }
         Start-Process msiexec.exe "/x `"$first`" /qn" -Wait
-        Remove-Item -Recurse $again
+        Remove-Item -Recurse $again -ErrorAction Ignore
     }
     Assert-Gone
 }
