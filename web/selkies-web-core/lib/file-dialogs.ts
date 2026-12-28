@@ -34,6 +34,7 @@
 import type { FileUploader } from './file-upload.ts';
 import { errorMessage, isRecord } from './narrow.ts';
 import { sessionAuthHeaders } from './session-token.ts';
+import { distinctNames } from './util.ts';
 
 /** An application's dialog, as a dashboard shows it. */
 export interface FileDialogRequest {
@@ -85,13 +86,14 @@ interface Answer {
 }
 
 /**
- * The relative path a picked file is uploaded and named under: its path in
- * the picked folder for a folder pick, else its name.
- * @param file The picked file.
- * @returns The path.
+ * The relative paths picked files are uploaded and named under: each its path
+ * in the picked folder for a folder pick, else its name, or one like it where
+ * an earlier one has that.
+ * @param files The picked files.
+ * @returns A path for each.
  */
-function pickedPath(file: File): string {
-    return file.webkitRelativePath || file.name;
+function pickedPaths(files: readonly File[]): string[] {
+    return distinctNames(files.map((file) => file.webkitRelativePath || file.name));
 }
 
 /**
@@ -143,12 +145,11 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
                 await post(id, { action: 'save', session, name });
             } else if (action === 'open' && request.mode === 'open' && files && files.length > 0) {
                 const picked = request.multiple || request.directory ? files : files.slice(0, 1);
-                for (const file of picked) {
-                    await uploader.uploadFileObject(file, pickedPath(file), route(id, 'upload'));
+                const sent = pickedPaths(picked);
+                for (const [i, file] of picked.entries()) {
+                    await uploader.uploadFileObject(file, sent[i], route(id, 'upload'));
                 }
-                const paths = request.directory
-                    ? [...new Set(picked.map((f) => pickedPath(f).split('/')[0]))]
-                    : picked.map(pickedPath);
+                const paths = request.directory ? [...new Set(sent.map((path) => path.split('/')[0]))] : sent;
                 await post(id, { action: 'open', paths });
             } else if (action === 'save' && request.mode === 'save') {
                 accepted.set(id, handle);

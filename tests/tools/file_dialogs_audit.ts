@@ -163,6 +163,16 @@ const ask = (id: string, fields: Record<string, unknown>): void =>
 
 {
     reset();
+    ask(dialog('n'), { mode: 'open', multiple: true });
+    dashboard({ id: dialog('n'), action: 'open', files: ['bill.pdf', 'bill (1).pdf', 'Bill.pdf', 'bill.pdf', 'README', 'readme', '.rc', '.rc'].map((name) => picked(name)) });
+    await settle();
+    const names = ['bill.pdf', 'bill (1).pdf', 'Bill (2).pdf', 'bill (3).pdf', 'README', 'readme (1)', '.rc', '.rc (1)'];
+    check('files of one name go up and are named under one each, whatever the case', JSON.stringify(uploads.map((u) => u.path)) === JSON.stringify(names)
+        && JSON.stringify(answers(dialog('n'))) === JSON.stringify([{ action: 'open', paths: names }]), { uploads, answers: answers(dialog('n')) });
+}
+
+{
+    reset();
     ask(dialog('c'), { mode: 'open', directory: true });
     dashboard({ id: dialog('c'), action: 'open', files: [picked('x.txt', 'docs/x.txt'), picked('y.txt', 'docs/sub/y.txt')] });
     await settle();

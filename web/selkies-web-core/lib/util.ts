@@ -903,6 +903,26 @@ export function webTransportBar(): 'browser' | 'insecure' | null {
 }
 
 /**
+ * The name each of the files picked or dropped together gets at the other end.
+ * Those from several folders, as a search finds them, may share one, whatever
+ * the case: the later ones are numbered, or each would take the place of the
+ * one before.
+ * @param names Their names.
+ * @returns A name for each, no two alike.
+ */
+export function distinctNames(names: readonly string[]): string[] {
+    const taken = new Set<string>();
+    return names.map((name) => {
+        const dot = name.lastIndexOf('.');
+        const [stem, end] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+        let free = name;
+        for (let n = 1; taken.has(free.toLowerCase()); n++) free = `${stem} (${n})${end}`;
+        taken.add(free.toLowerCase());
+        return free;
+    });
+}
+
+/**
  * WebKit's Linux ports (WPE, WebKitGTK), which draw a canvas through Skia's GPU
  * context, as against Safari, which draws through CoreGraphics. No capability
  * tells the two apart and WebKit on Linux can carry Safari's macOS user agent,

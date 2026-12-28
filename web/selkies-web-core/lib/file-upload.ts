@@ -45,7 +45,7 @@ import UploadWorker from '../upload-worker.ts?worker&inline';
 import { sessionAuthHeaders, withSessionToken } from './session-token.ts';
 import { seeThrough, type UploadAnswer } from './upload-answer.ts';
 import type { CreditReport, CreditUpload } from './upload-credit.ts';
-import { randomId } from './util.ts';
+import { distinctNames, randomId } from './util.ts';
 import { elementByTag, isTag, messageOf } from './narrow.ts';
 
 const UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
@@ -329,24 +329,12 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     }
 
     /**
-     * Uploads a dropped file or, recursively, a dropped directory. The
-     * entry's `fullPath` preserves a dropped directory's internal structure;
-     * the fallback rebuilds it from the recursion for browsers without one.
+     * Uploads a dropped file or, recursively, a dropped directory, whose
+     * internal structure it keeps.
      * @param entry The dropped entry.
-     * @param basePathFallback Parent path when `fullPath` is absent.
+     * @param pathToSend Where it goes.
      */
-    async function handleDroppedEntry(entry: FileSystemEntry, basePathFallback = ""): Promise<void> {
-        let pathToSend: string;
-        if (entry.fullPath && typeof entry.fullPath === 'string' && entry.fullPath !== entry.name &&
-            (entry.fullPath.includes('/') || entry.fullPath.includes('\\'))) {
-            pathToSend = entry.fullPath;
-            if (pathToSend.startsWith('/')) {
-                pathToSend = pathToSend.substring(1);
-            }
-        } else {
-            pathToSend = basePathFallback ? `${basePathFallback}/${entry.name}` : entry.name;
-        }
-
+    async function handleDroppedEntry(entry: FileSystemEntry, pathToSend: string): Promise<void> {
         if (isFileEntry(entry)) {
             let file: File;
             try {
@@ -368,7 +356,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             do {
                 entries = await new Promise<FileSystemEntry[]>((resolve, reject) => dirReader.readEntries(resolve, reject));
                 for (const subEntry of entries) {
-                    await handleDroppedEntry(subEntry, pathToSend);
+                    await handleDroppedEntry(subEntry, `${pathToSend}/${subEntry.name}`);
                 }
             } while (entries.length > 0);
         }
@@ -407,9 +395,10 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         }
         console.log(`File input changed, processing ${files.length} files sequentially.`);
         try {
+            const names = distinctNames(Array.from(files, (file) => file.name));
             for (let i = 0; i < files.length; i++) {
                 const file = files[i];
-                const pathToSend = directory ? `${directory}/${file.name}` : file.name;
+                const pathToSend = directory ? `${directory}/${names[i]}` : names[i];
                 try {
                     await uploadFileObject(file, pathToSend);
                 } catch (error) {
@@ -449,13 +438,15 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                     if (entry) entriesToProcess.push(entry);
                 }
             } else if (transfer.files.length > 0) {
+                const names = distinctNames(Array.from(transfer.files, (file) => file.name));
                 for (let i = 0; i < transfer.files.length; i++) {
-                    await uploadFileObject(transfer.files[i], transfer.files[i].name);
+                    await uploadFileObject(transfer.files[i], names[i]);
                 }
                 return;
             }
             try {
-                for (const entry of entriesToProcess) await handleDroppedEntry(entry);
+                const names = distinctNames(entriesToProcess.map((entry) => entry.name));
+                for (const [i, entry] of entriesToProcess.entries()) await handleDroppedEntry(entry, names[i]);
             } catch (error) {
                 const errorMsg = `Error during sequential upload: ${messageOf(error) || String(error)}`;
                 post({ status: 'error', fileName: 'N/A', message: errorMsg });

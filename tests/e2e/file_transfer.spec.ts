@@ -521,6 +521,22 @@ async function largeThroughPage(res: Checks, page: Page, dashboard: string, post
     unlinkSync(onDisk('chunked-src.bin'));
 }
 
+/** Two files of one name, picked together from two folders: both are there, the second numbered. */
+async function twoOfOneName(res: Checks, page: Page, dashboard: string): Promise<void> {
+    const picked = ['one', 'two'].map((text) => {
+        const dir = join(WORKDIR, `picked-${text}`);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'same.txt'), text);
+        return join(dir, 'same.txt');
+    });
+    await page.setInputFiles('#globalFileInput', picked);
+    const names = ['same.txt', 'same (1).txt'];
+    await waitFile(onDisk(names[1]), 20);
+    const got = names.map((name) => existsSync(onDisk(name)) ? readFileSync(onDisk(name), 'utf8') : null);
+    res.check(`${dashboard}: two files of one name are both uploaded`, r(got) === r(['one', 'two']), got);
+    for (const name of names) if (existsSync(onDisk(name))) unlinkSync(onDisk(name));
+}
+
 /**
  * The same file from behind a proxy: posted through one that says nothing of
  * itself, as from anywhere the server can hold it, and on credit from the
@@ -532,6 +548,7 @@ async function largeThroughProxy(res: Checks, url: string, dashboard: string, mo
     try {
         res.check(`${dashboard}: video streams through a proxy`, (await waitVideo(behind, mode)) !== null);
         await sleep(3000);
+        await twoOfOneName(res, behind, dashboard);
         await largeThroughPage(res, behind, `${dashboard}, behind a relay`, true);
         await behind.setExtraHTTPHeaders({ 'x-forwarded-for': '192.0.2.7' });
         await behind.reload();
