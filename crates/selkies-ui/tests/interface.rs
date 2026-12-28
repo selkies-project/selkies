@@ -567,6 +567,24 @@ fn the_buffer_of_the_sound_has_the_sizes_there_are_packets_for() {
     assert!(ui.scene().find("audio_buffer:says").is_some());
 }
 
+/// A server's lists may have any length, and the window waits while they are looked through.
+#[test]
+fn a_server_with_very_many_sizes_of_the_buffer_does_not_hold_the_window_up() {
+    let mut ui = with_sound(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    let all: Vec<_> = (0..200_000).map(|n| json!(f64::from(n) / 1e6)).collect();
+    for key in ["audio_target_buffer_ms", "audio_frame_duration_ms"] {
+        let said = ui.state.settings.server_setting(key).expect("one").clone();
+        let said = ServerSettingState {
+            allowed: Some(all.clone()),
+            ..said
+        };
+        ui.state.settings.set_server_setting(key, said);
+    }
+    let begun = std::time::Instant::now();
+    ui.rebuild();
+    assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
+}
+
 #[test]
 fn a_page_alone_asks_its_browser_for_low_latency() {
     let (hint, name) = ("set:audio_low_latency_hint", "audio_low_latency_hint");

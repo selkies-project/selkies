@@ -39,6 +39,9 @@ const BUFFER: &str = "audio_target_buffer_ms";
 const PACKET: &str = "audio_frame_duration_ms";
 /// The longest packet a size of the buffer stands for, in milliseconds.
 const PACKET_MOST: f64 = 10.0;
+/// How many sizes of either are looked at: each of the one is looked for among the others, and a
+/// server's list may have any length.
+const SIZES_MOST: usize = 64;
 /// What one channel of raw sound takes, in kbit/s: 32 bits at 48 kHz.
 const RAW_CHANNEL_KBPS: f64 = 1_536.0;
 
@@ -452,7 +455,10 @@ impl UiState {
         let allowed = |key| {
             let held = self.settings.server_setting(key);
             let all = held.and_then(|held| held.allowed.as_ref());
-            all.into_iter().flatten().filter_map(amount)
+            all.into_iter()
+                .flatten()
+                .take(SIZES_MOST)
+                .filter_map(amount)
         };
         let packets: Vec<f64> = allowed(PACKET).collect();
         let held = self.settings.server_setting(BUFFER);
