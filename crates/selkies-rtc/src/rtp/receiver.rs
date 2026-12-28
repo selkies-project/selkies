@@ -82,6 +82,12 @@ const VIDEO_CAPACITY: u16 = RTP_HISTORY_SIZE;
 /// the NACK or the retransmission can be lost too (RFC 4588 6.3).
 const VIDEO_WAIT_S: f64 = 1.0;
 const NACK_RETRY_S: f64 = 0.1;
+/// The least it is asked again after, and how far past the time an answer takes: this share of it,
+/// or this many times what the answers stray by where that is more. The server gives up a frame of
+/// which a packet is asked for a second time, so a path whose queue comes and goes is given longer.
+const NACK_RETRY_LEAST_S: f64 = 0.02;
+const NACK_RETRY_PAST: f64 = 0.25;
+const NACK_RETRY_STRAY: f64 = 4.0;
 /// The least time between two key-frame requests over lost frames: each answer is large.
 const PLI_INTERVAL_S: f64 = 0.2;
 /// `VIDEO_WAIT_S` on the clock every video codec's RTP timestamps run on.
@@ -91,8 +97,16 @@ const VIDEO_WAIT_TICKS: i64 = 90_000;
 #[derive(Default)]
 pub struct NackGenerator {
     pub max_seq: Option<u16>,
-    /// The missing packets: when each was found missing, and when it was last asked for.
-    missing: BTreeMap<u16, (f64, Option<f64>)>,
+    /// The missing packets.
+    missing: BTreeMap<u16, Missing>,
+    /// How long a packet asked for takes to come, and how far the answers stray from it, smoothed.
+    answer_s: Option<(f64, f64)>,
+}
+
+/// A missing packet: when it was found missing, and when it was first and last asked for.
+struct Missing {
+    since: f64,
+    asked: Option<(f64, f64)>,
 }
 
 impl NackGenerator {
@@ -111,7 +125,11 @@ impl NackGenerator {
                 max_seq.wrapping_add(1)
             };
             while seq != sequence_number {
-                self.missing.insert(seq, (now, None));
+                let missing = Missing {
+                    since: now,
+                    asked: None,
+                };
+                self.missing.insert(seq, missing);
                 seq = seq.wrapping_add(1);
             }
             self.max_seq = Some(sequence_number);
@@ -120,14 +138,32 @@ impl NackGenerator {
         }
     }
 
+    /// Time the answer that a retransmitted packet is, before it is added. Counted from the first
+    /// time it was asked for: from the last, an answer slower than the retry would read as fast.
+    fn answered(&mut self, sequence_number: u16, now: f64) {
+        let missing = self.missing.get(&sequence_number);
+        if let Some((first, _)) = missing.and_then(|m| m.asked) {
+            let took = now - first;
+            self.answer_s = Some(self.answer_s.map_or((took, took / 2.0), |(s, stray)| {
+                let off = took - s;
+                (s + off / 8.0, stray + (off.abs() - stray) / 4.0)
+            }));
+        }
+    }
+
     /// The missing packets to ask for at `now`, oldest first across the sequence wrap: those not
-    /// asked for yet, and those whose answer is `NACK_RETRY_S` late.
+    /// asked for yet, and those whose answer is late: past the time answers take on this path, and
+    /// `NACK_RETRY_S` at most.
     pub fn due(&mut self, now: f64) -> Vec<u16> {
         self.truncate(now);
+        let retry = self.answer_s.map_or(NACK_RETRY_S, |(s, stray)| {
+            (s + (s * NACK_RETRY_PAST).max(stray * NACK_RETRY_STRAY))
+                .clamp(NACK_RETRY_LEAST_S, NACK_RETRY_S)
+        });
         let mut due = Vec::new();
-        for (seq, (_, asked)) in &mut self.missing {
-            if asked.is_none_or(|at| now - at >= NACK_RETRY_S) {
-                *asked = Some(now);
+        for (seq, missing) in &mut self.missing {
+            if missing.asked.is_none_or(|(_, last)| now - last >= retry) {
+                missing.asked = Some((missing.asked.map_or(now, |(first, _)| first), now));
                 due.push(*seq);
             }
         }
@@ -141,7 +177,7 @@ impl NackGenerator {
         if let Some(max_seq) = self.max_seq {
             let min_seq = uint16_add(max_seq, -i32::from(RTP_HISTORY_SIZE));
             self.missing
-                .retain(|seq, (since, _)| !uint16_gt(min_seq, *seq) && now - *since < VIDEO_WAIT_S);
+                .retain(|seq, m| !uint16_gt(min_seq, *seq) && now - m.since < VIDEO_WAIT_S);
         }
     }
 
@@ -727,6 +763,9 @@ impl RtpReceiver {
             codec = media;
         }
         if let Some(nack) = self.nack.as_mut() {
+            if retransmitted {
+                nack.answered(packet.sequence_number, now);
+            }
             nack.add(packet.sequence_number, now);
             let lost = nack.due(now);
             if let Some(ssrc) = self.rtcp_ssrc.filter(|_| !lost.is_empty()) {
@@ -1277,6 +1316,62 @@ mod tests {
             "a jump keeps the reach only"
         );
         assert!(lost.windows(2).all(|w| w[1] == w[0].wrapping_add(1)));
+    }
+
+    /// Asked for again a little past the time an answer takes on the path, neither with every
+    /// packet that comes on a near one nor later on a far one than where nothing is known of it.
+    #[test]
+    fn what_is_asked_for_again_waits_for_the_paths_answer() {
+        for (answer, again) in [(0.001, 0.02), (0.05, 0.0625), (0.4, NACK_RETRY_S)] {
+            let mut nack = NackGenerator::default();
+            nack.add(0, 0.0);
+            let lose = |nack: &mut NackGenerator, seq: u16, now: f64| {
+                nack.add(seq + 1, now);
+                assert_eq!(nack.due(now), [seq]);
+            };
+            lose(&mut nack, 1, 0.0);
+            assert!(nack.due(0.099).is_empty(), "nothing is known of the path");
+            nack.answered(1, answer);
+            nack.add(1, answer);
+            for seq in (3..43).step_by(2) {
+                let now = f64::from(seq);
+                lose(&mut nack, seq, now);
+                nack.answered(seq, now + answer);
+                nack.add(seq, now + answer);
+            }
+            lose(&mut nack, 43, 50.0);
+            assert!(nack.due(50.0 + again - 0.001).is_empty(), "{answer}");
+            assert_eq!(nack.due(50.0 + again + 0.001), [43], "{answer}");
+            // The answer to the first of the two: the path has not become faster.
+            nack.answered(43, 50.0 + answer.max(again) + 0.002);
+            assert!(nack.answer_s.is_some_and(|(s, _)| s >= answer - 1e-9));
+        }
+    }
+
+    /// Behind a queue that fills and drains, answers of 50 to 90 ms: next to none is asked for again
+    /// before its answer is due, and once the queue is gone the retry is short again.
+    #[test]
+    fn a_queue_that_comes_and_goes_has_little_asked_for_twice() {
+        let mut nack = NackGenerator::default();
+        nack.add(0, 0.0);
+        let mut lose = |seq: u16, answer: f64| {
+            let now = f64::from(seq);
+            nack.add(seq + 1, now);
+            assert_eq!(nack.due(now), [seq]);
+            let early = !nack.due(now + answer - 0.001).is_empty();
+            nack.answered(seq, now + answer);
+            nack.add(seq, now + answer);
+            early
+        };
+        let queue = |i: u16| 0.05 + 0.04 * (f64::from(i) * 0.5).sin().max(0.0);
+        let twice = (0..100).filter(|i| lose(1 + 2 * i, queue(*i))).count();
+        assert!(twice <= 1, "{twice} of 100");
+        for i in 100..140 {
+            lose(1 + 2 * i, 0.05);
+        }
+        nack.add(300, 300.0);
+        nack.due(300.0);
+        assert!(!nack.due(300.0 + 0.07).is_empty(), "short again");
     }
 
     #[test]
