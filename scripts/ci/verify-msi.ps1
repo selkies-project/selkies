@@ -111,7 +111,8 @@ Assert (-not (Test-Path $camera) -and -not (Test-Path "$folder\selkies-camera.dl
 Invoke-Installer "/i `"$first`" ADDLOCAL=Service"
 $path = (Get-Installed).PathName
 Assert ($path -notmatch '--public') "the service alone answers this computer alone: $path"
-Invoke-Installer "/x `"$first`""
+# By its top feature, and further down as Windows' settings do it
+Invoke-Installer "/i `"$first`" REMOVE=Selkies"
 Assert-Gone
 
 Invoke-Installer "/i `"$first`" ADDLOCAL=ALL"

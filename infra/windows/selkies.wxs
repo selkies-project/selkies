@@ -302,9 +302,10 @@
       <Custom Action="NameNetsh" Sequence="1002" />
       <Custom Action="NameReach" Sequence="1003">(&amp;Firewall=3 OR !Firewall=3) AND NOT &amp;Firewall=2</Custom>
       <Custom Action="NameCmd" Sequence="1004" />
-      <!-- Behind MigrateFeatureStates (1200), which has an upgrade keep its choices -->
-      <Custom Action="NoteServiceTaken" Sequence="1201">(&amp;Service=2 AND !Service=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND SERVICEKEPT AND NOT &amp;Service=3)</Custom>
-      <Custom Action="NoteRulesTaken" Sequence="1202">(&amp;Firewall=2 AND !Firewall=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND FIREWALLKEPT AND NOT &amp;Firewall=3)</Custom>
+      <!-- Behind MigrateFeatureStates (1200), which has an upgrade keep its choices, and InstallValidate
+           (1400), before which REMOVE does not say ALL where the whole product goes by its features' names -->
+      <Custom Action="NoteServiceTaken" Sequence="1401">(&amp;Service=2 AND !Service=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND SERVICEKEPT AND NOT &amp;Service=3)</Custom>
+      <Custom Action="NoteRulesTaken" Sequence="1402">(&amp;Firewall=2 AND !Firewall=3 AND NOT REMOVE~="ALL") OR (NOT Installed AND FIREWALLKEPT AND NOT &amp;Firewall=3)</Custom>
       <Custom Action="RemovePrinter" Sequence="3497">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <!-- As late as the program is there, before RemoveFiles (3500): nothing brings back what it takes -->
       <Custom Action="ForgetUser" Sequence="3499">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
