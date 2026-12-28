@@ -595,6 +595,12 @@ Invoke-Part {
         Remove-Item Env:SELKIES_VERSION
         Assert ($said.Contains('isnotthetagofarelease')) 'and a version that is the path of another repository'
         Assert-Gone
+        # One that would end the string it stands in, and one that leads out of the folder
+        foreach ($listed in "selkies-1'-x86_64.msi", 'selkies-1/../../selkies-x86_64.msi') {
+            Invoke-Line powershell.exe 1 '' '-ListAs', $listed
+            Assert ($said.Contains('hasnoinstallerofSelkies')) "and an installer that is listed as $listed"
+            Assert-Gone
+        }
 
         Invoke-Line powershell.exe 0 'Service, Firewall'
         Assert ((Get-Installed).State -eq 'Running' -and (Get-Rules).Count -eq 4) 'the service and the rules are there'

@@ -7,10 +7,12 @@
 # downloaded from them. With -Exchange the installer, or the steps the
 # administrator's part runs, become another file once they were checked, as
 # Windows asks for the administrator, and it says so. The other steps leave
-# selkies-exchanged.txt in the public folder where they run.
+# selkies-exchanged.txt in the public folder where they run. With -ListAs the
+# SHA256SUMS has another name for the installer.
 #
-# Usage: install-from-folder.ps1 <installer> [-Exchange installer|steps]
-param([Parameter(Mandatory)][string]$Installer, [ValidateSet('installer', 'steps')][string]$Exchange)
+# Usage: install-from-folder.ps1 <installer> [-Exchange installer|steps] [-ListAs <name>]
+param([Parameter(Mandatory)][string]$Installer, [ValidateSet('installer', 'steps')][string]$Exchange,
+    [string]$ListAs = (Split-Path -Leaf $Installer))
 $ErrorActionPreference = 'Stop'
 
 function Get-Sum([string]$Path) {
@@ -23,7 +25,7 @@ function Get-Sum([string]$Path) {
 function Invoke-RestMethod([string]$Uri, [switch]$UseBasicParsing) {
     if ($Uri -like '*/attestations/sha256:*') { return [pscustomobject]@{ attestations = @('one') } }
     if ($Uri -notlike '*/releases/download/here/SHA256SUMS') { throw "nobody serves $Uri" }
-    "$((Get-Sum $Installer).ToLower())  $(Split-Path -Leaf $Installer)`n"
+    "$((Get-Sum $Installer).ToLower())  $ListAs`n"
 }
 function Invoke-WebRequest([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing) {
     if ($Uri -like "*/releases/download/here/$(Split-Path -Leaf $Installer)") {

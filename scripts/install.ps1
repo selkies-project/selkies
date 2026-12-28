@@ -122,8 +122,9 @@
         } else { $drivers += $driver }
     }
     $what = if ($client) { 'Selkies Client' } else { 'Selkies' }
-    # The list names the file: a pre-release's tag is a commit, its files' version is not
-    $file = if ($client) { 'selkies-client-\d[^-]*-x86_64\.msi' } else { 'selkies-\d[^-]*-x86_64\.msi' }
+    # The list names the file: a pre-release's tag is a commit, its files' version is not. No other
+    # character: the name becomes a path here, an address, and a word in what runs as administrator
+    $file = if ($client) { 'selkies-client-\d[0-9A-Za-z._+]*-x86_64\.msi' } else { 'selkies-\d[0-9A-Za-z._+]*-x86_64\.msi' }
     $line = "^([0-9a-f]{64}) [ *]($file)`$"
 
     $kind = 'release'
@@ -216,7 +217,7 @@
             $steps = "`$msi, `$how, `$channel = $(($file, $how, $channel | ForEach-Object $literal) -join ', ')`n" +
                 "`$drivers = @($(($drivers | ForEach-Object $literal) -join ', '))`n" +
                 "`$patience = $(if ($silent) { 600000 } else { -1 })`n" +
-                "`$files = [ordered]@{ $(($files.Keys | ForEach-Object { "'$_' = '$($files[$_])'" }) -join '; ') }`n" + @'
+                "`$files = [ordered]@{ $(($files.Keys | ForEach-Object { "$($_ | ForEach-Object $literal) = '$($files[$_])'" }) -join '; ') }`n" + @'
 # What is said here is read in the window of the user, who could not see it in this one. The
 # program there learns nothing of who speaks, and cannot act in their name
 $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $channel, [IO.Pipes.PipeDirection]::Out,
