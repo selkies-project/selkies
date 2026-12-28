@@ -14,7 +14,10 @@
 //! and its password, or VNC authentication. VeNCrypt without a certificate encrypts for whoever
 //! answers, so it is not taken; such a server is asked for its other types, on the same connection
 //! where VeNCrypt's list has them too, and otherwise on one of their own ([`Failure::Anonymous`]).
-//! Those are no authentication, or VNC authentication with the password of the settings, which
+//! So is TurboVNC, which lists the types with a certificate even where it has none, and refuses the
+//! one that is picked.
+//!
+//! The other types are no authentication, or VNC authentication with the password of the settings. It
 //! encrypts a challenge with DES under the password's first eight bytes and protects neither the
 //! password from a patient listener nor anything sent after it: it is what servers have, and a
 //! connection that leaves the machine belongs in a tunnel. Each time the password is answered so
@@ -182,7 +185,7 @@ pub enum Failure {
     Login(String),
     /// So it will, by a certificate that is not taken, or by having none where one is asked for.
     Certificate(String),
-    /// The server's VeNCrypt encrypts without a certificate alone.
+    /// The server's VeNCrypt has no certificate: it lists no type with one, or refuses that.
     Anonymous,
 }
 
@@ -201,7 +204,7 @@ impl Failure {
             | Self::Refused(why)
             | Self::Login(why)
             | Self::Certificate(why) => why,
-            Self::Anonymous => "the server encrypts without showing a certificate alone",
+            Self::Anonymous => "the server has no certificate to encrypt with",
         }
     }
 }
@@ -405,9 +408,7 @@ fn vencrypt(stream: &mut impl Stream, with: &Credentials) -> Result<Proof, Failu
     };
     send(stream, &kind.to_be_bytes())?;
     if wire::u8(stream)? != 1 {
-        return Err(Failure::TurnedAway(
-            "the server refused the kind of VeNCrypt it offered".to_string(),
-        ));
+        return Err(Failure::Anonymous);
     }
     stream.encrypt()?;
     Ok(proof)
@@ -685,6 +686,10 @@ mod tests {
         let (opened, heard, clear) = shake_encrypted(&[256, 257, 258, 259], &[], &me);
         assert_eq!((opened, clear), (Err(Failure::Anonymous), None));
         assert_eq!(heard, [VENCRYPT, 0, 2]);
+        // One that lists a type with a certificate all the same refuses it.
+        let (opened, heard, clear) = shake_encrypted(&[258, 261, 2], &[&[0]], &with("", "pw"));
+        assert_eq!((opened, clear), (Err(Failure::Anonymous), None));
+        assert_eq!(heard, [VENCRYPT, 0, 2, 0, 0, 1, 5]);
         // Its other types are for a connection of their own, and with a certificate pinned not
         // even for that.
         let mut other = Credentials {
