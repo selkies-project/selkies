@@ -112,6 +112,12 @@ impl UiState {
             .is_none_or(|here| here.shows(&self.format_of(&self.encoder(), full_color, ten_bit)))
     }
 
+    /// Whether the encoder in use streams 4:4:4, which full color asks of one that may lack it.
+    pub(crate) fn streams_full_color(&self) -> bool {
+        self.format_of(&self.encoder(), self.on("video_fullcolor"), false)
+            .full_color
+    }
+
     /// Whether the setting can be changed by this client.
     fn movable(&self, key: &str) -> bool {
         let held = self.device.playable.as_ref();
@@ -337,5 +343,27 @@ mod tests {
             Settling::Plays,
             "AV1 has no 4:4:4 here"
         );
+    }
+
+    #[test]
+    fn exact_still_pixels_are_offered_beside_every_subsampled_stream() {
+        let mut state = session("h265enc", &[]);
+        state.device.playable = None;
+        server(&mut state, "video_lossless_still", json!(true));
+        server(&mut state, "use_paint_over_quality", json!(true));
+        let offers = |state: &UiState| {
+            let [still, crf] = ["video_lossless_still", "video_paintover_crf"];
+            (state.shown(still), state.shown(crf))
+        };
+        server(&mut state, "video_paintover_crf", json!(18));
+        assert_eq!(offers(&state), (true, false), "4:2:0 as asked");
+        server(&mut state, "video_fullcolor", json!(true));
+        assert_eq!(offers(&state), (false, true), "4:4:4");
+        for encoder in ["av1enc", "vp8enc"] {
+            server(&mut state, "encoder", json!(encoder));
+            assert_eq!(offers(&state), (true, false), "{encoder} has no 4:4:4");
+        }
+        server(&mut state, "encoder", json!("jpeg"));
+        assert_eq!(offers(&state), (false, false), "no video");
     }
 }

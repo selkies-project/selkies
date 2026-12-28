@@ -326,10 +326,9 @@ impl UiState {
             self.on("video_10bit"),
         );
         let constant = self.is_constant_rate();
-        let lossless = video
-            && !full
-            && self.offered("video_lossless_still")
-            && self.on("video_lossless_still");
+        let subsampled = video && !self.streams_full_color();
+        let lossless =
+            subsampled && self.offered("video_lossless_still") && self.on("video_lossless_still");
         let paints = (constant || self.on("use_paint_over_quality")) && video && !lossless;
         let primary = !self.is_secondary_display;
         if key == "audio_bitrate" && self.sound_is_raw() {
@@ -371,7 +370,7 @@ impl UiState {
                 }
                 "jpeg_quality" => jpeg,
                 "use_paint_over_quality" => (video && !constant) || encoder == "jpeg",
-                "video_lossless_still" => video && !full,
+                "video_lossless_still" => subsampled,
                 "video_paintover_crf" | "video_paintover_burst_frames" => paints,
                 "paint_over_jpeg_quality" => jpeg && self.on("use_paint_over_quality"),
                 "use_cpu" => match (encoder.as_str(), table) {
