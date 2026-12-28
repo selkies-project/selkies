@@ -275,6 +275,8 @@ pub struct FilesState {
     /// The adaptive allowance every upload shares.
     pub upload_pacer: Arc<TransferPacer>,
     pub(crate) chunked: Mutex<HashMap<PathBuf, ChunkState>>,
+    /// The folders looked through for what a killed server left of its uploads, and when.
+    pub(crate) swept: Mutex<HashMap<PathBuf, f64>>,
     /// The uploads on their way to whom they are for.
     pub(crate) deliveries: delivery::Deliveries,
     /// Folder packs run at most two at a time: each stages a full copy of the folder on disk.
@@ -323,6 +325,7 @@ impl FilesState {
             download_pacer: Arc::new(TransferPacer::adaptive()),
             upload_pacer: Arc::new(TransferPacer::adaptive()),
             chunked: Mutex::new(HashMap::new()),
+            swept: Mutex::new(HashMap::new()),
             deliveries: delivery::Deliveries::default(),
             archive_pool: Arc::new(tokio::sync::Semaphore::new(2)),
             recording_audio: tokio::sync::Mutex::new(None),
