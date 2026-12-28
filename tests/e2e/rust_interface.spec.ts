@@ -11,9 +11,11 @@
 // found by typing, and put in new folders, and a viewer is offered nothing of
 // the session's. Opening it asks for no microphone, a chord it does not have
 // while it is shut reaches the session alone, and where its module does not
-// load the usual dashboard comes up. The interface is one canvas, so a control is found through
-// the interface's own agent (`window.__selkiesUiAgent`) and pressed where it
-// is, with the browser's own pointer.
+// load the usual dashboard comes up. In a look that leaves the stream in sight
+// the keyboard is the session's again once the pointer is over it. The
+// interface is one canvas, so a control is found through the interface's own
+// agent (`window.__selkiesUiAgent`) and pressed where it is, with the browser's
+// own pointer.
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -405,6 +407,52 @@ async function phone(host: Host): Promise<Checks> {
     return res;
 }
 
+/** Beside a look that leaves the stream in sight the keyboard goes where the pointer does, but for a field that is written in. */
+async function beside(host: Host, engine: Engine): Promise<Checks> {
+    const res = new Checks(`rust-interface-beside-${engine}`);
+    const { url } = await host.start({ label: `beside-${engine}`, mode: 'websockets', env: { SELKIES_WEB_ROOT: WEB, SELKIES_UI_RUST: 'true', SELKIES_UI_RUST_SHELL: 'pulse' } });
+    const browser = await launchBrowser(engine);
+    try {
+        const ctx = await browser.newContext({ viewport: { width: 1600, height: 900 }, locale: 'en-US' });
+        await ctx.addInitScript({ content: WIRE_TAP_JS });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check('video flowing', Boolean(await video(page, 'websockets')));
+        /** Whether a key that is pressed now reaches the session. */
+        const typed = async (key: string): Promise<boolean> => {
+            await sleep(300);
+            await ev(page, 'window.__wireSent.length = 0');
+            await page.keyboard.press(key);
+            await sleep(500);
+            return (await ev<string[]>(page, 'window.__wireSent')).some((text) => /^k[dc],/.test(text));
+        };
+        res.check('a press on the handle opens it', await open(page));
+        await press(page, 'tab:3');
+        res.check('pressed, it has the keyboard', !(await typed('q')));
+        await page.mouse.move(700, 450);
+        res.check('the pointer over the stream, the session has it', await typed('q'));
+        res.check('and the interface stays open', await find(page, 'close_dashboard') !== undefined);
+        await press(page, 'tab:1');
+        res.check('a list is opened', await press(page, 'list:resolution') && await shows(page, 'set:resolution:auto'));
+        await page.mouse.move(700, 450);
+        await page.mouse.click(700, 450);
+        res.check('a press beside it closes it', await shows(page, 'set:resolution:auto', true) && await find(page, 'close_dashboard') !== undefined);
+        await page.mouse.move(720, 460);
+        res.check('and the session has the keyboard', await typed('q'));
+        await press(page, 'tab:4');
+        res.check('a field is pressed', await press(page, 'clipboard:box'));
+        await page.mouse.move(700, 450);
+        res.check('a field keeps it', !(await typed('q')));
+        await page.mouse.click(700, 450);
+        res.check('until a press on the stream', await typed('q'));
+        await ctx.close();
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+    return res;
+}
+
 /** Without its module the page has the usual dashboard, and says so. */
 async function missing(host: Host): Promise<Checks> {
     const res = new Checks('rust-interface-missing');
@@ -529,6 +577,17 @@ for (const most of [2, 4]) {
         const host = new Host(suiteOf(import.meta.filename));
         try {
             (await displays(host, most)).finish();
+        } finally {
+            await host.close();
+        }
+    });
+}
+
+for (const engine of ENGINES) {
+    test(`beside-${engine}`, async () => {
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            (await beside(host, engine)).finish();
         } finally {
             await host.close();
         }
