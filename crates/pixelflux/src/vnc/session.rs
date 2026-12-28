@@ -246,6 +246,7 @@ fn read(controls: &Controls, from: &mut Incoming, peer: &Peer, mut reader: Reade
             }
             size = now_size;
             peer.set_size(size.0, size.1);
+            lock(&controls.pointer).fit(size);
             if peer.continuous() {
                 controls.outbox.push(Outbound::Continuous);
             }

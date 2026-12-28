@@ -562,6 +562,10 @@ fn the_pointer_is_where_the_machine_moved_it_until_it_is_put_again() {
     let remote = capture.remote().unwrap();
     peer.update([30, 20, 0, 0], -232, &[]);
     await_that("the machine's move", || remote.moved_to() == Some((30, 20)));
+    assert!(remote.pointer(30, 20, 1 << 4) && remote.pointer(30, 20, 0));
+    assert_eq!(remote.moved_to(), Some((30, 20)), "the wheel turned there");
+    peer.update([0, 0, 16, 64], -223, &[]);
+    await_that("the smaller size", || remote.moved_to() == Some((15, 20)));
     assert!(remote.pointer(9, 8, 0));
     assert_eq!(remote.moved_to(), None);
     capture.stop_capture().unwrap();
@@ -579,6 +583,11 @@ fn a_servers_word_on_the_pointer_is_not_taken_where_it_is_of_a_move_from_here() 
     assert_eq!(pointer.moved, None, "it is the move");
     pointer.told((30, 20), after(1100));
     assert_eq!(pointer.moved, Some((30, 20)));
+    pointer.put((30, 20), after(1200));
+    pointer.told((31, 20), after(1201));
+    assert_eq!(pointer.moved, Some((31, 20)), "a button is no move");
+    pointer.told((9, 8), after(1300));
+    assert_eq!(pointer.moved, Some((9, 8)), "it went back");
 }
 
 #[test]

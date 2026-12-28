@@ -485,7 +485,8 @@ async fn a_websocket_page_shows_and_drives_the_machine() {
         (false, ONE_DISPLAY.to_string())
     );
 
-    // Where the machine moves its pointer itself reaches the page, and a delta goes on from there.
+    // Where the machine moves its pointer itself reaches the page. The wheel turns there and is no
+    // move of the page's, and a delta goes on from there.
     peer.hears();
     let moved = r#"system,{"action":"machine_pointer,300,200"}"#;
     for _ in 0..50 {
@@ -496,9 +497,13 @@ async fn a_websocket_page_shows_and_drives_the_machine() {
         }
     }
     assert!(page.has(moved).await, "{:?}", page.texts().await);
+    let taken = r#"system,{"action":"machine_pointer,none"}"#;
+    page.say("m2,0,0,8,1").await;
+    let turned = [1 << 4, 0].map(|buttons| Said::Pointer(buttons, 300, 200));
+    assert_eq!(peer.hears(), turned);
+    assert!(!page.has(taken).await, "{:?}", page.texts().await);
     page.say("m2,-5,7,0,0").await;
     assert_eq!(peer.hears(), [Said::Pointer(0, 295, 207)]);
-    let taken = r#"system,{"action":"machine_pointer,none"}"#;
     assert!(page.has(taken).await, "{:?}", page.texts().await);
 
     // What the machine copies reaches the page, once.

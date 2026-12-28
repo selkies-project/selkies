@@ -165,19 +165,34 @@ struct Pointer {
 }
 
 impl Pointer {
-    /// The pointer was put at `at` from here.
+    /// The pointer was put at `at` from here, which is no move where something else has it there: a
+    /// button and the wheel come with the place it is at.
     fn put(&mut self, at: (u16, u16), now: Instant) {
-        self.put = Some((at, now));
-        self.moved = None;
+        if self.moved != Some(at) {
+            self.put = Some((at, now));
+            self.moved = None;
+        }
     }
 
     /// The server says that the pointer is at `at`. UltraVNC says so after every move from here as
-    /// well, and TightVNC after some, a second later.
+    /// well, and TightVNC after some, a second later. A server's words come in the order of the
+    /// pointer's places, so once something else moved it, one with the place it was put at from here
+    /// says that it went back there, which is a move like any other.
     fn told(&mut self, at: (u16, u16), now: Instant) {
-        let ours = self.put.is_some_and(|(put, since)| {
-            put == at || now.saturating_duration_since(since) < POINTER_CROSSES
-        });
-        self.moved = (!ours).then_some(at);
+        let ours = self.moved.is_none()
+            && self.put.is_some_and(|(put, since)| {
+                put == at || now.saturating_duration_since(since) < POINTER_CROSSES
+            });
+        if !ours {
+            self.moved = Some(at);
+        }
+    }
+
+    /// The framebuffer is `width` by `height` from here on.
+    fn fit(&mut self, (width, height): (u16, u16)) {
+        if let Some((x, y)) = &mut self.moved {
+            (*x, *y) = ((*x).min(width - 1), (*y).min(height - 1));
+        }
     }
 }
 
@@ -518,14 +533,14 @@ impl VncCapture {
         *lock(&self.controls.tunables) = Some(tunables);
     }
 
-    /// Have the server paint its pointer into the picture, or hand it to the cursor sink.
+    /// Have the server paint its pointer into the picture, or hand it to the cursor sink. Where
+    /// something else moved it is forgotten with that: the server does not tell of one it paints.
     pub fn set_cursor_rendering(&self, painted: bool) {
         let before = self
             .controls
             .capture_cursor
             .swap(painted, Ordering::Relaxed);
         if before != painted {
-            // One that is painted is not told of, and may be anywhere once it no longer is.
             lock(&self.controls.pointer).moved = None;
             cursor::arrow(&self.controls);
             self.controls.outbox.push(Outbound::Encodings);
@@ -638,7 +653,7 @@ impl Remote {
     }
 
     /// Where something other than [`Self::pointer`] moved the pointer, as by hand at the machine
-    /// itself, in the picture's pixels. None once it was put anywhere from here since, and for a
+    /// itself, in the picture's pixels. None once it was put elsewhere from here since, and for a
     /// server that does not say so.
     pub fn moved_to(&self) -> Option<(u16, u16)> {
         lock(&self.0.pointer).moved

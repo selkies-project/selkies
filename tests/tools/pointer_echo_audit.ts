@@ -60,6 +60,8 @@ function advance(ms: number): void {
 // --- a page whose stream fills a 1280x720 element, one stream pixel per CSS pixel
 const element: StandIn<HTMLElement> = {
     style: { setProperty() {} },
+    addEventListener() {},
+    removeEventListener() {},
     classList: { contains: () => false },
     contains: (node) => node === element,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
@@ -83,7 +85,10 @@ Object.assign(globalThis, {
             getContext: () => ({ clearRect() {}, drawImage() {} }) satisfies StandIn<CanvasRenderingContext2D>,
         }) satisfies StandIn<HTMLCanvasElement>,
         body: { appendChild() {} },
+        addEventListener() {},
+        removeEventListener() {},
         getElementById: () => null,
+        fullscreenElement: null,
         pointerLockElement: null,
         activeElement: null,
     } satisfies StandIn<Document>,
@@ -231,7 +236,12 @@ const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.str
 for (const css of [true, false]) {
     const shape = 'iVBORw0KGgo=';
     const shown: string[] = [];
-    element.style = { setProperty: (name: string, value: string) => { if (name === 'cursor') shown.push(value); } };
+    element.style = {
+        setProperty: (name: string, value: string) => { if (name === 'cursor') shown.push(value); },
+        getPropertyValue: () => '',
+        getPropertyPriority: () => '',
+        removeProperty: () => '',
+    };
     const input = new Input(standIn<HTMLElement>(element), () => {});
     input.inputAttached = true;
     input.use_browser_cursors = css;
@@ -248,6 +258,15 @@ for (const css of [true, false]) {
     check('and the one of the page is not shown beside it', shown.at(-1) === 'none', shown.at(-1));
     input.onMachinePointer('machine_pointer,310,210');
     check('and follows it', same(cursorAt(input), [310, 210]), cursorAt(input));
+    const kept: boolean[] = [];
+    for (const kind of [!css, css]) {
+        await input.setUseBrowserCursors(kind);
+        kept.push(same(cursorAt(input), [310, 210]) && shown.at(-1) === 'none');
+    }
+    check('a change of the setting for the cursor leaves it there', kept.every(Boolean), kept);
+    input._triggerMouseWheel('down', 1);
+    input._sendPointer(['m', 310, 210, 1, 0], false);
+    check('and so do the wheel and a click at that place', same(cursorAt(input), [310, 210]), cursorAt(input));
     move(5, 6);
     check('until the page moves its own', taken(), `${String(cursorAt(input))} ${String(shown.at(-1)).slice(0, 40)}`);
     input.onMachinePointer('machine_pointer,320,220');
@@ -256,6 +275,13 @@ for (const css of [true, false]) {
     input.onMachinePointer('machine_pointer,320,220');
     input.resumePointerEcho();
     check('or the connection is a new one', taken(), cursorAt(input));
+
+    input.detach_context();
+    input.onMachinePointer('machine_pointer,330,230');
+    check('a page that only watches draws none', cursorAt(input) === null, cursorAt(input));
+    input.attach_context();
+    check('and draws it alone once it has the input', same(cursorAt(input), [330, 230]) && shown.at(-1) === 'none',
+          `${String(cursorAt(input))} ${String(shown.at(-1)).slice(0, 40)}`);
 }
 
 process.exit(failed ? 1 : 0);

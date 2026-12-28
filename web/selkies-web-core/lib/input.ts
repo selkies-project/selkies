@@ -2676,17 +2676,16 @@ export class Input {
      * (`onMachinePointer`), which no CSS cursor can show.
      */
     async _showCursor(): Promise<void> {
-        const onCanvas = (): boolean => !this.use_browser_cursors || this._echo !== null;
-        if (onCanvas() && !this._cursorImageBitmap &&
-            !(this._cursorBase64Data && await this._loadCursorBitmap(this._cursorBase64Data))) return;
         if (this._trackpadMode || !this.inputAttached) return;
-        if (onCanvas()) {
+        if (this.use_browser_cursors && !this._echo) {
+            this.cursorDiv.style.display = 'none';
+            this._updateBrowserCursor();
+        } else if (this._cursorImageBitmap) {
             this.element.style.setProperty('cursor', 'none', 'important');
             this.cursorDiv.style.display = 'block';
             this._drawAndScaleCursor();
-        } else {
-            this.cursorDiv.style.display = 'none';
-            this._updateBrowserCursor();
+        } else if (this._cursorBase64Data && await this._loadCursorBitmap(this._cursorBase64Data)) {
+            await this._showCursor();
         }
     }
 
@@ -4759,7 +4758,8 @@ export class Input {
      * @param motion Whether the message is coalesced motion.
      */
     _sendPointer(fields: (string | number)[], motion: boolean): void {
-        this._takePointerBack();
+        const [type, x, y] = fields;
+        if (type === "m2" ? x !== 0 || y !== 0 : x !== this._echo?.x || y !== this._echo?.y) this._takePointerBack();
         this._pointerSeq += 1;
         const message = fields.join(",") + "," + this._pointerSeq;
         ((motion && this.sendMotion) || this.send)(message);
@@ -5794,14 +5794,15 @@ export class Input {
      * Takes where another machine moved its pointer itself, as by a hand on its
      * mouse: the system action `machine_pointer,<x>,<y>`, in server pixels, or
      * `machine_pointer,none` once a page moved it again. The page draws it there
-     * in place of its own, until it moves its own (`_sendPointer`). A trackpad
-     * page has it from the echo, and under pointer lock it is in the video.
+     * in place of its own, until it moves its own (`_sendPointer`); a button and
+     * the wheel leave it there. A page that only watches draws it once it is
+     * given the input (`attach_context`). A trackpad page has it from the echo,
+     * and under pointer lock it is in the video.
      * @param action
      */
     onMachinePointer(action: string): void {
-        if (this._trackpadMode || this._isStreamLocked()) return;
         const [x, y] = action.split(',').slice(1).map(Number);
-        if (![x, y].every(Number.isFinite)) {
+        if (this._trackpadMode || this._isStreamLocked() || ![x, y].every(Number.isFinite)) {
             this._takePointerBack();
             return;
         }
@@ -6004,19 +6005,8 @@ export class Input {
         this.use_browser_cursors = newMode;
         if (this._trackpadMode) {
             this.element.style.setProperty('cursor', 'none', 'important');
-        } else if (this.use_browser_cursors) {
-            this.cursorDiv.style.display = 'none';
-            this._updateBrowserCursor();
         } else {
-            this.element.style.setProperty('cursor', 'none', 'important');
-            if (this._cursorBase64Data && !this._cursorImageBitmap &&
-                !await this._loadCursorBitmap(this._cursorBase64Data)) return;
-            if (this._cursorImageBitmap) {
-                this.cursorDiv.style.display = 'block';
-                this._drawAndScaleCursor();
-            } else {
-                this.cursorDiv.style.display = 'none';
-            }
+            await this._showCursor();
         }
     }
 
@@ -7769,24 +7759,12 @@ export class Input {
      */
     attach_context(): void {
         if (this.inputAttached) return;
+        // Set before the cursor and the locks below, which take it as the grant to hold the pointer.
+        this.inputAttached = true;
         this._windowMath();
         this.element.style.setProperty('cursor', 'none', 'important');
         this._holdTouchAction();
-        if (this._cursorImageBitmap || this._cursorBase64Data) {
-            if (this.use_browser_cursors) {
-                this._updateBrowserCursor();
-            } else if (this._cursorImageBitmap) {
-                this.cursorDiv.style.display = 'block';
-                this._drawAndScaleCursor();
-            } else if (this._cursorBase64Data) {
-                this._loadCursorBitmap(this._cursorBase64Data).then((loaded: boolean): void => {
-                    if (loaded && this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
-                        this.cursorDiv.style.display = 'block';
-                        this._drawAndScaleCursor();
-                    }
-                }, (): void => {});
-            }
-        }
+        void this._showCursor();
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));
         this.listeners_context.push(addListener(window, 'keypress', this._handleKeyPress, this, true));
         this.listeners_context.push(addListener(window, 'keyup', this._handleKeyUp, this, true));
@@ -7830,8 +7808,6 @@ export class Input {
         }
         this.listeners_context.push(addListener(window, 'mousemove', this._mouseButtonMovement, this));
         this.listeners_context.push(addListener(window, 'mouseup', this._mouseButtonMovement, this));
-        // Set before the locks below, which take it as the grant to hold the pointer.
-        this.inputAttached = true;
 
         if (this._isStreamFullscreen() && this.gamingMode) {
              this._armPointerLock();
