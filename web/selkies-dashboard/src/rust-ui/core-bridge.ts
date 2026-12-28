@@ -37,6 +37,7 @@ import { shareablePageURL } from '../../../selkies-web-core/lib/page-url.ts';
 import { sessionAuthHeaders, withSessionToken } from '../../../selkies-web-core/lib/session-token.ts';
 import { STATS_EVENT } from '../../../selkies-web-core/lib/stream-stats.ts';
 import { AppsFeed } from './apps';
+import { CoverFeed } from './cover';
 import { figureEvents } from './figures';
 import type { CpuPicture, InterfacePicture } from './interface-picture';
 import { applyPick, deviceOf, picksOf, restoreVolume, type Session } from './session';
@@ -172,6 +173,7 @@ export class CoreBridge {
   private readonly onCaptureChange: (captured: boolean) => void;
   private readonly onSettled: () => void;
   private readonly apps: AppsFeed;
+  private readonly cover: CoverFeed;
 
   private session: Session | null = null;
   /** What was last told of each kind, so that what did not change is not told again. */
@@ -211,6 +213,7 @@ export class CoreBridge {
     this.onCaptureChange = options.onCaptureChange;
     this.onSettled = options.onSettled;
     this.apps = new AppsFeed(this.bridge, () => { this.scheduleFrame(); });
+    this.cover = new CoverFeed(this.bridge, () => { this.scheduleFrame(); });
 
     this.unsubCoreMessage = onCoreMessage((message) => { this.hear(message); });
     window.addEventListener(STATS_EVENT, this.tellFigures);
@@ -283,6 +286,7 @@ export class CoreBridge {
         position_secs: trackPosition(player),
       },
     });
+    this.cover.show(player?.artwork ?? '');
     this.settle();
   }
 
@@ -361,6 +365,7 @@ export class CoreBridge {
     this.disposed = true;
     this.unsubCoreMessage();
     this.apps.dispose();
+    this.cover.dispose();
     window.removeEventListener(STATS_EVENT, this.tellFigures);
     this.wishes.forEach((wish) => { wish.removeEventListener('change', this.tellEase); });
     if (this.lastStatsActive) postToCore({ type: 'statsOpen', open: false });

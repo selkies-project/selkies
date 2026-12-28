@@ -63,6 +63,7 @@ const fn role(what: &What) -> ElementRole {
         | What::Meter { .. }
         | What::Pad(_) => ElementRole::Chart,
         What::Text(_)
+        | What::Cover(..)
         | What::Figure { .. }
         | What::Line { .. }
         | What::Brand { .. }
@@ -137,7 +138,11 @@ impl Painter<'_> {
         let control = node.is_control();
         let shows = matches!(
             node.what,
-            What::Graph { .. } | What::Figure { .. } | What::Line { .. } | What::Text(_)
+            What::Graph { .. }
+                | What::Figure { .. }
+                | What::Line { .. }
+                | What::Text(_)
+                | What::Cover(..)
         );
         if control || shows {
             let _ = self.canvas.tag_element(
@@ -495,8 +500,13 @@ impl Painter<'_> {
                     Prose::Body | Prose::Console => p.text_secondary,
                     Prose::Alarm => look.legible(p.danger, self.under()),
                 };
-                let words = lines(face, size, &node.name, rect[2], prose.lines());
+                // Beside a cover there may be room for fewer.
+                let room = (rect[3] / (size * 1.4)).round().max(1.0) as usize;
+                let words = lines(face, size, &node.name, rect[2], prose.lines().min(room));
                 self.paragraph(rect, size, face, ink, &words);
+            }
+            What::Cover(texture, size) => {
+                self.picture(rect, &Picture::Texture(*texture, *size), "");
             }
             What::Figure { value, bad } => {
                 self.fill(rect, look.corners[2], p.surface_2);
@@ -883,12 +893,12 @@ impl Painter<'_> {
             self.edge(rect, look.corners[1], 1.0, p.border_subtle);
         }
         let pad = look.pad();
-        let line = [
-            rect[0] + pad,
-            rect[1] + pad,
-            rect[2] - pad * 2.0,
-            look.px(20.0),
-        ];
+        let cover = match item.node.width {
+            Width::Own(taken) => taken,
+            _ => 0.0,
+        };
+        let line = self.cut(rect, pad, rect[2] - pad * 2.0 - cover);
+        let line = [line[0], rect[1] + pad, line[2], look.px(20.0)];
         let (size, ink) = if framed {
             (look.body(), p.text_primary)
         } else {

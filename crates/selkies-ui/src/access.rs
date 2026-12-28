@@ -136,13 +136,17 @@ fn read(node: &Node) -> (Role, String, Option<bool>, Option<f32>) {
         // One that changes all the time would be read out all the time.
         What::Status { goes_on: true, .. } => plain(Role::Text, ""),
         What::Status { .. } => plain(Role::Alert, ""),
-        What::Code { .. } | What::Pad(_) => plain(Role::Image, ""),
+        What::Code { .. } | What::Pad(_) | What::Cover(..) => plain(Role::Image, ""),
     }
 }
 
 /// One node of a part in words, in `depth` others, or nothing for one that only lays others out.
 fn said(item: &Placed, depth: u8) -> Option<Said> {
     let node = &item.node;
+    // The words beside it say what it is of.
+    if matches!(node.what, What::Cover(..)) {
+        return None;
+    }
     let (role, value, on, at) = read(node);
     if role == Role::Group && node.name.is_empty() && value.is_empty() {
         return None;

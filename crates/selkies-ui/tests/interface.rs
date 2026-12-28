@@ -1811,39 +1811,60 @@ fn a_notice_stands_for_its_time_however_long_the_host_sleeps() {
 }
 
 #[test]
-fn the_tracks_picture_stands_beside_its_name() {
+fn the_tracks_picture_stands_at_the_end_of_its_words_and_makes_no_card_taller() {
+    let long = "A song whose name takes more than the one line there is for it in a card ";
     for look in LOOKS {
-        for preset in [ViewportPreset::Desktop1080p, ViewportPreset::Desktop720p] {
-            let mut seen = [0; 2];
-            for view in 0..View::ALL.len() {
-                let mut ui = open_at(look, preset.metrics(), view);
+        for preset in [ViewportPreset::Desktop1080p, ViewportPreset::MobilePortrait] {
+            for (title, artist, locale) in [
+                ("A song", "Somebody", Locale::En),
+                (long, "Somebody", Locale::En),
+                ("A song", "", Locale::En),
+                ("A song", "Somebody", Locale::Ar),
+            ] {
+                let view = View::ALL.iter().position(|view| *view == View::Session);
+                let mut ui = open_at(look, preset.metrics(), view.expect("the session's view"));
+                ui.state.locale = locale;
                 ui.state.media_player = Some(MediaPlayerInfo {
                     state: "playing".to_owned(),
-                    title: "A song".to_owned(),
-                    artist: "Somebody".to_owned(),
+                    title: title.to_owned(),
+                    artist: artist.to_owned(),
                     ..MediaPlayerInfo::default()
                 });
-                for (nth, shown) in ["media:title", "media:track"].into_iter().enumerate() {
-                    if nth == 1 {
-                        ui.state.set_cover(2, 2, vec![200; 16]);
-                    }
+                ui.rebuild();
+                let card = |ui: &SelkiesUi| ui.scene().find("card:media").expect("card").rect;
+                let without = card(&ui);
+                let known = ui.inspect().lints().len();
+                for size in [[2, 2], [4, 2], [1, 3]] {
+                    let [w, h] = size;
+                    ui.state.set_cover(w, h, vec![200; (w * h * 4) as usize]);
                     ui.rebuild();
-                    let has = |id: &str| ui.scene().items().any(|item| item.node.id == id);
-                    if !ui.media_panel_open() {
-                        continue;
-                    }
-                    assert!(has(shown), "{look} {view}: {shown}");
-                    assert_eq!(
-                        has("media:title"),
-                        nth == 0,
-                        "{look}: its name is there once"
+                    let at = format!("{look} {preset:?} {title:?} {artist:?} {locale:?} {size:?}");
+                    assert_eq!(card(&ui), without, "{at}");
+                    let find = |id: &str| ui.scene().find(id).map(|item| item.rect);
+                    let cover = find("media:cover").expect("the picture");
+                    let title = find("media:title").expect("the title");
+                    let last = find("media:by").unwrap_or(title);
+                    let near = |a: f32, b: f32| (a - b).abs() < 0.1;
+                    assert!(cover[1] < title[1], "{at}: it begins with the card's name");
+                    assert!(
+                        near(cover[1] + cover[3], last[1] + last[3]),
+                        "{at}: it ends with the last of the words"
                     );
-                    seen[nth] += 1;
+                    let sides = [
+                        cover[0] - without[0],
+                        without[0] + without[2] - cover[0] - cover[2],
+                    ];
+                    let (far, near_side, apart) = if locale.is_rtl() {
+                        (sides[1], sides[0], cover[0] + cover[2] < title[0])
+                    } else {
+                        (sides[0], sides[1], title[0] + title[2] < cover[0])
+                    };
+                    assert!(apart, "{at}: nothing is written on it");
+                    assert!(far > near_side && near_side > -0.1, "{at}: {sides:?}");
                     let lints = ui.inspect().lints();
-                    assert!(lints.is_empty(), "{look} {view} {shown}: {lints:?}");
+                    assert_eq!(lints.len(), known, "{at}: {lints:?}");
                 }
             }
-            assert!(seen[0] > 0 && seen[0] == seen[1], "{look}: {seen:?}");
         }
     }
 }
