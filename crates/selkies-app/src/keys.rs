@@ -14,7 +14,7 @@ use selkies_client_core::input::keyboard::{Down, Habits, Keyboard, Press, SOFT, 
 use selkies_client_core::input::{
     GrabAction, GrabController, GrabKey, GrabKeyEvent, KeyTransition, ModifierMask,
 };
-use winit::event::{ElementState, KeyEvent};
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey, PhysicalKey};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
@@ -149,6 +149,16 @@ impl Keys {
     /// Notes that a Windows key goes past the system, whose modifiers then lack it.
     pub const fn set_hidden_meta(&mut self, hidden: bool) {
         self.hidden_meta = hidden;
+    }
+
+    /// Whether the user presses the key that switches an input method.
+    pub fn switches_method(&mut self, event: &WindowEvent) -> bool {
+        let WindowEvent::KeyboardInput { event, .. } = event else {
+            return false;
+        };
+        let (code, key) = (code_of(event.physical_key), name_of(&event.logical_key));
+        let pressed = event.state == ElementState::Pressed;
+        self.board.switches_method(&code, &key, pressed)
     }
 
     /// What a key's change is to the session, with the modifiers that are down after it.

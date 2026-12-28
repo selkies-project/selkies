@@ -2728,6 +2728,7 @@ impl ApplicationHandler for DesktopApp {
         if pressed {
             self.finish_writing(window_id);
         }
+        let switches = self.keys.switches_method(&event);
         if self.take_by_game(window_id, &event) || self.take_by_hand(event_loop, window_id, &event)
         {
             // It was the session's.
@@ -2735,6 +2736,10 @@ impl ApplicationHandler for DesktopApp {
             self.handle_primary_event(event_loop, event);
         } else if self.secondaries.contains_key(&window_id) {
             self.handle_secondary_event(window_id, event);
+        }
+        if switches {
+            // Not before: the key is the method's for as long as it composes.
+            self.finish_writing(window_id);
         }
         self.process_window_actions(event_loop);
     }

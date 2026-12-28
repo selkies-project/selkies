@@ -111,7 +111,8 @@ impl DesktopApp {
     }
 
     /// Writes what an input method has not finished in window `id`, and has it begin anew: the user
-    /// presses the pointer there, and the caret may go where that is.
+    /// presses the pointer there, and the caret may go where that is, or switches the method off, and
+    /// Microsoft's for Japanese would leave the word open.
     ///
     /// On Windows alone: a Wayland compositor does it itself, X11 can hand the text over without its last
     /// character, and on macOS `winit` leaves the method as it is.

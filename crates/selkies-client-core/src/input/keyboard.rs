@@ -115,6 +115,8 @@ pub struct Keyboard {
     after_dead: bool,
     /// Whether an input method has text it has not finished.
     composing: bool,
+    /// Where a key that switches an input method was let go, until the next key.
+    switched_at: Option<String>,
     beaten: Option<Instant>,
 }
 
@@ -311,6 +313,10 @@ const fn off_the_pad(keysym: u32) -> u32 {
     }
 }
 
+/// What Windows calls the key that switches Japanese on and off: the one left of the 1 on a Japanese
+/// keyboard, by two names in turn, and with Alt on others.
+const SWITCHES: [&str; 3] = ["Hankaku", "KanjiMode", "Zenkaku"];
+
 const SHIFTS: [u32; 2] = [key::Shift_L, key::Shift_R];
 const CONTROLS: [u32; 2] = [key::Control_L, key::Control_R];
 const ALTS: [u32; 2] = [key::Alt_L, key::Alt_R];
@@ -361,6 +367,7 @@ impl Keyboard {
             alts: Vec::new(),
             after_dead: false,
             composing: false,
+            switched_at: None,
             beaten: None,
         }
     }
@@ -572,8 +579,11 @@ impl Keyboard {
         press.down.meta |= self.is_soft("MetaLeft");
         let press = &press;
         let Press { code, key, .. } = *press;
-        // The lock stays here: letters go out as the ones they are.
-        if key == "CapsLock" || (press.repeat && self.at(code).is_some()) {
+        let windows = self.system == System::Windows;
+        let switches = windows && SWITCHES.contains(&key);
+        // The lock stays here: letters go out as the ones they are. So do the repeats of the key that
+        // switches an input method, which had the press itself if that was in a word.
+        if key == "CapsLock" || (press.repeat && (switches || self.at(code).is_some())) {
             return out;
         }
         let of_method = self.composing || key == "Process";
@@ -589,9 +599,12 @@ impl Keyboard {
             && (down.ctrl || down.meta || down.alt || option_chord)
             && !self.picks_character(press);
         if of_method {
-            // An input method has the key, but not a shortcut.
+            // An input method has the key, but not a shortcut, unless that is its own: on Windows, one
+            // that it takes in the middle of a word.
+            let own = self.composing && (switches || (windows && key == "Process"));
             if chord
                 && key != "Dead"
+                && !own
                 && let Some(keysym) = at_place(code)
             {
                 if self.command_means_control(press) {
@@ -771,6 +784,19 @@ impl Keyboard {
         self.beaten = Some(now);
         let held: Vec<u32> = self.held.iter().map(|(_, keysym)| *keysym).collect();
         key_heartbeat(&held)
+    }
+
+    /// Whether a key that is pressed or let go switches an input method on Windows. In the middle of a
+    /// word the method takes the one of a Japanese keyboard. What tells it then is that Windows lets go
+    /// of it by its other name first.
+    pub fn switches_method(&mut self, code: &str, key: &str, pressed: bool) -> bool {
+        let switches = SWITCHES.contains(&key);
+        let switched_at = self.switched_at.take();
+        if !pressed {
+            self.switched_at = switches.then(|| code.to_owned());
+            return false;
+        }
+        switches || (key == "Process" && switched_at.as_deref() == Some(code))
     }
 
     /// Notes whether an input method has text it has not finished, and the keys with it.
@@ -1273,6 +1299,45 @@ mod tests {
             board.set_composing(false);
             assert_eq!(play_on(&mut board, "+KeyA=a -KeyA"), "+a -a");
         }
+    }
+
+    #[test]
+    fn a_chord_the_input_method_takes_stays_with_it() {
+        // Ctrl+U makes Hiragana of a Japanese word, and Alt with the key left of the 1 switches the
+        // method off. It has no use for Ctrl+C.
+        let of_method = "+ControlLeft=Control +KeyU=Process -KeyU -ControlLeft \
+                         +AltLeft=Alt +Backquote=KanjiMode -Backquote -AltLeft";
+        let shortcut = "+ControlLeft=Control +KeyC=c -KeyC -ControlLeft";
+        let mut board = Keyboard::new(Windows);
+        board.set_composing(true);
+        assert_eq!(play_on(&mut board, of_method), "");
+        assert_eq!(play_on(&mut board, shortcut), "+Ctrl +c -c -Ctrl");
+        // Held for longer than the word lasts.
+        board.set_composing(false);
+        let hears = play_on(&mut board, "+AltLeft=Alt *Backquote=KanjiMode -AltLeft");
+        assert_eq!(hears, "+Alt -Alt");
+        for system in [Apple, Linux] {
+            let mut board = Keyboard::new(system);
+            board.set_composing(true);
+            let hears = play_on(&mut board, "+AltLeft=Alt +Backquote=KanjiMode");
+            assert_eq!(hears, "+Alt +` -` -Alt", "{system:?}: the method left it");
+        }
+    }
+
+    #[test]
+    fn the_key_that_switches_a_method_is_known_in_a_word_too() {
+        let mut board = Keyboard::new(Windows);
+        let mut switches = |code, key, pressed| board.switches_method(code, key, pressed);
+        assert!(switches("Backquote", "KanjiMode", true));
+        // A Japanese keyboard, in the middle of a word and then without one.
+        assert!(!switches("Backquote", "Zenkaku", false));
+        assert!(switches("Backquote", "Process", true));
+        assert!(!switches("Backquote", "Zenkaku", false));
+        assert!(switches("Backquote", "Hankaku", true));
+        // Letters, and the sign at that place on others.
+        assert!(!switches("Backquote", "Zenkaku", false));
+        assert!(!switches("KeyK", "Process", true));
+        assert!(!switches("Backquote", "Process", true));
     }
 
     #[test]
