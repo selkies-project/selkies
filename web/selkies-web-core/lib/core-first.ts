@@ -28,25 +28,44 @@ import type { Plugin } from 'vite';
  * it is five seconds after a core that came: a host may have no picture to
  * send, and the dashboard is where the user finds out why.
  *
+ * Where the core took more than three seconds to come, they are asked for one
+ * after another: each connection takes a share of a slow link, and the stream,
+ * which has one, would get a sixth of it. An engine that knows no
+ * `modulepreload` says nothing of such a link, so there the links are left out,
+ * and the scripts bring in the files they name.
+ *
  * `reloadOnLostFile` (`page-reload.ts`) counts the scripts held back among the
  * files yet to come, so it watches the new ones as it does the others.
  *
  * The pages carry this function's source, so it uses nothing outside itself. The
  * core calls it as well: a proxy's Content-Security-Policy may refuse the scripts
  * written into the page, and the core is a file of its own. Whoever asks second
- * finds nothing held back.
+ * finds the page marked as asked for.
  * @param coreCame Whether the core calls it, so has come.
  */
 export function loadAfterPicture(coreCame = false): void {
     const ask = (): void => {
-        for (const held of document.querySelectorAll<HTMLLinkElement>('link[rel=after-core]')) held.rel = 'modulepreload';
-        for (const held of document.querySelectorAll<HTMLScriptElement>('script[type=after-core]')) {
-            const script = document.createElement('script');
-            script.type = 'module';
-            script.crossOrigin = held.crossOrigin;
-            script.src = held.src;
-            held.replaceWith(script);
-        }
+        const page = document.documentElement.dataset;
+        if (page.dashboard) return;
+        page.dashboard = 'asked';
+        const links = [...document.querySelectorAll<HTMLLinkElement>('link[rel=after-core]')].filter((link) => link.relList.supports('modulepreload'));
+        const held = [...links, ...document.querySelectorAll<HTMLScriptElement>('script[type=after-core]')];
+        const next = (): void => {
+            const file = held.shift();
+            if (file instanceof HTMLLinkElement) {
+                file.onload = file.onerror = next;
+                file.rel = 'modulepreload';
+            } else if (file) {
+                const script = document.createElement('script');
+                script.type = 'module';
+                script.crossOrigin = file.crossOrigin;
+                script.src = file.src;
+                script.onload = script.onerror = next;
+                file.replaceWith(script);
+            }
+        };
+        const slow = performance.getEntriesByType('resource').some((file) => file.name.endsWith('/selkies-core.js') && file.duration > 3000);
+        for (let n = slow ? 1 : held.length; n > 0; n--) next();
     };
     const settled = ({ type, target }: Event): void => {
         if (!(target instanceof HTMLScriptElement) || !target.matches('[src$="selkies-core.js"]')) return;
