@@ -66,10 +66,26 @@ function Get-Source {
     $list = Get-ItemProperty "$($product.PSPath)\SourceList"
     Join-Path ($list.LastUsedSource -replace '^n;\d+;') $list.PackageName
 }
-# What an account without rights can do to the installer at $msi: the names of all it was let do
+# Run a script as an account without rights, and give back what it left in $left
+function Invoke-Plain([string]$script) {
+    $try, $left = "$env:PUBLIC\selkies-try.ps1", "$env:PUBLIC\selkies-done.txt"
+    Set-Content $try "`$left = '$left'`n$script"
+    # net.exe asks about a password of more than 14 characters, and nobody answers
+    $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+    net.exe user selkies-plain $password /add | Out-Null
+    try {
+        $who = [pscredential]::new("$env:COMPUTERNAME\selkies-plain", (ConvertTo-SecureString $password -AsPlainText -Force))
+        $words = "-NoProfile -ExecutionPolicy Bypass -File `"$try`""
+        Start-Process powershell.exe $words -Credential $who -WorkingDirectory $env:windir -WindowStyle Hidden -Wait
+        Get-Content -Raw $left
+    } finally {
+        net.exe user selkies-plain /delete | Out-Null
+        Remove-Item $try, $left -ErrorAction Ignore
+    }
+}
+# What it can do to the installer at $msi: the names of all it was let do
 function Get-Done([string]$msi) {
-    $try = "$env:PUBLIC\selkies-try.ps1"
-    Set-Content $try @"
+    Invoke-Plain @"
 `$msi, `$setup = '$msi', '$setup'
 `$own = [IO.Path]::GetDirectoryName(`$msi)
 `$tries = [ordered]@{
@@ -83,20 +99,8 @@ function Get-Done([string]$msi) {
     'take rights' = { icacls.exe `$msi /grant 'Users:F' | Out-Null; if (`$LASTEXITCODE) { throw 'no' } }
 }
 `$done = foreach (`$name in `$tries.Keys) { try { & `$tries[`$name]; `$name } catch { } }
-[IO.File]::WriteAllText('$env:PUBLIC\selkies-done.txt', (`$done -join ', '))
+[IO.File]::WriteAllText(`$left, (`$done -join ', '))
 "@
-    # net.exe asks about a password of more than 14 characters, and nobody answers
-    $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
-    net.exe user selkies-plain $password /add | Out-Null
-    try {
-        $who = [pscredential]::new("$env:COMPUTERNAME\selkies-plain", (ConvertTo-SecureString $password -AsPlainText -Force))
-        $words = "-NoProfile -ExecutionPolicy Bypass -File `"$try`""
-        Start-Process powershell.exe $words -Credential $who -WorkingDirectory $env:windir -Wait
-        Get-Content -Raw "$env:PUBLIC\selkies-done.txt"
-    } finally {
-        net.exe user selkies-plain /delete | Out-Null
-        Remove-Item $try, "$env:PUBLIC\selkies-done.txt" -ErrorAction Ignore
-    }
 }
 
 function Assert-Gone {
@@ -110,6 +114,61 @@ function Assert-Gone {
     Assert (@(Get-PrinterPort -ErrorAction SilentlyContinue | Where-Object Name -Like '*\Selkies\print\*').Count -eq 0) 'no port is left'
     Assert (-not (Test-Path $source)) 'no source of events is left'
     foreach ($shortcut in $shortcuts) { Assert (-not (Test-Path $shortcut)) "$shortcut is gone" }
+}
+
+Add-Type @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+// The windows of consoles that come up at the screen while it looks
+public static class Consoles {
+    delegate bool Each(IntPtr window, IntPtr data);
+    [DllImport("user32")] static extern bool EnumWindows(Each each, IntPtr data);
+    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder name, int size);
+    static volatile bool looks;
+    static Thread thread;
+    static Dictionary<IntPtr, string> seen;
+    static void Look(Dictionary<IntPtr, string> to) {
+        EnumWindows((window, data) => {
+            var name = new StringBuilder(256);
+            GetClassNameW(window, name, 256);
+            var kind = name.ToString();
+            if (IsWindowVisible(window) && (kind == "ConsoleWindowClass" || kind == "CASCADIA_HOSTING_WINDOW_CLASS")) {
+                GetWindowTextW(window, name, 256);
+                if (!to.ContainsKey(window)) to[window] = name.ToString();
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+    public static void Begin() {
+        var before = new Dictionary<IntPtr, string>();
+        Look(before);
+        seen = new Dictionary<IntPtr, string>(before);
+        looks = true;
+        thread = new Thread(() => {
+            while (looks) { Look(seen); Thread.Sleep(5); }
+            foreach (var window in before.Keys) seen.Remove(window);
+        });
+        thread.Start();
+    }
+    public static string[] End() {
+        looks = false;
+        thread.Join();
+        var titles = new string[seen.Count];
+        seen.Values.CopyTo(titles, 0);
+        return titles;
+    }
+}
+'@
+# Do something, and say which consoles came up meanwhile
+function Get-Consoles([scriptblock]$act) {
+    [Consoles]::Begin()
+    try { & $act | Out-Host } finally { $script:consoles = [Consoles]::End() }
+    $consoles
 }
 
 $version = & (Get-Item "$Media/*.exe").FullName --version
@@ -246,6 +305,35 @@ Invoke-Part {
         Set-Service Selkies -StartupType Automatic
         Start-Service Selkies
     }
+}
+Invoke-Part {
+    $shown = @(Get-Consoles { Start-Process ping.exe '-n 3 127.0.0.1' -Wait })
+    if (-not $shown) { Write-Host '::warning::this session shows no consoles, so none of the installer was looked for' }
+    $shown = @(Get-Consoles {
+        Invoke-Installer "/i `"$first`" REMOVE=Service,Firewall"
+        Invoke-Installer "/i `"$first`" ADDLOCAL=Service,Firewall"
+        Invoke-Installer "/fecmus `"$first`""
+    })
+    Assert ($shown.Count -eq 0) "the installer's steps show none: $($shown -join ', ')"
+    Assert ((Get-Installed).State -eq 'Running' -and (Get-Rules).Count -eq 4) 'and the service and the rules are there again'
+}
+# Whether Windows lets an account without rights have it repaired is Windows' affair
+Invoke-Part {
+    $before = Get-Installed
+    $shown = @(Get-Consoles {
+        $script:ended = Invoke-Plain @"
+`$run = Start-Process msiexec.exe '/fa $($listed.PSChildName) /qn' -PassThru
+`$null = `$run.Handle
+`$ended = if (`$run.WaitForExit(180000)) { `$run.ExitCode } else { 'no end within 3 minutes' }
+[IO.File]::WriteAllText(`$left, `$ended)
+"@
+    })
+    Assert ($ended -match '^\d+\s*$') "a repair by an account without rights ends with $ended"
+    # But for the one of the account's own shell
+    $shown = @($shown | Where-Object { $_ -notmatch 'powershell' })
+    Assert ($shown.Count -eq 0) "and shows no console: $($shown -join ', ')"
+    $after = Get-Installed
+    Assert ($after.State -eq 'Running' -and $after.PathName -eq $before.PathName) 'the service runs, with its arguments'
 }
 Invoke-Part {
     $before = Get-Installed
