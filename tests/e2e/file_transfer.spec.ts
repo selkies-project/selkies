@@ -129,6 +129,19 @@ function stagingLeftovers(): string[] {
 }
 
 const has = (body: Buffer, needle: string | Buffer): boolean => body.includes(needle);
+/** The names a zip archive lists, of its central directory: what its files hold is no name, whatever bytes they have. */
+function zipNames(zip: Buffer): string[] {
+    const end = zip.lastIndexOf('PK\x05\x06');
+    if (end < 0) return [];
+    const names: string[] = [];
+    let at = zip.readUInt32LE(end + 16);
+    for (let n = zip.readUInt16LE(end + 10); n > 0; n--) {
+        const [name, extra, comment] = [28, 30, 32].map((field) => zip.readUInt16LE(at + field));
+        names.push(zip.toString('utf8', at + 46, at + 46 + name));
+        at += 46 + name + extra + comment;
+    }
+    return names;
+}
 const mode = (path: string): number => lstatSync(path).mode & 0o7777;
 const oct = (n: number): string => `0o${n.toString(8)}`;
 const r = (v: unknown): string => JSON.stringify(v);
@@ -295,7 +308,7 @@ async function apiChecks(res: Checks, port: number, full: boolean): Promise<void
     } finally {
         unlinkSync(pipe);
     }
-    res.check('a zip skips a FIFO rather than wedging the pack on it', st === 200 && got.subarray(0, 2).toString() === 'PK' && !has(got, 'pipe'), st);
+    res.check('a zip skips a FIFO rather than wedging the pack on it', st === 200 && zipNames(got).includes('plain.bin') && !zipNames(got).includes('pipe'), `${st} ${r(zipNames(got))}`);
 }
 
 /** Close whatever Radix menu is open so the next open starts from a closed menubar. */
