@@ -212,6 +212,8 @@ pub struct DisplayLink {
     pub desync_gated: Option<DesyncGate>,
     pub resumed_at: f64,
     pub produced_at: f64,
+    /// When the capture was last held back for want of room on the path.
+    waited_at: f64,
     queue_over_at: Option<f64>,
     queue_over_since: Option<f64>,
     /// The stream that waited with the relay behind a paced path at the last check, in ms of
@@ -669,10 +671,17 @@ impl DisplayLink {
     /// gate is shut a software session waits before it reads the screen, and the gap that leaves is no
     /// still screen's: it would open the gate for a client that has answered nothing.
     pub fn note_produced(&mut self, now: f64) {
-        if self.backpressure_enabled && now - self.produced_at > STILL_SCREEN_GAP_SECONDS {
+        let quiet_since = self.produced_at.max(self.waited_at);
+        if self.backpressure_enabled && now - quiet_since > STILL_SCREEN_GAP_SECONDS {
             self.resumed_at = now;
         }
         self.produced_at = now;
+    }
+
+    /// The capture waits for room on the path before it reads the screen: the gap that leaves is
+    /// no still screen's, and the frame after it no resume.
+    pub fn note_waiting(&mut self, now: f64) {
+        self.waited_at = now;
     }
 
     /// The rate the display's encoder is held to, a CBR target or a CRF peak: its ceiling
@@ -2616,6 +2625,25 @@ mod tests {
         assert!(
             (link.resumed_at - 14.2).abs() < f64::EPSILON,
             "it was still"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_waited_for_its_path_is_no_resume() {
+        let mut link = DisplayLink::new();
+        link.note_produced(10.0);
+        let resumed = link.resumed_at;
+        link.note_waiting(11.9);
+        link.note_produced(12.1);
+        assert!(
+            (link.resumed_at - resumed).abs() < f64::EPSILON,
+            "it waited"
+        );
+        link.note_waiting(12.3);
+        link.note_produced(14.2);
+        assert!(
+            (link.resumed_at - 14.2).abs() < f64::EPSILON,
+            "the path had room, and the screen was still"
         );
     }
 

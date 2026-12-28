@@ -4185,9 +4185,8 @@ impl WsService {
     /// (`CaptureSettings::frame_room`): some page's path has room for it once it is coded, so no
     /// page waits for a slower one. An owner its gate holds back is sent nothing and has none.
     fn frame_room(&self, display_id: &str, last: CodedFrame) -> bool {
-        let gated = self
-            .link(display_id)
-            .is_some_and(|link| !link.lock().backpressure_enabled);
+        let link = self.link(display_id);
+        let gated = (link.as_ref()).is_some_and(|link| !link.lock().backpressure_enabled);
         let relays: Vec<_> = {
             let reg = self.reg.lock();
             let owner = reg.owners.get(display_id).copied();
@@ -4199,10 +4198,14 @@ impl WsService {
                 .map(|(id, relay)| (relay.clone(), gated && Some(*id) == owner))
                 .collect()
         };
-        relays.is_empty()
+        let room = relays.is_empty()
             || relays
                 .iter()
-                .any(|(relay, gated)| relay.frame_room(last, *gated))
+                .any(|(relay, gated)| relay.frame_room(last, *gated));
+        if !room && let Some(link) = link {
+            link.lock().note_waiting(now());
+        }
+        room
     }
 
     /// Hand a display's still screen updates to each page it streams to that lays them over its
