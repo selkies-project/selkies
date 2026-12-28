@@ -48,8 +48,10 @@ mod encoding {
     pub const EXTENDED_CLIPBOARD: i32 = 0xc0a1_e5ce_u32 as i32;
     /// The finest JPEG of Tight's, without which a server sends none.
     pub const FINEST_JPEG: i32 = -23;
-    /// The lightest compression that is one: a level lower is none.
-    pub const LIGHT_COMPRESSION: i32 = -255;
+    /// The lightest compression with which every server still compares a picture with the one before
+    /// it. TigerVNC takes a lower level for the wish that it spare its processor, and where it polls
+    /// the screen, as on Windows, it then sends a still one over and over.
+    pub const LIGHT_COMPRESSION: i32 = -254;
 }
 
 /// The bits of a fence this client keeps: what is to be done before and after the answer, which
