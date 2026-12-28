@@ -212,7 +212,7 @@ A file elsewhere may be read by one user beside SYSTEM and the Administrators, a
 
 The service itself opens no port. It finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
 
-Before anyone has signed in there is no server to connect to. On Windows 11 the page shows the lock screen as far as its clock, and neither where it asks for the password nor the prompt for administrator rights; the picture goes on when they are gone. On Windows 10 the page shows all of them, also from a server that was started by hand, and can answer none. On both, the service can be told [to show them and let the page answer](#the-lock-screen-and-prompts-for-administrator-rights).
+Before anyone has signed in there is no server to connect to. On Windows 11 the page shows the lock screen as far as its clock, and neither where it asks for the password nor the prompt for administrator rights; the picture goes on when they are gone. On Windows 10 the page shows all of them, also from a server that was started by hand, and can answer none; with `PIXELFLUX_WINDOWS_CAPTURE=dda` it shows what it does on Windows 11. On both, the service can be told [to show them and let the page answer](#the-lock-screen-and-prompts-for-administrator-rights).
 
 ### The lock screen and prompts for administrator rights
 
