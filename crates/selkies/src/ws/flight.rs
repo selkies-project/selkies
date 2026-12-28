@@ -454,6 +454,11 @@ impl Flight {
         self.bulk_written = self.written;
         // Only a page that stamps has its frames told apart: one that does not is never
         // judged.
+        if let Some((_, Some(began))) = self.opening
+            && now - began > FLIGHT_UNANSWERED_S
+        {
+            self.opening = None;
+        }
         if let Some((_, began)) = &mut self.opening {
             began.get_or_insert(now);
         } else if self.mark(now).is_none() {
@@ -798,7 +803,7 @@ impl Flight {
                 self.unpace(now);
                 self.rates.clear();
             }
-            return true;
+            return !self.opening_full(now, 0);
         };
         if self.delivered >= self.bulk_written {
             // No bulk frame is in flight: the pacing ends with the sender's backlog, or
@@ -957,6 +962,10 @@ impl Flight {
     /// frames. One that was not paced lately takes every frame, and one whose rate is not known
     /// yet is asked as it stands.
     pub fn clears_after(&mut self, now: f64, len: usize, queued: usize, lead: f64) -> bool {
+        if self.opening_full(now, queued + len) {
+            self.refused_at = now;
+            return false;
+        }
         let Some(rate) = self.taken_rate(now) else {
             return !self.paced || queued == 0 && self.would_clear(now, len);
         };
@@ -2268,6 +2277,47 @@ mod tests {
         };
         assert!(worst(false) > 5.0, "{}", worst(false));
         assert!(worst(true) < 3.0, "{}", worst(true));
+    }
+
+    #[test]
+    fn an_opening_path_keeps_its_allowance_while_the_stamps_pause() {
+        let mut flight = Flight::default();
+        flight.open();
+        flight.wrote(8_192, 1.0, true, Some(1), true, false);
+        let said = Said {
+            received: 8_192,
+            frame: 1,
+            held: 0.0,
+        };
+        flight.note_stamp(1.2, said, 1.3);
+        flight.wrote(100_000, 1.4, true, Some(2), false, false);
+        let paused = 1.3 + FLIGHT_DISTRUST_S + 0.5;
+        assert!(!flight.clear(paused, FLIGHT_LATE_S, true));
+    }
+
+    #[test]
+    fn a_capture_is_asked_for_only_within_the_opening_allowance() {
+        let mut flight = Flight::default();
+        flight.open();
+        flight.wrote(8_192, 1.0, true, Some(1), true, false);
+        assert!(flight.clears_after(1.1, 8_192, 0, 0.0));
+        assert!(!flight.clears_after(1.1, 8_192, 60_000, 0.0), "queued here");
+    }
+
+    #[test]
+    fn frames_of_a_page_long_silent_are_not_kept_once_the_opening_is_over() {
+        let mut flight = Flight::default();
+        flight.open();
+        flight.wrote(8_192, 1.0, true, Some(1), true, false);
+        flight.wrote(
+            8_192,
+            1.1 + FLIGHT_UNANSWERED_S,
+            true,
+            Some(2),
+            false,
+            false,
+        );
+        assert!(flight.out.is_empty());
     }
 
     #[test]
