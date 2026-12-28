@@ -51,7 +51,8 @@ pub use types::{
 /// (`1..=32` ASCII alphanumeric, `-`, or `_` bytes, matching `selkies-rtc::signaling`).
 #[must_use]
 pub fn valid_display_id(id: &str) -> bool {
-    (1..=32).contains(&id.len())
+    id != "__agent__"
+        && (1..=32).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -75,6 +76,7 @@ mod tests {
         assert!(valid_display_id("display2"));
         assert!(valid_display_id("display_2-main"));
         assert!(!valid_display_id(""));
+        assert!(!valid_display_id("__agent__"));
         assert!(!valid_display_id("../escape"));
         assert!(!valid_display_id("a".repeat(33).as_str()));
     }

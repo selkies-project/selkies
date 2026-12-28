@@ -40,6 +40,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::{self, ConnectionExt as _, ModeInfo, SetConfig};
 use x11rb::protocol::res::{self, ConnectionExt as _};
+use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ClientMessageEvent, CloseDown, ConnectionExt as _, EventMask, Gravity, Kill,
     PropMode, Window,
@@ -213,6 +214,10 @@ pub struct X11 {
     atoms: HashMap<String, Atom>,
     /// How many [`X11::grabbed`] calls are open, so a nested one leaves the server grabbed.
     grab_depth: u32,
+    /// XFixes pointer barriers installed to confine the pointer to user displays.
+    pointer_barriers: Vec<u32>,
+    /// Cached result of negotiating XFixes 5.0+ for pointer barriers.
+    xfixes_barriers_ready: Option<bool>,
 }
 
 /// What `connected_output_state` reads of the first connected output.
@@ -233,6 +238,14 @@ pub struct RandrQuery {
     pub resolutions: Vec<String>,
     pub output_name: Option<String>,
     pub shown: Option<(i32, i32)>,
+}
+
+/// Planned placement for the reserved agent screen.
+#[derive(Clone, Copy)]
+struct AgentPlan {
+    output: u32,
+    rect: Rect,
+    root: (i32, i32),
 }
 
 /// Reserved agent monitor update bundled into a single-display [`ModeSet`].
@@ -309,6 +322,8 @@ impl X11 {
                         root,
                         atoms: HashMap::new(),
                         grab_depth: 0,
+                        pointer_barriers: Vec::new(),
+                        xfixes_barriers_ready: None,
                     });
                 }
                 Err(e) => last = Some(e),
@@ -662,12 +677,144 @@ impl X11 {
         Ok(())
     }
 
-    /// Current rectangle of `agent_out`, preferring `_SELKIES_AGENT_SCREEN` and falling back to
-    /// the output's active CRTC.
+    /// Current rectangle of `agent_out`, read from its active CRTC.
     fn current_agent_rect(&mut self, agent_out: u32, ts: u32) -> Result<Option<Rect>> {
-        Ok(self
-            .read_agent_screen_prop()?
-            .or_else(|| self.output_crtc_rect(agent_out, ts).ok().flatten()))
+        self.output_crtc_rect(agent_out, ts)
+    }
+
+    /// Query XFixes 5.0+ support once per connection so pointer barriers can confine the cursor.
+    fn ensure_xfixes_barriers(&mut self) -> bool {
+        if let Some(ready) = self.xfixes_barriers_ready {
+            return ready;
+        }
+        let ready = self
+            .conn
+            .xfixes_query_version(5, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.major_version >= 5);
+        self.xfixes_barriers_ready = Some(ready);
+        ready
+    }
+
+    /// Replace any active XFixes pointer barriers with barriers along the outer edges of
+    /// `user_rects` when the agent screen is active (or clear them when inactive).
+    fn update_pointer_barriers(&mut self, user_rects: &[Rect], agent_active: bool) -> Result<()> {
+        for barrier in self.pointer_barriers.drain(..) {
+            let _ = self.conn.xfixes_delete_pointer_barrier(barrier);
+        }
+        if !agent_active || user_rects.is_empty() || !self.ensure_xfixes_barriers() {
+            return Ok(());
+        }
+        for (x1, y1, x2, y2, dir) in super::geometry::outer_edge_barriers(user_rects) {
+            let id = self
+                .conn
+                .generate_id()
+                .map_err(|e| DisplayError::Connection(e.to_string()))?;
+            match self
+                .conn
+                .xfixes_create_pointer_barrier(
+                    id,
+                    self.root,
+                    x1.clamp(0, i32::from(u16::MAX)) as u16,
+                    y1.clamp(0, i32::from(u16::MAX)) as u16,
+                    x2.clamp(0, i32::from(u16::MAX)) as u16,
+                    y2.clamp(0, i32::from(u16::MAX)) as u16,
+                    u32::from(dir).into(),
+                    &[],
+                )?
+                .check()
+            {
+                Ok(()) => self.pointer_barriers.push(id),
+                Err(e) => {
+                    warn!(target: "display", "Could not create pointer barrier: {e}");
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Plug `out_id` if requested, pick an unused CRTC, create/find an exact mode for `rect`,
+    /// and set the CRTC to `(rect.0, rect.1)`.
+    #[allow(clippy::too_many_arguments)]
+    fn realize_output_at(
+        &mut self,
+        pool: &mut ModePool,
+        out_id: u32,
+        ts: u32,
+        rect: Rect,
+        refresh: Option<f64>,
+        used_crtcs: &[u32],
+        plug_if_needed: bool,
+    ) -> Result<u32> {
+        let oi = self.output_info(out_id, ts)?;
+        if plug_if_needed && oi.connection != randr::Connection::CONNECTED {
+            self.plug(out_id, true)?;
+        }
+        let crtc = self.pick_crtc_for_output(&oi, used_crtcs);
+        if crtc == 0 {
+            return Err(DisplayError::Refused(format!(
+                "output {} has no usable CRTC",
+                String::from_utf8_lossy(&oi.name)
+            )));
+        }
+        let mode_id = self.exact_mode(
+            pool,
+            out_id,
+            ts,
+            rect.2 as u32,
+            rect.3 as u32,
+            target_refresh(refresh),
+        )?;
+        self.set_crtc(crtc, ts, rect.0, rect.1, mode_id, &[out_id])?;
+        Ok(crtc)
+    }
+
+    /// Turn off `out_id`'s CRTC (if any) and unplug it (if connected).
+    fn unplug_output(&mut self, out_id: u32, ts: u32) -> Result<()> {
+        let oi = self.output_info(out_id, ts)?;
+        if oi.crtc != 0 {
+            self.set_crtc(oi.crtc, ts, 0, 0, 0, &[])?;
+        }
+        if oi.connection == randr::Connection::CONNECTED {
+            self.plug(out_id, false)?;
+        }
+        Ok(())
+    }
+
+    /// Plan the reserved agent output and its rectangle for `(user_w, user_h)`, returning `None`
+    /// (with a warning if configured) when no output is available or it does not fit.
+    fn plan_agent_screen(
+        &mut self,
+        all_pluggable: &[(u32, String)],
+        user_w: i32,
+        user_h: i32,
+    ) -> Result<Option<AgentPlan>> {
+        let Some((aw, ah)) = self.effective_agent_screen_dims()? else {
+            return Ok(None);
+        };
+        let Some(agent_out) = select_agent_output(all_pluggable) else {
+            warn!(
+                target: "display",
+                "Cannot realize --agent-screen={aw}x{ah}: X server offers no pluggable RandR outputs."
+            );
+            return Ok(None);
+        };
+        let Some((agent_rect, (aroot_w, aroot_h))) =
+            compute_agent_screen_placement(user_w, user_h, aw, ah)
+        else {
+            warn!(
+                target: "display",
+                "Dropping --agent-screen={aw}x{ah}: does not fit past {user_w}x{user_h}."
+            );
+            return Ok(None);
+        };
+        Ok(Some(AgentPlan {
+            output: agent_out,
+            rect: agent_rect,
+            root: (user_w.max(aroot_w), user_h.max(aroot_h)),
+        }))
     }
 
     /// Shift any windows on the agent screen when its rectangle changes from `old_rect` to
@@ -726,6 +873,7 @@ impl X11 {
             Ok(state) => state,
             Err(DisplayError::NoOutput) => {
                 let _ = self.delete_agent_screen_prop();
+                let _ = self.update_pointer_barriers(&[], false);
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -733,64 +881,73 @@ impl X11 {
         let primary_out = state.out_id;
         let ts = state.res.config_timestamp;
         let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out)?;
-        let Some(agent_out) = select_agent_output(&all_pluggable) else {
-            if let Some((aw, ah)) = dims {
-                warn!(
-                    target: "display",
-                    "Cannot realize --agent-screen={aw}x{ah}: X server offers no pluggable RandR outputs."
-                );
-            }
+        let Some((aw, ah)) = dims else {
+            let had_prop = self.read_agent_screen_prop()?.is_some();
             let _ = self.delete_agent_screen_prop();
+            let _ = self.update_pointer_barriers(&[], false);
+            if !had_prop {
+                return Ok(None);
+            }
+            if let Some(agent_out) = select_agent_output(&all_pluggable)
+                && !output_of().values().any(|&o| o == agent_out)
+            {
+                let shrink_to = if output_of().is_empty() {
+                    self.output_crtc_rect(primary_out, ts)?
+                        .filter(|&(x, y, _, _)| (x, y) == (0, 0))
+                        .map(|(_, _, w, h)| (((w as u32).div_ceil(8) * 8) as i32, h))
+                } else {
+                    None
+                };
+                self.grabbed(|x| {
+                    x.unplug_output(agent_out, ts)?;
+                    if let Some((sw, sh)) = shrink_to {
+                        x.size_screen_if_changed(sw, sh)?;
+                    }
+                    Ok(())
+                })?;
+                self.sync()?;
+            }
             return Ok(None);
         };
-        let Some((aw, ah)) = dims else {
+        let Some(agent_out) = select_agent_output(&all_pluggable) else {
+            warn!(
+                target: "display",
+                "Cannot realize --agent-screen={aw}x{ah}: X server offers no pluggable RandR outputs."
+            );
             let _ = self.delete_agent_screen_prop();
-            let used_by_user = output_of().values().any(|&o| o == agent_out);
-            if !used_by_user {
-                let oi = self.output_info(agent_out, ts)?;
-                if oi.crtc != 0 || oi.connection == randr::Connection::CONNECTED {
-                    let shrink_to = if output_of().is_empty() {
-                        self.output_crtc_rect(primary_out, ts)?
-                            .filter(|&(x, y, _, _)| (x, y) == (0, 0))
-                            .map(|(_, _, w, h)| (((w as u32).div_ceil(8) * 8) as i32, h))
-                    } else {
-                        None
-                    };
-                    self.grabbed(|x| {
-                        if oi.crtc != 0 {
-                            x.set_crtc(oi.crtc, ts, 0, 0, 0, &[])?;
-                        }
-                        if oi.connection == randr::Connection::CONNECTED {
-                            x.plug(agent_out, false)?;
-                        }
-                        if let Some((sw, sh)) = shrink_to {
-                            x.size_screen_if_changed(sw, sh)?;
-                        }
-                        Ok(())
-                    })?;
-                    self.sync()?;
-                }
-            }
+            let _ = self.update_pointer_barriers(&[], false);
             return Ok(None);
         };
         output_of().retain(|_, &mut o| o != agent_out);
         let mut tracked = output_of().clone();
         tracked.insert(PRIMARY_DISPLAY.into(), primary_out);
         let user_rects = self.output_rects(ts, &tracked)?;
-        let (user_w, user_h) = if user_rects.is_empty() {
-            self.root_size()?
+        let user_rect_list: Vec<Rect> = if user_rects.is_empty() {
+            let (rw, rh) = self.root_size()?;
+            vec![(0, 0, rw, rh)]
         } else {
-            user_rects.values().fold((0, 0), |(mw, mh), &(x, y, w, h)| {
-                (mw.max(x + w), mh.max(y + h))
-            })
+            user_rects.values().copied().collect()
         };
+        let (user_w, user_h) = user_rect_list
+            .iter()
+            .fold((0, 0), |(mw, mh), &(x, y, w, h)| {
+                (mw.max(x + w), mh.max(y + h))
+            });
         let Some((agent_rect, (aroot_w, aroot_h))) =
             compute_agent_screen_placement(user_w, user_h, aw, ah)
         else {
+            warn!(
+                target: "display",
+                "Dropping --agent-screen={aw}x{ah}: does not fit past {user_w}x{user_h}."
+            );
+            let had_prop = self.read_agent_screen_prop()?.is_some();
             let _ = self.delete_agent_screen_prop();
-            return Err(DisplayError::Refused(format!(
-                "agent screen {aw}x{ah} does not fit past {user_w}x{user_h}"
-            )));
+            let _ = self.update_pointer_barriers(&[], false);
+            if had_prop {
+                self.grabbed(|x| x.unplug_output(agent_out, ts))?;
+                self.sync()?;
+            }
+            return Ok(None);
         };
         let (target_root_w, target_root_h) = (user_w.max(aroot_w), user_h.max(aroot_h));
         let old_agent_rect = self.current_agent_rect(agent_out, ts)?;
@@ -800,7 +957,6 @@ impl X11 {
             .filter_map(|&o| self.output_info(o, ts).ok().map(|oi| oi.crtc))
             .filter(|&c| c != 0)
             .collect();
-        let target_hz = target_refresh(None);
         let root = self.root;
         let clear_monitors = output_of().is_empty();
         self.grabbed(|x| {
@@ -809,26 +965,15 @@ impl X11 {
             }
             let (cur_w, cur_h) = x.root_size()?;
             x.size_screen_if_changed(cur_w.max(target_root_w), cur_h.max(target_root_h))?;
-            let oi = x.output_info(agent_out, ts)?;
-            if oi.connection != randr::Connection::CONNECTED {
-                x.plug(agent_out, true)?;
-            }
-            let crtc = x.pick_crtc_for_output(&oi, &used_crtcs);
-            if crtc == 0 {
-                return Err(DisplayError::Refused(format!(
-                    "agent output {} has no usable CRTC",
-                    String::from_utf8_lossy(&oi.name)
-                )));
-            }
-            let mode_id = x.exact_mode(
+            x.realize_output_at(
                 &mut state.pool,
                 agent_out,
                 ts,
-                agent_rect.2 as u32,
-                agent_rect.3 as u32,
-                target_hz,
+                agent_rect,
+                None,
+                &used_crtcs,
+                true,
             )?;
-            x.set_crtc(crtc, ts, agent_rect.0, agent_rect.1, mode_id, &[agent_out])?;
             x.size_screen_if_changed(target_root_w, target_root_h)?;
             x.conn
                 .randr_set_output_primary(root, primary_out)?
@@ -843,6 +988,7 @@ impl X11 {
                 "agent screen realized as {got:?}, wanted {agent_rect:?}"
             )));
         }
+        self.update_pointer_barriers(&user_rect_list, true)?;
         self.follow_agent_window_moves(&windows, old_agent_rect, agent_rect);
         Ok(Some(agent_rect))
     }
@@ -1000,6 +1146,7 @@ impl X11 {
             Ok(set)
         })?;
         let realized = self.mode_set_realized(&set)?;
+        self.update_pointer_barriers(&[(0, 0, realized.0, realized.1)], set.agent.is_some())?;
         if let Some(agent) = &set.agent {
             self.follow_agent_window_moves(&windows, agent.old_rect, agent.rect);
         }
@@ -1082,38 +1229,33 @@ impl X11 {
         };
         let mut target_root = (screen_w, screen_h);
         let mut agent = None;
-        if let Some((aw, ah)) = self.effective_agent_screen_dims()? {
-            let all_pluggable = self.all_pluggable_outputs(&state.res, state.out_id)?;
-            if let Some(agent_out) = select_agent_output(&all_pluggable) {
-                let Some((agent_rect, (aroot_w, aroot_h))) =
-                    compute_agent_screen_placement(screen_w as i32, screen_h as i32, aw, ah)
-                else {
-                    return Err(DisplayError::Refused(format!(
-                        "agent screen {aw}x{ah} does not fit past {screen_w}x{screen_h}"
-                    )));
-                };
-                let old_rect = self.current_agent_rect(agent_out, ts)?;
-                let aoi = self.output_info(agent_out, ts)?;
-                let agent_crtc = self.pick_crtc_for_output(&aoi, &[crtc]);
-                if agent_crtc == 0 {
-                    return Err(DisplayError::Refused(
-                        "agent output has no usable CRTC".into(),
-                    ));
-                }
+        let all_pluggable = self.all_pluggable_outputs(&state.res, state.out_id)?;
+        if let Some(plan) =
+            self.plan_agent_screen(&all_pluggable, screen_w as i32, screen_h as i32)?
+        {
+            let old_rect = self.current_agent_rect(plan.output, ts)?;
+            let aoi = self.output_info(plan.output, ts)?;
+            let agent_crtc = self.pick_crtc_for_output(&aoi, &[crtc]);
+            if agent_crtc == 0 {
+                warn!(target: "display", "Dropping --agent-screen: agent output has no usable CRTC.");
+            } else {
                 let agent_mode_id = self.exact_mode(
                     &mut state.pool,
-                    agent_out,
+                    plan.output,
                     ts,
-                    agent_rect.2 as u32,
-                    agent_rect.3 as u32,
+                    plan.rect.2 as u32,
+                    plan.rect.3 as u32,
                     target,
                 )?;
-                target_root = (screen_w.max(aroot_w as u32), screen_h.max(aroot_h as u32));
+                target_root = (
+                    screen_w.max(plan.root.0 as u32),
+                    screen_h.max(plan.root.1 as u32),
+                );
                 agent = Some(AgentModeSet {
-                    output: agent_out,
+                    output: plan.output,
                     crtc: agent_crtc,
                     mode_id: agent_mode_id,
-                    rect: agent_rect,
+                    rect: plan.rect,
                     old_rect,
                 });
             }
@@ -1175,6 +1317,16 @@ impl X11 {
             self.size_screen_if_changed(target_w, target_h)?;
             self.stamp_agent_screen_prop(agent.rect)?;
             return Ok(());
+        }
+        if set.agent.is_none() && self.read_agent_screen_prop()?.is_some() {
+            let _ = self.delete_agent_screen_prop();
+            if let Ok(st) = self.connected_output_state()
+                && let Ok(all) = self.all_pluggable_outputs(&st.res, st.out_id)
+                && let Some(agent_out) = select_agent_output(&all)
+                && !output_of().values().any(|&o| o == agent_out)
+            {
+                let _ = self.unplug_output(agent_out, st.res.config_timestamp);
+            }
         }
         let (screen_w, screen_h) = set.screen;
         let ci = &set.current;
@@ -1248,6 +1400,16 @@ impl X11 {
                     "agent screen realized as {got:?}, expected {:?}",
                     agent.rect
                 )));
+            }
+        }
+        if set.agent.is_none() && self.read_agent_screen_prop()?.is_some() {
+            let _ = self.delete_agent_screen_prop();
+            if let Ok(st) = self.connected_output_state()
+                && let Ok(all) = self.all_pluggable_outputs(&st.res, st.out_id)
+                && let Some(agent_out) = select_agent_output(&all)
+                && !output_of().values().any(|&o| o == agent_out)
+            {
+                let _ = self.unplug_output(agent_out, st.res.config_timestamp);
             }
         }
         let (screen_w, screen_h) = set.screen;
@@ -1665,8 +1827,10 @@ impl X11 {
         let mut state = self.connected_output_state()?;
         let primary_out = state.out_id;
         let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out)?;
-        let agent_dims = self.effective_agent_screen_dims()?;
-        let reserved_agent_out = agent_dims.and_then(|_| select_agent_output(&all_pluggable));
+        let (ext_w, ext_h) = super::geometry::layout_extent(layouts);
+        let (user_w, user_h) = (total_w.max(ext_w), total_h.max(ext_h));
+        let agent_plan = self.plan_agent_screen(&all_pluggable, user_w, user_h)?;
+        let reserved_agent_out = agent_plan.map(|p| p.output);
         let spare: Vec<u32> = all_pluggable
             .iter()
             .filter_map(|&(out_id, _)| (Some(out_id) != reserved_agent_out).then_some(out_id))
@@ -1686,27 +1850,13 @@ impl X11 {
         let mut tracked: BTreeMap<String, u32> = output_of().clone();
         tracked.insert(PRIMARY_DISPLAY.into(), primary_out);
         let mut before = self.output_rects(ts, &tracked)?;
-        let (ext_w, ext_h) = super::geometry::layout_extent(layouts);
-        let (user_w, user_h) = (total_w.max(ext_w), total_h.max(ext_h));
-        let agent_plan = match (agent_dims, reserved_agent_out) {
-            (Some((aw, ah)), Some(agent_out)) => {
-                let Some((agent_rect, (aroot_w, aroot_h))) =
-                    compute_agent_screen_placement(user_w, user_h, aw, ah)
-                else {
-                    return Err(DisplayError::Refused(format!(
-                        "agent screen {aw}x{ah} does not fit past {user_w}x{user_h}"
-                    )));
-                };
-                let old_rect = self.current_agent_rect(agent_out, ts)?;
-                if let Some(old_rect) = old_rect {
-                    before.insert(AGENT_DISPLAY_ID.to_string(), old_rect);
-                }
-                Some((agent_out, agent_rect, (aroot_w, aroot_h)))
-            }
-            _ => None,
-        };
+        if let Some(plan) = agent_plan
+            && let Some(old_rect) = self.current_agent_rect(plan.output, ts)?
+        {
+            before.insert(AGENT_DISPLAY_ID.to_string(), old_rect);
+        }
         let (final_w, final_h) = match agent_plan {
-            Some((_, _, (aroot_w, aroot_h))) => (total_w.max(aroot_w), total_h.max(aroot_h)),
+            Some(plan) => (total_w.max(plan.root.0), total_h.max(plan.root.1)),
             None => (total_w, total_h),
         };
         let held: BTreeMap<String, u32> = output_of()
@@ -1739,7 +1889,7 @@ impl X11 {
                 }
             }
         }
-        let target = target_refresh(refresh);
+        let had_agent_prop = self.read_agent_screen_prop()?.is_some();
         let root = self.root;
         self.grabbed(|x| {
             super::monitors::drop_selkies_monitors(x)?;
@@ -1749,65 +1899,57 @@ impl X11 {
                 if assigned.iter().any(|(o, _, _)| *o == out_id) {
                     continue;
                 }
-                let oi = x.output_info(out_id, ts)?;
-                if oi.crtc != 0 {
-                    x.set_crtc(oi.crtc, ts, 0, 0, 0, &[])?;
+                x.unplug_output(out_id, ts)?;
+            }
+            if agent_plan.is_none() && had_agent_prop {
+                if let Some(agent_out) = select_agent_output(&all_pluggable)
+                    && !assigned.iter().any(|(o, _, _)| *o == agent_out)
+                {
+                    x.unplug_output(agent_out, ts)?;
                 }
-                if oi.connection == randr::Connection::CONNECTED {
-                    x.plug(out_id, false)?;
-                }
+                let _ = x.delete_agent_screen_prop();
             }
             let mut used_crtcs = Vec::new();
-            if let Some((agent_out, _, _)) = agent_plan
-                && let Ok(aoi) = x.output_info(agent_out, ts)
+            if let Some(plan) = agent_plan
+                && let Ok(aoi) = x.output_info(plan.output, ts)
                 && aoi.crtc != 0
             {
                 used_crtcs.push(aoi.crtc);
             }
             for (out_id, _, l) in &assigned {
-                let oi = x.output_info(*out_id, ts)?;
-                if *out_id != primary_out && oi.connection != randr::Connection::CONNECTED {
-                    x.plug(*out_id, true)?;
-                }
-                let crtc = x.pick_crtc_for_output(&oi, &used_crtcs);
-                if crtc == 0 {
-                    return Err(DisplayError::Refused(format!(
-                        "output {} has no usable CRTC",
-                        String::from_utf8_lossy(&oi.name)
-                    )));
-                }
-                used_crtcs.push(crtc);
-                let mode_id =
-                    x.exact_mode(&mut state.pool, *out_id, ts, l.w as u32, l.h as u32, target)?;
-                x.set_crtc(crtc, ts, l.x, l.y, mode_id, &[*out_id])?;
-            }
-            if let Some((agent_out, agent_rect, _)) = agent_plan {
-                let oi = x.output_info(agent_out, ts)?;
-                if oi.connection != randr::Connection::CONNECTED {
-                    x.plug(agent_out, true)?;
-                }
-                let agent_used: Vec<u32> = used_crtcs
-                    .iter()
-                    .copied()
-                    .filter(|&c| c != oi.crtc)
-                    .collect();
-                let crtc = x.pick_crtc_for_output(&oi, &agent_used);
-                if crtc == 0 {
-                    return Err(DisplayError::Refused(format!(
-                        "agent output {} has no usable CRTC",
-                        String::from_utf8_lossy(&oi.name)
-                    )));
-                }
-                let mode_id = x.exact_mode(
+                let crtc = x.realize_output_at(
                     &mut state.pool,
-                    agent_out,
+                    *out_id,
                     ts,
-                    agent_rect.2 as u32,
-                    agent_rect.3 as u32,
-                    target,
+                    l.rect(),
+                    refresh,
+                    &used_crtcs,
+                    *out_id != primary_out,
                 )?;
-                x.set_crtc(crtc, ts, agent_rect.0, agent_rect.1, mode_id, &[agent_out])?;
-                x.stamp_agent_screen_prop(agent_rect)?;
+                used_crtcs.push(crtc);
+            }
+            if let Some(plan) = agent_plan {
+                let agent_used: Vec<u32> = x
+                    .output_info(plan.output, ts)
+                    .ok()
+                    .map(|aoi| {
+                        used_crtcs
+                            .iter()
+                            .copied()
+                            .filter(|&c| c != aoi.crtc)
+                            .collect()
+                    })
+                    .unwrap_or_else(|| used_crtcs.clone());
+                x.realize_output_at(
+                    &mut state.pool,
+                    plan.output,
+                    ts,
+                    plan.rect,
+                    refresh,
+                    &agent_used,
+                    true,
+                )?;
+                x.stamp_agent_screen_prop(plan.rect)?;
             }
             x.size_screen_if_changed(final_w, final_h)?;
             x.conn
@@ -1824,18 +1966,20 @@ impl X11 {
                 )));
             }
         }
-        if let Some((agent_out, agent_rect, _)) = agent_plan {
-            let got = self.output_crtc_rect(agent_out, ts)?;
-            if got != Some(agent_rect) {
+        if let Some(plan) = agent_plan {
+            let got = self.output_crtc_rect(plan.output, ts)?;
+            if got != Some(plan.rect) {
                 return Err(DisplayError::Refused(format!(
                     "agent screen realized as {got:?}"
                 )));
             }
         }
+        let user_rect_list: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
+        self.update_pointer_barriers(&user_rect_list, agent_plan.is_some())?;
         let mut after: BTreeMap<String, Rect> =
             layouts.iter().map(|(d, l)| (d.clone(), l.rect())).collect();
-        if let Some((_, agent_rect, _)) = agent_plan {
-            after.insert(AGENT_DISPLAY_ID.to_string(), agent_rect);
+        if let Some(plan) = agent_plan {
+            after.insert(AGENT_DISPLAY_ID.to_string(), plan.rect);
         }
         self.follow_display_moves(&windows, &before, &after)?;
         seat_desktop_windows();
@@ -1898,50 +2042,52 @@ impl X11 {
         };
         let primary_out = state.out_id;
         let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out)?;
-        let agent_dims = self.effective_agent_screen_dims()?;
-        let reserved_agent_out = agent_dims.and_then(|_| select_agent_output(&all_pluggable));
+        let ts = state.res.config_timestamp;
+        let windows = self.client_windows()?;
+        let mut tracked: BTreeMap<String, u32> = output_of().clone();
+        tracked.insert(PRIMARY_DISPLAY.into(), primary_out);
+        let mut before = self.output_rects(ts, &tracked)?;
+        let primary_dims = before.get(PRIMARY_DISPLAY).map(|&(_, _, w, h)| (w, h));
+        let agent_plan = match primary_dims {
+            Some((pw, ph)) => {
+                let user_w = ((pw as u32).div_ceil(8) * 8) as i32;
+                let plan = self.plan_agent_screen(&all_pluggable, user_w, ph)?;
+                if let Some(plan) = plan
+                    && let Some(old_rect) = self.current_agent_rect(plan.output, ts)?
+                {
+                    before.insert(AGENT_DISPLAY_ID.to_string(), old_rect);
+                }
+                plan
+            }
+            None => None,
+        };
+        let reserved_agent_out = agent_plan.map(|p| p.output);
         let spare: Vec<u32> = all_pluggable
             .iter()
             .filter_map(|&(out_id, _)| (Some(out_id) != reserved_agent_out).then_some(out_id))
             .collect();
-        if spare.is_empty() && reserved_agent_out.is_none() {
+        let had_agent_prop = self.read_agent_screen_prop()?.is_some();
+        if spare.is_empty() && reserved_agent_out.is_none() && !had_agent_prop {
             return Ok(());
         }
-        let ts = state.res.config_timestamp;
-        let windows = self.client_windows()?;
-        if let Some(agent_out) = reserved_agent_out {
-            output_of().retain(|_, &mut o| o != agent_out);
-        }
-        let mut tracked: BTreeMap<String, u32> = output_of().clone();
-        tracked.insert(PRIMARY_DISPLAY.into(), primary_out);
-        let mut before = self.output_rects(ts, &tracked)?;
         output_of().clear();
         let poi = state.oi;
-        let agent_plan = match (agent_dims, reserved_agent_out, before.get(PRIMARY_DISPLAY)) {
-            (Some((aw, ah)), Some(agent_out), Some(&(_, _, pw, ph))) => {
-                let old_rect = self.current_agent_rect(agent_out, ts)?;
-                if let Some(old_rect) = old_rect {
-                    before.insert(AGENT_DISPLAY_ID.to_string(), old_rect);
-                }
-                let user_w = ((pw as u32).div_ceil(8) * 8) as i32;
-                compute_agent_screen_placement(user_w, ph, aw, ah)
-                    .map(|(rect, (rw, rh))| (agent_out, rect, (user_w.max(rw), ph.max(rh))))
-            }
-            _ => None,
-        };
-        let target = target_refresh(None);
         self.grabbed(|x| {
-            if let Some((_, _, (aroot_w, aroot_h))) = agent_plan {
+            if let Some(plan) = agent_plan {
                 let (cur_w, cur_h) = x.root_size()?;
-                x.size_screen_if_changed(cur_w.max(aroot_w), cur_h.max(aroot_h))?;
+                x.size_screen_if_changed(cur_w.max(plan.root.0), cur_h.max(plan.root.1))?;
             }
             for &out_id in &spare {
-                let oi = x.output_info(out_id, ts)?;
-                if oi.crtc != 0 {
-                    x.set_crtc(oi.crtc, ts, 0, 0, 0, &[])?;
+                x.unplug_output(out_id, ts)?;
+            }
+            if agent_plan.is_none() && had_agent_prop {
+                if let Some(agent_out) = select_agent_output(&all_pluggable) {
+                    x.unplug_output(agent_out, ts)?;
                 }
-                if oi.connection == randr::Connection::CONNECTED {
-                    x.plug(out_id, false)?;
+                let _ = x.delete_agent_screen_prop();
+                if let Some((pw, ph)) = primary_dims {
+                    let user_w = ((pw as u32).div_ceil(8) * 8) as i32;
+                    let _ = x.size_screen_if_changed(user_w, ph);
                 }
             }
             if poi.crtc != 0 {
@@ -1950,35 +2096,38 @@ impl X11 {
                     x.set_crtc(poi.crtc, ts, 0, 0, ci.mode, &ci.outputs)?;
                 }
             }
-            if let Some((agent_out, agent_rect, (aroot_w, aroot_h))) = agent_plan {
-                let oi = x.output_info(agent_out, ts)?;
-                if oi.connection != randr::Connection::CONNECTED {
-                    x.plug(agent_out, true)?;
-                }
-                let crtc = x.pick_crtc_for_output(&oi, &[poi.crtc]);
-                if crtc != 0 {
-                    let mode_id = x.exact_mode(
-                        &mut state.pool,
-                        agent_out,
-                        ts,
-                        agent_rect.2 as u32,
-                        agent_rect.3 as u32,
-                        target,
-                    )?;
-                    x.set_crtc(crtc, ts, agent_rect.0, agent_rect.1, mode_id, &[agent_out])?;
-                    x.size_screen_if_changed(aroot_w, aroot_h)?;
-                    x.stamp_agent_screen_prop(agent_rect)?;
+            if let Some(plan) = agent_plan {
+                if x.realize_output_at(
+                    &mut state.pool,
+                    plan.output,
+                    ts,
+                    plan.rect,
+                    None,
+                    &[poi.crtc],
+                    true,
+                )
+                .is_ok()
+                {
+                    x.size_screen_if_changed(plan.root.0, plan.root.1)?;
+                    x.stamp_agent_screen_prop(plan.rect)?;
+                } else {
+                    let _ = x.delete_agent_screen_prop();
                 }
             }
             Ok(())
         })?;
         self.sync()?;
-        if let Some(&(_, _, w, h)) = before.get(PRIMARY_DISPLAY) {
+        let user_rects: Vec<Rect> = primary_dims
+            .map(|(w, h)| (0, 0, w, h))
+            .into_iter()
+            .collect();
+        self.update_pointer_barriers(&user_rects, agent_plan.is_some())?;
+        if let Some((w, h)) = primary_dims {
             let mut after: BTreeMap<String, Rect> = [(PRIMARY_DISPLAY.to_string(), (0, 0, w, h))]
                 .into_iter()
                 .collect();
-            if let Some((_, agent_rect, _)) = agent_plan {
-                after.insert(AGENT_DISPLAY_ID.to_string(), agent_rect);
+            if let Some(plan) = agent_plan {
+                after.insert(AGENT_DISPLAY_ID.to_string(), plan.rect);
             }
             self.follow_display_moves(&windows, &before, &after)?;
         }
@@ -2342,19 +2491,24 @@ mod tests {
     /// single-display resize, dual-display `#display2` layout (keeping `screen_1` for `display2`
     /// and `screen_2` for `__agent__`), secondary retirement, and clean disablement.
     #[test]
+    #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
     fn agent_screen_lifecycle_on_xvfb_97() {
-        const XVFB_BIN: &str = "/home/backer/.local/share/selkies-venv/libexec/selkies/Xvfb";
         if crate::http::testing::rerun_alone(
             "display::x11::tests::agent_screen_lifecycle_on_xvfb_97",
         ) {
             return;
         }
-        if !std::path::Path::new(XVFB_BIN).is_file()
-            || std::os::unix::net::UnixStream::connect("/tmp/.X11-unix/X97").is_ok()
-        {
-            eprintln!("Xvfb binary missing or :97 live; skipping isolated :97 RandR test");
-            return;
-        }
+        let xvfb_bin = std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|p| p.join("Xvfb"))
+                    .find(|p| p.is_file())
+            })
+            .expect("Xvfb binary on PATH");
+        assert!(
+            std::os::unix::net::UnixStream::connect("/tmp/.X11-unix/X97").is_err(),
+            "display :97 is already live"
+        );
         let _ = std::fs::remove_file("/tmp/.X11-unix/X97");
         let _ = std::fs::remove_file("/tmp/.X97-lock");
         struct XvfbGuard(std::process::Child);
@@ -2377,7 +2531,7 @@ mod tests {
                 let _ = std::fs::remove_file("/tmp/.X97-lock");
             }
         }
-        let child = std::process::Command::new(XVFB_BIN)
+        let child = std::process::Command::new(&xvfb_bin)
             .args([":97", "-screen", "0", "8192x4096x24", "-nolisten", "tcp"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2499,6 +2653,31 @@ mod tests {
                 x.output_crtc_rect(screen_2, st.res.config_timestamp)?,
                 Some((2888, 908, 1920, 1080))
             );
+            // Pointer barriers must confine relative motion to user displays (no leak into
+            // dead zone or agent screen).
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            x.conn
+                .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1580, 880)?;
+            x.sync()?;
+            for _ in 0..30 {
+                x.conn.xtest_fake_input(
+                    x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                    1,
+                    x11rb::CURRENT_TIME,
+                    x.root,
+                    5,
+                    5,
+                    0,
+                )?;
+            }
+            x.sync()?;
+            let qp = x.conn.query_pointer(x.root)?.reply()?;
+            assert!(
+                qp.root_x < 1600 && qp.root_y < 900,
+                "pointer escaped user display to ({}, {})",
+                qp.root_x,
+                qp.root_y
+            );
             Ok(())
         })
         .expect("verify screen_1 and screen_2 coexistence");
@@ -2529,5 +2708,33 @@ mod tests {
             with_x11(|x| x.root_size()).expect("root restored"),
             (1600, 900)
         );
+        with_x11(|x| {
+            assert!(x.pointer_barriers.is_empty());
+            // Operator-plugged screen_2 without _SELKIES_AGENT_SCREEN must not be unplugged.
+            let st = x.connected_output_state()?;
+            let ts = st.res.config_timestamp;
+            let all = x.all_pluggable_outputs(&st.res, st.out_id)?;
+            if let Some(screen_2) = select_agent_output(&all) {
+                let mut pool = st.pool;
+                x.size_screen_if_changed(2880, 900)?;
+                x.realize_output_at(
+                    &mut pool,
+                    screen_2,
+                    ts,
+                    (1600, 0, 1280, 720),
+                    None,
+                    &[st.oi.crtc],
+                    true,
+                )?;
+                assert_eq!(x.configure_agent_screen(None)?, None);
+                assert_eq!(
+                    x.output_crtc_rect(screen_2, ts)?,
+                    Some((1600, 0, 1280, 720)),
+                    "operator's screen_2 must stay alive when _SELKIES_AGENT_SCREEN is absent"
+                );
+            }
+            Ok(())
+        })
+        .expect("verify operator screen_2 preservation");
     }
 }

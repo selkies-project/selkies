@@ -366,12 +366,13 @@ pub fn layout_point(x: i32, y: i32, display_id: &str, layouts: &Layouts) -> Opti
     } else {
         display_id
     };
-    let (ox, oy) = match layouts.get(lookup) {
-        Some(r) => (r.x, r.y),
+    let (ox, oy, clamped_x, clamped_y) = match layouts.get(lookup) {
+        Some(r) if r.w > 0 && r.h > 0 => (r.x, r.y, x.clamp(0, r.w - 1), y.clamp(0, r.h - 1)),
+        Some(r) => (r.x, r.y, x, y),
         None if !layouts.is_empty() && lookup != crate::core::PRIMARY_DISPLAY => return None,
-        None => (0, 0),
+        None => (0, 0, x, y),
     };
-    Some((x.saturating_add(ox), y.saturating_add(oy)))
+    Some((clamped_x.saturating_add(ox), clamped_y.saturating_add(oy)))
 }
 
 #[cfg(test)]
@@ -393,6 +394,18 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn layout_point_clamps_absolute_positions_within_display_bounds() {
+        let l = layouts(&[
+            ("primary", 0, 0, 1920, 1080),
+            ("display2", 1920, 0, 1280, 720),
+        ]);
+        assert_eq!(layout_point(-10, -5, "primary", &l), Some((0, 0)));
+        assert_eq!(layout_point(2050, 1210, "primary", &l), Some((1919, 1079)));
+        assert_eq!(layout_point(1500, 900, "display2", &l), Some((3199, 719)));
+        assert_eq!(layout_point(10, 20, "missing", &l), None);
     }
 
     /// A caret is told in the pixels of the display it lies on, and its absence as `none`.

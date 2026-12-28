@@ -292,7 +292,16 @@ pub async fn retire_displays() {
 }
 
 /// No dedicated agent screen output on Windows.
-pub async fn setup_agent_screen() {}
+pub async fn setup_agent_screen() {
+    if let Some(s) = crate::settings::try_settings()
+        && !s.agent_screen().trim().is_empty()
+    {
+        tracing::warn!(
+            target: "display",
+            "agent_screen has no effect here: currently supported only on local X11 sessions."
+        );
+    }
+}
 
 /// No X11 primary CRTC on Windows.
 pub async fn primary_crtc_size() -> Option<(i32, i32)> {

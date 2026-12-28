@@ -677,13 +677,13 @@ impl WebRtcService {
         }
     }
 
-    /// Active local-X11 `--agent-screen` dimensions, `None` on Wayland, host monitors, remote
-    /// machines, or when disabled.
-    pub(crate) fn agent_screen_dims(&self) -> Option<(i32, i32)> {
+    /// Active realized local-X11 `--agent-screen` dimensions, `None` on Wayland, host monitors,
+    /// remote machines, or when no agent screen is realized.
+    pub(crate) fn agent_screen_rect(&self) -> Option<(i32, i32)> {
         if self.wayland() || self.deps.display.host_monitors() || self.deps.display.remote() {
             return None;
         }
-        crate::display::parse_agent_screen_dims(settings().agent_screen())
+        crate::display::agent_screen_rect().map(|r| (r.w, r.h))
     }
 
     /// Give the display the size an administrator set, and the pipeline what came of it.
@@ -700,7 +700,7 @@ impl WebRtcService {
             if !self.deps.display.host_monitors() {
                 self.st.lock().manual_dims = Some(realized);
             }
-            let region = self.agent_screen_dims().map(|_| (0, 0));
+            let region = self.agent_screen_rect().map(|_| (0, 0));
             pipeline.set_geometry(realized.0, realized.1, region);
         }
     }
@@ -1354,7 +1354,7 @@ impl WebRtcService {
             }
         }
         self.await_primary_size(&pipeline).await;
-        if let Some(agent) = self.agent_screen_dims()
+        if let Some(agent) = self.agent_screen_rect()
             && pipeline.geometry().2.is_none()
         {
             let manual = self.st.lock().manual_dims;

@@ -71,14 +71,23 @@ pub const AGENT_SCREEN_MAX_ROOT: i32 = 16_384;
 /// Synthetic display id representing the reserved agent output in `window_moves`.
 pub const AGENT_DISPLAY_ID: &str = "__agent__";
 
-/// Parse `--agent-screen` (`WxH`, rounded down to even via [`parse_resize_dims`]); `None` when
-/// empty, disabled, or malformed.
+/// Parse `--agent-screen` (`WxH`, rounded down to even, capped at [`AGENT_SCREEN_MAX_ROOT`]);
+/// `None` when empty, disabled, or malformed.
 pub fn parse_agent_screen_dims(raw: &str) -> Option<(i32, i32)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    parse_resize_dims(&trimmed.to_ascii_lowercase())
+    let lower = trimmed.to_ascii_lowercase();
+    let (w, h) = lower.split_once('x')?;
+    let w: i64 = w.trim().parse().ok()?;
+    let h: i64 = h.trim().parse().ok()?;
+    let max_root = i64::from(AGENT_SCREEN_MAX_ROOT);
+    let (w, h) = (w.min(max_root) & !1, h.min(max_root) & !1);
+    if w < 2 || h < 2 {
+        return None;
+    }
+    Some((w as i32, h as i32))
 }
 
 /// Validate a raw `_SELKIES_AGENT_SCREEN` `CARDINAL[4]` property `[x, y, w, h]` against the
@@ -137,20 +146,88 @@ pub fn compute_agent_screen_placement(
     let ay = user_h + AGENT_SCREEN_DEAD_ZONE;
     let max_root_w = AGENT_SCREEN_MAX_ROOT & !7;
     let max_root_h = AGENT_SCREEN_MAX_ROOT;
-    if ax >= max_root_w - 1 || ay >= max_root_h - 1 {
+    let root_w = (ax + aw + 7) & !7;
+    let root_h = ay + ah;
+    if root_w > max_root_w || root_h > max_root_h {
         return None;
     }
-    let real_aw = aw.min(max_root_w - ax) & !1;
-    let real_ah = ah.min(max_root_h - ay) & !1;
-    if real_aw < 2 || real_ah < 2 {
-        return None;
+    Some(((ax, ay, aw, ah), (root_w, root_h)))
+}
+
+/// Subtract `cover` intervals `[start, end)` from `[a, b)`, returning remaining non-empty spans.
+fn subtract_spans(a: i32, b: i32, covers: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut spans = vec![(a, b)];
+    for &(ca, cb) in covers {
+        if cb <= ca {
+            continue;
+        }
+        let mut next = Vec::with_capacity(spans.len());
+        for (sa, sb) in spans {
+            if cb <= sa || ca >= sb {
+                next.push((sa, sb));
+            } else {
+                if sa < ca {
+                    next.push((sa, ca));
+                }
+                if cb < sb {
+                    next.push((cb, sb));
+                }
+            }
+        }
+        spans = next;
     }
-    let root_w = (((ax + real_aw) + 7) & !7).min(max_root_w);
-    let root_h = (ay + real_ah).min(max_root_h);
-    if ax + real_aw > root_w || ay + real_ah > root_h {
-        return None;
+    spans
+}
+
+/// Outer-edge XFixes pointer barriers `(x1, y1, x2, y2, dir_mask)` confining the pointer to
+/// `user_rects` without blocking movement across shared internal edges between user displays.
+///
+/// `dir_mask` bits match XFixes `BarrierDirections` (permitted crossing directions): `1` = `+X`
+/// (left outer edge, blocks `-X`), `2` = `+Y` (top outer edge, blocks `-Y`), `4` = `-X` (right
+/// outer edge, blocks `+X`), `8` = `-Y` (bottom outer edge, blocks `+Y`).
+pub fn outer_edge_barriers(user_rects: &[Rect]) -> Vec<(i32, i32, i32, i32, u8)> {
+    let mut barriers = Vec::new();
+    for (i, &(rx, ry, rw, rh)) in user_rects.iter().enumerate() {
+        if rw <= 0 || rh <= 0 {
+            continue;
+        }
+        let (rx2, ry2) = (rx + rw, ry + rh);
+        let mut left_cov = Vec::new();
+        let mut right_cov = Vec::new();
+        let mut top_cov = Vec::new();
+        let mut bottom_cov = Vec::new();
+        for (j, &(ox, oy, ow, oh)) in user_rects.iter().enumerate() {
+            if i == j || ow <= 0 || oh <= 0 {
+                continue;
+            }
+            let (ox2, oy2) = (ox + ow, oy + oh);
+            if ox <= rx && ox2 >= rx {
+                left_cov.push((oy, oy2));
+            }
+            if ox <= rx2 && ox2 >= rx2 {
+                right_cov.push((oy, oy2));
+            }
+            if oy <= ry && oy2 >= ry {
+                top_cov.push((ox, ox2));
+            }
+            if oy <= ry2 && oy2 >= ry2 {
+                bottom_cov.push((ox, ox2));
+            }
+        }
+        for (y1, y2) in subtract_spans(ry, ry2, &left_cov) {
+            barriers.push((rx, y1, rx, y2, 1));
+        }
+        for (y1, y2) in subtract_spans(ry, ry2, &right_cov) {
+            barriers.push((rx2, y1, rx2, y2, 4));
+        }
+        for (x1, x2) in subtract_spans(rx, rx2, &top_cov) {
+            barriers.push((x1, ry, x2, ry, 2));
+        }
+        for (x1, x2) in subtract_spans(rx, rx2, &bottom_cov) {
+            barriers.push((x1, ry2, x2, ry2, 8));
+        }
     }
-    Some(((ax, ay, real_aw, real_ah), (root_w, root_h)))
+    barriers
 }
 
 /// Recover the primary display's bounding size from a full X11 `root` size when `agent` is active
@@ -1035,7 +1112,11 @@ mod tests {
         assert_eq!(parse_agent_screen_dims("off"), None);
         assert_eq!(parse_agent_screen_dims("0x1080"), None);
         assert_eq!(parse_agent_screen_dims("1x1"), None);
-        assert_eq!(parse_agent_screen_dims("99999x99999"), Some((7680, 4320)));
+        assert_eq!(parse_agent_screen_dims("10000x6000"), Some((10000, 6000)));
+        assert_eq!(
+            parse_agent_screen_dims("99999x99999"),
+            Some((AGENT_SCREEN_MAX_ROOT, AGENT_SCREEN_MAX_ROOT))
+        );
     }
 
     #[test]
@@ -1115,15 +1196,43 @@ mod tests {
             Some(((1374, 776, 1920, 1080), (3296, 1856)))
         );
         // Clamped within 16384x16384 ceiling.
-        let ((ax, ay, aw, ah), (rw, rh)) =
-            compute_agent_screen_placement(15000, 15500, 1920, 1080).expect("clamped placement");
-        assert_eq!((ax, ay), (15008, 15508));
-        assert!(ax + aw <= rw && rw <= AGENT_SCREEN_MAX_ROOT && rw % 8 == 0);
-        assert!(ay + ah <= rh && rh <= AGENT_SCREEN_MAX_ROOT);
+        assert_eq!(
+            compute_agent_screen_placement(15000, 15500, 1920, 1080),
+            None
+        );
+        assert_eq!(compute_agent_screen_placement(15000, 400, 1920, 1080), None);
         assert_eq!(
             compute_agent_screen_placement(16380, 1080, 1920, 1080),
             None
         );
+    }
+
+    #[test]
+    fn outer_edge_barriers_exclude_shared_internal_edges() {
+        let single = outer_edge_barriers(&[(0, 0, 1920, 1080)]);
+        assert_eq!(
+            single,
+            vec![
+                (0, 0, 0, 1080, 1),
+                (1920, 0, 1920, 1080, 4),
+                (0, 0, 1920, 0, 2),
+                (0, 1080, 1920, 1080, 8),
+            ]
+        );
+        let dual = outer_edge_barriers(&[(0, 0, 1920, 1080), (1920, 0, 1280, 720)]);
+        // Shared edge at x=1920, y=0..720 is excluded; only y=720..1080 remains on primary right.
+        assert!(dual.contains(&(1920, 720, 1920, 1080, 4)));
+        assert!(
+            !dual
+                .iter()
+                .any(|&(x1, y1, x2, _, d)| x1 == 1920 && x2 == 1920 && y1 == 0 && d == 4)
+        );
+        assert!(
+            !dual
+                .iter()
+                .any(|&(x1, y1, x2, _, d)| x1 == 1920 && x2 == 1920 && y1 == 0 && d == 1)
+        );
+        assert!(dual.contains(&(3200, 0, 3200, 720, 4)));
     }
 
     #[test]

@@ -128,7 +128,8 @@ impl Refusal {
 /// within it. It names storm keys, travels as one field of the space-separated SESSION_START
 /// line, and becomes an argument of the display tools.
 pub fn valid_display_id(id: &str) -> bool {
-    (1..=32).contains(&id.len())
+    id != "__agent__"
+        && (1..=32).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')

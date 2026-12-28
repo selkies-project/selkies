@@ -2943,19 +2943,19 @@ impl WsService {
         self.x11_primary_bounds().await
     }
 
-    /// Active local-X11 `--agent-screen` dimensions, `None` on Wayland, host monitors, remote
-    /// machines, or when disabled.
-    fn agent_screen_dims(&self) -> Option<(i32, i32)> {
+    /// Active realized local-X11 `--agent-screen` dimensions, `None` on Wayland, host monitors,
+    /// remote machines, or when no agent screen is realized.
+    fn agent_screen_rect(&self) -> Option<(i32, i32)> {
         if Self::is_wayland() || self.deps.display.host_monitors() || self.deps.display.remote() {
             return None;
         }
-        crate::display::parse_agent_screen_dims(settings().agent_screen())
+        crate::display::agent_screen_rect().map(|r| (r.w, r.h))
     }
 
     /// Primary display's own `(w, h)` on X11, cropped of any diagonal `--agent-screen` extension
     /// so single-display captures never adopt the union root framebuffer.
     async fn x11_primary_bounds(&self) -> Option<(i32, i32)> {
-        let agent = self.agent_screen_dims();
+        let agent = self.agent_screen_rect();
         if agent.is_some()
             && let Some((pw, ph)) = crate::display::primary_crtc_size().await
             && pw > 0
@@ -5807,16 +5807,13 @@ impl WsService {
             .display
             .read_realized_root((*total_w, *total_h))
             .await;
-        let agent = self.agent_screen_dims();
-        if (rw, rh) == (*total_w, *total_h) || (agent.is_some() && rw >= *total_w && rh >= *total_h)
+        let agent = self.agent_screen_rect();
+        let (clamp_w, clamp_h) = crate::display::crop_root_for_agent_screen((rw, rh), agent);
+        if (clamp_w, clamp_h) == (*total_w, *total_h)
+            || (agent.is_some() && clamp_w >= *total_w && clamp_h >= *total_h)
         {
             return;
         }
-        let (clamp_w, clamp_h) = if agent.is_some() {
-            crate::display::crop_root_for_agent_screen((rw, rh), agent)
-        } else {
-            (rw, rh)
-        };
         warn!(target: "ws", "Realized screen size {rw}x{rh} differs from target {total_w}x{total_h}; clamping display layouts to {clamp_w}x{clamp_h}.");
         let offsets = layouts.clone();
         let fit = reconcile_realized_layout(layouts, clamp_w, clamp_h);
@@ -6814,10 +6811,15 @@ mod agent_screen_tests {
         }
         let rig = Rig::new();
         settings_mut().set_str("agent_screen", "1920x1080".into());
+        #[cfg(target_os = "linux")]
+        crate::display::set_agent_screen_rect(Some((1928, 1088, 1920, 1080)));
         // Simulate an X11 root of 3848x2168 (primary 1920x1080 + +8+8 gap + agent 1920x1080).
         *rig.display.root.lock() = Some((3848, 2168));
 
-        assert!(rig.service.ensure_viewer_capture().await);
+        let ok = rig.service.ensure_viewer_capture().await;
+        #[cfg(target_os = "linux")]
+        crate::display::set_agent_screen_rect(None);
+        assert!(ok);
         let primary_layout = rig
             .service
             .st

@@ -217,7 +217,7 @@ impl WebRtcService {
         }
         // A monitor is captured whole, whatever size it took, and so is another machine's screen,
         // whose capture follows it.
-        let agent_screen_on = self.agent_screen_dims().is_some();
+        let agent_screen_on = self.agent_screen_rect().is_some();
         let (stream_w, stream_h) = if self.deps.display.host_monitors() {
             let (width, height, _) = pipeline.geometry();
             pipeline.set_geometry(realized_w, realized_h, None);
@@ -457,7 +457,7 @@ impl WebRtcService {
                     }
                     match self.deps.display.root_size().await {
                         Some(root) => {
-                            let agent = self.agent_screen_dims();
+                            let agent = self.agent_screen_rect();
                             (w, h) = if agent.is_some() {
                                 crate::display::primary_crtc_size()
                                     .await
@@ -664,7 +664,7 @@ impl WebRtcService {
             None => {
                 error!(target: "webrtc", "resize_display('{p_w}x{p_h}') reported failure");
                 self.st.lock().last_resize_success = false;
-                if self.agent_screen_dims().is_some() {
+                if self.agent_screen_rect().is_some() {
                     pipeline.update_capture_region(0, 0, p_w, p_h).await;
                     pipeline.set_geometry(p_w, p_h, Some((0, 0)));
                 } else {
@@ -1064,6 +1064,8 @@ mod tests {
         }
         settings_installed();
         settings_mut().set_str("agent_screen", "1920x1080".into());
+        #[cfg(target_os = "linux")]
+        crate::display::set_agent_screen_rect(Some((1608, 908, 1920, 1080)));
 
         let calls = Arc::new(Mutex::new(Vec::new()));
         let plane = Arc::new(AgentRootPlane {
@@ -1139,6 +1141,8 @@ mod tests {
         plane.fail_resize.store(false, Ordering::Relaxed);
         service.st.lock().manual_dims = Some((1600, 900));
         service.take_manual_size(&p).await;
+        #[cfg(target_os = "linux")]
+        crate::display::set_agent_screen_rect(None);
         assert_eq!(p.geometry(), (1600, 900, Some((0, 0))));
     }
 }

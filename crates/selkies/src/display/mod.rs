@@ -116,8 +116,8 @@ pub use geometry::{
     RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
     compute_agent_screen_placement, crop_root_for_agent_screen, cursor_size_for_dpi, dpi_fixed,
     extended_layout, fit_res, is_duplicate_layout, layout_extent, layouts_literal,
-    output_layout_stage, parse_agent_screen_dims, parse_resize_dims, reconcile_realized_layout,
-    select_agent_output, validate_agent_screen_prop, window_moves,
+    outer_edge_barriers, output_layout_stage, parse_agent_screen_dims, parse_resize_dims,
+    reconcile_realized_layout, select_agent_output, validate_agent_screen_prop, window_moves,
 };
 pub use monitors::{
     MultiMonitorWindowManager, announce_monitor_change, apply_monitor_layout,
@@ -201,11 +201,14 @@ pub fn admit_display<'a>(
     present: impl Iterator<Item = &'a String>,
     limit: usize,
 ) -> Result<(), String> {
+    let effective_limit = limit
+        .saturating_sub(usize::from(agent_screen_rect().is_some()))
+        .max(1);
     let others: BTreeSet<&String> = present
         .filter(|id| *id != crate::core::PRIMARY_DISPLAY && *id != asked)
         .collect();
-    if others.len() + 2 > limit {
-        return Err(display_refusal(limit));
+    if others.len() + 2 > effective_limit {
+        return Err(display_refusal(effective_limit));
     }
     Ok(())
 }
@@ -260,7 +263,7 @@ pub fn agent_screen_rect() -> Option<pixelflux::wm::Rect> {
 }
 
 /// Update the in-process active agent screen rectangle.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub(crate) fn set_agent_screen_rect(rect: Option<Rect>) {
     *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner()) =
         rect.map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
