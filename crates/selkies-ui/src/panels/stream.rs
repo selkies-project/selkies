@@ -354,9 +354,14 @@ pub(super) fn audio(make: &Make<'_>) -> Vec<Node> {
         }
         quality.extend(make.slider("audio_bitrate", "sections.audio.bitrateLabel"));
         let buffer = make.slider("audio_target_buffer_ms", "sections.audio.bufferSizeLabel");
+        let risky = buffer.is_some() && make.s.buffer_is_risky();
         quality.extend(
             buffer.map(|node| node.with_hint(make.t.t("sections.audio.bufferSizeDetails"))),
         );
+        if risky {
+            let says = make.t.t("client.bufferRisk");
+            quality.push(Node::text("audio_buffer:says", says, Prose::Body));
+        }
     }
     let mut out: Vec<Node> = make
         .card("quality", "settingsSections.quality", quality)

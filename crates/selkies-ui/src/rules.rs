@@ -466,6 +466,11 @@ impl UiState {
         (stops, shared.unwrap_or(own))
     }
 
+    /// Whether the sound's buffer is so small that a computer has to give the sound precedence.
+    pub fn buffer_is_risky(&self) -> bool {
+        self.picks_sound() && self.buffer().1 <= 5.0
+    }
+
     /// The sizes of the sound's buffer, or the stops of another slider.
     fn places(&self, key: &str) -> Vec<f64> {
         if key == BUFFER {

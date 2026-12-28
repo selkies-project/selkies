@@ -533,6 +533,7 @@ fn the_buffer_of_the_sound_has_the_sizes_there_are_packets_for() {
     let (buffer, name) = ("set:audio_target_buffer_ms", "audio_target_buffer_ms");
     let mut ui = with_sound(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
     assert_eq!(figure(&ui, buffer), "10 ms");
+    assert!(ui.scene().find("audio_buffer:says").is_none());
     let _ = ui.handle_input(&UiInput::FocusOn {
         id: buffer.to_owned(),
     });
@@ -553,6 +554,8 @@ fn the_buffer_of_the_sound_has_the_sizes_there_are_packets_for() {
     let _ = ui.state.set(name, json!("10"));
     ui.rebuild();
     assert_eq!(figure(&ui, buffer), "5 ms");
+    // What so small a buffer may do is said beside it.
+    assert!(ui.scene().find("audio_buffer:says").is_some());
 }
 
 #[test]
