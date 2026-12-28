@@ -72,7 +72,8 @@ const ADMIT_POLL: Duration = Duration::from_millis(1);
 const TCPI_BYTES_ACKED: usize = 120;
 const TCPI_SND_WND: usize = 228;
 
-/// A token bucket in bytes with a quarter-second burst allowance, at the rate its link holds
+/// A token bucket in bytes with a quarter-second burst allowance, or one [`GRAIN`] where that is
+/// more (below 262 kbit/s, where nothing would ever be let through), at the rate its link holds
 /// now. Takes are FIFO (the one drainer of a link takes them in queue order), so concurrent
 /// connections interleave in arrival order instead of racing for the balance.
 struct Bucket {
@@ -82,9 +83,14 @@ struct Bucket {
     at: Instant,
 }
 
+/// The bytes a bucket holds at `rate` bytes a second.
+fn burst(rate: f64) -> f64 {
+    (rate * 0.25).max(GRAIN as f64)
+}
+
 impl Bucket {
     fn new(rate: Arc<AtomicU64>) -> Bucket {
-        let tokens = rate.load(Ordering::Relaxed) as f64 * 0.25;
+        let tokens = burst(rate.load(Ordering::Relaxed) as f64);
         Bucket {
             rate,
             tokens,
@@ -101,7 +107,7 @@ impl Bucket {
         let now = Instant::now();
         let rate = self.rate();
         self.tokens =
-            (self.tokens + now.duration_since(self.at).as_secs_f64() * rate).min(rate * 0.25);
+            (self.tokens + now.duration_since(self.at).as_secs_f64() * rate).min(burst(rate));
         self.at = now;
     }
 
@@ -112,7 +118,7 @@ impl Bucket {
         loop {
             self.top_up();
             let rate = self.rate();
-            if self.tokens >= n || (self.tokens > 0.0 && n <= rate * 0.25) {
+            if self.tokens >= n || (self.tokens > 0.0 && n <= burst(rate)) {
                 self.tokens -= n;
                 if self.tokens < 0.0 {
                     tokio::time::sleep(Duration::from_secs_f64(-self.tokens / rate)).await;
@@ -609,6 +615,22 @@ mod tests {
         assert!(
             got >= 40,
             "{got} of 50 bytes crossed beside the stalled connection"
+        );
+    }
+
+    /// A slow link's quarter second is less than one piece, which it lets through all the same.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_link_of_200_kbit_carries_a_grain() {
+        let mut bucket = Bucket::new(Arc::new(AtomicU64::new(200_000 / 8)));
+        let carried = async {
+            for _ in 0..2 {
+                bucket.take(GRAIN).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), carried)
+                .await
+                .is_ok()
         );
     }
 
