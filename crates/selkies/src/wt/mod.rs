@@ -26,6 +26,7 @@
 
 pub mod cert;
 pub mod congestion;
+mod handshakes;
 pub mod line;
 pub mod link;
 pub mod session;
@@ -45,7 +46,6 @@ use log::{debug, info, warn};
 use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicServerConfig;
 use serde_json::json;
-use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::files::RequestAuth;
@@ -57,17 +57,15 @@ use crate::ws::WsService;
 use crate::ws::handler::{Handshake, run_link};
 use crate::wt::cert::Certificates;
 use crate::wt::congestion::{Path, WindowFactory};
+use crate::wt::handshakes::{Answer, Handshakes, Place};
 use crate::wt::link::AUDIO_WAITING;
 use crate::wt::session::{NO_ERROR, Request};
 use crate::wt::ticket::{Claim, Tickets};
 
 /// The ALPN of HTTP/3.
 const ALPN: &[u8] = b"h3";
-/// The connections that may be short of a session at once, and how long each has to become one.
-const HANDSHAKES_MAX: usize = 128;
+/// How long a connection has to become a session. How many may be short of one is [`Handshakes`]'.
 const HANDSHAKE_TIME: Duration = Duration::from_secs(5);
-/// From this many on, a peer proves its address (a QUIC Retry) before it costs a handshake.
-const HANDSHAKES_UNPROVEN: usize = 32;
 /// The streams a page may have open: beside HTTP/3's three its webcam's, and beside the CONNECT
 /// its control stream.
 const PAGE_UNI_STREAMS: u32 = 8;
@@ -313,7 +311,7 @@ impl WebTransport {
             served.push(addr.to_string());
         }
         let port = addrs.first().ok_or(ServeError::Nowhere)?.port();
-        let handshakes = Arc::new(Semaphore::new(HANDSHAKES_MAX));
+        let handshakes = Arc::new(Handshakes::default());
         let tasks = endpoints
             .iter()
             .map(|endpoint| {
@@ -352,7 +350,7 @@ impl WebTransport {
         self: Arc<Self>,
         connecting: quinn::Connecting,
         path: Arc<Path>,
-        handshake: tokio::sync::OwnedSemaphorePermit,
+        handshake: Place,
     ) {
         let remote = connecting.remote_address();
         let opened = tokio::time::timeout(HANDSHAKE_TIME, async {
@@ -453,32 +451,32 @@ fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     Ok(UdpSocket::from(fd))
 }
 
-/// Take connections off `endpoint`, each with a window and a path of its own. Past
-/// [`HANDSHAKES_MAX`] without a session a new one is dropped unanswered.
+/// Take connections off `endpoint`, each with a window and a path of its own. One that finds no
+/// place among the [`Handshakes`] is dropped unanswered.
 async fn accept(
     wt: Arc<WebTransport>,
     endpoint: quinn::Endpoint,
     config: quinn::ServerConfig,
-    handshakes: Arc<Semaphore>,
+    handshakes: Arc<Handshakes>,
 ) {
     while let Some(incoming) = endpoint.accept().await {
-        let waiting = HANDSHAKES_MAX - handshakes.available_permits();
-        if waiting >= HANDSHAKES_UNPROVEN
-            && incoming.may_retry()
-            && !incoming.remote_address_validated()
-        {
-            let _ = incoming.retry();
-            continue;
-        }
-        let Ok(permit) = handshakes.clone().try_acquire_owned() else {
-            incoming.ignore();
-            continue;
+        let from = incoming.remote_address().ip();
+        let place = match handshakes.ask(from, incoming.remote_address_validated()) {
+            Answer::Place(place) => place,
+            Answer::Prove => {
+                let _ = incoming.retry();
+                continue;
+            }
+            Answer::Full => {
+                incoming.ignore();
+                continue;
+            }
         };
         let path = Arc::new(Path::default());
         let mut config = config.clone();
         config.transport_config(Arc::new(transport(path.clone())));
         if let Ok(connecting) = incoming.accept_with(Arc::new(config)) {
-            tokio::spawn(wt.clone().connection(connecting, path, permit));
+            tokio::spawn(wt.clone().connection(connecting, path, place));
         }
     }
 }

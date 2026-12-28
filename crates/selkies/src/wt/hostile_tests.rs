@@ -25,6 +25,7 @@ use crate::ws::host::TokenEntry;
 use crate::ws::server::Timings;
 use crate::ws::testkit::Rig;
 use crate::wt::frame::{HEADER, Kind, header};
+use crate::wt::handshakes::{PLACES_OF_ONE, UNPROVEN_OF_ONE};
 use crate::wt::repair::OPCODE_SHARD;
 
 /// Write to `send` until the peer takes no more for a while: what it took.
@@ -184,7 +185,7 @@ async fn a_first_datagram_is_answered_with_three_times_its_size_at_most() {
 async fn many_open_handshakes_have_the_next_prove_its_address() {
     let served = served();
     let mut held = Vec::new();
-    for _ in 0..HANDSHAKES_UNPROVEN {
+    for _ in 0..UNPROVEN_OF_ONE {
         held.push(first_datagram(&served).await);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -194,6 +195,22 @@ async fn many_open_handshakes_have_the_next_prove_its_address() {
     assert!(back > 0 && back < 400, "{back} bytes, more than a Retry");
     let page = timeout(Duration::from_secs(4), served.page(Role::Controller, "")).await;
     assert!(page.is_ok(), "a page still gets its session");
+}
+
+/// One address fills its share with connections that ask for nothing: the next is not answered, and
+/// a page is once one of them ended.
+#[tokio::test]
+async fn an_address_past_its_share_waits_for_a_place_of_its_own() {
+    let served = served();
+    let offer = served.offered(Role::Viewer, "").await;
+    let open = || served.quic(&offer, served.addr, transport());
+    let mut held = futures::future::join_all((0..PLACES_OF_ONE).map(|_| open())).await;
+    let next = timeout(Duration::from_millis(500), open()).await;
+    assert!(next.is_err(), "one more than its share");
+    let (_endpoint, conn) = held.pop().unwrap();
+    conn.close(0u32.into(), b"");
+    let page = timeout(Duration::from_secs(3), served.page(Role::Controller, "")).await;
+    assert!(page.is_ok(), "a place given back is not taken again");
 }
 
 /// Nothing is taken from a connection before its handshake, where it could be replayed.
