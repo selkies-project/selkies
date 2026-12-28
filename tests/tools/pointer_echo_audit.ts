@@ -8,7 +8,9 @@
  * Where trackpad mode draws the cursor, on a virtual clock. The page asks the
  * server to echo the pointer, draws the cursor at the echo moved on by the
  * deltas it sent past the message the echo includes, and has the cursor
- * composited into the video instead when no echo comes.
+ * composited into the video instead when no echo comes. Outside that mode it
+ * is drawn where another machine says that its own pointer went, until the page
+ * moves the pointer again.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -58,6 +60,8 @@ function advance(ms: number): void {
 // --- a page whose stream fills a 1280x720 element, one stream pixel per CSS pixel
 const element: StandIn<HTMLElement> = {
     style: { setProperty() {} },
+    addEventListener() {},
+    removeEventListener() {},
     classList: { contains: () => false },
     contains: (node) => node === element,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
@@ -76,9 +80,15 @@ Object.assign(globalThis, {
 });
 Object.assign(globalThis, {
     document: {
-        createElement: () => ({ style: {}, getContext: () => ({}) }) satisfies StandIn<HTMLCanvasElement>,
+        createElement: () => ({
+            style: {},
+            getContext: () => ({ clearRect() {}, drawImage() {} }) satisfies StandIn<CanvasRenderingContext2D>,
+        }) satisfies StandIn<HTMLCanvasElement>,
         body: { appendChild() {} },
+        addEventListener() {},
+        removeEventListener() {},
         getElementById: () => null,
+        fullscreenElement: null,
         pointerLockElement: null,
         activeElement: null,
     } satisfies StandIn<Document>,
@@ -221,6 +231,57 @@ const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.str
     check('a malformed echo is ignored', same(cursorAt(input), [12, 34]), cursorAt(input));
     input.onPointerEcho('pointer,primary,12,34,1,0');
     check('and the one that names the primary hides it', cursorAt(input) === null);
+}
+
+for (const css of [true, false]) {
+    const shape = 'iVBORw0KGgo=';
+    const shown: string[] = [];
+    element.style = {
+        setProperty: (name: string, value: string) => { if (name === 'cursor') shown.push(value); },
+        getPropertyValue: () => '',
+        getPropertyPriority: () => '',
+        removeProperty: () => '',
+    };
+    const input = new Input(standIn<HTMLElement>(element), () => {});
+    input.inputAttached = true;
+    input.use_browser_cursors = css;
+    input._cursorBase64Data = shape;
+    input._cursorImageBitmap = standIn<ImageBitmap>({ width: 16, height: 16 });
+    const own = `with ${css ? 'a CSS cursor' : 'the canvas'}`;
+    const move = (x: number, y: number): void =>
+        input._mouseButtonMovement(standIn<MouseEvent>({ type: 'mousemove', clientX: x, clientY: y, target: element }));
+    const taken = (): boolean => css ? cursorAt(input) === null && String(shown.at(-1)).includes(shape)
+        : same(cursorAt(input), [5, 6]);
+
+    input.onMachinePointer('machine_pointer,300,200');
+    check(`${own}, the pointer is drawn where the machine moved it`, same(cursorAt(input), [300, 200]), cursorAt(input));
+    check('and the one of the page is not shown beside it', shown.at(-1) === 'none', shown.at(-1));
+    input.onMachinePointer('machine_pointer,310,210');
+    check('and follows it', same(cursorAt(input), [310, 210]), cursorAt(input));
+    const kept: boolean[] = [];
+    for (const kind of [!css, css]) {
+        await input.setUseBrowserCursors(kind);
+        kept.push(same(cursorAt(input), [310, 210]) && shown.at(-1) === 'none');
+    }
+    check('a change of the setting for the cursor leaves it there', kept.every(Boolean), kept);
+    input._triggerMouseWheel('down', 1);
+    input._sendPointer(['m', 310, 210, 1, 0], false);
+    check('and so do the wheel and a click at that place', same(cursorAt(input), [310, 210]), cursorAt(input));
+    move(5, 6);
+    check('until the page moves its own', taken(), `${String(cursorAt(input))} ${String(shown.at(-1)).slice(0, 40)}`);
+    input.onMachinePointer('machine_pointer,320,220');
+    input.onMachinePointer('machine_pointer,none');
+    check('or another page does', taken(), cursorAt(input));
+    input.onMachinePointer('machine_pointer,320,220');
+    input.resumePointerEcho();
+    check('or the connection is a new one', taken(), cursorAt(input));
+
+    input.detach_context();
+    input.onMachinePointer('machine_pointer,330,230');
+    check('a page that only watches draws none', cursorAt(input) === null, cursorAt(input));
+    input.attach_context();
+    check('and draws it alone once it has the input', same(cursorAt(input), [330, 230]) && shown.at(-1) === 'none',
+          `${String(cursorAt(input))} ${String(shown.at(-1)).slice(0, 40)}`);
 }
 
 process.exit(failed ? 1 : 0);

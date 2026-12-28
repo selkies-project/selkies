@@ -191,6 +191,13 @@ impl Machine {
         Some((width.into(), height.into()))
     }
 
+    /// Where something other than a page moved the machine's pointer, if that was the last move and
+    /// the machine tells of it.
+    pub fn moved_pointer(&self) -> Option<(i32, i32)> {
+        let (x, y) = self.remote()?.moved_to()?;
+        Some((x.into(), y.into()))
+    }
+
     /// Whether nothing shows the machine, or what does cannot reach it just now.
     fn away(&self) -> bool {
         let capture = self.capture.lock().upgrade();

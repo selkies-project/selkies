@@ -95,10 +95,10 @@ pub fn set_pixel_format() -> Vec<u8> {
 /// With `alpha` it may send the pointer with its transparency: one that has to fit a pointer's
 /// soft edge and shadow into a mask of shown and not shown dithers them into black dots.
 ///
-/// The pointer's position is asked for beside its image, though nothing here needs it. UltraVNC
-/// sends the image only where a client takes both. TightVNC otherwise paints a pointer that was
-/// moved at the machine itself into the framebuffer, with an empty image for the client's own, and
-/// may take one that the client moved for such a pointer a second later.
+/// The pointer's position is asked for beside its image, to hear where the machine itself moves
+/// it. UltraVNC sends the image only where a client takes both. TightVNC otherwise paints a pointer
+/// moved so into the framebuffer, with an empty image for the client's own, and may take one that
+/// the client moved for such a pointer a second later.
 ///
 /// Tight comes before ZRLE, since servers code it in less time. The levels ask for the shortest
 /// wait that leaves the picture whole, the network being anybody's: the picture is coded once more
@@ -224,6 +224,8 @@ pub struct Fence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Cursor(Cursor),
+    /// Something other than this client moved the pointer here, a pixel of the framebuffer.
+    PointerAt(u16, u16),
     /// What the server said of its clipboard.
     Clipboard(clipboard::Told),
     /// The server takes requests for a size, and `Screen` is the one to name in them.
@@ -360,7 +362,10 @@ impl Reader {
                 encoding::EXTENDED_KEYS => tell(Event::TakesKeyNumbers),
                 encoding::CURSOR => tell(Event::Cursor(cursor(from, rect)?)),
                 encoding::CURSOR_WITH_ALPHA => tell(Event::Cursor(cursor_with_alpha(from, rect)?)),
-                encoding::POINTER_POSITION => {}
+                encoding::POINTER_POSITION => {
+                    let (right, bottom) = (self.fb.width() - 1, self.fb.height() - 1);
+                    tell(Event::PointerAt(rect.x.min(right), rect.y.min(bottom)));
+                }
                 _ => {
                     self.pixels(from, rect, encoding)?;
                     area += u64::from(rect.area());
@@ -726,8 +731,8 @@ mod tests {
 
     #[test]
     fn a_pointers_position_is_read_wherever_it_is() {
-        // Nothing is drawn there, so a place outside the framebuffer is no reason to refuse it.
-        for (x, y) in [(3, 2), (0xffff, 700)] {
+        // Nothing is read there, so a place outside the framebuffer is no reason to refuse it.
+        for ((x, y), within) in [((3, 2), (3, 2)), ((0xffff, 700), (7, 5))] {
             let wire = update(
                 2,
                 &[
@@ -738,7 +743,7 @@ mod tests {
             let mut reader = reader();
             let (after, events) = read(&mut reader, &wire).unwrap();
             assert_eq!(after, [After::Update { whole: false }]);
-            assert_eq!(events, []);
+            assert_eq!(events, [Event::PointerAt(within.0, within.1)]);
             assert_eq!(reader.fb.pixels()[0], 9);
         }
     }

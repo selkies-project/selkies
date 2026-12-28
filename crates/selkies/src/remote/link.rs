@@ -25,13 +25,13 @@
 //! without numbers: a server that has another layout finds a character by its keysym alone.
 //!
 //! The pointer is told by where it is and which buttons are down, never by a distance, so the link
-//! keeps both.
+//! keeps both, and goes on from where the machine says that something else moved it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::Machine;
 use super::layout::{self, Key};
@@ -252,6 +252,15 @@ impl RemoteLink {
         }
     }
 
+    /// The pointer, where the machine moved it itself if that was the last move.
+    fn pointer(&self) -> MutexGuard<'_, Pointer> {
+        let mut pointer = self.pointer.lock();
+        if let Some((x, y)) = self.machine.moved_pointer() {
+            (pointer.x, pointer.y) = (x, y);
+        }
+        pointer
+    }
+
     /// Say where the pointer is and what it holds.
     fn point(&self, pointer: &mut Pointer) {
         let Some(remote) = self.machine.remote() else {
@@ -366,7 +375,7 @@ impl XLink for RemoteLink {
     }
 
     fn fake_motion(&self, x: i16, y: i16, relative: bool) {
-        let mut pointer = self.pointer.lock();
+        let mut pointer = self.pointer();
         let (x, y) = (i32::from(x), i32::from(y));
         (pointer.x, pointer.y) = if relative {
             (pointer.x + x, pointer.y + y)
@@ -382,7 +391,7 @@ impl XLink for RemoteLink {
             return;
         }
         let bit = 1 << (button - 1);
-        let mut pointer = self.pointer.lock();
+        let mut pointer = self.pointer();
         if down {
             pointer.buttons |= bit;
         } else {
@@ -416,9 +425,9 @@ impl XLink for RemoteLink {
 
     fn xkb_lock_group(&self, _group: u8) {}
 
-    /// Where this link put the pointer: a VNC server does not say where it is, nor what is locked.
+    /// Where the pointer was moved last. A VNC server does not say what is locked.
     fn query_pointer(&self) -> Result<(i16, i16, u16), String> {
-        let pointer = self.pointer.lock();
+        let pointer = self.pointer();
         let within = |v: i32| v.clamp(0, i32::from(i16::MAX)) as i16;
         Ok((within(pointer.x), within(pointer.y), 0))
     }

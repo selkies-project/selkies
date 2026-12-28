@@ -60,7 +60,8 @@
  * lib/input.ts, its trackpad mode's `_pointer_echo,<0|1>` among them, which
  * the server answers with `pointer,` system actions, and the `midi,` verbs of
  * lib/midi.ts; a session's
- * `caret,` system actions place the IME's composition (`onCaret`, lib/input.ts).
+ * `caret,` system actions place the IME's composition (`onCaret`, lib/input.ts), and
+ * the `machine_pointer,` ones of another machine its pointer (`onMachinePointer`, there).
  * The server sends
  * `MODE websockets`, `AUTH_SUCCESS,{json}`,
  * `ROLE_UPDATE,{json}`, `MK_ACCESS,<0|1>`, `VIDEO_STARTED`, `VIDEO_STOPPED`,
@@ -11061,6 +11062,10 @@ class WorkerWebSocket {
             else if (typeof systemMsg.action === 'string' &&
                 systemMsg.action.startsWith('pointer,') && window.webrtcInput) {
               window.webrtcInput.onPointerEcho(systemMsg.action);
+            }
+            else if (typeof systemMsg.action === 'string' &&
+                systemMsg.action.startsWith('machine_pointer,') && window.webrtcInput) {
+              window.webrtcInput.onMachinePointer(systemMsg.action);
             }
             else if (typeof systemMsg.action === 'string' &&
                 systemMsg.action.startsWith('caret,') && window.webrtcInput) {
