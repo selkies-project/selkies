@@ -11,9 +11,6 @@ This temporary bridge lets each client keep its assigned seat via standard
 XISetClientPointer without re-creating or removing MPX masters, and can be
 sunsetted once Chromium M160+ is ubiquitous:
 
-- Register a marker extension "SELKIES-CLIENTPOINTER-ORDER" (0 events/errors,
-  BadRequest dispatch) so clients can detect the capability via
-  QueryExtension without probing server behavior.
 - In ProcXIQueryDevice, serialize PickPointer(client) and its paired
   MASTER_KEYBOARD in a second pass across devices and off_devices so the
   client's assigned master keyboard is always the final XIMasterKeyboard.
@@ -25,35 +22,6 @@ sunsetted once Chromium M160+ is ubiquitous:
 Applies cleanly to xlibre-xserver-25.2.4 (and 25.2.2) after existing
 xvfb-*.patch and xlibre-*.patch.
 
-diff --git a/Xext/xinput/extinit.c b/Xext/xinput/extinit.c
-index ccb3301..a48f7b2 100644
---- a/Xext/xinput/extinit.c
-+++ b/Xext/xinput/extinit.c
-@@ -1133,6 +1133,13 @@ SEventIDispatch(xEvent *from, xEvent *to)
-  * XI is mandatory nowadays, so if we fail to init XI, we die.
-  */
- 
-+static int
-+ProcSelkiesClientPointerOrderDispatch(ClientPtr client)
-+{
-+    (void) client;
-+    return BadRequest;
-+}
-+
- void
- XInputExtensionInit(void)
- {
-@@ -1193,6 +1200,10 @@ XInputExtensionInit(void)
-         inputInfo.all_master_devices = &xi_all_master_devices;
- 
-         XIResetProperties();
-+        AddExtension("SELKIES-CLIENTPOINTER-ORDER", 0, 0,
-+                     ProcSelkiesClientPointerOrderDispatch,
-+                     ProcSelkiesClientPointerOrderDispatch,
-+                     NULL, StandardMinorOpcode);
-     }
-     else {
-         FatalError("IExtensionInit: AddExtensions failed\n");
 diff --git a/Xext/xinput/xiquerydevice.c b/Xext/xinput/xiquerydevice.c
 index 3e41f19..cfa2845 100644
 --- a/Xext/xinput/xiquerydevice.c
