@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use wayland_server::backend::ClientData;
+use wayland_server::backend::{ClientData, ClientId, GlobalId};
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
 };
 
 use super::{add_screen, list_screens, remove_screen, set_screen_layout};
-use proto::cast::zkde_screencast_stream_unstable_v1::ZkdeScreencastStreamUnstableV1;
+use proto::cast::zkde_screencast_stream_unstable_v1::{self, ZkdeScreencastStreamUnstableV1};
 use proto::cast::zkde_screencast_unstable_v1::{self, ZkdeScreencastUnstableV1};
 use proto::device::kde_output_device_mode_v2::KdeOutputDeviceModeV2;
 use proto::device::kde_output_device_registry_v2::KdeOutputDeviceRegistryV2;
@@ -86,34 +86,59 @@ enum Announce {
     Globals,
 }
 
-/// One output: its name, position, and size.
-type Output = (String, (i32, i32), (i32, i32));
+/// One output, with the global that announces it where each has its own.
+struct Output {
+    name: String,
+    pos: (i32, i32),
+    size: (i32, i32),
+    global: Option<GlobalId>,
+}
 
+/// The stand-in's state. Devices and streams carry the index of their output, so an output that
+/// is gone leaves its place empty.
 struct Kwin {
+    dh: DisplayHandle,
     announce: Announce,
-    outputs: Vec<Output>,
+    outputs: Vec<Option<Output>>,
 }
 
 impl Kwin {
-    /// Add an output, as a global of its own where devices are announced so.
-    fn plug(&mut self, dh: &DisplayHandle, name: &str, size: (i32, i32)) {
-        self.outputs.push((name.to_string(), (0, 0), size));
-        if self.announce == Announce::Globals {
-            dh.create_global::<Self, KdeOutputDeviceV2, usize>(20, self.outputs.len() - 1);
-        }
+    /// Add an output, as a global of its own where devices are announced so, and return its index.
+    fn plug(&mut self, name: &str, size: (i32, i32)) -> usize {
+        let index = self.outputs.len();
+        let global = (self.announce == Announce::Globals).then(|| {
+            self.dh
+                .create_global::<Self, KdeOutputDeviceV2, usize>(20, index)
+        });
+        self.outputs.push(Some(Output {
+            name: name.to_string(),
+            pos: (0, 0),
+            size,
+            global,
+        }));
+        index
     }
 
-    /// Send the state of the output at `index` to a device just announced.
-    fn describe(&self, dh: &DisplayHandle, client: &Client, dev: &KdeOutputDeviceV2, index: usize) {
-        let (name, (x, y), (w, h)) = &self.outputs[index];
-        dev.geometry(*x, *y, 0, 0, 0, "KDE".into(), name.clone(), 0);
+    /// Remove an output. Its global is disabled and not removed, since a client may be binding it.
+    fn unplug(&mut self, index: usize) {
+        if let Some(global) = self.outputs[index].take().and_then(|o| o.global) {
+            self.dh.disable_global::<Self>(global);
+        }
+    }
+}
+
+impl Output {
+    /// Send this output's state to a device just announced.
+    fn describe(&self, dh: &DisplayHandle, client: &Client, dev: &KdeOutputDeviceV2) {
+        let ((x, y), (w, h)) = (self.pos, self.size);
+        dev.geometry(x, y, 0, 0, 0, "KDE".into(), self.name.clone(), 0);
         dev.scale(1.0);
-        dev.name(name.clone());
+        dev.name(self.name.clone());
         let mode = client
-            .create_resource::<KdeOutputDeviceModeV2, (), Self>(dh, dev.version(), ())
+            .create_resource::<KdeOutputDeviceModeV2, (), Kwin>(dh, dev.version(), ())
             .unwrap();
         dev.mode(&mode);
-        mode.size(*w, *h);
+        mode.size(w, h);
         dev.current_mode(&mode);
         dev.enabled(1);
         dev.done();
@@ -130,7 +155,9 @@ impl GlobalDispatch<KdeOutputDeviceV2, usize> for Kwin {
         init: &mut DataInit<'_, Self>,
     ) {
         let dev = init.init(resource, *index);
-        state.describe(dh, client, &dev, *index);
+        if let Some(output) = &state.outputs[*index] {
+            output.describe(dh, client, &dev);
+        }
     }
 }
 
@@ -144,13 +171,27 @@ impl GlobalDispatch<KdeOutputDeviceRegistryV2, ()> for Kwin {
         init: &mut DataInit<'_, Self>,
     ) {
         let registry = init.init(resource, ());
-        for index in 0..state.outputs.len() {
+        let announce = |index, output: &Output| {
             let dev = client
                 .create_resource::<KdeOutputDeviceV2, usize, Self>(dh, registry.version(), index)
                 .unwrap();
             registry.output(&dev);
-            state.describe(dh, client, &dev, index);
+            output.describe(dh, client, &dev);
+            dev
+        };
+        for (index, output) in state.outputs.iter().enumerate() {
+            if let Some(output) = output {
+                announce(index, output);
+            }
         }
+        // Unplugged while the client reads the devices.
+        let leaving = Output {
+            name: "HDMI-A-1".to_string(),
+            pos: (0, 0),
+            size: (800, 600),
+            global: None,
+        };
+        announce(usize::MAX, &leaving).removed();
     }
 }
 
@@ -194,7 +235,24 @@ macro_rules! quiet_requests {
 quiet_requests!(KdeOutputDeviceRegistryV2, ());
 quiet_requests!(KdeOutputDeviceV2, usize);
 quiet_requests!(KdeOutputDeviceModeV2, ());
-quiet_requests!(ZkdeScreencastStreamUnstableV1, ());
+
+/// A stream's output lives as long as the stream, which ends by a request or with its client.
+impl Dispatch<ZkdeScreencastStreamUnstableV1, usize> for Kwin {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &ZkdeScreencastStreamUnstableV1,
+        _: zkde_screencast_stream_unstable_v1::Request,
+        _: &usize,
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+    }
+
+    fn destroyed(state: &mut Self, _: ClientId, _: &ZkdeScreencastStreamUnstableV1, index: &usize) {
+        state.unplug(*index);
+    }
+}
 
 impl Dispatch<ZkdeScreencastUnstableV1, ()> for Kwin {
     fn request(
@@ -203,7 +261,7 @@ impl Dispatch<ZkdeScreencastUnstableV1, ()> for Kwin {
         _: &ZkdeScreencastUnstableV1,
         request: zkde_screencast_unstable_v1::Request,
         _: &(),
-        dh: &DisplayHandle,
+        _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
         if let zkde_screencast_unstable_v1::Request::StreamVirtualOutput {
@@ -214,8 +272,8 @@ impl Dispatch<ZkdeScreencastUnstableV1, ()> for Kwin {
             ..
         } = request
         {
-            state.plug(dh, &name, (width, height));
-            init.init(stream, ()).created(1);
+            let index = state.plug(&name, (width, height));
+            init.init(stream, index).created(1);
         }
     }
 }
@@ -248,7 +306,8 @@ impl Dispatch<KdeOutputConfigurationV2, ()> for Kwin {
     ) {
         match request {
             kde_output_configuration_v2::Request::Position { outputdevice, x, y } => {
-                state.outputs[*outputdevice.data::<usize>().unwrap()].1 = (x, y);
+                let index = *outputdevice.data::<usize>().unwrap();
+                state.outputs[index].as_mut().unwrap().pos = (x, y);
             }
             kde_output_configuration_v2::Request::Apply => config.applied(),
             _ => {}
@@ -256,6 +315,7 @@ impl Dispatch<KdeOutputConfigurationV2, ()> for Kwin {
     }
 }
 
+/// What the display keeps of a connected client: nothing.
 struct Peer;
 impl ClientData for Peer {}
 
@@ -268,6 +328,8 @@ struct Session {
 }
 
 impl Session {
+    /// Bind a socket in a directory of its own and serve a KWin with one output on it from a
+    /// thread, which dropping the session stops and joins.
     fn start(announce: Announce) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wayland-kwin");
@@ -279,6 +341,7 @@ impl Session {
             let mut display = Display::<Kwin>::new().unwrap();
             let mut dh = display.handle();
             let mut kwin = Kwin {
+                dh: dh.clone(),
                 announce,
                 outputs: Vec::new(),
             };
@@ -287,7 +350,7 @@ impl Session {
             }
             dh.create_global::<Kwin, KdeOutputManagementV2, ()>(20, ());
             dh.create_global::<Kwin, ZkdeScreencastUnstableV1, ()>(4, ());
-            kwin.plug(&dh, "WL-0", (1920, 1080));
+            kwin.plug("WL-0", (1920, 1080));
             while !stopped.load(Ordering::Relaxed) {
                 if let Ok((stream, _)) = listener.accept() {
                     dh.insert_client(stream, Arc::new(Peer)).unwrap();
@@ -316,8 +379,8 @@ impl Drop for Session {
     }
 }
 
-/// Grow a screen named `name`, find it beside the first one, and lay the two out.
-fn grows_and_arranges(announce: Announce, name: &str) {
+/// Grow a screen named `name`, find it beside the first one, lay the two out, and remove it.
+fn grows_arranges_and_removes(announce: Announce, name: &str) {
     let session = Session::start(announce);
     add_screen(&session.path, name, (1280, 720), 1.0).unwrap();
     assert_eq!(
@@ -334,14 +397,18 @@ fn grows_and_arranges(announce: Announce, name: &str) {
         (name.to_string(), 1920, 0, 1280, 720)
     );
     assert!(remove_screen(name));
+    assert_eq!(
+        list_screens(&session.path).unwrap(),
+        vec![("WL-0".to_string(), 0, 0, 1920, 1080)]
+    );
 }
 
 #[test]
 fn a_screen_grows_where_a_registry_announces_the_devices() {
-    grows_and_arranges(Announce::Registry, "SELKIES-2");
+    grows_arranges_and_removes(Announce::Registry, "SELKIES-2");
 }
 
 #[test]
 fn a_screen_grows_where_each_device_is_a_global() {
-    grows_and_arranges(Announce::Globals, "SELKIES-3");
+    grows_arranges_and_removes(Announce::Globals, "SELKIES-3");
 }

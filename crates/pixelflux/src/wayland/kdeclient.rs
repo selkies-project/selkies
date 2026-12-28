@@ -386,6 +386,11 @@ impl Dispatch<KdeOutputDeviceV2, ()> for KdeOutState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let kde_output_device_v2::Event::Removed = event {
+            state.devices.retain(|d| &d.dev != dev);
+            dev.release();
+            return;
+        }
         let Some(entry) = state.devices.iter_mut().find(|d| &d.dev == dev) else {
             return;
         };
