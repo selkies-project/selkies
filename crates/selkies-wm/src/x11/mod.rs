@@ -335,6 +335,8 @@ enum Ask {
     DesktopMode(bool, mpsc::Sender<bool>),
     /// Whether a client shows the windows apart, answered once the engine knows.
     ShownApart(bool, mpsc::Sender<bool>),
+    /// In-process agent-screen pixel rectangle update from the hosting server.
+    AgentScreen(Option<Rect>, Option<mpsc::Sender<bool>>),
 }
 
 /// How another thread reaches the manager's thread: what it asks goes on a channel and a byte
@@ -383,6 +385,23 @@ impl Remote {
     pub fn shown_apart(&self, on: bool) -> bool {
         let (reply, answer) = mpsc::channel();
         self.ask(Ask::ShownApart(on, reply), answer).unwrap_or(false)
+    }
+
+    /// Set the active agent-screen pixel rectangle in-process (`None` disables it), blocking until
+    /// the manager's thread applies the update.
+    pub fn set_agent_screen(&self, rect: Option<Rect>) -> bool {
+        let (reply, answer) = mpsc::channel();
+        self.ask(Ask::AgentScreen(rect, Some(reply)), answer)
+            .unwrap_or(false)
+    }
+
+    /// Push the active agent-screen pixel rectangle in-process without waiting for a reply, safe
+    /// to call while the caller holds an X server grab.
+    pub fn notify_agent_screen(&self, rect: Option<Rect>) -> bool {
+        if self.sender.send(Ask::AgentScreen(rect, None)).is_err() {
+            return false;
+        }
+        (&*self.wake).write_all(&[0]).is_ok()
     }
 }
 
@@ -480,6 +499,24 @@ pub struct Manager {
     /// What other threads ask ([`Remote`]) and the pipe that wakes the loop for them; absent
     /// until [`spawn`] hands them over.
     queries: Option<(mpsc::Receiver<Ask>, UnixStream)>,
+    /// Whether XInput2 (>= 2.0) is available on this X connection.
+    has_xi2: bool,
+    /// Authoritative in-process agent-screen pixel rectangle pushed by `selkies` (`None` when
+    /// running standalone so root `_SELKIES_AGENT_SCREEN` acts as fallback).
+    in_process_agent_screen: Option<Option<Rect>>,
+    /// Live `_SELKIES_AGENT_SCREEN` bounding box on the root window in server pixels.
+    agent_screen_px: Option<Rect>,
+    /// XInput2 MPX master pointer and keyboard ids for `"Agent"`, plus Seat 0 core masters.
+    agent_master_ptr: Option<u16>,
+    agent_master_kbd: Option<u16>,
+    core_master_ptr: u16,
+    core_master_kbd: u16,
+    /// Last published `_SELKIES_AGENT_WINDOWS` list on root, to avoid redundant writes.
+    published_agent_windows: Vec<Window>,
+    /// Last published `on_agent_screen` state per managed X11 window.
+    client_agent_flags: HashMap<Window, bool>,
+    /// Last applied `XISetClientPointer` master device per X11 connection (`resource_id_base`).
+    client_ptr_by_conn: HashMap<u32, u16>,
 }
 
 /// Start the manager on `display`, with the session environment programs are started in and
@@ -611,6 +648,11 @@ fn supported(a: &Atoms) -> Vec<xproto::Atom> {
         a._NET_WM_PING,
         a._NET_WM_PID,
         a._NET_WM_ICON,
+        a._SELKIES_AGENT_SCREEN,
+        a._SELKIES_AGENT_WINDOWS,
+        a._SELKIES_AGENT_SEAT_STATE,
+        a._SELKIES_AGENT_PINNED_WINDOW,
+        a._SELKIES_MOVE_TO_AGENT,
     ]
 }
 
@@ -696,11 +738,12 @@ impl Manager {
         props.set32(root, atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, &[0]);
         props.set32(root, atoms._NET_CLIENT_LIST, AtomEnum::WINDOW, &[]);
         props.set32(root, atoms._NET_CLIENT_LIST_STACKING, AtomEnum::WINDOW, &[]);
+        props.set32(root, atoms._SELKIES_AGENT_WINDOWS, AtomEnum::WINDOW, &[]);
         props.set_text(root, atoms._NET_DESKTOP_NAMES, "Desktop");
         // Raw key presses tell the manager of every key the session presses, which its grabs
         // alone do not: a bind on a bare modifier runs on the modifier's release only when no
         // other key was pressed meanwhile, and that key goes to the client, never to a grab.
-        if conn
+        let has_xi2 = conn
             .extension_information(xinput::X11_EXTENSION_NAME)
             .ok()
             .flatten()
@@ -709,14 +752,20 @@ impl Manager {
                 .xinput_xi_query_version(2, 0)
                 .ok()
                 .and_then(|c| c.reply().ok())
-                .is_some()
-        {
+                .is_some();
+        if has_xi2 {
             let _ = conn.xinput_xi_select_events(
                 root,
-                &[xinput::EventMask {
-                    deviceid: xinput::Device::ALL_MASTER.into(),
-                    mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
-                }],
+                &[
+                    xinput::EventMask {
+                        deviceid: xinput::Device::ALL_MASTER.into(),
+                        mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
+                    },
+                    xinput::EventMask {
+                        deviceid: xinput::Device::ALL.into(),
+                        mask: vec![xinput::XIEventMask::HIERARCHY],
+                    },
+                ],
             );
         }
         let _ = conn.randr_select_input(
@@ -773,6 +822,16 @@ impl Manager {
             scale,
             moveresize_grab: false,
             queries: None,
+            has_xi2,
+            in_process_agent_screen: None,
+            agent_screen_px: None,
+            agent_master_ptr: None,
+            agent_master_kbd: None,
+            core_master_ptr: 2,
+            core_master_kbd: 3,
+            published_agent_windows: Vec::new(),
+            client_agent_flags: HashMap::new(),
+            client_ptr_by_conn: HashMap::new(),
         })
     }
 
@@ -848,7 +907,11 @@ impl Manager {
 
     /// Update the policy's metadata and X11 focus model after a client property changes.
     fn update_client_info(&mut self, window: Window, id: WindowId, rect: Rect) {
-        let output = self.output_at(rect.x, rect.y);
+        let output = if self.engine.is_agent_window(id) {
+            crate::core::AGENT_OUTPUT_ID
+        } else {
+            self.output_at(rect.x, rect.y)
+        };
         let props = self.props();
         let parent = props.transient_for(window).and_then(|p| self.id_of(p));
         let protocols = props.protocols(window);
@@ -904,6 +967,12 @@ impl Manager {
                 self.engine.x11_rescale(id, scale, *pixels);
             }
         }
+        let mut agent_cmds = Vec::new();
+        self.engine
+            .set_agent_screen(self.agent_screen_px.map(|r| self.to_logical(r)), &mut agent_cmds);
+        for cmd in agent_cmds {
+            self.apply(cmd);
+        }
         self.outputs.clear();
         self.publish_outputs();
         for (window, pixels) in pixel_rects {
@@ -929,9 +998,12 @@ impl Manager {
     fn run(&mut self) {
         // The root has no cursor of its own, so without this a session lands on the X cursor.
         self.apply(Command::Cursor("default"));
+        self.refresh_agent_screen();
         self.publish_outputs();
         self.grab_keys();
         self.adopt_existing();
+        self.refresh_agent_pinned_window();
+        self.sync_agent_state();
         let fd = self.conn.stream().as_raw_fd();
         let mut next_shell = Instant::now();
         while self.running.load(Ordering::Relaxed) {
@@ -1032,6 +1104,12 @@ impl Manager {
                     self.dispatch(Event::ShownApart(on));
                     let _ = reply.send(true);
                 }
+                Ask::AgentScreen(rect, reply) => {
+                    self.set_in_process_agent_screen(rect);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(true);
+                    }
+                }
             }
         }
     }
@@ -1058,7 +1136,471 @@ impl Manager {
         for command in out {
             self.apply(command);
         }
+        self.sync_agent_state();
         verdict
+    }
+
+    // ---- agent screen & MPX seat ---------------------------------------------------------------
+
+    fn root_pixel_size(&self) -> (i32, i32) {
+        if let Some(geom) = self
+            .conn
+            .get_geometry(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            return (i32::from(geom.width), i32::from(geom.height));
+        }
+        let screen = &self.conn.setup().roots[self.screen];
+        (
+            i32::from(screen.width_in_pixels),
+            i32::from(screen.height_in_pixels),
+        )
+    }
+
+    /// Accept an in-process agent-screen pixel rectangle update from `selkies` (`None` disables
+    /// the agent screen and prevents untrusted root `_SELKIES_AGENT_SCREEN` spoofing).
+    fn set_in_process_agent_screen(&mut self, rect: Option<Rect>) {
+        let (root_w, root_h) = self.root_pixel_size();
+        let validated = rect.and_then(|r| validate_agent_screen_rect(r, root_w, root_h));
+        self.in_process_agent_screen = Some(validated);
+        let prev = self.agent_screen_px;
+        self.refresh_agent_screen();
+        if prev != self.agent_screen_px {
+            self.outputs.clear();
+            self.publish_outputs();
+        }
+        self.sync_agent_state();
+        let _ = self.conn.flush();
+    }
+
+    /// Read `_SELKIES_AGENT_SCREEN` (`CARDINAL[4]` = `[x, y, w, h]` in server pixels) from root,
+    /// strictly bounded to the live root framebuffer when not overridden in-process.
+    fn read_agent_screen_px(&self) -> Option<Rect> {
+        if let Some(in_process) = self.in_process_agent_screen {
+            return in_process;
+        }
+        let vals = self
+            .props()
+            .cardinals(self.root, self.atoms._SELKIES_AGENT_SCREEN, AtomEnum::CARDINAL);
+        let (root_w, root_h) = self.root_pixel_size();
+        validate_agent_screen_prop(&vals, root_w, root_h)
+    }
+
+    /// Whether `"Agent"` should be created persistently by the window manager rather than
+    /// burst-scoped by `CuX11Backend` (default `false` so Chromium `< M160` clients without
+    /// `SELKIES-CLIENTPOINTER-ORDER` never lose `virtual_core_keyboard_device_` at rest;
+    /// `crbug.com/573208179`).
+    fn persistent_agent_mpx_enabled() -> bool {
+        if std::env::var("SELKIES_AGENT_MPX_PERSISTENT")
+            .ok()
+            .is_some_and(|v| {
+                let t = v.trim();
+                t == "1"
+                    || t.eq_ignore_ascii_case("true")
+                    || t.eq_ignore_ascii_case("on")
+                    || t.eq_ignore_ascii_case("yes")
+            })
+        {
+            return true;
+        }
+        std::env::var("PIXELFLUX_MPX_MODE").ok().is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("persistent")
+                || t.eq_ignore_ascii_case("always")
+                || t.eq_ignore_ascii_case("keep")
+        })
+    }
+
+    /// Refresh `_SELKIES_AGENT_SCREEN`, sync any active `"Agent"` MPX master seat, and inform
+    /// the engine.
+    fn refresh_agent_screen(&mut self) {
+        let next = self.read_agent_screen_px();
+        if next.is_some() {
+            let allow_create = Self::persistent_agent_mpx_enabled();
+            self.sync_agent_mpx_devices(allow_create);
+        }
+        if next == self.agent_screen_px {
+            return;
+        }
+        self.agent_screen_px = next;
+        let mut cmds = Vec::new();
+        self.engine
+            .set_agent_screen(next.map(|r| self.to_logical(r)), &mut cmds);
+        for cmd in cmds {
+            self.apply(cmd);
+        }
+    }
+
+    fn is_managed_agent_xid(&self, raw_win: Window) -> bool {
+        self.client_of_window(raw_win)
+            .and_then(|w| self.id_of(w))
+            .is_some_and(|id| self.engine.is_agent_window(id))
+    }
+
+    /// Read root `_SELKIES_AGENT_PINNED_WINDOW` (`CARDINAL`: `[window_xid]` or
+    /// `[window_xid, ttl_ms]`, clamped to `<= 15_000 ms`, verified as a managed agent-screen
+    /// window) and update the engine's Seat-1 pin.
+    fn refresh_agent_pinned_window(&mut self) {
+        let vals = self.props().cardinals(
+            self.root,
+            self.atoms._SELKIES_AGENT_PINNED_WINDOW,
+            AtomEnum::CARDINAL,
+        );
+        let validated = validate_agent_pinned_prop(&vals, |raw| self.is_managed_agent_xid(raw));
+        let (target_id, ttl) = match validated {
+            Some((raw_win, ttl)) => (self.client_of_window(raw_win).and_then(|w| self.id_of(w)), ttl),
+            None => (None, Duration::ZERO),
+        };
+        let mut cmds = Vec::new();
+        self.engine.set_agent_pinned_window(target_id, ttl, &mut cmds);
+        for cmd in cmds {
+            self.apply(cmd);
+        }
+    }
+
+    /// Validate and clamp untrusted writes to root `_SELKIES_AGENT_SEAT_STATE`.
+    fn sanitize_agent_seat_state_prop(&self) {
+        let raw = self.props().cardinals(
+            self.root,
+            self.atoms._SELKIES_AGENT_SEAT_STATE,
+            AtomEnum::CARDINAL,
+        );
+        if raw.is_empty() {
+            return;
+        }
+        let fallback_focus = self
+            .engine
+            .agent_focus()
+            .and_then(|id| self.by_id.get(&id).copied())
+            .filter(|&w| self.is_managed_agent_xid(w))
+            .unwrap_or(x11rb::NONE);
+        let (win, px, py) = validate_agent_seat_state(&raw, self.agent_screen_px, fallback_focus, |w| {
+            self.is_managed_agent_xid(w)
+        });
+        if raw.len() != 3 || raw[0] != win || raw[1] != px || raw[2] != py {
+            self.props().set32(
+                self.root,
+                self.atoms._SELKIES_AGENT_SEAT_STATE,
+                AtomEnum::CARDINAL,
+                &[win, px, py],
+            );
+        }
+    }
+
+    /// Keep a pinned `screen_2` window above any newly mapped foreign `override_redirect`
+    /// splash/popup window intersecting `_SELKIES_AGENT_SCREEN`, while leaving the pinned
+    /// client's own `override_redirect` menus/popups untouched on top.
+    fn keep_pinned_agent_above_foreign_override(&mut self, popup: Window) {
+        let Some(agent_px) = self.agent_screen_px else {
+            return;
+        };
+        let Some(pin_id) = self.engine.active_agent_pin() else {
+            return;
+        };
+        let Some(&pinned_client) = self.by_id.get(&pin_id) else {
+            return;
+        };
+        let Some(pinned_frame) = self.clients.get(&pinned_client).map(|c| c.frame.window) else {
+            return;
+        };
+        if popup == pinned_client
+            || popup == pinned_frame
+            || self.clients.values().any(|c| c.frame.window == popup)
+            || self.overlays.values().any(|o| o.window == popup)
+        {
+            return;
+        }
+        let id_mask = self.conn.setup().resource_id_mask;
+        if id_mask != 0 && (popup & !id_mask) == (pinned_client & !id_mask) {
+            return;
+        }
+        let pinned_pid = self
+            .props()
+            .cardinals(pinned_client, self.atoms._NET_WM_PID, AtomEnum::CARDINAL)
+            .first()
+            .copied()
+            .filter(|&p| p != 0);
+        let popup_pid = self
+            .props()
+            .cardinals(popup, self.atoms._NET_WM_PID, AtomEnum::CARDINAL)
+            .first()
+            .copied()
+            .filter(|&p| p != 0);
+        if pinned_pid.is_some() && popup_pid == pinned_pid {
+            return;
+        }
+        let Some(geom) = self.conn.get_geometry(popup).ok().and_then(|c| c.reply().ok()) else {
+            return;
+        };
+        let popup_rect = Rect::new(
+            i32::from(geom.x),
+            i32::from(geom.y),
+            i32::from(geom.width),
+            i32::from(geom.height),
+        );
+        if popup_rect.intersection(&agent_px).area() <= 0 {
+            return;
+        }
+        let _ = self.conn.configure_window(
+            popup,
+            &ConfigureWindowAux::new()
+                .sibling(pinned_frame)
+                .stack_mode(StackMode::BELOW),
+        );
+        let _ = self.conn.flush();
+    }
+
+    /// Best-effort XI2 `XISetClientPointer` binding on a managed client window.
+    ///
+    /// - GTK `3.24` (`gdkwindow-x11.c` / XLibre `dix/events.c`): core `XSetInputFocus`,
+    ///   `XGrabPointer`/`XGrabKeyboard`, and `XQueryPointer` on `override_redirect` menus resolve
+    ///   the active seat through `PickPointer(client)` / `PickKeyboard(client)` (`client->clientPtr`),
+    ///   so assigning `"Agent pointer"` on the agent screen and resetting to `Virtual core pointer`
+    ///   (`2`) on handover back keeps popup grabs isolated without patching GTK 3.
+    /// - Chromium / Electron `< M160` (`crbug.com/573208179`): paired with Selkies' `Xvfb`
+    ///   `SELKIES-CLIENTPOINTER-ORDER` bridge, this keeps `Agent keyboard` active for agent-screen
+    ///   processes while immediately switching back to Seat 0 on handover to a user screen.
+    fn set_client_pointer(&self, window: Window, device_id: u16) {
+        if !self.has_xi2 {
+            return;
+        }
+        let _ = self.conn.xinput_xi_set_client_pointer(window, device_id);
+    }
+
+    /// Query XInput2 master devices (and create `"Agent"` only when `allow_create` is true for
+    /// persistent mode). When an `"Agent"` seat appears dynamically via `XI_HierarchyChanged`,
+    /// immediately binds `XISetFocus` and `XISetClientPointer` for current agent-screen windows.
+    fn sync_agent_mpx_devices(&mut self, allow_create: bool) {
+        if !self.has_xi2 {
+            return;
+        }
+        #[derive(Default)]
+        struct MasterDevices {
+            agent_ptr: Option<u16>,
+            agent_kbd: Option<u16>,
+            core_ptr: Option<u16>,
+            core_kbd: Option<u16>,
+        }
+        let query_masters = |conn: &RustConnection| -> Option<MasterDevices> {
+            let reply = conn
+                .xinput_xi_query_device(xinput::Device::ALL_MASTER)
+                .ok()?
+                .reply()
+                .ok()?;
+            let mut found = MasterDevices::default();
+            for info in &reply.infos {
+                let name = std::str::from_utf8(&info.name)
+                    .unwrap_or("")
+                    .trim_end_matches('\0');
+                if info.type_ == xinput::DeviceType::MASTER_POINTER {
+                    if name == "Agent pointer" {
+                        found.agent_ptr = Some(info.deviceid);
+                    } else if name == "Virtual core pointer" {
+                        found.core_ptr = Some(info.deviceid);
+                    }
+                } else if info.type_ == xinput::DeviceType::MASTER_KEYBOARD {
+                    if name == "Agent keyboard" {
+                        found.agent_kbd = Some(info.deviceid);
+                    } else if name == "Virtual core keyboard" {
+                        found.core_kbd = Some(info.deviceid);
+                    }
+                }
+            }
+            Some(found)
+        };
+
+        let prev_ptr = self.agent_master_ptr;
+        let prev_kbd = self.agent_master_kbd;
+        if allow_create {
+            let _ = self.conn.grab_server();
+        }
+        if let Some(mut masters) = query_masters(&self.conn) {
+            if let Some(core) = masters.core_ptr {
+                self.core_master_ptr = core;
+            }
+            if let Some(core) = masters.core_kbd {
+                self.core_master_kbd = core;
+            }
+            if allow_create && (masters.agent_ptr.is_none() || masters.agent_kbd.is_none()) {
+                let name = b"Agent".to_vec();
+                let len = 2 + (name.len().div_ceil(4) as u16);
+                let change = xinput::HierarchyChange {
+                    len,
+                    data: xinput::HierarchyChangeData::AddMaster(xinput::HierarchyChangeDataAddMaster {
+                        send_core: true,
+                        enable: true,
+                        name,
+                    }),
+                };
+                if let Ok(cookie) = self.conn.xinput_xi_change_hierarchy(&[change]) {
+                    let _ = cookie.check();
+                }
+                if let Some(updated) = query_masters(&self.conn) {
+                    masters = updated;
+                    if let Some(core) = masters.core_ptr {
+                        self.core_master_ptr = core;
+                    }
+                    if let Some(core) = masters.core_kbd {
+                        self.core_master_kbd = core;
+                    }
+                }
+            }
+            self.agent_master_ptr = masters.agent_ptr;
+            self.agent_master_kbd = masters.agent_kbd;
+            if prev_kbd != masters.agent_kbd
+                && let (Some(p), Some(k)) = (masters.agent_ptr, masters.agent_kbd)
+            {
+                log::info!(
+                    target: "wm",
+                    "MPX Agent seat active (Agent pointer={p}, Agent keyboard={k}, core keyboard={})",
+                    self.core_master_kbd
+                );
+            }
+        }
+        if allow_create {
+            let _ = self.conn.ungrab_server();
+            let _ = self.conn.flush();
+        }
+        if prev_ptr != self.agent_master_ptr {
+            if let Some(old_ptr) = prev_ptr {
+                self.client_ptr_by_conn.retain(|_, &mut p| p != old_ptr);
+            }
+            if self.agent_master_ptr.is_some() {
+                self.sync_agent_state();
+            }
+        }
+        if prev_kbd.is_none() && self.agent_master_kbd.is_some() {
+            let current_agent_focus = self.engine.agent_focus();
+            self.apply_agent_focus(current_agent_focus);
+        }
+    }
+
+    /// Stable X11 client connection key (`resource_id_base`, or the window itself when
+    /// `resource_id_mask` is zero) for per-connection `XISetClientPointer` tracking.
+    fn client_conn_key(&self, window: Window) -> u32 {
+        let id_mask = self.conn.setup().resource_id_mask;
+        if id_mask != 0 { window & !id_mask } else { window }
+    }
+
+    /// Synchronize `Seat 1` XInput2 focus (`XISetFocus`), per-connection XI2 `XISetClientPointer`
+    /// binding, per-window `SKIP_TASKBAR`/`SKIP_PAGER` `_NET_WM_STATE`, and root
+    /// `_SELKIES_AGENT_WINDOWS`.
+    fn sync_agent_state(&mut self) {
+        if let Some(target) = self.engine.take_agent_focus_change() {
+            self.apply_agent_focus(target);
+        }
+        struct ConnPresence {
+            sample_win: Window,
+            any_seat0: bool,
+            any_agent: bool,
+        }
+        let mut by_conn: HashMap<u32, ConnPresence> = HashMap::new();
+        let windows: Vec<(Window, bool)> = self
+            .clients
+            .iter()
+            .map(|(&w, c)| (w, self.engine.is_agent_window(c.id)))
+            .collect();
+        for (window, on_agent) in windows {
+            if self.client_agent_flags.insert(window, on_agent) != Some(on_agent) {
+                self.publish_states(window);
+            }
+            let key = self.client_conn_key(window);
+            let entry = by_conn.entry(key).or_insert(ConnPresence {
+                sample_win: window,
+                any_seat0: false,
+                any_agent: false,
+            });
+            if on_agent {
+                entry.any_agent = true;
+            } else {
+                entry.any_seat0 = true;
+            }
+        }
+        self.client_ptr_by_conn.retain(|k, _| by_conn.contains_key(k));
+        for (key, presence) in by_conn {
+            let prev = self.client_ptr_by_conn.get(&key).copied();
+            if presence.any_seat0 {
+                if prev.is_some_and(|p| p != self.core_master_ptr) {
+                    self.set_client_pointer(presence.sample_win, self.core_master_ptr);
+                }
+                self.client_ptr_by_conn.insert(key, self.core_master_ptr);
+            } else if presence.any_agent
+                && let Some(agent_ptr) = self.agent_master_ptr
+                && prev != Some(agent_ptr)
+            {
+                self.set_client_pointer(presence.sample_win, agent_ptr);
+                self.client_ptr_by_conn.insert(key, agent_ptr);
+            }
+        }
+        let agent_wins: Vec<Window> = self
+            .engine
+            .agent_windows()
+            .into_iter()
+            .filter_map(|id| self.by_id.get(&id).copied())
+            .collect();
+        if agent_wins != self.published_agent_windows {
+            self.published_agent_windows.clone_from(&agent_wins);
+            self.props().set32(
+                self.root,
+                self.atoms._SELKIES_AGENT_WINDOWS,
+                AtomEnum::WINDOW,
+                &agent_wins,
+            );
+        }
+    }
+
+    /// Focus `id` on `Seat 1` (`Agent keyboard`) via `XISetFocus` (when `"Agent"` is active)
+    /// and record `[focus_win, ptr_x, ptr_y]` in root `_SELKIES_AGENT_SEAT_STATE`, never
+    /// touching `Seat 0`'s `Virtual core keyboard` focus or `_NET_ACTIVE_WINDOW`.
+    fn apply_agent_focus(&mut self, id: Option<WindowId>) {
+        let target = id
+            .and_then(|id| self.by_id.get(&id).copied())
+            .filter(|&w| self.is_managed_agent_xid(w))
+            .unwrap_or(x11rb::NONE);
+        let existing = self.props().cardinals(
+            self.root,
+            self.atoms._SELKIES_AGENT_SEAT_STATE,
+            AtomEnum::CARDINAL,
+        );
+        let (win, px, py) = validate_agent_seat_state(&existing, self.agent_screen_px, target, |_| true);
+        let _ = win;
+        self.props().set32(
+            self.root,
+            self.atoms._SELKIES_AGENT_SEAT_STATE,
+            AtomEnum::CARDINAL,
+            &[target, px, py],
+        );
+
+        if self.agent_master_kbd.is_none()
+            && self.agent_screen_px.is_some()
+            && Self::persistent_agent_mpx_enabled()
+        {
+            self.sync_agent_mpx_devices(true);
+        }
+        let Some(kbd) = self.agent_master_kbd else {
+            return;
+        };
+        let time = match self.event_time {
+            x11rb::CURRENT_TIME => self.server_time(),
+            t => t,
+        };
+        let _ = self.conn.xinput_xi_set_focus(target, time, kbd);
+    }
+
+    fn is_agent_pointer_event(
+        &self,
+        event: Window,
+        child: Window,
+        root_x: i16,
+        root_y: i16,
+    ) -> (bool, Option<WindowId>) {
+        let under = self.under_at(event, child);
+        let agent_win = under.window.filter(|id| self.engine.is_agent_window(*id));
+        let pos_in_agent = self
+            .agent_screen_px
+            .is_some_and(|r| r.contains(i32::from(root_x), i32::from(root_y)));
+        (agent_win.is_some() || pos_in_agent, agent_win)
     }
 
     // ---- outputs -------------------------------------------------------------------------------
@@ -1066,7 +1608,8 @@ impl Manager {
     /// The outputs from RandR's monitors in logical units, the workarea each shrunk by the
     /// docks' struts. An output keeps its id as others come and go ([`output_id`]).
     fn read_outputs(&mut self) -> Vec<OutputInfo> {
-        let mut rects: Vec<(Rect, bool, u32)> = self
+        let agent_logical = self.agent_screen_px.map(|r| self.to_logical(r));
+        let mut raw_monitors: Vec<(Rect, bool, u32)> = self
             .conn
             .randr_get_monitors(self.root, true)
             .ok()
@@ -1090,6 +1633,32 @@ impl Manager {
                     .collect()
             })
             .unwrap_or_default();
+        if raw_monitors.is_empty() {
+            let screen = &self.conn.setup().roots[self.screen];
+            raw_monitors.push((
+                self.to_logical(Rect::new(
+                    0,
+                    0,
+                    i32::from(screen.width_in_pixels),
+                    i32::from(screen.height_in_pixels),
+                )),
+                true,
+                0,
+            ));
+        }
+        let mut agent_rect: Option<Rect> = None;
+        let mut rects: Vec<(Rect, bool, u32)> = Vec::new();
+        for (rect, primary, name) in raw_monitors {
+            let is_agent = agent_logical.is_some_and(|ar| rect == ar || name == self.atoms.screen_2);
+            if is_agent && agent_rect.is_none() {
+                agent_rect = Some(rect);
+            } else {
+                rects.push((rect, primary, name));
+            }
+        }
+        if agent_rect.is_none() {
+            agent_rect = agent_logical;
+        }
         if rects.is_empty() {
             let screen = &self.conn.setup().roots[self.screen];
             rects.push((
@@ -1133,7 +1702,7 @@ impl Manager {
                 }),
             })
             .collect();
-        rects
+        let mut out: Vec<OutputInfo> = rects
             .into_iter()
             .zip(ids)
             .map(|((rect, primary, _), id)| {
@@ -1184,19 +1753,42 @@ impl Manager {
                     workarea: area,
                     scale: f64::from(self.scale),
                     primary,
+                    agent: false,
                 }
             })
-            .collect()
+            .collect();
+        if let Some(rect) = agent_rect {
+            out.push(OutputInfo {
+                id: crate::core::AGENT_OUTPUT_ID,
+                rect,
+                workarea: rect,
+                scale: f64::from(self.scale),
+                primary: false,
+                agent: true,
+            });
+        }
+        out
     }
 
     /// Read the outputs and tell the engine and the root when they changed.
     fn publish_outputs(&mut self) {
+        self.refresh_agent_screen();
         let outputs = self.read_outputs();
         if outputs == self.outputs {
             return;
         }
         self.outputs.clone_from(&outputs);
-        let primary = outputs.iter().find(|o| o.primary).or(outputs.first()).copied();
+        let primary = outputs
+            .iter()
+            .filter(|o| !o.agent && o.id != crate::core::AGENT_OUTPUT_ID)
+            .find(|o| o.primary)
+            .or_else(|| {
+                outputs
+                    .iter()
+                    .find(|o| !o.agent && o.id != crate::core::AGENT_OUTPUT_ID)
+            })
+            .or(outputs.first())
+            .copied();
         let props = self.props();
         if let Some(p) = primary {
             let w = self.to_pixels(p.workarea);
@@ -1469,8 +2061,14 @@ impl Manager {
     fn output_at(&self, x: i32, y: i32) -> u32 {
         self.outputs
             .iter()
+            .filter(|o| !o.agent && o.id != crate::core::AGENT_OUTPUT_ID)
             .find(|o| o.rect.contains(x, y))
-            .or_else(|| self.outputs.iter().find(|o| o.primary))
+            .or_else(|| {
+                self.outputs
+                    .iter()
+                    .filter(|o| !o.agent && o.id != crate::core::AGENT_OUTPUT_ID)
+                    .find(|o| o.primary)
+            })
             .map(|o| o.id)
             .unwrap_or(0)
     }
@@ -1521,10 +2119,40 @@ impl Manager {
                 )
             })
             .unwrap_or((0, 0));
-        let output = self.output_at(pointer.0, pointer.1);
+        let in_agent_px = self.agent_screen_px.is_some_and(|agent| {
+            if pixels.w > 0 && pixels.h > 0 {
+                agent.contains(pixels.x + pixels.w / 2, pixels.y + pixels.h / 2)
+            } else {
+                agent.contains(pixels.x, pixels.y)
+            }
+        });
+        let output = if in_agent_px {
+            crate::core::AGENT_OUTPUT_ID
+        } else {
+            self.output_at(pointer.0, pointer.1)
+        };
         let protocols = props.protocols(window);
         let take_focus = protocols.contains(&self.atoms.WM_TAKE_FOCUS);
+        let initial_net_states: Vec<xproto::Atom> = props
+            .net_wm_state(window)
+            .into_iter()
+            .filter(|atom| {
+                [
+                    self.atoms._NET_WM_STATE_ABOVE,
+                    self.atoms._NET_WM_STATE_BELOW,
+                    self.atoms._NET_WM_STATE_SKIP_TASKBAR,
+                    self.atoms._NET_WM_STATE_SKIP_PAGER,
+                    self.atoms._NET_WM_STATE_MODAL,
+                    self.atoms._NET_WM_STATE_DEMANDS_ATTENTION,
+                ]
+                .contains(atom)
+            })
+            .collect();
         let (mut info, focus_via_protocol) = props.window_info(window, id, rect, parent, output, take_focus);
+        if in_agent_px && !info.positioned {
+            info.requested = Some(rect);
+            info.positioned = true;
+        }
         let native_hints = info.hints;
         info.hints = self.logical_hints(native_hints);
         let strut = props.strut(window);
@@ -1561,7 +2189,7 @@ impl Manager {
             strut,
             client_hidden: false,
             shaded: false,
-            net_states: Vec::new(),
+            net_states: initial_net_states,
         };
         self.clients.insert(window, client);
         self.by_id.insert(id, window);
@@ -1598,6 +2226,9 @@ impl Manager {
             id,
             size: Size { w: rect.w, h: rect.h },
         });
+        // Write SKIP_TASKBAR / SKIP_PAGER (and XISetClientPointer) BEFORE _NET_CLIENT_LIST notifies
+        // selkies-desktop, avoiding a taskbar flicker on newly mapped agent-screen windows.
+        self.sync_agent_state();
         self.publish_client_list();
         let _ = self.conn.flush();
     }
@@ -1652,6 +2283,7 @@ impl Manager {
         let _ = self.conn.shape_select_input(window, false);
         self.by_id.remove(&client.id);
         self.effects.remove(&client.id);
+        self.client_agent_flags.remove(&window);
         let at = client.frame.client;
         let _ = self
             .conn
@@ -1674,6 +2306,7 @@ impl Manager {
             self.publish_outputs();
         }
         self.publish_client_list();
+        self.sync_agent_state();
     }
 
     fn set_wm_state(&self, window: Window, state: u32) {
@@ -1736,6 +2369,7 @@ impl Manager {
         if client.shaded {
             states.push(a._NET_WM_STATE_SHADED);
         }
+        let on_agent = self.engine.is_agent_window(client_id);
         for keep in [
             a._NET_WM_STATE_ABOVE,
             a._NET_WM_STATE_BELOW,
@@ -1744,7 +2378,9 @@ impl Manager {
             a._NET_WM_STATE_MODAL,
             a._NET_WM_STATE_DEMANDS_ATTENTION,
         ] {
-            if client.net_states.contains(&keep) {
+            let forced_by_agent =
+                on_agent && (keep == a._NET_WM_STATE_SKIP_TASKBAR || keep == a._NET_WM_STATE_SKIP_PAGER);
+            if forced_by_agent || client.net_states.contains(&keep) {
                 states.push(keep);
             }
         }
@@ -2138,6 +2774,10 @@ impl Manager {
     /// while `_NET_ACTIVE_WINDOW` names the new window, and one as old lets the last window's
     /// client, answering late, take the focus back.
     fn set_focus(&mut self, id: Option<WindowId>) {
+        if id.is_some_and(|i| self.engine.is_agent_window(i)) {
+            self.apply_agent_focus(id);
+            return;
+        }
         let mut time = match self.event_time {
             x11rb::CURRENT_TIME => self.server_time(),
             time => time,
@@ -2354,7 +2994,8 @@ impl Manager {
                 }
             }
             XEvent::MapNotify(e) if e.override_redirect && e.event == self.root => {
-                self.popup_mapped(e.window)
+                self.popup_mapped(e.window);
+                self.keep_pinned_agent_above_foreign_override(e.window);
             }
             XEvent::ConfigureNotify(e) if e.event == self.root => {
                 if let Some(popup) = self.popups.iter_mut().find(|p| p.window == e.window) {
@@ -2398,6 +3039,7 @@ impl Manager {
                     if let Some(mut client) = self.clients.remove(&e.window) {
                         self.by_id.remove(&id);
                         self.effects.remove(&id);
+                        self.client_agent_flags.remove(&e.window);
                         client.frame.destroy(&self.conn);
                         if client.strut.is_some() {
                             self.publish_outputs();
@@ -2405,6 +3047,7 @@ impl Manager {
                     }
                     self.dispatch(Event::Removed { id });
                     self.publish_client_list();
+                    self.sync_agent_state();
                 }
             }
             XEvent::ConfigureRequest(e) => self.configure_request(e),
@@ -2423,9 +3066,59 @@ impl Manager {
                             | xproto::NotifyDetail::NONE
                     ) =>
             {
-                self.confirm_client_focus(e.event);
+                if let Some(id) = self.id_of(e.event)
+                    && self.engine.is_agent_window(id)
+                {
+                    if let Some(reply) = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()) {
+                        let mut focused = reply.focus;
+                        let mut stole_core = false;
+                        while focused > 1 && focused != self.root {
+                            if focused == e.event {
+                                stole_core = true;
+                                break;
+                            }
+                            let Some(tree) = self.conn.query_tree(focused).ok().and_then(|c| c.reply().ok())
+                            else {
+                                break;
+                            };
+                            focused = tree.parent;
+                        }
+                        if stole_core {
+                            let restore = self.focus;
+                            self.set_focus(restore);
+                            self.apply_agent_focus(self.engine.agent_focus().or(Some(id)));
+                        }
+                    }
+                } else {
+                    self.confirm_client_focus(e.event);
+                }
             }
             XEvent::ButtonPress(e) => {
+                let seat0_grab = self.grabbed || self.moveresize_grab;
+                let (is_agent, agent_win) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
+                if !seat0_grab && is_agent {
+                    if let Some(id) = agent_win {
+                        let mut cmds = Vec::new();
+                        self.engine.focus_agent_from_x11(id, true, &mut cmds);
+                        for cmd in cmds {
+                            self.apply(cmd);
+                        }
+                        self.sync_agent_state();
+                    }
+                    if self.clients.contains_key(&e.event) {
+                        if let Some(ptr) = self.agent_master_ptr {
+                            let _ = self.conn.xinput_xi_allow_events(
+                                e.time,
+                                ptr,
+                                xinput::EventMode::REPLAY_DEVICE,
+                                0,
+                                x11rb::NONE,
+                            );
+                        }
+                        let _ = self.conn.allow_events(xproto::Allow::REPLAY_POINTER, e.time);
+                    }
+                    return;
+                }
                 self.last_time = e.time;
                 self.button(
                     e.event,
@@ -2439,6 +3132,11 @@ impl Manager {
                 );
             }
             XEvent::ButtonRelease(e) => {
+                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
+                let (is_agent, _) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
+                if !seat0_grab && is_agent {
+                    return;
+                }
                 self.last_time = e.time;
                 self.button(
                     e.event,
@@ -2452,6 +3150,11 @@ impl Manager {
                 );
             }
             XEvent::MotionNotify(e) => {
+                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
+                let (is_agent, _) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
+                if !seat0_grab && is_agent {
+                    return;
+                }
                 self.last_time = e.time;
                 let under = self.under_at(e.event, e.child);
                 self.dispatch(Event::Pointer(
@@ -2465,7 +3168,42 @@ impl Manager {
                     under,
                 ));
             }
-            XEvent::EnterNotify(e) | XEvent::LeaveNotify(e) => {
+            XEvent::EnterNotify(e) => {
+                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
+                let (is_agent, agent_win) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
+                if !seat0_grab && is_agent {
+                    if self.engine.follow_mouse()
+                        && e.mode == xproto::NotifyMode::NORMAL
+                        && let Some(id) = agent_win
+                    {
+                        let mut cmds = Vec::new();
+                        self.engine.focus_agent_from_x11(id, false, &mut cmds);
+                        for cmd in cmds {
+                            self.apply(cmd);
+                        }
+                        self.sync_agent_state();
+                    }
+                    return;
+                }
+                self.last_time = e.time;
+                let under = self.under_at(e.event, e.child);
+                self.dispatch(Event::Pointer(
+                    PointerEvent {
+                        x: f64::from(e.root_x) / f64::from(self.scale),
+                        y: f64::from(e.root_y) / f64::from(self.scale),
+                        kind: PointerKind::Motion,
+                        modifiers: self.keymap.modifiers(e.state.into()),
+                        time: e.time,
+                    },
+                    under,
+                ));
+            }
+            XEvent::LeaveNotify(e) => {
+                let seat0_grab = self.engine.grabbing() || self.grabbed || self.moveresize_grab;
+                let (is_agent, _) = self.is_agent_pointer_event(e.event, e.child, e.root_x, e.root_y);
+                if !seat0_grab && is_agent {
+                    return;
+                }
                 self.last_time = e.time;
                 let under = self.under_at(e.event, e.child);
                 self.dispatch(Event::Pointer(
@@ -2487,7 +3225,15 @@ impl Manager {
                 self.last_time = e.time;
                 self.key(e.detail, e.state.into(), false);
             }
+            XEvent::XinputHierarchy(_) => {
+                self.sync_agent_mpx_devices(false);
+            }
             XEvent::XinputRawKeyPress(e) => {
+                if self.agent_master_kbd == Some(e.deviceid)
+                    || (self.agent_master_kbd.is_some() && e.deviceid != self.core_master_kbd)
+                {
+                    return;
+                }
                 if self.engine.release_bind_armed() {
                     let (keysym, _) = self.keymap.keysym(e.detail.min(255) as u8, false);
                     self.engine.note_key_pressed(keysym);
@@ -2735,6 +3481,18 @@ impl Manager {
         if e.window == self.root {
             if e.atom == u32::from(AtomEnum::RESOURCE_MANAGER) {
                 self.update_scale();
+            } else if e.atom == self.atoms._SELKIES_AGENT_SCREEN {
+                if self.in_process_agent_screen.is_none() {
+                    self.refresh_agent_screen();
+                    self.outputs.clear();
+                    self.publish_outputs();
+                    self.sync_agent_state();
+                }
+            } else if e.atom == self.atoms._SELKIES_AGENT_PINNED_WINDOW {
+                self.refresh_agent_pinned_window();
+                self.sync_agent_state();
+            } else if e.atom == self.atoms._SELKIES_AGENT_SEAT_STATE {
+                self.sanitize_agent_seat_state_prop();
             }
             return;
         }
@@ -2776,6 +3534,34 @@ impl Manager {
     fn client_message(&mut self, e: xproto::ClientMessageEvent) {
         let a = self.atoms;
         let data = e.data.as_data32();
+        if e.type_ == a._SELKIES_MOVE_TO_AGENT {
+            let Some(client_win) = self.client_of_window(e.window) else {
+                return;
+            };
+            let Some(id) = self.id_of(client_win) else {
+                return;
+            };
+            if data[0] != 0 {
+                if self.agent_screen_px.is_none() && self.in_process_agent_screen.is_none() {
+                    self.refresh_agent_screen();
+                    self.outputs.clear();
+                    self.publish_outputs();
+                }
+                let mut out = Vec::new();
+                self.engine.send_window_to_agent_screen(id, &mut out);
+                for cmd in out {
+                    self.apply(cmd);
+                }
+            } else {
+                let mut out = Vec::new();
+                self.engine.pull_window_from_agent_screen(id, &mut out);
+                for cmd in out {
+                    self.apply(cmd);
+                }
+            }
+            self.sync_agent_state();
+            return;
+        }
         if e.type_ == a._NET_CURRENT_DESKTOP {
             self.dispatch(Event::ActivateDesktop(data[0]));
             return;
@@ -2984,6 +3770,75 @@ fn output_id(known: &mut Vec<String>, name: &str) -> u32 {
     u32::try_from(at).unwrap_or(u32::MAX)
 }
 
+/// Validate a raw agent-screen rectangle against the live root pixel dimensions.
+fn validate_agent_screen_rect(rect: Rect, root_w: i32, root_h: i32) -> Option<Rect> {
+    if root_w <= 0
+        || root_h <= 0
+        || rect.x < 0
+        || rect.y < 0
+        || rect.w <= 0
+        || rect.h <= 0
+        || rect.x.saturating_add(rect.w) > root_w
+        || rect.y.saturating_add(rect.h) > root_h
+    {
+        return None;
+    }
+    Some(rect)
+}
+
+/// Validate an untrusted root `_SELKIES_AGENT_SCREEN` `CARDINAL[4]` `[x, y, w, h]` property.
+fn validate_agent_screen_prop(vals: &[u32], root_w: i32, root_h: i32) -> Option<Rect> {
+    if vals.len() < 4 {
+        return None;
+    }
+    let x = i32::try_from(vals[0]).ok()?;
+    let y = i32::try_from(vals[1]).ok()?;
+    let w = i32::try_from(vals[2]).ok()?;
+    let h = i32::try_from(vals[3]).ok()?;
+    validate_agent_screen_rect(Rect::new(x, y, w, h), root_w, root_h)
+}
+
+/// Validate and clamp an untrusted root `_SELKIES_AGENT_SEAT_STATE` `[focus_win, ptr_x, ptr_y]`.
+fn validate_agent_seat_state(
+    vals: &[u32],
+    agent_rect: Option<Rect>,
+    fallback_focus: Window,
+    is_managed_agent_win: impl FnOnce(Window) -> bool,
+) -> (Window, u32, u32) {
+    let focus_win = match vals.first().copied().unwrap_or(0) {
+        0 => x11rb::NONE,
+        w if is_managed_agent_win(w) => w,
+        _ => fallback_focus,
+    };
+    let Some(r) = agent_rect.filter(|r| r.w > 0 && r.h > 0) else {
+        return (focus_win, 0, 0);
+    };
+    let (min_x, max_x) = (r.x.max(0), (r.right() - 1).max(r.x.max(0)));
+    let (min_y, max_y) = (r.y.max(0), (r.bottom() - 1).max(r.y.max(0)));
+    let (px, py) = if vals.len() >= 3 {
+        let rx = i32::try_from(vals[1]).unwrap_or(i32::MAX);
+        let ry = i32::try_from(vals[2]).unwrap_or(i32::MAX);
+        (rx.clamp(min_x, max_x) as u32, ry.clamp(min_y, max_y) as u32)
+    } else {
+        ((r.x + r.w / 2).max(0) as u32, (r.y + r.h / 2).max(0) as u32)
+    };
+    (focus_win, px, py)
+}
+
+/// Validate an untrusted root `_SELKIES_AGENT_PINNED_WINDOW` `[win_xid]` / `[win_xid, ttl_ms]`,
+/// clamping TTL to `<= 15_000 ms` and requiring a managed agent-screen window.
+fn validate_agent_pinned_prop(
+    vals: &[u32],
+    is_managed_agent_win: impl FnOnce(Window) -> bool,
+) -> Option<(Window, Duration)> {
+    let raw_win = vals.first().copied().unwrap_or(0);
+    let ttl_ms = vals.get(1).copied().unwrap_or(5_000).min(15_000);
+    if raw_win == 0 || ttl_ms == 0 || !is_managed_agent_win(raw_win) {
+        return None;
+    }
+    Some((raw_win, Duration::from_millis(u64::from(ttl_ms))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3074,5 +3929,47 @@ mod tests {
         empty.read_modifier_map(&[0; 8], 1);
         assert_eq!(empty.alt, u16::from(ModMask::M1));
         assert_eq!(empty.logo, u16::from(ModMask::M4));
+    }
+
+    #[test]
+    fn untrusted_root_agent_properties_are_bounds_checked() {
+        // `_SELKIES_AGENT_SCREEN`: reject zero size, overflow, negative/out-of-root bounds.
+        assert_eq!(validate_agent_screen_prop(&[10, 10, 0, 1080], 4096, 2400), None);
+        assert_eq!(validate_agent_screen_prop(&[10, 10, 1920, 0], 4096, 2400), None);
+        assert_eq!(
+            validate_agent_screen_prop(&[u32::MAX, 10, 100, 100], 4096, 2400),
+            None
+        );
+        assert_eq!(
+            validate_agent_screen_prop(&[3000, 1000, 1920, 1080], 4096, 2400),
+            None
+        );
+        assert_eq!(
+            validate_agent_screen_prop(&[1928, 1088, 1920, 1080], 4096, 2400),
+            Some(Rect::new(1928, 1088, 1920, 1080))
+        );
+
+        // `_SELKIES_AGENT_SEAT_STATE`: clamp pointer inside agent rect and reject foreign focus_win.
+        let agent = Some(Rect::new(1928, 1088, 1920, 1080));
+        assert_eq!(
+            validate_agent_seat_state(&[0xdead_beef, 10, u32::MAX], agent, 0x42, |w| w == 0x42),
+            (0x42, 1928, 1088 + 1080 - 1)
+        );
+        assert_eq!(
+            validate_agent_seat_state(&[0x42, 2000, 1200], agent, 0, |w| w == 0x42),
+            (0x42, 2000, 1200)
+        );
+        assert_eq!(
+            validate_agent_seat_state(&[0x42, 2000, 1200], None, 0, |_| true),
+            (0x42, 0, 0)
+        );
+
+        // `_SELKIES_AGENT_PINNED_WINDOW`: clamp TTL <= 15s and require managed agent window.
+        assert_eq!(validate_agent_pinned_prop(&[0x123, 999_999], |_| false), None);
+        assert_eq!(validate_agent_pinned_prop(&[0x123, 0], |_| true), None);
+        assert_eq!(
+            validate_agent_pinned_prop(&[0x123, 999_999], |w| w == 0x123),
+            Some((0x123, Duration::from_millis(15_000)))
+        );
     }
 }

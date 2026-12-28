@@ -491,6 +491,7 @@ mod tests {
             workarea: Rect::new(0, 0, 960, 500),
             scale,
             primary: true,
+            agent: false,
         }
     }
 

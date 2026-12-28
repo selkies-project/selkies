@@ -118,6 +118,15 @@ pub fn shown_apart(on: bool) -> bool {
     }
 }
 
+/// Push the active X11 agent-screen pixel rectangle in-process to the window manager without
+/// blocking on an X server grab.
+pub fn notify_agent_screen(rect: Option<pixelflux::wm::Rect>) -> bool {
+    match backend() {
+        Some((false, Some(remote))) => remote.notify_agent_screen(rect),
+        _ => false,
+    }
+}
+
 /// The session's mode: whether the shell runs, whether the menus or the server may switch it,
 /// and whether the session's application runs; `None` where no window manager runs.
 pub fn session_mode() -> Option<SessionMode> {
@@ -338,9 +347,15 @@ fn update_activation_environment(env: &SessionEnv) {
 /// Start the window manager and, under `--desktop`, the shell, for the backend in use. Runs on
 /// a blocking thread at startup, after the display is up and before the transports bind.
 pub fn start(is_wayland: bool) {
-    let (wm, desktop, policy) = {
+    let (wm, desktop, policy, initial_agent_rect) = {
         let s = settings();
         let desktop = s.desktop();
+        let initial_agent_rect = crate::display::active_agent_screen_rect(
+            is_wayland,
+            cfg!(windows),
+            crate::remote::Machine::from_settings(&s).is_some(),
+        )
+        .map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
         let policy = SessionPolicy {
             desktop: desktop.on,
             locked: desktop.locked,
@@ -361,7 +376,7 @@ pub fn start(is_wayland: bool) {
                     .map_or(60, |rate| rate.round().min(1000.0) as u32),
             },
         };
-        (s.wm().on, desktop.on, policy)
+        (s.wm().on, desktop.on, policy, initial_agent_rect)
     };
     if !wm && !desktop {
         return;
@@ -402,6 +417,7 @@ pub fn start(is_wayland: bool) {
         };
         match selkies_wm::x11::spawn(&display, env.clone(), control.clone()) {
             Ok(handle) => {
+                let _ = handle.remote().set_agent_screen(initial_agent_rect);
                 info!(target: "wm", "window manager on {display}{}", mode_words(&control));
                 let known = env.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 publish_session_env(&known);

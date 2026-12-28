@@ -133,6 +133,9 @@ pub const APPLICATIONS_MENU: &str = "selkies-applications";
 /// The menu id of the window menu's desktops submenu, built here.
 const SEND_TO_DESKTOP_MENU: &str = "client-send-to-desktop-menu";
 
+/// Stable output id reserved for the headless agent screen (`_SELKIES_AGENT_SCREEN`, `Seat 1`).
+pub const AGENT_OUTPUT_ID: OutputId = 0xffff_fffe;
+
 /// The icon the window list's submenu takes where its menu file gives it none, as the
 /// applications' submenu takes its own.
 const WINDOWS_ICON: &str = "preferences-system-windows";
@@ -304,6 +307,8 @@ struct Win {
     layer_rule: Option<RuleLayer>,
     /// Minimized by a show-desktop, to come back with the restore.
     by_show_desktop: bool,
+    /// Parked on the headless agent screen (`Seat 1`), isolated from Seat 0 focus and taskbar.
+    on_agent_screen: bool,
 }
 
 impl Win {
@@ -373,7 +378,8 @@ impl Win {
 
     /// Whether the window takes part in the taskbar and Alt-Tab.
     fn listed(&self) -> bool {
-        !self.skip_taskbar
+        !self.on_agent_screen
+            && !self.skip_taskbar
             && matches!(
                 self.info.window_type,
                 WindowType::Normal | WindowType::Dialog | WindowType::Utility
@@ -448,6 +454,20 @@ pub struct Engine {
     /// Focus history, most recent first.
     mru: Vec<WindowId>,
     focus: Option<WindowId>,
+    /// Logical bounding rectangle of `_SELKIES_AGENT_SCREEN` (`Seat 1`), when active.
+    agent_screen: Option<Rect>,
+    /// Separate keyboard focus and focus history for `Seat 1` (`Agent keyboard`).
+    agent_focus: Option<WindowId>,
+    agent_mru: Vec<WindowId>,
+    /// Pending `Seat 1` focus target for the X11 backend to apply via `XISetFocus`.
+    agent_focus_changed: Option<Option<WindowId>>,
+    /// Active burst-pinned `Seat 1` window and its monotonic expiry (`<= 15s`), preventing
+    /// unrelated-PID `screen_2` popups/splashes from stealing `Seat 1` focus or top Z-order.
+    agent_pinned: Option<(WindowId, Instant)>,
+    /// PIDs currently assigned to `Seat 1` (`screen_2`) mapped to their last activity timestamp,
+    /// kept for 60s after a splash window closes so delayed main windows still open on `screen_2`
+    /// instead of escaping to `Seat 0`.
+    agent_pids: HashMap<u32, Instant>,
     pointer: (f64, f64),
     press: Option<Press>,
     last_click: Option<(u32, Context, Option<WindowId>, u32)>,
@@ -550,6 +570,12 @@ impl Engine {
             stack: Vec::new(),
             mru: Vec::new(),
             focus: None,
+            agent_screen: None,
+            agent_focus: None,
+            agent_mru: Vec::new(),
+            agent_focus_changed: None,
+            agent_pinned: None,
+            agent_pids: HashMap::new(),
             pointer: (0.0, 0.0),
             press: None,
             last_click: None,
@@ -744,6 +770,275 @@ impl Engine {
 
     // ---- outputs -------------------------------------------------------------------------
 
+    fn is_agent_output(output: &OutputInfo) -> bool {
+        output.agent || output.id == AGENT_OUTPUT_ID
+    }
+
+    /// Whether `rc.xml` enables focus-follows-mouse.
+    pub(crate) fn follow_mouse(&self) -> bool {
+        self.config.follow_mouse
+    }
+
+    /// Update the logical rectangle of `_SELKIES_AGENT_SCREEN` (`Seat 1`). When cleared, any
+    /// windows parked on `Seat 1` return to the primary `Seat 0` output.
+    pub(crate) fn set_agent_screen(&mut self, rect: Option<Rect>, out: &mut Vec<Command>) {
+        let rect = rect.filter(|r| !r.is_empty());
+        if self.agent_screen == rect {
+            return;
+        }
+        let old = std::mem::replace(&mut self.agent_screen, rect);
+        match rect {
+            Some(new_area) => {
+                let shift = old.map_or((0, 0), |prev| (new_area.x - prev.x, new_area.y - prev.y));
+                if old.is_some() && !self.outputs.iter().any(Self::is_agent_output) {
+                    let ids: Vec<WindowId> = self
+                        .windows
+                        .iter()
+                        .filter(|(_, w)| w.on_agent_screen)
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in ids {
+                        let Some(win) = self.windows.get(&id) else {
+                            continue;
+                        };
+                        let (fullscreen, maximized, tile, placed, cur) =
+                            (win.fullscreen, win.maximized, win.tile, win.placed, win.rect);
+                        if fullscreen {
+                            self.set_rect(id, new_area);
+                        } else if maximized {
+                            self.fit_maximized(id);
+                        } else if let Some(zone) = tile {
+                            self.fit_tile(id, zone);
+                        } else if placed {
+                            let extents = self.extents_of(id);
+                            let moved = Rect::new(cur.x + shift.0, cur.y + shift.1, cur.w, cur.h);
+                            let clamped = place::clamp(moved.grown(extents), new_area);
+                            self.set_rect(id, grab::client_of(clamped, extents));
+                        }
+                        self.render_frame(id);
+                    }
+                }
+            }
+            None => {
+                let primary = self.primary_output().map(|o| o.id).unwrap_or(0);
+                let target_area = self.workarea(primary);
+                let ids: Vec<WindowId> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, w)| w.on_agent_screen)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in ids {
+                    if let Some(win) = self.windows.get_mut(&id) {
+                        win.on_agent_screen = false;
+                        win.output = primary;
+                        win.desktop = Some(self.current_desktop);
+                        win.hidden = false;
+                        win.sent = None;
+                        win.frame_key = None;
+                    }
+                    let Some(win) = self.windows.get(&id) else {
+                        continue;
+                    };
+                    if win.fullscreen {
+                        self.set_rect(id, self.output_rect(primary));
+                    } else if win.maximized {
+                        self.fit_maximized(id);
+                    } else if let Some(zone) = win.tile {
+                        self.fit_tile(id, zone);
+                    } else {
+                        let extents = self.extents_of(id);
+                        let clamped = place::clamp(win.rect.grown(extents), target_area);
+                        self.set_rect(id, grab::client_of(clamped, extents));
+                    }
+                    self.configure(id);
+                    self.render_frame(id);
+                }
+                if self.agent_focus.is_some() {
+                    self.agent_focus = None;
+                    self.agent_focus_changed = Some(None);
+                }
+                self.agent_pinned = None;
+                self.agent_pids.clear();
+                self.agent_mru.clear();
+                self.emit_stack();
+            }
+        }
+        out.append(&mut self.out);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_screen(&self) -> Option<Rect> {
+        self.agent_screen
+    }
+
+    pub(crate) fn is_agent_window(&self, id: WindowId) -> bool {
+        self.win(id).is_some_and(|w| w.on_agent_screen)
+    }
+
+    pub(crate) fn agent_focus(&self) -> Option<WindowId> {
+        self.agent_focus
+    }
+
+    /// Return the currently pinned `Seat 1` window if its monotonic lease is still live and
+    /// the window remains shown on `screen_2`.
+    pub(crate) fn active_agent_pin(&self) -> Option<WindowId> {
+        let (pin_id, until) = self.agent_pinned?;
+        if Instant::now() > until {
+            return None;
+        }
+        self.win(pin_id)
+            .filter(|w| w.shown() && w.on_agent_screen)
+            .map(|_| pin_id)
+    }
+
+    /// True if `id` is `pin_id` itself, a transient descendant of `pin_id`, or shares the same
+    /// non-zero `_NET_WM_PID` as `pin_id`.
+    fn belongs_to_pinned_family(&self, id: WindowId, pin_id: WindowId) -> bool {
+        if id == pin_id {
+            return true;
+        }
+        let mut cur = self.win(id).and_then(|w| w.info.parent);
+        for _ in 0..8 {
+            let Some(p) = cur else {
+                break;
+            };
+            if p == pin_id {
+                return true;
+            }
+            cur = self.win(p).and_then(|w| w.info.parent);
+        }
+        let pin_pid = self.win(pin_id).and_then(|w| w.info.pid).filter(|&p| p != 0);
+        pin_pid.is_some() && self.win(id).and_then(|w| w.info.pid) == pin_pid
+    }
+
+    /// Pin or unpin a `Seat 1` window against unrelated-PID pop-over / focus theft for at most
+    /// `15s` (`_SELKIES_AGENT_PINNED_WINDOW`).
+    pub(crate) fn set_agent_pinned_window(
+        &mut self,
+        id: Option<WindowId>,
+        ttl: Duration,
+        out: &mut Vec<Command>,
+    ) {
+        let clamped = ttl.min(Duration::from_secs(15));
+        let valid = id
+            .filter(|_| !clamped.is_zero())
+            .filter(|&i| self.win(i).is_some_and(|w| w.shown() && w.on_agent_screen));
+        match valid {
+            Some(pin_id) => {
+                self.agent_pinned = Some((pin_id, Instant::now() + clamped));
+                self.set_agent_focus(Some(pin_id));
+                self.raise(pin_id);
+            }
+            None => {
+                if self.agent_pinned.take().is_some() {
+                    self.emit_stack();
+                }
+            }
+        }
+        out.append(&mut self.out);
+    }
+
+    pub(crate) fn take_agent_focus_change(&mut self) -> Option<Option<WindowId>> {
+        self.agent_focus_changed.take()
+    }
+
+    /// Every mapped client window currently parked on `Seat 1`, bottom of stack first so the
+    /// topmost / most recently active `Seat 1` window is last.
+    pub(crate) fn agent_windows(&self) -> Vec<WindowId> {
+        let mut out: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(id, w)| {
+                w.on_agent_screen
+                    && w.mapped
+                    && !self.stack.contains(id)
+                    && !matches!(w.info.window_type, WindowType::Desktop | WindowType::Dock)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        out.sort_unstable();
+        for &id in &self.stack {
+            if let Some(w) = self.win(id)
+                && w.on_agent_screen
+                && w.mapped
+                && !matches!(w.info.window_type, WindowType::Desktop | WindowType::Dock)
+            {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn is_focused_on_its_seat(&self, id: WindowId) -> bool {
+        if self.is_agent_window(id) {
+            self.agent_focus == Some(id)
+        } else {
+            self.focus == Some(id)
+        }
+    }
+
+    fn rect_is_on_agent_screen(&self, rect: Rect) -> bool {
+        let Some(agent) = self.agent_screen else {
+            return false;
+        };
+        if rect.w > 0 && rect.h > 0 {
+            agent.contains(rect.x + rect.w / 2, rect.y + rect.h / 2)
+        } else {
+            agent.contains(rect.x, rect.y)
+        }
+    }
+
+    fn should_open_on_agent_screen(&self, info: &WindowInfo) -> bool {
+        if self.agent_screen.is_none() || matches!(info.window_type, WindowType::Desktop | WindowType::Dock) {
+            return false;
+        }
+        if info.output == AGENT_OUTPUT_ID || self.output(info.output).is_some_and(Self::is_agent_output) {
+            return true;
+        }
+        let mut parent = info.parent;
+        for _ in 0..8 {
+            if let Some(p) = parent {
+                if self.is_agent_window(p) {
+                    return true;
+                }
+                parent = self.win(p).and_then(|w| w.info.parent);
+            } else {
+                break;
+            }
+        }
+        if let Some(pid) = info.pid.filter(|&p| p != 0) {
+            let mut mapped_count = 0usize;
+            let mut any_seat0 = false;
+            let mut any_agent = false;
+            for w in self.windows.values() {
+                if w.mapped
+                    && w.info.pid == Some(pid)
+                    && !matches!(w.info.window_type, WindowType::Desktop | WindowType::Dock)
+                {
+                    mapped_count += 1;
+                    if w.on_agent_screen {
+                        any_agent = true;
+                    } else {
+                        any_seat0 = true;
+                    }
+                }
+            }
+            if mapped_count > 0 && any_agent && !any_seat0 {
+                return true;
+            }
+            if mapped_count == 0
+                && let Some(&seen_at) = self.agent_pids.get(&pid)
+                && Instant::now().saturating_duration_since(seen_at) <= Duration::from_secs(60)
+            {
+                return true;
+            }
+        }
+        info.requested
+            .filter(|_| info.positioned)
+            .is_some_and(|r| self.rect_is_on_agent_screen(r))
+    }
+
     fn output(&self, id: OutputId) -> Option<&OutputInfo> {
         self.outputs.iter().find(|o| o.id == id)
     }
@@ -751,7 +1046,9 @@ impl Engine {
     fn primary_output(&self) -> Option<&OutputInfo> {
         self.outputs
             .iter()
+            .filter(|o| !Self::is_agent_output(o))
             .find(|o| o.primary)
+            .or_else(|| self.outputs.iter().find(|o| !Self::is_agent_output(o)))
             .or_else(|| self.outputs.first())
     }
 
@@ -783,6 +1080,7 @@ impl Engine {
     fn output_at(&self, x: f64, y: f64) -> Option<&OutputInfo> {
         self.outputs
             .iter()
+            .filter(|o| !Self::is_agent_output(o))
             .find(|o| o.rect.contains_f64(x, y))
             .or_else(|| self.primary_output())
     }
@@ -791,11 +1089,20 @@ impl Engine {
     fn output_of_rect(&self, rect: Rect) -> Option<&OutputInfo> {
         self.outputs
             .iter()
+            .filter(|o| !Self::is_agent_output(o))
             .max_by_key(|o| o.rect.intersection(&rect).area())
             .filter(|o| o.rect.intersection(&rect).area() > 0)
     }
 
     fn workarea(&self, output: OutputId) -> Rect {
+        if output == AGENT_OUTPUT_ID {
+            if let Some(o) = self.output(AGENT_OUTPUT_ID) {
+                return o.workarea;
+            }
+            if let Some(agent) = self.agent_screen {
+                return agent;
+            }
+        }
         self.output(output)
             .map(|o| o.workarea)
             .or_else(|| self.primary_output().map(|o| o.workarea))
@@ -803,6 +1110,14 @@ impl Engine {
     }
 
     fn output_rect(&self, output: OutputId) -> Rect {
+        if output == AGENT_OUTPUT_ID {
+            if let Some(o) = self.output(AGENT_OUTPUT_ID) {
+                return o.rect;
+            }
+            if let Some(agent) = self.agent_screen {
+                return agent;
+            }
+        }
         self.output(output)
             .map(|o| o.rect)
             .or_else(|| self.primary_output().map(|o| o.rect))
@@ -831,6 +1146,9 @@ impl Engine {
         {
             self.bar_link.lock().unwrap_or_else(|p| p.into_inner()).told = None;
         }
+        if let Some(agent_out) = outputs.iter().find(|o| Self::is_agent_output(o)) {
+            self.agent_screen = Some(agent_out.rect);
+        }
         let gone: Vec<OutputId> = self
             .outputs
             .iter()
@@ -847,11 +1165,24 @@ impl Engine {
             };
             let from = win.output;
             let mut output = from;
-            if gone.contains(&output) || self.output(output).is_none() {
+            if win.on_agent_screen && self.agent_screen.is_some() {
+                output = self
+                    .outputs
+                    .iter()
+                    .find(|o| Self::is_agent_output(o))
+                    .map_or(AGENT_OUTPUT_ID, |o| o.id);
+            } else if gone.contains(&output) || self.output(output).is_none() {
                 output = primary;
             }
+            let new_origin = if output == AGENT_OUTPUT_ID {
+                self.output(AGENT_OUTPUT_ID)
+                    .map(|o| (o.rect.x, o.rect.y))
+                    .or_else(|| self.agent_screen.map(|r| (r.x, r.y)))
+            } else {
+                self.output(output).map(|o| (o.rect.x, o.rect.y))
+            };
             let shift = origin_before(from)
-                .zip(self.output(output).map(|o| (o.rect.x, o.rect.y)))
+                .zip(new_origin)
                 .map_or((0, 0), |((bx, by), (nx, ny))| (nx - bx, ny - by));
             let (maximized, tile, fullscreen, placed, rect) =
                 (win.maximized, win.tile, win.fullscreen, win.placed, win.rect);
@@ -957,11 +1288,19 @@ impl Engine {
 
     fn added(&mut self, info: WindowInfo) {
         let id = info.id;
-        let output = self.output(info.output).map(|o| o.id).unwrap_or_else(|| {
-            self.output_at(self.pointer.0, self.pointer.1)
-                .map(|o| o.id)
-                .unwrap_or(0)
-        });
+        let on_agent = self.should_open_on_agent_screen(&info);
+        if on_agent && let Some(pid) = info.pid.filter(|&p| p != 0) {
+            self.record_agent_pid(pid);
+        }
+        let output = self
+            .output(info.output)
+            .filter(|o| !Self::is_agent_output(o))
+            .map(|o| o.id)
+            .unwrap_or_else(|| {
+                self.output_at(self.pointer.0, self.pointer.1)
+                    .map(|o| o.id)
+                    .unwrap_or(0)
+            });
         let rule = self.rule_for(&info).cloned();
         let placement_output = match self.config.placement_monitor {
             PlacementMonitor::Mouse => self
@@ -971,16 +1310,28 @@ impl Engine {
             PlacementMonitor::Active => self
                 .focus
                 .and_then(|f| self.win(f))
+                .filter(|w| !w.on_agent_screen)
                 .map(|w| w.output)
                 .unwrap_or(output),
             PlacementMonitor::Primary => self.primary_output().map(|o| o.id).unwrap_or(output),
         };
-        let output = rule
-            .as_ref()
-            .and_then(|r| r.monitor)
-            .and_then(|n| self.outputs.get(n.saturating_sub(1) as usize))
-            .map(|o| o.id)
-            .unwrap_or(placement_output);
+        let output = if on_agent {
+            self.outputs
+                .iter()
+                .find(|o| Self::is_agent_output(o))
+                .map_or(AGENT_OUTPUT_ID, |o| o.id)
+        } else {
+            rule.as_ref()
+                .and_then(|r| r.monitor)
+                .and_then(|n| {
+                    self.outputs
+                        .iter()
+                        .filter(|o| !Self::is_agent_output(o))
+                        .nth(n.saturating_sub(1) as usize)
+                })
+                .map(|o| o.id)
+                .unwrap_or(placement_output)
+        };
         let requested = info.requested;
         let mut win = Win {
             rect: requested.unwrap_or(Rect::new(0, 0, 0, 0)),
@@ -991,7 +1342,7 @@ impl Engine {
             pixel_resize: None,
             saved: None,
             tile: None,
-            desktop: if self.keeps_maximized(&info) {
+            desktop: if on_agent || self.keeps_maximized(&info) {
                 None
             } else {
                 self.desktop_for_new(&info)
@@ -1021,13 +1372,15 @@ impl Engine {
             pressed: None,
             layer_rule: rule.as_ref().and_then(|r| r.layer),
             by_show_desktop: false,
+            on_agent_screen: on_agent,
             info,
         };
         let wants_minimized =
             win.info.wants_minimized || rule.as_ref().and_then(|r| r.iconic).unwrap_or(false);
         win.minimized = wants_minimized;
         win.hidden = win.desktop.is_some_and(|d| d != self.current_desktop);
-        if remembers_place(&win.info)
+        if !on_agent
+            && remembers_place(&win.info)
             && rule.as_ref().and_then(|r| r.maximized).is_none()
             && self.memory.get(&win.info.app_id).is_some_and(|r| r.maximized)
         {
@@ -1064,13 +1417,24 @@ impl Engine {
             return;
         }
         let output = win.output;
+        let on_agent = win.on_agent_screen;
         let extents = self.extents_of(id);
-        let size = win.rect;
+        let mut size = win.rect;
+        let area = self.workarea(output);
+        if on_agent && !win.fullscreen {
+            let max_cw = (area.w - extents.left - extents.right).max(1);
+            let max_ch = (area.h - extents.top - extents.bottom).max(1);
+            if size.w > max_cw {
+                size.w = max_cw;
+            }
+            if size.h > max_ch {
+                size.h = max_ch;
+            }
+        }
         let frame_size = (
             size.w + extents.left + extents.right,
             size.h + extents.top + extents.bottom,
         );
-        let area = self.workarea(output);
         let rule = self.rule_for(&win.info).cloned();
         let parent_rect = win
             .info
@@ -1095,7 +1459,7 @@ impl Engine {
                 frame_size.0,
                 frame_size.1,
             );
-            if places_itself(win.info.window_type) {
+            if places_itself(win.info.window_type) && !on_agent {
                 frame
             } else {
                 place::clamp(frame, area)
@@ -1159,7 +1523,7 @@ impl Engine {
     /// nothing is remembered or another window of the application already shows there.
     fn remembered_frame(&self, id: WindowId, frame_size: (i32, i32), area: Rect) -> Option<Rect> {
         let win = self.win(id)?;
-        if !remembers_place(&win.info) {
+        if win.on_agent_screen || !remembers_place(&win.info) {
             return None;
         }
         let remembered = self.memory.get(&win.info.app_id)?;
@@ -1187,7 +1551,12 @@ impl Engine {
         let Some(win) = self.win(id) else {
             return;
         };
-        if !remembers_place(&win.info) || !win.placed || win.committed.is_none() || win.fullscreen {
+        if win.on_agent_screen
+            || !remembers_place(&win.info)
+            || !win.placed
+            || win.committed.is_none()
+            || win.fullscreen
+        {
             return;
         }
         let extents = frame::extents(&self.theme.look.style, false, false);
@@ -1228,7 +1597,13 @@ impl Engine {
         }
         let focus_new = self.config.focus_new
             && self.rule_for(&self.windows[&id].info).and_then(|r| r.focus) != Some(false);
-        if first && !minimized && focusable && focus_new && self.menu.is_none() {
+        if self.is_agent_window(id) {
+            if first && !minimized && focusable && focus_new {
+                self.set_agent_focus(Some(id));
+            } else if first && !minimized {
+                self.raise(id);
+            }
+        } else if first && !minimized && focusable && focus_new && self.menu.is_none() {
             self.set_focus(Some(id));
         } else if first && !minimized {
             self.raise(id);
@@ -1307,7 +1682,13 @@ impl Engine {
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
-        let closing = win.shown().then_some(win.rect);
+        let (closing, unmapped_agent_pid) = (
+            win.shown().then_some(win.rect),
+            win.on_agent_screen
+                .then_some(win.info.pid)
+                .flatten()
+                .filter(|&p| p != 0),
+        );
         win.mapped = false;
         win.frame_key = None;
         win.sent = None;
@@ -1322,8 +1703,17 @@ impl Engine {
         }
         self.stack.retain(|w| *w != id);
         self.out.push(Command::Frame { id, frame: None });
+        if let Some(pid) = unmapped_agent_pid {
+            self.record_agent_pid(pid);
+        }
         if self.focus == Some(id) {
             self.focus_fallback();
+        }
+        if self.agent_pinned.is_some_and(|(p, _)| p == id) {
+            self.agent_pinned = None;
+        }
+        if self.agent_focus == Some(id) {
+            self.agent_focus_fallback_excluding(id);
         }
         if self.grab.as_ref().is_some_and(|g| g.window == id) {
             self.end_grab();
@@ -1336,6 +1726,7 @@ impl Engine {
         self.unmapped(id);
         self.windows.remove(&id);
         self.mru.retain(|w| *w != id);
+        self.agent_mru.retain(|w| *w != id);
         if self.menu.as_ref().is_some_and(|m| m.window == Some(id)) {
             self.close_menu();
         }
@@ -1373,6 +1764,15 @@ impl Engine {
             self.configure(id);
         }
         if parent_changed {
+            if !self.windows[&id].on_agent_screen
+                && self.windows[&id]
+                    .info
+                    .parent
+                    .is_some_and(|p| self.is_agent_window(p))
+            {
+                self.send_to_agent_screen(id);
+                return;
+            }
             self.emit_stack();
         }
         self.render_frame(id);
@@ -1400,7 +1800,7 @@ impl Engine {
     /// Send a window `rect` and its states where they changed since the last configure. A
     /// resize marks it resizing and, until its answer, holds the edge opposite the dragged one.
     fn configure_to(&mut self, id: WindowId, rect: Rect) {
-        let focused = self.focus == Some(id);
+        let focused = self.is_focused_on_its_seat(id);
         let (resizing, held) = match self.grab.as_ref() {
             Some(grab) if grab.window == id => match grab.kind {
                 GrabKind::Resize(edge) => (true, Some(edge)),
@@ -1589,7 +1989,13 @@ impl Engine {
         let mut fill: Vec<WindowId> = self
             .windows
             .iter()
-            .filter(|(id, w)| w.mapped && !w.hidden && !shell.contains(id) && self.application_fills(&w.info))
+            .filter(|(id, w)| {
+                !w.on_agent_screen
+                    && w.mapped
+                    && !w.hidden
+                    && !shell.contains(id)
+                    && self.application_fills(&w.info)
+            })
             .map(|(&id, _)| id)
             .collect();
         for &id in &fill {
@@ -1682,7 +2088,8 @@ impl Engine {
             .windows
             .iter()
             .filter(|(_, w)| {
-                w.shown()
+                !w.on_agent_screen
+                    && w.shown()
                     && !w.fullscreen
                     && fills_application(&w.info)
                     && !apps::shell_window(&w.info.app_id)
@@ -2490,6 +2897,9 @@ impl Engine {
             if self.focus == Some(id) {
                 self.focus_fallback_excluding(id);
             }
+            if self.agent_focus == Some(id) {
+                self.agent_focus_fallback_excluding(id);
+            }
             if animate {
                 self.effects
                     .start(id, EffectKind::Minimize, rect, target, self.now);
@@ -2598,6 +3008,21 @@ impl Engine {
             self.stack.retain(|w| *w != child);
             self.stack.push(child);
         }
+        if self.is_agent_window(id)
+            && let Some(pin_id) = self.active_agent_pin()
+            && !self.belongs_to_pinned_family(id, pin_id)
+        {
+            let pinned_family: Vec<WindowId> = self
+                .stack
+                .iter()
+                .copied()
+                .filter(|&w| self.is_agent_window(w) && self.belongs_to_pinned_family(w, pin_id))
+                .collect();
+            for pw in pinned_family {
+                self.stack.retain(|w| *w != pw);
+                self.stack.push(pw);
+            }
+        }
         if let Some(win) = self.windows.get_mut(&id) {
             win.attention = false;
         }
@@ -2630,18 +3055,28 @@ impl Engine {
 
     /// The stacking order in layers, bottom first.
     fn ordered_stack(&self) -> Vec<WindowId> {
+        let active_pin = self.active_agent_pin();
+        let pin_layer = active_pin
+            .and_then(|pid| self.win(pid))
+            .map(|pw| pw.kind_layer(false));
         let mut ordered: Vec<(Layer, usize, WindowId)> = self
             .stack
             .iter()
             .enumerate()
             .filter_map(|(i, id)| {
                 self.win(*id).filter(|w| w.shown()).map(|w| {
-                    let focused = self.focus == Some(*id);
-                    let layer = if focused && self.stands_in_for_fullscreen(w) {
+                    let focused = self.is_focused_on_its_seat(*id);
+                    let mut layer = if focused && self.stands_in_for_fullscreen(w) {
                         Layer::Fullscreen
                     } else {
                         w.kind_layer(focused)
                     };
+                    if w.on_agent_screen
+                        && let (Some(pin_id), Some(pl)) = (active_pin, pin_layer)
+                        && !self.belongs_to_pinned_family(*id, pin_id)
+                    {
+                        layer = layer.min(pl);
+                    }
                     (layer, i, *id)
                 })
             })
@@ -2660,13 +3095,17 @@ impl Engine {
         self.out.push(Command::Stack(order));
     }
 
-    /// The window to focus for `id`: its modal child while it has one shown.
-    fn focus_target(&self, id: WindowId) -> WindowId {
+    /// The window to focus for `id` on its own seat: its modal child while it has one shown.
+    fn focus_target_for_seat(&self, id: WindowId, agent_seat: bool) -> WindowId {
         let mut current = id;
         for _ in 0..8 {
             let modal = self.stack.iter().rev().copied().find(|w| {
-                self.win(*w)
-                    .is_some_and(|c| c.info.parent == Some(current) && c.info.modal && c.shown())
+                self.win(*w).is_some_and(|c| {
+                    c.on_agent_screen == agent_seat
+                        && c.info.parent == Some(current)
+                        && c.info.modal
+                        && c.shown()
+                })
             });
             match modal {
                 Some(m) => current = m,
@@ -2688,7 +3127,10 @@ impl Engine {
 
     /// Commit a focus handoff observed by the X11 backend without issuing another request.
     pub(crate) fn confirm_x11_focus(&mut self, id: WindowId, out: &mut Vec<Command>) -> bool {
-        if self.focus == Some(id) || !self.win(id).is_some_and(|win| win.shown() && win.focusable) {
+        if self.focus == Some(id)
+            || self.is_agent_window(id)
+            || !self.win(id).is_some_and(|win| win.shown() && win.focusable)
+        {
             return false;
         }
         self.record_focus(Some(id));
@@ -2698,9 +3140,15 @@ impl Engine {
     }
 
     fn set_focus(&mut self, id: Option<WindowId>) {
+        if let Some(i) = id
+            && self.is_agent_window(i)
+        {
+            self.set_agent_focus(Some(i));
+            return;
+        }
         let id = id
-            .map(|i| self.focus_target(i))
-            .filter(|i| self.win(*i).is_some_and(|w| w.shown()));
+            .map(|i| self.focus_target_for_seat(i, false))
+            .filter(|i| self.win(*i).is_some_and(|w| w.shown() && !w.on_agent_screen));
         let id = match id {
             Some(i) if !self.windows[&i].focusable => {
                 self.raise(i);
@@ -2726,6 +3174,110 @@ impl Engine {
         self.record_focus(id);
     }
 
+    /// Focus a `Seat 1` window on `Agent keyboard` without disturbing `Seat 0` focus, MRU, or
+    /// `_NET_ACTIVE_WINDOW`.
+    pub(crate) fn set_agent_focus(&mut self, id: Option<WindowId>) {
+        let id = match (self.active_agent_pin(), id) {
+            (Some(pin_id), Some(req_id)) if !self.belongs_to_pinned_family(req_id, pin_id) => {
+                self.raise(pin_id);
+                Some(pin_id)
+            }
+            (_, other) => other,
+        };
+        let id = id
+            .map(|i| self.focus_target_for_seat(i, true))
+            .filter(|i| self.win(*i).is_some_and(|w| w.shown() && w.on_agent_screen));
+        let id = match id {
+            Some(i) if !self.windows[&i].focusable => {
+                self.raise(i);
+                return;
+            }
+            other => other,
+        };
+        let previous = self.agent_focus;
+        self.agent_focus = id;
+        self.agent_focus_changed = Some(id);
+        if let Some(prev) = previous
+            && prev != id.unwrap_or(0)
+        {
+            self.configure(prev);
+            self.render_frame(prev);
+        }
+        if let Some(i) = id {
+            self.agent_mru.retain(|w| *w != i);
+            self.agent_mru.insert(0, i);
+            if let Some(win) = self.windows.get_mut(&i) {
+                win.attention = false;
+            }
+            self.configure(i);
+            self.raise(i);
+            self.render_frame(i);
+        }
+        self.emit_stack();
+    }
+
+    /// Focus a `Seat 1` window from an X11 `Seat 1` click or `EnterNotify`, pushing any frame
+    /// or stacking commands to `out`.
+    pub(crate) fn focus_agent_from_x11(&mut self, id: WindowId, raise: bool, out: &mut Vec<Command>) {
+        if !self.is_agent_window(id) {
+            return;
+        }
+        if let Some(pin_id) = self.active_agent_pin()
+            && !self.belongs_to_pinned_family(id, pin_id)
+        {
+            self.raise(pin_id);
+            out.append(&mut self.out);
+            return;
+        }
+        if raise {
+            self.set_agent_focus(Some(id));
+        } else {
+            let target = self.focus_target_for_seat(id, true);
+            if !self
+                .win(target)
+                .is_some_and(|w| w.shown() && w.on_agent_screen && w.focusable)
+            {
+                return;
+            }
+            let previous = self.agent_focus;
+            self.agent_focus = Some(target);
+            self.agent_focus_changed = Some(Some(target));
+            self.agent_mru.retain(|w| *w != target);
+            self.agent_mru.insert(0, target);
+            if let Some(prev) = previous
+                && prev != target
+            {
+                self.configure(prev);
+                self.render_frame(prev);
+            }
+            self.configure(target);
+            self.render_frame(target);
+        }
+        out.append(&mut self.out);
+    }
+
+    fn next_focus_on_seat(&self, agent_seat: bool, excluded: Option<WindowId>) -> Option<WindowId> {
+        let mru = if agent_seat { &self.agent_mru } else { &self.mru };
+        let eligible = |w: &WindowId| {
+            Some(*w) != excluded
+                && self
+                    .win(*w)
+                    .is_some_and(|c| c.on_agent_screen == agent_seat && c.shown() && c.focusable)
+        };
+        mru.iter()
+            .copied()
+            .find(|w| eligible(w))
+            .or_else(|| self.ordered_stack().into_iter().rev().find(|w| eligible(w)))
+    }
+
+    fn next_seat0_focus(&self, excluded: Option<WindowId>) -> Option<WindowId> {
+        self.next_focus_on_seat(false, excluded)
+    }
+
+    fn next_agent_focus(&self, excluded: Option<WindowId>) -> Option<WindowId> {
+        self.next_focus_on_seat(true, excluded)
+    }
+
     fn record_focus(&mut self, id: Option<WindowId>) {
         let previous = self.focus;
         self.focus = id;
@@ -2747,11 +3299,7 @@ impl Engine {
     }
 
     fn focus_fallback(&mut self) {
-        let next = self
-            .mru
-            .iter()
-            .copied()
-            .find(|w| self.win(*w).is_some_and(|c| c.shown() && c.focusable));
+        let next = self.next_seat0_focus(None);
         self.focus = None;
         self.set_focus(next);
         if next.is_none() {
@@ -2760,11 +3308,7 @@ impl Engine {
     }
 
     fn focus_fallback_excluding(&mut self, excluded: WindowId) {
-        let next = self
-            .mru
-            .iter()
-            .copied()
-            .find(|w| *w != excluded && self.win(*w).is_some_and(|c| c.shown() && c.focusable));
+        let next = self.next_seat0_focus(Some(excluded));
         self.focus = None;
         self.set_focus(next);
         if next.is_none() {
@@ -2775,6 +3319,285 @@ impl Engine {
         }
         self.configure(excluded);
         self.render_frame(excluded);
+    }
+
+    fn agent_focus_fallback_excluding(&mut self, excluded: WindowId) {
+        let next = self.next_agent_focus(Some(excluded));
+        self.agent_focus = None;
+        self.set_agent_focus(next);
+        if let Some(win) = self.windows.get_mut(&excluded) {
+            win.sent = None;
+        }
+        self.configure(excluded);
+        self.render_frame(excluded);
+    }
+
+    fn relative_clamp_frame(old_frame: Rect, old_area: Rect, target_area: Rect, extents: Extents) -> Rect {
+        let offset_x = (old_frame.x - old_area.x).max(0);
+        let offset_y = (old_frame.y - old_area.y).max(0);
+        let min_w = extents.left + extents.right + 1;
+        let min_h = extents.top + extents.bottom + 1;
+        let fit_w = old_frame.w.min(target_area.w).max(min_w);
+        let fit_h = old_frame.h.min(target_area.h).max(min_h);
+        place::clamp(
+            Rect::new(target_area.x + offset_x, target_area.y + offset_y, fit_w, fit_h),
+            target_area,
+        )
+    }
+
+    fn cancel_window_effect(&mut self, id: WindowId) {
+        if self.effects.cancel(id).is_some() {
+            self.out.push(Command::Effect { id, transform: None });
+        }
+    }
+
+    fn record_agent_pid(&mut self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.agent_pids
+            .retain(|_, seen| now.saturating_duration_since(*seen) <= Duration::from_secs(60));
+        self.agent_pids.insert(pid, now);
+    }
+
+    /// Move `id` (and any direct transient children) onto `_SELKIES_AGENT_SCREEN` (`Seat 1`),
+    /// focusing it on `Agent keyboard` and restoring `Seat 0` focus to the topmost remaining
+    /// `Seat 0` window if `id` held `Seat 0` focus.
+    pub(crate) fn send_to_agent_screen(&mut self, id: WindowId) -> bool {
+        let Some(agent_area) = self.agent_screen else {
+            return false;
+        };
+        let Some(win) = self.win(id) else {
+            return false;
+        };
+        if matches!(win.info.window_type, WindowType::Desktop | WindowType::Dock) {
+            return false;
+        }
+        if win.on_agent_screen {
+            if win.minimized {
+                self.set_minimized(id, false);
+            }
+            self.set_agent_focus(Some(id));
+            return true;
+        }
+        if self.grab.as_ref().is_some_and(|g| g.window == id) {
+            self.end_grab();
+        }
+        if self.menu.as_ref().is_some_and(|m| m.window == Some(id)) {
+            self.close_menu();
+        }
+        if let Some(cycle) = self.cycle.as_mut() {
+            cycle.windows.retain(|w| *w != id);
+            if cycle.windows.is_empty() {
+                self.cycle = None;
+                self.out.push(Command::ClearOverlay(CYCLE_KEY));
+            } else {
+                cycle.index = cycle.index.min(cycle.windows.len() - 1);
+            }
+        }
+        self.cancel_window_effect(id);
+        if self.win(id).is_some_and(|w| w.minimized) {
+            self.set_minimized(id, false);
+        }
+
+        let old_output = self.windows[&id].output;
+        let old_area = self.workarea(old_output);
+        let was_maximized = self.windows[&id].maximized;
+        let was_fullscreen = self.windows[&id].fullscreen;
+        let was_tiled = self.windows[&id].tile.is_some();
+
+        if was_maximized {
+            self.set_maximized(id, false);
+            self.cancel_window_effect(id);
+        } else if was_tiled {
+            self.set_tile(id, None);
+            self.cancel_window_effect(id);
+        }
+
+        let agent_output_id = self
+            .outputs
+            .iter()
+            .find(|o| Self::is_agent_output(o))
+            .map_or(AGENT_OUTPUT_ID, |o| o.id);
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.on_agent_screen = true;
+            win.output = agent_output_id;
+            win.desktop = None;
+            win.hidden = false;
+            win.hover = None;
+            win.pressed = None;
+            win.sent = None;
+            win.frame_key = None;
+        }
+        if let Some(pid) = self.windows[&id].info.pid.filter(|&p| p != 0) {
+            self.record_agent_pid(pid);
+        }
+
+        if was_fullscreen {
+            self.set_rect(id, agent_area);
+        } else {
+            let extents = self.extents_of(id);
+            let old_frame = self.windows[&id].rect.grown(extents);
+            let target_frame = Self::relative_clamp_frame(old_frame, old_area, agent_area, extents);
+            self.set_rect(id, grab::client_of(target_frame, extents));
+            if was_maximized {
+                self.set_maximized(id, true);
+                self.cancel_window_effect(id);
+            }
+        }
+
+        self.mru.retain(|w| *w != id);
+        if self.focus == Some(id) {
+            self.focus_fallback_excluding(id);
+        }
+        self.set_agent_focus(Some(id));
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.sent = None;
+            win.frame_key = None;
+        }
+        self.configure(id);
+        self.render_frame(id);
+
+        let children: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| !w.on_agent_screen && w.info.parent == Some(id))
+            .map(|(&child, _)| child)
+            .collect();
+        for child in children {
+            self.send_to_agent_screen(child);
+        }
+        self.emit_stack();
+        true
+    }
+
+    pub(crate) fn send_window_to_agent_screen(&mut self, id: WindowId, out: &mut Vec<Command>) -> bool {
+        let moved = self.send_to_agent_screen(id);
+        out.append(&mut self.out);
+        moved
+    }
+
+    /// Move `id` (and any direct transient children) from `_SELKIES_AGENT_SCREEN` (`Seat 1`)
+    /// back onto `target_output`, detaching `Seat 1` focus and activating it on `Seat 0`.
+    /// When `keep_rect` is true (user drag onto a user output), the current position is kept and
+    /// clamped to `target_output`'s workarea instead of being re-offset from the agent output.
+    fn move_off_agent_screen(&mut self, id: WindowId, target_output: OutputId, keep_rect: bool) -> bool {
+        let Some(win) = self.win(id) else {
+            return false;
+        };
+        if matches!(win.info.window_type, WindowType::Desktop | WindowType::Dock) {
+            return false;
+        }
+        if !win.on_agent_screen {
+            self.activate(id);
+            return true;
+        }
+        self.cancel_window_effect(id);
+        if self.win(id).is_some_and(|w| w.minimized) {
+            self.set_minimized(id, false);
+        }
+
+        let target_area = self.workarea(target_output);
+        let target_output_rect = self.output_rect(target_output);
+        let old_area = self.agent_screen.unwrap_or(target_area);
+        let was_maximized = self.windows[&id].maximized;
+        let was_fullscreen = self.windows[&id].fullscreen;
+        let was_tile = self.windows[&id].tile;
+
+        if !keep_rect {
+            if was_maximized {
+                self.set_maximized(id, false);
+                self.cancel_window_effect(id);
+            } else if was_tile.is_some() {
+                self.set_tile(id, None);
+                self.cancel_window_effect(id);
+            }
+        }
+
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.on_agent_screen = false;
+            win.output = target_output;
+            win.desktop = Some(self.current_desktop);
+            win.hidden = false;
+            win.sent = None;
+            win.frame_key = None;
+        }
+        if let Some(pid) = self.windows[&id].info.pid.filter(|&p| p != 0) {
+            let still_has_agent_win = self
+                .windows
+                .values()
+                .any(|w| w.mapped && w.on_agent_screen && w.info.pid == Some(pid));
+            if !still_has_agent_win {
+                self.agent_pids.remove(&pid);
+            }
+        }
+
+        if was_fullscreen {
+            self.set_rect(id, target_output_rect);
+        } else if keep_rect {
+            let extents = self.extents_of(id);
+            let clamped = place::clamp(self.windows[&id].rect.grown(extents), target_area);
+            self.set_rect(id, grab::client_of(clamped, extents));
+        } else {
+            let extents = self.extents_of(id);
+            let old_frame = self.windows[&id].rect.grown(extents);
+            let target_frame = Self::relative_clamp_frame(old_frame, old_area, target_area, extents);
+            self.set_rect(id, grab::client_of(target_frame, extents));
+            if was_maximized {
+                self.set_maximized(id, true);
+                self.cancel_window_effect(id);
+            } else if let Some(zone) = was_tile {
+                self.set_tile(id, Some(zone));
+                self.cancel_window_effect(id);
+            }
+        }
+
+        self.agent_mru.retain(|w| *w != id);
+        if self.agent_pinned.is_some_and(|(p, _)| p == id) {
+            self.agent_pinned = None;
+        }
+        if self.agent_focus == Some(id) {
+            let next_agent = self.next_agent_focus(Some(id));
+            self.set_agent_focus(next_agent);
+        }
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.sent = None;
+            win.frame_key = None;
+        }
+        self.configure(id);
+        self.render_frame(id);
+        self.set_focus(Some(id));
+
+        let children: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| w.on_agent_screen && w.info.parent == Some(id))
+            .map(|(&child, _)| child)
+            .collect();
+        for child in children {
+            self.move_off_agent_screen(child, target_output, false);
+        }
+        self.emit_stack();
+        true
+    }
+
+    /// Pull `id` (and any direct transient children) from `_SELKIES_AGENT_SCREEN` (`Seat 1`)
+    /// back onto the primary `Seat 0` output workarea, detaching `Seat 1` focus and activating
+    /// the pulled window on `Seat 0`.
+    pub(crate) fn pull_from_agent_screen(&mut self, id: WindowId) -> bool {
+        let primary_id = self.primary_output().map(|o| o.id).unwrap_or(0);
+        self.move_off_agent_screen(id, primary_id, false)
+    }
+
+    fn detach_from_agent_screen_to(&mut self, id: WindowId, target_output: OutputId) -> bool {
+        self.move_off_agent_screen(id, target_output, true)
+    }
+
+    pub(crate) fn pull_window_from_agent_screen(&mut self, id: WindowId, out: &mut Vec<Command>) -> bool {
+        let moved = self.pull_from_agent_screen(id);
+        out.append(&mut self.out);
+        moved
     }
 
     // ---- frames ------------------------------------------------------------------------------
@@ -2793,7 +3616,7 @@ impl Engine {
             return;
         }
         let scale = self.scale_of(win.output);
-        let active = self.focus == Some(id);
+        let active = self.is_focused_on_its_seat(id);
         let shadow = self.backend == Backend::Wayland && !win.maximized && !self.apart;
         let key = FrameKey {
             title: win.info.title.clone(),
@@ -2899,12 +3722,20 @@ impl Engine {
                 // A window that places itself gets exactly what it asks: a panel laying itself
                 // along an edge or a desktop window growing over a new screen is never clamped
                 // into the workarea its own strut shrank.
-                let exact = places_itself(win.info.window_type);
+                let on_agent = win.on_agent_screen;
+                let exact = places_itself(win.info.window_type) && !on_agent;
                 let extents = self.extents_of(id);
+                let area = self.workarea(win.output);
                 let mut wanted = win.rect;
                 if rect.w > 0 && rect.h > 0 {
                     wanted.w = rect.w;
                     wanted.h = rect.h;
+                }
+                if on_agent {
+                    let max_cw = (area.w - extents.left - extents.right).max(1);
+                    let max_ch = (area.h - extents.top - extents.bottom).max(1);
+                    wanted.w = wanted.w.min(max_cw);
+                    wanted.h = wanted.h.min(max_ch);
                 }
                 if exact || (win.placed && (rect.x != win.rect.x || rect.y != win.rect.y)) {
                     wanted.x = rect.x;
@@ -2913,7 +3744,6 @@ impl Engine {
                 let client = if exact {
                     wanted
                 } else {
-                    let area = self.workarea(win.output);
                     grab::client_of(place::clamp(wanted.grown(extents), area), extents)
                 };
                 if !win.placed {
@@ -2931,8 +3761,9 @@ impl Engine {
             Request::Raise => self.raise(id),
             Request::Lower => self.lower(id),
             Request::Attention(on) => {
+                let already_focused = self.is_focused_on_its_seat(id);
                 if let Some(win) = self.windows.get_mut(&id) {
-                    win.attention = on && self.focus != Some(id);
+                    win.attention = on && !already_focused;
                 }
             }
             Request::Above(on) => {
@@ -2954,6 +3785,13 @@ impl Engine {
                 self.emit_stack();
             }
             Request::Shade(on) => self.set_shaded(id, on),
+            Request::AgentScreen(on) => {
+                if on {
+                    self.send_to_agent_screen(id);
+                } else {
+                    self.pull_from_agent_screen(id);
+                }
+            }
         }
     }
 
@@ -3071,6 +3909,7 @@ impl Engine {
                 };
                 let zone = self
                     .output_at(x, y)
+                    .filter(|o| !Self::is_agent_output(o))
                     .and_then(|o| grab::zone_at(o.rect, x, y).map(|zone| (zone, o.id)));
                 self.dwell_on_zone(zone, (x, y));
                 grab::client_of(frame, extents)
@@ -3148,7 +3987,11 @@ impl Engine {
                 }
             }
             if let Some((zone, output)) = preview {
-                if let Some(win) = self.windows.get_mut(&id) {
+                let pulled_off_agent = self.win(id).is_some_and(|w| w.on_agent_screen)
+                    && !self.output(output).is_some_and(Self::is_agent_output);
+                if pulled_off_agent {
+                    self.detach_from_agent_screen_to(id, output);
+                } else if let Some(win) = self.windows.get_mut(&id) {
                     win.output = output;
                 }
                 match zone {
@@ -3160,10 +4003,15 @@ impl Engine {
             }
             if let Some(rect) = self.win(id).map(|w| w.rect) {
                 let output = self.output_of_rect(rect).map(|o| o.id);
-                if let Some(output) = output
-                    && let Some(win) = self.windows.get_mut(&id)
-                {
-                    win.output = output;
+                if let Some(output) = output {
+                    let pulled_off_agent = self.win(id).is_some_and(|w| w.on_agent_screen)
+                        && !self.output(output).is_some_and(Self::is_agent_output)
+                        && !self.rect_is_on_agent_screen(rect);
+                    if pulled_off_agent {
+                        self.detach_from_agent_screen_to(id, output);
+                    } else if let Some(win) = self.windows.get_mut(&id) {
+                        win.output = output;
+                    }
                 }
             }
             self.render_frame(id);
@@ -3866,6 +4714,11 @@ impl Engine {
                     self.snap(id, *edge);
                 }
             }
+            Action::SendToAgentScreen => {
+                if let Some(id) = target {
+                    self.send_to_agent_screen(id);
+                }
+            }
             Action::GoToDesktop(to) => {
                 let index = self.resolve_desktop(*to);
                 self.switch_desktop(index);
@@ -4387,6 +5240,14 @@ impl Engine {
             false,
         ));
         entries.push(Entry::Separator { label: None });
+        if self.agent_screen.is_some() && !win.on_agent_screen {
+            entries.push(item(
+                "Send to Agent Screen",
+                vec![Action::SendToAgentScreen],
+                true,
+                false,
+            ));
+        }
         if self.desktop_count > 1 {
             entries.push(Entry::Submenu {
                 label: tr("Send to desktop").to_string(),
@@ -4459,7 +5320,11 @@ impl Engine {
         if self.windows.get(&id).is_some_and(|w| w.minimized) {
             self.set_minimized(id, false);
         }
-        self.set_focus(Some(id));
+        if self.is_agent_window(id) {
+            self.set_agent_focus(Some(id));
+        } else {
+            self.set_focus(Some(id));
+        }
     }
 
     /// The window list: every listed window, the stack's top first and the minimized ones, in
@@ -5370,11 +6235,12 @@ impl WindowPolicy for Engine {
                 frame: self.extents_of(*id),
                 origin: (win.rect.x, win.rect.y),
                 shape: None,
-                states: win.states(self.focus == Some(*id)),
+                states: win.states(self.is_focused_on_its_seat(*id)),
                 shaded: win.shaded,
                 mapped: win.mapped,
                 desktop: win.desktop,
                 listed: win.listed(),
+                on_agent_screen: win.on_agent_screen,
             })
         };
         let mut unshown: Vec<&WindowId> = self
@@ -5491,6 +6357,7 @@ mod tests {
                 workarea: Rect::new(0, 0, 1280, 768),
                 scale: 1.0,
                 primary: true,
+                agent: false,
             }]),
             &mut out,
         );
@@ -6073,6 +6940,7 @@ mod tests {
             workarea: Rect::new(x, 0, 1280, 768),
             scale: 1.0,
             primary,
+            agent: false,
         };
         open(&mut engine, 1, 400, 300);
         engine.set_rect(1, Rect::new(600, 200, 400, 300));
@@ -7108,6 +7976,7 @@ mod tests {
                     workarea: Rect::new(0, 0, w, h),
                     scale,
                     primary: true,
+                    agent: false,
                 }]
             };
             let mut out = Vec::new();
@@ -7157,6 +8026,7 @@ mod tests {
                 workarea: Rect::new(0, 0, 1920, 1080),
                 scale: 1.0,
                 primary: true,
+                agent: false,
             }]),
             &mut out,
         );
@@ -7215,6 +8085,7 @@ mod tests {
                 workarea: Rect::new(0, 0, 1280, 768),
                 scale: 1.0,
                 primary: true,
+                agent: false,
             }]),
             &mut out,
         );
@@ -7793,5 +8664,288 @@ mod tests {
             engine.windows[&1].rect,
             Rect::new(before.x + 20, before.y + 10, before.w, before.h)
         );
+    }
+
+    /// Two-seat isolation: `SendToAgentScreen`, `Request::AgentScreen(bool)`, and drag-off
+    /// move normal and maximized windows cleanly between `Seat 0` and `_SELKIES_AGENT_SCREEN`
+    /// (`Seat 1`), show `"Send to Agent Screen"` in `client-menu` only for `Seat 0` windows when
+    /// an agent screen exists, populate `OutputInfo.agent` and `WindowView.on_agent_screen`,
+    /// exclude `Seat 1` windows from `Alt+Tab` / `ShowDesktop` / desktop switches, and keep
+    /// transient, same-PID, and agent-positioned windows isolated on `Seat 1` without disturbing
+    /// `Seat 0` focus.
+    #[test]
+    fn agent_screen_isolates_focus_menus_cycle_and_handover() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        let agent_rect = Rect::new(1288, 808, 1920, 1080);
+        let mut out = Vec::new();
+        engine.handle(
+            Event::Outputs(vec![
+                OutputInfo {
+                    id: 0,
+                    rect: Rect::new(0, 0, 1280, 800),
+                    workarea: Rect::new(0, 0, 1280, 768),
+                    scale: 1.0,
+                    primary: true,
+                    agent: false,
+                },
+                OutputInfo {
+                    id: AGENT_OUTPUT_ID,
+                    rect: agent_rect,
+                    workarea: agent_rect,
+                    scale: 1.0,
+                    primary: false,
+                    agent: true,
+                },
+            ]),
+            &mut out,
+        );
+        assert_eq!(engine.agent_screen(), Some(agent_rect));
+
+        // Open two Seat 0 windows; window 2 holds Seat 0 focus.
+        let mut w1 = info(1);
+        w1.pid = Some(100);
+        engine.handle(Event::Added(w1), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 1,
+                size: Size { w: 500, h: 400 },
+            },
+            &mut out,
+        );
+        let mut w2 = info(2);
+        w2.pid = Some(200);
+        engine.handle(Event::Added(w2), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 600, h: 450 },
+            },
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(2));
+        assert_eq!(engine.agent_focus(), None);
+
+        // `client-menu` on Seat 0 window 2 includes "Send to Agent Screen".
+        let menu_seat0 = engine.client_menu(Some(2));
+        assert!(menu_seat0.iter().any(|e| matches!(
+            e,
+            Entry::Item { label, actions, .. }
+                if label == "Send to Agent Screen" && actions == &vec![Action::SendToAgentScreen]
+        )));
+
+        // Maximize window 2 on Seat 0, then send it to the Agent Screen via Action::SendToAgentScreen.
+        engine.handle(
+            Event::Request {
+                id: 2,
+                request: Request::Maximize,
+            },
+            &mut out,
+        );
+        assert!(engine.windows[&2].maximized);
+        out.clear();
+        engine.run_action(&Action::SendToAgentScreen, Some(2), (100.0, 100.0));
+        out.append(&mut engine.out);
+
+        // Window 2 is now maximized on AGENT_OUTPUT_ID (`Seat 1`), Seat 0 focus fell back to 1!
+        assert!(engine.is_agent_window(2));
+        assert_eq!(engine.agent_windows(), vec![2]);
+        assert_eq!(engine.agent_focus(), Some(2));
+        assert_eq!(engine.take_agent_focus_change(), Some(Some(2)));
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.view().focus, Some(1));
+        assert!(
+            engine
+                .view()
+                .windows
+                .iter()
+                .find(|w| w.info.id == 2)
+                .is_some_and(|w| w.on_agent_screen && !w.listed && w.states.activated)
+        );
+        assert!(!engine.windows[&2].listed());
+        assert!(engine.windows[&2].maximized);
+        assert!(agent_rect.contains(
+            engine.windows[&2].rect.x + engine.windows[&2].rect.w / 2,
+            engine.windows[&2].rect.y + engine.windows[&2].rect.h / 2,
+        ));
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Focus(Some(2)))),
+            "Command::Focus must never point to a Seat 1 window"
+        );
+        // `client-menu` on a Seat 1 window omits "Send to Agent Screen".
+        assert!(!engine.client_menu(Some(2)).iter().any(|e| matches!(
+            e,
+            Entry::Item { label, .. } if label == "Send to Agent Screen"
+        )));
+
+        // `Request::Activate` on Seat 1 window 2 keeps Seat 0 focus on window 1!
+        out.clear();
+        engine.handle(
+            Event::Request {
+                id: 2,
+                request: Request::Activate,
+            },
+            &mut out,
+        );
+        assert_eq!(engine.focus, Some(1));
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(Some(2)))));
+        assert_eq!(engine.take_agent_focus_change(), Some(Some(2)));
+
+        // Transient dialog for Seat 1 window 2, same-PID window (pid=200), and agent-positioned
+        // window all open on Seat 1 and NEVER steal Seat 0 focus from window 1!
+        out.clear();
+        let mut dialog = info(3);
+        dialog.parent = Some(2);
+        dialog.window_type = WindowType::Dialog;
+        engine.handle(Event::Added(dialog), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 3,
+                size: Size { w: 300, h: 180 },
+            },
+            &mut out,
+        );
+        assert!(engine.is_agent_window(3));
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.agent_focus(), Some(3));
+        assert!(agent_rect.contains(engine.windows[&3].rect.x, engine.windows[&3].rect.y));
+
+        let mut same_pid = info(4);
+        same_pid.pid = Some(200);
+        engine.handle(Event::Added(same_pid), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 4,
+                size: Size { w: 400, h: 300 },
+            },
+            &mut out,
+        );
+        assert!(engine.is_agent_window(4));
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.agent_focus(), Some(4));
+
+        let mut at_agent = info(5);
+        at_agent.requested = Some(Rect::new(1500, 1000, 320, 240));
+        at_agent.positioned = true;
+        engine.handle(Event::Added(at_agent), &mut out);
+        engine.handle(
+            Event::Mapped {
+                id: 5,
+                size: Size { w: 320, h: 240 },
+            },
+            &mut out,
+        );
+        assert!(engine.is_agent_window(5));
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.agent_focus(), Some(5));
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(Some(3..=5)))));
+
+        // Alt+Tab (`NextWindow`), `ShowDesktop`, and virtual desktop switch exclude Seat 1 windows.
+        engine.run_action(&Action::NextWindow, Some(1), (0.0, 0.0));
+        assert_eq!(
+            engine.cycle.as_ref().map(|c| c.windows.clone()),
+            Some(vec![1]),
+            "Alt+Tab must only list Seat 0 windows"
+        );
+        engine.finish_cycle(false);
+        engine.run_action(&Action::ShowDesktop, None, (0.0, 0.0));
+        assert!(engine.windows[&1].minimized);
+        assert!(!engine.windows[&2].minimized && !engine.windows[&5].minimized);
+        engine.run_action(&Action::ToggleShowDesktop, None, (0.0, 0.0));
+        engine.run_action(&Action::GoToDesktop(DesktopTarget::Next), None, (0.0, 0.0));
+        assert!(!engine.windows[&2].hidden && !engine.windows[&5].hidden);
+        engine.run_action(&Action::GoToDesktop(DesktopTarget::Previous), None, (0.0, 0.0));
+
+        // Shifting AGENT_OUTPUT_ID shifts parked normal and maximized Seat 1 windows along with it.
+        let shifted_agent = Rect::new(1608, 908, 1920, 1080);
+        let before_5 = engine.windows[&5].rect;
+        engine.handle(
+            Event::Outputs(vec![
+                OutputInfo {
+                    id: 0,
+                    rect: Rect::new(0, 0, 1600, 900),
+                    workarea: Rect::new(0, 0, 1600, 868),
+                    scale: 1.0,
+                    primary: true,
+                    agent: false,
+                },
+                OutputInfo {
+                    id: AGENT_OUTPUT_ID,
+                    rect: shifted_agent,
+                    workarea: shifted_agent,
+                    scale: 1.0,
+                    primary: false,
+                    agent: true,
+                },
+            ]),
+            &mut out,
+        );
+        assert_eq!(
+            (
+                engine.windows[&5].rect.x - before_5.x,
+                engine.windows[&5].rect.y - before_5.y
+            ),
+            (320, 100)
+        );
+        assert!(shifted_agent.contains(
+            engine.windows[&2].rect.x + engine.windows[&2].rect.w / 2,
+            engine.windows[&2].rect.y + engine.windows[&2].rect.h / 2,
+        ));
+
+        // Pulling window 5 back to Seat 0 via `Request::AgentScreen(false)` moves it to primary,
+        // focuses it on Seat 0, and moves Seat 1 focus back to window 4!
+        out.clear();
+        engine.handle(
+            Event::Request {
+                id: 5,
+                request: Request::AgentScreen(false),
+            },
+            &mut out,
+        );
+        assert!(!engine.is_agent_window(5));
+        assert!(engine.windows[&5].listed());
+        assert_eq!(engine.focus, Some(5));
+        assert_eq!(engine.agent_focus(), Some(4));
+        assert_eq!(engine.take_agent_focus_change(), Some(Some(4)));
+        assert!(Rect::new(0, 0, 1600, 868).contains(
+            engine.windows[&5].rect.x + engine.windows[&5].rect.w / 2,
+            engine.windows[&5].rect.y + engine.windows[&5].rect.h / 2,
+        ));
+
+        // Sending window 5 back via `Request::AgentScreen(true)` then dragging it back onto output 0
+        // detaches it cleanly from the agent screen.
+        engine.handle(
+            Event::Request {
+                id: 5,
+                request: Request::AgentScreen(true),
+            },
+            &mut out,
+        );
+        assert!(engine.is_agent_window(5));
+        engine.begin_grab(5, GrabKind::Move, Some(1));
+        if let Some(win) = engine.windows.get_mut(&5) {
+            win.rect = Rect::new(100, 100, 320, 240);
+        }
+        engine.end_grab();
+        assert!(!engine.is_agent_window(5));
+        assert_eq!(engine.focus, Some(5));
+
+        // Pulling maximized window 2 (with child dialog 3) preserves maximized state on Seat 0!
+        out.clear();
+        assert!(engine.pull_window_from_agent_screen(2, &mut out));
+        assert!(!engine.is_agent_window(2) && !engine.is_agent_window(3));
+        assert!(engine.windows[&2].maximized);
+        assert!(Rect::new(0, 0, 1600, 868).contains(
+            engine.windows[&2].rect.x + engine.windows[&2].rect.w / 2,
+            engine.windows[&2].rect.y + engine.windows[&2].rect.h / 2,
+        ));
+
+        // Pulling the last Seat 1 window (4) detaches Seat 1 focus (`Some(None)`).
+        out.clear();
+        assert!(engine.pull_window_from_agent_screen(4, &mut out));
+        assert!(engine.agent_windows().is_empty());
+        assert_eq!(engine.agent_focus(), None);
+        assert_eq!(engine.take_agent_focus_change(), Some(None));
+        assert_eq!(engine.focus, Some(4));
     }
 }
