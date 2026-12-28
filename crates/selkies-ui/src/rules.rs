@@ -104,8 +104,13 @@ impl Backends<'_> {
     }
 
     /// Whether a stream asked for in 4:4:4 is one: not where the side it runs on has only 4:2:0.
+    /// VA-API and Media Foundation hand a 4:4:4 they lack to the software encoder, where another
+    /// engine streams 4:2:0.
     pub(crate) fn streams_full_color(self, use_cpu: bool) -> bool {
-        let software = use_cpu || !self.has("hardware") || self.full_color_in_software(true);
+        let engine = self.0.get("hardware").and_then(Value::as_str);
+        let hands_over = matches!(engine, Some("vaapi" | "mediafoundation"))
+            && self.full_color_in_software(true);
+        let software = use_cpu || !self.has("hardware") || hands_over;
         let side = if software { "software" } else { "hardware" };
         self.full_color(side) != Some(false)
     }

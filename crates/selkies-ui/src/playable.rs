@@ -366,4 +366,22 @@ mod tests {
         server(&mut state, "encoder", json!("jpeg"));
         assert_eq!(offers(&state), (false, false), "no video");
     }
+
+    #[test]
+    fn an_engine_without_full_color_streams_as_the_server_has_it() {
+        for (engine, cpu, full) in [
+            ("vaapi", false, true),
+            ("mediafoundation", false, true),
+            ("nvenc", false, false),
+            ("nvenc", true, true),
+        ] {
+            let mut state = session("h265enc", &[]);
+            let table = json!({"h265": {"hardware": engine, "software": "x265",
+                "fullcolor": {"hardware": false, "software": true}}});
+            server(&mut state, "encoder_backends", table);
+            server(&mut state, "video_fullcolor", json!(true));
+            server(&mut state, "use_cpu", json!(cpu));
+            assert_eq!(state.streams_full_color(), full, "{engine} {cpu}");
+        }
+    }
 }
