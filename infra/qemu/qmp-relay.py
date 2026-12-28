@@ -101,10 +101,13 @@ said = {}
 
 
 def log(name, reply):
-    """Prints an answer where it differs from the last one to the same command."""
+    """Prints an answer where it differs from the last one to the same command.
+
+    Of a command that is not passed on, not even the name: whoever asks could write the log's lines.
+    """
     answer = reply["error"].get("desc", "error") if "error" in reply else "ok"
     if name not in COMMANDS:
-        name = "another command"
+        name, answer = "another command", "is not passed on"
     if said.get(name) != answer:
         print(name, answer, flush=True)
     said[name] = answer

@@ -101,6 +101,7 @@ fn qemu(listener: &UnixListener, asked: &Sender<Asked>) {
 struct Relay {
     process: Child,
     socket: PathBuf,
+    log: PathBuf,
     asked: Receiver<Asked>,
 }
 
@@ -116,7 +117,7 @@ impl Relay {
         static STARTED: AtomicUsize = AtomicUsize::new(0);
         let number = STARTED.fetch_add(1, Ordering::Relaxed);
         let at = |name: &str| workdir().join(format!("{name}-{}-{number}", std::process::id()));
-        let (socket, qmp) = (at("relay"), at("qmp"));
+        let (socket, qmp, log) = (at("relay"), at("qmp"), at("log"));
         for path in [&socket, &qmp] {
             let _ = std::fs::remove_file(path);
         }
@@ -132,12 +133,13 @@ impl Relay {
             .arg(repo().join("infra/qemu/qmp-relay.py"))
             .arg(&socket)
             .arg(format!("qmp:{}", qmp.display()))
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
             .spawn()
             .expect("python3");
         Self {
             process,
             socket,
+            log,
             asked,
         }
     }
@@ -277,6 +279,20 @@ fn nothing_else_of_a_request_reaches_qemu() {
     assert!(rest.is_empty());
     relay.client().say(r#"{"execute": "query-chardev"}"#, None);
     assert_eq!(relay.passed().0, built("query-chardev"));
+}
+
+#[test]
+fn whoever_asks_writes_no_line_of_the_log() {
+    let relay = Relay::start();
+    let mut client = relay.client();
+    for number in 0..3 {
+        let name = format!("{number}\nsystem_reset ok");
+        let reply = client.say(&json!({"execute": name}).to_string(), None);
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+    client.say(r#"{"execute": "query-chardev"}"#, None);
+    let log = std::fs::read_to_string(&relay.log).unwrap();
+    assert_eq!(log, "another command is not passed on\nquery-chardev ok\n");
 }
 
 #[test]
