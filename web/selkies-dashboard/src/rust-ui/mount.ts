@@ -79,7 +79,7 @@ const STANDARD_PAD_MAP: ReadonlyArray<readonly [number, WasmPadButton]> = [
 ];
 
 const CURSOR_CSS: Readonly<Record<CursorKind, string>> = {
-  [CURSOR_DEFAULT]: '',
+  [CURSOR_DEFAULT]: 'default',
   [CURSOR_POINTER]: 'pointer',
   [CURSOR_GRAB]: 'grab',
   [CURSOR_GRABBING]: 'grabbing',
@@ -374,14 +374,40 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
   const spoken = new SpokenInterface(bridge, canvas, (input) => { coreBridge?.dispatchInput(input); },
     (shows) => { coreBridge?.followDeviceLists(shows); });
 
-  // Manage body cursor override strictly while hovering or dragging overlay controls.
-  let appliedCursor = '';
-  const syncCursor = (active: boolean): void => {
-    const next = active ? CURSOR_CSS[bridge.cursor()] : '';
-    if (next !== appliedCursor) {
-      appliedCursor = next;
-      document.body.style.cursor = next;
+  /**
+   * Shows the pointer the interface asks for while it is over the interface, and gives the stream its
+   * own back after. The canvas takes no events, so the pointer is the one of the stream's element
+   * below, which the core sets inline and `!important`: none at all where it paints the remote one
+   * itself. The core also sets it with the mouse at rest, as the remote pointer changes, so the
+   * element is watched meanwhile and what the core set is kept as the one to give back. The core's
+   * plain `default` and `auto` are not `!important`, which tells them from the interface's.
+   */
+  let shownCursor = '';
+  let streamCursor: [value: string, priority: string] = ['', ''];
+  const streamInput = (): HTMLElement | null => document.getElementById('overlayInput');
+  const showsOurs = (style: CSSStyleDeclaration): boolean => shownCursor !== ''
+    && style.getPropertyValue('cursor') === shownCursor && style.getPropertyPriority('cursor') === 'important';
+  const showCursor = (style: CSSStyleDeclaration, next: string): void => {
+    if (!showsOurs(style)) streamCursor = [style.getPropertyValue('cursor'), style.getPropertyPriority('cursor')];
+    shownCursor = next;
+    style.setProperty('cursor', next, 'important');
+  };
+  const cursorWatch = new MutationObserver(() => {
+    const style = streamInput()?.style;
+    if (style && shownCursor !== '' && !showsOurs(style)) showCursor(style, shownCursor);
+  });
+  const syncCursor = (hit: number): void => {
+    const next = hit === HIT_PASS_THROUGH ? '' : hit === HIT_UI_CONTROL ? CURSOR_CSS[bridge.cursor()] : 'default';
+    const input = streamInput();
+    if (!input || next === shownCursor) return;
+    if (next === '') {
+      cursorWatch.disconnect();
+      if (showsOurs(input.style)) input.style.setProperty('cursor', ...streamCursor);
+      shownCursor = '';
+      return;
     }
+    if (shownCursor === '') cursorWatch.observe(input, { attributes: true, attributeFilter: ['style'] });
+    showCursor(input.style, next);
   };
 
   let activePointerId: number | null = null;
@@ -843,7 +869,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
 
     if (hit === HIT_PASS_THROUGH && !ownsDrag) {
       if (bridge.pressedBeside()) coreBridge?.scheduleFrame();
-      syncCursor(false);
+      syncCursor(HIT_PASS_THROUGH);
       if (document.activeElement === canvas) {
         canvas.blur();
       }
@@ -871,10 +897,10 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     });
     if (hit === HIT_BACKDROP_DISMISS) {
       hoverActive = false;
-      syncCursor(false);
+      syncCursor(hit);
     } else {
       hoverActive = true;
-      syncCursor(true);
+      syncCursor(HIT_UI_CONTROL);
     }
   };
 
@@ -897,7 +923,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       event.stopImmediatePropagation();
       coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
       hoverActive = true;
-      syncCursor(true);
+      syncCursor(HIT_UI_CONTROL);
       return;
     }
 
@@ -905,7 +931,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       event.stopImmediatePropagation();
     }
 
-    syncCursor(false);
+    syncCursor(hit);
     if (hoverActive) {
       hoverActive = false;
       coreBridge?.dispatchInput({ kind: 'pointer_move', x, y });
@@ -937,7 +963,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     const hit = bridge.hitTest(x, y);
 
     if (!ownsDrag && hit === HIT_PASS_THROUGH) {
-      syncCursor(false);
+      syncCursor(HIT_PASS_THROUGH);
       return;
     }
 
@@ -949,7 +975,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       y,
       button: mouseButtonOf(event.button),
     });
-    syncCursor(bridge.hitTest(x, y) === HIT_UI_CONTROL);
+    syncCursor(bridge.hitTest(x, y));
   };
 
   const onPointerCancel = (event: PointerEvent): void => {
@@ -965,7 +991,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     if (ownsDrag) activePointerId = null;
     const hit = bridge.hitTest(x, y);
     if (!ownsDrag && hit === HIT_PASS_THROUGH) {
-      syncCursor(false);
+      syncCursor(HIT_PASS_THROUGH);
       return;
     }
     event.stopImmediatePropagation();
@@ -976,7 +1002,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       y,
       button: mouseButtonOf(event.button),
     });
-    syncCursor(false);
+    syncCursor(HIT_PASS_THROUGH);
   };
 
   const onMouseEvent = (event: MouseEvent): void => {
@@ -1195,7 +1221,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     update: (session) => { coreBridge?.update(session); },
     dispose(): void {
       disposed = true;
-      syncCursor(false);
+      syncCursor(HIT_PASS_THROUGH);
       syncRootTouchAction(false);
       clearMouseSuppression();
       if (fullscreenSyncTimer !== null) {
