@@ -153,16 +153,20 @@ function Get-Seen([string]$name) {
     $fields
 }
 
-# Press a button of a window at the screen, each by what it says
-function Press-Button([string]$window, [string]$button, [int]$seconds) {
+# A button of a window at the screen that can be pressed, each by what it says
+function Find-Button([string]$window, [string]$button, [int]$seconds) {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $buttons = [Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
-    $found = Wait-For "a button '$button' in a window '$window'" $seconds {
+    Wait-For "a button '$button' in a window '$window'" $seconds {
         [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', [Windows.Automation.Condition]::TrueCondition) |
             Where-Object { $_.Current.Name -match $window } | ForEach-Object { $_.FindAll('Descendants', $buttons) } |
             Where-Object { $_.Current.Name -match $button -and $_.Current.IsEnabled } | Select-Object -First 1
     }
+}
+
+function Press-Button([string]$window, [string]$button, [int]$seconds) {
+    $found = Find-Button $window $button $seconds
     $found.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
@@ -596,8 +600,10 @@ Invoke-Part 'The line brings a monitor, and the server finds it' {
         $shell = Start-Process powershell.exe $line -PassThru -RedirectStandardOutput "$Out\line.log" -RedirectStandardError "$Out\line-errors.log"
         $null = $shell.Handle
         try {
-            # Selkies is there, so its installer is closed, and the driver comes all the same
-            Press-Button '^Selkies Setup$' '^Cancel$' 90
+            # Selkies is there, so its installer is closed, and the driver comes all the same. Its first page has
+            # to be up: the one before it, which goes by itself, has a Cancel too, and a press there is lost.
+            Find-Button '^Selkies Setup$' '^Next$' 90 | Out-Null
+            Press-Button '^Selkies Setup$' '^Cancel$' 20
             Press-Button '^Selkies Setup$|^Selkies$' '^Yes$' 20
             Press-Button '^Selkies Setup$' '^Finish$' 60
             Wait-For 'Windows asks about the publisher, or the line ends' 120 {
