@@ -41,7 +41,7 @@ The window keeps that tag until you close it, so upgrade in a new one.
 $env:SELKIES_OPTIONAL_DRIVERS = 'vdd,audio'; irm https://docs.selkies.io/install.ps1 | iex
 ```
 
-Each is downloaded from its maker, in the one version the script names, and checked against the SHA-256 it has for it. Windows asks about the publisher of `vdd`, SignPath Foundation; with `SELKIES_SILENT` nobody could answer, so it is left out then. Where Selkies is installed already, close its installer, and the drivers come all the same. A driver that is there is left as it is, and removing Selkies leaves them: they are in the Device Manager.
+Each is downloaded from its maker, in the one version the script names, and checked against the SHA-256 it has for it. Windows asks about the publisher of `vdd`, SignPath Foundation; with `SELKIES_SILENT` nobody could answer, so it is left out then. The setup of `audio` has not been tried from this line yet; [tell us](https://github.com/selkies-project/selkies/issues) what you find. Where Selkies is installed already, close its installer, and the drivers come all the same. A driver that is there is left as it is, and removing Selkies leaves them: they are in the Device Manager.
 
 Where the line fails, it says why. What helps:
 
