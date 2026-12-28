@@ -236,8 +236,10 @@ services:
     volumes:
       - relay:/run/relay:ro
       - ./password:/run/secrets/password:ro
+      - state:/home/selkies-vm
 volumes:
   relay:
+  state:
 ```
 
 **4. Start both:**
@@ -432,17 +434,30 @@ vm.example.com {
 		header_up Host {hostport}
 		header_up Authorization "Basic {file./etc/caddy/selkies-auth}"
 		transport http {
-			tls_insecure_skip_verify
+			tls_trust_pool file /etc/caddy/selkies.pem
+			tls_server_name localhost
 		}
 	}
 }
 ```
 
-`selkies-auth` holds the login in Base64, without a line end:
+`selkies.pem` is the certificate Selkies made for itself, which is issued for
+`localhost` and lasts ten years. Caddy gives the login to nobody else with it,
+whoever answers at `HOST`. Each machine has its own. On Proxmox it is
+`/var/lib/selkies-vm/100/tls.pem`, and on TrueNAS this copies it out:
 
 ```bash
-printf 'admin:%s' "$(cat password)" | base64 -w0 > selkies-auth
+docker compose cp selkies:/home/selkies-vm/.local/state/selkies/selkies.pem .
 ```
+
+`selkies-auth` holds the login in Base64, without a line end, made from the file
+with the machine's password:
+
+```bash
+printf 'admin:%s' "$(cat PASSWORD-FILE)" | base64 -w0 > selkies-auth
+```
+
+`tls_trust_pool` needs Caddy 2.8 or later.
 
 Selkies refuses a connection whose origin is not the name it was asked for, and
 the `Host` line gives it that name. Without oauth2-proxy, leave out
