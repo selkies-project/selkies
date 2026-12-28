@@ -953,6 +953,10 @@ impl SelkiesUi {
     }
 
     /// Follows the pointer with what it drags, or notes what it is over.
+    ///
+    /// As it goes over to the stream the keyboard goes with it, for the desktop there may give the
+    /// focus to the window under the pointer. A field that is written in keeps the keyboard until
+    /// a press elsewhere, so that a nudge of the mouse does not end the text.
     fn pointer_move(&mut self, x: f32, y: f32) -> Vec<UiCommand> {
         if !x.is_finite() || !y.is_finite() {
             return Vec::new();
@@ -961,6 +965,13 @@ impl SelkiesUi {
             Drag::None => {
                 let over = self.scene.control_at(x, y).map(|item| item.node.id.clone());
                 self.hover(over);
+                if self.keyboard_captured
+                    && self.pressed.is_none()
+                    && self.state.editing.is_none()
+                    && self.hit_test(x, y) == HitResult::PassThrough
+                {
+                    self.release_keyboard_capture();
+                }
                 return Vec::new();
             }
             Drag::Slider(id) => self.slide_at(&id, x),

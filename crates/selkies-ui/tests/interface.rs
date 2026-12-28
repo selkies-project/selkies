@@ -1086,6 +1086,60 @@ fn the_stream_between_the_parts_of_a_look_with_wings_stays_the_sessions() {
 }
 
 #[test]
+fn the_keyboard_goes_to_the_session_with_the_pointer() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let beside = UiInput::PointerMove { x: 450.0, y: 85.0 };
+    for look in [UiShellId::Vector01, UiShellId::Pulse] {
+        let mut ui = open(look, metrics);
+        let _ = press(&mut ui, "tab:2");
+        assert!(ui.wants_keyboard_capture(), "{look}: pressed");
+        let _ = ui.handle_input(&beside);
+        assert!(!ui.wants_keyboard_capture(), "{look}: left");
+        assert!(ui.state.dashboard_open, "{look}: it stays open");
+
+        // A press that is held is the interface's wherever the pointer is.
+        let (x, y) = center(ui.scene().find("tab:2").expect("a tab"));
+        let _ = ui.handle_input(&UiInput::PointerDown { x, y, button: LEFT });
+        let _ = ui.handle_input(&beside);
+        assert!(ui.wants_keyboard_capture(), "{look}: held");
+        let _ = ui.handle_input(&UiInput::PointerUp {
+            x: 450.0,
+            y: 85.0,
+            button: LEFT,
+        });
+        let _ = ui.handle_input(&beside);
+        assert!(!ui.wants_keyboard_capture(), "{look}: let go");
+    }
+    // These two have the whole window while they are open.
+    for look in [UiShellId::Tactile, UiShellId::Aura] {
+        let mut ui = open(look, metrics);
+        let _ = ui.handle_input(&beside);
+        assert!(ui.wants_keyboard_capture(), "{look}");
+    }
+}
+
+#[test]
+fn a_field_keeps_the_keyboard_as_the_pointer_leaves_it() {
+    let metrics = ViewportPreset::Desktop1080p.metrics();
+    let input = View::ALL.iter().position(|view| *view == View::Input);
+    let mut ui = open_at(
+        UiShellId::Pulse,
+        metrics,
+        input.expect("the view of the input"),
+    );
+    ui.state.page_tools = vec![PageTool {
+        card: "keys".to_owned(),
+        id: "chord:Alt+Tab".to_owned(),
+        name: "Alt+Tab".to_owned(),
+        ..PageTool::default()
+    }];
+    ui.rebuild();
+    let _ = press(&mut ui, "chord:new");
+    let _ = ui.handle_input(&UiInput::PointerMove { x: 450.0, y: 85.0 });
+    assert!(ui.wants_text_input() && ui.wants_keyboard_capture());
+}
+
+#[test]
 fn nothing_is_drawn_and_nobody_is_woken_while_nothing_changes() {
     for look in LOOKS {
         for is_open in [true, false] {
