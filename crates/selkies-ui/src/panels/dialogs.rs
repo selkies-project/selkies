@@ -307,6 +307,9 @@ fn home(make: &Make<'_>, asked: &HomeAsk) -> Dialog {
     }
 }
 
+/// After how many refusals in a row a question can be answered for all that are still to come.
+const ENOUGH: u8 = 2;
+
 /// An application of the session asks for a file, or for a place to save one.
 fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
     let answer = |what: &str| {
@@ -342,23 +345,36 @@ fn file_prompt(make: &Make<'_>, asked: &crate::state::FilePrompt) -> Dialog {
         size: [520.0, 280.0],
         head: Vec::new(),
         body: vec![Node::text("prompt:says", says, Prose::Body)],
-        foot: vec![
-            Node::button(
-                "prompt:cancel",
-                make.words("fileDialog.cancel"),
-                answer("cancel"),
-            )
-            .sharing(100.0),
-            Node::button(
-                "prompt:session",
-                make.words("fileDialog.sessionFiles"),
-                Act::named("prompt:session"),
-            )
-            .sharing(120.0),
-            Node::button("prompt:choose", make.words(choose), answer("device"))
-                .with_tone(Tone::Primary)
-                .sharing(180.0),
-        ],
+        foot: [
+            Some(
+                Node::button(
+                    "prompt:cancel",
+                    make.words("fileDialog.cancel"),
+                    answer("cancel"),
+                )
+                .sharing(100.0),
+            ),
+            (make.s.file_refusals >= ENOUGH).then(|| {
+                let name = make.words("client.filesNever");
+                Node::button("prompt:never", name, answer("never")).sharing(200.0)
+            }),
+            Some(
+                Node::button(
+                    "prompt:session",
+                    make.words("fileDialog.sessionFiles"),
+                    Act::named("prompt:session"),
+                )
+                .sharing(120.0),
+            ),
+            Some(
+                Node::button("prompt:choose", make.words(choose), answer("device"))
+                    .with_tone(Tone::Primary)
+                    .sharing(180.0),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     }
 }
 
@@ -613,6 +629,14 @@ fn files(make: &Make<'_>) -> Dialog {
         .sharing(120.0),
     );
     let mut head = vec![crumbs(make), Node::group("files:tools", tools)];
+    if s.files_refused {
+        let again = Act::Run(UiCommand::AllowFilePrompts);
+        let mut says = Node::notice("files:refused", make.words("client.filesRefused"), None);
+        says.children.push(
+            Node::button("files:ask_again", make.words("client.filesAllow"), again).sharing(120.0),
+        );
+        head.push(says);
+    }
     if held.new_folder_open {
         head.push(Node::group(
             "files:new",

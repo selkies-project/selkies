@@ -2129,6 +2129,10 @@ pub struct UiState {
     /// The files applications in the session ask for, the first of which shows.
     #[serde(default)]
     pub file_prompts: Vec<FilePrompt>,
+    /// How many of the session's questions for files in a row the user said no to.
+    pub file_refusals: u8,
+    /// Whether the user lets this session ask for no more files.
+    pub files_refused: bool,
     /// What stands in each field, by its id.
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
@@ -2282,6 +2286,8 @@ impl UiState {
             media_players: Vec::new(),
             asked: String::new(),
             file_prompts: Vec::new(),
+            file_refusals: 0,
+            files_refused: false,
             fields: BTreeMap::new(),
             editing: None,
             text_scale: 1.0,
@@ -2372,6 +2378,7 @@ impl UiState {
     /// would take for its own.
     pub fn forget_session(&mut self) {
         self.file_prompts.clear();
+        (self.file_refusals, self.files_refused) = (0, false);
         self.files = FilesState {
             show_hidden: self.files.show_hidden,
             ..FilesState::default()

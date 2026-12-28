@@ -518,13 +518,15 @@ pub enum UiCommand {
     /// Presses the virtual machine's `keys` (Ctrl+Alt+Del), or its `reset` or `power` button.
     Machine(String),
     /// Answers a file an application in the session asks for: `device` picks it on this device,
-    /// `cancel` refuses.
+    /// `cancel` refuses, and `never` refuses all that this session still asks for.
     AnswerFilePrompt {
         /// The prompt's name.
         id: String,
         /// The answer.
         answer: String,
     },
+    /// Lets the session ask for files again.
+    AllowFilePrompts,
     /// Answers it from the session's own files, which nothing brings here.
     AnswerFromSession {
         /// The prompt's name.

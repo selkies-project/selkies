@@ -791,6 +791,8 @@ pub struct FrontController {
     picking: BTreeSet<String>,
     downloads: Underway,
     uploads: Underway,
+    /// Held by each refusal that is on its way.
+    refusing: Arc<()>,
     /// Whether the agents are paused or stopped.
     agents_held: bool,
 }
@@ -1114,6 +1116,7 @@ impl FrontController {
             picking: BTreeSet::new(),
             downloads: Underway::new(),
             uploads: Underway::new(),
+            refusing: Arc::default(),
             agents_held: false,
         };
         if !front.vault.keeps() {
@@ -2427,6 +2430,12 @@ impl FrontController {
                 let prompts = &mut self.ui.state.file_prompts;
                 let asked = prompts.iter().position(|asked| asked.id == id);
                 let asked = asked.map(|at| prompts.remove(at));
+                if answer == "never" {
+                    self.ui.state.files_refused = true;
+                    for waiting in std::mem::take(&mut self.ui.state.file_prompts) {
+                        self.hand_over(waiting.id, Vec::new());
+                    }
+                }
                 self.ui.rebuild();
                 self.ui.mark_dirty();
                 match asked {
@@ -2434,11 +2443,20 @@ impl FrontController {
                         self.picking.insert(id);
                         self.pending_actions.push(WindowAction::PickFor(asked));
                     }
-                    _ => self.hand_over(id, Vec::new()),
+                    _ => {
+                        self.count_answer(false);
+                        self.hand_over(id, Vec::new());
+                    }
                 }
+            }
+            UiCommand::AllowFilePrompts => {
+                let state = &mut self.ui.state;
+                (state.file_refusals, state.files_refused) = (0, false);
+                self.ui.mark_dirty();
             }
             UiCommand::AnswerFromSession { id, at, name } => {
                 self.ui.state.file_prompts.retain(|asked| asked.id != id);
+                self.count_answer(true);
                 self.ui.rebuild();
                 self.ui.mark_dirty();
                 self.with_http(|http| async move {
@@ -2803,8 +2821,29 @@ impl FrontController {
     /// picked for a session that is over by now go to no other.
     pub fn answer_dialog(&mut self, id: String, picked: Vec<PickedFile>) {
         if self.picking.remove(&id) {
+            self.count_answer(!picked.is_empty());
             self.hand_over(id, picked);
         }
+    }
+
+    /// Tells a session that may ask for no more files that there is none. One that asks faster than it
+    /// takes the answers gets no more of them.
+    fn refuse_files(&self, id: String) {
+        let underway = Arc::clone(&self.refusing);
+        if Arc::strong_count(&underway) > MOST_PROMPTS {
+            return;
+        }
+        self.with_http(|http| async move {
+            let told = sent::answer_open(&http, &id, &[], &sent::Way::default()).await;
+            drop(underway);
+            Some(SessionUpdate::DialogAnswered(told))
+        });
+    }
+
+    /// Counts how many of the session's questions for files in a row were answered with none.
+    const fn count_answer(&mut self, given: bool) {
+        let held = &mut self.ui.state.file_refusals;
+        *held = if given { 0 } else { held.saturating_add(1) };
     }
 
     fn hand_over(&self, id: String, picked: Vec<PickedFile>) {
@@ -2824,6 +2863,7 @@ impl FrontController {
         if !self.picking.remove(&id) {
             return;
         }
+        self.count_answer(true);
         self.with_http(|http| async move {
             Some(match sent::answer(&http, &id, "save").await {
                 Ok(()) => SessionUpdate::SaveChosen { id, to },
@@ -2844,6 +2884,10 @@ impl FrontController {
         match word("type").as_str() {
             "file_dialog" => {
                 if let Some(asked) = sent::asked(message) {
+                    if self.ui.state.files_refused {
+                        self.refuse_files(asked.id);
+                        return false;
+                    }
                     let prompts = &mut self.ui.state.file_prompts;
                     let new = prompts.iter().all(|prompt| prompt.id != asked.id);
                     if !new || prompts.len() >= MOST_PROMPTS {
@@ -8099,5 +8143,63 @@ include:
             assert!(front.handle_control_text(&told.to_string()));
             assert_eq!(front.saves.contains_key(id), waits, "{event}");
         }
+    }
+
+    #[test]
+    fn a_session_that_asks_for_files_again_and_again_is_told_no_for_good() {
+        let dir = TempDirGuard::new("again");
+        let vault = ClientVault::open(&dir.0).expect("open vault");
+        let metrics = ViewportPreset::MobilePortrait.metrics();
+        let mut front = FrontController::new(vault, metrics, ClientCapabilities::desktop_native())
+            .expect("create front controller");
+        front.mode = FrontMode::Streaming;
+        front.ui.state.snapshot.status = ConnectionStatus::Connected;
+        let ask = |front: &mut FrontController, at: usize| {
+            let ask = json!({"type": "file_dialog", "event": "ask", "mode": "open", "id": format!("{at:032x}")});
+            let _ = front.handle_control_text(&ask.to_string());
+            front.ui.rebuild();
+        };
+        let shows = |front: &FrontController, id: &str| front.ui.scene().find(id).is_some();
+        let press = |front: &mut FrontController, id: &str| {
+            front.handle_ui_input(&UiInput::Use { id: id.to_owned() });
+            front.ui.rebuild();
+        };
+        // A file given in between starts the count anew.
+        for (at, offered) in [false, false, true, false, false, true]
+            .into_iter()
+            .enumerate()
+        {
+            ask(&mut front, at);
+            assert_eq!(shows(&front, "prompt:never"), offered, "question {at}");
+            if at == 2 {
+                press(&mut front, "prompt:choose");
+                let own = dir.0.join("own.txt");
+                front.answer_dialog(format!("{at:032x}"), vec![own.into()]);
+            } else if !offered {
+                press(&mut front, "prompt:cancel");
+            }
+        }
+        ask(&mut front, 7);
+        press(&mut front, "prompt:never");
+        assert!(
+            front.ui.state.file_prompts.is_empty(),
+            "the one that waited goes too"
+        );
+        ask(&mut front, 8);
+        assert!(!shows(&front, "prompt:cancel"), "it is not asked again");
+
+        front.ui.state.modal = ModalKind::Files;
+        front.ui.rebuild();
+        assert!(shows(&front, "files:refused"));
+        press(&mut front, "files:ask_again");
+        assert!(!shows(&front, "files:refused"));
+        press(&mut front, "modal:close");
+        ask(&mut front, 9);
+        assert!(shows(&front, "prompt:cancel") && !shows(&front, "prompt:never"));
+
+        press(&mut front, "prompt:cancel");
+        front.ui.state.files_refused = true;
+        front.ui.state.forget_session();
+        assert!(!front.ui.state.files_refused, "it ends with the session");
     }
 }
