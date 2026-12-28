@@ -977,8 +977,8 @@ impl Window {
 
     #[inline]
     pub fn has_focus(&self) -> bool {
-        let window_state = self.window_state.lock().unwrap();
-        window_state.has_active_focus()
+        // Selkies: asked of Windows, whose messages about it do not always come
+        self.window == unsafe { GetForegroundWindow() } && !util::is_minimized(self.window)
     }
 
     pub fn title(&self) -> String {

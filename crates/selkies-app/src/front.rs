@@ -3808,6 +3808,7 @@ impl FrontController {
     pub fn set_focused(&mut self, focused: bool) {
         if self.focused != focused {
             self.focused = focused;
+            log::debug!(target: "front", "{} of the session's has the focus", if focused { "a window" } else { "no window" });
             if let Some(size) = &self.text_size {
                 size.look();
             }

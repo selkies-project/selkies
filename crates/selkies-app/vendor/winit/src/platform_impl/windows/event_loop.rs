@@ -43,6 +43,7 @@ use windows_sys::Win32::UI::Input::Touch::{
     TOUCHINPUT,
 };
 use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
@@ -1122,6 +1123,29 @@ unsafe fn public_window_callback_inner(
     userdata: &WindowData,
 ) -> LRESULT {
     let mut result = ProcResult::DefWindowProc(wparam);
+
+    // Selkies: a window may be in front, and have the keyboard, without both of the messages that
+    // say so. What it draws or is pressed then makes up for them
+    if matches!(
+        msg,
+        WM_PAINT
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_POINTERDOWN
+    ) && window == unsafe { GetForegroundWindow() }
+    {
+        let gained = {
+            let mut state = userdata.window_state_lock();
+            state.set_active(true) | state.set_focused(true)
+        };
+        if gained {
+            unsafe { gain_active_focus(window, userdata) };
+        }
+    }
 
     // Send new modifiers before sending key events.
     let mods_changed_callback = || match msg {

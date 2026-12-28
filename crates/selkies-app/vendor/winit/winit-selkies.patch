@@ -307,7 +307,45 @@
  };
  use windows_sys::Win32::System::Ole::RevokeDragDrop;
  use windows_sys::Win32::System::Threading::{
-@@ -1177,7 +1178,24 @@
+@@ -42,6 +43,7 @@
+     TOUCHINPUT,
+ };
+ use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
++use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+@@ -1122,6 +1124,29 @@
+ ) -> LRESULT {
+     let mut result = ProcResult::DefWindowProc(wparam);
+ 
++    // Selkies: a window may be in front, and have the keyboard, without both of the messages that
++    // say so. What it draws or is pressed then makes up for them
++    if matches!(
++        msg,
++        WM_PAINT
++            | WM_KEYDOWN
++            | WM_SYSKEYDOWN
++            | WM_LBUTTONDOWN
++            | WM_RBUTTONDOWN
++            | WM_MBUTTONDOWN
++            | WM_XBUTTONDOWN
++            | WM_POINTERDOWN
++    ) && window == unsafe { GetForegroundWindow() }
++    {
++        let gained = {
++            let mut state = userdata.window_state_lock();
++            state.set_active(true) | state.set_focused(true)
++        };
++        if gained {
++            unsafe { gain_active_focus(window, userdata) };
++        }
++    }
++
+     // Send new modifiers before sending key events.
+     let mods_changed_callback = || match msg {
+         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+@@ -1177,7 +1202,24 @@
                  // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/2549
                  let monitor = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) };
                  if let Ok(monitor_info) = monitor::get_monitor_info(monitor) {
@@ -416,3 +454,14 @@
                              SetWindowPlacement(window, &placement);
                              InvalidateRgn(window, 0, false.into());
                          }
+@@ -970,8 +977,8 @@
+ 
+     #[inline]
+     pub fn has_focus(&self) -> bool {
+-        let window_state = self.window_state.lock().unwrap();
+-        window_state.has_active_focus()
++        // Selkies: asked of Windows, whose messages about it do not always come
++        self.window == unsafe { GetForegroundWindow() } && !util::is_minimized(self.window)
+     }
+ 
+     pub fn title(&self) -> String {
