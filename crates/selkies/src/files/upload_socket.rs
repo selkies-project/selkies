@@ -21,8 +21,9 @@
 //! how many to send in a second (0 for as many as it can), and how many are here. The page opens
 //! a file with a text message, `{"path", "size", "at"}`: the destination relative to the
 //! file-manager root, the file's bytes, and the page's clock in milliseconds.
-//! On a path that loses packets the limit goes to [`Credit::UNLIMITED`] with no pace, once and for
-//! the rest of the socket, and the messages after it only say what has arrived.
+//! On a path that loses packets, where no proxy hides that, the limit goes to
+//! [`Credit::UNLIMITED`] with no pace, once and for the rest of the socket, and the messages after
+//! it only say what has arrived.
 //! Binary messages follow at once, each the page's clock as it is sent, a little-endian double,
 //! then the next bytes of the file. The page sends all it may, since bytes it kept back would be
 //! waited for. `{"delivering": bytes, "waits"}` says, now and then, that the file is all here and on its way
@@ -42,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Extension, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -56,7 +57,8 @@ use super::credit::Credit;
 use super::delivery::{self, Delivery};
 use super::pacing::{Segments, monotonic, segments};
 use super::upload::{
-    Target, Unsettled, finished, open_staging, record_failure, settle, staging_leaf_name, takes,
+    Target, Unsettled, finished, open_staging, proxied, record_failure, settle, staging_leaf_name,
+    takes,
 };
 use super::{FilesState, RequestAuth};
 use crate::http::auth::Grant;
@@ -92,6 +94,7 @@ pub async fn handle_upload_socket(
     _grant: Grant,
     Extension(auth): Extension<RequestAuth>,
     conn: Option<Extension<ConnInfo>>,
+    headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, UpgradeRejection>,
 ) -> Response {
     let token = auth
@@ -101,10 +104,11 @@ pub async fn handle_upload_socket(
     // The descriptor is the connection's, which the WebSocket holds for as long as it is served.
     let fd = conn.and_then(|Extension(conn)| conn.fd);
     let read = move || fd.and_then(segments);
+    let proxied = proxied(&headers);
     match upgrade {
         Ok(upgrade) => upgrade
             .max_message_size(STAMP + Credit::MESSAGE_MAX)
-            .on_upgrade(move |socket| serve(state, Line::new(socket, read), token)),
+            .on_upgrade(move |socket| serve(state, Line::new(socket, proxied, read), token)),
         Err(rejection) => rejection.into_response(),
     }
 }
@@ -112,6 +116,8 @@ pub async fn handle_upload_socket(
 /// The page's end of a socket, and when it was last heard.
 struct Line<S> {
     socket: WebSocketStream<S>,
+    /// Whether a proxy passes it on.
+    proxied: bool,
     /// Reads its connection's segments, where the kernel counts them.
     segments: Box<dyn Fn() -> Option<Segments> + Send + Sync>,
     heard: Instant,
@@ -125,10 +131,12 @@ where
 {
     fn new(
         socket: WebSocketStream<S>,
+        proxied: bool,
         segments: impl Fn() -> Option<Segments> + Send + Sync + 'static,
     ) -> Line<S> {
         Line {
             socket,
+            proxied,
             segments: Box::new(segments),
             heard: Instant::now(),
             asked: None,
@@ -191,7 +199,11 @@ async fn serve<S>(state: Arc<FilesState>, mut line: Line<S>, token: Option<Strin
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut credit = Credit::new(monotonic());
+    let mut credit = if line.proxied {
+        Credit::proxied(monotonic())
+    } else {
+        Credit::new(monotonic())
+    };
     if grant(&mut line, &mut credit).await.is_err() {
         return;
     }
@@ -445,7 +457,7 @@ mod tests {
     fn served(root: &Path) -> (DuplexStream, tokio::task::JoinHandle<()>) {
         let state = state(root, Arc::new(Recorder::default()));
         let (page, far) = tokio::io::duplex(1 << 20);
-        let line = Line::new(ServerBuilder::new().serve(far), || None);
+        let line = Line::new(ServerBuilder::new().serve(far), false, || None);
         let serving = tokio::spawn(serve(state, line, None));
         (page, serving)
     }
@@ -525,7 +537,7 @@ mod tests {
             ..Default::default()
         });
         let (mut page, far) = tokio::io::duplex(1 << 20);
-        let line = Line::new(ServerBuilder::new().serve(far), || None);
+        let line = Line::new(ServerBuilder::new().serve(far), false, || None);
         let serving = tokio::spawn(serve(state, line, None));
         for (name, last) in [("yes.bin", json!({"done": 4})), ("no.bin", json!("full"))] {
             open(&mut page, name, 4).await;
@@ -552,7 +564,7 @@ mod tests {
         let state = state(&root, Arc::new(Recorder::default()));
         let (mut page, far) = tokio::io::duplex(1 << 20);
         let read = AtomicU32::new(0);
-        let line = Line::new(ServerBuilder::new().serve(far), move || {
+        let line = Line::new(ServerBuilder::new().serve(far), false, move || {
             Some(segments(read.fetch_add(1, Ordering::Relaxed) + 1))
         });
         let serving = tokio::spawn(serve(state, line, None));
@@ -740,7 +752,7 @@ mod tests {
         let token = Some("t".to_string());
         let serving = tokio::spawn(serve(
             state,
-            Line::new(ServerBuilder::new().serve(far), || None),
+            Line::new(ServerBuilder::new().serve(far), false, || None),
             token,
         ));
         open(&mut page, "first.bin", 1000).await;

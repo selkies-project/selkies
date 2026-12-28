@@ -41,10 +41,14 @@
 //! for a path whose staging file another slice is still writing is refused rather than
 //! interleaved.
 //!
-//! A page's own larger uploads take [`crate::files::upload_socket`] once one posted here wanted a
-//! window past what the kernel sizes and no proxy says it is in front: its answer says so for the
-//! next (`X-Upload-Credit`), unless the kernel does not count the segments out of order (before
-//! Linux 5.4), by which a path that loses packets is told while a file is under way.
+//! A page's own larger uploads take [`crate::files::upload_socket`] where an answer says so
+//! (`X-Upload-Credit`). Behind a proxy that is from the first on: the receive window here is the
+//! proxy's to fill, whose kernel takes in megabytes from the page whatever this end holds it to
+//! and opens its own window in bursts, which read as a queue. The page asks before its first
+//! larger file, with an empty `POST` that has an `X-Upload-Ask`, since that comes the way the
+//! upload would. With no proxy in front it is once one posted here wanted a window past what the
+//! kernel sizes, unless the kernel does not count the segments out of order (before Linux 5.4),
+//! by which a path that loses packets is told while a file is under way.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -326,13 +330,16 @@ pub async fn handle_upload(
     if let Some(id) = id.and_then(|id| id.to_str().ok()) {
         return asked(&state, id).await;
     }
+    if request.headers().contains_key("x-upload-ask") {
+        return answered(json!({}), proxied(request.headers()));
+    }
     let enabled = state.config.uploads && !state.config.file_manager_path.is_empty();
     let root = state.root.clone();
     upload_into(&state, &root, enabled, request).await
 }
 
 /// Whether a proxy says it passed the request on.
-fn proxied(headers: &HeaderMap) -> bool {
+pub(super) fn proxied(headers: &HeaderMap) -> bool {
     ["forwarded", "via", "x-forwarded-for", "x-real-ip"]
         .iter()
         .any(|name| headers.contains_key(*name))
@@ -345,11 +352,11 @@ fn takes_credit(headers: &HeaderMap, socket: Option<RawFd>) -> bool {
     !proxied(headers) && socket.is_some_and(|fd| segments(fd).is_some())
 }
 
-/// The answer to an upload that is through: where the receive window was `short` of what its
-/// path carries, it tells the page to send the next one on credit.
-fn answered(body: serde_json::Value, short: bool) -> Response {
+/// The answer to an upload that is through, or to a page that asks before its first: `credit`
+/// tells it to send the next one on credit, as the receive window cannot hold it.
+fn answered(body: serde_json::Value, credit: bool) -> Response {
     let mut response = axum::Json(body).into_response();
-    if short {
+    if credit {
         response
             .headers_mut()
             .insert("x-upload-credit", HeaderValue::from_static("1"));
@@ -994,6 +1001,24 @@ mod tests {
         assert_eq!(upload(Who::Controller, &[]).await, (503, json!("away")));
         assert!(!root.join("dir").exists());
         assert_eq!(guest.got.lock().len(), 4);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_page_that_asks_hears_of_credit_behind_a_proxy_alone() {
+        use super::super::testing::{Recorder, Who, call, scratch, state};
+        let root = scratch("selkies-upload-ask");
+        let state = state(&root, Arc::new(Recorder::default()));
+        let ask = async |who, proxy: &[_]| {
+            let headers = [&[("x-upload-ask", "credit")], proxy].concat();
+            let post = axum::http::Method::POST;
+            let (status, headers, _) = call(&state, who, post, "/upload", &headers, "").await;
+            (status.as_u16(), headers.contains_key("x-upload-credit"))
+        };
+        let proxy = [("x-forwarded-for", "192.0.2.7")];
+        assert_eq!(ask(Who::Controller, &[]).await, (200, false));
+        assert_eq!(ask(Who::Controller, &proxy).await, (200, true));
+        assert_eq!(ask(Who::Viewer, &proxy).await, (403, false));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

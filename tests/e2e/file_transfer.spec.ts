@@ -497,7 +497,7 @@ async function largeThroughPage(res: Checks, page: Page, dashboard: string, post
     writeSync(fd, randomBytes(CHUNKED_BYTES % (1 << 20)));
     closeSync(fd);
     const requests: Request[] = [];
-    page.on('request', (q) => { if (q.method() === 'POST' && q.url().includes('/api/upload')) requests.push(q); });
+    page.on('request', (q) => { if (q.method() === 'POST' && q.url().includes('/api/upload') && !q.headers()['x-upload-ask']) requests.push(q); });
     const started = Date.now();
     await page.setInputFiles('#globalFileInput', src);
     const shown: number[] = [];
@@ -521,14 +521,23 @@ async function largeThroughPage(res: Checks, page: Page, dashboard: string, post
     unlinkSync(onDisk('chunked-src.bin'));
 }
 
-/** The same file from behind a proxy: posted, as from anywhere the server can hold it. */
+/**
+ * The same file from behind a proxy: posted through one that says nothing of
+ * itself, as from anywhere the server can hold it, and on credit from the
+ * first on through one that does.
+ */
 async function largeThroughProxy(res: Checks, url: string, dashboard: string, mode: string): Promise<void> {
     const [port, close] = await farRelay(portOf(url));
     const [plain, behind] = await dashboardPage(`http://127.0.0.1:${port}`, mode);
     try {
         res.check(`${dashboard}: video streams through a proxy`, (await waitVideo(behind, mode)) !== null);
         await sleep(3000);
-        await largeThroughPage(res, behind, `${dashboard}, behind a proxy`, true);
+        await largeThroughPage(res, behind, `${dashboard}, behind a relay`, true);
+        await behind.setExtraHTTPHeaders({ 'x-forwarded-for': '192.0.2.7' });
+        await behind.reload();
+        res.check(`${dashboard}: video streams through a proxy that names its client`, (await waitVideo(behind, mode)) !== null);
+        await sleep(3000);
+        await largeThroughPage(res, behind, `${dashboard}, behind a proxy`, false);
     } finally {
         await plain.close();
         close();

@@ -377,7 +377,8 @@ impl ScreenCapture {
 
     /// Begin a capture of the VNC server `settings` name, or else of monitor `settings.display_id`, delivering every frame to `sink`, once
     /// whatever this handle captured before has stopped. Returns when the source and the encoder
-    /// are up, or why they are not.
+    /// are up, or why they are not. While Windows shows a desktop of its own that refuses the
+    /// capture, it returns too, and the frames start once the user's is back.
     pub fn start_capture(
         &self,
         sink: Arc<dyn crate::sink::FrameSink>,
@@ -542,6 +543,10 @@ mod tests {
         DM_PELSHEIGHT, DM_PELSWIDTH, DeleteObject, FillRect, GetDC, ReleaseDC,
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, HDESK,
+        OpenInputDesktop, SwitchDesktop,
+    };
     use windows::Win32::System::Threading::GetCurrentProcess;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG,
@@ -714,6 +719,14 @@ mod tests {
     }
 
     fn started(settings: &CaptureSettings) -> (ScreenCapture, Client, (u32, u32)) {
+        let (capture, client) = asked(settings);
+        let info = capture.stream_info().unwrap().info;
+        let monitor = (info.source_width as u32, info.source_height as u32);
+        (capture, client, monitor)
+    }
+
+    /// A capture that was started, whether or not it has a source yet.
+    fn asked(settings: &CaptureSettings) -> (ScreenCapture, Client) {
         let capture = ScreenCapture::new();
         let (tx, frames) = channel();
         let tx = Mutex::new(tx);
@@ -725,7 +738,6 @@ mod tests {
                 settings.clone(),
             )
             .expect("the desktop is captured");
-        let info = capture.stream_info().unwrap().info;
         let client = Client {
             frames,
             decoder: VideoDecoder::new(settings.codec).unwrap(),
@@ -733,8 +745,7 @@ mod tests {
             keys: 0,
             numbers: Vec::new(),
         };
-        let monitor = (info.source_width as u32, info.source_height as u32);
-        (capture, client, monitor)
+        (capture, client)
     }
 
     /// What the screen shows reaches the client however briefly it moved: each single change is
@@ -968,6 +979,101 @@ mod tests {
         );
         assert!(capture.is_capturing());
         capture.stop_capture().unwrap();
+    }
+
+    /// A desktop of this process's own on the screen in place of the user's, as Windows' own is
+    /// while the computer is locked.
+    struct Other {
+        users: HDESK,
+        own: HDESK,
+    }
+
+    impl Other {
+        fn show() -> Self {
+            const GENERIC_ALL: u32 = 0x1000_0000;
+            // SAFETY: both handles are closed in `Drop`, once neither desktop is needed.
+            unsafe {
+                let access = DESKTOP_ACCESS_FLAGS(GENERIC_ALL);
+                let users = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access).unwrap();
+                let own = CreateDesktopW(
+                    w!("pixelflux capture test"),
+                    None,
+                    None,
+                    DESKTOP_CONTROL_FLAGS(0),
+                    GENERIC_ALL,
+                    None,
+                )
+                .unwrap();
+                let other = Self { users, own };
+                SwitchDesktop(own).unwrap();
+                other
+            }
+        }
+    }
+
+    impl Drop for Other {
+        fn drop(&mut self) {
+            // SAFETY: handles of `show`.
+            unsafe {
+                let _ = SwitchDesktop(self.users);
+                let _ = CloseDesktop(self.own);
+                let _ = CloseDesktop(self.users);
+            }
+        }
+    }
+
+    /// `PIXELFLUX_WINDOWS_CAPTURE` for the length of a test.
+    struct Named;
+
+    impl Named {
+        fn way(name: &str) -> Self {
+            // SAFETY: always sound on Windows.
+            unsafe { std::env::set_var("PIXELFLUX_WINDOWS_CAPTURE", name) };
+            Self
+        }
+    }
+
+    impl Drop for Named {
+        fn drop(&mut self) {
+            // SAFETY: as above.
+            unsafe { std::env::remove_var("PIXELFLUX_WINDOWS_CAPTURE") };
+        }
+    }
+
+    /// A capture that is started while another desktop is on the screen comes up once the user's is
+    /// back, however long that takes, also where the way in is refused until then.
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; puts another in its place for seconds"]
+    fn a_capture_started_behind_another_desktop_comes_up_with_the_users() {
+        let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+        let window = Window::open(200);
+        thread::sleep(Duration::from_millis(300));
+        for way in ["dda", ""] {
+            let _named = Named::way(way);
+            let other = Other::show();
+            let (capture, mut client) = asked(&settings(Codec::H264, true));
+            println!("{way:?} behind it: {:?}", capture.capture_state(0));
+            thread::sleep(Duration::from_secs(4));
+            let waited = capture.capture_state(0);
+            println!("{way:?} after four seconds: {waited:?}");
+            drop(other);
+            let start = Instant::now();
+            while capture.capture_state(0) != ("running".into(), None) {
+                assert!(start.elapsed() < PATIENCE, "{:?}", capture.capture_state(0));
+                thread::sleep(Duration::from_millis(2));
+            }
+            let monitor = monitors::at(0).unwrap();
+            let monitor = (monitor.width(), monitor.height());
+            window.show(20);
+            client.sees(monitor, |y| y < 90).expect("the dark window");
+            window.show(200);
+            client.sees(monitor, |y| y > 150).expect("the bright one");
+            println!("{way:?}: up within {:?} of the user's", start.elapsed());
+            capture.stop_capture().unwrap();
+            if way == "dda" && waited.1.is_none() {
+                println!("skipped: the screen of another desktop is not refused here");
+            }
+        }
     }
 
     /// A monitor that is not there fails the start, and the handle says why.

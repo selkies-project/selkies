@@ -502,6 +502,13 @@ impl handshake::Stream for Both<'_> {
         self.target.tls || self.from.encrypted()
     }
 
+    fn stays_clear(&self) {
+        println!(
+            "[VNC] {}, so nothing is encrypted",
+            Failure::Anonymous.reason()
+        );
+    }
+
     fn exposes(&self, how: Proof) {
         let what = match how {
             Proof::DiffieHellman => {

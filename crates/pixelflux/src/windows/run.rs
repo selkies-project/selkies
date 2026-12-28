@@ -8,9 +8,10 @@
 //! codes what it shows when a frame is due (`capturer::cadence`), applies what the consumer asks
 //! for meanwhile, and opens the source again when it is lost.
 //!
-//! Only an error of the first opening ends a capture. Later on a monitor may change its mode, be
-//! unplugged, or lose its device: the source is then opened again, ever further apart
-//! (`Recovery`), the stream going on where it was, and a capture whose source stays away says
+//! Only an error of the first opening ends a capture, and not that one while another desktop than
+//! the user's is on the screen, as when the computer is locked. Later on a monitor may change its
+//! mode, be unplugged, or lose its device. In all of these the source is opened again, ever further
+//! apart (`Recovery`), the stream going on where it was, and a capture whose source stays away says
 //! that it captures nothing until it is back. A source is opened again as well when Windows shows a
 //! desktop of its own, or the user's once more (`secure`), and the client gets a key frame.
 
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use super::adapters::Gpu;
 use super::awake::Awake;
-use super::secure::secure;
+use super::secure::{away, secure};
 use super::source::{Source, reads};
 use super::urgency::Urgency;
 use super::{Apartment, Physical, monitors};
@@ -468,10 +469,10 @@ impl Run {
 }
 
 /// Capture monitor `settings.display_id` until `controls.stop`, telling `started` once whether it
-/// came up.
+/// came up, or waits for the user's desktop to be back on the screen.
 ///
 /// # Errors
-/// The first opening failed.
+/// The first opening failed with that desktop on the screen.
 pub(super) fn run(
     settings: CaptureSettings,
     controls: Arc<Controls>,
@@ -509,9 +510,18 @@ pub(super) fn run(
         count: 0,
         skipped: 0,
     };
-    run.open(&device)?;
     let mut recovery = Recovery::default();
-    recovery.up(Instant::now());
+    // Asked on both sides of the opening, which the desktop may come back during.
+    let hidden = away();
+    match run.open(&device) {
+        Ok(()) => recovery.up(Instant::now()),
+        Err(why) if hidden || away() => {
+            eprintln!("[Windows] Capture of {device} waits for the user's desktop: {why}");
+            *controls.lost.lock().unwrap() = Some(why);
+            recovery.lost(Instant::now());
+        }
+        Err(why) => return Err(why),
+    }
     let _ = started.send(Ok(()));
     let mut checked = Instant::now();
     let mut follow = Follow::new(id);

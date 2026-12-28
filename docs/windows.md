@@ -262,7 +262,7 @@ Not there yet: MIDI inputs for a client's MIDI devices, forwarding of USB device
 
 ## Webcam
 
-On Windows 11 the webcam of a client can be a camera of the computer, **Selkies Virtual Camera**, which needs no driver. This is there to try: nobody has seen its picture on a real computer yet, so [tell us](https://github.com/selkies-project/selkies/issues) what you find. Two things turn it on:
+On Windows 11 the webcam of a client can be a camera of the computer, **Selkies Virtual Camera**, which needs no driver. This is there to try: the project's tests saw its picture in a browser on Windows Server 2025, with a made-up one in place of a webcam, but nobody has on a real computer yet, so [tell us](https://github.com/selkies-project/selkies/issues) what you find. Two things turn it on:
 
 - Tick **Bring a camera for applications** in the installer. To add it later, run `msiexec /i selkies-<version>-x86_64.msi ADDLOCAL=Camera` with the installer of the version you have, in a prompt started as administrator, and restart the server.
 - Start the server with `--webcam-enabled=true`, and turn the webcam on in the page.

@@ -33,11 +33,14 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION,
     MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
 };
-use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
-    WaitForSingleObject,
+use windows::Win32::System::StationsAndDesktops::{
+    GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
 };
-use windows::core::PCWSTR;
+use windows::Win32::System::Threading::{
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetCurrentThreadId,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+};
+use windows::core::{BOOL, PCWSTR};
 
 use super::source::Source;
 use super::stage::Reads;
@@ -419,6 +422,28 @@ pub fn install_secure_desktop(shown: Arc<dyn SecureDesktop>) {
 /// Who shows it, while it is up.
 pub(super) fn secure() -> Option<&'static Arc<dyn SecureDesktop>> {
     SECURE.get().filter(|secure| secure.up())
+}
+
+/// Whether another desktop than the calling thread's is on the screen, as Windows' own is while the
+/// computer is locked or asks for administrator rights. False where the system does not say.
+pub(super) fn away() -> bool {
+    let mut shown = BOOL::from(true);
+    // SAFETY: the thread's desktop is not to be closed, and the call fills the value whose size it
+    // is told.
+    unsafe {
+        GetThreadDesktop(GetCurrentThreadId())
+            .and_then(|desktop| {
+                GetUserObjectInformationW(
+                    HANDLE(desktop.0),
+                    UOI_IO,
+                    Some((&raw mut shown).cast()),
+                    size_of::<BOOL>() as u32,
+                    None,
+                )
+            })
+            .is_ok()
+            && !shown.as_bool()
+    }
 }
 
 /// The pictures a [`Painter`] of another process hands over.

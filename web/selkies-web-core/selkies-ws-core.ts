@@ -5952,13 +5952,15 @@ function resumeCarriedPipelines(serverSettings: Record<string, ServerSettingEntr
  * Marks the stream as started and hides the status bar and start button. A
  * stream this browser cannot decode starts too, by the frames it receives: its
  * notice stands until `endCodecRefusal`, as does that of a machine whose last
- * picture this is until `followMachineTrouble`.
+ * picture this is until `followMachineTrouble`. The page asks for the dashboard
+ * on `selkiesStreamShown` (`lib/core-first.ts`).
  */
 const startStream = (): void => {
   if (streamStarted || (reconnectingInPlace && !modeSinceOpen)) return;
   streamStarted = true;
   endReconnectInPlace();
   hideStreamOverlay(codecRefusalUnanswerable || machineTrouble !== null);
+  window.dispatchEvent(new Event('selkiesStreamShown'));
   console.log("Stream started (UI elements hidden).");
 };
 

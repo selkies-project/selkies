@@ -2806,6 +2806,26 @@ async fn a_demoted_codec_reaches_the_pages() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_codec_of_a_capture_that_waits_is_read_once_it_streams() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    owner
+        .say(r#"SETTINGS,{"tabId":"a","encoder":"av1enc"}"#)
+        .await;
+    let capture = rig.primary_capture();
+    *capture.state.lock() = ("running".into(), Some("the computer is locked".into()));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    *capture.active.lock() = Some("h264".into());
+    *capture.state.lock() = ("running".into(), None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        rig.service.st.lock().displays[PRIMARY_DISPLAY].encoder,
+        "h264enc"
+    );
+}
+
 fn settled_encoder(name: &str, hardware: bool) -> pixelflux::StreamInfo {
     pixelflux::StreamInfo {
         info: pixelflux::report::StreamInfo {

@@ -21,6 +21,11 @@ on:
         description: Version string stamped into the programs
         type: string
         default: 0.0.0.dev0
+    # The same Mac tries the iPhone's bundle, whose failure is none of the program for macOS
+    outputs:
+      macos:
+        description: With `programs`, how those of macOS came out, `success` where they were built, opened, and shown a session; nothing where no Mac was found
+        value: ${{ jobs.programs.outputs.macos }}
   # By itself on the branch it is made on, the tests and the programs
   push:
     branches: [feat/unified-rust-client]
@@ -70,6 +75,8 @@ jobs:
     if: inputs.programs || github.ref_name == 'feat/unified-rust-client' && github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 90
+    outputs:
+      macos: ${{ steps.open.outcome == 'success' && steps.kept.outcome == 'success' && steps.session.outcome == 'success' && 'success' || 'failure' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,9 +92,11 @@ jobs:
         timeout-minutes: 25
         run: infra/client/macos.sh out
       - name: Open it
+        id: open
         timeout-minutes: 5
         run: scripts/ci/verify-client-macos.sh out/selkies-client-*.dmg out/macos.png
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: kept
         if: ${{ !cancelled() }}
         with:
           name: client-macos
@@ -124,6 +133,7 @@ jobs:
         env:
           SELKIES_SESSION_REPLAY: crates/selkies-client-core/examples/four-fields.session
       - name: Show a session on the Mac
+        id: session
         timeout-minutes: 5
         if: ${{ !cancelled() && steps.player.outcome == 'success' }}
         run: scripts/ci/verify-client-session.sh target/debug/examples/replay session/macos macos out/selkies-client-*.dmg
