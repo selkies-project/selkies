@@ -62,7 +62,7 @@ function pagesOf(dist: string): string[] {
 /** The module scripts and stylesheets the served page names, by file name. */
 async function filesOf(url: string): Promise<string[]> {
     const html = await (await fetch(url)).text();
-    return [...html.matchAll(/<(?:script type="module"|link rel="stylesheet")[^>]* (?:src|href)="[^"]*?([^/"]+)"/g)].map((m) => m[1]);
+    return [...html.matchAll(/<(?:script type="(?:module|after-core)"|link rel="stylesheet")[^>]* (?:src|href)="[^"]*?([^/"]+)"/g)].map((m) => m[1]);
 }
 
 /** The stylesheets the page names and has no rules of: Chromium keeps a sheet for a file that failed, and refuses its rules. */
