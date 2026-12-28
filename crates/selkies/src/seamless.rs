@@ -851,6 +851,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn view_chop_skips_reserved_agent_output() {
+        if crate::http::testing::rerun_alone(
+            "seamless::tests::view_chop_skips_reserved_agent_output",
+        ) {
+            return;
+        }
         let agent_rect = Rect::new(3208, 1088, 1920, 1080);
         let output = |id: u32, rect: Rect, primary: bool| OutputInfo {
             id,

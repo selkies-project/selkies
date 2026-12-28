@@ -664,17 +664,31 @@ impl WebRtcService {
             None => {
                 error!(target: "webrtc", "resize_display('{p_w}x{p_h}') reported failure");
                 self.st.lock().last_resize_success = false;
-                if self.agent_screen_rect().is_some() {
-                    pipeline.update_capture_region(0, 0, p_w, p_h).await;
-                    pipeline.set_geometry(p_w, p_h, Some((0, 0)));
+                if let Some(agent) = self.agent_screen_rect() {
+                    let gap = crate::display::AGENT_SCREEN_DEAD_ZONE;
+                    let (safe_w, safe_h) = if let Some((cw, ch)) =
+                        crate::display::primary_crtc_size()
+                            .await
+                            .filter(|&(w, h)| w > 0 && h > 0)
+                    {
+                        (cw, ch)
+                    } else if agent.0 > gap && agent.1 > gap {
+                        (p_w.min(agent.0 - gap), p_h.min(agent.1 - gap))
+                    } else {
+                        let (prev_w, prev_h, _) = pipeline.geometry();
+                        (prev_w.max(1), prev_h.max(1))
+                    };
+                    pipeline.update_capture_region(0, 0, safe_w, safe_h).await;
+                    pipeline.set_geometry(safe_w, safe_h, Some((0, 0)));
+                    (safe_w, safe_h)
                 } else {
                     pipeline.follow_root().await;
                     pipeline.set_geometry(p_w, p_h, None);
                     if pipeline.is_running() {
                         pipeline.restart_screen().await;
                     }
+                    (p_w, p_h)
                 }
-                (p_w, p_h)
             }
         };
         pipeline.revive_screen().await;
@@ -1064,7 +1078,6 @@ mod tests {
         }
         settings_installed();
         settings_mut().set_str("agent_screen", "1920x1080".into());
-        #[cfg(target_os = "linux")]
         crate::display::set_agent_screen_rect(Some((1608, 908, 1920, 1080)));
 
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1136,12 +1149,27 @@ mod tests {
             *calls.lock()
         );
 
+        // A failed resize past the user boundary must stay cropped away from the agent rectangle.
+        calls.lock().clear();
+        service
+            .st
+            .lock()
+            .layouts
+            .insert("primary".into(), Layout::new(0, 0, 1280, 720));
+        service.st.lock().primary_dims = Some((1920, 1080));
+        service.reconfigure_displays().await;
+        assert_eq!(p.geometry(), (1600, 900, Some((0, 0))));
+        assert!(
+            !calls.lock().iter().any(|c| c == "follow_root"),
+            "oversized failure fallback must stay cropped: {:?}",
+            *calls.lock()
+        );
+
         // `take_manual_size` also pins capture_region to `Some((0, 0))` when `--agent-screen`
         // is active so auto-adjust never expands to the union root.
         plane.fail_resize.store(false, Ordering::Relaxed);
         service.st.lock().manual_dims = Some((1600, 900));
         service.take_manual_size(&p).await;
-        #[cfg(target_os = "linux")]
         crate::display::set_agent_screen_rect(None);
         assert_eq!(p.geometry(), (1600, 900, Some((0, 0))));
     }

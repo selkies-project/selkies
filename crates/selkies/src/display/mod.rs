@@ -167,7 +167,12 @@ pub fn displays_without_monitor<'a>(
 pub fn display_limit(host: Option<usize>, monitors: bool) -> usize {
     let s = crate::settings::settings();
     let configured = usize::try_from(s.max_displays()).unwrap_or(1);
-    limit_of(configured, s.was_provided("max_displays"), host, monitors)
+    let limit = limit_of(configured, s.was_provided("max_displays"), host, monitors);
+    if !monitors && agent_screen_rect().is_some() {
+        limit.saturating_sub(1).max(1)
+    } else {
+        limit
+    }
 }
 
 /// [`display_limit`] of the setting's value and whether the operator gave it. A Windows host of
@@ -201,9 +206,7 @@ pub fn admit_display<'a>(
     present: impl Iterator<Item = &'a String>,
     limit: usize,
 ) -> Result<(), String> {
-    let effective_limit = limit
-        .saturating_sub(usize::from(agent_screen_rect().is_some()))
-        .max(1);
+    let effective_limit = limit.max(1);
     let others: BTreeSet<&String> = present
         .filter(|id| *id != crate::core::PRIMARY_DISPLAY && *id != asked)
         .collect();
@@ -262,8 +265,17 @@ pub fn agent_screen_rect() -> Option<pixelflux::wm::Rect> {
     *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Active realized local-X11 `--agent-screen` rectangle `(x, y, w, h)`, `None` on Wayland,
+/// host monitors, remote sessions, or when no agent screen is realized.
+pub fn active_agent_screen_rect(wayland: bool, host_monitors: bool, remote: bool) -> Option<Rect> {
+    if wayland || host_monitors || remote {
+        return None;
+    }
+    agent_screen_rect().map(|r| (r.x, r.y, r.w, r.h))
+}
+
 /// Update the in-process active agent screen rectangle.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn set_agent_screen_rect(rect: Option<Rect>) {
     *AGENT_SCREEN_RECT.lock().unwrap_or_else(|e| e.into_inner()) =
         rect.map(|(x, y, w, h)| pixelflux::wm::Rect::new(x, y, w, h));
@@ -456,5 +468,21 @@ mod tests {
             realized_line(false, "display2", (800, 600, 1.0)),
             "Remote realized geometry for 'display2': 800x600 @ scale 1"
         );
+    }
+
+    #[test]
+    fn agent_screen_reduces_non_host_display_limit_consistently() {
+        if crate::http::testing::rerun_alone(
+            "display::tests::agent_screen_reduces_non_host_display_limit_consistently",
+        ) {
+            return;
+        }
+        crate::ws::testkit::settings_installed();
+        set_agent_screen_rect(Some((1928, 1088, 1920, 1080)));
+        let limit = display_limit(None, false);
+        set_agent_screen_rect(None);
+        assert_eq!(limit, 3);
+        let present = ["primary", "display2", "display3"].map(String::from);
+        assert!(admit_display("display4", present.iter(), limit).is_err());
     }
 }

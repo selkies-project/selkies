@@ -677,13 +677,14 @@ impl WebRtcService {
         }
     }
 
-    /// Active realized local-X11 `--agent-screen` dimensions, `None` on Wayland, host monitors,
-    /// remote machines, or when no agent screen is realized.
-    pub(crate) fn agent_screen_rect(&self) -> Option<(i32, i32)> {
-        if self.wayland() || self.deps.display.host_monitors() || self.deps.display.remote() {
-            return None;
-        }
-        crate::display::agent_screen_rect().map(|r| (r.w, r.h))
+    /// Active realized local-X11 `--agent-screen` rectangle `(x, y, w, h)`, `None` on Wayland,
+    /// host monitors, remote machines, or when no agent screen is realized.
+    pub(crate) fn agent_screen_rect(&self) -> Option<crate::display::Rect> {
+        crate::display::active_agent_screen_rect(
+            self.wayland(),
+            self.deps.display.host_monitors(),
+            self.deps.display.remote(),
+        )
     }
 
     /// Give the display the size an administrator set, and the pipeline what came of it.
@@ -1062,6 +1063,13 @@ impl WebRtcService {
         }
         let limited = !self.deps.display.host_monitors() || settings().was_provided("max_displays");
         if limited && settings().max_displays() < 2 {
+            return (false, display_refusal(1));
+        }
+        if !self.wayland()
+            && !self.deps.display.host_monitors()
+            && self.agent_screen_rect().is_some()
+            && self.display_limit() < 2
+        {
             return (false, display_refusal(1));
         }
         if !self.wayland() {

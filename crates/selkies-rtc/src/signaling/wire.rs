@@ -124,11 +124,15 @@ impl Refusal {
     }
 }
 
+/// Synthetic display id reserved by the server for the unstreamed agent output; clients may not
+/// name it.
+pub const AGENT_DISPLAY_ID: &str = "__agent__";
+
 /// What a display id a client names may be, on either transport: `primary` and `displayN`
 /// within it. It names storm keys, travels as one field of the space-separated SESSION_START
 /// line, and becomes an argument of the display tools.
 pub fn valid_display_id(id: &str) -> bool {
-    id != "__agent__"
+    id != AGENT_DISPLAY_ID
         && (1..=32).contains(&id.len())
         && id
             .bytes()

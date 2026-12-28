@@ -51,11 +51,7 @@ pub use types::{
 /// (`1..=32` ASCII alphanumeric, `-`, or `_` bytes, matching `selkies-rtc::signaling`).
 #[must_use]
 pub fn valid_display_id(id: &str) -> bool {
-    id != "__agent__"
-        && (1..=32).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    selkies_rtc::signaling::valid_display_id(id)
 }
 
 #[cfg(test)]

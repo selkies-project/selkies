@@ -81,7 +81,7 @@ pub(crate) fn rerun_alone(test: &str) -> bool {
     let exe = std::env::current_exe().expect("the test binary");
     let state = tempfile_dir("selkies-alone-state-");
     let output = std::process::Command::new(exe)
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
         .env(CHILD, "1")
         .env(STATE, &state)
         .output()

@@ -69,7 +69,7 @@ pub const AGENT_SCREEN_DEAD_ZONE: i32 = 8;
 pub const AGENT_SCREEN_MAX_ROOT: i32 = 16_384;
 
 /// Synthetic display id representing the reserved agent output in `window_moves`.
-pub const AGENT_DISPLAY_ID: &str = "__agent__";
+pub use selkies_rtc::signaling::AGENT_DISPLAY_ID;
 
 /// Parse `--agent-screen` (`WxH`, rounded down to even, capped at [`AGENT_SCREEN_MAX_ROOT`]);
 /// `None` when empty, disabled, or malformed.
@@ -186,31 +186,34 @@ fn subtract_spans(a: i32, b: i32, covers: &[(i32, i32)]) -> Vec<(i32, i32)> {
 /// (left outer edge, blocks `-X`), `2` = `+Y` (top outer edge, blocks `-Y`), `4` = `-X` (right
 /// outer edge, blocks `+X`), `8` = `-Y` (bottom outer edge, blocks `+Y`).
 pub fn outer_edge_barriers(user_rects: &[Rect]) -> Vec<(i32, i32, i32, i32, u8)> {
-    let mut barriers = Vec::new();
-    for (i, &(rx, ry, rw, rh)) in user_rects.iter().enumerate() {
-        if rw <= 0 || rh <= 0 {
-            continue;
+    let mut unique: Vec<Rect> = Vec::with_capacity(user_rects.len());
+    for &r in user_rects {
+        if r.2 > 0 && r.3 > 0 && !unique.contains(&r) {
+            unique.push(r);
         }
+    }
+    let mut barriers = Vec::new();
+    for (i, &(rx, ry, rw, rh)) in unique.iter().enumerate() {
         let (rx2, ry2) = (rx + rw, ry + rh);
         let mut left_cov = Vec::new();
         let mut right_cov = Vec::new();
         let mut top_cov = Vec::new();
         let mut bottom_cov = Vec::new();
-        for (j, &(ox, oy, ow, oh)) in user_rects.iter().enumerate() {
-            if i == j || ow <= 0 || oh <= 0 {
+        for (j, &(ox, oy, ow, oh)) in unique.iter().enumerate() {
+            if i == j {
                 continue;
             }
             let (ox2, oy2) = (ox + ow, oy + oh);
-            if ox <= rx && ox2 >= rx {
+            if ox < rx && ox2 >= rx {
                 left_cov.push((oy, oy2));
             }
-            if ox <= rx2 && ox2 >= rx2 {
+            if ox <= rx2 && ox2 > rx2 {
                 right_cov.push((oy, oy2));
             }
-            if oy <= ry && oy2 >= ry {
+            if oy < ry && oy2 >= ry {
                 top_cov.push((ox, ox2));
             }
-            if oy <= ry2 && oy2 >= ry2 {
+            if oy <= ry2 && oy2 > ry2 {
                 bottom_cov.push((ox, ox2));
             }
         }
@@ -232,15 +235,12 @@ pub fn outer_edge_barriers(user_rects: &[Rect]) -> Vec<(i32, i32, i32, i32, u8)>
 
 /// Recover the primary display's bounding size from a full X11 `root` size when `agent` is active
 /// and no per-CRTC query is available.
-pub fn crop_root_for_agent_screen(root: (i32, i32), agent: Option<(i32, i32)>) -> (i32, i32) {
-    let Some((aw, ah)) = agent else {
+pub fn crop_root_for_agent_screen(root: (i32, i32), agent: Option<Rect>) -> (i32, i32) {
+    let Some((ax, ay, _aw, _ah)) = agent else {
         return root;
     };
-    if root.0 > aw + AGENT_SCREEN_DEAD_ZONE && root.1 > ah + AGENT_SCREEN_DEAD_ZONE {
-        (
-            (root.0 - aw - AGENT_SCREEN_DEAD_ZONE) & !1,
-            (root.1 - ah - AGENT_SCREEN_DEAD_ZONE) & !1,
-        )
+    if ax > AGENT_SCREEN_DEAD_ZONE && ay > AGENT_SCREEN_DEAD_ZONE && root.0 >= ax && root.1 >= ay {
+        (ax - AGENT_SCREEN_DEAD_ZONE, ay - AGENT_SCREEN_DEAD_ZONE)
     } else {
         root
     }
@@ -1233,6 +1233,9 @@ mod tests {
                 .any(|&(x1, y1, x2, _, d)| x1 == 1920 && x2 == 1920 && y1 == 0 && d == 1)
         );
         assert!(dual.contains(&(3200, 0, 3200, 720, 4)));
+        // Identical overlapping ("duplicate") rects still produce outer perimeter barriers.
+        let dup = outer_edge_barriers(&[(0, 0, 1920, 1080), (0, 0, 1920, 1080)]);
+        assert_eq!(dup, single);
     }
 
     #[test]
@@ -1265,8 +1268,13 @@ mod tests {
         );
 
         assert_eq!(
-            crop_root_for_agent_screen((3848, 2168), Some((1920, 1080))),
+            crop_root_for_agent_screen((3848, 2168), Some((1928, 1088, 1920, 1080))),
             (1920, 1080)
+        );
+        // Non-8-multiple primary width (1366) with root rounded up to 3296 recovers exact 1366.
+        assert_eq!(
+            crop_root_for_agent_screen((3296, 1856), Some((1374, 776, 1920, 1080))),
+            (1366, 768)
         );
         assert_eq!(crop_root_for_agent_screen((1920, 1080), None), (1920, 1080));
     }

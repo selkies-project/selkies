@@ -68,7 +68,6 @@ x11rb::atom_manager! {
         _NET_WM_STRUT_PARTIAL,
         _NET_WM_ICON_GEOMETRY,
         _SELKIES_AGENT_SCREEN,
-        screen_2,
         TARGETS,
         XdndAware,
         XdndEnter,
@@ -485,8 +484,8 @@ impl X11Backend {
     }
 
     /// Reads the RandR monitors, the primary first, excluding the headless agent monitor
-    /// (`screen_2` / `_SELKIES_AGENT_SCREEN`) and falling back to the whole screen when the
-    /// server reports none.
+    /// matched by `_SELKIES_AGENT_SCREEN`, and falling back to the whole screen when the server
+    /// reports none.
     fn read_monitors(&mut self) -> Vec<Rect> {
         let agent_rect = self.read_agent_screen();
         self.has_agent_screen = agent_rect.is_some();
@@ -507,8 +506,8 @@ impl X11Backend {
                             i32::from(m.width),
                             i32::from(m.height),
                         );
-                        let is_agent = agent_rect
-                            .is_some_and(|ar| !m.primary && (m.name == self.atoms.screen_2 || ar == rect));
+                        let is_agent =
+                            agent_rect.is_some_and(|ar| !m.primary && ar == rect && ar.x > 0 && ar.y > 0);
                         (!is_agent).then_some((m.primary, rect))
                     })
                     .collect()
@@ -522,12 +521,21 @@ impl X11Backend {
         rects
     }
 
+    /// Recomputes monitor assignments for every tracked toplevel window.
+    fn sync_all_displays(&mut self) {
+        let windows: Vec<xproto::Window> = self.toplevels.keys().copied().collect();
+        for window in windows {
+            self.sync_display(window);
+        }
+    }
+
     /// Reads the monitors again after a RandR change and lays the windows out
     /// when they moved.
     fn sync_monitors(&mut self) {
         let monitors = self.read_monitors();
         if monitors != self.monitors {
             self.monitors = monitors;
+            self.sync_all_displays();
             self.apply_geometry();
         }
     }
@@ -1912,6 +1920,7 @@ impl X11Backend {
                 self.sync_desktops();
             } else if event.atom == self.atoms._SELKIES_AGENT_SCREEN {
                 self.monitors = self.read_monitors();
+                self.sync_all_displays();
                 self.apply_geometry();
             } else if event.atom == u32::from(xproto::AtomEnum::RESOURCE_MANAGER) {
                 let (_arrow, hand, drag) = load_cursors(&self.conn, self.screen);
@@ -2795,7 +2804,12 @@ fn validate_agent_screen_rect(vals: &[u32], screen_w: i32, screen_h: i32) -> Opt
     let y = i32::try_from(vals[1]).ok()?;
     let w = i32::try_from(vals[2]).ok()?;
     let h = i32::try_from(vals[3]).ok()?;
-    (w > 0 && h > 0 && x >= 0 && y >= 0 && x.saturating_add(w) <= screen_w && y.saturating_add(h) <= screen_h)
+    (w >= 2
+        && h >= 2
+        && x >= 0
+        && y >= 0
+        && x.saturating_add(w) <= screen_w
+        && y.saturating_add(h) <= screen_h)
         .then_some(Rect::new(x, y, w, h))
 }
 
@@ -3129,7 +3143,9 @@ mod tests {
             None
         );
         assert_eq!(validate_agent_screen_rect(&[0, 0, 0, 1080], 3848, 2168), None);
+        assert_eq!(validate_agent_screen_rect(&[0, 0, 1, 1080], 3848, 2168), None);
         assert_eq!(validate_agent_screen_rect(&[0, 0, 1920, 0], 3848, 2168), None);
+        assert_eq!(validate_agent_screen_rect(&[0, 0, 1920, 1], 3848, 2168), None);
         assert_eq!(
             validate_agent_screen_rect(&[i32::MAX as u32, 0, 100, 100], 3848, 2168),
             None

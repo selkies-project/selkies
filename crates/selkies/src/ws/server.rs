@@ -2409,6 +2409,18 @@ impl WsService {
             if bounded && s.max_displays() < 2 {
                 return (false, display_refusal(1));
             }
+            if !s.wayland().on
+                && !self.deps.display.host_monitors()
+                && crate::display::active_agent_screen_rect(
+                    false,
+                    false,
+                    self.deps.display.remote(),
+                )
+                .is_some()
+                && self.display_limit() < 2
+            {
+                return (false, display_refusal(1));
+            }
             if !s.wayland().on {
                 return (true, String::new());
             }
@@ -2943,13 +2955,14 @@ impl WsService {
         self.x11_primary_bounds().await
     }
 
-    /// Active realized local-X11 `--agent-screen` dimensions, `None` on Wayland, host monitors,
-    /// remote machines, or when no agent screen is realized.
-    fn agent_screen_rect(&self) -> Option<(i32, i32)> {
-        if Self::is_wayland() || self.deps.display.host_monitors() || self.deps.display.remote() {
-            return None;
-        }
-        crate::display::agent_screen_rect().map(|r| (r.w, r.h))
+    /// Active realized local-X11 `--agent-screen` rectangle `(x, y, w, h)`, `None` on Wayland,
+    /// host monitors, remote machines, or when no agent screen is realized.
+    fn agent_screen_rect(&self) -> Option<crate::display::Rect> {
+        crate::display::active_agent_screen_rect(
+            Self::is_wayland(),
+            self.deps.display.host_monitors(),
+            self.deps.display.remote(),
+        )
     }
 
     /// Primary display's own `(w, h)` on X11, cropped of any diagonal `--agent-screen` extension
@@ -6811,13 +6824,11 @@ mod agent_screen_tests {
         }
         let rig = Rig::new();
         settings_mut().set_str("agent_screen", "1920x1080".into());
-        #[cfg(target_os = "linux")]
         crate::display::set_agent_screen_rect(Some((1928, 1088, 1920, 1080)));
         // Simulate an X11 root of 3848x2168 (primary 1920x1080 + +8+8 gap + agent 1920x1080).
         *rig.display.root.lock() = Some((3848, 2168));
 
         let ok = rig.service.ensure_viewer_capture().await;
-        #[cfg(target_os = "linux")]
         crate::display::set_agent_screen_rect(None);
         assert!(ok);
         let primary_layout = rig
