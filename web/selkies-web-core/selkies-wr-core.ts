@@ -49,8 +49,8 @@
  * `role_update,{json}`, `resolution,WxH`, `video_declined,mime`,
  * `capture_demand,<subject>,0|1`, `midi_unavailable` (`lib/midi.ts`),
  * `machine_no_agent` (`lib/machine-trouble.ts`), the `pointer,` echo trackpad mode asks
- * for with `_pointer_echo,0|1`, and the `caret,` a session reports to
- * place the IME's composition, lib/input.ts).
+ * for with `_pointer_echo,0|1`, the `machine_pointer,` of another machine, and
+ * the `caret,` a session reports to place the IME's composition, lib/input.ts).
  *
  * The page hash selects the role: none is the controller, `#shared` a strict
  * viewer, `#playerN` a viewer with gamepad slot N, and `#display2-<position>`
@@ -4179,6 +4179,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 				if (action.startsWith('pointer,')) {
 					if (input) input.onPointerEcho(action);
+					return;
+				}
+				if (action.startsWith('machine_pointer,')) {
+					if (input) input.onMachinePointer(action);
 					return;
 				}
 				if (action.startsWith('caret,')) {

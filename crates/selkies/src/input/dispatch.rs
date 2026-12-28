@@ -19,6 +19,9 @@
 //! once per `POINTER_ECHO_MIN`, with a trailing echo for the end of the motion. A resting
 //! pointer is read again every `POINTER_ECHO_POLL`, for a move no page sent (an application's
 //! warp); X11 asks the server on a worker thread, Wayland reads the compositor's position.
+//!
+//! Another machine tells of such a move itself. A page that draws a pointer then draws it there
+//! until it moves its own (`machine_pointer`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1279,6 +1282,29 @@ impl Dispatcher {
         }
     }
 
+    /// Tell every page where the machine moved its pointer itself, `machine_pointer,<x>,<y>` in the
+    /// picture's pixels, and `machine_pointer,none` once a page moved it again.
+    pub(crate) fn follow_machine_pointer(&self) {
+        let Some(machine) = &self.cfg.remote else {
+            return;
+        };
+        let at = machine.moved_pointer();
+        {
+            let mut st = self.state.lock();
+            if st.machine_pointer == at {
+                return;
+            }
+            st.machine_pointer = at;
+            // So that a page's move back to where it had the pointer is a move.
+            if let Some(at) = at {
+                (st.pointer.last_x, st.pointer.last_y) = at;
+            }
+        }
+        let at = at.map_or("none".to_string(), |(x, y)| format!("{x},{y}"));
+        self.host
+            .send_system_action(None, &format!("machine_pointer,{at}"));
+    }
+
     fn echo_pointer(&self, at: Option<PointerAt>) {
         self.state.lock().pointer_echo_at = Some(Instant::now());
         let Some(at) = at else { return };
@@ -1327,8 +1353,8 @@ impl Dispatcher {
     /// `pointer_at` for a pointer at rest, which on X11 asks the server on a worker thread, so a
     /// warp of an application's own shows; the answer comes after every move sent before it, and
     /// the tracking goes on from it unless the pointer moved while it was asked. None where the
-    /// session cannot say where its pointer is. Another machine does not say where its is, so that
-    /// is where it was put last.
+    /// session cannot say where its pointer is. Another machine's is where it was moved last, by a
+    /// page or by the machine itself (`follow_machine_pointer`).
     async fn pointer_at_rest(&self) -> Option<PointerAt> {
         if self.cfg.is_wayland || self.cfg.remote.is_some() {
             return self.pointer_at();

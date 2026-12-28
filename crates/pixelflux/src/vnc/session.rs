@@ -31,7 +31,7 @@ use super::handshake::{self, Credentials, Demand, Failure, Init};
 use super::message::{self, After, Event, Reader};
 use super::transport::{Both, Incoming, Outgoing, Target};
 use super::writer::{self, Outbound, Peer};
-use super::{Controls, Spaced, Trouble, cursor};
+use super::{Controls, Pointer, Spaced, Trouble, cursor, lock};
 
 /// The first wait before connecting again, doubled by each failure.
 pub const MIN_BACKOFF: Duration = Duration::from_millis(500);
@@ -70,8 +70,9 @@ pub fn run(controls: &Arc<Controls>, target: &Target, started: &Sender<Result<()
                 );
                 controls.set_error(None);
                 controls.set_trouble(None);
-                // The last server's word on it, and this one gave none yet.
+                // The last server's word on them, and this one gave none yet.
                 controls.key_numbers.store(false, Ordering::Relaxed);
+                *lock(&controls.pointer) = Pointer::default();
                 // Open before the start is told, so what its caller sends at once is taken. The
                 // encodings go first, with a request for every pixel.
                 controls.outbox.open();
@@ -279,6 +280,7 @@ fn tell(controls: &Controls, peer: &Peer, event: Event) {
                 cursor::deliver(controls, &cursor);
             }
         }
+        Event::PointerAt(x, y) => lock(&controls.pointer).told((x, y), Instant::now()),
         Event::Clipboard(Told::Word(word)) => {
             controls.outbox.push(Outbound::Clipboard(word));
         }

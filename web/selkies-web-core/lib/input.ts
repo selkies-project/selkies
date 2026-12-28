@@ -75,7 +75,9 @@
  * rumble comes back as the system action `rumble,<slot>,<strong>,<weak>,<ms>`
  * (`rumble`), and the light bar's color as `light,<slot>,<red>,<green>,<blue>`
  * (`gamepadLight`); `_pointer_echo,<0|1>` in trackpad mode, answered by the system
- * action `pointer,<display>,<x>,<y>,<scale>,<seq>` or `pointer,none`;
+ * action `pointer,<display>,<x>,<y>,<scale>,<seq>` or `pointer,none`; from a session
+ * that shows another machine, `machine_pointer,<x>,<y>` where that machine moved
+ * its pointer itself, or `machine_pointer,none` (`onMachinePointer`);
  * where the session takes a page's fingers as contacts (`setTouch`),
  * `tc,<flags>,<finger>,<x>,<y>,...`, every finger that is down each time;
  * where the session takes a touchpad's scroll as a finger's, `sf,<dx>,<dy>`
@@ -2167,6 +2169,8 @@ export class Input {
         /**
          * Trackpad mode's cursor: the last pointer echo, as
          * `{display, x, y, scale, seq}`, and each `[seq, dx, dy]` sent past it.
+         * Outside that mode, where the other machine has the pointer while it
+         * is not this page's (`onMachinePointer`).
          */
         this._echo = null;
         this._echoDeltas = [];
@@ -2539,7 +2543,7 @@ export class Input {
         this.cursorImg.drawImage(img, 0, 0);
         this.cursorHotspot.x = this._rawHotspotX / dpr;
         this.cursorHotspot.y = this._rawHotspotY / dpr;
-        if (this._trackpadMode) {
+        if (this._trackpadMode || this._echo) {
             this._placeEchoCursor();
         } else {
             this._updateCursorPosition(this._latestMouseX, this._latestMouseY);
@@ -2661,13 +2665,28 @@ export class Input {
         }
         if (this._trackpadMode) {
             if (await this._loadCursorBitmap(cursorData.curdata)) this._drawAndScaleCursor();
-        } else if (this.use_browser_cursors) {
-            this.cursorDiv.style.display = 'none';
-            this._updateBrowserCursor();
-        } else if (await this._loadCursorBitmap(cursorData.curdata)) {
+        } else {
+            await this._showCursor();
+        }
+    }
+
+    /**
+     * Shows the server cursor outside trackpad mode: as the CSS cursor, or on
+     * the canvas where that is set, and where the other machine has the pointer
+     * (`onMachinePointer`), which no CSS cursor can show.
+     */
+    async _showCursor(): Promise<void> {
+        const onCanvas = (): boolean => !this.use_browser_cursors || this._echo !== null;
+        if (onCanvas() && !this._cursorImageBitmap &&
+            !(this._cursorBase64Data && await this._loadCursorBitmap(this._cursorBase64Data))) return;
+        if (this._trackpadMode || !this.inputAttached) return;
+        if (onCanvas()) {
             this.element.style.setProperty('cursor', 'none', 'important');
             this.cursorDiv.style.display = 'block';
             this._drawAndScaleCursor();
+        } else {
+            this.cursorDiv.style.display = 'none';
+            this._updateBrowserCursor();
         }
     }
 
@@ -4740,6 +4759,7 @@ export class Input {
      * @param motion Whether the message is coalesced motion.
      */
     _sendPointer(fields: (string | number)[], motion: boolean): void {
+        this._takePointerBack();
         this._pointerSeq += 1;
         const message = fields.join(",") + "," + this._pointerSeq;
         ((motion && this.sendMotion) || this.send)(message);
@@ -5446,7 +5466,7 @@ export class Input {
         if (density === this._lastCursorDensity) return;
         this._lastCursorDensity = density;
         if (!this.inputAttached) return;
-        if (this.use_browser_cursors && !this._trackpadMode) {
+        if (this.use_browser_cursors && !this._trackpadMode && !this._echo) {
             this._updateBrowserCursor();
         } else {
             this._drawAndScaleCursor();
@@ -5652,10 +5672,12 @@ export class Input {
 
     /**
      * The transport connected again: a trackpad page asks the new connection
-     * for the pointer echo, since the last one's ended with it.
+     * for the pointer echo, since the last one's ended with it, and another
+     * forgets where the other machine had the pointer.
      */
     resumePointerEcho(): void {
         if (this._trackpadMode) this._startPointerEcho();
+        else this._takePointerBack();
     }
 
     /**
@@ -5769,6 +5791,32 @@ export class Input {
     }
 
     /**
+     * Takes where another machine moved its pointer itself, as by a hand on its
+     * mouse: the system action `machine_pointer,<x>,<y>`, in server pixels, or
+     * `machine_pointer,none` once a page moved it again. The page draws it there
+     * in place of its own, until it moves its own (`_sendPointer`). A trackpad
+     * page has it from the echo, and under pointer lock it is in the video.
+     * @param action
+     */
+    onMachinePointer(action: string): void {
+        if (this._trackpadMode || this._isStreamLocked()) return;
+        const [x, y] = action.split(',').slice(1).map(Number);
+        if (![x, y].every(Number.isFinite)) {
+            this._takePointerBack();
+            return;
+        }
+        this._echo = { display: this.displayId, x, y, scale: 1, seq: 0, maxX: Infinity, maxY: Infinity };
+        void this._showCursor();
+    }
+
+    /** Shows the page's own pointer again where the other machine's stood in for it. */
+    _takePointerBack(): void {
+        if (this._trackpadMode || !this._echo) return;
+        this._echo = null;
+        void this._showCursor();
+    }
+
+    /**
      * One delta past the echo, in the echo's display: scaled as the echo says
      * and held inside the display after it, as the session holds its pointer
      * after each move. The server follows the same steps to tell whether an
@@ -5785,11 +5833,12 @@ export class Input {
      * Draws trackpad mode's cursor at the last echo moved on by the deltas
      * sent past it (`_echoStep`), and hides it while no echo has come, while
      * the echo names another display (whose page draws it), and while the
-     * server composites it.
+     * server composites it. Outside that mode it is where another machine has
+     * the pointer (`onMachinePointer`).
      */
     _placeEchoCursor(): void {
         const echo = this._echo;
-        const box = (this._trackpadMode && echo && !this._echoComposited && this.inputAttached &&
+        const box = (echo && !this._echoComposited && this.inputAttached &&
                      this._cursorImageBitmap && echo.display === this.displayId) ? this._streamBox() : null;
         if (!box || !(box.scaleX > 0) || !(box.scaleY > 0)) {
             if (this.cursorDiv.style.display !== 'none') this.cursorDiv.style.display = 'none';

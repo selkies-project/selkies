@@ -272,6 +272,8 @@ pub(crate) struct State {
     /// `WL_TEXT_FLUSH_AFTER` after the last text joins it.
     pub keyboard_busy: bool,
     pub pointer: PointerTracker,
+    /// Where the pages were told that the machine moved its pointer (`follow_machine_pointer`).
+    pub machine_pointer: Option<(i32, i32)>,
     /// The highest pointer message number each connection has sent.
     pub pointer_seq: HashMap<ConnId, u64>,
     /// Each connection that sent a pen sample, and whether its pen is in range: the pen's tools
@@ -344,6 +346,7 @@ impl State {
             wl_queue: VecDeque::new(),
             keyboard_busy: false,
             pointer: PointerTracker::new(),
+            machine_pointer: None,
             pointer_seq: HashMap::new(),
             pens: HashMap::new(),
             pointer_echoes: HashMap::new(),
@@ -651,6 +654,7 @@ impl Dispatcher {
             loop {
                 tick.tick().await;
                 let Some(h) = me.upgrade() else { break };
+                h.follow_machine_pointer();
                 h.key_repeat_tick().await;
             }
         }));

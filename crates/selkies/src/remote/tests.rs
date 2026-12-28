@@ -118,12 +118,24 @@ impl Peer {
         let mut message = vec![3, 0, 0, 0];
         message.extend((text.len() as u32).to_be_bytes());
         message.extend(text.as_bytes());
+        self.tells(&message);
+    }
+
+    /// Move the pointer at the machine itself.
+    fn moves_pointer(&self, x: u16, y: u16) {
+        let mut update = vec![0, 0, 0, 1];
+        update.extend([x, y, 0, 0].map(u16::to_be_bytes).concat());
+        update.extend((-232i32).to_be_bytes());
+        self.tells(&update);
+    }
+
+    fn tells(&self, message: &[u8]) {
         let socket = self.socket.lock();
         socket
             .as_ref()
             .expect("a client")
-            .write_all(&message)
-            .expect("the copy goes out");
+            .write_all(message)
+            .expect("the message goes out");
     }
 }
 
@@ -472,6 +484,22 @@ async fn a_websocket_page_shows_and_drives_the_machine() {
         rig.service.second_screen_availability(),
         (false, ONE_DISPLAY.to_string())
     );
+
+    // Where the machine moves its pointer itself reaches the page, and a delta goes on from there.
+    peer.hears();
+    let moved = r#"system,{"action":"machine_pointer,300,200"}"#;
+    for _ in 0..50 {
+        peer.moves_pointer(300, 200);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if page.has(moved).await {
+            break;
+        }
+    }
+    assert!(page.has(moved).await, "{:?}", page.texts().await);
+    page.say("m2,-5,7,0,0").await;
+    assert_eq!(peer.hears(), [Said::Pointer(0, 295, 207)]);
+    let taken = r#"system,{"action":"machine_pointer,none"}"#;
+    assert!(page.has(taken).await, "{:?}", page.texts().await);
 
     // What the machine copies reaches the page, once.
     clipboard.spawn_monitor();

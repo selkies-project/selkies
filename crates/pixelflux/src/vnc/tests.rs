@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::session::MIN_BACKOFF;
-use super::{Password, Trouble};
+use super::{Password, Pointer, Trouble};
 use crate::sink::{CursorImage, Frame};
 use crate::{CaptureSettings, Error, ScreenCapture};
 
@@ -550,6 +550,35 @@ fn keys_and_the_pointer_leave_while_an_update_is_half_read() {
     );
     capture.stop_capture().unwrap();
     assert!(!remote.key(0x61, true, None), "nothing takes it any more");
+}
+
+#[test]
+fn the_pointer_is_where_the_machine_moved_it_until_it_is_put_again() {
+    let (listener, settings) = listen("tcp");
+    let capture = Arc::new(ScreenCapture::new());
+    let (starting, _frames) = start(&capture, settings);
+    let mut peer = Peer::accept(&listener, (64, 64));
+    starting.join().unwrap().unwrap();
+    let remote = capture.remote().unwrap();
+    peer.update([30, 20, 0, 0], -232, &[]);
+    await_that("the machine's move", || remote.moved_to() == Some((30, 20)));
+    assert!(remote.pointer(9, 8, 0));
+    assert_eq!(remote.moved_to(), None);
+    capture.stop_capture().unwrap();
+}
+
+#[test]
+fn a_servers_word_on_the_pointer_is_not_taken_where_it_is_of_a_move_from_here() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut pointer = Pointer::default();
+    pointer.put((9, 8), start);
+    pointer.told((30, 20), after(100));
+    assert_eq!(pointer.moved, None, "it crossed the move");
+    pointer.told((9, 8), after(1000));
+    assert_eq!(pointer.moved, None, "it is the move");
+    pointer.told((30, 20), after(1100));
+    assert_eq!(pointer.moved, Some((30, 20)));
 }
 
 #[test]

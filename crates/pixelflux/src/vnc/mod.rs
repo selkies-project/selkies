@@ -151,6 +151,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How long after a move from here the server's word on the pointer is not taken: it may have been
+/// on its way by then, and tell where the pointer was before that move.
+const POINTER_CROSSES: Duration = Duration::from_millis(500);
+
+/// Who moved the pointer last, and where to.
+#[derive(Default)]
+struct Pointer {
+    /// Where it was put from here, and when.
+    put: Option<((u16, u16), Instant)>,
+    /// Where something else moved it since.
+    moved: Option<(u16, u16)>,
+}
+
+impl Pointer {
+    /// The pointer was put at `at` from here.
+    fn put(&mut self, at: (u16, u16), now: Instant) {
+        self.put = Some((at, now));
+        self.moved = None;
+    }
+
+    /// The server says that the pointer is at `at`. UltraVNC says so after every move from here as
+    /// well, and TightVNC after some, a second later.
+    fn told(&mut self, at: (u16, u16), now: Instant) {
+        let ours = self.put.is_some_and(|(put, since)| {
+            put == at || now.saturating_duration_since(since) < POINTER_CROSSES
+        });
+        self.moved = (!ours).then_some(at);
+    }
+}
+
 /// What a capture's threads and its consumer share. The consumer's changes are posted here and
 /// applied on the thread that owns what they change, as `x11::Controls` does for that backend.
 struct Controls {
@@ -188,6 +218,7 @@ struct Controls {
     wanted_size: Mutex<Option<(u16, u16)>>,
     /// The server now connected takes a key's number beside its keysym.
     key_numbers: AtomicBool,
+    pointer: Mutex<Pointer>,
 
     screen: Screen,
     outbox: Outbox,
@@ -220,6 +251,7 @@ impl Controls {
             clipboard: Mutex::default(),
             wanted_size: Mutex::default(),
             key_numbers: AtomicBool::new(false),
+            pointer: Mutex::default(),
             screen: Screen::default(),
             outbox: Outbox::default(),
         }
@@ -493,6 +525,8 @@ impl VncCapture {
             .capture_cursor
             .swap(painted, Ordering::Relaxed);
         if before != painted {
+            // One that is painted is not told of, and may be anywhere once it no longer is.
+            lock(&self.controls.pointer).moved = None;
             cursor::arrow(&self.controls);
             self.controls.outbox.push(Outbound::Encodings);
         }
@@ -596,7 +630,18 @@ impl Remote {
     /// one, then the middle and the right, and a press and release of bits 3 to 6 a wheel's step
     /// up, down, left, and right.
     pub fn pointer(&self, x: u16, y: u16, buttons: u8) -> bool {
-        self.0.outbox.push(Outbound::Pointer { x, y, buttons })
+        let queued = self.0.outbox.push(Outbound::Pointer { x, y, buttons });
+        if queued {
+            lock(&self.0.pointer).put((x, y), Instant::now());
+        }
+        queued
+    }
+
+    /// Where something other than [`Self::pointer`] moved the pointer, as by hand at the machine
+    /// itself, in the picture's pixels. None once it was put anywhere from here since, and for a
+    /// server that does not say so.
+    pub fn moved_to(&self) -> Option<(u16, u16)> {
+        lock(&self.0.pointer).moved
     }
 
     /// Ask the server for a framebuffer of this size, and again on each connection made later. It
