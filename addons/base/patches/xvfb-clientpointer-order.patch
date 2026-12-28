@@ -1,0 +1,145 @@
+xvfb: order each client's ClientPointer master pair last in XIQueryDevice
+
+Chromium and Electron before M160 (crbug.com/573208179) bind their keyboard
+to the last XIMasterKeyboard returned by XIQueryDevice(XIAllDevices) and only
+refresh that device list when an XI_HierarchyChanged event arrives. Under a
+persistent MPX agent seat ("Agent pointer" / "Agent keyboard"), clients on
+separate X11 connections would otherwise all bind to the same last-listed
+master keyboard and drop key events when assigned to an earlier master.
+
+This temporary bridge lets each client keep its assigned seat via standard
+XISetClientPointer without re-creating or removing MPX masters, and can be
+sunsetted once Chromium M160+ is ubiquitous:
+
+- Register a marker extension "SELKIES-CLIENTPOINTER-ORDER" (0 events/errors,
+  BadRequest dispatch) so clients can detect the capability via
+  QueryExtension without probing server behavior.
+- In ProcXIQueryDevice, serialize PickPointer(client) and its paired
+  MASTER_KEYBOARD in a second pass across devices and off_devices so the
+  client's assigned master keyboard is always the final XIMasterKeyboard.
+- In ProcXISetClientPointer, emit a zero-flag XISendDeviceHierarchyEvent
+  whenever PickPointer(targetClient) changes to a different master, prompting
+  Chromium < M160 to re-query XIQueryDevice without triggering toolkit
+  device-addition or device-removal churn.
+
+Applies cleanly to xlibre-xserver-25.2.4 (and 25.2.2) after existing
+xvfb-*.patch and xlibre-*.patch.
+
+diff --git a/Xext/xinput/extinit.c b/Xext/xinput/extinit.c
+index ccb3301..a48f7b2 100644
+--- a/Xext/xinput/extinit.c
++++ b/Xext/xinput/extinit.c
+@@ -1133,6 +1133,13 @@ SEventIDispatch(xEvent *from, xEvent *to)
+  * XI is mandatory nowadays, so if we fail to init XI, we die.
+  */
+ 
++static int
++ProcSelkiesClientPointerOrderDispatch(ClientPtr client)
++{
++    (void) client;
++    return BadRequest;
++}
++
+ void
+ XInputExtensionInit(void)
+ {
+@@ -1193,6 +1200,10 @@ XInputExtensionInit(void)
+         inputInfo.all_master_devices = &xi_all_master_devices;
+ 
+         XIResetProperties();
++        AddExtension("SELKIES-CLIENTPOINTER-ORDER", 0, 0,
++                     ProcSelkiesClientPointerOrderDispatch,
++                     ProcSelkiesClientPointerOrderDispatch,
++                     NULL, StandardMinorOpcode);
+     }
+     else {
+         FatalError("IExtensionInit: AddExtensions failed\n");
+diff --git a/Xext/xinput/xiquerydevice.c b/Xext/xinput/xiquerydevice.c
+index 3e41f19..cfa2845 100644
+--- a/Xext/xinput/xiquerydevice.c
++++ b/Xext/xinput/xiquerydevice.c
+@@ -117,24 +117,31 @@ ProcXIQueryDevice(ClientPtr client)
+         reply.num_devices = 1;
+     }
+     else {
+-        i = 0;
+-        for (dev = inputInfo.devices; dev; dev = dev->next, i++) {
+-            if (!skip[i]) {
+-                len = ListDeviceInfo(client, dev, (xXIDeviceInfo *) info);
+-                if (client->swapped)
+-                    SwapDeviceInfo(dev, (xXIDeviceInfo *) info);
+-                info += len;
+-                reply.num_devices++;
++        /* Emit this client's ClientPointer master pair last so Chromium < M160
++         * (crbug.com/573208179, last-MasterKeyboard-wins) binds its keyboard. */
++        DeviceIntPtr cp = PickPointer(client);
++        DeviceIntPtr ck = cp ? GetMaster(cp, MASTER_KEYBOARD) : NULL;
++
++        for (int pass = 0; pass < 2; pass++) {
++            i = 0;
++            for (dev = inputInfo.devices; dev; dev = dev->next, i++) {
++                if (!skip[i] && ((dev == cp || dev == ck) == (pass == 1))) {
++                    len = ListDeviceInfo(client, dev, (xXIDeviceInfo *) info);
++                    if (client->swapped)
++                        SwapDeviceInfo(dev, (xXIDeviceInfo *) info);
++                    info += len;
++                    reply.num_devices++;
++                }
+             }
+-        }
+ 
+-        for (dev = inputInfo.off_devices; dev; dev = dev->next, i++) {
+-            if (!skip[i]) {
+-                len = ListDeviceInfo(client, dev, (xXIDeviceInfo *) info);
+-                if (client->swapped)
+-                    SwapDeviceInfo(dev, (xXIDeviceInfo *) info);
+-                info += len;
+-                reply.num_devices++;
++            for (dev = inputInfo.off_devices; dev; dev = dev->next, i++) {
++                if (!skip[i] && ((dev == cp || dev == ck) == (pass == 1))) {
++                    len = ListDeviceInfo(client, dev, (xXIDeviceInfo *) info);
++                    if (client->swapped)
++                        SwapDeviceInfo(dev, (xXIDeviceInfo *) info);
++                    info += len;
++                    reply.num_devices++;
++                }
+             }
+         }
+     }
+diff --git a/Xext/xinput/xisetclientpointer.c b/Xext/xinput/xisetclientpointer.c
+index 1ab3e23..dedfb7d 100644
+--- a/Xext/xinput/xisetclientpointer.c
++++ b/Xext/xinput/xisetclientpointer.c
+@@ -38,6 +38,7 @@
+ #include <X11/extensions/XI2proto.h>
+ 
+ #include "dix/dix_priv.h"
++#include "dix/input_priv.h"
+ #include "dix/request_priv.h"
+ #include "handlers.h"
+ 
+@@ -47,6 +48,7 @@
+ #include "extnsionst.h"
+ #include "exevents.h"
+ #include "exglobals.h"
++#include "xichangehierarchy.h"
+ 
+ int
+ ProcXISetClientPointer(ClientPtr client)
+@@ -83,11 +85,16 @@ ProcXISetClientPointer(ClientPtr client)
+     else
+         targetClient = client;
+ 
++    DeviceIntPtr old = PickPointer(targetClient);
+     rc = SetClientPointer(targetClient, pDev);
+     if (rc != Success) {
+         client->errorValue = stuff->deviceid;
+         return rc;
+     }
++    if (old != pDev) {
++        int flags[MAXDEVICES] = { 0 };
++        XISendDeviceHierarchyEvent(flags);
++    }
+ 
+     return Success;
+ }
