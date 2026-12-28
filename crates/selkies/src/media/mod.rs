@@ -80,8 +80,14 @@ const PREFIX: &str = "org.mpris.MediaPlayer2.";
 /// The announcement's kind.
 const KIND: &str = "media_player";
 
-/// How long after a bus that was not there, or went away, it is looked for again.
+/// How long after a bus that was not there, or went away, it is looked for again, and how long at
+/// most: a look may read the environment of every process of the user, so each one that finds
+/// nothing doubles the time to the next.
 const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(30);
+
+/// How often a wait for the next look sees whether a page joined, which has the look made then.
+const JOINED: Duration = Duration::from_secs(1);
 
 /// How often the sound server is asked while a player plays that was not heard yet, and how long
 /// until it is asked less often (`LISTEN_SLOW`).
@@ -800,8 +806,10 @@ pub fn watch<S: Source>(
                 announce(KIND, payload);
             };
             let mut players = Players::default();
+            let mut retry = RETRY;
             loop {
                 if let Some(mut source) = connect(&runtime) {
+                    retry = RETRY;
                     match S::run(listen(
                         &runtime,
                         &sounds,
@@ -820,7 +828,11 @@ pub fn watch<S: Source>(
                     SHARED.lock().picture = None;
                     tell(nothing());
                 }
-                std::thread::sleep(RETRY);
+                retry = if audience.joins_within(retry) {
+                    RETRY
+                } else {
+                    longer(retry)
+                };
                 // A press made while no player could take it is not played back later.
                 while let Some(Some(_)) = pressed.next().now_or_never() {}
             }
@@ -828,6 +840,11 @@ pub fn watch<S: Source>(
     if let Err(e) = spawned {
         warn!(target: "media", "The session's media players are not followed: {e}");
     }
+}
+
+/// The time to the look after one that came `retry` after the last and found no bus either.
+fn longer(retry: Duration) -> Duration {
+    (retry * 2).min(RETRY_MOST)
 }
 
 /// The pages there are to tell.
@@ -845,6 +862,22 @@ impl Audience {
     /// may count it, so it counts here from its joining on.
     fn there(&self) -> bool {
         self.joined.is_some_and(|at| at.elapsed() < JOINING) || (self.pages)() > 0
+    }
+
+    /// Wait for a page to join, `most` at the longest; whether one did. Blocking.
+    fn joins_within(&mut self, most: Duration) -> bool {
+        let until = Instant::now() + most;
+        loop {
+            if let Some(Some(())) = self.joining.next().now_or_never() {
+                self.joined = Some(Instant::now());
+                return true;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(JOINED));
+        }
     }
 }
 

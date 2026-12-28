@@ -491,6 +491,35 @@ fn a_position_is_told_again_only_where_it_jumped() {
     assert!(!known(&at(10.0), five, &paused));
 }
 
+/// A bus that is not there is looked for less and less often, and at once as a page joins.
+#[test]
+fn a_page_that_joins_ends_the_wait_for_a_bus() {
+    let (mut joins, joining) = mpsc::channel(0);
+    let mut audience = Audience {
+        pages: Box::new(|| 0),
+        joining,
+        joined: None,
+    };
+    let begun = Instant::now();
+    assert!(!audience.joins_within(Duration::from_millis(30)));
+    assert!(begun.elapsed() >= Duration::from_millis(30));
+    assert!(!audience.there());
+
+    let page = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        joins.try_send(()).unwrap();
+        joins
+    });
+    assert!(audience.joins_within(RETRY_MOST));
+    assert!(begun.elapsed() < RETRY, "not at the wait's end");
+    assert!(audience.there(), "the page counts from its joining on");
+    let _joins = page.join().unwrap();
+
+    assert_eq!(longer(RETRY), RETRY * 2);
+    assert_eq!(longer(longer(longer(RETRY))), RETRY_MOST);
+    assert_eq!(longer(RETRY_MOST), RETRY_MOST);
+}
+
 /// A player of one track that records the methods it is called with.
 #[cfg(target_os = "linux")]
 struct Fake {
