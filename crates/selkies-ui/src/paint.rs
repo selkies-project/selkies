@@ -668,6 +668,10 @@ impl Painter<'_> {
                     ink,
                 );
                 let words = self.cut(rect, side + look.px(10.0), rect[2] - side - look.px(10.0));
+                // Two letters of a name say nothing: beside many buttons the mark stands alone.
+                if words[2] < look.px(72.0) {
+                    return;
+                }
                 let middle = rect[1] + rect[3] * 0.5;
                 self.write(
                     [words[0], middle - look.px(20.0), words[2], look.px(20.0)],
@@ -1365,6 +1369,12 @@ impl Painter<'_> {
         self.canvas.pop_clip();
     }
 
+    /// How wide a badge with these words is, and the gap beside it.
+    fn badge_width(&self, words: &str) -> f32 {
+        let size = self.look.px(10.0);
+        font::measure_text(Face::MonoBold, size, words).0 + self.look.px(16.0)
+    }
+
     /// One thing of a list, as a row or as a card.
     fn item(
         &mut self,
@@ -1409,8 +1419,14 @@ impl Painter<'_> {
         let middle = rect[1] + head * 0.5;
         let both = !sub.is_empty();
         let up = if both { look.px(20.0) } else { look.px(10.0) };
+        // The badges stand in the corner over it.
+        let badged: f32 = badges
+            .iter()
+            .map(|(words, _)| self.badge_width(words))
+            .sum();
+        let name = self.cut(rect, left, words[2] - badged);
         self.write(
-            [words[0], middle - up, words[2], look.px(20.0)],
+            [name[0], middle - up, name[2], look.px(20.0)],
             look.body(),
             Face::Bold,
             p.text_primary,
@@ -1430,7 +1446,7 @@ impl Painter<'_> {
         let mut from = look.px(8.0);
         for (words, good) in badges {
             let size = look.px(10.0);
-            let wide = font::measure_text(Face::MonoBold, size, words).0 + look.px(12.0);
+            let wide = self.badge_width(words) - look.px(4.0);
             let at = self.cut(rect, rect[2] - from - wide, wide);
             let pill = [at[0], rect[1] + look.px(7.0), wide, look.px(16.0)];
             let tint = if *good { p.success } else { p.text_muted };

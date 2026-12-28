@@ -459,8 +459,10 @@ fn sessions(make: &Make<'_>) -> Vec<Node> {
             .map_or(Picture::Mark(icon::MONITOR), |(tex, icon)| {
                 Picture::Texture(tex, [icon.width, icon.height])
             });
+        // All that is listed here runs, so only another state is worth a word.
+        let says = Some(&session.status).filter(|now| !now.eq_ignore_ascii_case("running"));
         let what = What::Item {
-            sub: clean(&session.status),
+            sub: says.map(|now| clean(now)).unwrap_or_default(),
             badges: Vec::new(),
             picture,
             tile: true,

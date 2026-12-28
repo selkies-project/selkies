@@ -711,6 +711,21 @@ fn a_new_user_is_told_once_where_the_controls_are() {
 }
 
 #[test]
+fn a_running_session_is_not_said_to_run_and_another_state_is() {
+    let mut ui = hub_of(UiShellId::Pulse, ViewportPreset::MobilePortrait.metrics());
+    ui.state.hub.active_tab = HubTab::RunningSessions;
+    let held = ui.state.hub.sealskin.as_mut().expect("a workspace");
+    held.running[1].status = "paused".to_owned();
+    let ids = [0, 1].map(|at| format!("hub:session:{}", held.running[at].session_id));
+    ui.rebuild();
+    let says = ids.map(|id| match &ui.scene().find(&id).expect("it").node.what {
+        What::Item { sub, .. } => sub.clone(),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(says, ["", "paused"]);
+}
+
+#[test]
 fn the_agents_can_be_held_back_at_any_time() {
     for look in LOOKS {
         for preset in [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait] {
