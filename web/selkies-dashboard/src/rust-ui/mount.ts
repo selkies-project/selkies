@@ -895,13 +895,9 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       y,
       button: mouseButtonOf(event.button),
     });
-    if (hit === HIT_BACKDROP_DISMISS) {
-      hoverActive = false;
-      syncCursor(hit);
-    } else {
-      hoverActive = true;
-      syncCursor(HIT_UI_CONTROL);
-    }
+    // A press beside a list closes it, and the interface is told next that the pointer is over the stream.
+    hoverActive = true;
+    syncCursor(hit === HIT_BACKDROP_DISMISS ? hit : HIT_UI_CONTROL);
   };
 
   const onPointerMove = (event: PointerEvent): void => {

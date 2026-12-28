@@ -432,6 +432,13 @@ async function beside(host: Host, engine: Engine): Promise<Checks> {
         await page.mouse.move(700, 450);
         res.check('the pointer over the stream, the session has it', await typed('q'));
         res.check('and the interface stays open', await find(page, 'close_dashboard') !== undefined);
+        await press(page, 'tab:1');
+        res.check('a list is opened', await press(page, 'list:resolution') && await shows(page, 'set:resolution:auto'));
+        await page.mouse.move(700, 450);
+        await page.mouse.click(700, 450);
+        res.check('a press beside it closes it', await shows(page, 'set:resolution:auto', true) && await find(page, 'close_dashboard') !== undefined);
+        await page.mouse.move(720, 460);
+        res.check('and the session has the keyboard', await typed('q'));
         await press(page, 'tab:4');
         res.check('a field is pressed', await press(page, 'clipboard:box'));
         await page.mouse.move(700, 450);
