@@ -13,6 +13,7 @@
 //! availability: the panel still publishes and the client explains why its actions are off.
 
 use std::path::Path;
+use std::time::Duration;
 
 use selkies_suites::{Checks, Client, path_with, script, server, workdir};
 use serde_json::Value;
@@ -77,14 +78,23 @@ async fn the_apps_panel_is_published_only_where_its_runner_can_work() {
             .start()
             .await;
         let page = Client::connect(&server, "").await;
-        let published = page.published_setting("ui_sidebar_show_apps").await;
+        // The first settings may come before the runner has answered; a refusal is told after them.
+        let told = |text: &str| {
+            let settings: Option<Value> = serde_json::from_str(text).ok();
+            settings.is_some_and(|m| {
+                m["type"] == "server_settings"
+                    && m["settings"]["ui_sidebar_show_apps"]["value"] == Value::Bool(shown)
+            })
+        };
+        let heard = page.text(0, Duration::from_secs(10), told).await;
+        let first = page.published_setting("ui_sidebar_show_apps").await;
         checks.check(
             &format!(
                 "apps panel {}: {label}",
                 if shown { "shown" } else { "hidden" }
             ),
-            published == Some(Value::Bool(shown)),
-            format!("ui_sidebar_show_apps={published:?}"),
+            heard.is_some(),
+            format!("ui_sidebar_show_apps={first:?} at first"),
         );
         logs.push_str(&server.stop().await);
     }

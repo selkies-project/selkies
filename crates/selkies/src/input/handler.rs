@@ -531,7 +531,14 @@ impl Dispatcher {
     /// the keyboard reset, the background key tasks, and the apps runner's probe.
     pub async fn connect(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move { me.apps.probe().await });
+        tokio::spawn(async move {
+            let offered = me.apps.available();
+            me.apps.probe().await;
+            if offered && !me.apps.available() {
+                // A page that connected before the runner refused was told of a panel that works.
+                me.host.session_screens_changed();
+            }
+        });
         if !self.cfg.is_wayland {
             self.open_x().await;
             self.find_kernel_pen();

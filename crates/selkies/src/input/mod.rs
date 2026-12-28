@@ -182,7 +182,8 @@ pub trait InputHost: Send + Sync {
     /// the spare screens, and tells its pages what a second display can do.
     fn app_compositor_adopted(&self, display: &str);
     /// The session behind the displays changed after they connected (a rootful Xwayland came
-    /// up): the pages are told again what a second display can do.
+    /// up), or the apps runner refused it: the pages are told again what a second display can do
+    /// and whether there is an apps panel.
     fn session_screens_changed(&self);
     /// What the backend takes of a page's input changed (`Dispatcher::pen_available`,
     /// `touch_available`): the pages are sent the display config again.
