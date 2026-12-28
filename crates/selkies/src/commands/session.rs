@@ -77,11 +77,23 @@ pub const XVFB_ARGS: &[&str] = &[
     "8192x4096x24",
     "-nolisten",
     "tcp",
-    "-noreset",
     "-s",
     "0",
     "-dpms",
 ];
+
+/// Whether an Xvfb takes `option`, by the lines of its `-help`.
+fn takes(usage: &str, option: &str) -> bool {
+    let mut options = usage.lines().map(|line| line.split_whitespace().next());
+    options.any(|first| first == Some(option))
+}
+
+/// Whether an Xvfb is told not to reset once its last client leaves: each is that has the option, or
+/// that says nothing of its options, and the bundle's (no `usage`) has no resets.
+fn stays_up_by_option(usage: Option<&str>) -> bool {
+    usage.is_some_and(|usage| usage.trim().is_empty() || takes(usage, "-noreset"))
+}
+
 /// The screen inside the framebuffer until a client sizes it, as the images start theirs: a
 /// desktop laid out or a capture started first would take all of the framebuffer.
 pub const START_SIZE: (u32, u32) = (1920, 1080);
@@ -1147,17 +1159,23 @@ impl Session {
         fs::write(&auth, xauth_wildcard_entry(&cookie))
             .map_err(|e| format!("cannot write {}: {e}", auth.display()))?;
         let node = render_node.to_string();
-        let usage = Command::new(&xvfb)
-            .arg("-help")
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout).into_owned()
-                    + &String::from_utf8_lossy(&o.stderr)
-            })
-            .unwrap_or_default();
+        // The bundle's own is not asked: it renders on a GPU, and writes its help to the host's
+        // system log as well, each line an alert.
+        let own = (self.bundle.as_ref()).is_some_and(|b| b.program("Xvfb").is_some());
+        let usage = (!own).then(|| {
+            Command::new(&xvfb)
+                .arg("-help")
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout).into_owned()
+                        + &String::from_utf8_lossy(&o.stderr)
+                })
+                .unwrap_or_default()
+        });
+        let renders = usage.as_deref().is_none_or(|usage| takes(usage, "-glamor"));
         let glx = vec!["+extension".to_string(), "GLX".to_string()];
         let mut attempts: Vec<Vec<String>> = Vec::new();
-        if !node.is_empty() && usage.contains("-glamor") {
+        if !node.is_empty() && renders {
             let mut gpu = glx.clone();
             gpu.extend(["-glamor".to_string(), "-dri".to_string(), node.clone()]);
             attempts.push(gpu);
@@ -1186,6 +1204,9 @@ impl Session {
                 auth_text.clone(),
             ]);
             argv.extend(XVFB_ARGS.iter().map(|a| a.to_string()));
+            if stays_up_by_option(usage.as_deref()) {
+                argv.push("-noreset".to_string());
+            }
             argv.extend(extra.iter().cloned());
             let mut env = server_env.clone();
             if !extra.iter().any(|a| a == "-glamor") {
@@ -2360,6 +2381,23 @@ mod tests {
     }
 
     #[test]
+    fn an_xvfb_is_given_the_options_it_has() {
+        let plain = "use: X [:<display>] [option]\n-nolisten string      do not\n";
+        let resets =
+            format!("{plain}-noreset               don't reset after last client exists\n");
+        let removed = format!("{plain}Argument -noreset is removed\n");
+        assert!(stays_up_by_option(Some(&resets)));
+        assert!(stays_up_by_option(Some("")), "one that says nothing");
+        assert!(!stays_up_by_option(Some(&removed)));
+        assert!(!stays_up_by_option(None), "the bundle's");
+        assert!(takes(
+            "-glamor                enable glamor render acceleration",
+            "-glamor"
+        ));
+        assert!(!takes(plain, "-glamor"));
+    }
+
+    #[test]
     fn the_authority_file_holds_one_wildcard_cookie() {
         let cookie = [7u8; 16];
         let entry = xauth_wildcard_entry(&cookie);
@@ -2376,15 +2414,9 @@ mod tests {
             .filter(|a| a.starts_with(['-', '+']))
             .collect();
         assert!(
-            flags.iter().all(|a| [
-                "-screen",
-                "-nolisten",
-                "-noreset",
-                "-s",
-                "-dpms",
-                "+extension"
-            ]
-            .contains(a)),
+            flags
+                .iter()
+                .all(|a| ["-screen", "-nolisten", "-s", "-dpms", "+extension"].contains(a)),
             "the launcher's Xvfb flags stay within what every Xvfb takes"
         );
     }
