@@ -245,84 +245,60 @@ async fn stop_recording_audio(audio: &mut Option<pcmflux::AudioCapture>) {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum ScreenshotTaskError {
     Capture(pixelflux::Error),
     Busy,
     Crop(String),
 }
 
-/// Crop `png` to the streamed user desktop bounding box when `--agent-screen` is active on X11.
-/// Fails closed if `agent` does not fit the captured PNG or `expected_root` mismatches.
-fn crop_screenshot_for_agent_screen_checked(
-    png: Vec<u8>,
-    agent: Option<crate::display::Rect>,
-    expected_root: Option<(i32, i32)>,
+/// `png`, a picture of a root of the size `root`, cut to the user's displays. One of another
+/// size was taken while the displays changed, and is to be taken again.
+#[cfg(any(target_os = "linux", test))]
+fn crop_to_user_displays(
+    png: &[u8],
+    root: (i32, i32),
+    user: (i32, i32),
 ) -> Result<Vec<u8>, ScreenshotTaskError> {
-    let Some(agent_rect @ (ax, ay, aw, ah)) = agent else {
-        return Ok(png);
-    };
-    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .map_err(|e| ScreenshotTaskError::Crop(format!("decode screenshot png: {e}")))?;
-    let (w, h) = (img.width() as i32, img.height() as i32);
-    if expected_root.is_some_and(|er| er != (w, h)) {
+    if (i64::from(img.width()), i64::from(img.height())) != (i64::from(root.0), i64::from(root.1)) {
         return Err(ScreenshotTaskError::Busy);
     }
-    let dead_zone = crate::display::AGENT_SCREEN_DEAD_ZONE;
-    if ax <= dead_zone
-        || ay <= dead_zone
-        || aw <= 0
-        || ah <= 0
-        || w < ax.saturating_add(aw)
-        || h < ay.saturating_add(ah)
-    {
-        return Err(ScreenshotTaskError::Crop(format!(
-            "agent screen {agent_rect:?} does not fit screenshot {w}x{h}"
-        )));
+    let (Ok(w), Ok(h)) = (u32::try_from(user.0), u32::try_from(user.1)) else {
+        return Err(ScreenshotTaskError::Crop(format!("displays of {user:?}")));
+    };
+    if w == 0 || h == 0 {
+        return Err(ScreenshotTaskError::Crop(format!("displays of {user:?}")));
     }
-    let (cw, ch) = crate::display::crop_root_for_agent_screen((w, h), Some(agent_rect));
-    if cw <= 0 || ch <= 0 || cw >= w || ch >= h || cw > ax - dead_zone || ch > ay - dead_zone {
-        return Err(ScreenshotTaskError::Crop(format!(
-            "agent screen crop {cw}x{ch} from {w}x{h} failed to exclude {agent_rect:?}"
-        )));
-    }
-    let cropped = img.crop_imm(0, 0, cw as u32, ch as u32);
-    let mut out = Vec::new();
-    cropped
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.crop_imm(0, 0, w, h)
+        .write_to(&mut out, image::ImageFormat::Png)
         .map_err(|e| ScreenshotTaskError::Crop(format!("encode cropped screenshot png: {e}")))?;
-    Ok(out)
+    Ok(out.into_inner())
 }
 
-#[cfg(test)]
-fn crop_screenshot_for_agent_screen(
-    png: Vec<u8>,
-    agent: Option<crate::display::Rect>,
-) -> Result<Vec<u8>, String> {
-    crop_screenshot_for_agent_screen_checked(png, agent, None).map_err(|e| match e {
-        ScreenshotTaskError::Crop(msg) => msg,
-        ScreenshotTaskError::Busy => "screenshot busy".into(),
-        ScreenshotTaskError::Capture(err) => err.to_string(),
-    })
-}
-
-/// Capture and (on X11) crop a screenshot against the live `_SELKIES_AGENT_SCREEN` X property.
+/// A screenshot, on X11 without the agent screen. The displays are read before and after it, and
+/// it is taken again where they changed meanwhile.
 fn capture_screenshot_blocking(output: u32, wayland: bool) -> Result<Vec<u8>, ScreenshotTaskError> {
     #[cfg(target_os = "linux")]
     if !wayland {
+        let extent = || {
+            crate::display::x11::user_extent()
+                .map_err(|e| ScreenshotTaskError::Crop(format!("read the displays: {e}")))
+        };
         for _ in 0..3 {
-            let before = crate::display::x11::live_screenshot_bounds()
-                .map_err(|e| ScreenshotTaskError::Crop(format!("read live X11 bounds: {e}")))?;
+            let before = extent()?;
             let png = pixelflux::screenshot_png(output).map_err(ScreenshotTaskError::Capture)?;
-            let after = crate::display::x11::live_screenshot_bounds()
-                .map_err(|e| ScreenshotTaskError::Crop(format!("read live X11 bounds: {e}")))?;
-            if before != after {
+            if extent()? != before {
                 continue;
             }
-            match crop_screenshot_for_agent_screen_checked(png, after.agent_rect, Some(after.root))
-            {
-                Ok(out) => return Ok(out),
-                Err(ScreenshotTaskError::Busy) => continue,
-                Err(e) => return Err(e),
+            let Some(at) = before else {
+                return Ok(png);
+            };
+            match crop_to_user_displays(&png, at.root, at.user) {
+                Err(ScreenshotTaskError::Busy) => {}
+                done => return done,
             }
         }
         return Err(ScreenshotTaskError::Busy);
@@ -440,11 +416,9 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .expect("encode png");
 
-        let uncropped = crop_screenshot_for_agent_screen(png.clone(), None).expect("no-op crop");
-        assert_eq!(uncropped, png);
-
-        let cropped_bytes = crop_screenshot_for_agent_screen(png.clone(), Some((108, 68, 92, 52)))
-            .expect("crop agent");
+        let Ok(cropped_bytes) = crop_to_user_displays(&png, (200, 120), (100, 60)) else {
+            panic!("a picture of the root is cut");
+        };
         let cropped = image::load_from_memory_with_format(&cropped_bytes, image::ImageFormat::Png)
             .expect("decode cropped")
             .to_rgba8();
@@ -456,26 +430,19 @@ mod tests {
             "cropped screenshot must exclude the agent screen"
         );
 
-        // Mismatched/stale rectangles must fail closed rather than returning the uncropped root.
         assert!(
-            crop_screenshot_for_agent_screen(png.clone(), Some((250, 150, 92, 52))).is_err(),
-            "root smaller than stale agent offset must fail closed"
-        );
-        assert!(
-            crop_screenshot_for_agent_screen(png.clone(), Some((108, 68, 120, 52))).is_err(),
-            "agent rect extending past root width must fail closed"
-        );
-        assert!(
-            crop_screenshot_for_agent_screen(png.clone(), Some((4, 68, 92, 52))).is_err(),
-            "agent rect inside dead zone must fail closed"
-        );
-        assert!(matches!(
-            crop_screenshot_for_agent_screen_checked(
-                png,
-                Some((108, 68, 92, 52)),
-                Some((300, 200)),
+            matches!(
+                crop_to_user_displays(&png, (300, 200), (100, 60)),
+                Err(ScreenshotTaskError::Busy)
             ),
-            Err(ScreenshotTaskError::Busy)
-        ));
+            "a picture of another root is taken again"
+        );
+        assert!(
+            matches!(
+                crop_to_user_displays(&png, (200, 120), (0, 60)),
+                Err(ScreenshotTaskError::Crop(_))
+            ),
+            "without a display there is no picture"
+        );
     }
 }

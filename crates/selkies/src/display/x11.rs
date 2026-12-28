@@ -206,45 +206,36 @@ impl Stream for TimedStream {
 /// A manager's client window with its rectangle in root coordinates: `(window, x, y, w, h)`.
 pub type WindowRect = (Window, i32, i32, i32, i32);
 
-/// Live X11 root size and validated `_SELKIES_AGENT_SCREEN` rectangle.
+/// Where a picture of the root is cut: the root's size, and the size the user's displays take on
+/// it from its origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct X11ScreenshotBounds {
+pub struct UserExtent {
     pub root: (i32, i32),
-    pub agent_rect: Option<Rect>,
+    pub user: (i32, i32),
 }
 
-/// Read the live root window size and `_SELKIES_AGENT_SCREEN` property directly from the X server.
-/// Fails closed if `_SELKIES_AGENT_SCREEN` is present on the root window but invalid against `root`.
-pub fn live_screenshot_bounds() -> Result<X11ScreenshotBounds> {
-    with_x11(|x| x.screenshot_bounds())
+/// What of the root the user's displays take while this server has an agent screen beyond them,
+/// `None` where it has none. Read from the outputs: a program of the session can write the root's
+/// properties, and what such a one says must not decide what a viewer is given.
+pub fn user_extent() -> Result<Option<UserExtent>> {
+    if super::agent_screen_rect().is_none() {
+        return Ok(None);
+    }
+    with_x11(|x| x.user_extent()).map(Some)
 }
 
 /// One connection to the X server named by `DISPLAY`, with the atoms it interned.
 pub struct X11 {
     conn: RustConnection<TimedStream>,
-    /// Dedicated non-retained (`CloseDown::DESTROY_ALL`) connection that owns XFixes pointer
-    /// barriers so the X server destroys them automatically when the process exits.
-    barrier_conn: Option<RustConnection<TimedStream>>,
     /// The default screen's root window.
     pub root: Window,
     atoms: HashMap<String, Atom>,
     /// How many [`X11::grabbed`] calls are open, so a nested one leaves the server grabbed.
     grab_depth: u32,
-    /// XFixes pointer barriers installed to confine the pointer to user displays.
-    pointer_barriers: Vec<u32>,
-    /// Cached outcome of probing XFixes pointer barrier support.
-    xfixes_barriers_ready: Option<bool>,
-}
-
-impl Drop for X11 {
-    fn drop(&mut self) {
-        if let Some(bconn) = self.barrier_conn.take() {
-            for barrier in self.pointer_barriers.drain(..) {
-                let _ = bconn.xfixes_delete_pointer_barrier(barrier);
-            }
-            let _ = bconn.flush();
-        }
-    }
+    /// The connection that holds the pointer barriers around the user's displays, and nothing
+    /// else. The one of this struct is retained past its close, and barriers left with it would
+    /// keep the pointer in after the process has ended.
+    barriers: Option<RustConnection<TimedStream>>,
 }
 
 /// Parameters for realizing an output CRTC at a rectangle via [`X11::realize_output_at`].
@@ -375,12 +366,10 @@ impl X11 {
         let (conn, root) = Self::connect_raw(timeout)?;
         Ok(X11 {
             conn,
-            barrier_conn: None,
             root,
             atoms: HashMap::new(),
             grab_depth: 0,
-            pointer_barriers: Vec::new(),
-            xfixes_barriers_ready: None,
+            barriers: None,
         })
     }
 
@@ -609,7 +598,11 @@ impl X11 {
     /// Release the temporarily retained resources of earlier processes and restore the
     /// screen size if the reap reverted it.
     fn reap_retained_predecessors(&mut self) {
-        let primary_before = self.primary_crtc_size().ok().flatten();
+        let primary_before = if matches!(self.effective_agent_screen_dims(), Ok(Some(_))) {
+            self.primary_crtc_size().ok().flatten()
+        } else {
+            None
+        };
         let reap = || -> Result<((i32, i32), (i32, i32))> {
             let before = self.root_size()?;
             self.conn.kill_client(Kill::ALL_TEMPORARY)?.check()?;
@@ -731,6 +724,37 @@ impl X11 {
         Ok(())
     }
 
+    /// The agent screen that stands: the one this process has made or, for a command beside a
+    /// running server, the one that server's property names. The server's own process asks the X
+    /// server nothing for it, so a session without the setting has no request more, and a
+    /// property some program wrote has no say.
+    pub(super) fn standing_agent_screen(&mut self) -> Result<Option<Rect>> {
+        if is_server_agent_screen_authoritative() {
+            return Ok(super::agent_screen_rect().map(|r| (r.x, r.y, r.w, r.h)));
+        }
+        self.read_agent_screen_prop()
+    }
+
+    /// The output among `all` that shows the agent screen `rect`. It is told by its place, so an
+    /// output of the operator's own is never taken for it.
+    fn output_showing(
+        &mut self,
+        all: &[(u32, String)],
+        rect: Option<Rect>,
+        ts: u32,
+    ) -> Result<Option<u32>> {
+        let tracked = output_of().clone();
+        for (out_id, _) in all {
+            if rect.is_some()
+                && !tracked.values().any(|o| o == out_id)
+                && self.output_crtc_rect(*out_id, ts)? == rect
+            {
+                return Ok(Some(*out_id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Current rectangle of `agent_out`, read from its active CRTC.
     fn current_agent_rect(&mut self, agent_out: u32, ts: u32) -> Result<Option<Rect>> {
         self.output_crtc_rect(agent_out, ts)
@@ -768,108 +792,59 @@ impl X11 {
         Ok(())
     }
 
-    /// Replace any active XFixes pointer barriers with barriers along the outer edges of
-    /// `user_rects` when the agent screen is active (or clear them when inactive).
-    ///
-    /// Barriers are owned by a dedicated non-retained (`CloseDown::DESTROY_ALL`) connection so
-    /// they never outlive the server process, and the pointer is warped back inside `user_rects`
-    /// if a shrink left it outside.
-    pub(super) fn update_pointer_barriers(
-        &mut self,
-        user_rects: &[Rect],
-        agent_active: bool,
-    ) -> Result<()> {
-        if let Some(bconn) = self.barrier_conn.as_ref() {
-            for barrier in self.pointer_barriers.drain(..) {
-                let _ = bconn.xfixes_delete_pointer_barrier(barrier);
-            }
-            let _ = bconn.flush();
-        } else {
-            self.pointer_barriers.clear();
-        }
+    /// Put pointer barriers along the outer edges of `user_rects` while the agent screen is there,
+    /// and take away those that stood. They go with the connection that made them, so each
+    /// arrangement has one of its own, and one that was lost is made again with the next. A
+    /// display keeps its new size where they cannot be made.
+    pub(super) fn update_pointer_barriers(&mut self, user_rects: &[Rect], agent_active: bool) {
+        self.barriers = None;
         if !agent_active || user_rects.is_empty() {
-            self.barrier_conn = None;
-            return Ok(());
+            return;
         }
-        self.confine_pointer_to_user_outputs(user_rects)?;
-        if self.xfixes_barriers_ready == Some(false) {
-            return Ok(());
-        }
-        if self.barrier_conn.is_none() {
-            let (bconn, _) = Self::connect_raw(BLOCKING_TIMEOUT)?;
-            let _ = bconn
-                .xfixes_query_version(5, 0)
-                .ok()
-                .and_then(|c| c.reply().ok());
-            self.barrier_conn = Some(bconn);
-        }
-        let root = self.root;
-        for (x1, y1, x2, y2, dir) in super::geometry::outer_edge_barriers(user_rects) {
-            let Some(bconn) = self.barrier_conn.as_ref() else {
-                break;
-            };
-            let id = match bconn.generate_id() {
-                Ok(id) => id,
-                Err(e) => {
-                    self.barrier_conn = None;
-                    self.pointer_barriers.clear();
-                    return Err(DisplayError::Connection(e.to_string()));
-                }
-            };
-            let check_res = match bconn.xfixes_create_pointer_barrier(
-                id,
-                root,
-                x1.clamp(0, i32::from(u16::MAX)) as u16,
-                y1.clamp(0, i32::from(u16::MAX)) as u16,
-                x2.clamp(0, i32::from(u16::MAX)) as u16,
-                y2.clamp(0, i32::from(u16::MAX)) as u16,
-                u32::from(dir).into(),
-                &[],
-            ) {
-                Ok(cookie) => Ok(cookie.check()),
-                Err(e) => Err(e),
-            };
-            let reply_res = match check_res {
-                Ok(r) => r,
-                Err(x11rb::errors::ConnectionError::UnsupportedExtension) => {
-                    if self.xfixes_barriers_ready.is_none() {
-                        self.xfixes_barriers_ready = Some(false);
-                    }
-                    warn!(target: "display", "XFixes extension is unavailable; skipping pointer barriers");
-                    break;
-                }
-                Err(e) => {
-                    let err: DisplayError = e.into();
-                    self.barrier_conn = None;
-                    self.pointer_barriers.clear();
-                    return Err(err);
-                }
-            };
-            match reply_res {
-                Ok(()) => {
-                    self.xfixes_barriers_ready = Some(true);
-                    self.pointer_barriers.push(id);
-                }
-                Err(e) => {
-                    if self.xfixes_barriers_ready.is_none() {
-                        self.xfixes_barriers_ready = Some(false);
-                    }
-                    warn!(target: "display", "Could not create pointer barrier: {e}");
-                    break;
-                }
+        match self
+            .confine_pointer_to_user_outputs(user_rects)
+            .and_then(|()| self.pointer_barriers(user_rects))
+        {
+            Ok(conn) => self.barriers = Some(conn),
+            Err(e) => {
+                warn!(target: "display", "The pointer can leave the user's displays: no pointer barriers ({e}).");
             }
         }
-        if let Some(bconn) = self.barrier_conn.as_ref() {
-            let _ = bconn.flush();
-        }
-        Ok(())
     }
 
-    /// Collect the live user display rectangles on this X server for pointer-barrier updates.
+    /// A connection holding a barrier along each outer edge of `user_rects`.
+    fn pointer_barriers(&self, user_rects: &[Rect]) -> Result<RustConnection<TimedStream>> {
+        let (conn, _) = X11::connect_raw(BLOCKING_TIMEOUT)?;
+        conn.xfixes_query_version(5, 0)?.reply()?;
+        let at = |v: i32| v.clamp(0, i32::from(u16::MAX)) as u16;
+        for (x1, y1, x2, y2, dir) in super::geometry::outer_edge_barriers(user_rects) {
+            let id = conn
+                .generate_id()
+                .map_err(|e| DisplayError::Connection(e.to_string()))?;
+            conn.xfixes_create_pointer_barrier(
+                id,
+                self.root,
+                at(x1),
+                at(y1),
+                at(x2),
+                at(y2),
+                u32::from(dir).into(),
+                &[],
+            )?
+            .check()?;
+        }
+        Ok(conn)
+    }
+
+    /// Collect the live user display rectangles on this X server for pointer-barrier updates,
+    /// none where no agent screen stands and so no barrier is wanted.
     pub(super) fn live_user_rects_for_barriers(
         &mut self,
         fallback: Option<(i32, i32)>,
     ) -> Vec<Rect> {
+        if !matches!(self.standing_agent_screen(), Ok(Some(_))) {
+            return Vec::new();
+        }
         if let Ok(rects) = super::monitors::selkies_monitor_rects(self)
             && !rects.is_empty()
         {
@@ -895,18 +870,18 @@ impl X11 {
         rects
     }
 
-    /// Best-effort renewal (or clearing) of XFixes pointer barriers from live `_SELKIES_AGENT_SCREEN`
-    /// state so post-apply error paths and `xrandr` fallbacks never leave barriers stale or absent.
+    /// Best-effort renewal (or clearing) of XFixes pointer barriers for the agent screen that stands,
+    /// so post-apply error paths and `xrandr` fallbacks never leave barriers stale or absent.
     ///
     /// Skips while `self.conn` holds an X server grab (`grab_depth > 0`): `update_pointer_barriers`
-    /// talks to the server over the separate `barrier_conn` client, which would deadlock until the
+    /// talks to the server over a connection of its own, which would deadlock until the
     /// outer `grabbed` block unwinds (and the outer caller refreshes on `Err` after ungrabbing).
     pub(super) fn refresh_pointer_barriers(&mut self, user_rects: &[Rect]) {
         if self.grab_depth > 0 {
             return;
         }
-        let active = self.read_agent_screen_prop().ok().flatten().is_some();
-        let _ = self.update_pointer_barriers(user_rects, active);
+        let active = matches!(self.standing_agent_screen(), Ok(Some(_)));
+        self.update_pointer_barriers(user_rects, active);
     }
 
     /// Plug `target.out_id` if requested, pick an unused CRTC, create/find an exact mode for
@@ -966,7 +941,7 @@ impl X11 {
             return Ok(None);
         };
         let Some(agent_out) = select_agent_output(all_pluggable) else {
-            warn!(
+            debug!(
                 target: "display",
                 "Cannot realize --agent-screen={aw}x{ah}: X server offers no pluggable RandR outputs."
             );
@@ -1019,26 +994,21 @@ impl X11 {
         Ok(validate_agent_screen_prop(&vals, root_w, root_h))
     }
 
-    /// Live root size and `_SELKIES_AGENT_SCREEN` rectangle read directly from the X server,
-    /// failing closed if `_SELKIES_AGENT_SCREEN` is present yet invalid for the current root.
-    pub fn screenshot_bounds(&mut self) -> Result<X11ScreenshotBounds> {
-        let root = self.root_size()?;
-        let atom = self.atom(AGENT_SCREEN_PROP)?;
-        let vals = self.prop32(self.root, atom, AtomEnum::CARDINAL)?;
-        if vals.is_empty() {
-            return Ok(X11ScreenshotBounds {
-                root,
-                agent_rect: None,
-            });
+    /// The root's size and the user's displays' on it ([`user_extent`]).
+    fn user_extent(&mut self) -> Result<UserExtent> {
+        let state = self.connected_output_state()?;
+        let mut shown = output_of().clone();
+        shown.insert(PRIMARY_DISPLAY.into(), state.out_id);
+        let rects = self.output_rects(state.res.config_timestamp, &shown)?;
+        if !rects.contains_key(PRIMARY_DISPLAY) {
+            return Err(DisplayError::Refused("the primary shows nothing".into()));
         }
-        let Some(rect) = validate_agent_screen_prop(&vals, root.0, root.1) else {
-            return Err(DisplayError::Refused(format!(
-                "invalid _SELKIES_AGENT_SCREEN property {vals:?} for root {root:?}"
-            )));
-        };
-        Ok(X11ScreenshotBounds {
-            root,
-            agent_rect: Some(rect),
+        let user = rects
+            .values()
+            .fold((0, 0), |(w, h), r| (w.max(r.0 + r.2), h.max(r.1 + r.3)));
+        Ok(UserExtent {
+            root: self.root_size()?,
+            user,
         })
     }
 
@@ -1067,24 +1037,31 @@ impl X11 {
             Ok(state) => state,
             Err(DisplayError::NoOutput) => {
                 let _ = self.delete_agent_screen_prop();
-                let _ = self.update_pointer_barriers(&[], false);
+                self.update_pointer_barriers(&[], false);
                 return Ok(None);
             }
             Err(e) => return Err(e),
         };
         let primary_out = state.out_id;
         let ts = state.res.config_timestamp;
-        let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out)?;
+        let named = {
+            let atom = self.atom(AGENT_SCREEN_PROP)?;
+            !self.prop32(self.root, atom, AtomEnum::ANY)?.is_empty()
+        };
+        let all_pluggable = if dims.is_some() || named {
+            self.all_pluggable_outputs(&state.res, primary_out, true)?
+        } else {
+            Vec::new()
+        };
         let Some((aw, ah)) = dims else {
-            let had_prop = self.read_agent_screen_prop()?.is_some();
-            let _ = self.delete_agent_screen_prop();
-            let _ = self.update_pointer_barriers(&[], false);
-            if !had_prop {
+            self.update_pointer_barriers(&[], false);
+            super::set_agent_screen_rect(None);
+            if !named {
                 return Ok(None);
             }
-            if let Some(agent_out) = select_agent_output(&all_pluggable)
-                && !output_of().values().any(|&o| o == agent_out)
-            {
+            let left = self.read_agent_screen_prop()?;
+            let _ = self.delete_agent_screen_prop();
+            if let Some(agent_out) = self.output_showing(&all_pluggable, left, ts)? {
                 let shrink_to = if output_of().is_empty() {
                     self.output_crtc_rect(primary_out, ts)?
                         .filter(|&(x, y, _, _)| (x, y) == (0, 0))
@@ -1109,7 +1086,7 @@ impl X11 {
                 "Cannot realize --agent-screen={aw}x{ah}: X server offers no pluggable RandR outputs."
             );
             let _ = self.delete_agent_screen_prop();
-            let _ = self.update_pointer_barriers(&[], false);
+            self.update_pointer_barriers(&[], false);
             return Ok(None);
         };
         output_of().retain(|_, &mut o| o != agent_out);
@@ -1134,11 +1111,11 @@ impl X11 {
                 target: "display",
                 "Dropping --agent-screen={aw}x{ah}: does not fit past {user_w}x{user_h}."
             );
-            let had_prop = self.read_agent_screen_prop()?.is_some();
+            let left = self.read_agent_screen_prop()?;
             let _ = self.delete_agent_screen_prop();
-            let _ = self.update_pointer_barriers(&[], false);
-            if had_prop {
-                self.grabbed(|x| x.unplug_output(agent_out, ts))?;
+            self.update_pointer_barriers(&[], false);
+            if let Some(stale) = self.output_showing(&all_pluggable, left, ts)? {
+                self.grabbed(|x| x.unplug_output(stale, ts))?;
                 self.sync()?;
             }
             return Ok(None);
@@ -1197,7 +1174,7 @@ impl X11 {
                 "agent screen realized as {got:?}, wanted {agent_rect:?}"
             )));
         }
-        self.update_pointer_barriers(&user_rect_list, true)?;
+        self.update_pointer_barriers(&user_rect_list, true);
         self.follow_agent_window_moves(&windows, old_agent_rect, agent_rect);
         Ok(Some(agent_rect))
     }
@@ -1348,7 +1325,11 @@ impl X11 {
         refresh: Option<f64>,
         output_size: Option<(i32, i32)>,
     ) -> Result<(i32, i32, f64)> {
-        let windows = self.client_windows().unwrap_or_default();
+        let windows = if self.effective_agent_screen_dims()?.is_some() {
+            self.client_windows().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let set = match self.grabbed(|x| {
             let set = x.prepare_mode_set(w_req, h_req, refresh, output_size)?;
             x.apply_mode_set(&set)?;
@@ -1370,13 +1351,11 @@ impl X11 {
             }
         };
         let mut user_rects = vec![(0, 0, realized.0, realized.1)];
-        let tracked = output_of().clone();
-        if !tracked.is_empty()
-            && let Ok(rects) = self.output_rects(set.timestamp, &tracked)
-        {
-            user_rects.extend(rects.values().copied());
+        if set.agent.is_some() {
+            let tracked = output_of().clone();
+            user_rects.extend(self.output_rects(set.timestamp, &tracked)?.into_values());
         }
-        self.update_pointer_barriers(&user_rects, set.agent.is_some())?;
+        self.update_pointer_barriers(&user_rects, set.agent.is_some());
         if let Some(agent) = &set.agent {
             self.follow_agent_window_moves(&windows, agent.old_rect, agent.rect);
         }
@@ -1459,56 +1438,58 @@ impl X11 {
         };
         let mut target_root = (screen_w, screen_h);
         let mut agent = None;
-        let all_pluggable = self.all_pluggable_outputs(&state.res, state.out_id)?;
-        let tracked_outputs = output_of().clone();
-        let available_pluggable: Vec<(u32, String)> = all_pluggable
-            .iter()
-            .filter(|(out_id, _)| !tracked_outputs.values().any(|o| o == out_id))
-            .cloned()
-            .collect();
-        let mut user_w = screen_w as i32;
-        let mut user_h = screen_h as i32;
-        let mut used_crtcs = vec![crtc];
-        if !tracked_outputs.is_empty() {
-            for &out_id in tracked_outputs.values() {
-                if let Ok(oi) = self.output_info(out_id, ts)
-                    && oi.crtc != 0
-                    && !used_crtcs.contains(&oi.crtc)
-                {
-                    used_crtcs.push(oi.crtc);
+        if self.effective_agent_screen_dims()?.is_some() {
+            let all_pluggable = self.all_pluggable_outputs(&state.res, state.out_id, true)?;
+            let tracked_outputs = output_of().clone();
+            let available_pluggable: Vec<(u32, String)> = all_pluggable
+                .iter()
+                .filter(|(out_id, _)| !tracked_outputs.values().any(|o| o == out_id))
+                .cloned()
+                .collect();
+            let mut user_w = screen_w as i32;
+            let mut user_h = screen_h as i32;
+            let mut used_crtcs = vec![crtc];
+            if !tracked_outputs.is_empty() {
+                for &out_id in tracked_outputs.values() {
+                    if let Ok(oi) = self.output_info(out_id, ts)
+                        && oi.crtc != 0
+                        && !used_crtcs.contains(&oi.crtc)
+                    {
+                        used_crtcs.push(oi.crtc);
+                    }
+                }
+                for (rx, ry, rw, rh) in self.output_rects(ts, &tracked_outputs)?.values().copied() {
+                    user_w = user_w.max(rx + rw);
+                    user_h = user_h.max(ry + rh);
                 }
             }
-            for (rx, ry, rw, rh) in self.output_rects(ts, &tracked_outputs)?.values().copied() {
-                user_w = user_w.max(rx + rw);
-                user_h = user_h.max(ry + rh);
-            }
-        }
-        if let Some(plan) = self.plan_agent_screen(&available_pluggable, user_w, user_h)? {
-            let old_rect = self.current_agent_rect(plan.output, ts)?;
-            let aoi = self.output_info(plan.output, ts)?;
-            let agent_crtc = self.pick_crtc_for_output(&aoi, &used_crtcs);
-            if agent_crtc == 0 {
-                warn!(target: "display", "Dropping --agent-screen: agent output has no usable CRTC.");
-            } else {
-                let agent_mode_id = self.exact_mode(
-                    &mut state.pool,
-                    plan.output,
-                    ts,
-                    plan.rect.2 as u32,
-                    plan.rect.3 as u32,
-                    target,
-                )?;
-                target_root = (
-                    screen_w.max(plan.root.0 as u32),
-                    screen_h.max(plan.root.1 as u32),
-                );
-                agent = Some(AgentModeSet {
-                    output: plan.output,
-                    crtc: agent_crtc,
-                    mode_id: agent_mode_id,
-                    rect: plan.rect,
-                    old_rect,
-                });
+            if let Some(plan) = self.plan_agent_screen(&available_pluggable, user_w, user_h)? {
+                let old_rect = self.current_agent_rect(plan.output, ts)?;
+                let aoi = self.output_info(plan.output, ts)?;
+                let agent_crtc = self.pick_crtc_for_output(&aoi, &used_crtcs);
+                if agent_crtc == 0 {
+                    warn!(target: "display", "Dropping --agent-screen: agent output has no usable CRTC.");
+                } else {
+                    let agent_mode_id = self.exact_mode(
+                        &mut state.pool,
+                        plan.output,
+                        ts,
+                        plan.rect.2 as u32,
+                        plan.rect.3 as u32,
+                        target,
+                    )?;
+                    target_root = (
+                        screen_w.max(plan.root.0 as u32),
+                        screen_h.max(plan.root.1 as u32),
+                    );
+                    agent = Some(AgentModeSet {
+                        output: plan.output,
+                        crtc: agent_crtc,
+                        mode_id: agent_mode_id,
+                        rect: plan.rect,
+                        old_rect,
+                    });
+                }
             }
         }
         Ok(ModeSet {
@@ -1532,21 +1513,16 @@ impl X11 {
     /// Delete `_SELKIES_AGENT_SCREEN` and unplug any untracked agent output when a mode set
     /// leaves no active agent screen.
     fn cleanup_stale_agent_output(&mut self) -> Result<()> {
-        if self.read_agent_screen_prop()?.is_none() {
+        let standing = self.standing_agent_screen()?;
+        if standing.is_none() {
             return Ok(());
         }
         let _ = self.delete_agent_screen_prop();
         if let Ok(st) = self.connected_output_state()
-            && let Ok(all) = self.all_pluggable_outputs(&st.res, st.out_id)
+            && let Ok(all) = self.all_pluggable_outputs(&st.res, st.out_id, true)
+            && let Some(agent_out) = self.output_showing(&all, standing, st.res.config_timestamp)?
         {
-            let tracked = output_of();
-            let available: Vec<(u32, String)> = all
-                .into_iter()
-                .filter(|(out_id, _)| !tracked.values().any(|o| o == out_id))
-                .collect();
-            if let Some(agent_out) = select_agent_output(&available) {
-                let _ = self.unplug_output(agent_out, st.res.config_timestamp);
-            }
+            let _ = self.unplug_output(agent_out, st.res.config_timestamp);
         }
         Ok(())
     }
@@ -1668,9 +1644,6 @@ impl X11 {
                 )));
             }
         }
-        if set.agent.is_none() {
-            self.cleanup_stale_agent_output()?;
-        }
         let (screen_w, screen_h) = set.screen;
         Ok((screen_w as i32, screen_h as i32, set.rate))
     }
@@ -1759,11 +1732,13 @@ impl X11 {
         Ok(Some(reply.value.iter().map(|&b| b as char).collect()))
     }
 
-    /// Every output other than `primary_out` carrying the `Connected` property, with its name.
+    /// Every output other than `primary_out` carrying the `Connected` property, with its name
+    /// where `named`: an agent screen is chosen by it, and nothing else asks for one.
     fn all_pluggable_outputs(
         &mut self,
         res: &randr::GetScreenResourcesReply,
         primary_out: u32,
+        named: bool,
     ) -> Result<Vec<(u32, String)>> {
         let connected = self.atom(CONNECTED_PROP)?;
         let mut all = Vec::new();
@@ -1778,8 +1753,13 @@ impl X11 {
                 .atoms
                 .contains(&connected)
             {
-                let oi = self.output_info(out_id, res.config_timestamp)?;
-                all.push((out_id, String::from_utf8_lossy(&oi.name).into_owned()));
+                let name = if named {
+                    let oi = self.output_info(out_id, res.config_timestamp)?;
+                    String::from_utf8_lossy(&oi.name).into_owned()
+                } else {
+                    String::new()
+                };
+                all.push((out_id, name));
             }
         }
         Ok(all)
@@ -1792,8 +1772,9 @@ impl X11 {
         res: &randr::GetScreenResourcesReply,
         primary_out: u32,
     ) -> Result<Vec<u32>> {
-        let all = self.all_pluggable_outputs(res, primary_out)?;
-        let reserved = if self.effective_agent_screen_dims()?.is_some() {
+        let agent = self.effective_agent_screen_dims()?.is_some();
+        let all = self.all_pluggable_outputs(res, primary_out, agent)?;
+        let reserved = if agent {
             select_agent_output(&all)
         } else {
             None
@@ -2085,7 +2066,8 @@ impl X11 {
     ) -> Result<()> {
         let mut state = self.connected_output_state()?;
         let primary_out = state.out_id;
-        let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out)?;
+        let agent = self.effective_agent_screen_dims()?.is_some();
+        let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out, agent)?;
         let (ext_w, ext_h) = super::geometry::layout_extent(layouts);
         let (user_w, user_h) = (total_w.max(ext_w), total_h.max(ext_h));
         let agent_plan = self.plan_agent_screen(&all_pluggable, user_w, user_h)?;
@@ -2148,7 +2130,8 @@ impl X11 {
                 }
             }
         }
-        let had_agent_prop = self.read_agent_screen_prop()?.is_some();
+        let standing = self.standing_agent_screen()?;
+        let stale_agent = self.output_showing(&all_pluggable, standing, ts)?;
         let root = self.root;
         if let Err(e) = self.grabbed(|x| {
             super::monitors::drop_selkies_monitors(x)?;
@@ -2160,8 +2143,8 @@ impl X11 {
                 }
                 x.unplug_output(out_id, ts)?;
             }
-            if agent_plan.is_none() && had_agent_prop {
-                if let Some(agent_out) = select_agent_output(&all_pluggable)
+            if agent_plan.is_none() && standing.is_some() {
+                if let Some(agent_out) = stale_agent
                     && !assigned.iter().any(|(o, _, _)| *o == agent_out)
                 {
                     x.unplug_output(agent_out, ts)?;
@@ -2264,7 +2247,7 @@ impl X11 {
             }
         }
         let user_rect_list: Vec<Rect> = layouts.values().map(|l| l.rect()).collect();
-        self.update_pointer_barriers(&user_rect_list, agent_plan.is_some())?;
+        self.update_pointer_barriers(&user_rect_list, agent_plan.is_some());
         let mut after: BTreeMap<String, Rect> =
             layouts.iter().map(|(d, l)| (d.clone(), l.rect())).collect();
         if let Some(plan) = agent_plan {
@@ -2330,7 +2313,11 @@ impl X11 {
             Err(e) => return Err(e),
         };
         let primary_out = state.out_id;
-        let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out)?;
+        let agent = self.effective_agent_screen_dims()?.is_some();
+        let all_pluggable = self.all_pluggable_outputs(&state.res, primary_out, agent)?;
+        if all_pluggable.is_empty() {
+            return Ok(());
+        }
         let ts = state.res.config_timestamp;
         let windows = self.client_windows()?;
         let mut tracked: BTreeMap<String, u32> = output_of().clone();
@@ -2355,8 +2342,9 @@ impl X11 {
             .iter()
             .filter_map(|&(out_id, _)| (Some(out_id) != reserved_agent_out).then_some(out_id))
             .collect();
-        let had_agent_prop = self.read_agent_screen_prop()?.is_some();
-        if spare.is_empty() && reserved_agent_out.is_none() && !had_agent_prop {
+        let standing = self.standing_agent_screen()?;
+        let stale_agent = self.output_showing(&all_pluggable, standing, ts)?;
+        if spare.is_empty() && reserved_agent_out.is_none() && standing.is_none() {
             return Ok(());
         }
         output_of().clear();
@@ -2370,8 +2358,8 @@ impl X11 {
             for &out_id in &spare {
                 x.unplug_output(out_id, ts)?;
             }
-            if agent_plan.is_none() && had_agent_prop {
-                if let Some(agent_out) = select_agent_output(&all_pluggable) {
+            if agent_plan.is_none() && standing.is_some() {
+                if let Some(agent_out) = stale_agent {
                     x.unplug_output(agent_out, ts)?;
                 }
                 let _ = x.delete_agent_screen_prop();
@@ -2432,7 +2420,7 @@ impl X11 {
             .map(|(w, h)| (0, 0, w, h))
             .into_iter()
             .collect();
-        self.update_pointer_barriers(&user_rects, realized_agent.is_some())?;
+        self.update_pointer_barriers(&user_rects, realized_agent.is_some());
         if let Some((w, h)) = primary_dims {
             let mut after: BTreeMap<String, Rect> = [(PRIMARY_DISPLAY.to_string(), (0, 0, w, h))]
                 .into_iter()
@@ -2797,66 +2785,18 @@ mod tests {
         with_x11(|x| x.resize_on_display(before.0, before.1, None, None)).expect("restore");
     }
 
-    /// End-to-end RandR lifecycle of `--agent-screen` against an isolated XLibre `Xvfb :97`:
+    /// End-to-end RandR lifecycle of `--agent-screen` against an isolated XLibre `Xvfb`:
     /// startup realization on `screen_2`, `_SELKIES_AGENT_SCREEN` atom + in-process rect cache,
     /// single-display resize, dual-display `#display2` layout (keeping `screen_1` for `display2`
     /// and `screen_2` for `__agent__`), secondary retirement, and clean disablement.
     #[test]
     #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
-    fn agent_screen_lifecycle_on_xvfb_97() {
-        if crate::http::testing::rerun_alone(
-            "display::x11::tests::agent_screen_lifecycle_on_xvfb_97",
-        ) {
+    fn agent_screen_lifecycle_on_xvfb() {
+        if crate::http::testing::rerun_alone("display::x11::tests::agent_screen_lifecycle_on_xvfb")
+        {
             return;
         }
-        let xvfb_bin = std::env::var_os("PATH")
-            .and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|p| p.join("Xvfb"))
-                    .find(|p| p.is_file())
-            })
-            .expect("Xvfb binary on PATH");
-        assert!(
-            std::os::unix::net::UnixStream::connect("/tmp/.X11-unix/X97").is_err(),
-            "display :97 is already live"
-        );
-        let _ = std::fs::remove_file("/tmp/.X11-unix/X97");
-        let _ = std::fs::remove_file("/tmp/.X97-lock");
-        struct XvfbGuard(std::process::Child);
-        impl Drop for XvfbGuard {
-            fn drop(&mut self) {
-                drop_connection();
-                let pid = nix::unistd::Pid::from_raw(self.0.id() as i32);
-                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-                for _ in 0..40 {
-                    if let Ok(Some(_)) = self.0.try_wait() {
-                        let _ = std::fs::remove_file("/tmp/.X11-unix/X97");
-                        let _ = std::fs::remove_file("/tmp/.X97-lock");
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-                let _ = std::fs::remove_file("/tmp/.X11-unix/X97");
-                let _ = std::fs::remove_file("/tmp/.X97-lock");
-            }
-        }
-        let child = std::process::Command::new(&xvfb_bin)
-            .args([":97", "-screen", "0", "8192x4096x24", "-nolisten", "tcp"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn Xvfb :97");
-        let _guard = XvfbGuard(child);
-        for _ in 0..60 {
-            if std::os::unix::net::UnixStream::connect("/tmp/.X11-unix/X97").is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        // Safe inside rerun_alone's dedicated single-test child process.
-        unsafe { std::env::set_var("DISPLAY", ":97") };
+        let _xvfb = spawn_xvfb_for_test();
         drop_connection();
 
         let startup_rect = with_x11(|x| x.configure_agent_screen(Some((1920, 1080))))
@@ -2873,7 +2813,7 @@ mod tests {
         );
         with_x11(|x| {
             let st = x.connected_output_state()?;
-            let all = x.all_pluggable_outputs(&st.res, st.out_id)?;
+            let all = x.all_pluggable_outputs(&st.res, st.out_id, true)?;
             let user_spare = x.pluggable_outputs(&st.res, st.out_id)?;
             let screen_2 = all
                 .iter()
@@ -2945,7 +2885,7 @@ mod tests {
         );
         with_x11(|x| {
             let st = x.connected_output_state()?;
-            let all = x.all_pluggable_outputs(&st.res, st.out_id)?;
+            let all = x.all_pluggable_outputs(&st.res, st.out_id, true)?;
             let screen_1 = all
                 .iter()
                 .find(|(_, n)| n == "screen_1")
@@ -3020,11 +2960,11 @@ mod tests {
             (1600, 900)
         );
         with_x11(|x| {
-            assert!(x.pointer_barriers.is_empty());
+            assert!(x.barriers.is_none());
             // Operator-plugged screen_2 without _SELKIES_AGENT_SCREEN must not be unplugged.
             let st = x.connected_output_state()?;
             let ts = st.res.config_timestamp;
-            let all = x.all_pluggable_outputs(&st.res, st.out_id)?;
+            let all = x.all_pluggable_outputs(&st.res, st.out_id, true)?;
             if let Some(screen_2) = select_agent_output(&all) {
                 let mut pool = st.pool;
                 x.size_screen_if_changed(2880, 900)?;
@@ -3051,83 +2991,57 @@ mod tests {
         .expect("verify operator screen_2 preservation");
     }
 
-    fn spawn_xvfb_for_test(display: &str, extra_args: &[&str]) -> impl Drop {
-        let xvfb_bin = std::env::var_os("PATH")
-            .and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|p| p.join("Xvfb"))
-                    .find(|p| p.is_file())
-            })
-            .expect("Xvfb binary on PATH");
-        let num = display.trim_start_matches(':');
-        let sock = format!("/tmp/.X11-unix/X{num}");
-        let lock = format!("/tmp/.X{num}-lock");
-        assert!(
-            std::os::unix::net::UnixStream::connect(&sock).is_err(),
-            "display {display} is already live"
-        );
-        let _ = std::fs::remove_file(&sock);
-        let _ = std::fs::remove_file(&lock);
-        struct Guard {
-            child: std::process::Child,
-            sock: String,
-            lock: String,
-        }
+    /// The images' Xvfb on the first display that is free, named to this process as `DISPLAY`.
+    fn spawn_xvfb_for_test() -> impl Drop {
+        use std::io::BufRead as _;
+        struct Guard(std::process::Child);
         impl Drop for Guard {
             fn drop(&mut self) {
                 drop_connection();
-                let pid = nix::unistd::Pid::from_raw(self.child.id() as i32);
+                let pid = nix::unistd::Pid::from_raw(self.0.id() as i32);
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
                 for _ in 0..40 {
-                    if let Ok(Some(_)) = self.child.try_wait() {
-                        let _ = std::fs::remove_file(&self.sock);
-                        let _ = std::fs::remove_file(&self.lock);
+                    if let Ok(Some(_)) = self.0.try_wait() {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                let _ = std::fs::remove_file(&self.sock);
-                let _ = std::fs::remove_file(&self.lock);
+                let _ = self.0.kill();
+                let _ = self.0.wait();
             }
         }
-        let mut args = vec![display, "-screen", "0", "8192x4096x24", "-nolisten", "tcp"];
-        args.extend_from_slice(extra_args);
-        let child = std::process::Command::new(&xvfb_bin)
-            .args(&args)
-            .stdout(std::process::Stdio::null())
+        let child = std::process::Command::new("Xvfb")
+            .args(["-displayfd", "1", "-screen", "0", "8192x4096x24"])
+            .args(["-nolisten", "tcp"])
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("spawn Xvfb");
-        for _ in 0..60 {
-            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            std::os::unix::net::UnixStream::connect(&sock).is_ok(),
-            "Xvfb {display} did not start"
-        );
+            .expect("Xvfb on PATH");
+        let mut guard = Guard(child);
+        // A graphics library may have its own say on the same output before the number.
+        let number = std::io::BufReader::new(guard.0.stdout.take().expect("its output"))
+            .lines()
+            .map_while(|line| line.ok())
+            .find_map(|line| line.trim().parse::<u32>().ok())
+            .expect("the display Xvfb took");
         // SAFETY: test runs in an isolated process via rerun_alone.
-        unsafe { std::env::set_var("DISPLAY", display) };
-        Guard { child, sock, lock }
+        unsafe { std::env::set_var("DISPLAY", format!(":{number}")) };
+        guard
     }
 
     #[test]
     #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
-    fn pointer_barriers_destroyed_when_connection_drops_on_xvfb_96() {
+    fn pointer_barriers_destroyed_when_connection_drops_on_xvfb() {
         if crate::http::testing::rerun_alone(
-            "display::x11::tests::pointer_barriers_destroyed_when_connection_drops_on_xvfb_96",
+            "display::x11::tests::pointer_barriers_destroyed_when_connection_drops_on_xvfb",
         ) {
             return;
         }
-        let _xvfb = spawn_xvfb_for_test(":96", &[]);
+        let _xvfb = spawn_xvfb_for_test();
         with_x11(|x| x.resize_on_display(1280, 720, Some(60.0), None)).expect("initial resize");
         let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
             .expect("enable agent screen")
-            .expect("agent screen must be realized on Xvfb :96");
+            .expect("agent screen must be realized on Xvfb");
         assert_eq!(agent_rect, (1288, 728, 640, 480));
         // Verify barrier blocks motion past x=1280 while connection is alive, and that the
         // root itself extends past 1280 so root bounds alone cannot explain confinement.
@@ -3159,17 +3073,16 @@ mod tests {
         })
         .expect("verify active barrier");
 
-        // Drop barrier_conn directly without sending DeletePointerBarrier and without dropping
+        // Drop the barriers' connection directly without sending DeletePointerBarrier and without dropping
         // or reconnecting the retained X11 session (no Drop::drop cleanup, no reap_retained_predecessors).
         // The X server's DestroyAll close-down mode must destroy the barriers on socket close so
         // motion across x=1280 succeeds immediately within the existing 1928x1208 root.
         with_x11(|x| {
             use x11rb::protocol::xtest::ConnectionExt as _;
             let bconn = x
-                .barrier_conn
+                .barriers
                 .take()
-                .expect("dedicated barrier connection must exist");
-            x.pointer_barriers.clear();
+                .expect("the barriers' connection must exist");
             drop(bconn);
             std::thread::sleep(Duration::from_millis(50));
             x.sync()?;
@@ -3196,22 +3109,56 @@ mod tests {
             );
             Ok(())
         })
-        .expect("verify DestroyAll destroyed barriers on barrier_conn close");
+        .expect("verify DestroyAll destroyed barriers as their connection closed");
+
+        with_x11(|x| x.resize_on_display(1280, 720, Some(60.0), None)).expect("barriers again");
+        // Barriers whose connection was lost are there again after the next resize.
+        with_x11(|x| {
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            let held = x
+                .barriers
+                .as_ref()
+                .expect("barriers")
+                .setup()
+                .resource_id_base;
+            for id in held..held + 8 {
+                let _ = x.conn.kill_client(id)?.check();
+            }
+            x.resize_on_display(1280, 700, Some(60.0), None)?;
+            x.conn
+                .warp_pointer(x11rb::NONE, x.root, 0, 0, 0, 0, 1270, 360)?;
+            for _ in 0..20 {
+                x.conn.xtest_fake_input(
+                    x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                    1,
+                    x11rb::CURRENT_TIME,
+                    x.root,
+                    5,
+                    0,
+                    0,
+                )?;
+            }
+            x.sync()?;
+            let at = x.conn.query_pointer(x.root)?.reply()?.root_x;
+            assert!(at < 1280, "no barrier after a lost connection: {at}");
+            Ok(())
+        })
+        .expect("verify barriers made again");
     }
 
     #[test]
     #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
-    fn pointer_warped_inside_user_output_on_shrink_xvfb_95() {
+    fn pointer_warped_inside_user_output_on_shrink_xvfb() {
         if crate::http::testing::rerun_alone(
-            "display::x11::tests::pointer_warped_inside_user_output_on_shrink_xvfb_95",
+            "display::x11::tests::pointer_warped_inside_user_output_on_shrink_xvfb",
         ) {
             return;
         }
-        let _xvfb = spawn_xvfb_for_test(":95", &[]);
+        let _xvfb = spawn_xvfb_for_test();
         with_x11(|x| x.resize_on_display(1600, 900, Some(60.0), None)).expect("initial 1600x900");
         let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
             .expect("enable agent screen")
-            .expect("agent screen must be realized on Xvfb :95");
+            .expect("agent screen must be realized on Xvfb");
         assert_eq!(agent_rect, (1608, 908, 640, 480));
         // Park pointer near the old bottom-right edge of the user output.
         with_x11(|x| {
@@ -3244,17 +3191,17 @@ mod tests {
 
     #[test]
     #[ignore = "requires XLibre Xvfb with pluggable RandR outputs on PATH"]
-    fn pointer_barriers_renewed_on_resize_with_one_spare_output_xvfb_94() {
+    fn pointer_barriers_renewed_on_resize_with_one_spare_output_xvfb() {
         if crate::http::testing::rerun_alone(
-            "display::x11::tests::pointer_barriers_renewed_on_resize_with_one_spare_output_xvfb_94",
+            "display::x11::tests::pointer_barriers_renewed_on_resize_with_one_spare_output_xvfb",
         ) {
             return;
         }
-        let _xvfb = spawn_xvfb_for_test(":94", &[]);
+        let _xvfb = spawn_xvfb_for_test();
         with_x11(|x| x.resize_on_display(1024, 768, Some(60.0), None)).expect("initial resize");
         let agent_rect = with_x11(|x| x.configure_agent_screen(Some((640, 480))))
             .expect("enable agent screen")
-            .expect("agent screen must be realized on Xvfb :94");
+            .expect("agent screen must be realized on Xvfb");
         assert_eq!(agent_rect, (1032, 776, 640, 480));
 
         let rt = tokio::runtime::Builder::new_current_thread()

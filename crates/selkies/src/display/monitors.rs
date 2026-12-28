@@ -422,8 +422,8 @@ fn replace_selkies_monitors_sync(
                 "stale selkies monitor(s) remained after clear: {names:?}"
             )));
         }
-        if mode.is_none() && drop_monitors && x.read_agent_screen_prop()?.is_some() {
-            x.update_pointer_barriers(&user_rects, true)?;
+        if mode.is_none() && drop_monitors && x.standing_agent_screen()?.is_some() {
+            x.update_pointer_barriers(&user_rects, true);
         }
         return Ok(());
     }
@@ -478,8 +478,8 @@ fn replace_selkies_monitors_sync(
         x.refresh_pointer_barriers(&user_rects);
         return Err(e);
     }
-    if mode.is_none() && x.read_agent_screen_prop()?.is_some() {
-        x.update_pointer_barriers(&user_rects, true)?;
+    if mode.is_none() && x.standing_agent_screen()?.is_some() {
+        x.update_pointer_barriers(&user_rects, true);
     }
     Ok(())
 }
@@ -589,7 +589,7 @@ async fn replace_selkies_monitors_at(
                 return Err(e);
             }
         };
-        x.update_pointer_barriers(&user_rects, set.has_agent())?;
+        x.update_pointer_barriers(&user_rects, set.has_agent());
         Ok(realized)
     })
     .await;

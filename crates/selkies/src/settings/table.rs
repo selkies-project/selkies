@@ -2235,7 +2235,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "agent_screen",
         kind: Kind::Str,
         default: "",
-        help: "Size WxH (e.g. \"1920x1080\", rounded down to even) of a dedicated unstreamed display output reserved for background agents, kept separate from the user displays across browser resizes. While active on a non-host X server, it reserves one display slot from max_displays. Chromium and Electron versions before 160 lose the user's keys while this is on (requires 160+). Currently supported on X11; empty (default) disables it.",
+        help: "Size WxH (e.g. \"1920x1080\", rounded down to even) of a dedicated unstreamed display output reserved for background agents, kept separate from the user displays across browser resizes. While active on a non-host X server, it reserves one display slot from max_displays. Currently supported on X11; empty (default) disables it.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

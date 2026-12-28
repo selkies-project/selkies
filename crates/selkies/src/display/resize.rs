@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 
 use super::geometry::fit_res;
 use super::x11::{self, on_x11};
@@ -287,6 +287,9 @@ pub async fn setup_agent_screen() {
             );
         }
         Ok(None) => {}
+        Err(e) if dims.is_none() => {
+            debug!(target: "display", "No look at a former agent screen ({e}).");
+        }
         Err(e) => warn!(target: "display", "Could not configure agent screen ({e})."),
     }
 }
