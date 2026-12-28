@@ -59,6 +59,7 @@
  "client.category": "Категория",
  "client.connected": "Подключено",
  "client.connecting": "Подключение",
+ "client.controlsHere": "Управление здесь",
  "client.copyLost": "Скопированное не дошло до сеанса",
  "client.copyNotHere": "Скопированное в сеансе не попало в ваш буфер обмена",
  "client.darkTheme": "Тёмная тема",

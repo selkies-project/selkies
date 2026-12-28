@@ -46,6 +46,8 @@ use crate::ui_kit;
 const DRAG_AFTER: f32 = 8.0;
 /// The most that anything moves on by at once, in milliseconds, however long the host slept.
 const LONGEST_STEP: u32 = 100;
+/// For how many milliseconds the handle says to a new user what it is.
+const TELLING: u32 = 12_000;
 
 /// What a point is on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +126,8 @@ pub struct SelkiesUi {
     reduced_motion: bool,
     /// The newest notice there was as time last passed: a newer one came at the end of that time.
     newest_toast: u64,
+    /// Whether the user has just been told where the controls are.
+    handle_told: bool,
 }
 
 /// Metrics without a value that could not be a window's.
@@ -159,6 +163,7 @@ impl SelkiesUi {
         let mut ui = Self {
             keyboard_captured: state.dashboard_open || state.is_in_hub(),
             newest_toast: 0,
+            handle_told: false,
             state,
             metrics,
             clock: AnimClock::new(true),
@@ -479,11 +484,57 @@ impl SelkiesUi {
 
     /// Whether the handle may fade: nothing is open and no pointer is on it.
     fn is_at_rest(&self) -> bool {
-        !self.state.is_in_hub()
+        self.state.activator.telling_ms == 0
+            && !self.state.is_in_hub()
             && !self.state.dashboard_open
             && self.scene.covered == 0
             && self.drag == Drag::None
             && self.state.hovered_id.as_deref() != Some("activator")
+    }
+
+    /// Has the handle say what it is in the first session of a user, and returns whether that changed.
+    fn tell_of_the_handle(&mut self, dt_ms: u32) -> bool {
+        let state = &mut self.state;
+        let ended = state.activator.tick_telling(if state.dashboard_open {
+            u32::MAX
+        } else {
+            dt_ms
+        });
+        if !state.activator.untold
+            || state.is_in_hub()
+            || state.snapshot.status != ConnectionStatus::Connected
+        {
+            return ended;
+        }
+        let opened = state.dashboard_open;
+        if !opened && !state.renderable().chrome {
+            return ended;
+        }
+        state.activator.untold = false;
+        // Who has opened the interface knows how.
+        state.activator.telling_ms = if opened { 0 } else { TELLING };
+        self.handle_told = true;
+        true
+    }
+
+    /// Has the handle say no more of itself: something was pressed, here or in the session.
+    pub const fn end_telling(&mut self) {
+        if self.state.activator.telling_ms > 0 {
+            self.state.activator.telling_ms = 0;
+            self.dirty = true;
+        }
+    }
+
+    /// Where the handle takes a press, while nothing covers it.
+    pub fn handle_rect(&self) -> Option<[f32; 4]> {
+        let mut open = self.scene.open();
+        open.find(|item| item.node.id == "activator")
+            .map(|item| item.rect)
+    }
+
+    /// Whether the user has been told since this was last asked, for the host to keep.
+    pub const fn take_handle_told(&mut self) -> bool {
+        std::mem::replace(&mut self.handle_told, false)
     }
 
     /// In how many milliseconds something will change by itself, or `None` for never.
@@ -539,8 +590,9 @@ impl SelkiesUi {
         let toasts = self.state.toasts.len();
         self.state.tick_toasts(dt_ms, self.newest_toast);
         self.newest_toast = self.state.toasts_made;
+        let closed = self.tell_of_the_handle(dt_ms);
         let at_rest = self.is_at_rest();
-        let faded = self.state.activator.tick_auto_hide(dt_ms, at_rest, moves);
+        let faded = closed | self.state.activator.tick_auto_hide(dt_ms, at_rest, moves);
         if faded && moves {
             self.clock.mark_active();
         }
@@ -683,6 +735,12 @@ impl SelkiesUi {
             if std::mem::replace(&mut self.state.moved_by_pad, by_pad) != by_pad {
                 self.rebuild();
             }
+        }
+        if matches!(
+            input,
+            UiInput::PointerDown { .. } | UiInput::TouchDown { .. }
+        ) {
+            self.end_telling();
         }
         let (view, shell, tuned, hub) = (
             self.state.active_tab,

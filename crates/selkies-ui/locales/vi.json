@@ -59,6 +59,7 @@
  "client.category": "Danh mục",
  "client.connected": "Đã kết nối",
  "client.connecting": "Đang kết nối",
+ "client.controlsHere": "Bảng điều khiển ở đây",
  "client.copyLost": "Nội dung bạn sao chép chưa tới được phiên",
  "client.copyNotHere": "Nội dung phiên sao chép không có trong bảng nhớ tạm của bạn",
  "client.darkTheme": "Giao diện tối",

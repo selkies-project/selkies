@@ -137,6 +137,9 @@ pub struct ClientPreferences {
     /// User-dragged activator position, if customized.
     #[serde(default)]
     pub activator_pos: Option<ActivatorPosition>,
+    /// Whether the user was told where the controls are.
+    #[serde(default)]
+    pub handle_told: bool,
     /// Transport the user wants sessions carried by.
     #[serde(default)]
     pub transport_choice: TransportChoice,
@@ -189,6 +192,7 @@ impl Default for ClientPreferences {
             grab_shortcut: default_grab_shortcut(),
             own_chords: Vec::new(),
             activator_pos: None,
+            handle_told: false,
             transport_choice: TransportChoice::Automatic,
             saved_hosts: Vec::new(),
             sealskin_profiles: Vec::new(),

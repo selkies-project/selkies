@@ -59,6 +59,7 @@
  "client.category": "분류",
  "client.connected": "연결됨",
  "client.connecting": "연결 중",
+ "client.controlsHere": "제어판은 여기에 있습니다",
  "client.copyLost": "복사한 내용이 세션에 전달되지 않았습니다",
  "client.copyNotHere": "세션에서 복사한 내용이 클립보드에 들어오지 않았습니다",
  "client.darkTheme": "어두운 테마",

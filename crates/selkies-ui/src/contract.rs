@@ -583,6 +583,8 @@ pub enum UiCommand {
         /// Snapped edge name (`"top"`, `"bottom"`, `"left"`, `"right"`, or `"free"`).
         edge: String,
     },
+    /// Keeps that the user has been told where the controls are.
+    HandleTold,
     /// Requests connecting to a direct Selkies server URL from the native Session Hub.
     HubConnectDirect {
         /// Target Selkies server URL.
@@ -911,6 +913,7 @@ mod tests {
                 y_frac: 0.985,
                 edge: "bottom".to_string(),
             },
+            UiCommand::HandleTold,
             UiCommand::HubConnectDirect {
                 url: "https://workstation.lan:8080".to_string(),
                 username: Some("alice".to_string()),

@@ -72,6 +72,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "The controls are here",
             idle: "idle",
             session: "Session",
             setByServer: "Set by the server",
@@ -290,6 +291,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Los controles están aquí",
             idle: "inactivo",
             session: "Sesión",
             setByServer: "Fijado por el servidor",
@@ -508,6 +510,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "控制面板在这里",
             idle: "空闲",
             session: "会话",
             setByServer: "由服务器设定",
@@ -726,6 +729,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "控制面板在這裡",
             idle: "閒置",
             session: "工作階段",
             setByServer: "由伺服器設定",
@@ -944,6 +948,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "नियंत्रण यहाँ हैं",
             idle: "निष्क्रिय",
             session: "सत्र",
             setByServer: "सर्वर द्वारा तय",
@@ -1162,6 +1167,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Os controles estão aqui",
             idle: "inativo",
             session: "Sessão",
             setByServer: "Definido pelo servidor",
@@ -1380,6 +1386,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Les commandes sont ici",
             idle: "inactif",
             session: "Session",
             setByServer: "Défini par le serveur",
@@ -1598,6 +1605,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Управление здесь",
             idle: "простой",
             session: "Сеанс",
             setByServer: "Задано сервером",
@@ -1816,6 +1824,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Hier ist die Steuerung",
             idle: "inaktiv",
             session: "Sitzung",
             setByServer: "Vom Server festgelegt",
@@ -2034,6 +2043,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Denetimler burada",
             idle: "boşta",
             session: "Oturum",
             setByServer: "Sunucu belirliyor",
@@ -2252,6 +2262,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "I controlli sono qui",
             idle: "inattivo",
             session: "Sessione",
             setByServer: "Impostato dal server",
@@ -2470,6 +2481,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "De bediening zit hier",
             idle: "inactief",
             session: "Sessie",
             setByServer: "Ingesteld door de server",
@@ -2688,6 +2700,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "عناصر التحكم هنا",
             idle: "خامل",
             session: "الجلسة",
             setByServer: "يحدده الخادم",
@@ -2906,6 +2919,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "제어판은 여기에 있습니다",
             idle: "유휴",
             session: "세션",
             setByServer: "서버에서 정함",
@@ -3124,6 +3138,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "操作パネルはここです",
             idle: "アイドル",
             session: "セッション",
             setByServer: "サーバーが設定",
@@ -3342,6 +3357,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Bảng điều khiển ở đây",
             idle: "nhàn rỗi",
             session: "Phiên",
             setByServer: "Do máy chủ đặt",
@@ -3560,6 +3576,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "แผงควบคุมอยู่ที่นี่",
             idle: "ว่าง",
             session: "เซสชัน",
             setByServer: "เซิร์ฟเวอร์กำหนด",
@@ -3778,6 +3795,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Narito ang mga kontrol",
             idle: "nakatigil",
             session: "Session",
             setByServer: "Itinakda ng server",
@@ -3996,6 +4014,7 @@ export const clientTranslations: Record<string, Dictionary> = {
             vector01: "VECTOR-01",
         },
         client: {
+            controlsHere: "Betjeningen er her",
             idle: "inaktiv",
             session: "Session",
             setByServer: "Bestemt af serveren",

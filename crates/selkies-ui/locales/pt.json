@@ -59,6 +59,7 @@
  "client.category": "Categoria",
  "client.connected": "Conectado",
  "client.connecting": "Conectando",
+ "client.controlsHere": "Os controles estão aqui",
  "client.copyLost": "O que você copiou não chegou à sessão",
  "client.copyNotHere": "O que a sessão copiou não está na sua área de transferência",
  "client.darkTheme": "Tema escuro",

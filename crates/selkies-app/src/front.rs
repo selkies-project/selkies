@@ -973,6 +973,7 @@ impl FrontController {
             ui_state.activator.edge = pos.parsed_edge();
             ui_state.activator.user_positioned = true;
         }
+        ui_state.activator.untold = !vault.prefs.handle_told;
         ui_state
             .hub
             .saved_hosts
@@ -2526,6 +2527,10 @@ impl FrontController {
                     y_frac,
                     edge,
                 });
+                let _ = self.vault.save_prefs();
+            }
+            UiCommand::HandleTold => {
+                self.vault.prefs.handle_told = true;
                 let _ = self.vault.save_prefs();
             }
             UiCommand::HubConnectDirect { url, username } => {

@@ -59,6 +59,7 @@
  "client.category": "類別",
  "client.connected": "已連線",
  "client.connecting": "正在連線",
+ "client.controlsHere": "控制面板在這裡",
  "client.copyLost": "您複製的內容未能到達工作階段",
  "client.copyNotHere": "工作階段中複製的內容未放入您的剪貼簿",
  "client.darkTheme": "深色主題",

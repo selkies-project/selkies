@@ -59,6 +59,7 @@
  "client.category": "Categorie",
  "client.connected": "Verbonden",
  "client.connecting": "Verbinden",
+ "client.controlsHere": "De bediening zit hier",
  "client.copyLost": "Wat u hebt gekopieerd, is niet in de sessie aangekomen",
  "client.copyNotHere": "Wat de sessie heeft gekopieerd, staat niet op uw klembord",
  "client.darkTheme": "Donker thema",

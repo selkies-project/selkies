@@ -59,6 +59,7 @@
  "client.category": "类别",
  "client.connected": "已连接",
  "client.connecting": "正在连接",
+ "client.controlsHere": "控制面板在这里",
  "client.copyLost": "您复制的内容未能到达会话",
  "client.copyNotHere": "会话中复制的内容未放入您的剪贴板",
  "client.darkTheme": "深色主题",

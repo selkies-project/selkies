@@ -59,6 +59,7 @@
  "client.category": "Kategori",
  "client.connected": "Bağlı",
  "client.connecting": "Bağlanıyor",
+ "client.controlsHere": "Denetimler burada",
  "client.copyLost": "Kopyaladığınız içerik oturuma ulaşmadı",
  "client.copyNotHere": "Oturumda kopyalanan içerik panonuzda değil",
  "client.darkTheme": "Koyu tema",

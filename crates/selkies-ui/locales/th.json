@@ -59,6 +59,7 @@
  "client.category": "หมวดหมู่",
  "client.connected": "เชื่อมต่อแล้ว",
  "client.connecting": "กำลังเชื่อมต่อ",
+ "client.controlsHere": "แผงควบคุมอยู่ที่นี่",
  "client.copyLost": "สิ่งที่คุณคัดลอกไปไม่ถึงเซสชัน",
  "client.copyNotHere": "สิ่งที่เซสชันคัดลอกไม่ได้อยู่ในคลิปบอร์ดของคุณ",
  "client.darkTheme": "ธีมมืด",

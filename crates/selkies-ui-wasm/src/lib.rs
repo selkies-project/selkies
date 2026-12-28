@@ -452,6 +452,9 @@ pub enum CoreEvent {
         /// Saved auto-hide activator preference (`true` fades pill out after inactivity).
         #[serde(default)]
         activator_auto_hide: Option<bool>,
+        /// Whether the user was told where the controls are.
+        #[serde(default)]
+        handle_told: Option<bool>,
         /// Saved floating stats overlay mode (`0` off, `1` compact, `2` full).
         #[serde(default)]
         stats_mode: Option<u8>,
@@ -1109,6 +1112,7 @@ impl WasmUi {
                 activator_y,
                 activator_edge,
                 activator_auto_hide,
+                handle_told,
                 stats_mode,
                 stats_x,
                 stats_y,
@@ -1136,6 +1140,9 @@ impl WasmUi {
                 }
                 if repositioned {
                     self.ui.state.activator.user_positioned = true;
+                }
+                if let Some(told) = handle_told {
+                    self.ui.state.activator.untold = !told;
                 }
                 if let Some(auto_hide) = activator_auto_hide {
                     self.ui.state.activator.auto_hide = auto_hide;
@@ -1383,6 +1390,9 @@ pub extern "C" fn selkies_ui_tick(dt_ms: u32, is_gpu: u32) -> i32 {
         };
         wasm_ui.elapsed_ms = wasm_ui.elapsed_ms.saturating_add(u64::from(dt_ms));
         let _ = wasm_ui.ui.tick(dt_ms, is_gpu != 0);
+        if wasm_ui.ui.take_handle_told() {
+            wasm_ui.pending_commands.push(UiCommand::HandleTold);
+        }
         match wasm_ui.ui.next_wake_ms() {
             Some(ms) => i32::try_from(ms).unwrap_or(i32::MAX),
             None => -1,
@@ -1423,6 +1433,21 @@ pub extern "C" fn selkies_ui_hit_test(x: f32, y: f32) -> u32 {
             HitResult::UiControl => 1,
             HitResult::BackdropDismiss => 2,
         }
+    })
+}
+
+/// Tells the interface of a press that was the session's. Returns `1` where it has to be drawn anew.
+#[unsafe(no_mangle)]
+pub extern "C" fn selkies_ui_pressed_beside() -> u32 {
+    STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(wasm_ui) = guard.as_mut() else {
+            return 0;
+        };
+        wasm_ui.ui.end_telling();
+        u32::from(wasm_ui.ui.changed())
     })
 }
 

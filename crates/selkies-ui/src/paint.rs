@@ -15,7 +15,7 @@ use crate::draw::{Canvas, TextAlign};
 use crate::font::{self, Face};
 use crate::icons::ui as icon;
 use crate::inspect::{ElementRole, RegionKind};
-use crate::layout::{Flow, Ground, Part, Placed, Rect, Scene, lines};
+use crate::layout::{BESIDE_BAR, Flow, Ground, Part, Placed, Rect, Scene, lines};
 use crate::look::{Cards, Look, Picked, Track};
 use crate::state::{Editing, UiMotion, UiState};
 use crate::theme::Color;
@@ -724,7 +724,7 @@ impl Painter<'_> {
                     Width::Own(wide) => wide,
                     _ => rect[2] - look.px(48.0),
                 };
-                let room = self.cut(rect, look.px(22.0), wide);
+                let room = self.cut(rect, look.px(BESIDE_BAR), wide);
                 let words = lines(Face::Regular, body, &node.name, room[2], 4);
                 let high = words.len() as f32 * body * 1.4;
                 self.paragraph(

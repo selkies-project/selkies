@@ -166,6 +166,8 @@ pub struct ChromeState {
     pub camera: bool,
     /// Whether the session has the user's microphone.
     pub microphone: bool,
+    /// Where the interface's handle is, in logical pixels.
+    pub handle: Option<[f32; 4]>,
     /// Whether the window lies over the desktop in seamless mode, without a bar of its own.
     pub overlay: bool,
     last_title_click: Option<(Instant, f32, f32)>,
@@ -197,6 +199,7 @@ impl ChromeState {
             dragging: false,
             camera: false,
             microphone: false,
+            handle: None,
             overlay: false,
             last_title_click: None,
             held_at: None,
@@ -275,6 +278,7 @@ impl ChromeState {
         }
         if !self.fullscreen
             && !self.maximized
+            && !self.is_on_handle(x, y)
             && let Some(edge) = hit_test_resize_edge(x, y, win_w, win_h)
         {
             return ChromeHit::Resize(edge);
@@ -288,6 +292,13 @@ impl ChromeState {
         }
         self.badge_at(x, y, win_w)
             .map_or(ChromeHit::None, ChromeHit::Button)
+    }
+
+    /// Whether the interface's handle is there, which lies at the window's edge.
+    fn is_on_handle(&self, x: f32, y: f32) -> bool {
+        self.handle.is_some_and(|[left, top, w, h]| {
+            (left..left + w).contains(&x) && (top..top + h).contains(&y)
+        })
     }
 
     fn button_at(&self, x: f32, win_w: f32) -> Option<ChromeButton> {

@@ -110,7 +110,7 @@ The server is now among your hosts, where **Connect** opens it again. A [SealSki
 
 While you are in a desktop:
 
-- The **handle** at the window's right edge, or Ctrl+Shift+M, opens the controls: picture, sound, input, files, and **Disconnect**.
+- The **handle** at the middle of the window's left edge, or Ctrl+Shift+M, opens the controls: picture, sound, input, files, and **Disconnect**. It says so by itself in the first session, and it can be dragged elsewhere. In a language written from the right it is at the right edge.
 - A **bar** comes down as the pointer touches the upper edge. It leads back to the hub, and minimizes, maximizes, and closes the window.
 - Ctrl+Shift+F fills the screen and gives it back.
 

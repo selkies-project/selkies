@@ -59,6 +59,7 @@
  "client.category": "Kategorie",
  "client.connected": "Verbunden",
  "client.connecting": "Verbindet",
+ "client.controlsHere": "Hier ist die Steuerung",
  "client.copyLost": "Was Sie kopiert haben, ist nicht in der Sitzung angekommen",
  "client.copyNotHere": "Was die Sitzung kopiert hat, ist nicht in Ihrer Zwischenablage",
  "client.darkTheme": "Dunkles Design",

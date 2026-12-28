@@ -1286,6 +1286,12 @@ pub struct ActivatorState {
     /// `true` while a pointer drag gesture is active on the activator.
     #[serde(skip)]
     pub dragging: bool,
+    /// `true` for a user who was never told where the controls are.
+    #[serde(skip)]
+    pub untold: bool,
+    /// For how many milliseconds yet the handle stands open and says what it is.
+    #[serde(skip)]
+    pub telling_ms: u32,
 }
 
 impl Default for ActivatorState {
@@ -1299,6 +1305,8 @@ impl Default for ActivatorState {
             idle_ms: 0,
             visibility: 1.0,
             dragging: false,
+            untold: false,
+            telling_ms: 0,
         }
     }
 }
@@ -1355,8 +1363,18 @@ impl ActivatorState {
         true
     }
 
+    /// Lets time pass for the handle that says what it is, and returns whether it closed.
+    pub const fn tick_telling(&mut self, dt_ms: u32) -> bool {
+        let was = self.telling_ms > 0;
+        self.telling_ms = self.telling_ms.saturating_sub(dt_ms);
+        was && self.telling_ms == 0
+    }
+
     /// Returns the next wake delay in milliseconds required by auto-hide, or `None` when settled.
     pub fn next_wake_ms(&self, idle_eligible: bool) -> Option<u32> {
+        if self.telling_ms > 0 {
+            return Some(self.telling_ms);
+        }
         if !self.auto_hide || !idle_eligible {
             return (self.visibility < 0.999).then_some(16);
         }
@@ -1366,13 +1384,12 @@ impl ActivatorState {
         (self.visibility > 0.001).then_some(16)
     }
     /// Returns the default `(x_frac, y_frac, edge)` anchor for `shell` before the user drags it.
-    pub const fn anchor_for_shell(shell: UiShellId) -> (f32, f32, ActivatorEdge) {
-        match shell {
-            UiShellId::Tactile => (0.5, 0.985, ActivatorEdge::Bottom),
-            UiShellId::Aura => (0.5, 0.025, ActivatorEdge::Top),
-            UiShellId::Vector01 => (0.975, 0.03, ActivatorEdge::Top),
-            UiShellId::Pulse => (0.97, 0.96, ActivatorEdge::Right),
-        }
+    ///
+    /// It is the same in every look: a desktop has its bars along the top and the foot, a window's
+    /// buttons in the corners, and scroll bars on the right, so the side text starts from is what is
+    /// left. The picture's mirror image has it on the right.
+    pub const fn anchor_for_shell(_shell: UiShellId) -> (f32, f32, ActivatorEdge) {
+        (0.0, 0.4, ActivatorEdge::Left)
     }
 
     /// Returns the effective `(x_frac, y_frac, edge)` anchor, preserving user placement across

@@ -64,6 +64,7 @@ export const RUST_SHELL_STORAGE_SUFFIX = '_ui_rust_shell';
 /** Prefixed localStorage keys for Rust UI overlay preferences. */
 const PREF_ACTIVATOR_KEY = 'rust_ui_activator';
 const PREF_ACTIVATOR_AUTO_HIDE_KEY = 'rust_ui_activator_auto_hide';
+const PREF_HANDLE_TOLD_KEY = 'rust_ui_handle_told';
 const PREF_STATS_OVERLAY_KEY = 'rust_ui_stats_overlay';
 const PREF_TRANSLUCENCY_KEY = 'rust_ui_translucency';
 const PREF_GAMEPAD_RUMBLE_KEY = 'gamepad_rumble';
@@ -386,6 +387,7 @@ export class CoreBridge {
     const prefs: Extract<WasmEvent, { type: 'restore_prefs' }> = {
       type: 'restore_prefs',
       pelorus: window.__SELKIES_PELORUS__ === true,
+      handle_told: safeGetStorage(getPrefixedKey(PREF_HANDLE_TOLD_KEY)) === 'true',
     };
 
     const rawActivator = parseJson(safeGetStorage(getPrefixedKey(PREF_ACTIVATOR_KEY)));
@@ -579,6 +581,7 @@ export class CoreBridge {
       case 'set_stats_overlay':
         safeSetStorage(getPrefixedKey(PREF_STATS_OVERLAY_KEY), JSON.stringify({ mode: given.mode, x: given.x_frac, y: given.y_frac }));
         break;
+      case 'handle_told': safeSetStorage(getPrefixedKey(PREF_HANDLE_TOLD_KEY), 'true'); break;
       case 'save_activator_position':
         safeSetStorage(getPrefixedKey(PREF_ACTIVATOR_KEY), JSON.stringify({ x: given.x_frac, y: given.y_frac, edge: given.edge }));
         break;

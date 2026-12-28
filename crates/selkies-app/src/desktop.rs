@@ -34,7 +34,7 @@ use selkies_client_core::input::{
 };
 use selkies_client_core::monitors::{DisplayGeometry, PRIMARY_DISPLAY_ID, ViewportRect, pixel_at};
 use selkies_ui::contract::Rect as UiRect;
-use selkies_ui::contract::{DisplayMode, InputOwnership, UiShellId};
+use selkies_ui::contract::{DisplayMode, InputOwnership, UiCommand, UiShellId};
 use selkies_ui::draw::CpuSurface;
 use selkies_ui::i18n::Translator;
 use selkies_ui::input::{
@@ -1879,6 +1879,7 @@ impl DesktopApp {
                     && let Some(p) = self.primary.as_mut()
                 {
                     p.pressed_at = (lx, ly);
+                    self.front.ui.end_telling();
                     if self.seamless_overlay && !p.window.has_focus() {
                         // Raise immediately on button press rather than waiting for release so
                         // dragging a remote window brings it above host native windows at once.
@@ -2804,6 +2805,9 @@ impl ApplicationHandler for DesktopApp {
         painter.draw_from_memory(!is_gpu);
         let mut primary_dirty = self.front.poll_session_events();
         let moved = self.front.ui.tick(dt_ms, is_gpu);
+        if self.front.ui.take_handle_told() {
+            self.front.execute_ui_command(UiCommand::HandleTold);
+        }
 
         // Sync Hub-vs-Session CSD split and keep keyboard grab disengaged by default when entering
         // a live stream so normal desktop typing works immediately while Alt+Tab and Super stay
@@ -2867,12 +2871,15 @@ impl ApplicationHandler for DesktopApp {
         self.poll_displays();
         self.guard_camera(now);
         self.renew_lost(event_loop, now);
-        if let Some(p) = &mut self.primary
-            && p.chrome.camera != self.front.has_camera()
-        {
         let open = (self.front.has_camera(), self.front.has_microphone());
-            p.chrome.camera = self.front.has_camera();
+        if let Some(p) = &mut self.primary
+            && (p.chrome.camera, p.chrome.microphone) != open
+        {
+            (p.chrome.camera, p.chrome.microphone) = open;
             p.window.request_redraw();
+        }
+        if let Some(p) = &mut self.primary {
+            p.chrome.handle = self.front.ui.handle_rect();
         }
         self.sync_seamless(event_loop);
         self.drain_bar_pointer_events();

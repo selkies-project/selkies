@@ -833,6 +833,8 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
       }
       if (beginTouchGesture(event.pointerId, 'pointer', x, y)) {
         event.stopImmediatePropagation();
+      } else if (bridge.pressedBeside()) {
+        coreBridge?.scheduleFrame();
       }
       return;
     }
@@ -840,6 +842,7 @@ export async function mountRustUi(dashboardRoot: HTMLElement, onOpen: (open: boo
     const hit = bridge.hitTest(x, y);
 
     if (hit === HIT_PASS_THROUGH && !ownsDrag) {
+      if (bridge.pressedBeside()) coreBridge?.scheduleFrame();
       syncCursor(false);
       if (document.activeElement === canvas) {
         canvas.blur();

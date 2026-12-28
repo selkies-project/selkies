@@ -443,6 +443,7 @@ impl DesktopApp {
         match phase {
             FingerPhase::Landed if self.covered(id, at) => return false,
             FingerPhase::Landed => {
+                self.front.ui.end_telling();
                 self.hands.landed.insert(known);
                 if self.press_bar(event_loop, id, at, view.size) {
                     return true;

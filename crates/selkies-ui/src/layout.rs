@@ -103,14 +103,17 @@ pub fn contains(rect: Rect, x: f32, y: f32) -> bool {
     x >= rect[0] && y >= rect[1] && x < rect[0] + rect[2] && y < rect[1] + rect[3]
 }
 
+/// Where the words of a notice begin, and its buttons under them, beside the bar at its edge.
+pub(crate) const BESIDE_BAR: f32 = 22.0;
+
 /// How far around the handle a press still reaches it, in logical pixels.
-const HANDLE_ROOM: f32 = 10.0;
+const HANDLE_ROOM: f32 = 2.0;
 
 impl Placed {
     /// Whether a point is on it where it shows.
     pub fn is_at(&self, x: f32, y: f32) -> bool {
         let [left, top, w, h] = self.rect;
-        // The handle is drawn slim, and has room around it for a hand.
+        // The handle is drawn slim, and what lies beside it is the desktop's.
         let room = if matches!(self.node.what, What::Handle { .. }) {
             HANDLE_ROOM
         } else {
@@ -696,7 +699,7 @@ impl<'a> Flow<'a> {
                 let own = if below.is_empty() {
                     0.0
                 } else {
-                    self.stack_height(&below, width - look.px(24.0)) + look.gap()
+                    self.stack_height(&below, width - look.px(BESIDE_BAR + 12.0)) + look.gap()
                 };
                 (lines as f32 * look.body() * 1.4 + look.px(20.0))
                     .max(look.px(40.0))
@@ -801,9 +804,10 @@ impl<'a> Flow<'a> {
                     right -= wide;
                     self.place(child, [right, y + look.px(2.0), wide, high]);
                 }
-                let inset = look.px(12.0);
-                let own = self.stack_height(&below, w - inset * 2.0);
-                self.stack(below, x + inset, y + h - own - inset, w - inset * 2.0);
+                let (left, inset) = (look.px(BESIDE_BAR), look.px(12.0));
+                let room = w - left - inset;
+                let own = self.stack_height(&below, room);
+                self.stack(below, x + left, y + h - own - inset, room);
             }
             What::Item { tile: true, .. } if !children.is_empty() => {
                 let inset = look.px(12.0);

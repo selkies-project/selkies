@@ -16,11 +16,14 @@ use crate::state::{GRAB_SHORTCUT_PRESETS, MediaPlayerInfo, StatsOverlayMode, Tol
 use crate::theme::Translucency;
 use crate::tree::{Act, Node, Picture, Prose, Tone, What, clean};
 
+/// The chord that opens and closes the interface.
+pub const OPENS: &str = "Ctrl + Shift + M";
+
 /// The chords the client keeps to itself, with the key of what each does.
 const CHORDS: [(&str, &str); 5] = [
     ("sections.shortcuts.fullscreen", "Ctrl + Shift + F"),
     ("sections.shortcuts.gamingMode", "Ctrl + Shift + X"),
-    ("sections.shortcuts.openMenu", "Ctrl + Shift + M"),
+    ("sections.shortcuts.openMenu", OPENS),
     ("sections.shortcuts.toggleGamepad", "Ctrl + Shift + G"),
     (
         "sections.shortcuts.pointerLock",

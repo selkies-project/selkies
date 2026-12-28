@@ -24,8 +24,8 @@ use selkies_ui::panels::View;
 use selkies_ui::runtime::{HitResult, SelkiesUi};
 use selkies_ui::settings::ServerSettingState;
 use selkies_ui::state::{
-    AppEntry, AppJobInfo, CertificateAsk, FileEntry, FilePrompt, HomeAsk, HubTab, LinkAsk,
-    MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, ToastLevel, TransportUse,
+    ActivatorEdge, AppEntry, AppJobInfo, CertificateAsk, FileEntry, FilePrompt, HomeAsk, HubTab,
+    LinkAsk, MediaPlayerInfo, ModalKind, Opening, PageNotice, PageTool, ToastLevel, TransportUse,
     Unfinished,
 };
 use selkies_ui::tree::{Prose, What, Width};
@@ -602,6 +602,111 @@ fn the_form_of_the_sound_is_picked_over_websockets_alone() {
     assert_eq!(rows(&mut ui), [false, false], "there is nothing to pick");
 }
 
+/// The session with nothing open over it, once what moves has come to rest.
+fn closed(look: UiShellId, metrics: DisplayMetrics) -> SelkiesUi {
+    let mut ui = open(look, metrics);
+    ui.state.dashboard_open = false;
+    for _ in 0..40 {
+        ui.rebuild();
+        let _ = ui.tick(100, false);
+    }
+    ui
+}
+
+#[test]
+fn nothing_said_or_pressed_lies_under_the_handle() {
+    let portrait = ViewportPreset::MobilePortrait.metrics();
+    let turned = DisplayMetrics {
+        width: portrait.height,
+        height: portrait.width,
+        ..portrait
+    };
+    let places = [
+        None,
+        Some((0.0, 0.05, ActivatorEdge::Left)),
+        Some((1.0, 0.05, ActivatorEdge::Right)),
+        Some((0.5, 0.0, ActivatorEdge::Top)),
+    ];
+    for look in LOOKS {
+        for metrics in [portrait, turned, ViewportPreset::Desktop720p.metrics()] {
+            for (place, locale) in places.iter().zip([Locale::En, Locale::Ar].iter().cycle()) {
+                let mut ui = closed(look, metrics);
+                ui.state.locale = *locale;
+                if let Some((x, y, edge)) = place {
+                    let held = &mut ui.state.activator;
+                    (held.x_frac, held.y_frac, held.edge) = (*x, *y, *edge);
+                    held.user_positioned = true;
+                }
+                for at in 0..8 {
+                    let said = format!("notice {at}, which has more to say than one line holds");
+                    ui.state.push_toast(ToastLevel::Info, said, 5_000);
+                }
+                ui.rebuild();
+                let handle = ui.scene().find("activator").expect("the handle").rect;
+                for part in ui.scene().parts.iter().filter(|part| part.id == "toast") {
+                    let [x, y, w, h] = part.rect;
+                    let apart = x >= handle[0] + handle[2]
+                        || handle[0] >= x + w
+                        || y >= handle[1] + handle[3]
+                        || handle[1] >= y + h;
+                    assert!(apart, "{look} {place:?}: {:?} under {handle:?}", part.rect);
+                    assert!(x >= 0.0 && x + w <= metrics.width as f32, "{look}: {x} {w}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_handle_leaves_the_corners_and_the_bars_of_a_desktop_free() {
+    for look in LOOKS {
+        let mut ui = closed(look, ViewportPreset::Desktop1080p.metrics());
+        let _ = ui.handle_input(&UiInput::PointerMove { x: 900.0, y: 500.0 });
+        let reached = |x: f32, y: f32| ui.scene().control_at(x, y).is_some();
+        // A task bar with its icons, a title bar with its buttons, and a scroll bar.
+        assert!((0..1920).all(|x| !reached(x as f32, 1050.0) && !reached(x as f32, 20.0)));
+        assert!((0..1080).all(|y| !reached(1910.0, y as f32) && !reached(12.0, y as f32)));
+        assert!((0..1080).any(|y| reached(1.0, y as f32)), "{look}");
+    }
+}
+
+#[test]
+fn a_new_user_is_told_once_where_the_controls_are() {
+    for preset in [ViewportPreset::Desktop720p, ViewportPreset::MobilePortrait] {
+        for locale in Locale::ALL {
+            let mut ui = closed(UiShellId::Pulse, preset.metrics());
+            ui.state.locale = locale;
+            ui.rebuild();
+            let small = ui.scene().find("activator").expect("the handle").rect;
+            ui.state.activator.untold = true;
+            let _ = ui.tick(16, false);
+            ui.rebuild();
+            assert!(ui.take_handle_told() && !ui.take_handle_told());
+            let words = ui.state.translator().t("client.controlsHere").to_owned();
+            let told = ui.scene().find("activator").expect("the handle");
+            assert_eq!(told.node.name, words);
+            assert!(told.rect[2] > small[2] && told.rect[2] <= preset.metrics().width as f32);
+            assert!(ui.inspect().lints().is_empty(), "{locale:?}");
+            // The first press ends it, wherever it is.
+            let _ = ui.handle_input(&UiInput::PointerDown {
+                x: 300.0,
+                y: 600.0,
+                button: MouseButton::Left,
+            });
+            ui.rebuild();
+            assert_eq!(ui.scene().find("activator").expect("it").rect, small);
+            let _ = ui.tick(16, false);
+            assert!(!ui.take_handle_told() && ui.state.activator.telling_ms == 0);
+        }
+    }
+    let mut ui = closed(UiShellId::Pulse, ViewportPreset::Desktop720p.metrics());
+    ui.state.activator.untold = true;
+    let _ = ui.tick(16, false);
+    assert_eq!(ui.next_wake_ms(), Some(12_000));
+    let _ = ui.tick(12_000, false);
+    assert_eq!(ui.state.activator.telling_ms, 0);
+}
+
 #[test]
 fn the_agents_can_be_held_back_at_any_time() {
     for look in LOOKS {
@@ -621,9 +726,7 @@ fn the_agents_can_be_held_back_at_any_time() {
             }
             ui.rebuild();
             let _ = ui.tick(2_000, false);
-            // The handle comes to light yet as the panels go.
-            let mut lints = ui.inspect().lints();
-            lints.retain(|lint| !lint.detail.contains("'activator'"));
+            let lints = ui.inspect().lints();
             assert!(lints.is_empty(), "{look}: {lints:?}");
             let id = || "agents".to_owned();
             // What else is said makes no room for itself there.

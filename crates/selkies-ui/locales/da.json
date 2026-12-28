@@ -59,6 +59,7 @@
  "client.category": "Kategori",
  "client.connected": "Forbundet",
  "client.connecting": "Forbinder",
+ "client.controlsHere": "Betjeningen er her",
  "client.copyLost": "Det, du kopierede, nåede ikke frem til sessionen",
  "client.copyNotHere": "Det, sessionen kopierede, er ikke på din udklipsholder",
  "client.darkTheme": "Mørkt tema",

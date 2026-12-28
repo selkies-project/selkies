@@ -59,6 +59,7 @@
  "client.category": "Kategorya",
  "client.connected": "Nakakonekta",
  "client.connecting": "Kumokonekta",
+ "client.controlsHere": "Narito ang mga kontrol",
  "client.copyLost": "Hindi nakarating sa session ang kinopya mo",
  "client.copyNotHere": "Wala sa clipboard mo ang kinopya ng session",
  "client.darkTheme": "Madilim na tema",

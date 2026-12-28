@@ -197,6 +197,18 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_edge_leaves_the_handle_its_presses() {
+        let mut chrome = chrome(false);
+        let edge = ChromeHit::Resize(ResizeEdge::West);
+        assert_eq!(chrome.hit_test(2.0, 300.0, W, 720.0), edge);
+        chrome.handle = Some([0.0, 280.0, 8.0, 56.0]);
+        assert_eq!(chrome.hit_test(2.0, 300.0, W, 720.0), ChromeHit::None);
+        assert_eq!(chrome.hit_test(2.0, 279.0, W, 720.0), edge);
+        let press = chrome.on_left_press(2.0, 300.0, W, 720.0, Instant::now());
+        assert_eq!(press, ChromeClickAction::None);
+    }
+
+    #[test]
     fn nothing_is_shown_where_the_session_has_no_camera() {
         assert_eq!(drawn(&chrome(false), 1.0), [0.0; 0]);
         let mut hub = chrome(true);

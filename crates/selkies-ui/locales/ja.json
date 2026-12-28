@@ -59,6 +59,7 @@
  "client.category": "カテゴリー",
  "client.connected": "接続済み",
  "client.connecting": "接続中",
+ "client.controlsHere": "操作パネルはここです",
  "client.copyLost": "コピーした内容がセッションに届きませんでした",
  "client.copyNotHere": "セッションでコピーした内容はクリップボードに入っていません",
  "client.darkTheme": "ダークテーマ",

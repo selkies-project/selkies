@@ -59,6 +59,7 @@
  "client.category": "الفئة",
  "client.connected": "متصل",
  "client.connecting": "جارٍ الاتصال",
+ "client.controlsHere": "عناصر التحكم هنا",
  "client.copyLost": "لم يصل ما نسخته إلى الجلسة",
  "client.copyNotHere": "ما نسخته الجلسة ليس في حافظتك",
  "client.darkTheme": "المظهر الداكن",

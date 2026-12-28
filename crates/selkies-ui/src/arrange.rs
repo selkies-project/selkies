@@ -13,7 +13,7 @@
 //! to one full column where the window is narrow.
 
 use crate::contract::UiShellId;
-use crate::font::measure_text;
+use crate::font::{Face, measure_text};
 use crate::icons::prompt;
 use crate::input::DisplayMetrics;
 use crate::layout::{Area, Flow, Ground, Part, Rect, Scene};
@@ -130,7 +130,9 @@ pub fn scene(
         out.parts.push(list);
     }
     out.parts.extend(stage.why(&out));
-    out.parts.extend(stage.notices());
+    let handle = out.parts.iter().find(|part| part.id == "handle");
+    let handle = handle.map(|part| part.rect);
+    out.parts.extend(stage.notices(handle));
     if state.locale.is_rtl() {
         out.mirror(metrics);
     }
@@ -635,7 +637,10 @@ impl Stage<'_> {
         let state = self.state;
         let (fx, fy, edge) = state.activator.effective_position(state.active_shell);
         let along = !ActivatorState::is_vertical_edge(edge);
-        let out = if self.look.touch || state.activator.dragging {
+        let telling = state.activator.telling_ms > 0 && !state.activator.dragging;
+        let out = if telling {
+            1.0
+        } else if self.look.touch || state.activator.dragging {
             0.0
         } else {
             state.motion.activator_hover.current.clamp(0.0, 1.0)
@@ -643,43 +648,53 @@ impl Stage<'_> {
         let rest = match (self.look.touch, along) {
             (true, true) => [60.0, 48.0],
             (true, false) => [48.0, 60.0],
-            (false, true) => [46.0, 14.0],
-            (false, false) => [14.0, 46.0],
+            (false, true) => [56.0, 8.0],
+            (false, false) => [8.0, 56.0],
         };
         let [x, y, w, h] = self.safe;
-        let margin = if self.look.touch { 0.0 } else { 3.0 };
-        let wide = (rest[0] + (self.px(168.0) - rest[0]) * out).min(w);
-        let high = (rest[1] + (self.px(34.0) - rest[1]) * out).min(h);
+        let latest = state.telemetry.latest().copied().unwrap_or_default();
+        let (name, figure) = if telling {
+            let chord = !state.device.touch && state.on("keyboard_shortcuts");
+            let chord = if chord { panels::session::OPENS } else { "" };
+            let name = state.translator().t("client.controlsHere").to_owned();
+            (name, chord.to_owned())
+        } else if state.recording.active {
+            let clock = panels::session::clock(state.recording.elapsed_secs as f32);
+            (crate::tree::clean(state.app_title()), clock)
+        } else {
+            let figure = format!("{:.0} fps", latest.fps);
+            (crate::tree::clean(state.app_title()), figure)
+        };
+        let open = if telling {
+            let small = self.look.small();
+            let words = measure_text(Face::Bold, small, &self.look.case(&name)).0;
+            let chord = measure_text(Face::MonoBold, small, &figure).0;
+            let high = self.px(if self.look.touch { 48.0 } else { 34.0 });
+            [words + chord + high + self.px(32.0), high]
+        } else {
+            [self.px(168.0), self.px(34.0)]
+        };
+        let wide = (rest[0] + (open[0] - rest[0]) * out).min(w);
+        let high = (rest[1] + (open[1] - rest[1]) * out).min(h);
         let within = |from: f32, room: f32, size: f32, at: f32| {
-            let least = from + margin;
             (from + at.clamp(0.0, 1.0) * room - size * 0.5)
-                .clamp(least, (from + room - size - margin).max(least))
+                .clamp(from, (from + room - size).max(from))
         };
         let at = match edge {
-            ActivatorEdge::Top => [within(x, w, wide, fx), y + margin],
-            ActivatorEdge::Bottom => [within(x, w, wide, fx), y + h - high - margin],
-            ActivatorEdge::Left => [x + margin, within(y, h, high, fy)],
-            ActivatorEdge::Right => [x + w - wide - margin, within(y, h, high, fy)],
+            ActivatorEdge::Top => [within(x, w, wide, fx), y],
+            ActivatorEdge::Bottom => [within(x, w, wide, fx), y + h - high],
+            ActivatorEdge::Left => [x, within(y, h, high, fy)],
+            ActivatorEdge::Right => [x + w - wide, within(y, h, high, fy)],
             ActivatorEdge::Free => [within(x, w, wide, fx), within(y, h, high, fy)],
-        };
-        let latest = state.telemetry.latest().copied().unwrap_or_default();
-        let figure = if state.recording.active {
-            panels::session::clock(state.recording.elapsed_secs as f32)
-        } else {
-            format!("{:.0} fps", latest.fps)
         };
         let seen = if state.activator.auto_hide && !state.activator.dragging {
             state.activator.visibility
         } else {
             1.0
         };
-        let node = Node::new(
-            "activator",
-            crate::tree::clean(state.app_title()),
-            What::Handle { figure, out, seen },
-        )
-        .with_hint(state.translator().t("sections.shortcuts.openMenu"))
-        .acting(Act::named("activator"));
+        let node = Node::new("activator", name, What::Handle { figure, out, seen })
+            .with_hint(state.translator().t("sections.shortcuts.openMenu"))
+            .acting(Act::named("activator"));
         let rect = [at[0], at[1], wide, high];
         let mut flow = Flow::new(self.look);
         flow.place(node, rect);
@@ -876,22 +891,48 @@ impl Stage<'_> {
     }
 
     /// The notices, the newest at the top.
-    fn notices(&self) -> Vec<Part> {
+    fn notices(&self, handle: Option<Rect>) -> Vec<Part> {
         let [x, y, w, _] = self.safe;
         let width = self.px(380.0).min(w - self.px(16.0));
         let mut top = y + self.px(10.0);
         let mut out = Vec::new();
         for (id, node) in quick::notices(self.state).into_iter().rev() {
             let mut flow = Flow::new(self.look);
-            let height = flow.height(&node, width);
-            let rect = [x + (w - width) * 0.5, top, width, height];
+            let mut rect = [x + (w - width) * 0.5, top, width, flow.height(&node, width)];
+            if let Some(handle) = handle.filter(|handle| meet(rect, *handle)) {
+                rect = self.beside(rect, handle);
+                rect[3] = flow.height(&node, rect[2]);
+            }
             flow.place(node, rect);
             out.push(Part {
                 items: flow.out,
                 ..Part::new(id, rect, Ground::Popup)
             });
-            top += height + self.look.gap();
+            top = rect[1] + rect[3] + self.look.gap();
         }
         out
     }
+
+    /// A notice's place where nothing of it lies under the handle: beside it, or below one that takes
+    /// too much of the line.
+    fn beside(&self, notice: Rect, handle: Rect) -> Rect {
+        let [x, _, w, _] = self.safe;
+        let gap = self.look.gap();
+        let left = handle[0] + handle[2] + gap;
+        let (from, to) = if handle[0] + handle[2] * 0.5 < x + w * 0.5 {
+            (left.max(notice[0]), notice[0] + notice[2])
+        } else {
+            (notice[0], (handle[0] - gap).min(notice[0] + notice[2]))
+        };
+        if to - from >= notice[2] * 0.7 {
+            [from, notice[1], to - from, notice[3]]
+        } else {
+            [notice[0], handle[1] + handle[3] + gap, notice[2], notice[3]]
+        }
+    }
+}
+
+/// Whether two rectangles have a part in common.
+fn meet(a: Rect, b: Rect) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }

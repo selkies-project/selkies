@@ -443,6 +443,7 @@ export type WasmEvent =
       activator_y?: number;
       activator_edge?: string;
       activator_auto_hide?: boolean;
+      handle_told?: boolean;
       stats_mode?: number;
       stats_x?: number;
       stats_y?: number;
@@ -482,6 +483,7 @@ interface WasmUiExports {
   selkies_ui_changed: WasmFn0;
   selkies_ui_hit_test: WasmFn2;
   selkies_ui_input_captured: WasmFn0;
+  selkies_ui_pressed_beside: WasmFn0;
   selkies_ui_cursor: WasmFn0;
   selkies_ui_stats_active: WasmFn0;
   selkies_ui_media_panel_open: WasmFn0;
@@ -545,6 +547,7 @@ function validateExports(exports: WebAssembly.Exports): WasmUiExports {
     selkies_ui_changed: requireExport<WasmFn0>(exports, 'selkies_ui_changed', 0),
     selkies_ui_hit_test: requireExport<WasmFn2>(exports, 'selkies_ui_hit_test', 2),
     selkies_ui_input_captured: requireExport<WasmFn0>(exports, 'selkies_ui_input_captured', 0),
+    selkies_ui_pressed_beside: requireExport<WasmFn0>(exports, 'selkies_ui_pressed_beside', 0),
     selkies_ui_cursor: requireExport<WasmFn0>(exports, 'selkies_ui_cursor', 0),
     selkies_ui_stats_active: requireExport<WasmFn0>(exports, 'selkies_ui_stats_active', 0),
     selkies_ui_media_panel_open: requireExport<WasmFn0>(exports, 'selkies_ui_media_panel_open', 0),
@@ -713,6 +716,14 @@ export class WasmUiBridge {
    */
   inputCaptured(): boolean {
     return this.api.selkies_ui_input_captured() !== 0;
+  }
+
+  /**
+   * Tells the interface of a press that was the session's.
+   * @returns Whether it has to be drawn anew.
+   */
+  pressedBeside(): boolean {
+    return this.api.selkies_ui_pressed_beside() !== 0;
   }
 
   /**

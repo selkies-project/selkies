@@ -59,6 +59,7 @@
  "client.category": "Category",
  "client.connected": "Connected",
  "client.connecting": "Connecting",
+ "client.controlsHere": "The controls are here",
  "client.copyLost": "What you copied did not reach the session",
  "client.copyNotHere": "What the session copied is not on your clipboard",
  "client.darkTheme": "Dark theme",
