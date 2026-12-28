@@ -473,6 +473,7 @@ fn the_line_of_the_stream_ends_with_a_whole_part() {
 fn with_sound(look: UiShellId, metrics: DisplayMetrics) -> SelkiesUi {
     let sound = View::ALL.iter().position(|view| *view == View::Audio);
     let mut ui = open_at(look, metrics, sound.expect("the view of the sound"));
+    ui.state.device.browser = true;
     for (key, value, allowed) in [
         ("audio_codec", "opus", json!(["opus", "pcm"])),
         (
@@ -489,6 +490,13 @@ fn with_sound(look: UiShellId, metrics: DisplayMetrics) -> SelkiesUi {
         };
         ui.state.settings.set_server_setting(key, held);
     }
+    let hint = ServerSettingState {
+        value: json!(false),
+        ..ServerSettingState::default()
+    };
+    ui.state
+        .settings
+        .set_server_setting("audio_low_latency_hint", hint);
     ui.rebuild();
     ui
 }
@@ -560,11 +568,27 @@ fn the_buffer_of_the_sound_has_the_sizes_there_are_packets_for() {
 }
 
 #[test]
+fn a_page_alone_asks_its_browser_for_low_latency() {
+    let (hint, name) = ("set:audio_low_latency_hint", "audio_low_latency_hint");
+    let mut ui = with_sound(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
+    assert_eq!(set(&press(&mut ui, hint), name), Some(json!(true)));
+    ui.rebuild();
+    assert_eq!(set(&press(&mut ui, hint), name), Some(json!(false)));
+    ui.state.device.browser = false;
+    ui.rebuild();
+    assert!(ui.scene().find(hint).is_none(), "a native client has none");
+}
+
+#[test]
 fn the_form_of_the_sound_is_picked_over_websockets_alone() {
     let rows = |ui: &mut SelkiesUi| {
         ui.rebuild();
-        ["set:audio_codec:pcm", "set:audio_target_buffer_ms"]
-            .map(|id| ui.scene().find(id).is_some())
+        [
+            "set:audio_codec:pcm",
+            "set:audio_target_buffer_ms",
+            "set:audio_low_latency_hint",
+        ]
+        .map(|id| ui.scene().find(id).is_some())
     };
     let carried = |by: &str| {
         Some(TransportUse {
@@ -575,9 +599,9 @@ fn the_form_of_the_sound_is_picked_over_websockets_alone() {
         })
     };
     let mut ui = with_sound(UiShellId::Aura, ViewportPreset::Desktop1080p.metrics());
-    assert_eq!(rows(&mut ui), [true, true]);
+    assert_eq!(rows(&mut ui), [true; 3]);
     ui.state.snapshot.role = SessionRole::Viewer;
-    assert_eq!(rows(&mut ui), [false, false], "it is not a viewer's");
+    assert_eq!(rows(&mut ui), [false; 3], "it is not a viewer's");
     ui.state.snapshot.role = SessionRole::Controller;
     for (by, there) in [
         ("webtransport", false),
@@ -585,15 +609,15 @@ fn the_form_of_the_sound_is_picked_over_websockets_alone() {
         ("websockets", true),
     ] {
         ui.state.transport_in_use = carried(by);
-        assert_eq!(rows(&mut ui), [there; 2], "{by}");
+        assert_eq!(rows(&mut ui), [there; 3], "{by}");
     }
     // A page is told of its transport by the setting.
     ui.state.transport_in_use = None;
     let _ = ui.state.set("transport", json!("webtransport"));
-    assert_eq!(rows(&mut ui), [false, false]);
+    assert_eq!(rows(&mut ui), [false; 3]);
     let _ = ui.state.set("transport", json!("websockets"));
     ui.state.is_secondary_display = true;
-    assert_eq!(rows(&mut ui), [false, false]);
+    assert_eq!(rows(&mut ui), [false; 3]);
     ui.state.is_secondary_display = false;
     let one = |value: &str| ServerSettingState {
         value: json!(value),
@@ -603,7 +627,13 @@ fn the_form_of_the_sound_is_picked_over_websockets_alone() {
     let settings = &mut ui.state.settings;
     settings.set_server_setting("audio_codec", one("opus"));
     settings.set_server_setting("audio_target_buffer_ms", one("10"));
-    assert_eq!(rows(&mut ui), [false, false], "there is nothing to pick");
+    let fixed = ServerSettingState {
+        value: json!(true),
+        locked: true,
+        ..ServerSettingState::default()
+    };
+    settings.set_server_setting("audio_low_latency_hint", fixed);
+    assert_eq!(rows(&mut ui), [false; 3], "there is nothing to pick");
 }
 
 /// The session with nothing open over it, once what moves has come to rest.

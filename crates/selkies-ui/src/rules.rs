@@ -343,6 +343,8 @@ impl UiState {
             && match key {
                 "audio_codec" => self.picks_sound(),
                 BUFFER => self.picks_sound() && self.buffer().0.len() > 1,
+                // It is asked of a browser.
+                "audio_low_latency_hint" => device.browser && self.picks_sound(),
                 "transport" => self.allows("enable_dual_mode") && self.device.modes.len() > 1,
                 "webcam_encoder" => {
                     self.snapshot.transport != TransportKind::WebRtc && device.webcam
