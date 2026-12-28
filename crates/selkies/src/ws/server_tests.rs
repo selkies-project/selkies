@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use pixelflux::CodedFrame;
 use serde_json::{Value as Json, json};
 
 use crate::audio::AudioDecodes;
@@ -772,6 +773,50 @@ async fn an_ack_held_on_its_way_back_is_no_longer_a_round_trip_for_it() {
     owner.say(&ack).await;
     let after = link.lock().smoothed_rtt;
     assert!(after < before + 40.0, "{before} {after}");
+}
+
+/// The screen is read for the next frame though the path of its page has no room for it.
+#[tokio::test]
+async fn no_frame_waits_for_a_path_before_it_is_captured() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    for id in 1..=2u16 {
+        capture.deliver(id, 1, id == 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        owner.say(&stamped(id, counted(&owner))).await;
+    }
+    let had = counted(&owner);
+    capture.deliver(3, 1, false);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    owner.say(&stamped(2, had)).await;
+    for id in 4..=34u16 {
+        capture.deliver(id, 1, false);
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(owner.client().paced());
+    let last = CodedFrame {
+        frame_id: 34,
+        bytes: 400_000,
+        took: 0.0,
+        ahead: 0,
+    };
+    let relay = {
+        let reg = rig.service.reg.lock();
+        reg.relays
+            .get(PRIMARY_DISPLAY)
+            .and_then(|group| group.get(&owner.id()).cloned())
+            .expect("the owner's relay")
+    };
+    assert!(!relay.frame_room(last, false), "the path has no room");
+    assert!(rig.service.frame_room(PRIMARY_DISPLAY, last));
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    link.lock().backpressure_enabled = false;
+    assert!(
+        rig.service.frame_room(PRIMARY_DISPLAY, last),
+        "nor at a shut gate"
+    );
 }
 
 #[tokio::test]

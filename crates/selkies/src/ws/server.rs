@@ -118,6 +118,10 @@ pub const MAX_RECENT_CLIENTS: usize = 1000;
 const STATS_REST_S: f64 = 1.5;
 /// How long after one `LOST_FRAME` reaches a display's encoder the display takes the next.
 const LOST_FRAME_FLOOR_S: f64 = 0.005;
+/// Whether a software session waits for a path to have room before it reads the screen
+/// (`WsService::frame_room`). It does not: on a path that loses 3 % of its segments a quiet
+/// screen's small frames wait as well, and the picture stands still for up to 3 s.
+const FRAMES_WAIT: bool = false;
 /// How long after one repair of a kind a page that does not own its display may ask another.
 const REPAIR_FLOOR_S: f64 = 1.0;
 /// How long an x264 session that took its own depth for its page's paced path waits with the
@@ -4184,7 +4188,11 @@ impl WsService {
     /// Whether the screen of `display_id` is read for its next frame now, one like `last`
     /// (`CaptureSettings::frame_room`): some page's path has room for it once it is coded, so no
     /// page waits for a slower one. An owner its gate holds back is sent nothing and has none.
-    fn frame_room(&self, display_id: &str, last: CodedFrame) -> bool {
+    /// Always while no frame waits ([`FRAMES_WAIT`]).
+    pub(crate) fn frame_room(&self, display_id: &str, last: CodedFrame) -> bool {
+        if !FRAMES_WAIT {
+            return true;
+        }
         let link = self.link(display_id);
         let gated = (link.as_ref()).is_some_and(|link| !link.lock().backpressure_enabled);
         let relays: Vec<_> = {

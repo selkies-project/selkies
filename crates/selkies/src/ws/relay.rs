@@ -65,7 +65,8 @@
 //! keeps five references, and a page of 4:4:4 text that is flung comes to 390 kB a frame at its
 //! coarsest: 20 Mbit/s took six a second of the fifteen coded, and runs as long as the references
 //! were left out, each answered with a key frame larger still. A page whose messages go apart is not
-//! waited for: beside short stalls of its path the picture stood still for seconds.
+//! waited for: beside short stalls of its path the picture stood still for seconds. No page is
+//! while `FRAMES_WAIT` in `server` is off.
 //!
 //! Where the encoder names the frame each one predicts from (a whole-frame session; the wire
 //! header's last field), a page that does not own its display is served as a selective
