@@ -236,7 +236,7 @@ tree, prints the full table of each configuration; the table below merges the tw
 | simd-adler32 | 0.3.10 | MIT | permissive | both |  |
 | simd_helpers | 0.1.0 | MIT | permissive | both |  |
 | siphasher | 1.0.4 | MIT OR Apache-2.0 | permissive | both |  |
-| smallvec | 1.16.5 | MIT OR Apache-2.0 | permissive | both |  |
+| smallvec | 1.16.7 | MIT OR Apache-2.0 | permissive | both |  |
 | smithay | 0.7.0 | MIT | permissive | both |  |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | permissive | both |  |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | permissive | both |  |
