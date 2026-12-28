@@ -362,6 +362,11 @@ pub(super) fn audio(make: &Make<'_>) -> Vec<Node> {
             let says = make.t.t("client.bufferRisk");
             quality.push(Node::text("audio_buffer:says", says, Prose::Body));
         }
+        quality.extend(make.switch(
+            "audio_low_latency_hint",
+            "sections.audio.lowLatencyHintLabel",
+            "sections.audio.lowLatencyHintDetails",
+        ));
     }
     let mut out: Vec<Node> = make
         .card("quality", "settingsSections.quality", quality)

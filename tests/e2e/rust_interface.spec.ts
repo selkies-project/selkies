@@ -183,6 +183,10 @@ async function cell(host: Host, engine: Engine, mode: string): Promise<Checks> {
             res.check('the size of its buffer is stored', Number(reserve) > 10, reserve);
             const packets = '.selkies-ui-words [data-id="set:audio_target_buffer_ms"]';
             res.check('and shown', await until(async () => (await page.locator(packets).getAttribute('aria-valuetext')) === `${reserve} ms`));
+            await press(page, 'set:audio_low_latency_hint');
+            res.check('the browser can be asked for low latency', await until(async () => await stored(page, 'audio_low_latency_hint') === 'true'));
+            const hint = '.selkies-ui-words [data-id="set:audio_low_latency_hint"]';
+            res.check('and the switch shows it', await until(async () => (await page.locator(hint).getAttribute('aria-checked')) === 'true'));
         } else {
             res.check('over WebRTC the sound has no other form', await shows(page, 'set:audio_volume') && !(await find(page, 'set:audio_codec:pcm')));
         }
