@@ -8,8 +8,9 @@ and menus and the desktop shell draw with, and `crates/selkies-desktop` that she
 under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-winsec` holds
 who may reach a file or a pipe on Windows; `crates/selkies-pads` is Selkies' gamepad driver for Windows, which no
 release has until it is signed (its `README.md`), with the messages the server sends it and each gamepad as a HID
-device; `crates/selkies-display-agent` is the Windows tool that makes a virtual monitor the primary display and puts
-the layout back, and its library, which the server calls; `crates/selkies-qemu` is
+device; `crates/selkies-setup` is the library Windows Installer calls for the steps of Selkies' installer that its
+tables have no word for; `crates/selkies-display-agent` is the Windows tool that makes a virtual monitor the primary
+display and puts the layout back, and its library, which the server calls; `crates/selkies-qemu` is
 the QEMU D-Bus display, input, clipboard, and audio client library
 integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
@@ -374,7 +375,8 @@ boundary. Everywhere else, they hold.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
   `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-winsec`: who may reach a file or a pipe
-  on Windows. `selkies-pads`: the virtual gamepads of Windows, their driver and its messages. `selkies-qemu`: QEMU D-Bus scanouts, input,
+  on Windows. `selkies-pads`: the virtual gamepads of Windows, their driver and its messages. `selkies-setup`: the steps
+  of the Windows installer. `selkies-qemu`: QEMU D-Bus scanouts, input,
   clipboard, and audio, presented through
   the session compositor and integrated into the `selkies` executable under `selkies qemu`.
   `selkies-ui`: the state, panels, looks, presets, and texts of the Rust interface, and its headless

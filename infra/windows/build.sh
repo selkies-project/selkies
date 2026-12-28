@@ -4,9 +4,10 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Build the Windows programs of a release on Linux: selkies.exe with the web
-# client in it, selkies-display-agent.exe, and selkies-camera.dll, the camera
-# Windows 11 loads, for x86_64-pc-windows-gnu with mingw-w64, and beside them
-# what else the installer carries (msi.sh).
+# client in it, selkies-display-agent.exe, selkies-camera.dll, the camera
+# Windows 11 loads, and selkies-setup.dll, the installer's own steps, for
+# x86_64-pc-windows-gnu with mingw-w64, and beside them what else the installer
+# carries (msi.sh).
 #
 # The codec libraries are the ones the Linux releases link, built from the same
 # commits with the same patches (infra/packaging/codecs.sh). They, the C++
@@ -25,8 +26,9 @@
 #   SELKIES_CLIENT     set, makes the native client, selkies-client.exe, in place of
 #                      the server's programs, and takes no web client and no codecs
 #   SELKIES_TESTS      set, makes the unit tests of the server, pixelflux, pelorus,
-#                      and the camera in place of the programs, a *-tests.exe each,
-#                      and the camera's library (scripts/ci/windows-tests.ps1)
+#                      the camera, and the installer's steps in place of the programs,
+#                      a *-tests.exe each, and the camera's library
+#                      (scripts/ci/windows-tests.ps1)
 set -eu
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
@@ -86,7 +88,7 @@ cd "${SRC}"
 NUMBERS="$(printf '%s' "${VERSION}" | sed -nE 's/^([0-9]+)\.([0-9]+)\.([0-9]+).*$/\1,\2,\3,0/p')"
 [ -n "${NUMBERS}" ] || { echo "build.sh: ${VERSION} does not begin with three numbers" >&2; exit 1; }
 # The libraries of Windows 10 the programs may need; one that is not here is looked up, then added
-SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|imm32|iphlpapi|kernel32|ktmw32|mmdevapi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|shlwapi|uiautomationcore|user32|userenv|uxtheme|winmm|ws2_32|wtsapi32'
+SYSTEM='advapi32|avrt|bcrypt|bcryptprimitives|cfgmgr32|combase|crypt32|d3d11|d3dcompiler_47|dwmapi|dxgi|gdi32|imm32|iphlpapi|kernel32|ktmw32|mmdevapi|msi|msvcrt|ncrypt|netapi32|newdev|ntdll|ole32|oleaut32|opengl32|pdh|powrprof|propsys|psapi|rpcrt4|secur32|setupapi|shell32|shlwapi|uiautomationcore|user32|userenv|uxtheme|winmm|ws2_32|wtsapi32'
 # Fail for a program that needs any other
 check_imports() {
     imports="$("${CROSS}-objdump" -p "$1" | sed -n 's/^.*DLL Name: //p' | sort -fu)"
@@ -127,27 +129,33 @@ END
 EOF
     "${CROSS}-windres" --codepage=65001 "${BUILD}/${name}.rc" "${BUILD}/${name}.res.o"
 }
-# The camera's library, for the installer or the tests
-build_camera() {
-    resources selkies-camera.dll "Selkies camera"
+# The library of the crate $1, which is $2, has the features $3, and exports $4
+build_library() {
+    library="$1" exports="$4"
+    resources "${library}.dll" "$2"
     [ -z "${SELKIES_LINT:-}" ] ||
-        cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies-camera --features client,dll --all-targets -- -D warnings
-    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p selkies-camera --lib --features dll --crate-type cdylib -- \
-        -C link-arg="${BUILD}/selkies-camera.res.o"
-    cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE_DIR:-${PROFILE}}/selkies_camera.dll" "${OUT}/selkies-camera.dll"
-    check_imports "${OUT}/selkies-camera.dll"
-    for export in DllGetClassObject DllCanUnloadNow; do
-        "${CROSS}-objdump" -p "${OUT}/selkies-camera.dll" | grep -q " ${export}\$" || {
-            echo "build.sh: selkies-camera.dll does not export ${export}" >&2
+        cargo clippy --profile "${PROFILE}" --locked --target "${TARGET}" -p "${library}" --all-features --all-targets -- -D warnings
+    cargo rustc --profile "${PROFILE}" --locked --target "${TARGET}" -p "${library}" --lib --features "$3" --crate-type cdylib -- \
+        -C link-arg="${BUILD}/${library}.res.o"
+    cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE_DIR:-${PROFILE}}/$(echo "${library}" | tr - _).dll" "${OUT}/${library}.dll"
+    check_imports "${OUT}/${library}.dll"
+    "${CROSS}-objdump" -p "${OUT}/${library}.dll" > "${BUILD}/${library}.txt"
+    for export in ${exports}; do
+        grep -q " ${export}\$" "${BUILD}/${library}.txt" || {
+            echo "build.sh: ${library}.dll does not export ${export}" >&2
             exit 1
         }
     done
 }
+# The camera's, for the installer or the tests
+build_camera() {
+    build_library selkies-camera "Selkies camera" dll "DllGetClassObject DllCanUnloadNow"
+}
 if [ -n "${SELKIES_TESTS:-}" ]; then
     # Unoptimized, as tests are elsewhere, and without what a debugger reads
     export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols
-    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p pelorus -p selkies-camera --features selkies/gamepad-driver,selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
-    for name in selkies pixelflux pelorus selkies_camera; do
+    cargo test --locked --target "${TARGET}" -p selkies -p pixelflux -p pelorus -p selkies-camera -p selkies-setup --features selkies/gamepad-driver,selkies-camera/client,selkies-camera/dll --lib --no-run --message-format json-render-diagnostics > "${BUILD}/tests.json"
+    for name in selkies pixelflux pelorus selkies_camera selkies_setup; do
         made="$(jq -r "select(.profile.test and .target.name == \"${name}\") | .executable" "${BUILD}/tests.json")"
         cp "${made}" "${OUT}/${name}-tests.exe"
         check_imports "${OUT}/${name}-tests.exe"
@@ -188,7 +196,12 @@ for program in ${PROGRAMS}; do
     cp "${CARGO_TARGET_DIR}/${TARGET}/${PROFILE}/${program}.exe" "${OUT}/"
     check_imports "${OUT}/${program}.exe"
 done
-[ -n "${SELKIES_CLIENT:-}" ] || build_camera
+[ -n "${SELKIES_CLIENT:-}" ] || {
+    build_camera
+    # Every function the installer calls
+    build_library selkies-setup "Selkies setup" "" \
+        "$(sed -n 's/.* DllEntry="\([^"]*\)".*/\1/p' "${REPO}/infra/windows/selkies.wxs" | sort -u | tr '\n' ' ')"
+}
 
 if [ -n "${SELKIES_GAMEPAD_DRIVER_PACKAGE:-}" ]; then
     mkdir -p "${OUT}/driver"

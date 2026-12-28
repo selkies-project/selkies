@@ -52,6 +52,7 @@ component_management:
         - crates/selkies-confine/**
         - crates/selkies-camera/**
         - crates/selkies-pads/**
+        - crates/selkies-setup/**
         - crates/selkies-winsec/**
         - crates/selkies-desktop/**
         - crates/selkies-draw/**

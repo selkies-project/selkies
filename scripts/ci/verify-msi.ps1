@@ -86,6 +86,18 @@ function Assert-Fields([string]$program) {
 }
 Assert-Fields (Get-Item "$Media/*.exe").FullName
 
+# What changes the computer as SYSTEM is the library of the installer alone, which shows no window
+Invoke-Part {
+    $steps = pwsh -NoProfile -Command {
+        $view = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($args[0], 0).OpenView('SELECT `Action`, `Type` FROM `CustomAction`')
+        $view.Execute()
+        while ($row = $view.Fetch()) { (1, 2 | ForEach-Object { $row.GetType().InvokeMember('StringData', 'GetProperty', $null, $row, $_) }) -join ' ' }
+    } -args $first
+    $steps = @($steps | Where-Object { [int]($_ -split ' ')[1] -band 0x400 })
+    $others = @($steps | Where-Object { ([int]($_ -split ' ')[1] -band 0x3f) -ne 1 })
+    Assert ($steps.Count -gt 10 -and $others.Count -eq 0) "of $($steps.Count) steps none is a program that Windows Installer starts itself: $others"
+}
+
 New-Item -ItemType Directory $folder | Out-Null
 Set-Content (Join-Path $folder 'version.dll') 'x'
 Invoke-Installer "/i `"$first`"" 1603
@@ -160,6 +172,18 @@ Invoke-Part {
     $repaired = Get-Installed
     Assert ($repaired.State -eq 'Running' -and $repaired.ProcessId -ne $before.ProcessId) 'one that writes every program anew starts the service again, and asks for no restart of Windows'
     Assert ($repaired.PathName -eq $service.PathName) 'with its arguments'
+}
+Invoke-Part {
+    Set-Service Selkies -StartupType Disabled
+    try {
+        Remove-Item (Join-Path $folder 'LICENSE.txt')
+        Invoke-Installer "/fecmus `"$first`""
+        Assert (Test-Path (Join-Path $folder 'LICENSE.txt')) 'a service that does not start is no reason to take a repair back'
+        Assert ((Get-Installed).State -eq 'Stopped' -and [bool](Select-String -Quiet -SimpleMatch 'Step StartService: ' $log)) 'and the log has why it does not'
+    } finally {
+        Set-Service Selkies -StartupType Automatic
+        Start-Service Selkies
+    }
 }
 Invoke-Part {
     $before = Get-Installed
@@ -243,7 +267,8 @@ Invoke-Part {
     Copy-Item $first $breaks -Force
     pwsh -NoProfile -Command {
         $tables = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($args[0], 1)
-        $tables.OpenView('INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''BreakOff'', 3122, ''CmdExe'', ''/d /c exit 1'')').Execute()
+        $tables.OpenView('INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''BreakOff'', 3122, ''BreakWith'', ''/d /c exit 1'')').Execute()
+        $tables.OpenView("INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('BreakWith', '$env:windir\System32\cmd.exe')").Execute()
         $tables.OpenView('INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (''BreakOff'', ''BREAKS'', 6450)').Execute()
         $tables.Commit()
     } -args $breaks
@@ -255,10 +280,14 @@ Invoke-Part {
         Invoke-Installer "/i `"$breaks`" ADDLOCAL=Selkies,Service,Firewall"
         Get-NetFirewallRule -DisplayName Selkies | Set-NetFirewallRule -RemoteAddress 192.0.2.7
         $before = Get-Kept
+        # As the line for PowerShell keeps it, for Windows to repair the product from
+        New-Item -ItemType Directory $setup | Out-Null
+        Copy-Item $breaks $setup
         foreach ($words in "/x `"$breaks`"", "/i `"$breaks`" REMOVE=Firewall") {
             Invoke-Installer "$words BREAKS=1" 1603
             $after = Get-Kept
             Assert ($after -eq $before) "the service and the rules are as they were, an administrator's change among them: $after"
+            Assert (Test-Path "$setup\selkies-breaks.msi") 'and the installer is where Windows has it'
         }
         Assert ((Get-Installed).State -eq 'Running') 'and the service runs'
         # By its top feature again, with the rules there

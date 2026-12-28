@@ -16,6 +16,7 @@ members = [
     "crates/selkies-winsec",
     "crates/selkies-pads",
     "crates/selkies-camera",
+    "crates/selkies-setup",
     "crates/selkies-wm",
     "crates/selkies-draw",
     "crates/selkies-desktop",

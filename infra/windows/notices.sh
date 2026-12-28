@@ -16,7 +16,7 @@ set -eu
 
 CODECS="${1:?usage: notices.sh <sources of the codecs>|client <target>}"
 TARGET="${2:?usage: notices.sh <sources of the codecs>|client <target>}"
-set -- -p selkies -p selkies-display-agent -p selkies-camera
+set -- -p selkies -p selkies-display-agent -p selkies-camera -p selkies-setup
 [ "${CODECS}" != client ] || set -- -p selkies-client
 command -v sha256sum > /dev/null || sha256sum() { shasum -a 256; }
 WORK="$(mktemp -d)"

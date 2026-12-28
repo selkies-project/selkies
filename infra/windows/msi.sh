@@ -10,8 +10,8 @@
 # wixl, of GNOME's msitools, builds it on any system. It has no element for the
 # search for a folder and leaves the properties a search sets out of the ones
 # that reach the elevated half of an installation, so both are written into the
-# finished tables. So is what a person is told where the program could not install or
-# remove the service: Windows' own words for that blame the package. The library's
+# finished tables. So is what a person is told where a step of ours fails, the one that
+# installs the service among them (crates/selkies-setup). The library's
 # dialog for a setup that is resumed comes up for one that was told its features on the
 # command line too, and speaks of completing an installation that is complete: it is
 # kept to the first.
@@ -71,7 +71,7 @@ wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D 
 msibuild "${MSI}" -q "${LANGUAGE}" 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)' \
     "INSERT INTO \`DrLocator\` (\`Signature_\`, \`Path\`, \`Depth\`) VALUES ('HandMade', '[ProgramFiles64Folder]Selkies', 0)" \
     "INSERT INTO \`AppSearch\` (\`Property\`, \`Signature_\`) VALUES ('HANDMADE', 'HandMade')" \
-    "INSERT INTO \`Error\` (\`Error\`, \`Message\`) VALUES (1722, 'A step of the setup did not finish: [2]. What was done so far is taken back. For the service, the Event Viewer has the reason, under Windows Logs, Application, at the end of the entry with the source Selkies.')" \
+    "INSERT INTO \`Error\` (\`Error\`, \`Message\`) VALUES (25001, 'A step of the setup did not finish: [2], [3]. What was done so far is taken back. For the service, the Event Viewer has the reason, under Windows Logs, Application, at the end of the entry with the source Selkies.')" \
     "UPDATE \`InstallUISequence\` SET \`Condition\` = 'Installed AND RESUME' WHERE \`Action\` = 'ResumeDlg'" \
     "UPDATE \`Property\` SET \`Value\` = 'NEWER;REPLACED;SERVICEFOUND;SERVICEKEPT;FIREWALLKEPT;HANDMADE' WHERE \`Property\` = 'SecureCustomProperties'"
 msiinfo export "${MSI}" InstallUISequence | grep -q '^ResumeDlg.Installed AND RESUME.' ||
