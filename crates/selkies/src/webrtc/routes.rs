@@ -224,25 +224,26 @@ mod tests {
         let mut seen = Vec::new();
         let ended = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
-                // A ping that crosses the close is answered with a reset, which ends it as well.
-                end = read.read_to_end(&mut seen) => end.map_or_else(
-                    |why| why.kind() == std::io::ErrorKind::ConnectionReset,
-                    |_| true,
-                ),
+                end = read.read_to_end(&mut seen) => Some(end.map_err(|why| why.kind())),
                 () = async {
                     loop {
                         let _ = write.write_all(&[0x89, 0x80, 0, 0, 0, 0]).await;
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                } => false,
+                } => None,
             }
         })
         .await;
-        assert_eq!(ended, Ok(true), "still open after 5 s");
-        assert!(
-            seen.windows(4).any(|w| w == [0x88, 10, 0x03, 0xEA]),
-            "1002 and a reason: {seen:x?}"
-        );
+        match ended.expect("closed within 5 s") {
+            // A ping that crosses the close is answered with a reset, which ends it as well, and
+            // which has Windows throw away what was not read yet.
+            Some(Err(std::io::ErrorKind::ConnectionReset)) => {}
+            Some(Ok(_)) => assert!(
+                seen.windows(4).any(|w| w == [0x88, 10, 0x03, 0xEA]),
+                "1002 and a reason: {seen:x?}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A page that has the server queue pongs and reads none of them is let go of, its socket

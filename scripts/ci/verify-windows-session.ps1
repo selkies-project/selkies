@@ -70,6 +70,17 @@ function Invoke-Desk {
     if ($LASTEXITCODE -ne 0) { throw "windows_desk $args ended with $LASTEXITCODE" }
     $said
 }
+# What Windows says to whoever signs in of a paging file it had to make lies over the client's window
+function Close-Notices {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $element = [Windows.Automation.AutomationElement]
+    $notice = [Windows.Automation.PropertyCondition]::new($element::NameProperty, 'System Properties')
+    $ok = [Windows.Automation.PropertyCondition]::new($element::NameProperty, 'OK')
+    foreach ($window in $element::RootElement.FindAll('Children', $notice)) {
+        # It may go meanwhile
+        try { $window.FindFirst('Descendants', $ok).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+    }
+}
 # Start a program as a double click does, and give back its process
 function Open-FromExplorer([string]$program) {
     $session = (Get-Process -Id $PID).SessionId
@@ -143,7 +154,7 @@ function Save-Screen([string]$name) {
 }
 # The second session's screen: where the fields are in it, each by its name
 function Get-Seen([string]$name) {
-    $lines = Invoke-Seat 'Invoke-Desk look "$room\screen.bmp"'
+    $lines = Invoke-Seat 'Close-Notices; Invoke-Desk look "$room\screen.bmp"'
     Save-Picture "$room\screen.bmp" $name
     $fields = @{}
     foreach ($line in $lines -split '\r?\n' | Where-Object { $_ }) {
@@ -354,8 +365,6 @@ function Show-Fields([string[]]$layout = @()) {
     $script:record = "$room\fields-$shown.log"
     $script:fields = Start-Process $desk (@('show', "`"$record`"") + $layout) -NoNewWindow -PassThru
     Wait-For 'the fields are up' 10 { (Test-Path $record) -and (@(Get-Content $record) -match '^size ') } | Out-Null
-    # What Windows itself says of the machine's paging file lies over them
-    Get-Process | Where-Object MainWindowTitle -eq 'System Properties' | ForEach-Object { $_.CloseMainWindow() } | Out-Null
 }
 function Get-Text { -join (Get-Content $record -Encoding utf8 | Where-Object { $_ -match '^text ' } | ForEach-Object { $_.Substring(5) }) }
 # Click the middle of a field in the client's picture, and hold what arrives to that place

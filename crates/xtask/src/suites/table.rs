@@ -165,6 +165,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/h264_framing_audit.ts", "unit", 120),
     suite("tools/per_display_settings_audit.ts", "unit", 120),
     suite("tools/stream_density_audit.ts", "unit", 120),
+    suite("tools/stream_chroma_audit.ts", "unit", 120),
     suite("tools/pointer_mapping_audit.ts", "unit", 120),
     suite("tools/display_link_audit.ts", "unit", 120),
     suite("tools/resolution_alignment_audit.ts", "unit", 120),
