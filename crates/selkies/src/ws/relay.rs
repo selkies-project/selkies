@@ -408,7 +408,7 @@ struct Inner {
     lost_run: u32,
     /// When each of the owner's frames was left out for want of room on a paced path, over
     /// the last second.
-    left_out: VecDeque<f64>,
+    left_out: VecDeque<(f64, usize)>,
     lost_since: f64,
     lost_first: Option<u16>,
     lost_told: bool,
@@ -539,18 +539,22 @@ impl Inner {
         false
     }
 
-    /// Note one of the owner's frames left out at `now` for want of room on a paced path.
-    fn left_out(&mut self, now: f64) {
+    /// Note one of the owner's frames, of `size` bytes, left out at `now` for want of room on a
+    /// paced path.
+    fn left_out(&mut self, size: usize, now: f64) {
         self.left_out_since(now, 1.0);
-        self.left_out.push_back(now);
+        self.left_out.push_back((now, size));
     }
 
     /// How many of the owner's frames were left out within `span` seconds before `now`.
     fn left_out_since(&mut self, now: f64, span: f64) -> usize {
-        while self.left_out.front().is_some_and(|at| now - at > 1.0) {
+        while self.left_out.front().is_some_and(|(at, _)| now - at > 1.0) {
             self.left_out.pop_front();
         }
-        self.left_out.iter().filter(|at| now - **at <= span).count()
+        self.left_out
+            .iter()
+            .filter(|(at, _)| now - at <= span)
+            .count()
     }
 
     /// Whether a frame predicting past a run stays from going past the room for now: in a
@@ -969,19 +973,24 @@ impl VideoRelay {
             || self.lag(inner) >= VIDEO_RELAY_FAR_SECONDS
     }
 
-    /// Whether a delta frame naming the frame it predicts from goes to this client; `None`
+    /// Whether a delta frame of `size` bytes naming the frame it predicts from goes to this client; `None`
     /// where only a key frame brings the client back. `pacing` is the word of the client's
     /// writer (`Client::bulk_pacing`), read before this relay's lock was taken; `word` says the
     /// frame was captured on this relay's (`frame_room`).
     fn forward(
         &self,
         inner: &mut Inner,
-        frame_id: u16,
-        reference: u16,
-        anchor: bool,
+        header: &VideoHeader,
+        size: usize,
         pacing: BulkPacing,
         word: bool,
     ) -> Option<bool> {
+        let &VideoHeader {
+            frame_id,
+            reference,
+            anchor,
+            ..
+        } = header;
         let at = now();
         let kept = inner.numbered && inner.since_key.is_multiple_of(FRAME_NUM_WRAP);
         // The owner's path is steered, and while it is on time every frame goes. While its
@@ -1010,7 +1019,7 @@ impl VideoRelay {
         let forcible = paced && inner.forced.is_none() && !inner.cascade_holds(at);
         if !inner.sent_set.contains(&reference) {
             if paced {
-                inner.left_out(at);
+                inner.left_out(size, at);
             }
             self.lose(inner, frame_id, at);
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
@@ -1033,7 +1042,7 @@ impl VideoRelay {
                 return Some(true);
             }
             if paced {
-                inner.left_out(at);
+                inner.left_out(size, at);
             }
             inner.lost_first = Some(frame_id);
             inner.lost_told = false;
@@ -1042,7 +1051,7 @@ impl VideoRelay {
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
         if full {
-            inner.left_out(at);
+            inner.left_out(size, at);
             self.lose(inner, frame_id, at);
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
@@ -1363,8 +1372,7 @@ impl VideoRelay {
             } else if h.reference != h.frame_id {
                 inner.since_key += 1;
                 inner.anchored = inner.anchored || h.anchor;
-                let forward =
-                    self.forward(&mut inner, h.frame_id, h.reference, h.anchor, pacing, word);
+                let forward = self.forward(&mut inner, &h, item.data.len(), pacing, word);
                 deliver = forward == Some(true);
                 if deliver
                     && let Some(lost) = inner.page_lost
@@ -1678,8 +1686,22 @@ impl VideoRelay {
 
     /// The owner's frames left out for want of room on its paced path within `span` seconds:
     /// stream that stands behind the path as what waits here does, to the display's steer.
+    /// Zero once the path has had room for `VIDEO_RELAY_LEFT_OUT_SECONDS`: what a lost segment
+    /// held up is through by then, and the frames left out meanwhile stand behind nothing.
     pub fn left_out_frames(&self, span: f64) -> usize {
-        self.inner.lock().left_out_since(now(), span)
+        let (mut inner, at) = (self.inner.lock(), now());
+        if inner.left_out_since(at, VIDEO_RELAY_LEFT_OUT_SECONDS) == 0 {
+            return 0;
+        }
+        inner.left_out_since(at, span)
+    }
+
+    /// The bytes of the owner's frames left out for want of room on its paced path within `span`
+    /// seconds, up to one: what the encoder made and the path never saw.
+    pub fn left_out_bytes(&self, span: f64) -> usize {
+        let (inner, at) = (self.inner.lock(), now());
+        let recent = inner.left_out.iter().filter(|(then, _)| at - then <= span);
+        recent.map(|(_, size)| size).sum()
     }
 
     pub fn lost_first(&self) -> Option<u16> {
@@ -2602,6 +2624,11 @@ mod tests {
         r.drained();
         assert!(r.relay.waits(), "which is stream waiting, to the writer");
         advance(VIDEO_RELAY_LEFT_OUT_SECONDS + 0.01);
+        assert_eq!(
+            r.relay.left_out_frames(1.0),
+            0,
+            "the path has had room since"
+        );
         assert!(!r.relay.waits(), "until none was left out for a while");
     }
 
