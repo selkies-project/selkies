@@ -354,6 +354,8 @@ function Show-Fields([string[]]$layout = @()) {
     $script:record = "$room\fields-$shown.log"
     $script:fields = Start-Process $desk (@('show', "`"$record`"") + $layout) -NoNewWindow -PassThru
     Wait-For 'the fields are up' 10 { (Test-Path $record) -and (@(Get-Content $record) -match '^size ') } | Out-Null
+    # What Windows itself says of the machine's paging file lies over them
+    Get-Process | Where-Object MainWindowTitle -eq 'System Properties' | ForEach-Object { $_.CloseMainWindow() } | Out-Null
 }
 function Get-Text { -join (Get-Content $record -Encoding utf8 | Where-Object { $_ -match '^text ' } | ForEach-Object { $_.Substring(5) }) }
 # Click the middle of a field in the client's picture, and hold what arrives to that place

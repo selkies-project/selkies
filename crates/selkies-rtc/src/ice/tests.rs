@@ -1902,7 +1902,13 @@ async fn a_closed_stream_leaves_a_udp_pair_of_its_address() {
     let mux = Arc::new(TcpMux::new(port));
     mux.open(&[LOOPBACK]).await.unwrap();
     let mut server = Harness::new(tcp_config(&mux, false, true)).await;
-    let peer = FakePeer::new(&server.conn).await;
+    // Windows keeps ranges of ports from TCP that it gives to UDP.
+    let peer = loop {
+        let peer = FakePeer::new(&server.conn).await;
+        if std::net::TcpListener::bind(peer.socket.local_addr().unwrap()).is_ok() {
+            break peer;
+        }
+    };
     server.conn.set_remote_parameters(peer.parameters());
     server
         .conn

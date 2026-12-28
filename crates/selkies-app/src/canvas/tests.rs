@@ -360,8 +360,8 @@ fn a_driver_that_does_not_draw_a_layout_is_found_out() {
     assert!(!canvas.stands(Instant::now()), "it has a while");
     assert!(canvas.stands(late()));
     seen.held.store(false, Ordering::SeqCst);
+    seen.until(|seen| seen.frames.lock().len() == 2);
     seen.until(|_| !canvas.stands(late()));
-    assert_eq!(seen.frames.lock().len(), 2);
 
     seen.refuses.store(true, Ordering::SeqCst);
     canvas.hand(Scene::default(), None);

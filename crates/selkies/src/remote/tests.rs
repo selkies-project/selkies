@@ -635,7 +635,7 @@ async fn a_refused_login_is_told_and_not_sent_again_unasked() {
     let rig = showing(&machine);
     let told = || {
         let settings = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
-        serde_json::to_string(&settings["machine_trouble"]).unwrap()
+        serde_json::to_string(&settings.get("machine_trouble")).unwrap()
     };
     let mut page = rig.owner("tab").await;
     assert_eq!(
@@ -670,7 +670,7 @@ async fn a_login_asked_for_too_early_goes_out_once_the_wait_is_over() {
     let rig = showing(&machine);
     let told = || {
         let settings = rig.service.settings_payload_for_display(PRIMARY_DISPLAY);
-        serde_json::to_string(&settings["machine_trouble"]).unwrap()
+        serde_json::to_string(&settings.get("machine_trouble")).unwrap()
     };
     let page = rig.owner("tab").await;
     let transport: Arc<dyn ScreenTransport> = rig.service.clone();
