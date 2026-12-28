@@ -252,14 +252,23 @@ function Expand-File([string]$zip) {
     $to
 }
 function Install-Display {
+    # The folder of its settings, where everybody reads and administrators alone write. One that is
+    # there has to be the administrators' or SYSTEM's, and no link to one
+    $place = 'C:\VirtualDisplayDriver'
+    $is = [IO.Directory]::Exists($place)
+    if ($is) {
+        $owner = [IO.Directory]::GetAccessControl($place, 'Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($owner -notin 'S-1-5-32-544', 'S-1-5-18' -or ([IO.File]::GetAttributes($place) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "$place is there already and is not the administrators', so it was left out. Remove that folder, or hand it to them: https://docs.selkies.io/main/windows-drivers"
+        }
+    }
     $from = Expand-File 'vdd.zip'
-    # The folder of its settings, where everybody reads and administrators alone write. Made
-    # elsewhere and moved there whole, which fails where there is one
-    if (-not [IO.Directory]::Exists('C:\VirtualDisplayDriver')) {
+    # Made elsewhere and moved there whole, which fails where there is one
+    if (-not $is) {
         $settings = [IO.Path]::Combine($folder, 'settings')
         [void][IO.Directory]::CreateDirectory($settings, $rights)
         [IO.File]::Copy([IO.Path]::Combine($from, 'vdd_settings.xml'), [IO.Path]::Combine($settings, 'vdd_settings.xml'))
-        [IO.Directory]::Move($settings, 'C:\VirtualDisplayDriver')
+        [IO.Directory]::Move($settings, $place)
     }
     $nefcon = [IO.Path]::Combine((Expand-File 'nefcon.zip'), 'x64', 'nefconw.exe')
     $ended = Invoke-Program $nefcon "install `"$([IO.Path]::Combine($from, 'MttVDD.inf'))`" Root\MttVDD --no-duplicates" $patience

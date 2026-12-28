@@ -575,7 +575,14 @@ Invoke-Part 'VB-CABLE is the file that the line knows' {
 Invoke-Part 'The line brings a monitor, and the server finds it' {
     $env:SELKIES_OPTIONAL_DRIVERS = 'vdd'
     $line = "-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\install-from-folder.ps1`" `"$installer`""
-    foreach ($answer in 'no', 'yes') {
+    $place = 'C:\VirtualDisplayDriver'
+    foreach ($answer in 'nothing', 'no', 'yes') {
+        if ($answer -eq 'nothing') {
+            # Somebody else made the folder of its settings
+            New-Item -ItemType Directory $place | Out-Null
+            icacls.exe $place /setowner '*S-1-5-32-545' | Out-Null
+            Assert ($LASTEXITCODE -eq 0) "$place is there, and not the administrators'"
+        }
         $shell = Start-Process powershell.exe $line -PassThru -RedirectStandardOutput "$Out\line.log" -RedirectStandardError "$Out\line-errors.log"
         $null = $shell.Handle
         try {
@@ -586,11 +593,12 @@ Invoke-Part 'The line brings a monitor, and the server finds it' {
             Wait-For 'Windows asks about the publisher, or the line ends' 120 {
                 $shell.HasExited -or (Get-Process | Where-Object MainWindowTitle -eq 'Windows Security')
             } | Out-Null
-            if (-not $shell.HasExited) {
+            $asked = -not $shell.HasExited
+            if ($asked) {
                 Start-Sleep 1
                 Save-Screen "driver-question-$answer"
                 Press-Button '^Windows Security$' $(if ($answer -eq 'yes') { '^Install$' } else { "^(Do not|Don.t) install$" }) 30
-            } else { Write-Host '::warning::Windows did not ask about the publisher of the monitor' }
+            } elseif ($answer -ne 'nothing') { Write-Host '::warning::Windows did not ask about the publisher of the monitor' }
             Wait-For 'the line ends' 180 { $shell.HasExited } | Out-Null
         } finally {
             "Windows is told $answer, and the line ends with $($shell.ExitCode):"
@@ -598,6 +606,14 @@ Invoke-Part 'The line brings a monitor, and the server finds it' {
             if (-not $shell.HasExited) { $shell | Stop-Process -Force }
         }
         Assert ($shell.ExitCode -eq $(if ($answer -eq 'yes') { 0 } else { 1 })) 'as it has to'
+        if ($answer -eq 'nothing') {
+            Assert (-not $asked) 'before Windows is asked for the driver'
+            Assert ([bool](Select-String -Quiet -SimpleMatch "$place is there already" "$Out\line.log")) 'and says that the folder is not the administrators'''
+            Remove-Item -Recurse $place
+        } else {
+            $owner = (Get-Acl $place).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            Assert ($owner -eq 'S-1-5-32-544') "the folder the line makes is the administrators': $owner"
+        }
     }
     Remove-Item Env:SELKIES_OPTIONAL_DRIVERS
     $status = & "$env:ProgramFiles\Selkies\selkies-display-agent.exe" status | Out-String
