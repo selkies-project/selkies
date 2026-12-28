@@ -514,6 +514,12 @@ impl TwccSender {
         self.feedback_queue_s
     }
 
+    /// Have the newest feedback say that `queue_s` stands on the path.
+    #[cfg(test)]
+    pub(super) fn stand_queue(&mut self, queue_s: f64) {
+        self.feedback_queue_s = queue_s;
+    }
+
     /// The rate the path delivered over the feedback that found a queue standing on it,
     /// since the queue last cleared; `None` without enough of it to read a rate.
     pub fn queued_delivery_bps(&self) -> Option<f64> {

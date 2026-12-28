@@ -56,10 +56,10 @@
 //!
 //! A NACK (`handle_rtcp`) is answered from the history: a first NACK retransmits the packet
 //! twice back to back, since lost with the original it would cost the frame a second NACK a
-//! round trip later; a second NACK for a packet still held, arriving a round trip after the
-//! last repair went out, means the frame is lost to the peer, and `SenderHooks::lost_frame`
-//! names it once so the encoder takes it out of its references. A NACK for a packet no
-//! longer held, or past repair, is answered with a key frame only where no resync is
+//! round trip later; a second NACK for a packet still held, arriving a round trip and the
+//! path's queue after the last repair went out, means the frame is lost to the peer, and
+//! `SenderHooks::lost_frame` names it once so the encoder takes it out of its references. A
+//! NACK for a packet no longer held, or past repair, is answered with a key frame only where no resync is
 //! possible (`resync_held`, `past_repair`). PLI and FIR are gated by `still_request` (no key
 //! frame for a receiver's wait on a still screen), `dark_request` (nor for the wait on a dark
 //! link of a page beside the owner), and `resync_held`.
@@ -2375,6 +2375,7 @@ impl RtpSender {
             }
             RtcpPacket::Rtpfb(fb) if fb.fmt == RTCP_RTPFB_NACK => {
                 let mut gone = self.past_repair(&fb.lost, transport);
+                let there = self.rtt.unwrap_or(0.0) + transport.twcc().feedback_queue_s();
                 if gone {
                     self.history.abandon();
                 }
@@ -2396,11 +2397,10 @@ impl RtpSender {
                         break;
                     }
                     // A NACK after the first, sent once the retransmission and any FlexFEC
-                    // repair of the packet had a round trip to reach the peer, says neither
-                    // did: the frame is lost to it.
-                    let lost = times > 1
-                        && frame.is_some()
-                        && self.history.unrepaired(seq, now, self.rtt.unwrap_or(0.0));
+                    // repair of the packet had a round trip and the path's queue to reach the
+                    // peer, says neither did: the frame is lost to it.
+                    let lost =
+                        times > 1 && frame.is_some() && self.history.unrepaired(seq, now, there);
                     if !self.retransmit(sent.clone(), transport, now) {
                         break;
                     }

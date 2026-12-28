@@ -783,6 +783,13 @@ fn a_second_nack_names_the_frame_lost_once() {
         "nor before a FlexFEC repair had"
     );
     h.s.history.age_repair(6, 0.1);
+    h.tr.twcc.stand_queue(0.08);
+    h.nack(&[6]);
+    assert!(
+        !h.rec.events().contains(&"lost_frame 12".to_string()),
+        "nor while a repair may stand in the path's queue"
+    );
+    h.s.history.age_repair(6, 0.15);
     h.nack(&[6]);
     assert_eq!(h.rec.events().last().unwrap(), "lost_frame 12");
 }
