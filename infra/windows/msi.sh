@@ -71,7 +71,7 @@ wixl --arch x64 --ext ui -D "Version=${NUMBERS}" -D "FullVersion=${VERSION}" -D 
 msibuild "${MSI}" -q "${LANGUAGE}" 'CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)' \
     "INSERT INTO \`DrLocator\` (\`Signature_\`, \`Path\`, \`Depth\`) VALUES ('HandMade', '[ProgramFiles64Folder]Selkies', 0)" \
     "INSERT INTO \`AppSearch\` (\`Property\`, \`Signature_\`) VALUES ('HANDMADE', 'HandMade')" \
-    "INSERT INTO \`Error\` (\`Error\`, \`Message\`) VALUES (1722, 'A step of the setup did not finish: [2]. What was done so far is taken back. For the service, the Event Viewer has the reason, under Windows Logs, Application, with the source Selkies.')" \
+    "INSERT INTO \`Error\` (\`Error\`, \`Message\`) VALUES (1722, 'A step of the setup did not finish: [2]. What was done so far is taken back. For the service, the Event Viewer has the reason, under Windows Logs, Application, at the end of the entry with the source Selkies.')" \
     "UPDATE \`InstallUISequence\` SET \`Condition\` = 'Installed AND RESUME' WHERE \`Action\` = 'ResumeDlg'" \
     "UPDATE \`Property\` SET \`Value\` = 'NEWER;REPLACED;SERVICEFOUND;SERVICEKEPT;FIREWALLKEPT;HANDMADE' WHERE \`Property\` = 'SecureCustomProperties'"
 msiinfo export "${MSI}" InstallUISequence | grep -q '^ResumeDlg.Installed AND RESUME.' ||
