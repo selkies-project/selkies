@@ -46,7 +46,7 @@ import { FRAMERATE_DISPLAY, followsDisplay, framerateLabel, matchDisplay } from 
 import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettingPinned, HIDPI_SPEC, RATE_CONTROL_SPEC,
     USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC, VIDEO_STREAMING_MODE_SPEC,
     USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, AUDIO_LOW_LATENCY_HINT_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
-    tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
+    streamsFullColor, tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
     MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
     KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
@@ -912,7 +912,8 @@ export function useStreamSettings() {
     const fixed = (key: string) => !serverSettings || serverSettings[key]?.min === serverSettings[key]?.max;
     // The exact pixels go beside a 4:2:0 stream alone, and once they cover a still screen no
     // paint-over quality shows.
-    const losslessStillOffered = isVideoEncoder && !videoFullColor && renderable.videoLosslessStill;
+    const losslessStillOffered = isVideoEncoder && renderable.videoLosslessStill
+        && !streamsFullColor(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor);
     const lossless = losslessStillOffered && videoLosslessStill;
 
     const show = {
