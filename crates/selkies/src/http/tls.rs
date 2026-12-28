@@ -506,16 +506,12 @@ pub fn build(cfg: &TlsConfig) -> Result<Option<Tls>, TlsError> {
              either file.");
         #[cfg(not(windows))]
         {
-            let named: &Path = if cfg.key.is_empty() {
-                &cert
-            } else {
-                Path::new(&cfg.key)
-            };
+            let named = (!cfg.key.is_empty()).then(|| Path::new(&cfg.key));
             log::error!(target: "server",
                 "The certificate {} or its key {} cannot be served. Both have to be PEM files the server's user can \
                  read, and belong together. To have a self-signed certificate made, set https_cert to a path where no \
                  file is yet, and https_key to one beside it.",
-                cert.display(), key.as_deref().unwrap_or(named).display());
+                cert.display(), key.as_deref().or(named).unwrap_or(&cert).display());
         }
     })?;
     log_fingerprint(&certified);
