@@ -61,12 +61,13 @@ pub fn tabs(state: &UiState) -> Vec<Node> {
     .collect()
 }
 
-/// That the session behind the hub goes on hearing the microphone, with the button that ends it.
+/// That the session behind the hub goes on hearing the microphone, with the button that ends it. It
+/// goes by the switch, which ends with the session, and not by the state of the connection: a server
+/// that says nothing may hear all the same.
 pub fn microphone(state: &UiState) -> Option<Node> {
     let make = Make::new(state);
     let own = state.settings.client_override("microphone_enabled");
-    let is_heard = state.snapshot.status == ConnectionStatus::Connected
-        && own.and_then(serde_json::Value::as_bool) == Some(true);
+    let is_heard = own.and_then(serde_json::Value::as_bool) == Some(true);
     is_heard.then(|| {
         let mut says = Node::notice(
             "hub:microphone",

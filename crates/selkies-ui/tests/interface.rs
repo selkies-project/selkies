@@ -771,6 +771,17 @@ fn the_hub_says_that_the_session_behind_it_hears_the_microphone() {
                 click(&mut ui, &format!("hub:tab:{tab}"));
                 assert!(ui.scene().find("hub:microphone").is_some(), "{tab}");
             }
+            // A server that says nothing may hear all the same.
+            for status in [
+                ConnectionStatus::Reconnecting,
+                ConnectionStatus::Disconnected,
+            ] {
+                ui.state.snapshot.status = status;
+                ui.rebuild();
+                assert!(ui.scene().find("hub:microphone").is_some(), "{status:?}");
+            }
+            ui.state.snapshot.status = ConnectionStatus::Connected;
+            ui.rebuild();
             // The page's own two buttons that wait for an address are pale, as what cannot be pressed is.
             let mut lints = ui.inspect().lints().into_iter();
             let own = lints.find(|lint| lint.detail.contains("hub:microphone"));
