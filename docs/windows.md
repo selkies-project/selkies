@@ -56,7 +56,7 @@ On some computers with Windows 11 **Smart App Control** blocks the installer, wh
 
 ### By hand
 
-Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
+Download `selkies-<version>-x86_64.msi` from the [releases](https://github.com/selkies-project/selkies/releases) and open it. Take the newest release that has one, or else the newest pre-release, whose files have `0.0.0.dev0` for a version. Put it into a folder that only administrators can change, such as a new one in `C:\Program Files`, and open it there: Windows installs from that file again, with the rights of the system, when Selkies is repaired or a choice is added. [The line for PowerShell](#install) does this for you. The files that begin with `selkies-client-` are the [native client](client.md), which opens desktops and streams none.
 
 The installer is not signed yet, so you are asked more than once:
 
@@ -105,7 +105,7 @@ No answer at all? Look whether Windows has the network as private, as above, and
 
 ### Change, upgrade, and remove
 
-To add a choice you left out, or take one back, find Selkies in Windows' settings under **Apps** and choose **Modify**, or paste the line again, or open the installer you downloaded, and choose **Change**. Windows takes the files from the installer: the line keeps it for that, and one you downloaded has to be where it was. A service that is there stays as it is: one that was added without the rule for private networks answers this computer alone, until you take the service out and add it again. One that was added with it goes on listening for others when you take the rule back, and two rules then keep every other computer out, so that Windows does not ask for what you took back. They go when you choose the rule again, or take the service out.
+To add a choice you left out, or take one back, find Selkies in Windows' settings under **Apps** and choose **Modify**, or paste the line again, or open the installer you downloaded, and choose **Change**. Windows takes the files from the installer, for this and for a repair: the line keeps it for that, and one you downloaded has to be where it was. A service that is there stays as it is: one that was added without the rule for private networks answers this computer alone, until you take the service out and add it again. One that was added with it goes on listening for others when you take the rule back, and two rules then keep every other computer out, so that Windows does not ask for what you took back. They go when you choose the rule again, or take the service out.
 
 **Repair**, beside **Change**, writes the programs anew. It stops the service for that and starts it again, with its arguments, so a page that streams from it loses the desktop for a moment.
 
