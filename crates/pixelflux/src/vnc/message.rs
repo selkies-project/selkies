@@ -41,6 +41,9 @@ mod encoding {
     pub const LAST_RECT: i32 = -224;
     pub const CURSOR: i32 = -239;
     pub const CURSOR_WITH_ALPHA: i32 = -314;
+    /// Where the pointer is, told as something other than this client moves it. The rectangle has
+    /// no data.
+    pub const POINTER_POSITION: i32 = -232;
     pub const EXTENDED_KEYS: i32 = -258;
     pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
     pub const FENCE: i32 = -312;
@@ -92,6 +95,11 @@ pub fn set_pixel_format() -> Vec<u8> {
 /// With `alpha` it may send the pointer with its transparency: one that has to fit a pointer's
 /// soft edge and shadow into a mask of shown and not shown dithers them into black dots.
 ///
+/// The pointer's position is asked for beside its image, though nothing here needs it. UltraVNC
+/// sends the image only where a client takes both. TightVNC otherwise paints a pointer that was
+/// moved at the machine itself into the framebuffer, with an empty image for the client's own, and
+/// may take one that the client moved for such a pointer a second later.
+///
 /// Tight comes before ZRLE, since servers code it in less time. The levels ask for the shortest
 /// wait that leaves the picture whole, the network being anybody's: the picture is coded once more
 /// for the page, where what a coarse JPEG lost is lost and its artifacts are coded as detail, while
@@ -123,7 +131,7 @@ pub fn set_encodings(cursor: bool, alpha: bool, jpeg: bool) -> Vec<u8> {
         encodings.push(encoding::CURSOR_WITH_ALPHA);
     }
     if cursor {
-        encodings.push(encoding::CURSOR);
+        encodings.extend([encoding::CURSOR, encoding::POINTER_POSITION]);
     }
     let mut message = vec![2, 0];
     message.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
@@ -352,6 +360,7 @@ impl Reader {
                 encoding::EXTENDED_KEYS => tell(Event::TakesKeyNumbers),
                 encoding::CURSOR => tell(Event::Cursor(cursor(from, rect)?)),
                 encoding::CURSOR_WITH_ALPHA => tell(Event::Cursor(cursor_with_alpha(from, rect)?)),
+                encoding::POINTER_POSITION => {}
                 _ => {
                     self.pixels(from, rect, encoding)?;
                     area += u64::from(rect.area());
@@ -716,6 +725,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pointers_position_is_read_wherever_it_is() {
+        // Nothing is drawn there, so a place outside the framebuffer is no reason to refuse it.
+        for (x, y) in [(3, 2), (0xffff, 700)] {
+            let wire = update(
+                2,
+                &[
+                    (Rect::new(x, y, 0, 0), -232, vec![]),
+                    (Rect::new(0, 0, 1, 1), 0, pixels(1, 9)),
+                ],
+            );
+            let mut reader = reader();
+            let (after, events) = read(&mut reader, &wire).unwrap();
+            assert_eq!(after, [After::Update { whole: false }]);
+            assert_eq!(events, []);
+            assert_eq!(reader.fb.pixels()[0], 9);
+        }
+    }
+
+    #[test]
     fn rectangles_outside_the_framebuffer_are_refused_in_every_encoding() {
         for encoding in [0, 1, 2, 5, 7, 16] {
             for rect in [
@@ -749,10 +777,11 @@ mod tests {
     fn the_clients_messages_have_the_protocols_layout() {
         assert_eq!(set_pixel_format().len(), 20);
         let encodings = set_encodings(true, true, true);
-        assert_eq!(encodings[..4], [2, 0, 0, 17]);
-        assert_eq!(encodings.len(), 4 + 17 * 4);
-        assert_eq!(encodings[60 + 4..], [255, 255, 254, 198, 255, 255, 255, 17]);
-        assert_eq!(set_encodings(true, false, true).len(), 4 + 16 * 4);
+        assert_eq!(encodings[..4], [2, 0, 0, 18]);
+        assert_eq!(encodings.len(), 4 + 18 * 4);
+        let pointer_alone = [255, 255, 254, 198, 255, 255, 255, 17, 255, 255, 255, 24];
+        assert_eq!(encodings[60 + 4..], pointer_alone);
+        assert_eq!(set_encodings(true, false, true).len(), 4 + 17 * 4);
         assert_eq!(set_encodings(false, true, true).len(), 4 + 15 * 4);
         assert_eq!(set_encodings(false, true, false).len(), 4 + 14 * 4);
         assert_eq!(continuous_updates(258, 3), [150, 1, 0, 0, 0, 0, 1, 2, 0, 3]);
