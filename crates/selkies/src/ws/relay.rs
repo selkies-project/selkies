@@ -409,8 +409,9 @@ struct Inner {
     sent_set: HashSet<u16>,
     lost_run: u32,
     /// When each of the owner's frames was left out for want of room on a paced path, over
-    /// the last second.
-    left_out: VecDeque<(f64, usize)>,
+    /// the last second, its bytes, and whether the path was read late rather than only being
+    /// opened: what is left out then is a queue.
+    left_out: VecDeque<(f64, usize, bool)>,
     lost_since: f64,
     lost_first: Option<u16>,
     lost_told: bool,
@@ -542,20 +543,21 @@ impl Inner {
     }
 
     /// Note one of the owner's frames, of `size` bytes, left out at `now` for want of room on a
-    /// paced path.
-    fn left_out(&mut self, size: usize, now: f64) {
+    /// paced path. One left out while the path is only being opened is stream the encoder made, and
+    /// no queue: nothing was read of what the path carries.
+    fn left_out(&mut self, size: usize, now: f64, pacing: &BulkPacing) {
         self.left_out_since(now, 1.0);
-        self.left_out.push_back((now, size));
+        self.left_out.push_back((now, size, !pacing.opening));
     }
 
     /// How many of the owner's frames were left out within `span` seconds before `now`.
     fn left_out_since(&mut self, now: f64, span: f64) -> usize {
-        while self.left_out.front().is_some_and(|(at, _)| now - at > 1.0) {
+        while (self.left_out.front()).is_some_and(|(at, ..)| now - at > 1.0) {
             self.left_out.pop_front();
         }
         self.left_out
             .iter()
-            .filter(|(at, _)| now - at <= span)
+            .filter(|(at, _, queued)| *queued && now - at <= span)
             .count()
     }
 
@@ -1021,7 +1023,7 @@ impl VideoRelay {
         let forcible = paced && inner.forced.is_none() && !inner.cascade_holds(at);
         if !inner.sent_set.contains(&reference) {
             if paced {
-                inner.left_out(size, at);
+                inner.left_out(size, at, &pacing);
             }
             self.lose(inner, frame_id, at);
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
@@ -1044,7 +1046,7 @@ impl VideoRelay {
                 return Some(true);
             }
             if paced {
-                inner.left_out(size, at);
+                inner.left_out(size, at, &pacing);
             }
             inner.lost_first = Some(frame_id);
             inner.lost_told = false;
@@ -1053,7 +1055,7 @@ impl VideoRelay {
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
         if full {
-            inner.left_out(size, at);
+            inner.left_out(size, at, &pacing);
             self.lose(inner, frame_id, at);
             return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
@@ -1708,8 +1710,8 @@ impl VideoRelay {
     /// seconds, up to one: what the encoder made and the path never saw.
     pub fn left_out_bytes(&self, span: f64) -> usize {
         let (inner, at) = (self.inner.lock(), now());
-        let recent = inner.left_out.iter().filter(|(then, _)| at - then <= span);
-        recent.map(|(_, size)| size).sum()
+        let recent = inner.left_out.iter().filter(|(then, ..)| at - then <= span);
+        recent.map(|(_, size, _)| size).sum()
     }
 
     pub fn lost_first(&self) -> Option<u16> {
@@ -2391,6 +2393,7 @@ mod tests {
     /// nothing counted by the page.
     const ROOMY: BulkPacing = BulkPacing {
         paced: true,
+        opening: false,
         room: true,
         crossing: Some(0.0),
         takes: true,
@@ -2400,6 +2403,7 @@ mod tests {
     };
     const HELD: BulkPacing = BulkPacing {
         paced: true,
+        opening: false,
         room: false,
         crossing: Some(0.0),
         takes: true,
@@ -2654,6 +2658,24 @@ mod tests {
             "which says nothing of a path where a loss holds up one frame"
         );
         assert!(!r.relay.waits(), "until none was left out for a while");
+    }
+
+    /// Frames left out while the path is being opened open a run as any other, and are no queue to
+    /// the steer, which would cut the rate of a path nothing was read of, but stream that was made.
+    #[tokio::test]
+    async fn frames_left_out_of_a_path_being_opened_are_no_queue() {
+        for (opening, queued) in [(true, 0), (false, 2)] {
+            reset_clock();
+            let r = rig(true, true, 100_000, None);
+            r.relay.offer(key(1));
+            let full = BulkPacing { opening, ..HELD };
+            for n in 2..4 {
+                r.relay.offer_paced(delta(n, n - 1), full);
+            }
+            assert_eq!((r.ids(), r.relay.lost_first()), (vec![1], Some(2)));
+            assert_eq!(r.relay.left_out_frames(1.0, false), queued);
+            assert!(r.relay.left_out_bytes(1.0) > 800, "made all the same");
+        }
     }
 
     /// A window that opens over a still screen goes out at once on a path being opened that has

@@ -930,8 +930,11 @@ impl Flight {
     /// delivers, whether the writer sends a frame behind what is in flight (`takes`), the
     /// last frame the page counted, whether a key frame is in flight, and whether anything is.
     pub fn bulk_pacing(&mut self, now: f64, span: f64, len: usize) -> BulkPacing {
+        let paced = self.paced_within(now, span);
+        let opening = !paced && self.opening_full(now, len);
         BulkPacing {
-            paced: self.paced_within(now, span) || self.opening_full(now, len),
+            paced: paced || opening,
+            opening,
             room: self.would_clear(now, len),
             crossing: self
                 .rate(now)

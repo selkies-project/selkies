@@ -431,8 +431,11 @@ impl Default for Liveness {
 /// The word of a socket's writer to the sender of its video (`Client::bulk_pacing`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BulkPacing {
-    /// The writer paced the path within the span asked about.
+    /// The writer paced the path within the span asked about, or its opening allowance has no
+    /// room for the frame.
     pub paced: bool,
+    /// Only that allowance has none (`Flight::open`): the path was not read late.
+    pub opening: bool,
     /// The path has room for the frame now (`Flight::would_clear`).
     pub room: bool,
     /// How long the frame takes to cross at the rate the path delivers (`Flight::rate`),
