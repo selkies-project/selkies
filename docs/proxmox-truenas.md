@@ -13,8 +13,8 @@ has the rest: every QEMU device, the webcam, Windows guests, and all options.
 
 Two processes run on the host for each virtual machine:
 
-- **The relay** may talk to QEMU. It passes on the five commands Selkies needs
-  and refuses every other.
+- **The relay** may talk to QEMU. It builds the few commands Selkies needs by
+  itself, for the machine's display and its buttons, and refuses every other.
 - **Selkies** serves the page, as an ordinary user, and reaches QEMU through the
   relay alone.
 
@@ -23,100 +23,14 @@ QEMU, which runs as root on Proxmox, and whoever holds libvirt's socket on
 TrueNAS controls every virtual machine there. Both processes stay up while the
 machine is off, and an open page returns by itself when it starts again.
 
-Save the relay as `qmp-relay.py`:
+The relay is a guard for the host and its other machines, not for the machine
+itself. Whoever takes over Selkies' process has what the page gives its user: the
+screen, the keyboard, the pointer, the sound, and the clipboard of that machine,
+files into it, and its reset and power buttons.
 
-<details>
-<summary><code>qmp-relay.py</code></summary>
-
-```python
-"""qmp-relay.py SOCKET VM [USER]: answers `selkies qemu --qmp SOCKET --wait --reconnect` for VM.
-
-VM is the UUID of a virtual machine of libvirt's, or qmp:PATH for QEMU's own QMP socket at PATH.
-Selkies asks for the display's connection as over QMP, and again after each start of the machine.
-Only the commands it needs pass. SOCKET is made anew at each start and handed to USER.
-"""
-import json, os, shutil, socket, sys, threading
-
-ALLOWED = {"query-chardev", "getfd", "add_client", "system_reset", "system_powerdown"}
-
-
-def by_libvirt(uuid):
-    import libvirt, libvirt_qemu
-    libvirt.registerErrorHandler(lambda *_: None, None)
-    uri = os.environ.get("LIBVIRT_URI", "qemu+unix:///system?socket=/run/truenas_libvirt/libvirt-sock")
-
-    def ask(message, fds):
-        connection = libvirt.open(uri)
-        try:
-            domain = connection.lookupByUUIDString(uuid)
-            reply = libvirt_qemu.qemuMonitorCommandWithFiles(domain, message, fds, 0)
-            return json.loads(reply[0] if isinstance(reply, tuple) else reply)
-        finally:
-            connection.close()
-    return ask
-
-
-def by_qmp(path):
-    held = {}
-
-    def ask(message, fds):
-        try:
-            if "s" not in held:
-                s = socket.socket(socket.AF_UNIX); s.connect(path)
-                held["s"], held["f"] = s, s.makefile("r")
-                held["f"].readline(); s.sendall(b'{"execute":"qmp_capabilities"}\n'); held["f"].readline()
-            socket.send_fds(held["s"], [message.encode() + b"\n"], fds)
-            while True:
-                line = held["f"].readline()
-                if not line: raise OSError("QEMU is gone")
-                if "event" not in (reply := json.loads(line)): return reply
-        except OSError:
-            held.clear(); raise
-    return ask
-
-
-def log(name, reply, last={}):
-    """Prints an answer where it differs from the last one to the same command."""
-    answer = reply["error"].get("desc", "error") if "error" in reply else "ok"
-    if last.get(name) != answer: print(name, answer, flush=True)
-    last[name] = answer
-
-
-def serve(client, ask, lock):
-    with client:
-        client.sendall(b'{"QMP": {"version": {}, "capabilities": []}}\n')
-        waiting, fds = b"", []
-        while True:
-            data, new, _, _ = socket.recv_fds(client, 65536, 4)
-            if not data: break
-            waiting += data; fds += new
-            while b"\n" in waiting:
-                line, waiting = waiting.split(b"\n", 1)
-                name = json.loads(line).get("execute")
-                try:
-                    if name == "qmp_capabilities": reply = {"return": {}}
-                    elif name not in ALLOWED: raise PermissionError(f"{name} is not passed on")
-                    else:
-                        with lock: reply = ask(line.decode(), fds if name == "getfd" else [])
-                except Exception as error:
-                    reply = {"error": {"class": "GenericError", "desc": str(error)}}
-                log(name, reply)
-                if name == "getfd":
-                    for fd in fds: os.close(fd)
-                    fds = []
-                client.sendall(json.dumps(reply).encode() + b"\n")
-
-
-path, vm, *user = sys.argv[1:]
-ask, lock = by_qmp(vm[4:]) if vm.startswith("qmp:") else by_libvirt(vm), threading.Lock()
-if os.path.exists(path): os.unlink(path)
-server = socket.socket(socket.AF_UNIX); os.umask(0o177); server.bind(path); server.listen()
-if user: shutil.chown(path, user[0])
-while True:
-    threading.Thread(target=serve, args=(server.accept()[0], ask, lock), daemon=True).start()
-```
-
-</details>
+It is a short Python script,
+[`qmp-relay.py`](https://github.com/selkies-project/selkies/blob/main/infra/qemu/qmp-relay.py),
+which the steps below fetch in the version of Selkies that is installed.
 
 The guest needs the SPICE agent for the clipboard and uploads: `spice-vdagent`
 on Linux, and on Windows `virtio-win-guest-tools.exe` of the
@@ -157,7 +71,9 @@ it takes for the sound.
 
 ```bash
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin selkies-vm
-install -m 644 qmp-relay.py /usr/local/lib/qmp-relay.py
+VERSION=$(selkies --version | awk 'NR == 1 {print $2}')
+curl -fsSL -o /usr/local/lib/qmp-relay.py \
+  "https://raw.githubusercontent.com/selkies-project/selkies/$VERSION/infra/qemu/qmp-relay.py"
 install -d -m 700 /etc/selkies-vm
 (umask 077; tr -dc A-Za-z0-9 < /dev/urandom | head -c 40 > /etc/selkies-vm/password)
 ```
@@ -261,8 +177,8 @@ what the machine already has there. The devices name their PCI slots, since one
 without takes the slot libvirt gives to the video card, and the machine does not
 start.
 
-**2. Make a folder on a pool**, `/mnt/POOL/selkies`, with `qmp-relay.py`, a
-password, and this `Dockerfile`:
+**2. Make a folder on a pool**, `/mnt/POOL/selkies`, with a password and this
+`Dockerfile`:
 
 ```dockerfile
 FROM debian:trixie-slim
@@ -272,7 +188,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends /tmp/selkies.deb python3 python3-libvirt xkb-data \
  && rm -rf /var/lib/apt/lists/* /tmp/selkies.deb \
  && useradd --system --uid 64802 --user-group --create-home selkies-vm
-COPY qmp-relay.py /
+ADD https://raw.githubusercontent.com/selkies-project/selkies/${SELKIES_VERSION}/infra/qemu/qmp-relay.py /
 ```
 
 ```bash
