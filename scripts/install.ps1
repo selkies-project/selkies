@@ -193,6 +193,15 @@
         # The installer's last page would set the password of the administrator Windows asks for, who
         # may be somebody else; it is asked for below
         if (-not $client) { $how = "$how PASSWORDLATER=1" }
+        # With a removal the program is gone, which alone knows all that it keeps of a user. Where this
+        # window has an administrator's rights already, the installer runs as the same user and clears it
+        $program = "$env:ProgramW6432\Selkies\selkies.exe"
+        $copy = Join-Path $folder 'selkies.exe'
+        $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        $elevated = $user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $client -and -not $elevated -and (Test-Path $program)) {
+            try { Copy-Item $program $copy } catch { Remove-Item $copy -Force -ErrorAction SilentlyContinue }
+        }
         if ($silent) { $how = "$how /qn /norestart" }
         $how = $how.Trim()
         if ($client) {
@@ -372,6 +381,9 @@ exit $code
                 Stop-Install "the installer ended with $_$why"
             }
         }
+        # The installer has cleared the profile of the administrator Windows asked for, who may be
+        # somebody else as well
+        if ((Test-Path $copy) -and -not (Test-Path $program) -and (Test-Path "$env:LOCALAPPDATA\Selkies")) { & $copy service forget }
     } finally { Remove-Item $folder -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host ''
@@ -379,7 +391,6 @@ exit $code
         Write-Host "Selkies Client $version is installed, and in the Start menu. The rest: https://docs.selkies.io/main/client"
         return
     }
-    $program = "$env:ProgramW6432\Selkies\selkies.exe"
     if (-not (Test-Path $program)) {
         Write-Host 'Selkies is removed.'
         return
